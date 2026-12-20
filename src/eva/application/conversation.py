@@ -1155,6 +1155,12 @@ class LivingConversation:
             current_voice_context, STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE,
         )
         voice = current_voice_context()
+        from eva.application.turn_recovery import accepted_work, recovered_admission
+        from eva.application.cancellation import check_cancellation
+        if voice is None and initiative is None and (text := recovered_admission(
+                turn, receipts, self._actions, self._identity.maximum_reply_words, checkpoint)):
+            return GroundedReply(turn.conversation_id, turn.message_id, text, (), turn.occurred_at,
+                                 "eva:recovered-admission", model_usage=total_usage())
         preference = getattr(contact_model, "prefers_tool_free_contact", None)
         direct_contact = (not receipts and completed is None and voice is None
                           and callable(preference) and preference(turn) is True)
@@ -1162,7 +1168,6 @@ class LivingConversation:
         # always wins; the module still owns fresh resolution, durable dispatch
         # and independent proof. No lexical/provider routing lives here.
         reuse = getattr(self._actions, "reuse_verified_action", None)
-        from eva.application.cancellation import check_cancellation
         if (_SILENT_COMPLETION_SUPPORTED.get() and not receipts and not direct_contact and callable(reuse)
                 and initiative is None and total_usage().measurement == "unmeasured"):
             checkpoint()
@@ -1735,11 +1740,8 @@ class LivingConversation:
                         usages.append(ConversationModelUsage.measured(
                             model_attempts=0, tool_calls=0, input_tokens=0, output_tokens=0))
                     break
-            acceptance = completed.output.get("acceptance_message")
-            if (call.name in {"start_delegated_work", "start_background_research", "start_digital_work"}
-                    and completed.output.get("status") == "verified"
-                    and isinstance(acceptance, str) and acceptance.strip()
-                    and len(acceptance) <= 240 and callable(guard_factory)):
+            acceptance = accepted_work(completed)
+            if acceptance is not None and callable(guard_factory):
                 # The admitting model already drafted a natural acceptance.
                 # Earlier lookup steps do not require another model reply.
                 # Publish only after durable admission and the same

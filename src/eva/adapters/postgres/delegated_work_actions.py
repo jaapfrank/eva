@@ -644,10 +644,21 @@ class PostgresDelegatedWorkActions:
                 current = self._service.execute("get", turn, work_id=work_id,
                                                 request_key=self._thread_id(turn, index))
                 current_work = current["work"]
-                if current_work is None:
+                if current_work is None or current_work.get("work_id") != work_id:
                     raise ConversationConflict("delegated reply work is no longer available")
                 if current_work["stop_requested"] or current_work["state"] == "stopped":
                     stopped.append(work_id)
+                elif len(receipts) == 1 and receipt.output.get("acceptance_message") and current_work["state"] not in {
+                    "admitted", "call_started"
+                }:
+                    # An interrupted acknowledgement can be older than the job itself.
+                    if current_work["state"] in {"succeeded", "verified"} and current_work.get("result_available") is True:
+                        return "Het resultaat van je opdracht staat inmiddels klaar."
+                    if current_work["state"] == "failed":
+                        return "Deze poging is mislukt. De opdracht is niet afgerond."
+                    if current_work["state"] == "needs_help":
+                        return "Je opdracht is onderbroken en heeft hulp nodig om verder te gaan."
+                    return "Ik heb je opdracht ontvangen. Er is nog geen bevestigd eindresultaat."
                 else:
                     other_helpers.append(work_id)
             if not stopped:

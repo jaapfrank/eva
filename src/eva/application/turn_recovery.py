@@ -1,5 +1,6 @@
 """One host-selected alternative within the current turn and its existing grants."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from eva.application.conversation import (
@@ -8,6 +9,53 @@ from eva.application.conversation import (
 from eva.application.read_alternative import alternative_read, verification_read
 from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
+
+
+def accepted_work(receipt: ConversationActionReceipt) -> str | None:
+    """Only reuse the admitting model's message if the host released it."""
+    message = receipt.output.get("acceptance_message")
+    if (receipt.call.name in {"start_delegated_work", "start_background_research", "start_digital_work"}
+            and receipt.output.get("status") == "verified"
+            and isinstance(message, str) and message.strip() and len(message) <= 240
+            and "independent_slot" not in receipt.output):
+        return message
+    return None
+
+
+def recovered_admission(
+    turn: ConversationTurn, receipts: list[ConversationActionReceipt], actions: object,
+    maximum_words: int, checkpoint: Callable[[], None],
+) -> str | None:
+    """Recover one private admission after interruption before reply commit."""
+    from eva.application.cancellation import check_cancellation
+    from eva.application.conversation import ConversationConflict, _bounded_reply_text
+    from eva.application.guest_conversation import guest_turn
+
+    if (len(receipts) != 1 or turn.project_id is not None or turn.observation_binding is not None
+            or turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
+            or guest_turn(turn) or turn.conversation_id.startswith(("household:", "telegram:-"))):
+        return None
+    receipt = receipts[0]
+    message = accepted_work(receipt)
+    result = receipt.output.get("operation_result")
+    work = result.get("work") if isinstance(result, dict) else None
+    if (not message or receipt.call.arguments.get("acceptance_message") != message
+            or not isinstance(work, dict) or not work.get("work_id")
+            or work.get("state") not in {"admitted", "call_started"} or work.get("stop_requested") is not False):
+        return None
+    checkpoint()
+    check_cancellation()
+    factory = getattr(actions, "reply_guard", None)
+    guard = factory(turn, tuple(receipts)) if callable(factory) else None
+    if not callable(guard):
+        return None
+    # Reopen the exact receipt and recheck owner, current state and stop flag.
+    text = guard(_bounded_reply_text(message, maximum_words))
+    checkpoint()
+    check_cancellation()
+    if not isinstance(text, str) or not text.strip():
+        raise ConversationConflict("invalid recovered acceptance")
+    return text
 
 
 def rejected_timer(receipt: ConversationActionReceipt) -> bool:

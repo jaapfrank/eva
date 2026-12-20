@@ -425,3 +425,40 @@ def test_unreadable_bridge_binding_never_grants_alias_access():
         private_bridge_principal_loader=unavailable,
     )
     assert not service.available_for(_turn("unreadable", "telegram:42", 0))
+
+
+def test_interrupted_private_admission_rechecks_live_work_without_model(delegated_engine: Engine):
+    from eva.application.conversation import LivingConversation
+    from tests.application.test_contact_model import IDENTITY, Model
+    from tests.application.test_conversation import _Memory
+
+    from eva.adapters.postgres.conversation_actions import PostgresConversationActions
+
+    label = "private-replay"
+    scope, _, binding = _seed_authority(delegated_engine, label)
+    owner = _id(label, "principal")
+
+    def connect() -> DelegatedWorkOwnerService:
+        return DelegatedWorkOwnerService(
+            PostgresDelegatedWorkStore(delegated_engine, scope), owner_principal_id=owner,
+            principal_binding_id=binding, clock=lambda: NOW)
+
+    turn = _turn(label, owner, 0, "Schrijf een opzet voor een buurtpicknick")
+    message = "Ik maak een opzet voor de picknick."
+    def router(service: DelegatedWorkOwnerService) -> PostgresConversationActions:
+        provider = PostgresDelegatedWorkActions(delegated_engine, service)
+        return PostgresConversationActions(delegated_engine, external_tools=(provider,))
+
+    router(connect()).execute(turn, ConversationActionCall(
+        "call-replay", "start_delegated_work", {"task": turn.text, "acceptance_message": message}))
+
+    service = connect()
+    actions = router(service)
+    flow = LivingConversation(_Memory(), Model(lambda *_: pytest.fail("unexpected model call")), IDENTITY, actions)
+    for _ in range(2):
+        reply = flow.respond(turn)
+        assert reply.text == message and reply.provider == "eva:recovered-admission"
+    jobs = service.execute("list", turn, request_key="list")["jobs"]
+    assert len(jobs) == 1
+    service.execute("stop", _turn(label, owner, 1), work_id=jobs[0]["work_id"], request_key="stop")
+    assert "stopopdracht" in flow.respond(turn).text
