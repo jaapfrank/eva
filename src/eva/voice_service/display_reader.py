@@ -14,20 +14,17 @@ from collections import deque
 from importlib import import_module
 from typing import Any
 
-# These native libraries live only in the isolated renderer environment.
-try:
-    rtc = import_module("aiortc")
-    av = import_module("av")
-except ImportError as exc:
-    raise RuntimeError("Install the isolated voice-session requirements-codex.lock") from exc
+# Quotation typography can differ between the submitted text and its echo.
+# Keep word boundaries, apostrophes, numbers and all other punctuation intact.
+_QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
 
 
 def normalized(text):
-    return " ".join(unicodedata.normalize("NFC", text).split()).lower().rstrip(".!?…")
+    return " ".join(unicodedata.normalize("NFC", text).translate(_QUOTES).split()).lower().rstrip(".!?…")
 
 
 async def receive(track, frames, ended):
-    resample = av.AudioResampler(format="s16", layout="mono", rate=24000)
+    resample = import_module("av").AudioResampler(format="s16", layout="mono", rate=24000)
     heard = False
     tail = 0
     while True:
@@ -51,7 +48,7 @@ class Encoder:
     """Emit complete MPEG frames. One codec instance retains timing and priming."""
 
     def __init__(self):
-        self.codec = av.CodecContext.create("libmp3lame", "w")
+        self.codec = import_module("av").CodecContext.create("libmp3lame", "w")
         self.codec.sample_rate = 24000
         self.codec.layout = "mono"
         self.codec.format = "s16p"
@@ -71,7 +68,7 @@ class Encoder:
 async def stream_audio(track, submitted, matched, ended):
     # Drain RTP during negotiation. Keep a little lead-in for soft consonants.
     codec = Encoder()
-    resample = av.AudioResampler(format="s16p", layout="mono", rate=24000)
+    resample = import_module("av").AudioResampler(format="s16p", layout="mono", rate=24000)
     lead = deque(maxlen=5)
     heard = False
     tail = 0
@@ -168,6 +165,7 @@ async def verified(channel, messages, text, matched=None):
 
 
 async def render(peer):
+    rtc = import_module("aiortc")
     messages = asyncio.Queue(maxsize=1024)
     peer.addTrack(rtc.AudioStreamTrack())  # generated silence, never a microphone
     channel = peer.createDataChannel("oai-events")
@@ -205,6 +203,7 @@ async def render(peer):
 
 
 async def main():
+    rtc = import_module("aiortc")
     peer = rtc.RTCPeerConnection(rtc.RTCConfiguration(iceServers=[]))
     try:
         print(await asyncio.wait_for(render(peer), 90), flush=True)

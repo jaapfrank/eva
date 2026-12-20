@@ -897,3 +897,83 @@ test('direct speech announced before final user text does not submit a second re
   assert.equal(f.jobs.length,0);
   f.pc.evaCloseCore();
 });
+
+test('a second empty start cannot swallow a delayed complete question',async t=>{
+  const f=fixture('Antwoord.',false,{direct:true,native:true,offload:true});
+  t.after(()=>f.pc.evaCloseCore());
+  const turn={id:'first',role:'user'};
+  const noise={id:'noise',role:'user'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'turn.created',turn:noise});
+  f.send({type:'turn.done',turn:{...noise,transcript:'[noise]'}});
+  f.send({type:'turn.done',turn:{...turn,transcript:'Lees mijn bericht.'}});
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:turn.id}});
+  await tick();
+  assert.deepEqual(f.jobs.map(j=>j.transcript),['Lees mijn bericht.']);
+  assert.equal(f.ui.find(e=>e.type==='turn.created' && e.turn.id===turn.id).withoutSample,true);
+  assert.equal(f.players.length,1);
+});
+
+test('a newer confirmed question retires old noise candidates and delayed text',async t=>{
+  const f=fixture('Nieuw.',false,{direct:true,native:true,offload:true});
+  t.after(()=>f.pc.evaCloseCore());
+  const old={id:'first',role:'user'};
+  const next={id:'next',role:'user',transcript:'Mijn nieuwe vraag.'};
+  f.send({type:'turn.created',turn:old});
+  f.send({type:'turn.created',turn:next});
+  f.send({type:'turn.done',turn:{...old,transcript:'Oude opdracht.'}});
+  f.send({type:'turn.done',turn:next});
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:next.id}});
+  await tick();
+  assert.deepEqual(f.jobs.map(j=>j.transcript),[next.transcript]);
+});
+
+test('empty answer announcement times out once; late IDs cannot start a second answer',async t=>{
+  const timers=new Map();
+  const schedule=(fn,ms)=>{const key=setTimeout(()=>{},60000);timers.set(ms,{fn,key});return key;};
+  const f=fixture('Antwoord.',false,{direct:true,native:true,offload:true,schedule});
+  t.after(()=>{f.pc.evaCloseCore();for(const x of timers.values())clearTimeout(x.key);});
+  const turn={id:'u',role:'user',transcript:'Een vraag.'};
+  const answer={id:'late',role:'assistant'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'turn.done',turn});
+  f.send({type:'turn.created',turn:answer});
+  const timeout=timers.get(4500);
+  assert.ok(timeout && !timeout.key._destroyed);
+  timeout.fn();
+  await tick();
+  f.send({type:'turn.done',turn:{...answer,transcript:'Oud.'}});
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.players.length,1);
+  assert.equal(f.track.enabled,false);
+});
+
+test('unlabelled fragments keep a long live reply from starting a second answer',async t=>{
+  const timers=new Map();
+  const schedule=(fn,ms)=>{const key=setTimeout(()=>{},60000);timers.set(ms,{fn,key});return key;};
+  const f=fixture('Geen tweede antwoord.',false,{direct:true,native:true,offload:true,schedule});
+  t.after(()=>{f.pc.evaCloseCore();for(const x of timers.values())clearTimeout(x.key);});
+  const turn={id:'u',role:'user',transcript:'Vertel verder.'};
+  const answer={id:'a',role:'assistant'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'turn.done',turn});
+  f.send({type:'turn.created',turn:answer});
+  f.send({type:'output_transcript.added',item:{text:'De eerste zin.'}});
+  assert.equal(timers.get(4500).key._destroyed,true);
+  timers.get(12000).fn();
+  await tick();
+  assert.equal(f.jobs.length,0);
+  assert.equal(f.track.enabled,false);
+  assert.equal(f.ui.filter(e=>e.type==='turn.done'&&e.turn.role==='assistant').length,1);
+});
+
+test('both valid final transcripts survive overlapping empty starts',async t=>{
+  const f=fixture('Nieuw.',false,{direct:true,native:true,offload:true});
+  t.after(()=>f.pc.evaCloseCore());
+  for (const id of ['one','two']) f.send({type:'turn.created',turn:{role:'user',id}});
+  for (const id of ['one','two']) f.send({type:'turn.done',turn:{role:'user',id,transcript:'Vraag '+id}});
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'two'}});
+  await tick();
+  assert.deepEqual(f.ui.filter(e=>e.type==='turn.done'&&e.turn.role==='user').map(e=>e.turn.id),['one','two']);
+  assert.deepEqual(f.jobs.map(j=>j.transcript),['Vraag two']);
+});

@@ -966,7 +966,11 @@
     const id = ev.item_id || ev.turn?.id;
     if (start) {
       sess.voiceInputId = id;
-      sess.voiceSampleSent = sess.voiceHasWords = false;
+      // A displaced start has no isolated sample. The live window may
+      // already contain the next speaker. Never submit it for this ID.
+      sess.voiceSampleSent = ev.withoutSample === true;
+      if (sess.voiceSampleSent) mon.discardTurn?.();
+      sess.voiceHasWords = false;
       sess.voiceFragment = '';
       mon.beginTurn?.();
       if (!ev.turn?.transcript) return;
@@ -2242,7 +2246,7 @@
     const speak=!direct ? null : nativeDialogue
       ? displayAudio(pc,sink,stop.signal,offload) : dialogueAudio(pc,ctx,output,stop.signal);
     let question, reader, playing, generation=0, inputId='', closed=false, rendering=false;
-    let tailTimer, interrupted=false;
+    let tailTimer, displacedStart, interrupted=false;
     const pastAnswers=new Set();
     const counts=pc.evaDelivery={handoffs:0, no_final:0, submitted:0, core_replies:0, played_replies:0};
     function incomplete(q) {
@@ -2392,6 +2396,7 @@
       }
     }
     function cancel() {
+      displacedStart=null;
       silence();
       generation++;
       dropDraft();
@@ -2760,14 +2765,28 @@
         }
         if (m.type==='turn.created' && m.turn.id && !q.answer) {
           q.answer=m.turn.id;
-          clearTimeout(q.timer);
+          // An announcement is not an answer. Keep the existing handoff
+          // timer until this turn produces actual attributed content.
           if (!fileStop) speak(true);
           return event(m);
         }
         if (!q.answer || (rid && rid!==q.answer)) return;
         if (m.type==='output_transcript.added') {
           const piece=m.item?.text || m.delta || m.transcript || m.text;
-          if (clean(piece)) q.output=true;
+          if (clean(piece)) {
+            // Voice fragments may lack a turn ID. They show activity but
+            // cannot supply a caption. Never start a second spoken answer.
+            q.output=true;
+            clearTimeout(q.timer);
+            q.timer=setTimeout(()=>{
+              if (closed || question!==q) return;
+              seen.add(q.id);
+              silence();
+              dropDraft();
+              event({type:'turn.done',turn:{role:'assistant',id:q.answer,transcript:''}});
+              onFailure?.('Het antwoord werd onderbroken. Ik luister weer.');
+            },12000);
+          }
           if (!offload) return event(m);
           // V3 can emit unlabelled fragments from an abandoned response.
           // Only the matching final transcript owns the display. Retain
@@ -2778,6 +2797,7 @@
         }
         if (m.type==='turn.done' && m.turn.id===q.answer) {
           pastAnswers.add(q.answer);
+          clearTimeout(q.timer);
           if (!clean(m.turn.transcript) && !q.output) {
             handoff(q);
             return;
@@ -2797,6 +2817,8 @@
         return;
       }
       if (m.type==='input_transcript.added') {
+        const fragmentId=m.turn_id || m.item?.turn_id;
+        if (fragmentId && (candidate || inputId) && fragmentId!==(candidate?.start.turn.id || inputId)) return;
         const fragment=m.item?.text || m.transcript || m.delta || m.text || '';
         if (earlyWall && typeof fragment==='string' && !candidate && !inputId && meaningful(fragment)) {
           leadWord={id:m.turn_id || m.item?.turn_id, text:fragment.slice(0,240), time:Date.now()};
@@ -2832,6 +2854,11 @@
         if (direct && (question?.id===m.turn.id || inputId===m.turn.id)) return;
         const lead=leadWord;
         leadWord=mirrored=null;
+        // A noise marker can overtake the final transcript of a short
+        // question. Keep only the displaced empty start for this live turn.
+        if (offload && candidate && candidate.start.turn.id!==m.turn.id && !candidate.words) {
+          displacedStart={id:candidate.start.turn.id, until:Date.now()+8000};
+        }
         candidate={start:m,words:m.turn.transcript || ''};
         if (earlyWall && lead && !candidate.words && (!lead.id || lead.id===m.turn.id) &&
             Date.now()-lead.time<150) {
@@ -2844,7 +2871,15 @@
       }
       if (m.type!=='turn.done') return;
       const words=clean(m.turn.transcript);
-      if (candidate?.start.turn.id===m.turn.id) {
+      if (displacedStart?.id===m.turn.id) {
+        const fresh=Date.now()<displacedStart.until;
+        displacedStart=null;
+        if (!fresh || !meaningful(words)) return;
+        const newer=candidate;
+        candidate={start:{type:'turn.created',withoutSample:true,turn:{role:'user',id:m.turn.id}},words};
+        confirm();
+        candidate=newer;
+      } else if (candidate?.start.turn.id===m.turn.id) {
         if (!meaningful(words)) { candidate=null; return; }
         confirm();
       }
@@ -2882,6 +2917,7 @@
     };
     function confirm() {
       if (!candidate) return;
+      displacedStart=null;
       if (draft?.early) {
         clearTimeout(draft.hintTimer);
         draft.early=false;

@@ -270,3 +270,19 @@ test('V3 delegates before turn.done, with words on the turn or nested transcript
     f.mon.stop();
   }
 });
+
+test('a late final after another start cannot borrow the newer voice sample',async()=>{
+  const f=monitor();
+  f.feed(50);
+  f.event({type:'turn.created',withoutSample:true,turn:{role:'user',id:'late'}});
+  f.event({type:'turn.done',turn:{role:'user',id:'late',transcript:'Lees mijn bericht.'}});
+  f.event({type:'delegation.created'});
+  assert.equal(f.requests.length,0);
+  assert.equal(f.mon.previewPcm(),null);
+  f.event({type:'turn.created',turn:{role:'user',id:'new'}});
+  f.feed(50);
+  f.event({type:'turn.done',turn:{role:'user',id:'new',transcript:'De volgende vraag.'}});
+  await f.mon.getPendingPromise();
+  assert.equal(f.requests.length,1);
+  f.mon.stop();
+});

@@ -2256,6 +2256,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             if (finalEva) showEvaReply(finalEva);
             if (!sess.userSpeaking) window.evaFinishExchange?.(sess, sess.userBuf, finalEva);
             if (!sess.userSpeaking) noteWallSpokenTurnActivity();
+            // The authorized file has already ended or been released. Only
+            // live peer audio may trail its transcript by another 1.4 s.
+            if (ev.turn.id?.startsWith('core_')) evaSpeaking = false;
             if (!sess.userSpeaking) sess.userBuf = '';
             setTimeout(() => {
               if (wallLiveSession === sess && !sess.inFlightAssistantTurn) {

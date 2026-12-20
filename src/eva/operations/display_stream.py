@@ -32,6 +32,7 @@ class _Output:
         self.key = None
         self.tid = None
         self.claimed = False
+        self.failed = False
         self.started = time.monotonic()
 
     def send(self, text):
@@ -80,7 +81,8 @@ class _Output:
                 finally:
                     if proc.poll() is None:
                         proc.kill()
-        except Exception:
+        except Exception as exc:
+            self.failed = not isinstance(exc, InactiveTurn)
             self.stop.set()
         finally:
             self.text = ""
@@ -201,13 +203,42 @@ def response(service, call, turns, tid, text, check, permitted):
         if not output.key:
             output.send(text)
 
-    async def packets():
-        completed = False
+    def retry_reader(previous):
+        # The operation is already committed. Only replace a failed renderer
+        # on the very same microphone, before any sound left this server.
+        with turns.lock:
+            if turns.current != tid or turns.reader is not previous or not previous.failed:
+                return None
+            fresh = _reserve(service, call, turns)
+            if fresh:
+                fresh.claimed = True
+                fresh.send(text)
+            return fresh
+
+    async def packets(output: _Output):
+        completed = retried = False
+        reason = "client"
         deadline = 0.0
         saved = []
         try:
-            while not output.stop.is_set():
+            while True:
                 check()
+                if output.stop.is_set():
+                    reason = "reader" if output.failed else "cancelled"
+                    if not output.failed or saved or replay or retried:
+                        break
+                    if permitted and not await asyncio.to_thread(lambda: permitted() and guest() == audience):
+                        reason = "audience"
+                        break
+                    check()
+                    fresh = retry_reader(output)
+                    if fresh is None:
+                        break
+                    output = fresh
+                    retried = True
+                    deadline = 0.0
+                    print("Eva wall retrying silent reader", flush=True)
+                    continue
                 try:
                     packet = await asyncio.to_thread(output.packets.get, True, .15)
                 except queue.Empty:
@@ -215,11 +246,12 @@ def response(service, call, turns, tid, text, check, permitted):
                 check()
                 if permitted and time.monotonic() >= deadline:
                     if not await asyncio.to_thread(lambda: permitted() and guest() == audience):
+                        reason = "audience"
                         break
                     deadline = time.monotonic() + .5
                 check()
                 if output.stop.is_set():
-                    break
+                    continue
                 completed = packet is None
                 if not completed and not replay and len(saved) < 121:
                     saved.append(packet)
@@ -232,12 +264,12 @@ def response(service, call, turns, tid, text, check, permitted):
                 if completed:
                     return
         except RuntimeError:
-            pass
+            reason = "inactive"
         finally:
             output.stop.set()
             if not completed:
-                print("Eva wall playback interrupted", flush=True)
+                print(f"Eva wall playback interrupted reason={reason} packets={len(saved)} retry={int(retried)}", flush=True)
 
-    return StreamingResponse(packets(), media_type="application/x-ndjson",
+    return StreamingResponse(packets(output), media_type="application/x-ndjson",
                              headers={"Cache-Control": "private, no-store", "X-Accel-Buffering": "no",
                                       "X-Content-Type-Options": "nosniff"})

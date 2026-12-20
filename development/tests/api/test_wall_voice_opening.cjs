@@ -76,7 +76,7 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
   vm.runInContext(source.slice(start, end), sandbox);
   const launchCall = (initialPrompt = 'hallo') => sandbox.startWallLiveCall({ wokenByVoice: true, initialPrompt });
   if (launch) await launchCall();
-  return { oldReply, monitor: m => { sandbox.wallLiveSession.speakerMon = m; }, start: launchCall, get microphoneRequests() { return microphoneRequests; }, get offers() { return offers; }, dc, sent, actions, stopped, chimes, timers, audio, ontrack: event => peer.ontrack(event),
+  return { speaking:()=>sandbox.evaSpeaking, oldReply, monitor: m => { sandbox.wallLiveSession.speakerMon = m; }, start: launchCall, get microphoneRequests() { return microphoneRequests; }, get offers() { return offers; }, dc, sent, actions, stopped, chimes, timers, audio, ontrack: event => peer.ontrack(event),
     idle(ms) {sandbox.wallLiveLastActivityMs=now-ms; tick();},
     connection(state) { peer.connectionState = state; peer.onconnectionstatechange(); },
     message: data => dc.onmessage({ data: JSON.stringify(data) }),
@@ -440,5 +440,20 @@ test('the previous Core deadline cannot hang up during an interruption or verifi
     await f.message({type:'delegation.created'});
     f.elapse(65000);
     assert.equal(f.stopped.length,1);
+  }
+});
+
+test('a finished local file releases speaker sampling immediately, live RTP still gets its tail',async()=>{
+  for (const id of ['core_123','direct']) {
+    const f=await fixture();
+    f.open();
+    await f.message({type:'session.started'});
+    const turn={id,role:'assistant',transcript:'Antwoord.'};
+    await f.message({type:'turn.created',turn});
+    assert.equal(f.speaking(),true);
+    await f.message({type:'turn.done',turn});
+    assert.equal(f.speaking(),id==='direct');
+    f.elapse(1400);
+    assert.equal(f.speaking(),false);
   }
 });
