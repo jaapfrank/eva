@@ -1,4 +1,5 @@
 """Private tool selection, continuation, cancellation and synthetic provider boundary."""
+from collections import deque
 from dataclasses import replace
 
 import pytest
@@ -66,11 +67,12 @@ class Meter(Actions):
         return self.execute(turn, call)
 
 
-def speak(actions, *phases, msg=TASK, check=None):
-    answers = iter(phases)
+def speak(actions, *phases: str | Call, msg=TASK, check=None):
+    answers = deque(phases)
 
     def choose(turn, context):
-        answer = next(answers)
+        assert answers, "unexpected model round"
+        answer = answers.popleft()
         if isinstance(answer, str):
             publish_conversation_text(answer, tools_disabled=False, final_answer=True)
         return answer
@@ -78,7 +80,7 @@ def speak(actions, *phases, msg=TASK, check=None):
     model = Model(choose)
     result = LivingConversation(_Memory(), model, IDENTITY, actions, contact_model=model).respond(
         msg, before_step=check)
-    assert next(answers, None) is None
+    assert not answers
     return result, [kwargs for _, kwargs in model.calls]
 
 
