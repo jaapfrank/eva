@@ -4,6 +4,9 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from starlette.responses import StreamingResponse
+
+from eva.operations.display_speech import speak
 
 from eva.operations import display_stream as ds
 from eva.operations.voice_core_session import CoreTurns, InactiveTurn, microphone, submit_voice_turn
@@ -27,8 +30,9 @@ def test_stream_requires_exact_core_text_and_new_authority_for_every_replay(voic
     words = submit_voice_turn(service, body)["text"]
     read = dict(body, speech_for=request["turn_id"], text=words)
     with pytest.raises(InactiveTurn):
-        submit_voice_turn(service, dict(read, text=words + "!"))
-    response = submit_voice_turn(service, read)
+        speak(service, dict(read, text=words + "!"))
+    response = speak(service, read)
+    assert isinstance(response, StreamingResponse)
     assert response.media_type == "application/x-ndjson"
     assert "no-store" in response.headers["cache-control"]
     assert output.claimed
@@ -39,10 +43,10 @@ def test_stream_requires_exact_core_text_and_new_authority_for_every_replay(voic
     assert asyncio.run(consume(response)) == [
         {"turn_id": "turn_1", "mp3": "bXAz"}, {"turn_id": "turn_1", "done": True}]
     with pytest.raises(InactiveTurn):
-        submit_voice_turn(service, read)
+        speak(service, read)
     assert turns.last_clip
     submit_voice_turn(service, dict(body, turn_id="next"))
-    replay = submit_voice_turn(service, dict(read, speech_for="next"))
+    replay = speak(service, dict(read, speech_for="next"))
     assert asyncio.run(consume(replay))[0] == {"turn_id": "next", "mp3": "bXAz"}
     assert turns.last_clip is None
     assert handler.call_count == 2
@@ -82,7 +86,8 @@ def test_access_change_terminates_response(voice_call, monkeypatch, reason):
     monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: rights.guest)
     words = submit_voice_turn(service, request)["text"]
     read = dict(request, stream_audio=True, speech_for=request["turn_id"], text=words)
-    response = submit_voice_turn(service, read, permitted=lambda: rights.paired)
+    response = speak(service, read, permitted=lambda: rights.paired)
+    assert isinstance(response, StreamingResponse)
     if reason == "new_turn":
         turns.admit("next")
     elif reason == "guest":

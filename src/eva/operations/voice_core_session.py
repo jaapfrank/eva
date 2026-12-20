@@ -134,13 +134,12 @@ def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     return {"turn_id": turn_id, "text": text}
 
 
-def submit_voice_turn(service, payload: Mapping[str, Any], *, permitted=None):
+def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     from eva.operations.appliance_realtime_voice import _CURRENT_CODEX_VOICE_CALL
     from eva.operations.voice_speaker_routing import require_live_microphone
 
     if "speech_for" in payload:
-        from eva.operations.display_speech import speak
-        return speak(service, payload, permitted=permitted)
+        raise InactiveTurn()  # Playback is handled separately, never submit it as an action.
     call, turns, turn_id, words = _validated_input(service, payload)
     turns.admit(turn_id)
     if turns.server_audio and payload.get("stream_audio") is True:

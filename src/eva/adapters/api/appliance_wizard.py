@@ -1496,7 +1496,7 @@ def create_appliance_wizard_app(
             raise
         return JSONResponse(payload, headers=_SECURITY_HEADERS)
 
-    async def _acall(fn, *args, **kwargs):
+    async def _dispatch(fn, *args, **kwargs):
         try:
             payload = await asyncio.to_thread(fn, *args, **kwargs)
         except Exception as exc:
@@ -1504,9 +1504,10 @@ def create_appliance_wizard_app(
             if isinstance(status_code, int) and 400 <= status_code < 600:
                 raise HTTPException(status_code=status_code, detail=str(exc)) from exc
             raise
-        if isinstance(payload, StreamingResponse):
-            return payload
-        return JSONResponse(payload, headers=_SECURITY_HEADERS)
+        return payload
+
+    async def _acall(fn, *args, **kwargs) -> JSONResponse:
+        return JSONResponse(await _dispatch(fn, *args, **kwargs), headers=_SECURITY_HEADERS)
 
     @app.exception_handler(HTTPException)
     async def _error_handler(_request: Request, error: HTTPException) -> JSONResponse:
@@ -2748,14 +2749,20 @@ def create_appliance_wizard_app(
         return await _acall(prepare_voice_turn, service, await _read_json(request))
 
     @app.post("/internal/v1/appliance/living/realtime/turn")
-    async def post_living_realtime_turn(request: Request) -> JSONResponse:
+    async def post_living_realtime_turn(request: Request) -> Response:
         from eva.operations.voice_core_session import submit_voice_turn
         _require_session(request)
         _require_same_origin(request)
         body = await _read_json(request)
+        if "speech_for" not in body:
+            return await _acall(submit_voice_turn, service, body)
+        from eva.operations.display_speech import speak
         def permitted():
             return service.is_paired_session(request.cookies.get(_SESSION_COOKIE))
-        return await _acall(submit_voice_turn, service, body, permitted=permitted)
+        result = await _dispatch(speak, service, body, permitted=permitted)
+        if isinstance(result, StreamingResponse):
+            return result
+        return JSONResponse(result, headers=_SECURITY_HEADERS)
 
     @app.post("/internal/v1/appliance/living/realtime/stop")
     async def post_living_realtime_stop(request: Request) -> JSONResponse:
