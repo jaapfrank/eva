@@ -48,7 +48,9 @@ function Start-EvaWslKeepalive {
     $lockArgs = @('/usr/bin/flock', '-w', '1', '-E', '75', '--no-fork', '/run/eva2-wsl-keepalive.lock')
     if (Test-EvaWslKeepalive $WslExe $Distro $lockArgs) { return }
     # Start-Process joins arguments with spaces on Windows PowerShell 5.1.
-    $launch = @('-d', ('"' + $Distro + '"'), '-u', 'root', '--exec') + $lockArgs + @('/usr/bin/sleep', 'infinity')
+    # WSL can treat unnecessary quotes as part of the distribution name.
+    $nameArg = if ($Distro -match '\s') { '"' + $Distro + '"' } else { $Distro }
+    $launch = @('-d', $nameArg, '-u', 'root', '--exec') + $lockArgs + @('/usr/bin/sleep', 'infinity')
     $process = Start-Process -FilePath $WslExe -WindowStyle Hidden -ArgumentList $launch -PassThru
     try {
         for ($i = 0; $i -lt 12; $i++) {

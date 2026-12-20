@@ -1,6 +1,6 @@
 ﻿# Isolated Windows PowerShell fixture. No real WSL, installed distro, system task or startup directory.
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).ProviderPath
 $dir = Join-Path $root 'deploy\appliance'
 . (Join-Path $dir 'eva-wsl-runtime.ps1')
 
@@ -36,11 +36,12 @@ function Start-Process {
     if ($FilePath -ne 'Invoke-EvaWslFixture' -or $WindowStyle -ne 'Hidden' -or -not $PassThru) {
         throw 'Unexpected launch'
     }
-    if (($ArgumentList -join ' ') -cne '-d "Eva test" -u root --exec /usr/bin/flock -w 1 -E 75 --no-fork /run/eva2-wsl-keepalive.lock /usr/bin/sleep infinity') {
+    $expectedName = if ($script:plain) { 'Ubuntu-24.04' } else { '"Eva test"' }
+    if (($ArgumentList -join ' ') -cne ('-d ' + $expectedName + ' -u root --exec /usr/bin/flock -w 1 -E 75 --no-fork /run/eva2-wsl-keepalive.lock /usr/bin/sleep infinity')) {
         throw "Unexpected WSL arguments $ArgumentList"
     }
     $script:launches++
-    if (-not $script:failed) { $script:locks['Eva test'] = $true }
+    if (-not $script:failed) { $script:locks[$expectedName.Trim('"')] = $true }
     $process = [pscustomobject]@{ HasExited = $script:failed -or $script:race }
     Add-Member -InputObject $process -MemberType ScriptMethod -Name Dispose -Value { $script:disposed++ }
     return $process
@@ -60,6 +61,7 @@ foreach ($file in 'start','install','update') {
 }
 
 $fixture = 'Invoke-EvaWslFixture'
+$script:plain = $false
 $script:listCode = 0
 $script:locks = @{ Ubuntu = $true }
 $script:probeError = $script:failed = $script:race = $false
@@ -97,6 +99,10 @@ try {
     $script:probeError = $true
     Assert-EvaRefused { Start-EvaWslKeepalive $fixture $distro } 'mislukt'
     if ($script:launches -ne 4 -or $script:disposed -ne 4) { throw 'Incorrect process handling' }
+    $script:probeError = $script:failed = $script:race = $false
+    $script:plain = $true
+    Start-EvaWslKeepalive $fixture 'Ubuntu-24.04'
+    if ($script:launches -ne 5 -or $script:disposed -ne 5) { throw 'Plain distro name was not launched' }
 } finally {
     if (Test-Path -LiteralPath $selection -PathType Leaf) { [IO.File]::Delete($selection) }
 }
