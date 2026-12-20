@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 18 december · #366, #131 en #353. Controleer het gekoppelde fysieke scherm op lokale assets, directe videoframes en behoud van koppeling. Meet de vertraging van de aparte voorleesroute los van de weergave.
+Volgende stap: 20 december · #353 en #72. Controleer op het fysieke scherm één stem bij de overdracht en de volgende vraag. Meet vanaf het laatste gebruikersgeluid tot de eerste hoorbare lettergreep. #100 en #131 hebben nog een herstart- en updateproef op het apparaat nodig.
 
 ## Voortgang
 
