@@ -1214,7 +1214,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     card.className = 'widget-card' + (wItem.size === 'large' ? ' size-large' : '');
     card.dataset.widgetType = wItem.type;
     const icon = WIDGET_ICONS[wItem.type] || '✨';
-
     if (wItem.type === 'calendar') renderCalendarWidget(card, wItem, icon);
     else if (wItem.type === 'music') renderMusicWidget(card, wItem, icon);
     else if (wItem.type === 'weather_clock') renderWeatherWidget(card, wItem, icon);
@@ -1223,6 +1222,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     else if (wItem.type === 'tasks') renderTasksWidget(card, wItem, icon);
     else if (wItem.type === 'timers') renderTimersWidget(card, wItem, icon);
     else if (wItem.type === 'home_status') renderHomeStatusWidget(card, wItem, icon);
+    if (!snapshot.guest_mode && (wItem.presentation || wItem.presentation_id)) window.evaWallViews?.applyPresentation?.(card, wItem, activeBoardQuery || snapshot.active_board || 'gezin');
     return card;
   }
 

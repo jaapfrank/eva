@@ -31,6 +31,9 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
+from eva.operations import aide2_source
+from eva.operations.aide2_source import source_index, source_path
+from eva.operations.aide2_validation import validate, validation_env
 from eva.data_paths import appliance_state_candidates
 from eva.operations.model_credentials import _jwt_expiry_epoch, maybe_refresh_codex_authority
 from eva.operations.unified_sandbox import (
@@ -99,6 +102,7 @@ class Aide2SelfEvolutionEngine:
             # Resolve from .../src/eva/operations/aide2_engine.py -> repo root
             self.repo_root = Path(__file__).resolve().parents[3]
         self.eva_src_root = (self.repo_root / "src" / "eva").resolve()
+        self.active_sources = aide2_source.ACTIVE_SOURCES if repo_root is None else {}
         self.codex_auth_file = (
             Path(codex_auth_file)
             if codex_auth_file is not None
@@ -607,18 +611,14 @@ class Aide2SelfEvolutionEngine:
                     "of gebruik `zoek:<trefwoord>` om door alle bronbestanden te zoeken."
                 ),
             }
-        target = (self.eva_src_root / norm).resolve()
-        if not target.is_relative_to(self.eva_src_root) or not target.is_file():
-            # Automatic fuzzy filename + content search across all non-protected Eva modules
-            stem_q = Path(norm).stem
-            search_hit = self.search_own_source(stem_q)
-            avail = sorted(
-                str(p.relative_to(self.eva_src_root)).replace("\\", "/")
-                for sub in ("operations", "adapters/api", "bootstrap")
-                if (self.eva_src_root / sub).is_dir()
-                for p in (self.eva_src_root / sub).glob("*.py")
-                if not self.is_protected_source_path(str(p.relative_to(self.eva_src_root)))
-            )[:45]
+        try:
+            target = source_path(self.eva_src_root, self.active_sources, norm)
+        except ValueError:
+            return {"ok": False, "message_nl": "Ongeldig bronpad."}
+        if not target.is_file():
+            search_hit = self.search_own_source(Path(norm).stem)
+            avail = [rel for rel in source_index(self.eva_src_root, self.active_sources)
+                     if not self.is_protected_source_path(rel)][:45]
             return {
                 "ok": False,
                 "message_nl": f"Bronbestand `{norm}` niet exact gevonden onder `src/eva/`; zie `zoekresultaten` en `beschikbare_modules`.",
@@ -635,7 +635,8 @@ class Aide2SelfEvolutionEngine:
             "total_lines": len(lines),
             "start_line": s_idx,
             "end_line": e_idx,
-            "protected_from_write": self.is_protected_source_path(norm),
+            "protected_from_write": norm in self.active_sources or self.is_protected_source_path(norm),
+            "managed_release": norm in self.active_sources,
             "source_excerpt": numbered,
         }
 
@@ -648,13 +649,12 @@ class Aide2SelfEvolutionEngine:
         tokens = [t for t in re.split(r"\W+", q_low) if len(t) >= 3][:6]
         matches: list[dict[str, Any]] = []
         if self.eva_src_root.is_dir():
-            for py_file in sorted(self.eva_src_root.rglob("*.py")):
-                rel = str(py_file.relative_to(self.eva_src_root)).replace("\\", "/")
+            for rel in source_index(self.eva_src_root, self.active_sources):
                 if "__pycache__" in rel or self.is_protected_source_path(rel):
                     continue
                 try:
-                    txt = py_file.read_text(encoding="utf-8", errors="ignore")
-                except OSError:
+                    txt = source_path(self.eva_src_root, self.active_sources, rel).read_text(encoding="utf-8", errors="ignore")
+                except (ValueError, OSError):
                     continue
                 low_txt = txt.lower()
                 if q_low in rel.lower() or q_low in low_txt or (tokens and all(t in low_txt for t in tokens)):
@@ -798,6 +798,9 @@ class Aide2SelfEvolutionEngine:
                         "`maak_en_publiceer_creatie` of een losse `operations/`-plugin zodat de worker actief blijft."
                     ),
                 }
+            if apply_live and norm in self.active_sources:
+                return {"ok": False, "installed": False, "status": "managed_release",
+                        "message_nl": "Beheerde versie. Test met pas_direct_toe=false. Gebruik voor toepassing een vaardigheid, eigen creatie of geteste kern-PR. De basisversie overschrijven verandert de actieve code niet."}
             try:
                 files_list.append(SandboxCandidateFile(relative_path=norm, content=str(content)))
             except ValueError as exc:
@@ -806,64 +809,16 @@ class Aide2SelfEvolutionEngine:
         files_tuple = tuple(files_list)
         clean_pytest = str(pytest_target or "").strip().replace("\\", "/").lstrip("/")
 
+        if apply_live and not (clean_pytest or validation_python.strip()):
+            return {"ok": False, "installed": False, "status": "needs_behavior_test",
+                    "message_nl": "Geef eerst een gedragstest mee: importeer vanuit eva en controleer met assert."}
+
         def _sandbox_runner(sandbox_eva_root: Path) -> tuple[int, int, str | None]:
-            # `sandbox_eva_root` is `<tmp>/eva`, so `<tmp>` on PYTHONPATH shadows `eva.*` cleanly!
-            sandbox_parent = sandbox_eva_root.parent
-            env = dict(os.environ)
-            existing_pp = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = (
-                f"{sandbox_parent}{os.pathsep}{self.repo_root / 'src'}"
-                + (f"{os.pathsep}{existing_pp}" if existing_pp else "")
-            )
-
-            passed_checks = 0
-            # 1. Import every modified module inside an isolated subprocess against the sandbox tree
-            mod_names = [
-                "eva." + f.relative_path[:-3].replace("/", ".").removesuffix(".__init__")
-                for f in files_tuple
-            ]
-            imp_code = (
-                "import importlib\n"
-                + "\n".join(f"importlib.import_module({m!r})" for m in mod_names)
-                + ("\n" + validation_python if validation_python.strip() else "")
-            )
-            proc = subprocess.run(
-                [sys.executable, "-c", imp_code],  # noqa: S603
-                cwd=str(self.repo_root),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=25.0,
-                check=False,
-            )
-            if proc.returncode != 0:
-                err_out = (proc.stderr or proc.stdout or "Sandbox import/validatie faalde").strip()[-400:]
-                return 0, 1, err_out
-            passed_checks += len(mod_names) + (1 if validation_python.strip() else 0)
-
-            # 2. Optional targeted pytest verification inside the sandbox PYTHONPATH
-            if clean_pytest:
-                pt_path = (self.repo_root / clean_pytest).resolve()
-                if not pt_path.is_relative_to(self.repo_root) or not pt_path.exists():
-                    return passed_checks, 1, f"Pytest pad niet gevonden: {clean_pytest}"
-                pt_proc = subprocess.run(
-                    [sys.executable, "-m", "pytest", "-q", str(pt_path)],  # noqa: S603
-                    cwd=str(self.repo_root),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=45.0,
-                    check=False,
-                )
-                if pt_proc.returncode != 0:
-                    err_pt = (pt_proc.stdout + "\n" + pt_proc.stderr).strip()[-450:]
-                    return passed_checks, 1, f"Pytest faalde in sandbox: {err_pt}"
-                passed_checks += 3
-
-            return max(1, passed_checks), 0, None
+            names = ["eva." + f.relative_path[:-3].replace("/", ".").removesuffix(".__init__") for f in files_tuple]
+            return validate(sandbox_eva_root.parent, self.repo_root, names, validation_python, clean_pytest)
 
         t0 = time.monotonic()
-        evaluator = UnifiedSandboxEvaluator(self.eva_src_root)
+        evaluator = UnifiedSandboxEvaluator(self.eva_src_root, overrides=self.active_sources)
         eval_res = evaluator.evaluate(
             mode=mode,
             files=files_tuple,
@@ -897,7 +852,7 @@ class Aide2SelfEvolutionEngine:
                 "failure_reason": eval_res.failure_reason,
                 "aide2_tree": tree_info,
                 "message_nl": (
-                    f"Sandbox-evaluatie ving een fout op (niets geïnstalleerd, 100% veilig): {eval_res.failure_reason}. "
+                    f"Proef mislukt (niets geïnstalleerd): {eval_res.failure_reason}. "
                     "Gebruik deze foutmelding voor een `debug`-stap in AIDE²."
                 ),
             }
@@ -910,7 +865,8 @@ class Aide2SelfEvolutionEngine:
                 "candidate_sha256": eval_res.candidate_sha256,
                 "closure_count": len(eval_res.closure_imports),
                 "aide2_tree": tree_info,
-                "message_nl": "Kandidaat-update slaagde volledig voor AST-, import-closure- en sandboxtests (dry-run).",
+                "test_supplied": bool(validation_python.strip() or clean_pytest),
+                "message_nl": "Proef geslaagd, niets geïnstalleerd." if validation_python.strip() or clean_pytest else "Alleen syntax en imports gecontroleerd. Voeg een gedragstest toe.",
             }
 
         # Persist durable rollback archive BEFORE AtomicOverlayInstaller mutates live tree
@@ -929,8 +885,7 @@ class Aide2SelfEvolutionEngine:
         _atomic_write_json(snap_dir / "manifest.json", snap_manifest)
 
         def _post_install_verify() -> tuple[bool, str | None]:
-            env = dict(os.environ)
-            env["PYTHONPATH"] = str(self.repo_root / "src")
+            env = validation_env(self.repo_root / "src")
             mod_names = [
                 "eva." + f.relative_path[:-3].replace("/", ".").removesuffix(".__init__")
                 for f in files_tuple

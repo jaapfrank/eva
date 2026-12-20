@@ -31,6 +31,35 @@ function makePicker(render, save, onError) {
 
 // Keep only a temporary view preference. Events and guest state always come
 // from the newest board snapshot. Never replace those with a settings response.
+const renderedCards = new Map();
+function applyPresentation(card, item, board) {
+  const counts = [];
+  for (const [selector, style] of Object.entries(item.presentation || {})) {
+    try {
+      const nodes = card.querySelectorAll(selector);
+      for (const el of nodes) {
+        for (const [name, value] of Object.entries(style)) el.style.setProperty(name, value);
+      }
+      counts.push(nodes.length);
+    } catch (_) {
+      counts.push(-1);
+    }
+  }
+  if (!window.EvaDisplayNative || !item.presentation_id) return;
+  const widget = item.type, revision = item.presentation_id;
+  const body = JSON.stringify({board, widget, revision, counts});
+  if (renderedCards.get(widget) === body) return;
+  requestAnimationFrame(async () => {
+    if (!card.isConnected || window.evaWallPrivate || renderedCards.get(widget) === body) return;
+    try {
+      const response = await fetch('/internal/v1/appliance/wall-dashboard/render', {
+        method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body
+      });
+      if (response.ok && (await response.json()).ok) renderedCards.set(widget, body);
+    } catch (_) { /* Retry on the next render. */ }
+  });
+}
+
 function calendarViews() {
   let local = null;
   let revision = 0;
@@ -60,6 +89,7 @@ function calendarViews() {
     choice.redraw();
   });
   return {
+    applyPresentation,
     revision: () => revision,
     observe(board, guest, started) {
       if (local && (guest || local.board !== board || (local.savedAt !== undefined && started >= local.savedAt))) local = null;

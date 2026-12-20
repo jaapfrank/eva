@@ -23,6 +23,7 @@ from typing import Any
 
 from eva.adapters.connectors.home_assistant_family_calendar import configured_family_calendar_entity
 from eva.operations.installer_identity_storage import atomic_write_private
+from eva.operations.widget_presentation import guide, parse_style, receipts, valid_style
 
 WALL_DASHBOARD_CONTRACT = "EvaWallDashboardConfig/v1"
 
@@ -198,6 +199,8 @@ def _sanitize_widget(raw: Mapping[str, Any], default_map: Mapping[str, dict[str,
     enabled = bool(raw.get("enabled", base.get("enabled", True)))
     return {
         "id": wid,
+        **({"presentation_id": raw["presentation_id"]} if re.fullmatch(r"[a-f0-9]{24}", str(raw.get("presentation_id"))) else {}),
+        **({"presentation": raw["presentation"]} if raw.get("presentation") and valid_style(raw["presentation"]) else {}),
         "type": wtype,
         "title": title,
         "enabled": enabled,
@@ -458,6 +461,8 @@ class WallDashboardStore:
                 "beschikbare_themas": list(ALLOWED_THEMES),
                 "beschikbare_indelingen": list(ALLOWED_LAYOUTS),
                 "beschikbare_widgets": list(ALLOWED_WIDGET_TYPES),
+                "kaartopmaak": guide(),
+                "schermcontrole": receipts(self.config_path, cfg["widgets"]),
             }
 
         _THEME_ALIASES = {
@@ -556,6 +561,18 @@ class WallDashboardStore:
                 if target_idx < 0:
                     return {"ok": False, "fout": f"Widget '{wtype}' niet gevonden."}
                 w = dict(widgets[target_idx])
+                raw_style = str(args.get("stijl_json") or "").strip()
+                previous = w.get("presentation", {})
+                if raw_style:
+                    try:
+                        style = parse_style(raw_style)
+                    except ValueError as exc:
+                        return {"ok": False, "fout": str(exc), "kaartopmaak": guide()}
+                    w["presentation_id"] = secrets.token_hex(12)
+                    if style:
+                        w["presentation"] = style
+                    else:
+                        w.pop("presentation", None)
                 zb = _opt_bool(args.get("zichtbaar"))
                 if zb is not None:
                     w["enabled"] = zb
@@ -575,6 +592,13 @@ class WallDashboardStore:
                     widgets.insert(positie, moved)
                 cfg["widgets"] = widgets
                 saved = self._save_unlocked(cfg, updated_by="eva")
+                if raw_style:
+                    actual = self._load_unlocked()
+                    stored = next((item for item in actual["widgets"] if item["id"] == w["id"]), {})
+                    if not stored or stored.get("presentation", {}) != w.get("presentation", {}):
+                        return {"ok": False, "fout": "Opmaak na opslaan niet teruggevonden."}
+                    return {"ok": True, "actie": action, "widget": stored, "wandscherm": actual,
+                            "vorige_opmaak": previous, "opgeslagen": True, "weergave_bevestigd": False}
             return {"ok": True, "actie": action, "widget": w, "wandscherm": saved}
 
         if action == "beheer_gezinslid":

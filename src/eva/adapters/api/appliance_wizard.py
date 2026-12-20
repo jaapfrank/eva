@@ -2534,6 +2534,14 @@ def create_appliance_wizard_app(
         _require_same_origin(request)
         return await _acall(service.update_wall_dashboard_config, await _read_json(request))
 
+    @app.post("/internal/v1/appliance/wall-dashboard/render")
+    async def post_wall_render(request: Request) -> JSONResponse:
+        from eva.operations.widget_presentation import report
+
+        _require_session(request)
+        _require_same_origin(request)
+        return await _acall(report, service, await _read_json(request))
+
     @app.post("/internal/v1/appliance/wall-dashboard/events")
     async def post_wall_dashboard_events(request: Request) -> JSONResponse:
         _require_session(request)

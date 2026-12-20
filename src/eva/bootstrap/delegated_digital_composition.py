@@ -70,7 +70,7 @@ _EXECUTION_SOURCES = (
     "operations/appliance_mcp_gateway.py", "operations/mcp_plugins/catalog.py",
     "operations/mcp_plugins/atelier_and_missions.py", "operations/mcp_plugins/ops_sandbox_tools.py",
     "application/guest_conversation.py", "application/model_routing.py",
-    "application/outcome_learning.py", "operations/aide2_decisions.py",
+    "application/outcome_learning.py", "operations/aide2_decisions.py", "operations/aide2_source.py", "operations/aide2_validation.py",
     "adapters/connectors/programming_workspace.py",
     "application/component_improvements.py",
     "adapters/connectors/component_evaluation.py",

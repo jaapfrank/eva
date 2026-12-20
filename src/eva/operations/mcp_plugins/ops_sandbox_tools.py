@@ -82,24 +82,11 @@ class OpsSandboxMixin:
                 return evaluate_skill(self, cid=cid, hypothesis=hypothesis, code=code_or_json, tests=tests_raw,
                                       apply_live=args.get("pas_direct_toe") is True, autonomous=autonomous)
         if actie == "zelf_update_broncode":
-            cand_files: dict[str, str] = {}
-            if code_or_json.strip().startswith("{"):
-                try:
-                    pm = json.loads(code_or_json.strip())
-                    if isinstance(pm, dict) and "zoek" in pm and "vervang" in pm:
-                        np = self.aide2._normalize_eva_rel_path(str(pm.get("pad") or target).strip())
-                        sf = self.aide2.eva_src_root / np
-                        if not sf.is_file() or str(pm["zoek"]) not in sf.read_text(encoding="utf-8"):
-                            return {"ok": False, "message_nl": f"Zoekblok niet gevonden in `{np}`."}
-                        cand_files[np] = sf.read_text(encoding="utf-8").replace(str(pm["zoek"]), str(pm["vervang"]), 1)
-                    elif isinstance(pm, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in pm.items()):
-                        cand_files = pm
-                except ValueError:
-                    pass
-            if not cand_files:
-                if not target or not code_or_json.strip():
-                    return {"ok": False, "message_nl": "Geef `doel_pad_of_id` en patch/broncode op."}
-                cand_files = {target: code_or_json}
+            from eva.operations.aide2_source import prepare_patch
+
+            cand_files, issue = prepare_patch(self.aide2, target, code_or_json)
+            if issue:
+                return issue
             pt = tests_raw if (tests_raw.startswith("development/tests/") or tests_raw.endswith(".py")) else ""
             return self.aide2.evaluate_and_apply_self_update(tree_id=f"src_{slugify_id(target or 'patch', fallback='patch')}", goal=hypothesis or f"Update {target}", hypothesis=hypothesis or "Zelf-update", mode="self_repair" if "fix" in hypothesis.lower() or "herstel" in hypothesis.lower() else "module_creation", candidate_files=cand_files, validation_python="" if pt else tests_raw, pytest_target=pt, apply_live=apply_live, post_install_callback=(lambda: self._call_loopback_module_action("reload_after_self_update", {})) if apply_live else None)
         if actie in {"stel_kern_pr_voor", "overzicht_kern_prs"}:
