@@ -196,3 +196,22 @@ def test_binding_and_catalog_reads_keep_fences_without_building_unused_inventory
         with pytest.raises(TimeoutError):context.binding_snapshot(timeout=.02)
     assert not errors
     with pytest.raises(RuntimeError):context.binding_snapshot()
+
+
+def test_satellite_room_requires_current_unambiguous_registration():
+    with connected() as (context, socket, _):
+        station = "assist_satellite.one"
+        device = "a" * 32
+        with context._lock:
+            context._registries["entities"] = [{"entity_id": station, "device_id": device}]
+            context._registries["devices"] = [{"id": device, "area_id": "yard"}]
+        context.catalog("light")
+        assert context.satellite_room(station, device) == "Tuin"
+        assert not context.satellite_room(station, "b" * 32)
+        with context._lock:
+            context._registries["entities"][0]["area_id"] = "missing"
+            assert not context.satellite_room(station, device)
+            context._registries["entities"][0]["area_id"] = "yard"
+            context._registries["areas"].append({"area_id": "yard", "name": "Duplicate"})
+            assert not context.satellite_room(station, device)
+    assert not context.satellite_room(station, device)

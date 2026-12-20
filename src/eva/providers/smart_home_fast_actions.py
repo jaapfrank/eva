@@ -32,7 +32,7 @@ from eva.adapters.connectors.home_assistant_rooms import (
     score_entity_match as _score_entity_match,
 )
 from eva.application.conversation import (
-    ConversationActionInputRejected,
+    ConversationActionCall, ConversationActionInputRejected,
     ConversationActionReceipt,
     ConversationConflict,
     ConversationToolDescriptor,
@@ -220,8 +220,9 @@ class SmartHomeFastActions:
     def conversation_tools() -> tuple[ConversationToolDescriptor, ...]:
         return (SMART_HOME_LIVE,)
 
-    def __init__(self, ha_settings: HomeAssistantProviderSettings | None) -> None:
+    def __init__(self, ha_settings: HomeAssistantProviderSettings | None, *, device_context=None) -> None:
         self._ha = ha_settings
+        self._device_context = device_context
 
     def _principal_in_allowlist(self, turn: Any) -> bool:
         if self._ha is None:
@@ -402,6 +403,17 @@ class SmartHomeFastActions:
             raise error.HTTPError(f"{self._ha.endpoint_url.rstrip('/')}{path}", status, f"HTTP {status}", None, None)  # type: ignore[arg-type]
         return json.loads(raw.decode("utf-8")) if raw else None
 
+    def _binding_states(self, call: ConversationActionCall) -> list[dict[str, Any]]:
+        # Check all possible names in the same domain. Never use a stream
+        # snapshot for a write or for its independent readback.
+        domain, _, _ = str(call.arguments.get("target") or "").partition(".")
+        if self._device_context is not None and domain and learned_controls.is_read(call):
+            try:
+                return self._device_context.catalog(domain, timeout=0.15)
+            except (OSError, RuntimeError, ValueError):
+                pass
+        return self._fetch_states()
+
     def _fetch_states(self) -> list[dict[str, Any]]:
         rows = self._ha_request("GET", "/api/states")
         if not isinstance(rows, list):
@@ -507,7 +519,7 @@ class SmartHomeFastActions:
                 if self._ha is None or self.explicit_action(turn) != call:
                     return learned_controls.missed(call)
                 try:
-                    rows = learned_controls.resolve_rows(turn, self._ha.endpoint_url, call, self._fetch_states())
+                    rows = learned_controls.resolve_rows(turn, self._ha.endpoint_url, call, self._binding_states(call))
                 except (ConversationConflict, WorkInterrupted, error.HTTPError):
                     raise
                 except (OSError, RuntimeError, ValueError):
@@ -748,6 +760,8 @@ class SmartHomeFastActions:
                 "unavailable_count": len(unavailable_sources),
                 "sources_unavailable": unavailable_sources[:12],
             }
+            if len(temp_sensors) > len(sensor_list) or len(climates) > len(climate_zones) or len(weather_items) > len(weather_list):
+                climate_out["truncated"] = True
             return ConversationActionReceipt(call, climate_out)
 
         if op == "set_climate":

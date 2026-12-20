@@ -67,3 +67,9 @@ def test_handoff_filters_current_terms_only():
         assert not preference("Wat is de uitslag?")
     with voice_context(replace(context, request_identity=lambda: {})):
         assert preference("Lees de vloeistofmeter") is None
+
+
+def test_proven_tool_survives_an_unrelated_word_match():
+    names = direct_candidates("Wat staat er in mijn agenda?", CATALOG, tuple(CATALOG), None,
+                              conversation_id="dashboard:sample", history=(HINT,), deferred=DEFERRED)
+    assert METER.name in names and PERSONAL.name in names

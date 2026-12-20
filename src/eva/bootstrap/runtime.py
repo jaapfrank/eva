@@ -127,7 +127,7 @@ from eva.bootstrap.runtime_settings import RuntimeSettings
 
 class PostgresHindsightMemoryRuntime:
     """Operational PostgreSQL readiness plus Hindsight as the only memory engine."""
-
+    _voice_room: Callable[[str, str], str | None] | None = None
     def __init__(
         self,
         engine: Engine,
@@ -1863,9 +1863,9 @@ def create_runtime_app() -> FastAPI:
         settings, dashboard_voice=dashboard_voice
     )
     runtime._holostage_vision = HoloStageVisionBridge.from_runtime_settings(settings)
+    runtime._voice_room = getattr(getattr(provider_bundle, "event_source", None), "satellite_room", None)
     native_voice = (None if household_voice is None else household_voice.build_service(
-        runtime=runtime, engine=engine, work_server=household_work_server,
-    ))
+        runtime=runtime, engine=engine, work_server=household_work_server))
     runtime.embedded_lifespan = build_core_embedded_lifespan(  # type: ignore[attr-defined]
         engine=engine,
         runtime=runtime,

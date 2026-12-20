@@ -76,7 +76,7 @@ def _fragment(value, bound):
 
 
 def _repeat_candidate(turn, by_message, admitted):
-    """Only the newest identical private request, never a stale fallback."""
+    """Use only the newest matching private request, never a stale fallback."""
     from eva.application.background_execution import background_execution_namespace
     from eva.application.direct_contact import current_utterance
     from eva.application.guest_conversation import guest_turn
@@ -91,7 +91,14 @@ def _repeat_candidate(turn, by_message, admitted):
             or len(admitted) >= 8 or len(turn.text.split(None, 2)) < 3
             or current_utterance(turn.text) != turn.text):
         return None
-    identical = [key for key, row in by_message.items() if row["payload"]["data"].get("text") == turn.text]
+    # This can expose a currently authorized schema, never an old value or action.
+    def key_for(text):
+        if not isinstance(text, str) or current_utterance(text) != text:
+            return None
+        return " ".join(text.split()).removesuffix("?").lower()
+    requested = key_for(turn.text)
+    identical = [key for key, row in by_message.items()
+                 if key_for(row["payload"]["data"].get("text")) == requested]
     if not identical:
         return None
     message = identical[0]

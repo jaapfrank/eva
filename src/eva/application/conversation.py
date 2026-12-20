@@ -1223,8 +1223,7 @@ class LivingConversation:
             return memory
 
         preparation_started_at = monotonic()
-        # The ordinary contact decision can request history through the existing
-        # memory tool. It is not a separate classifier or an empty search result.
+        # Ordinary contact may request history through the existing memory tool.
         # Keep bound observations, replayed work, explicit personal/continuity
         # recall questions, and substantive routes eager.
         defer_memory = (contact_model is not None and not receipts
@@ -1285,7 +1284,8 @@ class LivingConversation:
         from eva.application.cancellation import check_cancellation
         check_cancellation()
         from eva.application.preference_feedback import current_cue
-        self_context = (*self_context, *current_cue(turn, recent_messages))
+        from eva.application.voice_origin import origin_cue
+        self_context = (*self_context, *origin_cue(turn), *current_cue(turn, recent_messages))
         if direct_contact:
             self_context = (*self_context, "Respond naturally in character. No work updates or offers of help.")
         elif contact_model is not None:

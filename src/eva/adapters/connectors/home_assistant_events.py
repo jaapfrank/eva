@@ -56,6 +56,11 @@ class HomeAssistantEventStream:
         self._domains = frozenset(domains)
         self._states = HomeAssistantToolAdapter(HomeAssistantConfig(base_url, token))
 
+    def satellite_room(self, satellite: str, device: str) -> str | None:
+        if self._device_context is None:
+            return None
+        return self._device_context.satellite_room(satellite, device)
+
     def attention_source(self, event: SensoryEvent) -> SensoryAttentionSource:
         """Describe only coverage already delivered by this configured stream."""
         entity = event.payload.get("entity_id")

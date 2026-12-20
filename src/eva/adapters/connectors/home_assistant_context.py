@@ -233,6 +233,21 @@ class HomeAssistantDeviceContext:
         return {"binding_sha256": self._binding, "source": "ha_subscribe_entities",
                 "checked_at": datetime.now(UTC).isoformat(), "complete": True}
 
+    def satellite_room(self, satellite: str, device: str) -> str | None:
+        """Resolve only this admitted pair from the live registry under the stream lock."""
+        with self._lock:
+            if not self._ready() or not self._last_pong or self._clock() - self._last_pong > 8:
+                return None
+            def one(section, key, value):
+                rows = [r for r in self._registries[section] if isinstance(r, dict) and r.get(key) == value]
+                return rows[0] if len(rows) == 1 and not rows[0].get("disabled_by") else {}
+            entity = one("entities", "entity_id", satellite)
+            unit = one("devices", "id", device)
+            if entity.get("device_id") != device or not unit:
+                return None
+            area = entity.get("area_id") or unit.get("area_id")
+            return one("areas", "area_id", area).get("name") if area else None
+
     def _inventory(self):
         from eva.adapters.connectors.home_assistant_admin import HomeAssistantAdminAdapter
         return HomeAssistantAdminAdapter._project_household(
@@ -249,6 +264,6 @@ class HomeAssistantDeviceContext:
     def inventory(self):
         return self._read(self._inventory)
 
-    def catalog(self, domain):
+    def catalog(self, domain, *, timeout=2):
         return self._read(lambda: deepcopy([row for row in self._states.values()
-            if row["entity_id"].startswith(domain + ".")]))
+            if row["entity_id"].startswith(domain + ".")]), timeout=timeout)

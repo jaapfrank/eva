@@ -414,7 +414,7 @@ class HomeAssistantProviderFactory:
                 engine, api, api, authorize_turn=authorize_api,
                 configuration_sha256=api_configuration,
             ))
-        external_tools.append(SmartHomeFastActions(settings))
+        external_tools.append(SmartHomeFastActions(settings, device_context=device_context))
         available_actions = {
             name for external_tool in external_tools for name in external_tool.action_names
         }

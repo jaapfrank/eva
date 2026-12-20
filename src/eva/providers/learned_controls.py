@@ -54,8 +54,13 @@ def _intent(turn, *, fact=False):
 
 def _entry(turn, endpoint, intent, *, save=None, forget=None):
     kind, subject, _ = intent
-    key = _digest(["binding-v2", turn.tenant_id, turn.installation_id, turn.principal_id,
-                   turn.audience.kind, endpoint, kind, sorted(_subject(subject)) if kind == "read" else subject])
+    from eva.application.voice_origin import current_origin
+    origin = current_origin(turn)
+    if origin and not origin.room:
+        return None
+    station = (origin.device, origin.room) if origin else ()
+    key = _digest(["binding-v2", *station, turn.tenant_id, turn.installation_id, turn.principal_id,
+                   turn.audience.kind, endpoint, kind, sorted(_sensor_terms(_subject(subject))) if kind == "read" else subject])
     directory = core_model_provider_dir()
     path = directory / "verified-controls-v1.json"
     try:
@@ -162,6 +167,8 @@ def _reply(args, row):
             return None
         value = row.get("current_temperature_c") if args["target"].startswith("climate.") else row.get("state")
         if re.fullmatch(r"-?\d{1,2}(?:\.\d+)?", str(value)):
+            name = _measurement_label(name, row.get("device_class"), row.get("unit"))
+            name = re.sub(r"(?i)\s+(?:sensor )?temperatuur$", "", name)
             return f"Bij {name} is het {str(value).replace('.', ',')} graden."
         return None
     if args["operation"] == "read_status" and args["target"].startswith("sensor."):
@@ -198,6 +205,41 @@ def _subject(intent):
     return set(intent.split()) - {"wat", "hoe", "welke", "hoeveel", "hoog", "bedraagt", "meet",
                                   "is", "staat", "geeft", "meldt", "toont", "registreert", "leest",
                                   "bij", "van", "in", "op", "actuele", "huidige"}
+
+
+def _measurement_label(label: str, kind: object, unit: object) -> str:
+    # HA often supplies an English class suffix on an otherwise local label.
+    # Require the declared quantity AND unit; never infer a quantity from a name.
+    if kind == "temperature" and str(unit).lower() == "°c":
+        return re.sub(r"(?i)\btemperature\b", "temperatuur", label)
+    return label
+
+
+def _sensor_terms(words: set[str]) -> set[str]:
+    # The device type can be absent in speech. Keep all discriminating words.
+    if "temperatuur" in words and words - {"temperatuur", "sensor"}:
+        return words - {"sensor"}
+    return words
+
+
+def _unique_measurement(out, subject):
+    """Match one exact, typed quantity even when the lookup returned related sensors."""
+    if (out.get("operation") != "read_climate" or not _complete(out)
+            or out.get("climate_zones") or out.get("outdoor_weather")):
+        return None
+    words = _subject(subject)
+    if not words - {"temperatuur", "sensor"} or "temperatuur" not in words:
+        return None
+    matches = []
+    for row in out.get("sensors", []):
+        if not isinstance(row, dict):
+            return None
+        if row.get("device_class") != "temperature" or str(row.get("unit")).lower() != "°c":
+            continue
+        label = _measurement_label(str(row.get("name", "")), row["device_class"], row["unit"])
+        if _sensor_terms(set(re.findall(r"[^\W_]+", label.lower()))) == _sensor_terms(words):
+            matches.append(row)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _catalog_before_read(index: ConversationActionReceipt, reading: ConversationActionReceipt) -> bool:
@@ -238,6 +280,8 @@ def _verified_binding(turn, receipts, name):
             return intent, {"operation": "read_local_fact", "target": target, "label": _digest(target)}, result(receipt)
         return
     row = _single(receipt.output)
+    if not row and intent[0] == "read" and receipt.call.arguments.get("operation") == "read_climate":
+        row = _unique_measurement(receipt.output, intent[1])
     if not row:
         return
     args = {k: v for k, v in receipt.call.arguments.items() if v is not None}
@@ -250,12 +294,16 @@ def _verified_binding(turn, receipts, name):
     label = _label(raw, target)
     kind, subject, _ = intent
     if kind == "read":
-        if (not _complete(receipt.output) or not mentions_source(subject, label)
+        label = _measurement_label(label, row.get("device_class"), row.get("unit"))
+        terms = _subject(subject)
+        same_sensor = (target.startswith("sensor.") and "temperatuur" in terms
+                       and _sensor_terms(set(re.findall(r"[^\W_]+", label.lower()))) == _sensor_terms(terms))
+        if (not _complete(receipt.output) or not (mentions_source(subject, label) or same_sensor)
                 or args.get("domain") not in (None, target.partition(".")[0])):
             return
         args.pop("domain", None)
-        words = _subject(subject)
-        extra = words - set(re.findall(r"[^\W_]+", label.lower()))
+        words = terms
+        extra = set() if same_sensor else words - set(re.findall(r"[^\W_]+", label.lower()))
         if not words:
             return
         if target.startswith(("light.", "switch.", "binary_sensor.")):
@@ -317,7 +365,10 @@ def resolve_rows(turn, endpoint, call, rows):
               or (intent[0] == "percent" and eid.startswith(("light.", "media_player.")))
               or (intent[0] in {"on", "off"} and eid.startswith(("light.", "switch.")))):
             label = _label(raw, eid)
-            if ((intent[0] == "read" and mentions_source(intent[1], label))
+            label = _measurement_label(label, attrs.get("device_class"), attrs.get("unit_of_measurement"))
+            duplicate = (eid.startswith("sensor.") and "temperatuur" in _subject(intent[1])
+                         and _sensor_terms(set(re.findall(r"[^\W_]+", label.lower()))) == _sensor_terms(_subject(intent[1])))
+            if ((intent[0] == "read" and (mentions_source(intent[1], label) or duplicate))
                     or (intent[0] != "read" and re.sub(r"^(?:de|het) ", "", label.lower()) == intent[1])):
                 break
     else:

@@ -187,10 +187,12 @@ def direct_candidates(text, descriptors, available, completed, prior=(), *, conv
             recent.append(receipt.call.name)
     fresh = _fresh(text, catalog, completed) if catalog else []
     if completed is None and not prior:
-        if not fresh and private_chat:
+        if private_chat and len(fresh) < _MAX_DIRECT:
             hints = [item.name for item in history if type(item) is RecentToolHint]
             if len(hints) == 1 and hints[0] in catalog and hints[0] not in _SEARCH:
-                fresh = hints
+                # A word match may be a different tool. Retain the proven
+                # specialist alongside it, without replaying prior arguments.
+                fresh = list(dict.fromkeys([*fresh, *hints]))
         if not fresh:
             fresh = _specialist(text, catalog, deferred)
     # A provider may expose a general service next to its everyday actions.
