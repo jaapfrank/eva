@@ -46,7 +46,7 @@ def _private_sources(conn, owner, principals, now):
         sa.not_(channel.startswith("telegram:-")),
         sa.or_(doc["retention_until"].astext.is_(None),
                doc["retention_until"].astext > format_required_utc_timestamp(now.replace(microsecond=0))))
-    return set(conn.execute(statement.order_by(m.c.occurred_at.desc()).limit(1024)).tuples())
+    return {tuple(row) for row in conn.execute(statement.order_by(m.c.occurred_at.desc()).limit(1024))}
 
 
 def _private_source(data, private):
@@ -89,7 +89,7 @@ def _observations(conn, owner, principals, now, private):
     return cases
 
 
-def _clarifications(conn, owner, principals, now, private):
+def _clarifications(conn, owner, principals, now, private, practice=None):
     """Classify only consecutive private question, reply and correction events.
 
     Keep invalid rows in the window as gaps. Filtering first would attach a
@@ -151,8 +151,10 @@ def _clarifications(conn, owner, principals, now, private):
     # threads cannot be ordered by a random identifier.
     stamp = (actor, channel, e.occurred_at)
     certain = sa.func.min(e.thread_id).over(partition_by=stamp) == sa.func.max(e.thread_id).over(partition_by=stamp)
-    log = sa.select(actor.label("actor"), channel.label("channel"), e.occurred_at, e.thread_id, e.sequence,
+    log = sa.select(actor.label("actor"), channel.label("channel"), e.occurred_at, e.thread_id, e.sequence, e.payload_sha256,
         certain.label("certain"), question.label("question"), reply.label("reply"),
+        sa.func.max(sa.case((reply, e.occurred_at))).over(
+            partition_by=(actor, channel, e.thread_id)).label("reply_at"),
         sa.case((e.event_type == "INGRESS_COMMITTED", signal)).label("signal")).where(
         e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id,
         e.event_type.in_(("INGRESS_COMMITTED", "REPLY_COMMITTED")),
@@ -162,19 +164,23 @@ def _clarifications(conn, owner, principals, now, private):
     ).subquery().c
     order = {"partition_by": (log.actor, log.channel),
              "order_by": (log.occurred_at, log.thread_id, log.sequence)}
-    prior = sa.select(log.occurred_at, log.thread_id, log.signal, log.certain, log.question,
+    prior = sa.select(log.occurred_at, log.thread_id, log.signal, log.certain, log.question, log.actor,
+        log.payload_sha256, sa.func.lag(log.occurred_at, 2).over(**order).label("asked_at"),
         sa.func.lag(sa.case((log.certain & log.question, log.thread_id)), 2).over(**order).label("asked"),
         sa.func.lag(sa.case((log.certain & log.reply, log.thread_id))).over(**order).label("answered"),
         sa.func.lag(log.occurred_at).over(**order).label("answered_at")).subquery().c
-    flags = conn.execute(sa.select(prior.signal).where(
+    flags = conn.execute(sa.select(*prior).where(
         prior.signal.is_not(None), prior.certain, prior.question, prior.asked == prior.answered,
         prior.asked != prior.thread_id, prior.answered_at < prior.occurred_at,
         prior.answered_at >= prior.occurred_at - timedelta(minutes=15)
-    ).order_by(prior.occurred_at.desc(), prior.thread_id).limit(64)).scalars()
-    return [Case("clarification", True, (flag,)) for flag in flags if flag in REVISIT]
+    ).order_by(prior.occurred_at.desc(), prior.thread_id).limit(64)).all()
+    if practice is not None:
+        from eva.bootstrap.outcome_practice import samples
+        practice.extend(samples(conn, owner, now, log, flags))
+    return [Case("clarification", True, (row.signal,)) for row in flags if row.signal in REVISIT]
 
 
-def collect(runtime, now):
+def collect(runtime, now, *, practice=None):
     service, turn = owner_turn(runtime)
     owner = runtime._owner_initiatives()
     principals = _principals(service)
@@ -185,7 +191,7 @@ def collect(runtime, now):
         owner._authorize(conn, now)
         private = _private_sources(conn, owner, principals, now)
         cases = _observations(conn, owner, principals, now, private)
-        cases.extend(_clarifications(conn, owner, principals, now, private))
+        cases.extend(_clarifications(conn, owner, principals, now, private, practice))
     retained = service.store.list_owned(**service._owner, limit=65)
     from eva.adapters.postgres.work_corrections import _thread
     threads = set()
@@ -225,8 +231,10 @@ def collect(runtime, now):
 
 def run(runtime, root):
     now = datetime.now(UTC)
-    scopes, cases, corrections = collect(runtime, now)
+    practice = []
+    scopes, cases, corrections = collect(runtime, now, practice=practice)
     engine = Aide2SelfEvolutionEngine(runtime_root=root)
+    engine.sync_practice(practice)
     result = update(engine, engine.mp_dir, scopes, cases, corrections, now)
     _LOG.info("AIDE2 core replay cases=%s before=%s after=%s rules=%s",
               result["cases"], result["before"], result["after"], result["rules"])

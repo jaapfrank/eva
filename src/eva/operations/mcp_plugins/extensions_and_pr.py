@@ -24,6 +24,8 @@ class ExtensionsAndPrMixin:
         code_or_json: str,
         tests_raw: str,
         open_pr: bool,
+        autonomous: bool = False,
+        request: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         eng = Aide2CorePrProposalEngine(runtime_root=self.runtime_root, repo_root=self.aide2.repo_root)
         if actie == "overzicht_kern_prs":
@@ -33,8 +35,14 @@ class ExtensionsAndPrMixin:
         cand_pr, issue = prepare_patch(self.aide2, target, code_or_json, proposal=True)
         if issue:
             return issue
+        if autonomous:
+            from eva.operations.aide2_practice import eligible
+            if not tests_raw or not hypothesis or not request or not eligible(self.aide2, dict(request)):
+                return {"ok": False, "installed": False, "status": "skill_review_required",
+                        "message_nl": "Eerst de pakketproef. Gebruik het vrijgegeven incident-ID, hypothese en gedragstest."}
+            open_pr = False
         return eng.propose_core_change(
-            title=hypothesis or f"Kernwijziging {target}",
+            title=f"Kernvoorstel {target}" if autonomous else hypothesis or f"Kernwijziging {target}",
             summary_nl=hypothesis,
             candidate_files=cand_pr,
             pytest_target=tests_raw,

@@ -43,6 +43,8 @@ def _save(directory, doc):
 _HOLDOUT = ("holdout_count", "holdout_before", "holdout_after")
 _STAGES = ("opportunities", "advised", "bypassed", "changed", "unchanged", "pending",
            "verified", "failed", "unchanged_verified", "unchanged_failed")
+_EFFICIENCY = tuple(f"{stage}_{key}" for stage in ("changed", "unchanged")
+                    for key in ("timed", "elapsed_ms", "measured", "input_tokens", "output_tokens", "tool_calls"))
 _MAX_AGE = timedelta(minutes=30)
 
 
@@ -52,9 +54,11 @@ def _windows(doc):
         return []
     for row in rows:
         try:
-            if (not isinstance(row, dict) or set(row) != {"version", "started_at", "ended_at", *_STAGES}
+            if isinstance(row, dict) and not set(row).intersection(_EFFICIENCY):
+                row.update(dict.fromkeys(_EFFICIENCY, 0))
+            if (not isinstance(row, dict) or set(row) != {"version", "started_at", "ended_at", *_STAGES, *_EFFICIENCY}
                     or not re.fullmatch("[a-f0-9]{64}", row["version"])
-                    or any(type(row[k]) is not int or row[k] < 0 for k in _STAGES)
+                    or any(type(row[k]) is not int or row[k] < 0 for k in (*_STAGES, *_EFFICIENCY))
                     or row["advised"] + row["bypassed"] + row["pending"] != row["opportunities"]
                     or row["changed"] + row["unchanged"] != row["advised"]
                     or row["verified"] + row["failed"] > row["changed"]
@@ -79,7 +83,7 @@ def _advance(old, program, now):
             return rows
     # Do not silently include unobserved gaps in a window, even on the same version.
     return [{"version": version, "started_at": stamp, "ended_at": stamp,
-             **dict.fromkeys(_STAGES, 0)}, *rows[:3]]
+             **dict.fromkeys((*_STAGES, *_EFFICIENCY), 0)}, *rows[:3]]
 
 
 def owner_report(directory, *, scopes=None):
@@ -172,10 +176,20 @@ def _result(receipt):
     return None
 
 
+def same_subject(original, requested):
+    """Match the checked resource across tools, never just a matching tool name."""
+    def subjects(call):
+        return {k: v for k, v in call.arguments.items() if isinstance(v, str) and v
+                and (k.endswith("_id") or k in {"resource", "target"})}
+    source = subjects(original)
+    return bool(source) and source == subjects(requested)
+
+
 class DecisionMeasurement:
     """One matched decision, never a request identifier, conversation or tool payload."""
 
-    def __init__(self, directory, doc):
+    def __init__(self, directory, doc, practice=None):
+        self.practice = practice
         self.directory = directory
         self.scopes = doc["scopes"]
         windows = _windows(doc)
@@ -183,7 +197,7 @@ class DecisionMeasurement:
         self.stage = None
         self._record("pending")
 
-    def _record(self, state):
+    def _record(self, state, elapsed_ms=None, usage=None):
         if self.window is None:
             return
         try:
@@ -201,6 +215,13 @@ class DecisionMeasurement:
                         if state != "bypassed":
                             row["advised"] += 1
                             doc["report"]["uses"] += 1
+                            if type(elapsed_ms) is int and elapsed_ms >= 0:
+                                row[state + "_timed"] += 1
+                                row[state + "_elapsed_ms"] += elapsed_ms
+                            if getattr(usage, "measurement", None) == "measured":
+                                row[state + "_measured"] += 1
+                                for name in ("input_tokens", "output_tokens", "tool_calls"):
+                                    row[state + "_" + name] += getattr(usage, name)
                     row[state] += 1
                     if index == 0:
                         row["ended_at"] = max(row["ended_at"], datetime.now(UTC).isoformat())
@@ -216,9 +237,9 @@ class DecisionMeasurement:
         if self.stage == "pending":
             self._record("bypassed")
 
-    def advised(self, *, changed):
+    def advised(self, *, changed, elapsed_ms=None, usage=None):
         if self.stage == "pending":
-            self._record("changed" if changed else "unchanged")
+            self._record("changed" if changed else "unchanged", elapsed_ms, usage)
 
     def result(self, requested, receipt):
         if self.stage not in ("changed", "unchanged"):
@@ -226,19 +247,31 @@ class DecisionMeasurement:
         try:
             result = _result(receipt) if requested == receipt.call else None
             if result is not None:
-                self._record(("unchanged_" if self.stage == "unchanged" else "") + result)
+                final = ("unchanged_" if self.stage == "unchanged" else "") + result
+                self._record(final)
+                if self.stage == final and self.practice is not None:
+                    from eva.operations.aide2_practice import feedback
+                    engine, scope, signal, node_id, key, original = self.practice
+                    proof = receipt.output.get("proof")
+                    evidence = proof.get("evidence") if isinstance(proof, dict) else None
+                    if (isinstance(evidence, dict) and evidence.get("operation_kind") == "read"
+                            and receipt.output.get("durable") is True
+                            and (original is None or same_subject(original, requested))):
+                        feedback(engine, scope, signal, node_id, key, result)
         except Exception as error:
             _LOG.warning("AIDE2 step result unavailable type=%s", type(error).__name__)
         finally:
             self.stage = None
 
 
-def decision_for(turn, receipt, recent=(), *, calls=None, limit=None):
+def decision_for(turn, receipt, recent=(), *, calls=None, limit=None, previous=None):
     """Apply only typed, tested decisions inside the already authorized model turn."""
     try:
         fields = receipt_failures(receipt)
         recheck = revisit(turn, recent) if receipt is None and calls is None else None
-        if not fields and calls is None and not recheck:
+        from eva.application.practice_skill import feature
+        signal = feature(receipt, previous, recheck) if calls is None and not fields else ""
+        if not fields and calls is None and not recheck and not signal:
             return (), None
         active = _active(turn)
         if active is None:
@@ -260,7 +293,17 @@ def decision_for(turn, receipt, recent=(), *, calls=None, limit=None):
             advice.append("Verhoogd risico op onvoltooid werk. Rond de vereiste controle en oplevering eerst af. "
                           "Sla concreet resultaat en open stappen nu op. Stop optioneel verkennen. Laat verplichte "
                           "stappen staan en benut een andere toegestane bron bij een blokkade.")
-        return tuple(advice), DecisionMeasurement(directory, doc) if advice else None
+        practice = None
+        if signal and not advice and directory.parts[-2:] == ("work", "model-providers"):
+            from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
+            from eva.operations.aide2_practice import hint
+            engine = Aide2SelfEvolutionEngine(runtime_root=directory.parent.parent)
+            scope = scope_key(turn.tenant_id, turn.installation_id, turn.principal_id)
+            text, node_id, kind, key = hint(engine, scope, signal)
+            if text:
+                advice.append(text)
+                practice = (engine, scope, kind, node_id, key, receipt.call if receipt else None)
+        return tuple(advice), DecisionMeasurement(directory, doc, practice) if advice else None
     except Exception as error:
         _LOG.warning("AIDE2 decision unavailable type=%s", type(error).__name__)
         return (), None

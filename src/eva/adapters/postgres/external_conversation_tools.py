@@ -668,6 +668,10 @@ class PostgresExternalConversationTools:
                 **receipt_output,
                 **observation_output,
                 "proof": proof,
+                **({"verification_conflict": True} if events[-1].event_type == "STATE_VERIFICATION_CONFLICT" else {}),
+                **({"resumed_read": True} if status == "verified" and len(events) == 3
+                   and events[1].event_type == "TOOL_PREPARED" and isinstance(evidence, dict)
+                   and evidence.get("operation_kind") == "read" else {}),
                 "status": status,
             },
         )

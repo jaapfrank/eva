@@ -214,6 +214,8 @@ class McpGatewayToolSpec:
             raise ValueError(f"MCP gateway {self.operation_kind} requires one identical pinned route")
         properties = self.descriptor.input_schema["properties"]
         required = self.descriptor.input_schema["required"]
+        if not isinstance(properties, dict) or not isinstance(required, list):
+            raise ValueError("MCP gateway input requires named fields")
         if self.contract == "EvaMcpGatewayProvider/v1":
             identity = tuple(
                 McpGatewayArgumentBinding(name, name) for name in properties
@@ -342,7 +344,6 @@ class McpGatewayToolPlanner:
     async def prepare(
         self, turn: ConversationTurn, call: ConversationActionCall
     ) -> ConversationToolPreparation:
-        del turn
         spec = self._specs.get(call.name)
         if spec is None:
             raise ConversationConflict("MCP gateway action is unavailable")
@@ -364,7 +365,7 @@ class McpGatewayToolPlanner:
             and self._verify_on_demand is not None
         ):
             owner = getattr(self._verify_on_demand, "__self__", None)
-            verify_with_cause = getattr(owner, "_verify_on_demand_result", None)
+            verify_with_cause: Callable[[], Awaitable[Any]] | None = getattr(owner, "_verify_on_demand_result", None)
             try:
                 if callable(verify_with_cause) and self._verify_on_demand == getattr(
                     owner, "_verify_on_demand", None
@@ -398,6 +399,11 @@ class McpGatewayToolPlanner:
             "observe_arguments",
             provider_schema=True,
         )
+        if (spec.execute_tool_name == "aide2_zelfontwikkeling_en_herstel"
+                and execute_arguments.get("actie") == "stel_kern_pr_voor"):
+            from eva.operations.aide2_practice import bind_proposal
+            if not bind_proposal(turn, execute_arguments):
+                raise ConversationConflict("a matching failed private skill trial is required")
         expected: dict[str, JsonValue] = {
             item.observed_name: call.arguments[item.argument_name]
             for item in spec.proof_bindings
@@ -459,7 +465,11 @@ class McpGatewayToolAdapter:
     def conversation_tools(
         specs: tuple[McpGatewayToolSpec, ...],
     ) -> tuple[ConversationToolDescriptor, ...]:
-        return tuple(item.descriptor for item in specs)
+        return tuple(
+            replace(item.descriptor, completion_guidance="Provider response only, not independent proof of an effect.")
+            if item.operation_kind == "invoke" and not item.descriptor.completion_guidance else item.descriptor
+            for item in specs
+        )
 
     async def _verify_on_demand_result(
         self,
@@ -1122,7 +1132,7 @@ def _validate_projection_contract(
     if (
         not set(by_provider_name).issubset(provider_properties)
         or not set(provider_required).issubset(by_provider_name)
-        or any(by_provider_name[name] not in eva_required for name in provider_required)
+        or any(not isinstance(name, str) or by_provider_name[name] not in eva_required for name in provider_required)
     ):
         raise RuntimeError("MCP gateway argument projection is incomplete")
 

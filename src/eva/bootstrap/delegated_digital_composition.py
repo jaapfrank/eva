@@ -70,6 +70,7 @@ _EXECUTION_SOURCES = (
     "operations/appliance_mcp_gateway.py", "operations/mcp_plugins/catalog.py",
     "operations/mcp_plugins/atelier_and_missions.py", "operations/mcp_plugins/ops_sandbox_tools.py",
     "application/guest_conversation.py", "application/model_routing.py",
+    "application/practice_skill.py", "operations/aide2_practice.py", "operations/aide2_pr_checks.py",
     "application/outcome_learning.py", "operations/aide2_decisions.py", "operations/aide2_source.py", "operations/aide2_validation.py",
     "adapters/connectors/programming_workspace.py",
     "application/component_improvements.py",
@@ -125,7 +126,7 @@ def _digital_provider(loaded):
 
 
 def execution_sources(settings):
-    sources = list(_EXECUTION_SOURCES)
+    sources: list[str] = list(_EXECUTION_SOURCES)
     for loaded in (() if settings.external_provider is None else settings.external_provider.providers):
         if not _digital_provider(loaded):
             continue
@@ -169,7 +170,7 @@ def digital_tools(bundle):
 
 
 def _configuration_value(value):
-    if is_dataclass(value):
+    if is_dataclass(value) and not isinstance(value, type):
         return _configuration_value(asdict(value))
     if isinstance(value, dict):
         return {key: _configuration_value(item) for key, item in value.items()}
@@ -177,7 +178,7 @@ def _configuration_value(value):
         return [_configuration_value(item) for item in value]
     if isinstance(value, Path):
         return str(value)
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if value is None or isinstance(value, (str, int, bool)):
         return value
     raise ValueError("digital provider settings contain unsupported values")
 
@@ -201,11 +202,12 @@ def build_digital_profile(settings, provider_bundle):
                           "configuration": _configuration_value(loaded.settings)})
     if sum(item["provider"] == "mcp_autonomy" for item in providers) != 1:
         raise ValueError("digital work requires the existing MCP connector provider")
-    fingerprint = canonical_sha256({
+    from eva.contracts.canonical_json import JsonValue
+    composition: dict[str, JsonValue] = {
         "contract": "EvaPrivateDigitalComposition/v1",
         "model": settings.conversation_model,
         "reasoning_effort": settings.conversation_reasoning_effort,
-        "budget": asdict(budget), "providers": providers,
+        "budget": asdict(budget), "providers": [*providers],
         "browser_availability": _configuration_value(configured_browser_client()),
         "component_evaluator": _configuration_value(configured_component_evaluator()),
         "programming_workspace": _configuration_value(configured_programming_workspace()),
@@ -214,7 +216,8 @@ def build_digital_profile(settings, provider_bundle):
         "memory": {"url": settings.hindsight_url, "namespace": settings.hindsight_bank_namespace,
                    "budget": settings.hindsight_recall_budget, "tokens": settings.hindsight_recall_max_tokens,
                    "nodes": settings.hindsight_recall_node_budget},
-    })
+    }
+    fingerprint = canonical_sha256(composition)
     from eva.contracts.delegated_digital_work import CODEX_SESSION
     handoff = (CODEX_SESSION,) if os.environ.get("EVA_CODEX_LOCAL_SESSIONS") == "1" else ()
     historical = DelegatedDigitalProfile(

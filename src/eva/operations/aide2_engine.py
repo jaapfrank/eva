@@ -16,6 +16,7 @@ and `AtomicOverlayInstaller` (`eva.operations.unified_sandbox`) so Eva can:
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -109,6 +110,13 @@ class Aide2SelfEvolutionEngine:
             else Path(os.environ.get("HOME", "/home/jaapfrank")) / ".codex" / "auth.json"
         )
 
+    @contextmanager
+    def state_lock(self):
+        # The core, worker and gateway can update the same tree in different processes.
+        from eva.operations.mcp_plugins.common import private_file_lock
+        with self._LOCK, private_file_lock(self.mp_dir / ".aide2" / "state"):
+            yield
+
     def _load_state_unlocked(self) -> dict[str, Any]:
         default_doc: dict[str, Any] = {
             "contract": "EvaAide2EvolutionState/v1",
@@ -151,9 +159,13 @@ class Aide2SelfEvolutionEngine:
         doc["updated_at"] = _utc_now_iso()
         _atomic_write_json(self.state_file, doc)
 
+    def sync_practice(self, practice: list[dict[str, Any]], *, executor: Any = None) -> None:
+        from eva.operations.aide2_practice import sync
+        sync(self, practice, executor)
+
     def queue_skill_check(self, cid, digest, cases):
         """Keep a failed synthetic example separate from the installed skill."""
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             pending = doc.setdefault("pending_skill_checks", {})
             pending[cid] = {"sha256": digest, "cases": cases, "at": _utc_now_iso()}
@@ -163,11 +175,11 @@ class Aide2SelfEvolutionEngine:
             self._save_state_unlocked(doc)
 
     def pending_skill_checks(self):
-        with self._LOCK:
+        with self.state_lock():
             return self._load_state_unlocked().get("pending_skill_checks", {})
 
     def clear_skill_check(self, cid, digest):
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             pending = doc.get("pending_skill_checks", {})
             if pending.get(cid, {}).get("sha256") == digest:
@@ -176,7 +188,7 @@ class Aide2SelfEvolutionEngine:
 
     def select_tested_skill(self, result, digest):
         """Record the selected version only after the installed file was read back."""
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             tree = doc.get("trees", {}).get(result["tree_id"])
             if not tree:
@@ -191,23 +203,23 @@ class Aide2SelfEvolutionEngine:
 
     def record_skill_check(self, report: Mapping[str, Any]) -> None:
         """Publish aggregate measurements only. Never copy inputs, results or source."""
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             doc["skill_check"] = dict(report)
             self._save_state_unlocked(doc)
 
     def summary(self) -> dict[str, Any]:
         """Compact summary for Eva's 3D Stage, Living Cortex, and MCP status."""
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
-        incidents = [i for i in (doc.get("incidents") or []) if isinstance(i, dict)]
+        incidents = [i for i in (doc.get("incidents") or []) if isinstance(i, dict) and "practice" not in i]
         open_inc = [i for i in incidents if i.get("status") != "resolved"]
         trees = doc["trees"] if isinstance(doc.get("trees"), dict) else {}
         tree_summaries = []
         for tid, t in sorted(trees.items(), key=lambda pair: str(pair[1].get("updated_at", "")) if isinstance(pair[1], dict) else "")[-8:]:
-            if not isinstance(t, dict):
+            if not isinstance(t, dict) or tid.startswith("practice_"):
                 continue
-            nodes = t.get("nodes") if isinstance(t.get("nodes"), list) else []
+            nodes = t["nodes"] if isinstance(t.get("nodes"), list) else []
             tree_summaries.append(
                 {
                     "tree_id": tid,
@@ -248,7 +260,7 @@ class Aide2SelfEvolutionEngine:
             return {"recorded": False}
         fp = hashlib.sha256(f"{source}:{clean_err[:180]}".encode("utf-8")).hexdigest()[:16]
         now_iso = _utc_now_iso()
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             incidents: list[dict[str, Any]] = [
                 dict(x) for x in (doc.get("incidents") or []) if isinstance(x, dict)
@@ -276,7 +288,8 @@ class Aide2SelfEvolutionEngine:
                     "context": {str(k): str(v)[:200] for k, v in list((context or {}).items())[:8]},
                 }
                 incidents.append(entry)
-            doc["incidents"] = incidents[-32:]
+            doc["incidents"] = ([i for i in incidents if "practice" not in i][-32:]
+                                + [i for i in incidents if "practice" in i])
             self._save_state_unlocked(doc)
         return {"recorded": True, "incident": entry}
 
@@ -286,10 +299,10 @@ class Aide2SelfEvolutionEngine:
             return False
         changed = False
         now_iso = _utc_now_iso()
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             for item in doc.get("incidents") or []:
-                if not isinstance(item, dict) or item.get("status") == "resolved":
+                if not isinstance(item, dict) or "practice" in item or item.get("status") == "resolved":
                     continue
                 if (
                     str(item.get("incident_id") or "").lower() == needle
@@ -518,7 +531,7 @@ class Aide2SelfEvolutionEngine:
 
         if repaired_actions:
             now_iso = _utc_now_iso()
-            with self._LOCK:
+            with self.state_lock():
                 doc = self._load_state_unlocked()
                 heals = [dict(h) for h in (doc.get("self_heal_actions") or []) if isinstance(h, dict)]
                 for act in repaired_actions:
@@ -699,7 +712,7 @@ class Aide2SelfEvolutionEngine:
         now_iso = _utc_now_iso()
         bounded_score = round(max(0.0, min(1.0, float(score))), 4)
 
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             trees = doc.setdefault("trees", {})
             tree = trees.get(clean_tid)
@@ -923,7 +936,7 @@ class Aide2SelfEvolutionEngine:
                 "message_nl": f"Post-install verificatie faalde; automatisch teruggedraaid: {receipt.failure_reason}",
             }
 
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             updates = [dict(u) for u in (doc.get("installed_updates") or []) if isinstance(u, dict)]
             updates.append(
@@ -963,7 +976,7 @@ class Aide2SelfEvolutionEngine:
 
     def rollback_self_update(self, update_id: str = "") -> dict[str, Any]:
         """Restore the exact pre-update files from `aide2-backups/<update_id>`."""
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             updates = [dict(u) for u in (doc.get("installed_updates") or []) if isinstance(u, dict)]
             active = [u for u in updates if not u.get("rolled_back")]
@@ -999,7 +1012,7 @@ class Aide2SelfEvolutionEngine:
                     dest.write_bytes(bak_f.read_bytes())
             restored_files.append(norm)
 
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             for u in doc.get("installed_updates") or []:
                 if isinstance(u, dict) and u.get("update_id") == uid:

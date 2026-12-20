@@ -1058,7 +1058,7 @@ class DelegatedDigitalRunner:
                                         remaining_wall_seconds=max(0, int((deadline - self.clock()).total_seconds())),
                                         observed_at=self.clock()))
             from eva.operations.aide2_decisions import decision_for
-            actions.outcome_advisor = None if native_guard is not None else lambda turn, receipt, recent: decision_for(
+            actions.outcome_advisor = None if native_guard is not None else lambda turn, receipt, recent, *, previous=None: decision_for(
                 turn, receipt, calls=actions.calls, limit=spec.grant.maximum_tool_calls)
             conversation = LivingConversation(task_memory, task_model, self.identity, actions)
 

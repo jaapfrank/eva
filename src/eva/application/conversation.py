@@ -1470,7 +1470,8 @@ class LivingConversation:
             guidance = review.instructions(completed, receipts)
             available_names = review.authorized(available_names)
             from eva.application.model_routing import contact_eligible
-            advice, measurement = (self._outcome_advisor(turn, completed, recent_messages)
+            advice, measurement = (self._outcome_advisor(turn, completed, recent_messages,
+                                                       previous=receipts[-2] if len(receipts) > 1 else None)
                                    if self._outcome_advisor and (completed is not None or recent_messages) else ((), None))
             advice = (*advice, *guidance)
             baseline_contact = contact_eligible(contact_model, self._actions, turn, completed, prior_actions, receipts)
@@ -1534,7 +1535,9 @@ class LivingConversation:
                         **history,
                     )
                 if measurement is not None:
-                    measurement.advised(changed=baseline_contact and model is not contact_model)
+                    measurement.advised(changed=not guidance and baseline_contact and model is not contact_model,
+                                        elapsed_ms=round((monotonic() - model_started_at) * 1000),
+                                        usage=generated.usage)
                 _INITIAL_MEMORY_TIMING_LOG.info("conversation_model_phase_timing %s", json.dumps({
                     "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
                     "phase_index": len(timings), "receipt_count": len(receipts),
