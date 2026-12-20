@@ -153,7 +153,7 @@ window.monitorReply = (maxWaitMs=9000) => {
 if __name__ == '__main__':
     with sync_playwright() as pw:
         with pw.chromium.launch(executable_path=os.environ.get('EVA_FIXTURE_CHROMIUM'), args=['--no-sandbox','--disable-dev-shm-usage','--audio-buffer-size=480','--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required']) as b:
-            from wall_local_wake_fixture import verify_display_wake
+            verify_display_wake = runpy.run_path(str(Path(__file__).with_name("wall_local_wake_fixture.py")))["verify_display_wake"]
             wake_pcm = os.environ.get("EVA_FIXTURE_WAKE_PCM") or repo / "native/eva-wake-wall/synthetic-hey-eva.pcm"
             verify_display_wake(b, Path(wake_pcm), clip_bytes, injection)
             def local(route):

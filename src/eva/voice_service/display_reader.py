@@ -12,6 +12,7 @@ import wave
 from array import array
 from collections import deque
 from importlib import import_module
+from typing import Any
 
 # These native libraries live only in the isolated renderer environment.
 try:
@@ -140,7 +141,7 @@ async def verified(channel, messages, text, matched=None):
     turn = None
     requested = False
     while True:
-        event = ({"type": "session.started"} if matched is not None and not requested
+        event: dict[str, Any] = ({"type": "session.started"} if matched is not None and not requested
                  else json.loads(await messages.get()))
         kind = event["type"]
         if kind == "session.started" and not requested:
