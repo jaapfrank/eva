@@ -29,10 +29,16 @@ function makePicker(render, save, onError) {
   };
 }
 
-// Keep only a temporary view preference. Events and guest state always come
-// from the newest board snapshot. Never replace those with a settings response.
 const renderedCards = new Map();
 function applyPresentation(card, item, board) {
+  function refresh() { styleCard(card, item, board); }
+  refresh();
+  if (item.presentation && typeof MutationObserver !== 'undefined') {
+    new MutationObserver(refresh).observe(card, {childList:true, subtree:true});
+  }
+}
+
+function styleCard(card, item, board) {
   const counts = [];
   for (const [selector, style] of Object.entries(item.presentation || {})) {
     try {
@@ -60,6 +66,8 @@ function applyPresentation(card, item, board) {
   });
 }
 
+// Keep only a temporary view preference. Events and guest state always come
+// from the newest board snapshot. Never replace those with a settings response.
 function calendarViews() {
   let local = null;
   let revision = 0;

@@ -53,5 +53,9 @@ def test_counts_only_current_revision_and_only_after_device_receipt(tmp_path):
     assert not report(service, {**event, "counts": ["text"]})["ok"]
     assert report(service, event)["ok"] and not read()["alle_selectoren_geraakt"]
     assert report(service, {**event, "counts": [1]})["ok"] and read()["alle_selectoren_geraakt"]
-    store.handle_mcp_tool(edit)
+    store.handle_mcp_tool({"actie": "beheer_widget", "widget": "calendar", "zichtbaar": "nee"})
+    assert not read()["ontvangen"]
+    undo = store.handle_mcp_tool({**edit, "zichtbaar": "ja", "stijl_json": "{}"})
     assert not report(service, event)["ok"] and not read()["ontvangen"]
+    assert report(service, {**event, "revision": undo["widget"]["presentation_id"], "counts": []})["ok"]
+    assert read()["gewist"] and not read()["alle_selectoren_geraakt"]

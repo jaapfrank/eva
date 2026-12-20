@@ -22,7 +22,7 @@ _GUIDE = (
     "Lees eerst de structuur via lees_eigen_broncode, zoek:renderWidget. "
     "Geef een JSON-object van CSS-selector naar stijlobject, alleen tags, klassen, "
     "spatie, >, :not() en :has(). Controleer de opgeslagen presentatie via overzicht. "
-    "Een leeg veld behoudt de opmaak, {} wist haar. Lees schermcontrole per widget na verversen. "
+    "Een leeg veld behoudt de opmaak, {} wist haar. Lees schermcontrole na verversen: laatste treffers in de kaart, geen zichtbaarheidsgarantie. "
     "Geen ontvangst is onbevestigd. 0 treffers of -1 (ongeldige selector): controleer de bron en herstel zelf."
 )
 _TOKEN = re.compile(r"[a-z][a-z0-9-]*|\.[a-zA-Z_][\w-]*")
@@ -83,13 +83,15 @@ def receipts(config: Path, widgets: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         key = card["type"]
         result[key] = {"ontvangen": False}
+        if not card.get("enabled"):
+            continue
         try:
             event = json.loads(receipt_path(config, key).read_bytes())
             if event["revision"] != card["presentation_id"]:
                 continue
             hits = event["treffers"]
             result[key] = {"ontvangen": True, "treffers": hits, "tijd": event["tijd"],
-                           "alle_selectoren_geraakt": all(n > 0 for n in hits)}
+                           "gewist": not hits, "alle_selectoren_geraakt": bool(hits) and all(n > 0 for n in hits)}
         except (KeyError, OSError, TypeError, ValueError):
             pass
     return result
