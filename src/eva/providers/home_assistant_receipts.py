@@ -13,6 +13,9 @@ import re
 from eva.contracts.canonical_json import canonical_json_bytes
 
 
+STATE_PREFIX = "/api/states/"
+STATE_RESOURCE = re.compile(re.escape(STATE_PREFIX) + r"[a-z_]+\.[a-z0-9_]{1,140}")
+BINARY_SERVICE = re.compile(r"/api/services/([a-z_]+)/(turn_on|turn_off)")
 OBSERVATION_ACTION_NAMES = frozenset({"home_assistant_request", "read_home_assistant_inventory"})
 
 
@@ -204,7 +207,7 @@ def state_read_arguments(target: str):
     """Build the exact inverse of a state read, without resolving names or sending a request."""
     if not re.fullmatch(r"(light|switch|climate)\.[a-z0-9_]{1,140}", target):
         raise ValueError("Invalid inventory state target")
-    return {"transport": "rest", "method": "GET", "path": "/api/states/" + target,
+    return {"transport": "rest", "method": "GET", "path": STATE_PREFIX + target,
             "target_query": "", "body_json": "", "response_pointer": "/state", "offset": 0, "limit": 1}
 
 
@@ -213,7 +216,7 @@ def state_read_target(arguments) -> str | None:
     if arguments.get("transport") != "rest" or arguments.get("method") != "GET":
         return None
     path = arguments.get("path")
-    match = re.fullmatch(r"/api/states/([a-z][a-z0-9_]*\.[a-zA-Z0-9_]+)", path) if isinstance(path, str) else None
+    match = re.fullmatch(re.escape(STATE_PREFIX) + r"([a-z][a-z0-9_]*\.[a-zA-Z0-9_]+)", path) if isinstance(path, str) else None
     return match.group(1) if match else None
 
 

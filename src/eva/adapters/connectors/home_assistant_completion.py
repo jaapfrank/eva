@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import unquote, urlsplit
 
 from eva.contracts.canonical_json import _reject_constant, _unique_object
+from eva.providers.home_assistant_receipts import BINARY_SERVICE, STATE_PREFIX, STATE_RESOURCE
 
 
 def _automation_config_target(arguments):
@@ -127,19 +128,19 @@ def _rest_readbacks(receipt, expected):
             seen = set()
             for row in inventory.get("items", ()):
                 if isinstance(row, dict) and isinstance(row.get("entity_id"), str):
-                    path = "/api/states/" + row["entity_id"]
+                    path = STATE_PREFIX + row["entity_id"]
                     yield path, row if path not in seen else None
                     seen.add(path)
     elif receipt.call.name == "read_home_assistant_state":
         row = output.get("state")
         if (isinstance(row, dict) and row.get("source") == "home_assistant_state"
                 and isinstance(args.get("target"), str) and row.get("entity_id") == args["target"]):
-            yield "/api/states/" + args["target"], row
+            yield STATE_PREFIX + args["target"], row
 
 
 def _service_targets(path, raw):
     """Check contradictions for explicit on/off targets only. Do not infer area or device effects."""
-    match = re.fullmatch(r"/api/services/([a-z_]+)/(turn_on|turn_off)", path)
+    match = BINARY_SERVICE.fullmatch(path)
     if not match:
         return
     body = _ha_json(raw or "{}")
@@ -147,7 +148,7 @@ def _service_targets(path, raw):
     for target in ids if isinstance(ids, list) else [ids]:
         if (isinstance(target, str) and re.fullmatch(r"(light|switch|input_boolean|automation|fan|media_player)\.[a-z0-9_]+", target)
                 and match[1] in (target.partition(".")[0], "homeassistant")):
-            yield "/api/states/" + target, match[2]
+            yield STATE_PREFIX + target, match[2]
 
 
 def _checked(path, wanted, actual) -> bool | None:
@@ -160,7 +161,7 @@ def _checked(path, wanted, actual) -> bool | None:
                                    or not _matches({"entity_id": entity}, actual, wanted, {})):
             return False
         return True if actual is not None else None  # Only the state, never additional parameters.
-    if not isinstance(actual, dict) or (not path.startswith("/api/states/") and actual.get("id", entity) != entity):
+    if not isinstance(actual, dict) or (not path.startswith(STATE_PREFIX) and actual.get("id", entity) != entity):
         return False
     if not wanted:
         return None  # Legacy empty configuration: require a full read, without claiming values.
@@ -199,7 +200,7 @@ def rest_change_verified(receipts) -> bool | None:
             failed.discard(key)
             target = _automation_config_target(args)
             resource = unquote(urlsplit(path).path)
-            if not target and not resource.startswith("/api/states/"):
+            if not target and not resource.startswith(STATE_PREFIX):
                 unsupported |= exact_readback_path(args) is None
                 if method == "POST":
                     for entity, service in _service_targets(resource, body):
@@ -220,8 +221,8 @@ def rest_change_verified(receipts) -> bool | None:
                 return False
             if method == "PATCH" and isinstance(expected.get(target), dict):
                 values = _patch(expected[target], values) if values else expected[target]
-            if target.startswith("/api/states/"):
-                entity = target.removeprefix("/api/states/")
+            if target.startswith(STATE_PREFIX):
+                entity = target.removeprefix(STATE_PREFIX)
                 if (not entity or "/" in entity or values.get("entity_id", entity) != entity
                         or not isinstance(values.get("state"), str)
                         or values["state"].strip().casefold() in {"", "unknown", "unavailable"}):
@@ -248,7 +249,7 @@ def exact_readback_path(args) -> str | None:
             return None
         if re.fullmatch(r"/api/config/automation/config/[A-Za-z0-9_-]{1,140}", path):
             return path
-        if re.fullmatch(r"/api/states/[a-z_]+\.[a-z0-9_]{1,140}", path):
+        if STATE_RESOURCE.fullmatch(path):
             return path if isinstance(body.get("state"), str) else None
         if method == "POST" and set(body) == {"entity_id"} and isinstance(body["entity_id"], str):
             return next((target for target, _ in _service_targets(path, args["body_json"])), None)

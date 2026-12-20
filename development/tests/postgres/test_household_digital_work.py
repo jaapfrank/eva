@@ -717,7 +717,7 @@ def test_household_repairs_local_json_without_repeating_successful_write(databas
         def __exit__(self, *args): pass
         @contextmanager
         def stream(self, method, url, **kwargs):
-            transports.append((method, url, kwargs["json"]))
+            transports.append((method, url, kwargs.get("json")))
             yield Response()
     monkeypatch.setattr("eva.adapters.connectors.home_assistant_api.httpx.Client", Client)
     api = HomeAssistantApiTool(base_url="http://ha.invalid", token="fixture")
