@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 20 december · #340, #342, #344 en #73. Controleer bij een correctie de oorspronkelijke opdracht, de nieuwe bronwaarde en de juiste persoon. Meet ook directe stappen en modelrondes apart. Bewaak eenmalige bezorging en hergebruik bij #367 en #365. Vergelijk stappen en duur alleen bij gelijkwaardige uitkomsten. #353 en #72. Controleer op het scherm de eerste korte correctie na een antwoord, herkenning per spreker en eenmalige weergave na onderbreking. Meet vanaf het laatste gebruikersgeluid tot de eerste hoorbare lettergreep. #100 en #131 hebben nog een herstart- en updateproef op het apparaat nodig.
+Volgende stap: 20 december · #340, #342, #344 en #73. In de proef zijn directe stappen apart gemeten en wijzigingen aan hetzelfde doel teruggelezen. Controleer bij dagelijks gebruik de oorspronkelijke opdracht, de juiste persoon en de nieuwe bronwaarde. Bewaak eenmalige bezorging en hergebruik bij #367 en #365. Vergelijk stappen en duur alleen bij gelijkwaardige uitkomsten. #353 en #72. Controleer op het scherm de eerste korte correctie na een antwoord, herkenning per spreker en eenmalige weergave na onderbreking. Meet vanaf het laatste gebruikersgeluid tot de eerste hoorbare lettergreep. #100 en #131 hebben nog een herstart- en updateproef op het apparaat nodig.
 
 ## Voortgang
 
