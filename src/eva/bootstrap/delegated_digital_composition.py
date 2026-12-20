@@ -97,7 +97,7 @@ _EXECUTION_SOURCES = (
     "application/skill_sources.py", "operations/mcp_plugins/skill_runner.py",
     "operations/mcp_plugins/vault_public.py", "operations/mcp_plugins/vault_services.py",
     "operations/mcp_plugins/skill_evaluation.py", "operations/mcp_plugins/skill_contract.py",
-    "operations/mcp_plugins/discovery.py", "operations/mcp_plugins/skill_hints.py",
+    "operations/mcp_plugins/discovery.py", "operations/mcp_plugins/skill_hints.py", "operations/mcp_plugins/skill_library.py",
     "operations/mcp_plugins/common.py", "data_paths.py", "application/voice_context.py",
     "adapters/postgres/conversation_actions.py",
     "providers/procedure_reference_actions.py",

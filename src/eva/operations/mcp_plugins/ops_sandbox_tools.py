@@ -43,8 +43,13 @@ class OpsSandboxMixin:
     list_knowledge_bank_items: Any
 
     def discover_tools_catalog(self, query: str = "") -> dict[str, Any]:
-        matched = search_tools(query or "")
-        return {"ok": True, "query": query, "count": len(matched), "tools": matched}
+        text = (query or "").strip()
+        matched = [] if text.lower().startswith("skill:") else search_tools(text)
+        result = {"ok": True, "query": query, "count": len(matched), "tools": matched}
+        if text and not any(tool["name"] == text.lower() for tool in matched):
+            from eva.operations.mcp_plugins.skill_library import skill_matches
+            result.update(skill_matches(self.mp_dir, text))
+        return result
 
     def handle_aide2_tool(self, args: Mapping[str, Any], *, autonomous: bool = False) -> dict[str, Any]:
         actie = str(args.get("actie") or "status_en_diagnose").strip().lower()

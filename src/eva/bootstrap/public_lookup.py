@@ -25,6 +25,8 @@ PUBLIC_LOOKUP = ConversationToolDescriptor(
         "conversation date, write dates with the month name (e.g. '15 november 2026', never "
         "YYYY-MM-DD), and express times of day in words (e.g. 'nieuwste stand', never HH:MM "
         "clock times like 15:36 or first-person words like mijn/ons/onze). "
+        "For general news, use a short Dutch question and Dutch editorial coverage by default, "
+        "including international developments relevant to the Netherlands. Preserve explicit location or topic. "
         "Set answer_directly=true when this lookup answers the entire request on its own; "
         "set answer_directly=false when you also need a follow-up step in the same turn "
         "(such as showing a holographic card or casting to Chromecast via manage_holostage)."),
@@ -97,6 +99,15 @@ class JournaledLookup:
 
     def research_current_options(self, **kwargs):
         self.authorize(self.turn)
+        question = kwargs.get("question", "")
+        if kwargs.get("research_mode") == "topic" and question:
+            from eva.bootstrap.news_digest import news_digest
+
+            artifact = news_digest(question, kwargs["title"], kwargs["researched_at"])
+            self.authorize(self.turn)
+            if artifact is not None:
+                # The native tool persists the source receipt. No model was called.
+                return artifact
         request_id = self.journal.begin_model_request(self.turn)
         started, outcome = monotonic(), "failed"
         try:
