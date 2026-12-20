@@ -39,6 +39,7 @@ class Client:
                 "stdout":r.stdout.decode(),"stderr":r.stderr.decode()}}
 
 class Actions:
+    calls = dispatches = 0
     def __init__(self): self.saved, self.effects, self.receipts = {}, [], []
     def pending_step(self, turn, *, step_index):
         r=self.saved.get(step_index)
@@ -238,7 +239,10 @@ def test_worker_switches_to_a_direct_tool_in_the_original_run(tmp_path, monkeypa
 def test_program_binding_cannot_drift(fixture,mutation):
     f=fixture;c=call(PROGRAM);f.build().execute(f.source,c,step_index=2)
     args=dict(c.arguments)
-    if mutation in args:args[mutation]+=" "
+    if mutation in args:
+        value = args[mutation]
+        assert isinstance(value, str)
+        args[mutation] = value + " "
     changed=ConversationActionCall("changed" if mutation=="call_id" else c.call_id,c.name,args)
     with pytest.raises(ConversationConflict,match="replay differs"):
         f.build().execute(f.source,changed,step_index=2)
@@ -309,7 +313,7 @@ def test_oversize_local_history_is_actionable_not_an_ambiguous_task_failure(fixt
         r=ConversationActionReceipt(r.call,{"status":"verified","value":"x"*33000})
         from eva.adapters.postgres.connector_results import ConnectorResults, _encoded, retained_action_body
         body=retained_action_body(r);raw=_encoded(body)
-        capture=object.__new__(ConnectorResults);capture._bytes=lambda _: (raw,hashlib.sha256(raw).hexdigest())
+        capture=object.__new__(ConnectorResults);capture._bytes=lambda identifier: (raw,hashlib.sha256(raw).hexdigest())
         manifest=capture._manifest("a"*64,body);manifest.update(preview="",preview_omitted=True)
         projection={"contract":"EvaRetainedActionBodyModelView/v1", "source":{
             "thread_id":"original","call_id":r.call.call_id,"step_index":kwargs["step_index"],
@@ -350,3 +354,89 @@ def test_expected_local_failure_is_retained_context_not_task_success_or_retry(fi
     assert len(f.actions.effects)==1 and f.client.rounds==2
     later=ConversationActionReceipt(ConversationActionCall("later","service",{}),{"status":"verified"})
     assert completed_tool_evidence([*f.actions.receipts,r,later]) is True
+
+
+@pytest.mark.usefixtures("controlled_persistence")
+@pytest.mark.parametrize("remaining", [0, 1, 2, 3])
+def test_program_dispatch_limit_closes_before_another_admission(tmp_path, monkeypatch, remaining):
+    import asyncio
+    import eva.bootstrap.delegated_digital_runner as runner_module
+    from eva.application.background_execution import authorize_background_dispatch
+    from eva.application.conversation import ConversationModelResult, ConversationModelUsage
+    from tests.application.test_delegated_digital_runner import Tools, fixture as worker_fixture
+
+    original = Tools.action_names
+    monkeypatch.setattr(Tools, "action_names", (*original, NAME))
+    _, spec, _, tools, _, runner, _ = worker_fixture()
+    tools.action_names = original
+    tools.release.set()
+    local, timeline = Client(tmp_path), Timeline()
+    monkeypatch.setattr(runner_module, "ToolProgramActions", lambda *a, **kw:
+                        ToolProgramActions(*a, **kw, client=local, timeline=timeline))
+
+    class Model:
+        def generate(self, turn, *args, **kwargs):
+            # Previous host work consumed dispatches independently of model steps.
+            for _ in range(spec.grant.maximum_tool_calls - remaining):
+                authorize_background_dispatch(turn)
+            step = call("eva_tools.call('use_connector_tool', tool_id='first')\n"
+                        "eva_tools.call('use_connector_tool', tool_id='second')")
+            return ConversationModelResult(None, "controlled", step,
+                usage=ConversationModelUsage.measured(tool_calls=1, input_tokens=20, output_tokens=10))
+
+    monkeypatch.setattr(runner, "model", Model())
+    outcome = asyncio.run(runner.run(spec, call_id="call:limit"))
+    assert outcome.status == "budget_exceeded" and outcome.result is None, outcome
+    assert outcome.failure_report and "niet gestart" in outcome.failure_report
+    from eva.application.work_failure_notice import checked_explanation
+    work = SimpleNamespace(state="failed", error_code=outcome.status, error_fingerprint=outcome.error_fingerprint,
+                           failure_report=outcome.failure_report)
+    assert checked_explanation(work) == outcome.failure_report
+    work.failure_report += " Unverified text."
+    assert checked_explanation(work) is None
+    if not remaining:
+        assert not tools.calls and not timeline.rows
+        return
+    rows, = timeline.rows.values()
+    expected = int(remaining >= 2)
+    assert len(tools.calls) == expected
+    assert sum(row.event_type == "PROGRAM_SUBCALL_REQUESTED" for row in rows) == expected
+    assert rows[-1].event_type == "PROGRAM_COMPLETED"
+    result = rows[-1].payload["data"]["output"]["program_result"]
+    assert result["error"]["code"] == "step_limit"
+    assert result["subcalls"] == len(result["receipt_manifest"]) == expected
+    assert not result["semantic_success_verified"]
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_local_page_cannot_supply_missing_external_proof(found):
+    from eva.adapters.connectors.delegated_completion import completed_tool_evidence, interrupted_program_notice
+    from eva.adapters.postgres.connector_results import READER_PREFIX
+
+    page = ConversationActionReceipt(ConversationActionCall("page", "use_connector_tool",
+        {"tool_id": READER_PREFIX + "a"*64 + ":" + "b"*64}),
+        {"status": "verified", "source": "stored_connector_result", "external_state_verified": False,
+         "result": {"found": found, "external_state_verified": False}})
+    verified = ConversationActionReceipt(ConversationActionCall("read", "use_connector_tool", {}),
+                                         {"status": "verified", "result": "read back"})
+    interrupted = ConversationActionReceipt(call(PROGRAM), {"status": "verified", "program_result": {
+        "contract": "EvaTaskToolProgram/v1", "state": "execution_failed", "subcalls": 0,
+        "error": {"code": "step_limit"}, "receipt_manifest": []}})
+    assert not completed_tool_evidence([page])
+    assert completed_tool_evidence([verified, page])
+    assert not completed_tool_evidence([interrupted, page])
+    assert interrupted_program_notice([interrupted, verified]) is None
+
+
+@pytest.mark.parametrize("calls,dispatches,capacity", [(0, 0, 15), (24, 24, 3), (29, 0, 1), (12, 30, 0)])
+def test_program_capacity_reserves_final_local_round(calls, dispatches, capacity, monkeypatch):
+    from eva.bootstrap.delegated_digital_runner import _remaining_budget_context
+    from eva.application.conversation import ConversationModelUsage
+    from tests.application.test_delegated_digital_runner import Tools, fixture as worker_fixture, _budget_snapshot
+
+    monkeypatch.setattr(Tools, "action_names", (*Tools.action_names, NAME))
+    _, spec, *_ = worker_fixture()
+    actual = ConversationModelUsage.measured(tool_calls=1, input_tokens=20, output_tokens=10)
+    grant = spec.grant.model_copy(update={"maximum_tool_calls": 31})
+    context = _remaining_budget_context(grant, actual, calls=calls, dispatches=dispatches)
+    assert _budget_snapshot((context,))["remaining"]["program_external_calls"] == capacity

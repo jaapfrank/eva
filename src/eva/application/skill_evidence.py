@@ -182,6 +182,85 @@ def skill_gap(receipts) -> SkillGap | None:
     return min(gaps, key=lambda gap: gap.retry_safe, default=None)
 
 
+def _durable_build(receipt):
+    request = _request(receipt.call)
+    if (not request or request[0] != _BUILD or receipt.output.get("durable") is not True
+            or receipt.output.get("verification_conflict") or set(request[1]) != {
+                "action", "capability_id", "title", "description", "service_id", "python_code", "params_json"}):
+        return None
+    result = _trusted_result(receipt, request[2], request[3])
+    return (request[1], result) if result else None
+
+
+def _isolated_build(receipts):
+    """The foreground exception must never mask another unresolved operation."""
+    from eva.application.tool_discovery import discovery_only
+
+    if not receipts or (len(receipts) > 1 and not discovery_only(receipts[:-1])):
+        return None
+    build = _durable_build(receipts[-1])
+    if not build:
+        return None
+    args, result = build
+    if (result.get("ok") is not False or args.get("service_id") != ""
+            or args.get("action") not in ("create_or_update", "run")):
+        return None
+    return build
+
+
+def rejected_skill_input(receipts) -> bool:
+    build = _isolated_build(receipts)
+    if not build:
+        return False
+    args, result = build
+    raw = args.get("params_json")
+    return (result.get("status") == "invalid_input" and set(result) <= {"ok", "status", "message_nl"}
+            and isinstance(raw, str) and bool(raw) and not isinstance(_json(raw), dict))
+
+
+def storage_inspection(receipts, call=None) -> bool:
+    """Only one adjacent local read after the host's post-write readback failed."""
+    from eva.operations.mcp_plugins.common import CAPABILITY_ID_RE
+
+    build = _isolated_build(receipts)
+    if not build:
+        return False
+    args, result = build
+    cid = args.get("capability_id")
+    if (args.get("action") != "create_or_update" or result.get("status") != "readback_failed"
+            or result.get("installed") is not False or result.get("promoted") is not False
+            or set(result) - {"ok", "status", "installed", "promoted", "capability_id", "message_nl"}
+            or not isinstance(cid, str) or not CAPABILITY_ID_RE.fullmatch(cid)
+            or result.get("capability_id") != cid or _identity(args, _BUILD) != cid
+            or not _checks(_BUILD, args) or not _pure_code(args.get("python_code"))):
+        return False
+    if call is None:
+        return True
+    previous = receipts[-1].call
+    request = _request(call)
+    return bool(request and request[0] == _BUILD and call.name == previous.name
+                and all(call.call_id != item.call.call_id for item in receipts)
+                and call.arguments.get("tool_id") == previous.arguments.get("tool_id")
+                and request[1] == {"action": "inspect", "capability_id": cid, "service_id": "",
+                                   "python_code": "", "title": "", "description": "", "params_json": "{}"})
+
+
+def storage_confirmed(receipts) -> bool:
+    """Reading back matching code proves storage only. Leave skill_gap open."""
+    if len(receipts) < 2 or not storage_inspection(receipts[:-1], receipts[-1].call):
+        return False
+    read = _durable_build(receipts[-1])
+    previous = _request(receipts[-2].call)
+    if not read or not previous:
+        return False
+    result, args = read[1], previous[1]
+    return (result.get("ok") is True
+            and set(result) <= {"ok", "capability_id", "service_id", "python_code",
+                                "title", "description", "updated_at"}
+            and result.get("capability_id") == args["capability_id"]
+            and result.get("service_id") == "" and result.get("python_code") == args["python_code"])
+
+
 def _duplicate_attempt(receipts, request):
     name, args, connector, _ = request
     field = "params_json" if name == _BUILD else "test_cases_of_pytest"

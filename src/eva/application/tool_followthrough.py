@@ -212,6 +212,7 @@ class ToolReview:
     rejected_at: int = 0
     empty_lookup: bool = False
     reconsider_lookup: bool = False
+    storage_notice: str = ""
 
     @classmethod
     def for_turn(cls, turn, *, private):
@@ -268,6 +269,10 @@ class ToolReview:
         waiting = self.gap and self.gap.reason == "public_current_required"
         allowed = skill_followup_allowed(receipts, call, recovering=bool(
             self.reconsidered and self.gap and not waiting))
+        if (not allowed and self.enabled and not self.explain and not self.pending_calculation
+                and self.gap and self.gap.reason == "uncertain_effect"):
+            from eva.application.skill_evidence import storage_inspection
+            return storage_inspection(receipts, call)
         if not allowed and target and (not self.gap or self.gap.reason == "public_schema_changed"):
             self.pending_calculation = target
             self.rejected_at = len(receipts)
@@ -280,7 +285,9 @@ class ToolReview:
         return True
 
     def unconfirmed(self, draft):
-        if self.pending_calculation or self.gap and self.gap.reason.startswith("public_"):
+        if self.storage_notice:
+            text = self.storage_notice
+        elif self.pending_calculation or self.gap and self.gap.reason.startswith("public_"):
             text = "Ik heb nog geen betrouwbare actuele waarde voor deze berekening."
         elif self.gap is not None and self.gap.retry_safe:
             text = ("De berekening heeft de controle voor je opdracht nog niet doorstaan. "
@@ -292,6 +299,7 @@ class ToolReview:
 
     def instructions(self, completed, receipts) -> tuple[str, ...]:
         self.gap = None
+        self.storage_notice = ""
         self.empty_lookup = False
         self.read_context = bool(self.enabled and not self.explain and completed is not None
                                  and _only_reads(completed, receipts))
@@ -313,6 +321,19 @@ class ToolReview:
                         "Een inventaris, uitleg of bezwaar is geen toestemming om iets uit te voeren.",)
             if self.gap is not None:
                 self.listing = False
+                if self.gap.reason == "uncertain_effect" and not self.pending_calculation:
+                    from eva.application.skill_evidence import rejected_skill_input, storage_confirmed, storage_inspection
+                    if storage_confirmed(receipts):
+                        self.storage_notice = ("Ik heb de voorgestelde code teruggelezen. Voor je invoer "
+                                               "heb ik nog geen gecontroleerde uitkomst.")
+                    elif rejected_skill_input(receipts):
+                        self.storage_notice = "De berekening is niet gestart. Ik had de invoer verkeerd opgemaakt."
+                    elif storage_inspection(receipts):
+                        return ("Controleer alleen de lokale opslag via dezelfde tool en dezelfde capability_id. "
+                                "Gebruik action=inspect, params_json='{}' en lege strings voor alle overige "
+                                "velden. Herhaal de uitvoering niet. Opslag bewijst geen uitkomst.",)
+                    if self.storage_notice:
+                        return (self.storage_notice + " Geef alleen deze stand van zaken.",)
                 return (recovery_guidance(self.gap.reason),)
         self.listing = bool(self.enabled and receipts and completed is receipts[-1]
                             and discovery_only(receipts))
@@ -376,7 +397,7 @@ class ToolReview:
             self.reconsider_lookup = True
             return None
         if self.gap is not None:
-            if _QUESTION.fullmatch(text) and INVENTORY_MARKER not in text:
+            if not self.storage_notice and _QUESTION.fullmatch(text) and INVENTORY_MARKER not in text:
                 return draft
             if (self.gap.retry_safe and not self.reconsidered and not published
                     and {"build_and_run_capability", "use_connector_tool", "use_vault_service"}.intersection(available)):

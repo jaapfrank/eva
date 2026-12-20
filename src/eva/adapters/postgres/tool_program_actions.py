@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from typing import Any
 
 from eva.adapters.connectors.procedure_execution import configured_procedure_executor, encoded_input
 from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, external_timeline_scope
@@ -33,6 +34,7 @@ def program_descriptors():
         "Dezelfde aangeboden tools, actuele bevoegdheden en stopregels gelden per subcall. "
         "Inspecteer benodigde schema's eerst via de gewone ontdektools. "
         "Tussenresultaten blijven buiten de modelcontext; print alleen je relevante einduitkomst. "
+        "remaining.program_external_calls houdt rekening met de laatste lokale ronde. Kies bij te weinig ruimte een directe tool. "
         "De netwerkloze Pythoncode herloopt zuivere berekeningen na iedere subcall, "
         "met exacte opgeslagen antwoorden; maak de toolvolgorde deterministisch. "
         "Geen lokale blijvende bijwerkingen of klok/toeval voor beslissende callargumenten. "
@@ -71,7 +73,8 @@ class ToolProgramActions:
             raise ConversationConflict("program step differs")
         return "tool-program:" + canonical_sha256({**self.identity, "step": step})
 
-    def _substep(self, step, index):
+    @staticmethod
+    def _substep(step, index):
         # Ordinary model steps are bounded by the task request allowance.
         # This disjoint host-owned range also separates programs at different steps.
         if type(index) is not int or not 0 <= index < 1024:
@@ -102,8 +105,10 @@ class ToolProgramActions:
         return ()
 
     def _append(self, thread, event, data, *, terminal=False):
+        if self.timeline is None:
+            raise ConversationConflict("program journal unavailable")
         events = self.timeline.events(thread)
-        values = dict(thread_id=thread, checkpoint_id=thread + ":" + str(len(events) + 1),
+        values: dict[str, Any] = dict(thread_id=thread, checkpoint_id=thread + ":" + str(len(events) + 1),
             occurred_at=self.clock(), event_type=event, data=data,
             phase="tool_program", status="completed" if terminal else "active")
         if events:
@@ -161,19 +166,47 @@ class ToolProgramActions:
 
     def pending(self, turn, *, step_index=0):
         self.authorize(turn)
-        if self.client is None:
+        if self.client is None or self.timeline is None:
             return None
         events = self.timeline.events(self._thread(step_index))
         if not events or events[-1].event_type != "PROGRAM_COMPLETED":
             return None
         self._history(turn, events, step_index)
-        return ConversationActionReceipt(self._call(events[0].payload["data"]),
-                                          events[-1].payload["data"]["output"])
+        data = events[-1].payload["data"]
+        output = data.get("output") if isinstance(data, dict) else None
+        if not isinstance(output, dict):
+            raise ConversationConflict("program retained output differs")
+        return ConversationActionReceipt(self._call(events[0].payload["data"]), output)
+
+    def _limit(self, thread, call, step_index, history, rounds):
+        return self._failure(thread, call, step_index, history, rounds, {
+            "code": "step_limit",
+            "hint": "De staplimiet is bereikt. De volgende stap is niet gestart. Gebruik de bewaarde "
+                    "ontvangsten en herhaal geen handelingen. Het programma is niet afgerond.",
+        })
+
+    def _failure(self, thread, call, step_index, history, rounds, frame):
+        output = {"status": "verified", "program_result": {
+            "contract": "EvaTaskToolProgram/v1", "state": "execution_failed",
+            "output": "", "error": {key: frame[key] for key in ("code", "hint")},
+            "subcalls": len(history), "retained_readers": list(self._readers),
+            "source_sha256": hashlib.sha256(call.arguments["source"].encode()).hexdigest(),
+            "sandbox_rounds_this_attempt": rounds,
+            "receipt_manifest": [{"step_index": self._substep(step_index, i),
+                "name": entry["name"], "arguments_sha256": canonical_sha256(entry["arguments"]),
+                "receipt_sha256": canonical_sha256(entry["output"])} for i, entry in enumerate(history)],
+            "semantic_success_verified": False, "installed": False,
+            "guidance": frame["hint"] if frame["code"] == "step_limit" else "Het programma is niet afgerond. Dit is een lokale code-/uitvoerfout, "
+                "geen bewijs dat eerdere handelingen zijn teruggedraaid. Bekijk de bewaarde "
+                "ontvangsten en resultaatlezers en herstel de lokale berekening of selectie. "
+                "Print alleen een korte relevante uitkomst. Herhaal geen schrijfactie."}}
+        self._append(thread, "PROGRAM_COMPLETED", {"output": output}, terminal=True)
+        return ConversationActionReceipt(call, output)
 
     def execute(self, turn, call, *, step_index=0):
         from eva.application.tool_program import ToolProgramRejected, build_program_source, build_program_input, parse_program_report
         from eva.adapters.connectors.delegated_completion import recoverable_completion_context
-        if not self.available_for(turn) or self.client is None or call.name != NAME:
+        if not self.available_for(turn) or self.client is None or self.timeline is None or call.name != NAME:
             raise ConversationConflict("program task differs")
         validate_schema_value(call.arguments, _SCHEMA, "tool_program")
         try:
@@ -233,6 +266,10 @@ class ToolProgramActions:
                 self._append(thread, "PROGRAM_COMPLETED", {"output": output}, terminal=True)
                 return ConversationActionReceipt(call, output)
             starts = [e for e in self.timeline.events(thread) if e.event_type == "PROGRAM_SANDBOX_STARTED"]
+            # Dispatches include isolated local rounds as well as connector calls.
+            # Never close a replay while a previously admitted effect is unresolved.
+            if requested is None and self.actions().dispatches >= self.spec.grant.maximum_tool_calls:
+                return self._limit(thread, call, step_index, history, rounds)
             if len(starts) >= self.spec.grant.maximum_tool_calls:
                 raise ConversationConflict("program sandbox allowance exhausted; prior starts retained")
             self.dispatch(turn)
@@ -248,7 +285,7 @@ class ToolProgramActions:
                 "elapsed_ms": elapsed if type(elapsed) is int and elapsed >= 0 else None})
             rounds += 1
             try:
-                frame = parse_program_report(report, source=source, input_data=payload,
+                frame: dict[str, Any] = parse_program_report(report, source=source, input_data=payload,
                                              image_id=self.client.image_id)
             except ToolProgramRejected:
                 # The isolated child has no network. Only this host can dispatch
@@ -264,22 +301,7 @@ class ToolProgramActions:
             if frame["kind"] == "error":
                 if requested is not None:
                     raise ConversationConflict("program omitted an admitted subcall")
-                output = {"status": "verified", "program_result": {
-                    "contract": "EvaTaskToolProgram/v1", "state": "execution_failed",
-                    "output": "", "error": {key: frame[key] for key in ("code", "hint")},
-                    "subcalls": len(history), "retained_readers": list(self._readers),
-                    "source_sha256": hashlib.sha256(call.arguments["source"].encode()).hexdigest(),
-                    "sandbox_rounds_this_attempt": rounds,
-                    "receipt_manifest": [{"step_index": self._substep(step_index, i),
-                        "name": entry["name"], "arguments_sha256": canonical_sha256(entry["arguments"]),
-                        "receipt_sha256": canonical_sha256(entry["output"])} for i, entry in enumerate(history)],
-                    "semantic_success_verified": False, "installed": False,
-                    "guidance": "Het programma is niet afgerond. Dit is een lokale code-/uitvoerfout, "
-                        "geen bewijs dat eerdere handelingen zijn teruggedraaid. Bekijk de bewaarde "
-                        "ontvangsten en resultaatlezers en herstel de lokale berekening of selectie. "
-                        "Print alleen een korte relevante uitkomst. Herhaal geen schrijfactie."}}
-                self._append(thread, "PROGRAM_COMPLETED", {"output": output}, terminal=True)
-                return ConversationActionReceipt(call, output)
+                return self._failure(thread, call, step_index, history, rounds, frame)
             if frame["kind"] == "result":
                 if requested is not None:
                     raise ConversationConflict("program omitted an admitted subcall")
@@ -304,6 +326,9 @@ class ToolProgramActions:
             if requested is not None and requested != data:
                 raise ConversationConflict("program pending subcall drifted")
             if requested is None:
+                actions = self.actions()
+                if max(actions.calls, actions.dispatches) >= self.spec.grant.maximum_tool_calls:
+                    return self._limit(thread, call, step_index, history, rounds)
                 self._append(thread, "PROGRAM_SUBCALL_REQUESTED", data)
             # The normal route owns both prior receipts and uncertain-effect refusal.
             receipt = self.actions().pending_step(turn, step_index=self._substep(step_index, index))

@@ -49,6 +49,14 @@ class _DigitalBudgetExceeded(ConversationConflict):
     """The current attempt exhausted an existing model or tool grant."""
 
 
+class _StepNotStarted(_DigitalBudgetExceeded):
+    """Only the current attempt can report a fresh refusal."""
+
+    def __init__(self, count: int = 0):
+        super().__init__("step limit before dispatch")
+        self.count = count
+
+
 class _UnfinishedWorkPlan(ConversationConflict):
     """Preserved progress exists, but this bounded attempt cannot finish it."""
 
@@ -74,6 +82,10 @@ def _remaining_budget_context(grant, actual, *, calls, dispatches, response_outp
     remaining = {name: (max(0, limits[name] - used[name]) if actual.measurement == "measured" else None)
                  for name in ("model_runs", "input_tokens", "output_tokens")}
     remaining["tool_calls"] = max(0, grant.maximum_tool_calls - max(calls, dispatches))
+    if "run_tool_program" in getattr(grant, "capability_ids", ()):
+        # N service calls require N+1 local rounds and one outer tool admission.
+        remaining["program_external_calls"] = max(0, min(
+            grant.maximum_tool_calls - calls - 1, (grant.maximum_tool_calls - dispatches - 1) // 2))
     remaining["wall_seconds"] = remaining_wall_seconds
     from eva.adapters.connectors.delegated_completion import completion_capacity
     clock_context, guidance = completion_capacity(remaining, receipts, None if actual.measurement != "measured"
@@ -413,6 +425,9 @@ class _TaskModel:
 def _recorded_action_slots(engine, spec, source, *, connection=None):
     """Read existing execution journals once; retain sparse and colliding old slots."""
     import sqlalchemy as sa
+    from eva.adapters.postgres.connector_results import check_selection_slot, selection_owner
+    from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
+    from eva.application.connector_receipts import CONNECTOR_ACTION_NAME
     from eva.adapters.postgres.operational_timeline import (
         PostgresOperationalTimeline, operational_events, operational_checkpoints,
     )
@@ -431,8 +446,15 @@ def _recorded_action_slots(engine, spec, source, *, connection=None):
         local_actions[draft_thread(spec)] = ("save_private_draft", "PRIVATE_WORK_DRAFT_SAVED")
     # Tool-program subcalls use a disjoint range from the main granted slots.
     bound = (spec.generation + 1) * spec.grant.maximum_tool_calls
+    # Local page reads have no source_message_id or execution_namespace on the
+    # wire. Their original owner digest includes both, plus the exact audience.
+    reader_owner = selection_owner(source, namespace)
+    selections = {}
     opaque = {}
     for step in range(bound):
+        operation = PostgresExternalConversationTools._historical_operation_id(
+            source, CONNECTOR_ACTION_NAME, {"execution_namespace": namespace}, step)
+        selections["tool:" + operation] = step
         opaque["programming-action:" + canonical_sha256({
             "workspace": canonical_sha256(identity), "step": step})] = step
         opaque["component-draft:" + canonical_sha256({
@@ -447,6 +469,7 @@ def _recorded_action_slots(engine, spec, source, *, connection=None):
     timeline = PostgresOperationalTimeline(engine, scope)
     e, c = operational_events.c, operational_checkpoints.c
     data = e.payload["data"]
+    last = operational_events.alias("selection_completion").c
     from contextlib import nullcontext
     owns_connection = connection is None
     with (engine.connect() if owns_connection else nullcontext(connection)) as connection:
@@ -455,27 +478,40 @@ def _recorded_action_slots(engine, spec, source, *, connection=None):
         timeline._scope(connection)
         rows = connection.execute(sa.select(
             e.thread_id, e.sequence, e.event_type, e.payload, e.payload_sha256, e.occurred_at,
-            c.updated_at.label("terminal_at"),
-        ).join(operational_checkpoints, sa.and_(
+            c.updated_at.label("terminal_at"), e.operation_id, c.operation_id.label("current_operation"),
+            c.revision, c.phase, c.status, last.payload.label("final_payload"),
+            last.payload_sha256.label("final_sha256"), last.event_type.label("final_type"),
+        ).select_from(operational_events).join(operational_checkpoints, sa.and_(
             c.tenant_id == e.tenant_id, c.installation_id == e.installation_id,
             c.thread_id == e.thread_id,
+        )).outerjoin(last.thread_id.table, sa.and_(
+            e.event_type == "CONNECTOR_SELECTION_ADMITTED", last.tenant_id == e.tenant_id,
+            last.installation_id == e.installation_id, last.thread_id == e.thread_id,
+            last.operation_id == e.operation_id, last.sequence == 2, last.checkpoint_id == c.checkpoint_id,
         )).where(
             e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
             sa.or_(e.thread_id.in_(tuple(local_actions)), sa.and_(e.sequence == 1, sa.or_(
                 e.thread_id.in_(tuple(opaque)),
-                sa.and_(e.event_type.in_(("TOOL_REQUEST_ADMITTED", "CONNECTOR_SELECTION_ADMITTED",
-                                        "PERSONAL_INTENT_ADOPTED")),
+                sa.and_(e.event_type == "CONNECTOR_SELECTION_ADMITTED",
+                        sa.or_(e.thread_id.in_(tuple(selections)), data["owner"].astext == reader_owner)),
+                sa.and_(e.event_type.in_(("TOOL_REQUEST_ADMITTED", "PERSONAL_INTENT_ADOPTED")),
                     data["execution_namespace"].astext == namespace,
                     sa.or_(data["source_message_id"].astext == source.message_id,
                            data["message_id"].astext == source.message_id)),
             ))),
         )).mappings().all()
     slots = []
+    has_selection = False
     for row in rows:
         payload = row["payload"]
         if canonical_sha256(payload) != bytes(row["payload_sha256"]).hex():
             raise ConversationConflict("background recovery journal hash differs")
         value = payload["data"]
+        if row["event_type"] == "CONNECTOR_SELECTION_ADMITTED":
+            if type(value.get("step_index")) is int and value["step_index"] >= 2**40:
+                continue  # Tool-program subcalls belong to the parent provider.
+            check_selection_slot(row, reader_owner, selections)
+            has_selection = True
         if row["thread_id"] in local_actions:
             name, event_type = local_actions[row["thread_id"]]
             if value.get("identity") != identity or row["event_type"] != event_type:
@@ -499,7 +535,12 @@ def _recorded_action_slots(engine, spec, source, *, connection=None):
                 or not isinstance(call_id, str) or not call_id):
             raise ConversationConflict("background recovery action binding differs")
         slots.append((order, row["thread_id"], row["sequence"], step, name, call_id))
-    slots.sort()
+    # The local selection journal uses ingress time even on later pages.
+    # Physical indices order unique slots. Keep historical collisions intact.
+    if has_selection and len({slot[3] for slot in slots}) == len(slots):
+        slots.sort(key=lambda slot: slot[3])
+    else:
+        slots.sort()
     return tuple((step, name, call_id) for _, _, _, step, name, call_id in slots)
 
 
@@ -779,8 +820,9 @@ class BackgroundConnectorActions:
                 raise _BlockedWorkPlan("final check must stay on an existing source")
             elif self._independent.duplicate(call, self.receipts):
                 raise _BlockedWorkPlan("final check already present in the task journal")
-        if self.calls >= self._maximum_calls:
-            raise _DigitalBudgetExceeded("background connector call budget exhausted")
+        # A refusal inside the provider would be journalled as an uncertain effect.
+        if max(self.calls, self.dispatches) >= self._maximum_calls:
+            raise _StepNotStarted()
         self.calls += 1
         if self._activity_observer is not None:
             self._activity_observer()
@@ -803,6 +845,11 @@ class BackgroundConnectorActions:
         if self._activity_observer is not None:
             self._activity_observer()
         self.receipts.append(receipt)
+        result = receipt.output.get("program_result") if call.name == "run_tool_program" else None
+        failure = result.get("error") if isinstance(result, dict) else None
+        if isinstance(failure, dict) and failure.get("code") == "step_limit":
+            count = result.get("subcalls") if isinstance(result, dict) else None
+            raise _StepNotStarted(count if type(count) is int and count > 0 else 0)
         self.duplicate_read_declined = False
         if recoverable_read_error(receipt):
             self._failed_reads.add((call.name, canonical_sha256(call.arguments)))
@@ -1366,6 +1413,9 @@ class DelegatedDigitalRunner:
                 report = "Ik heb nog geen gecontroleerd resultaat van de berekening met de gevraagde invoer."
             if status in {"incomplete_work", "budget_exceeded"} and actions is not None:
                 report = interrupted_program_notice(actions.receipts) or report
+            if status == "budget_exceeded" and isinstance(error, _StepNotStarted):
+                from eva.application.work_failure_notice import step_limit_notice
+                report = step_limit_notice(error.count)
             if status == "budget_exceeded" and isinstance(error, ConversationModelInputBudgetExceeded):
                 report = ("input_budget_exceeded: De behouden taakcontext past niet binnen "
                           "de invoergrens. De opdracht is niet afgerond.")

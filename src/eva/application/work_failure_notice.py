@@ -46,8 +46,23 @@ class WorkFailureNotice:
                 "output_sha256": self.output_sha256}
 
 
+def step_limit_notice(count: int) -> str:
+    previous = ("Ik heb één eerdere terugmelding uit die reeks bewaard. " if count == 1
+                else f"Ik heb {count} eerdere terugmeldingen uit die reeks bewaard. " if count else "")
+    return ("Door de staplimiet is de volgende stap niet gestart. " + previous +
+            "De opdracht is nog niet af.")
+
+
 def checked_explanation(work) -> str | None:
     """Only share the bounded journal explanation for the matching failure state."""
+    if (work.state == "failed" and getattr(work, "error_code", None) == "budget_exceeded"
+            and getattr(work, "error_fingerprint", None) == sha256(
+                b"_StepNotStarted:step limit before dispatch").hexdigest()):
+        # Only the host's fixed, retained message may accompany a follow-up.
+        # Never copy a model's partial report into private continuity.
+        report = getattr(work, "failure_report", None)
+        if isinstance(report, str) and any(report == step_limit_notice(n) for n in range(33)):
+            return report
     value = getattr(work, "execution_check", None)
     if (work.state == "ambiguous" and getattr(work, "error_code", None) == "internal_error"
             and isinstance(value, str) and 0 < len(value) <= 200 and value.strip()):

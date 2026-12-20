@@ -79,14 +79,54 @@ def bounded_result(command, phase, output):
     return capture.manifest(command, phase, output)
 
 
+def selection_owner(turn, namespace: str | None) -> str:
+    """Same private binding for live readers and historical indexed selections."""
+    return canonical_sha256({"tenant": turn.tenant_id, "installation": turn.installation_id,
+        "principal": turn.principal_id, "conversation": turn.conversation_id,
+        "message": turn.message_id, "audience": asdict(turn.audience), "execution": namespace})
+
+
+def check_selection_slot(row, owner: str, expected_threads: dict[str, int]) -> None:
+    """A local slot may hold a page or a rejected selection, never an external effect."""
+    from eva.application.connector_receipts import CONNECTOR_ACTION_NAME, parse_connector_arguments
+    from eva.application.conversation import ConversationActionCall
+    data = row["payload"]["data"]
+    thread = row["thread_id"]
+    step = data.get("step_index")
+    if (type(step) is not int or expected_threads.get(thread) != step or data.get("owner") != owner
+            or data.get("action_name") != CONNECTOR_ACTION_NAME or not isinstance(data.get("action_call_id"), str)
+            or not isinstance(data.get("action_arguments"), dict)
+            or row["operation_id"] != thread.removeprefix("tool:")
+            or row["current_operation"] != row["operation_id"]):
+        raise ConversationConflict("stored selection slot binding differs")
+    reader, _ = parse_connector_arguments(ConversationActionCall(
+        data["action_call_id"], CONNECTOR_ACTION_NAME, data["action_arguments"]))
+    if not reader.startswith(READER_PREFIX):
+        raise ConversationConflict("stored selection reader differs")
+    if (row["revision"], row["phase"], row["status"]) == (1, "selection_admitted", "active"):
+        # Occupied, NOT completed. Only pending() can recover this exact local
+        # reader under current authorization and the existing dispatch budget.
+        return
+    final = row["final_payload"]
+    if ((row["revision"], row["phase"], row["status"]) != (2, "selection_completed", "completed")
+            or row["final_type"] != "CONNECTOR_SELECTION_COMPLETED" or not isinstance(final, dict)
+            or canonical_sha256(final) != bytes(row["final_sha256"]).hex()):
+        raise ConversationConflict("stored selection completion differs")
+    output = final["data"].get("receipt_output")
+    if (not isinstance(output, dict) or output.get("source") != "stored_connector_result"
+            or output.get("external_state_verified") is not False
+            or output.get("status") not in ("verified", "selection_invalid")):
+        raise ConversationConflict("stored selection receipt differs")
+    if output["status"] == "verified":
+        result = output.get("result")
+        if not isinstance(result, dict) or result.get("external_state_verified") is not False:
+            raise ConversationConflict("stored selection lacks a local page")
+
 
 class ConnectorResults:
     def __init__(self, timeline, turn, authorize):
         self.timeline, self.turn, self.authorize = timeline, turn, authorize
-        self.owner = canonical_sha256({"tenant": turn.tenant_id, "installation": turn.installation_id,
-            "principal": turn.principal_id, "conversation": turn.conversation_id,
-            "message": turn.message_id, "audience": asdict(turn.audience),
-            "execution": background_execution_namespace(turn)})
+        self.owner = selection_owner(turn, background_execution_namespace(turn))
 
     def _binding(self, command, phase):
         return {"owner": self.owner, "operation": command.operation_id,
@@ -156,11 +196,12 @@ class ConnectorResults:
             raise ConversationConflict("retained read thread differs")
         receipt = port._receipt(self.turn, events, source["step_index"], project=False)
         proof = receipt.output.get("proof")
+        evidence = proof.get("evidence") if isinstance(proof, dict) else None
         observation = receipt.output.get(source["observation_key"])
         if (canonical_sha256(receipt.output) != source["receipt_sha256"]
                 or canonical_sha256(proof) != source["proof_sha256"]
                 or not isinstance(observation, dict)
-                or proof.get("evidence", {}).get("observation") != observation):
+                or not isinstance(evidence, dict) or evidence.get("observation") != observation):
             raise ConversationConflict("retained read receipt or proof differs")
         return _encoded(observation)
 

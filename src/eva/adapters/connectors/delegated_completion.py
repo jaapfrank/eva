@@ -341,8 +341,11 @@ def completed_tool_evidence(receipts):
             if receipt_failures(receipt):
                 failed_service = True
                 completed = False
+            elif archive_receipt(receipt):
+                # A local page can clarify an existing receipt, never prove a new effect.
+                continue
             elif not ((failed_service or missing_program) and (
-                    only_discovery(receipt) or archive_receipt(receipt)
+                    only_discovery(receipt)
                     or catalog_receipt(receipt, receipts[:index]))):
                 completed = True
                 failed_service = False

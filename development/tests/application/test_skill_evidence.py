@@ -299,3 +299,114 @@ def test_missing_or_invalid_checks_can_be_replaced_without_losing_a_prior_valid_
     weaker = invocation("weaker", create(_checks=[CHECKS[0], {"a": 1, "_expect": {"answer": 2}}]), BUILT)
     assert not skill_followup_allowed([previous, rejected], weaker.call)
     assert not completed_tool_evidence([previous, rejected, weaker])
+
+
+READBACK_FAILED = {"ok": False, "installed": False, "promoted": False,
+                   "status": "readback_failed", "capability_id": CID}
+STORED = {"ok": True, "capability_id": CID, "service_id": "", "python_code": CODE}
+INSPECT = request("inspect", params={})
+
+
+def durable_build(identifier, args, result, *, nested=True, connector=OWNER):
+    evidence = invocation(identifier, args, result, connector=connector)
+    output = {**evidence.output, "durable": True, "transport": "mcp_gateway"}
+    output["proof"]["evidence"]["invocation_request_sha256"] = "b" * 64
+    if not nested:
+        del output["connector_id"], output["tool_id"]
+    return Receipt(evidence.call if nested else Call(identifier, BUILD, args), output)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_private_storage_read_confirms_only_the_code_and_never_completes_the_task(nested):
+    from dataclasses import replace
+
+    from tests.application.test_tool_followthrough import TASK, Meter, speak
+
+    first = durable_build("write", create(), READBACK_FAILED, nested=nested)
+    read = durable_build("read", INSPECT, STORED, nested=nested)
+
+    class Builder(Meter):
+        action_names = (first.call.name,)
+
+        def execute(self, turn, call):
+            assert call.call_id not in self.jobs
+            self.jobs[call.call_id] = call.name
+            return {first.call.call_id: first, read.call.call_id: read}[call.call_id]
+
+    builder = Builder()
+    msg = replace(TASK, conversation_id="telegram:1234", text="Maak een verdubbelaar en bereken het dubbele van 7.")
+    result, turns = speak(builder, first.call, read.call, "De berekening is klaar!", msg=msg)
+    assert list(builder.jobs) == ["write", "read"] and len(turns) == 3
+    assert "code teruggelezen" in result.text and "geen gecontroleerde uitkomst" in result.text
+    assert not skill_followup_allowed([first], read.call, recovering=True)
+    assert skill_gap([first, read]) == SkillGap("uncertain_effect", False)
+    assert not completed_tool_evidence([first, read])
+
+
+def test_inspection_is_scoped_to_one_adjacent_exact_read_and_never_bypasses_the_worker_gate():
+    from eva.application.tool_followthrough import ToolReview
+
+    first = durable_build("write", create(), READBACK_FAILED)
+    read = durable_build("read", INSPECT, STORED)
+    review = ToolReview(True)
+    assert "action=inspect" in review.instructions(first, [first])[0]
+    assert review.allows([first], read.call)
+    for other in (
+        durable_build("read", INSPECT, STORED, nested=False),
+        durable_build("read", INSPECT, STORED, connector="configured-catalog-" + "1" * 32),
+        durable_build("write", INSPECT, STORED),
+        *(durable_build("read", {**INSPECT, **patch}, STORED) for patch in (
+            {"action": "create_or_update"}, {"action": "run"}, {"action": "delete"},
+            {"capability_id": "elsewhere"}, {"capability_id": CID.upper()},
+            {"service_id": "abc"}, {"params_json": '{"a": 7}'}, {"python_code": CODE}, {"unused": True},
+        )),
+    ):
+        assert not review.allows([first], other.call)
+    for wrong in (
+        invocation("write", create(), READBACK_FAILED),
+        durable_build("write", create(), {**READBACK_FAILED, "status": "executor_unavailable"}),
+        durable_build("write", create(), {**READBACK_FAILED, "installed": True}),
+        durable_build("write", {**create(), "service_id": "abc"}, READBACK_FAILED),
+        durable_build("write", {**create(), "python_code": CODE.replace("2 *", "ctx.read() *")}, READBACK_FAILED),
+        durable_build("write", {**create(), "params_json": "{}"}, READBACK_FAILED),
+    ):
+        assert not review.allows([wrong], read.call)
+    for history in ([first, first], [first, read], [first, INDEX]):
+        assert not review.allows(history, durable_build("again", INSPECT, STORED).call)
+    for disabled in (ToolReview(False, gap=review.gap), ToolReview(True, explain=True, gap=review.gap)):
+        assert not disabled.allows([first], read.call)
+
+
+def test_failed_or_untrusted_inspection_never_confirms_missing_or_changed_code():
+    from eva.application.tool_followthrough import ToolReview
+
+    first = durable_build("write", create(), READBACK_FAILED)
+    corrupt = durable_build("read", INSPECT, STORED)
+    proof = corrupt.output["proof"]
+    assert isinstance(proof, dict) and isinstance(proof["evidence"], dict)
+    proof["evidence"]["observation_sha256"] = "0" * 64
+    conflict = durable_build("read", INSPECT, STORED)
+    conflict.output["verification_conflict"] = True
+    review = ToolReview(True)
+    for read in (
+        invocation("read", INSPECT, STORED), corrupt, conflict,
+        *(durable_build("read", INSPECT, {**STORED, **patch}) for patch in (
+            {"status": "not_found"}, {"ok": False}, {"python_code": CODE + " "}, {"service_id": "external"},
+            {"truncated": True}, {"capability_id": "another"},
+        )),
+    ):
+        review.instructions(read, [first, read])
+        assert not review.storage_notice
+        assert review.gap == SkillGap("uncertain_effect", False)
+
+
+def test_proven_rejection_before_execution_is_not_an_uncertain_effect_message():
+    from eva.application.tool_followthrough import ToolReview
+
+    review = ToolReview(True)
+    rejected = {"ok": False, "status": "invalid_input"}
+    for raw, expected in (("{", True), ("[]", True), ("{}", False)):
+        first = durable_build("write", {**create(), "params_json": raw}, rejected)
+        review.instructions(first, [first])
+        assert ("niet gestart" in review.storage_notice) is expected
+        assert not review.allows([first], durable_build("read", INSPECT, STORED).call)
