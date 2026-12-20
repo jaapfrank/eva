@@ -25,11 +25,13 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
   const dc = { readyState: 'connecting', send: raw => sent.push(JSON.parse(raw)) };
   const button = { classList: { add() {} } };
   const statusEl = {};
+  const oldReply={textContent:'Oude zin',classList:{remove(){oldReply.hidden=true;}}};
   const audio = { playCount: 0, async play() { this.playCount++; } };
   let peer, tick;
   const now = 1000000;
   const sandbox = vm.createContext({
-    $: key => key === 'eva-orb-btn' ? button : key === 'wall-rt-audio' ? audio : statusEl,
+    replyHideTimer:null,
+    $: key => key.startsWith('eva-reply-') ? oldReply : key === 'eva-orb-btn' ? button : key === 'wall-rt-audio' ? audio : statusEl,
     AbortController,
     MediaStream: class { constructor(tracks) { this.tracks = tracks; } },
     window: buffered ? {
@@ -74,7 +76,7 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
   vm.runInContext(source.slice(start, end), sandbox);
   const launchCall = (initialPrompt = 'hallo') => sandbox.startWallLiveCall({ wokenByVoice: true, initialPrompt });
   if (launch) await launchCall();
-  return { monitor: m => { sandbox.wallLiveSession.speakerMon = m; }, start: launchCall, get microphoneRequests() { return microphoneRequests; }, get offers() { return offers; }, dc, sent, actions, stopped, chimes, timers, audio, ontrack: event => peer.ontrack(event),
+  return { oldReply, monitor: m => { sandbox.wallLiveSession.speakerMon = m; }, start: launchCall, get microphoneRequests() { return microphoneRequests; }, get offers() { return offers; }, dc, sent, actions, stopped, chimes, timers, audio, ontrack: event => peer.ontrack(event),
     idle(ms) {sandbox.wallLiveLastActivityMs=now-ms; tick();},
     connection(state) { peer.connectionState = state; peer.onconnectionstatechange(); },
     message: data => dc.onmessage({ data: JSON.stringify(data) }),
@@ -216,6 +218,8 @@ test('a real provider turn without the start marker survives the dial timeout', 
   f.open();
   await f.message({type:'turn.created',turn:{role:'user'}});
   await f.message({type:'input_transcript.added',delta:'test'});
+  assert.equal(f.oldReply.hidden,true);
+  assert.equal(f.oldReply.textContent,'');
   f.elapse(11000);
   assert.deepEqual(f.stopped,[]);
   await f.message({type:'session.started'});

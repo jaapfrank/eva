@@ -39,11 +39,17 @@ def wall_reply(value: str) -> str:
     head, _, body = value.strip().partition("\n")
     head = head.strip(" #*")
     body = body.strip()
-    if (not head or len(head) > 180 or len(body) > 12000
+    if (not head or len(body) > 12000
             or re.search(r"(?i)\b(?:getoond|weergegeven|geopend|neergezet|op (?:het |je |jouw )?(?:wand)?scherm|daar staat)\b", head)):
         return "Ik heb nog geen bruikbare weergave voor je."
-    if not body:
-        return head if head.endswith("?") else "Ik heb de inhoud nog niet teruggevonden."
+    if not body and head.endswith("?"):
+        return head
+    if not body or len(head) > 180:
+        # A compact result does not have to invent a separate spoken heading.
+        body = value.strip()
+        if len(body) > 12000:
+            return "Dit is te lang voor het scherm. Welk deel wil je zien?"
+        head = "Hier is je overzicht."
     answer = WallReply(head)
     answer.body = body
     return answer

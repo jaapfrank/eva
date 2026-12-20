@@ -32,6 +32,7 @@ class CoreTurns:
         self.bind_speaker_turn = False
         self.audio_count = 0
         self.server_audio = False
+        self.surface = ""
         self.last_clip: tuple[bytes, float, tuple[str, ...]] | None = None
         self.reader: Any = None
         self.reader_setup = threading.Lock()
@@ -171,6 +172,27 @@ def media_instructions(render: bool, language: str) -> str:
             "Preserve questions, names, negations, greetings and goodbyes. Only the transcript is used.")
 
 
+def voice_surface(state: Mapping[str, Any], *, display: bool, wall: bool) -> str:
+    """Describe only the negotiated endpoint. It grants no permissions."""
+    if not display:
+        return ("Je spreekt via het webdashboard van Eva. De ruimte is onbekend." if wall
+                else "Je spreekt via Eva's spraakinterface. Het apparaat en de ruimte zijn niet bevestigd.")
+    config = state.get("main_display")
+    room = config.get("room") if isinstance(config, Mapping) and config.get("enabled") is True else None
+    location = ""
+    if isinstance(room, str) and re.fullmatch(r"[\w -]{1,40}", room.strip()):
+        location = f" De ingestelde ruimte is {room.strip()!r}."
+    return (
+        "Je spreekt via het gedeelde Android-wandscherm van Eva." + location +
+        " Het heeft een microfoon, luidspreker en aanraakscherm met een agenda. "
+        "Je kunt op verzoek informatie schermvullend tonen. Met Sluiten keert de gebruiker terug. "
+        "Vertel op vragen over dit apparaat wat je hier kunt doen. "
+        "Delegeer een toonverzoek meteen en stil aan Eva Core. Spreek geen tussenbericht uit. "
+        "Bevestig geen weergave voordat het scherm de inhoud heeft ontvangen. "
+        "Dit zegt niets over de identiteit of rechten van de spreker."
+    )
+
+
 def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str, Any]]:
     from eva.operations.appliance_setup import ApplianceSetupError
     from eva.operations.voice_speaker_routing import live_microphone_offer, voice_session_snapshot
@@ -198,8 +220,15 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
         req_model = "gpt-realtime-2.1"
     req_voice = str(payload.get("voice") or rt_cfg.get("voice") or "marin")
     snap = voice_session_snapshot(service, state, None)
+    display = False
+    surface = ""
     if dialogue:
-        snap = {**snap, "direct_dialogue": True}
+        wall = payload.get("bind_speaker_turn") is True
+        if wall and payload.get("display_audio") is True:
+            from eva.operations.display_speech import configured
+            display = configured()
+        surface = voice_surface(state, display=display, wall=wall)
+        snap = {**snap, "direct_dialogue": True, "voice_surface": surface}
     mode = "input" if live else "render" if render else "script"
     lease_path = service.runtime_root / "model-lease" / "auth.json"
     response = service._realtime_hub.negotiate_openai_or_codex_webrtc(
@@ -219,12 +248,11 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
         if dialogue:
             turns.bind_speaker_turn = payload.get("bind_speaker_turn") is True
             response["direct_dialogue"] = True
-            if turns.bind_speaker_turn and payload.get("display_audio") is True:
-                from eva.operations.display_speech import configured
-                if configured():
-                    turns.server_audio = True
-                    response["display_audio"] = True
-                    response["stream_preview"] = True
+            turns.surface = surface
+            if display:
+                turns.server_audio = True
+                response["display_audio"] = True
+                response["stream_preview"] = True
             return live, response
         response["prepare_voice"] = True
         if local:

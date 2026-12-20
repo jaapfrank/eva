@@ -1100,6 +1100,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
       for (const a of pAlerts) {
         if (!a || !a.id || seenProactiveIds.has(a.id) || !a.text) continue;
+        // A regular notification can wait for the next snapshot. Never
+        // replace a live answer halfway through the sentence.
+        if (a.kind !== 'doorbell_alert' && wallLiveSession &&
+            (evaSpeaking || wallLiveSession.userSpeaking || wallLiveSession.awaitingAssistantReply)) continue;
         seenProactiveIds.add(a.id); if (a.tier == null || a.tier >= 3 || a.kind === 'doorbell_alert') { showEvaReply(a.text); touchActivity(); }
         if (!evaBusy && !evaSpeaking && !wallLiveSession && !a.wait_until_greeted && (a.tier == null || a.tier >= 3)) speakShortReply(a.text).catch(() => {});
       }
@@ -2184,6 +2188,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             sess.sawUserTurn = sess.userSpeaking = true;
             sess.inFlightAssistantTurn = evaSpeaking = sess.awaitingAssistantReply = false;
             sess.userBuf = sess.evaBuf = '';
+            clearTimeout(replyHideTimer);
+            $('eva-reply-banner').classList.remove('show');
+            $('eva-reply-text').textContent = '';
             $('eva-voice-status').textContent = '🟢 Eva hoort je…';
           } else if (role === 'assistant') {
             sess.earlyReply ||= !sess.sawUserTurn; sess.userSpeaking = false;

@@ -2172,6 +2172,9 @@ class RealtimeVoiceHub:
                 cue = lang.lock_top + " Je bent Eva. Schrijf alles wat je hoort letterlijk uit in de gekozen taal."
                 if stage_snapshot.get("direct_dialogue") is True:
                     cue = dialogue_cue(lang.native_name, _voice_profile({}))
+                    surface = stage_snapshot.get("voice_surface")
+                    if isinstance(surface, str) and surface:
+                        cue += " " + surface
                     v3_instructions = cue + " " + _shared_voice_direction()
                 v3_initial_items = [{"role": "developer", "text": cue}]
             dial = Dial()

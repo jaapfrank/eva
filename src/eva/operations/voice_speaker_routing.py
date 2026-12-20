@@ -614,6 +614,12 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             visual = bool(getattr(call, "speaker_turn", None) and
                           getattr(call.extensions.get("core_turns"), "server_audio", False) and
                           getattr(call, "show_on_wall", False))
+            surface = getattr(call.extensions.get("core_turns"), "surface", "")
+            if isinstance(surface, str) and surface and (visual or re.search(
+                    r"(?i)\b(?:apparaat|scherm|wandscherm|ruimte|waar ben je|waar praat|waar spreek|waar sta je|wat kun je hier)\b", heard)):
+                placed = f"[Apparaat voor dit gesprek. {surface}] " + prompt
+                if len(placed.encode()) <= 4096:
+                    prompt = placed
             if visual:
                 from eva.operations.display_speech import screen_prompt, wall_reply
                 if audience == "guest":

@@ -58,9 +58,12 @@
         call?.close(); call=null;
         this.stop();
       },
+      speaker(stream,signal) { return wallSpeaker(call?.ctx,stream,signal); },
       open(onError, wakeClient) {
         const identification=new AbortController();
-        const ctx=new AudioContext({sampleRate:16000});
+        // One clock at device rate for playback and the RTP sender. The
+        // microphone buffers and the speaker check remain 16 kHz PCM.
+        const ctx=new AudioContext({latencyHint:'interactive'});
         const dest=ctx.createMediaStreamDestination();
         const queue=[];
         let live=false, monitor, timer, samples=0, next=0, ended=false, prev=0, hp=0;
@@ -101,7 +104,7 @@
           timeout=setTimeout(fail,4000);
         }
         call={
-          fail:onError,
+          ctx, fail:onError,
           push(pcm) {
             deadline();
             if (wakeClient) {
@@ -1363,6 +1366,59 @@
     return peakCurve;
   }
 
+  // The WebRTC stream and a returned media file are inputs, never two
+  // audible players. Both feed the same mono speech bus and limiter. The
+  // microphone's MediaStreamDestination is deliberately not connected here.
+  function wallSpeaker(ctx,stream,signal) {
+    if (!ctx || ctx.state!=='running' || !ctx.createMediaElementSource) return null;
+    const nodes=[];
+    const keep=node=>{nodes.push(node);return node;};
+    const release=()=>{ for (const n of nodes.splice(0)) n.disconnect(); };
+    try {
+      const remote=keep(ctx.createMediaStreamSource(stream));
+      const direct=keep(ctx.createGain()), level=keep(ctx.createGain());
+      const compressor=keep(ctx.createDynamicsCompressor()), limiter=keep(ctx.createWaveShaper());
+      direct.gain.value=0;
+      level.channelCountMode='explicit';
+      level.channelCount=1;
+      level.gain.value=WEBRTC_VOCAL_BOOST_GAIN;
+      compressor.threshold.value=-24;
+      compressor.knee.value=10;
+      compressor.ratio.value=5;
+      compressor.attack.value=0.004;
+      compressor.release.value=0.16;
+      limiter.curve=speechPeakCurve().map(value=>value*0.68);
+      remote.connect(direct);
+      direct.connect(level);
+      level.connect(compressor);
+      compressor.connect(limiter);
+      limiter.connect(ctx.destination);
+      let file;
+      signal.addEventListener('abort',()=>{
+        direct.gain.value=0;
+        file?.disconnect();
+        file=null;
+        release();
+      },{once:true});
+      return {
+        gate(open) { direct.gain.value=open && !file && !signal.aborted ? 1 : 0; },
+        read(audio) {
+          direct.gain.value=0;
+          const source=ctx.createMediaElementSource(audio);
+          file?.disconnect();
+          file=source;
+          source.connect(level);
+          return ()=>{
+            if (file===source) { source.disconnect(); file=null; }
+          };
+        }
+      };
+    } catch (_) {
+      release();
+      return null;
+    }
+  }
+
   function cleanupEvaBoostGraph(audioEl) {
     const g = audioEl && audioEl._evaBoostGraph;
     if (!g) return;
@@ -1841,35 +1897,56 @@
   // admitted turn can publish plain text. Never interpret retrieved HTML or links.
   function showDocument(title, text) {
     if (window.evaWallPrivate || typeof document==='undefined' || document.hidden || !document.body ||
-        !text?.trim() || text.length>12000) return false;
+        typeof text!=='string' || !text.trim() || text.length>12000) return false;
     window.evaCloseDocument?.();
     const sheet=document.createElement('section');
     sheet.id='eva-wall-document';
-    sheet.setAttribute('aria-label','Opgevraagd bij Eva');
-    sheet.style.cssText='position:fixed;inset:5% 8% 23%;top:5%;left:8%;right:8%;bottom:23%;z-index:9999;display:flex;flex-direction:column;background:var(--card,#132833);background-color:var(--bg,#132833);color:var(--text);border:1px solid var(--accent);border-radius:18px;padding:24px;box-shadow:0 12px 64px #0008;';
+    sheet.setAttribute('role','dialog');
+    sheet.setAttribute('aria-modal','true');
+    sheet.setAttribute('aria-label',title);
+    sheet.style.cssText='position:fixed;top:0;left:0;right:0;bottom:0;z-index:9999;box-sizing:border-box;display:flex;flex-direction:column;background:#06242c;color:#f0fffc;font-family:inherit;overflow:hidden;padding:0 5vw;';
     const heading=document.createElement('header'), close=document.createElement('button');
-    heading.style.cssText='display:flex;align-items:center;justify-content:space-between;font-size:1.3rem;font-weight:bold;gap:12px;padding-bottom:14px';
+    heading.style.cssText='display:flex;align-items:center;justify-content:space-between;font-size:clamp(20px,2.1vw,38px);font-weight:650;gap:24px;padding:3vh 0;border-bottom:1px solid #336069;flex:none;overflow-wrap:anywhere;line-height:1.2';
     heading.textContent=title;
-    close.className='btn'; close.textContent='Sluit'; heading.appendChild(close);
-    const body=document.createElement('div');
-    body.style.cssText='overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;font-size:1.16rem';
+    close.type='button';
+    close.className='btn'; close.textContent='✕  Sluiten';
+    close.style.cssText='flex:none;padding:14px 22px;min-height:54px;border-radius:28px;border:1px solid #62edda;background:#62edda;color:#073338;font-size:19px;font-weight:650;cursor:pointer;';
+    heading.appendChild(close);
+    const body=document.createElement('article');
+    const short=text.trim().length<100 && !text.trim().includes('\n');
+    body.style.cssText='flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;padding:4vh 1vw 8vh;box-sizing:border-box;font-size:clamp(20px,1.8vw,32px);';
+    if (short) body.style.cssText+='font-size:clamp(36px,5vw,92px);font-weight:600;line-height:1.2;display:grid;align-items:safe center;text-align:center;';
     body.textContent=text;
     sheet.append(heading,body);
+    const previous=document.activeElement;
     document.body.appendChild(sheet);
-    const timer=setTimeout(clear,120000);
+    let timer,closed=false;
+    const extend=()=>{clearTimeout(timer);timer=setTimeout(clear,120000);};
+    function key(e) {
+      if(e.key==='Escape'){ e.preventDefault(); clear(); }
+      else if(e.key==='Tab'){ e.preventDefault(); close.focus(); }
+    }
     function clear() {
+      if (closed) return;
+      closed=true;
       clearTimeout(timer);
       sheet.remove();
       window.removeEventListener('pagehide',clear);
       window.removeEventListener('school:locked',clear);
       document.removeEventListener('visibilitychange',clear);
+      document.removeEventListener('keydown',key);
       if (window.evaCloseDocument===clear) window.evaCloseDocument=null;
+      if (previous?.isConnected && !document.hidden) previous.focus?.({preventScroll:true});
     }
     close.onclick=window.evaCloseDocument=clear;
     window.addEventListener('pagehide',clear);
     window.addEventListener('school:locked',clear);
     document.addEventListener('visibilitychange',clear);
+    document.addEventListener('keydown',key);
+    body.onscroll=extend;
+    extend();
     if (!body.getClientRects().length || !body.clientHeight) {clear();return false;}
+    close.focus?.({preventScroll:true});
     return true;
   }
   window.evaCalendarSpan = function(ev) {
@@ -1879,8 +1956,8 @@
   function wantsDocument(words) {
     if (/\b(?:niet|geen|nooit|zonder|stop|verberg|sluit|verwijder|verkeerd|nergens|waarom)\b/i.test(words)) return false;
     const s=words.toLowerCase().replace(/\s+/g,'');
-    return /(?:laat|laten).{0,180}zien|(?:kunje|wilje).{0,180}tonen|^toon(?:me|mij|de|het)|(?:zet|plaats|open|toon).{0,160}op(?:het|mijn|dit|je|m'n)?(?:wand)?scherm/.test(s)
-      && !/(?:scherm.{0,15}(?:crash|uitval|kapot)|(?:helderheid|volume|uitzetten|donkerder|nietstonen))/.test(s);
+    if (/(?:scherm.{0,15}(?:crash|uitval|kapot)|(?:helderheid|volume|uitzetten|donkerder|nietstonen))/.test(s)) return false;
+    return /(?:laat|laten).{0,180}zien|(?:kunje|wilje|kanje|wouje|zouje).{0,180}tonen|^(?:(?:hé|hey)?eva[,!.]?)?toon(?:me|mij|de|het|die|dat|dit|een|mijn|ons|op)|(?:zet|plaats|open|toon|breng|haal|wil|mag|kan|kun|gooi|projecteer|geef|laat).{0,180}(?:op(?:het|mijn|dit|je|m'n|dat)?(?:wand)?scherm|inbeeld|naarvoren|schermvullend|fullscreen)|^(?:graag)?(?:die|dat|dit|het|de).{0,100}(?:op(?:het|dit)(?:wand)?scherm|fullscreen|inbeeld)[.!?]*$/.test(s);
   }
 
   function sameScript(wanted, actual) {
@@ -2076,7 +2153,7 @@
     // Android may still have decoded samples queued after disabling RTP.
     // Close the actual output too, including a boosted MediaStream sink.
     const element=offload && window.document?.getElementById?.('wall-rt-audio');
-    let remote, attached, enabled=false, outputGain;
+    let remote, attached, enabled=false, outputGain, speaker;
     function attach(ev) {
       if (!ev || signal.aborted || attached===ev.track) return;
       attached=ev.track;
@@ -2087,7 +2164,9 @@
       if (!remote) return;
       if (open) attach(remote);
       if (element && element._evaVoiceTrack===remote.track) {
-        element.muted=!open;
+        // Keep Chromium consuming RTP without giving it a second speaker.
+        element.muted=!!speaker || !open;
+        speaker?.gate(open);
         const graph=element._evaBoostGraph;
         if (graph?.track===remote.track && graph.gain) {
           outputGain ??= graph.gain.gain.value;
@@ -2103,10 +2182,14 @@
       // callback unmutes its element, so gate the sink AFTER that callback.
       ev.track.enabled=false;
       attach(remote);
-      if (element) element._evaVoiceTrack=ev.track;
+      if (element) {
+        element._evaVoiceTrack=ev.track;
+        speaker=window.evaNativeMic?.speaker?.(element.srcObject,signal);
+      }
       gate(enabled);
     };
     signal.addEventListener('abort',()=>gate(false),{once:true});
+    gate.readFile=audio=>speaker?.read(audio);
     gate.reader=output=>{
       gate(false);
       attach({streams:[output.stream],track:output.stream.getAudioTracks()[0]});
@@ -2340,7 +2423,7 @@
       speak(false);
       const transfer=new AbortController(), audio=new Audio();
       return new Promise(resolve=>{
-        let finished=false, url, stream, idle, started=false, complete=false;
+        let finished=false, url, stream, idle, detach, started=false, complete=false;
         const guestAtStart=!!window.evaWallPrivate;
         const finish=ok=>{
           if (finished) return;
@@ -2351,6 +2434,7 @@
           if (stream) stream.cancel().catch(()=>{});
           audio.onended=audio.onerror=audio.onplaying=null;
           audio.pause();
+          detach?.();
           audio.removeAttribute('src');
           audio.load();
           if (url) URL.revokeObjectURL(url);
@@ -2373,6 +2457,7 @@
               speech_for:id,text,...(streamAudio ? {stream_audio:true} : {})})
           });
           if (finished || !res.ok || !active()) return cancelFile();
+          detach=speak.readFile(audio);
           if (!streamAudio || !res.headers || (res.headers.get('content-type')||'').split(';')[0]!=='application/x-ndjson') {
             const result=await res.json();
             if (finished || !active() || result.turn_id!==id || typeof result.wav!=='string' || !result.wav.startsWith('UklG') ||
@@ -2472,7 +2557,7 @@
         else speak?.reader?.(prepareOutput());
         if (draft && (draft.id!==id || draft.text!==text)) dropDraft();
         event({type:'turn.created',turn:{role:'assistant',id:'core_'+id}});
-        event({type:'output_transcript.added',delta:text});
+        event({type:'output_transcript.added',turn_id:'core_'+id,delta:text});
         if (offload) {
           played=await playDisplay(id,approved,active,timing,elapsed);
           // A completed handoff is not a barge-in. A new answer ID can
@@ -2652,7 +2737,7 @@
       }
       if (direct && (m.turn?.role==='assistant' || m.type==='output_transcript.added')) {
         const q=question;
-        const rid=m.turn?.id || m.turn_id;
+        const rid=m.turn?.id || m.turn_id || m.item?.turn_id;
         // V3 sometimes reports the first assistant words and turn before
         // finalizing the user's words. Keep them on that question only.
         if (q && !q.words && q.id!==acknowledged && !candidate &&
@@ -2679,16 +2764,27 @@
           if (!fileStop) speak(true);
           return event(m);
         }
-        if (!q.answer || (m.turn_id && m.turn_id!==q.answer)) return;
+        if (!q.answer || (rid && rid!==q.answer)) return;
         if (m.type==='output_transcript.added') {
-          if (clean(m.item?.text || m.delta || m.transcript || m.text)) q.output=true;
-          return event(m);
+          const piece=m.item?.text || m.delta || m.transcript || m.text;
+          if (clean(piece)) q.output=true;
+          if (!offload) return event(m);
+          // V3 can emit unlabelled fragments from an abandoned response.
+          // Only the matching final transcript owns the display. Retain
+          // explicitly attributed chunks as a fallback for an empty final.
+          if (rid===q.answer && typeof piece==='string')
+            q.caption=((q.caption || '')+piece).slice(0,12000);
+          return;
         }
         if (m.type==='turn.done' && m.turn.id===q.answer) {
           pastAnswers.add(q.answer);
           if (!clean(m.turn.transcript) && !q.output) {
             handoff(q);
             return;
+          }
+          if (offload) {
+            const caption=clean(m.turn.transcript) || clean(q.caption);
+            if (caption) event({type:'output_transcript.added',turn_id:q.answer,delta:caption});
           }
           seen.add(q.id);
           dropDraft();

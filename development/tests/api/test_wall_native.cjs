@@ -50,6 +50,45 @@ test('Android keeps the original opening for one sender and binds the same sampl
   }
 });
 
+test('native direct audio and the reader share one output, never the microphone',async()=>{
+  const speakers=[],gains=[],links=new Map(),output={};
+  function node() {
+    return {connect(to){links.set(this,to);if(to===output)speakers.push(this);},disconnect(){links.delete(this);}};
+  }
+  class AudioContext {
+    state='running';destination=output;
+    async resume(){} async close(){}
+    createMediaStreamDestination(){return {stream:{getTracks:()=>[]}};}
+    createGain(){const n={...node(),gain:{value:1}};gains.push(n);return n;}
+    createMediaStreamSource(stream){return stream;}
+    createMediaElementSource(audio){return audio;}
+    createDynamicsCompressor(){return {...node(),threshold:{},knee:{},ratio:{},attack:{},release:{}};}
+    createWaveShaper(){return node();}
+  }
+  const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener(){}};
+  window.top=window;
+  vm.runInNewContext(src,{window,location:{pathname:'/wand'},AudioContext,AbortController,setTimeout,clearTimeout});
+  const stop=new AbortController(),native=window.evaNativeMic,remote=node(),file=node();
+  const mic=native.open(()=>assert.fail());
+  try {
+    const bus=native.speaker(remote,stop.signal);
+    bus.gate(true);
+    assert.equal(gains[0].gain.value,1);
+    const detach=bus.read(file);
+    bus.gate(true);
+    assert.equal(gains[0].gain.value,0);
+    assert.equal(links.get(file),links.get(links.get(remote)));
+    assert.equal(speakers.length,1);
+    assert.ok(![...links.values()].includes(mic.stream));
+    detach();
+    assert.ok(!links.has(file));
+    bus.gate(true);
+    assert.equal(gains[0].gain.value,1);
+    stop.abort();
+    assert.equal(links.size,0);
+  } finally {native.finish();}
+});
+
 test('the family calendar labels the last included date even through DST',()=>{
   const window={};
   vm.runInNewContext(src,{window});

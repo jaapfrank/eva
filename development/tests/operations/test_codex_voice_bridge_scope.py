@@ -270,9 +270,16 @@ def test_paired_dialogue_has_one_character_and_only_final_handoff_authority(tmp_
         monkeypatch.setattr(display_speech, "_render", render)
         read = dict(body, speech_for="u1", text="Testantwoord")
         assert client.post(path+"turn", json=read).status_code == 409
-        cfg = dict(offer, bind_speaker_turn=True, display_audio=True)
+        state = svc._load_state()
+        monkeypatch.setattr(svc, "_load_state", lambda: {**state, "main_display": {
+            "enabled": True, "room": "proefkamer", "camera_snapshot_url": "private-marker"}})
+        cfg = dict(offer, bind_speaker_turn=True, display_audio=True, room="verkeerde kamer")
         data = client.post(path+"core/webrtc", json=cfg).json()
         assert data["display_audio"]
+        for cue in [calls[-1]["instructions"], calls[-1]["initial_items"][0]["text"]]:
+            assert "proefkamer" in cue and "schermvullend" in cue
+            assert "private-marker" not in cue and "verkeerde kamer" not in cue
+        assert "proefkamer" not in calls[0]["instructions"]
         auth = dict(session_id=data["session_id"], turn_token=data["turn_token"])
         read.update(auth)
         assert client.post(path+"turn", json=read).status_code == 409
@@ -349,6 +356,10 @@ def test_requested_wall_document_requires_current_speaker_and_only_reads_heading
     service._try_core_conversation_turn.return_value = ("Het staat op het scherm.", None)
     refusal = submit_voice_turn(service, dict(first, turn_id="third"))
     assert "screen_text" not in refusal and "staat op" not in refusal["text"]
+    service._try_core_conversation_turn.return_value = ("De bibliotheek sluit om vijf uur.", None)
+    compact = submit_voice_turn(service, dict(first, turn_id="compact"))
+    assert compact["screen_text"] == "De bibliotheek sluit om vijf uur."
+    assert compact["text"] != compact["screen_text"]
 
 
 def test_wall_calendar_can_select_a_future_week_and_keeps_real_today(tmp_path):

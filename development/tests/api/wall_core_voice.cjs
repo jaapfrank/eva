@@ -778,26 +778,30 @@ test('an interruption closes the remote stream until a new assistant turn',async
 });
 
 test('explicit display uses the actual text before the matching caption and voice, even without provider delegation',async()=>{
-  for (const mode of ['show','deny','guest','hidden']) {
+  for (const mode of ['show','close','deny','guest','hidden']) {
     const sheets=[];
     const document={hidden:mode==='hidden',body:{appendChild:s=>sheets.push(s)},
       addEventListener(){},removeEventListener(){},createElement:()=>({
-        style:{},clientHeight:100,getClientRects:()=>[1],setAttribute(){},appendChild(){},
+        style:{},clientHeight:100,getClientRects:()=>[1],setAttribute(){},appendChild(el){this.button=el;},
         append(h,b){this.header=h;this.content=b;},remove(){sheets.pop();}
       })};
     const card='One\n<img src=x>', text='Dit is je overzicht.';
     const f=fixture(text,false,{direct:true,native:true,offload:true,document,card,shield:mode==='guest'});
-    const transcript=mode==='deny'?'Laat dat niet op het scherm zien.':'Wil je dat op het wands cherm laten zien?';
+    const transcript=mode==='deny'?'Laat dat niet op het scherm zien.':mode==='close'
+      ?'Eva, haal dat eens naar voren.':'Wil je dat op het wands cherm laten zien?';
     const turn={id:'u',role:'user',transcript};
     f.send({type:'turn.created',turn});
     f.send({type:'turn.done',turn});
     await tick();
-    if(mode==='show'){
+    if(mode==='show'||mode==='close'){
       assert.equal(f.jobs[0].show_on_wall,true);
+      assert.match(sheets[0].style.cssText,/position:fixed;top:0;left:0;right:0;bottom:0/);
+      assert.match(sheets[0].header.button.textContent,/Sluiten/);
       assert.equal(sheets[0].header.textContent,text);
       assert.equal(sheets[0].content.textContent,card);
       assert.deepEqual(f.scripts,[text]);
-      f.send({type:'turn.created',turn:{...turn,id:'next'}});
+      if(mode==='close') sheets[0].header.button.onclick();
+      else f.send({type:'turn.created',turn:{...turn,id:'next'}});
       assert.equal(sheets.length,0);
     } else {
       assert.equal(sheets.length,0);
@@ -882,7 +886,11 @@ test('direct speech announced before final user text does not submit a second re
   f.send({type:'output_transcript.added',item:{text:'Hoi!'}});
   f.send({type:'turn.created',turn:answer});
   f.send({type:'turn.done',turn});
+  f.send({type:'output_transcript.added',item:{turn_id:'old',text:'Ik zoek het op.'}});
+  f.send({type:'output_transcript.added',item:{text:'Losse oude zin.'}});
+  assert.equal(f.ui.filter(e=>e.type==='output_transcript.added').length,0);
   f.send({type:'turn.done',turn:{...answer,transcript:'Hoi!'}});
+  assert.deepEqual(f.ui.filter(e=>e.type==='output_transcript.added').map(e=>[e.turn_id,e.delta]),[['a','Hoi!']]);
   await tick();
   assert.equal(f.ui.filter(e=>e.type==='output_transcript.added').length,1);
   assert.equal(f.ui.filter(e=>e.type==='turn.done'&&e.turn.role==='assistant').length,1);
