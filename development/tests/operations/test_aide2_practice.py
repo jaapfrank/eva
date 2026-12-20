@@ -18,6 +18,7 @@ from eva.operations.aide2_decisions import decision_for, owner_report, scope_key
 from eva.operations.aide2_practice import bind_proposal, eligible
 from eva.operations.mcp_plugins.ops_sandbox_tools import OpsSandboxMixin
 from tests.application.test_contact_model import turn
+from tests.operations.test_aide2_pr_proposal import engine as draft_engine  # noqa: F401
 
 
 class FixtureRunner:
@@ -139,3 +140,39 @@ def test_speed_never_offsets_a_regression_or_a_tie():
     assert not improves(base, (CaseResult(True, 0, 4), CaseResult(True, 0, 1)))
     assert improves(base, (CaseResult(True, 0, 2), base[1]))
     assert improves(base, (base[0], CaseResult(False, 0, 2)))
+
+
+def test_only_bound_private_trial_can_reach_real_draft(practice, tmp_path, draft_engine):
+    import asyncio
+    from eva.adapters.connectors.mcp_gateway import McpGatewayToolPlanner
+    from eva.application.conversation import ConversationConflict
+    from eva.operations.appliance_mcp_gateway import _invoke_raw
+    from eva.operations.mcp_plugins import UniversalIntegrationHub
+    from eva.operations.mcp_plugins.catalog import build_appliance_gateway_catalog
+    from eva.providers.mcp_gateway import parse_mcp_gateway_catalog
+
+    user, engine, row = practice
+    engine.sync_practice([row], executor=FixtureRunner())
+    key = json.loads(engine.state_file.read_text())["incidents"][0]["incident_id"]
+    from tests.operations.test_aide2_pr_proposal import FILE as path, TARGET as test
+    repo = draft_engine.repo_root
+    hub = UniversalIntegrationHub(tmp_path)
+    hub.aide2 = Aide2SelfEvolutionEngine(runtime_root=tmp_path, repo_root=repo)
+    name = "aide2_zelfontwikkeling_en_herstel"
+    spec = next(s for s in parse_mcp_gateway_catalog(json.dumps(build_appliance_gateway_catalog()))
+                if s.descriptor.name == name)
+    planner = McpGatewayToolPlanner((spec,), {(name, phase): spec.descriptor.input_schema for phase in ("execute", "observe")})
+    call = Call("draft", name, dict(actie="stel_kern_pr_voor", doel_pad_of_id=key, pas_direct_toe=True,
+        hypothese_of_doel="Reproduceer voorbeeldfout", test_cases_of_pytest=test,
+        nieuwe_code_of_json=json.dumps({path: "VALUE = 2\n"})))
+    with pytest.raises(ConversationConflict):
+        asyncio.run(planner.prepare(user, call))
+    follow(user)
+    with pytest.raises(ConversationConflict):
+        asyncio.run(planner.prepare(turn(principal="else"), call))
+    prepared = asyncio.run(planner.prepare(user, call))
+    result = _invoke_raw(hub, name, prepared.arguments)
+    assert result["ok"] and not result["installed"] and not result["pr_url"], result
+    assert result["evidence"]["tests"] == {test: 1} and not result["image_rehearsal_passed"]
+    assert (repo / path).read_text() == "VALUE = 1\n"
+    assert not _invoke_raw(hub, name, prepared.arguments)["ok"]

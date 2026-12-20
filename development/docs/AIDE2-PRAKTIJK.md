@@ -64,3 +64,31 @@ de bewezen volgende stappen en de werkelijk gemeten modeltijd, toolaanroepen en 
 Een nul zonder gemeten beurten is geen kostenmeting. Vergelijk alleen vergelijkbare opdrachten.
 Houd mislukte, onvolledige en onbewezen taken apart en controleer bij herhaling ook op dubbele effecten.
 Vergelijk pas kosten met bekende tarieven. De meetgegevens zijn geen bewijs dat een advies de oorzaak was.
+
+## Naslag en actueel nieuws
+
+De lokale catalogus bij `discover_tools` is optioneel. Een zoekterm levert hoogstens vier verwijzingen.
+`skill:pocock-tdd` en `skill:vanhorn-last30days` openen de eerste tekstpagina. Volg `next_query` voor het vervolg.
+De brede index bevat uitsluitend metadata en bronlinks. De twee andere collecties bevatten ook
+de oorspronkelijke instructies en Markdown-bijlagen. De lezer controleert de inhoud per bestand.
+Referentietekst verleent geen bevoegdheden. Er worden geen meegeleverde programma's geïnstalleerd.
+Gebruik voor uitvoerbare versies de normale pakketcontrole en de bestaande uitvoerder.
+
+De beheerder kan de index als de lokale Eva-gebruiker reproduceren vanuit de vastgezette versies.
+Voer dit uit vanuit de projectmap in Bash. De doelmap moet nieuw zijn.
+Controleer de inhoud en de licenties voordat de map als `skill-library` in de besloten
+`work/model-providers`-map beschikbaar wordt gemaakt.
+
+```bash
+umask 077
+inputs=$(mktemp -d)
+gh api 'repos/sickn33/agentic-awesome-skills/contents/skills_index.json?ref=72acc7330fc34dfbb871d0cce2c20f55ba12e00c' -H 'Accept: application/vnd.github.raw+json' > "$inputs/0"
+gh api repos/mattpocock/skills/zipball/6634aff3416b6cd9cc6ac825ab68349096ff35eb > "$inputs/1"
+gh api repos/mvanhorn/last30days-skill/zipball/827d1080b3dfde26158dc8705176d3dfbef8061c > "$inputs/2"
+python src/tools/build_reference_library.py "$inputs" "$inputs/skill-library"
+```
+
+Voor algemene Nederlandse nieuwsvragen probeert de bestaande openbare zoekactie eerst
+recente NOS-koppen met bronlinks. Bij onvoldoende actuele koppen en voor specifieke
+onderzoeksvragen blijft de gewone zoekroute beschikbaar. Deze actualiteitscontrole is
+onafhankelijk van de methode voor onderzoek over dertig dagen.
