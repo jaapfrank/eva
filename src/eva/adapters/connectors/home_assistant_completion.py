@@ -5,7 +5,9 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import unquote, urlsplit
 
 from eva.contracts.canonical_json import _reject_constant, _unique_object
-from eva.providers.home_assistant_receipts import BINARY_SERVICE, STATE_PREFIX, STATE_RESOURCE
+from eva.providers.home_assistant_receipts import (
+    BINARY_SERVICE, SET_HVAC_MODE, SET_TEMPERATURE, SET_VOLUME, STATE_PREFIX, STATE_RESOURCE,
+)
 
 
 def _automation_config_target(arguments):
@@ -146,8 +148,8 @@ def _setting(path: str, body: dict[str, object]) -> tuple[str, dict[str, object]
     domain = entity.partition(".")[0]
     fields = body.keys() - {"entity_id"}
     expected: dict[str, object] = {"entity_id": entity}
-    if domain == "climate" and path in ("/api/services/climate/set_temperature", "/api/services/climate/set_hvac_mode"):
-        if path.endswith("/set_temperature"):
+    if domain == "climate" and path in (SET_TEMPERATURE, SET_HVAC_MODE):
+        if path == SET_TEMPERATURE:
             if not fields <= {"temperature", "hvac_mode"} or not isinstance(body.get("temperature"), Decimal):
                 return None
             expected["attributes"] = {"temperature": body["temperature"]}
@@ -157,7 +159,7 @@ def _setting(path: str, body: dict[str, object]) -> tuple[str, dict[str, object]
             if body["hvac_mode"] not in ("heat", "off", "auto", "cool", "heat_cool", "dry", "fan_only"):
                 return None
             expected["state"] = body["hvac_mode"]
-    elif domain == "media_player" and path == "/api/services/media_player/volume_set":
+    elif domain == "media_player" and path == SET_VOLUME:
         level = body.get("volume_level")
         if fields != {"volume_level"} or not isinstance(level, Decimal) or not 0 <= level <= 1:
             return None
