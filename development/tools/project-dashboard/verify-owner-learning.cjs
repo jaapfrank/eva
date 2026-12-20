@@ -8,6 +8,116 @@ const privateReview={updated_at:at,phase:'will_decided',state:'silence',reason:'
 const stuckReview={updated_at:'2026-10-15T10:00:00Z',phase:'will_usage_uncertain',state:'attention',reason:'Geheugenvoorbereiding niet afgerond.',blocker:'review_needs_help',intent_id:null};
 history.latest_review=privateReview;
 history.review_lanes={private:{latest_review:privateReview,unresolved_review:null},household:{latest_review:stuckReview,unresolved_review:stuckReview}};
+const privateWork = {traces:[], denied:true, requests:0};
+async function verifyTraces(page) {
+  const panel = page.getByRole('region', {name:'Leerhistorie'});
+  const header = panel.getByText('Gesprekken en uitvoering', {exact:true});
+  assert.equal(privateWork.requests, 0);
+  const example = {id:'f'.repeat(64), at, channel:'telegram', status:'reply_committed',
+    question:'Privévraag <img src="/private" alt="proef">', answer:'Voorbeeldantwoord',
+    next_step:'Controleer het resultaat.', steps:[
+      {at, kind:'model', index:1, action:'', status:'recorded'},
+      {at, kind:'tool', index:1, action:'zoek_bron', status:'dispatched'},
+      {at, kind:'tool', index:1, action:'zoek_bron', status:'proof_recorded'},
+      {at, kind:'work', index:1, action:'', status:'admitted'},
+      {at, kind:'reply', index:0, action:'', status:'reply_committed'},
+      {at, kind:'telegram', index:0, action:'', status:'delivery_acknowledged'},
+      ...['call_started', 'succeeded', 'verified', 'delivery_claimed', 'delivery_acknowledged']
+        .map(status => ({at, kind:'work', index:1, action:'', status})),
+    ]};
+  const older = Array.from({length:30}, (_, i) => ({...example, id:i.toString(16).padStart(64,'0'),
+    at:new Date(Date.parse(at) - (30-i)*1000).toISOString(), channel:i === 0 ? 'telegram' : i === 29 ? 'voice' : 'dashboard',
+    status:i === 29 ? 'stopped' : 'open', question:'', answer:'', steps:i === 29 ?
+      [{at, kind:'stop', status:'requested', index:0, action:''}] : []}));
+  const uncertain = { ...example, id:'1'.repeat(64), at:new Date(Date.parse(at) - 500).toISOString(),
+    question:'[afgeschermd]', answer:'[afgeschermd]', steps:[
+      {at, kind:'telegram', index:0, action:'', status:'delivery_ambiguous'},
+      {at, kind:'work', index:1, action:'', status:'delivery_ambiguous'}]};
+  // Legacy shared history must never provide data, including after an owner request fails.
+  history.learning.traces = [{...example, question:'Gebruik dit gedeelde antwoord nooit'}];
+  privateWork.traces = [null, ...older, uncertain, example,
+    {...example, id:'2'.repeat(64), steps:[uncertain.steps[0], uncertain.steps[0]]},
+    {...example, id:'3'.repeat(64), steps:Array(257).fill(uncertain.steps[1])},
+    {...example, id:'4'.repeat(64), steps:Array(257).fill(example.steps[0])},
+    {...example, id:'c'.repeat(64), status:'constructor'},
+    {...example, id:'d'.repeat(64), steps:[{...example.steps[1], action:'<img>'}]},
+    {...example, id:'e'.repeat(64), channel:'unknown'}];
+  const refresh = page.getByRole('button', {name:'Vernieuwen', exact:true});
+  await Promise.all([page.waitForResponse(r => r.url().endsWith('/initiatives/history')), refresh.click()]);
+  await header.waitFor();
+  const conversations = panel.locator('details details');
+  assert.equal(await conversations.count(), 0);
+  const denied = panel.getByRole('alert').filter({hasText:'lokale eigenaarsdashboard'});
+  assert.equal(privateWork.requests, 0);
+  await header.click();
+  await denied.waitFor();
+  assert.equal(privateWork.requests, 1);
+  assert.equal(await conversations.count(), 0);
+  assert.doesNotMatch(await panel.innerHTML(), /gedeelde antwoord|Voorbeeldantwoord/);
+  await header.click();
+  await denied.waitFor({state:'detached'});
+  privateWork.denied = false;
+  await header.click();
+  await conversations.first().waitFor();
+  assert.equal(privateWork.requests, 2);
+  assert.equal(await conversations.count(), 30);
+  const summaries = await conversations.locator('summary').allTextContents();
+  assert.match(summaries[0], /^Telegram .*Antwoord vastgelegd$/);
+  assert.match(summaries[1], /^Telegram .*Antwoord vastgelegd$/);
+  assert.match(summaries[2], /^Spraak .*Gestopt$/);
+  assert.ok(summaries.slice(3).every(t => /^Dashboard .*Nog open$/.test(t)));
+  assert.doesNotMatch(await panel.innerHTML(), /Privévraag|Voorbeeldantwoord|zoek_bron/);
+  const first = conversations.first();
+  await first.locator('summary').click();
+  await first.getByText('Verloop', {exact:true}).waitFor();
+  assert.match(await first.innerText(), /Privévraag <img.*Voorbeeldantwoord.*Modelaanvraag 1 · Afgerond.*Hulpmiddel 1 · zoek_bron · Verzonden.*Bewijs vastgelegd.*Controleer het resultaat/s);
+  assert.match(await first.innerText(), /Antwoord · Vastgelegd.*Ontvangst bevestigd door Telegram.*Achtergrondwerk.*Poging 1 · Toegelaten.*Resultaat gemeld.*Werkresultaat gecontroleerd.*Bezorging opgepakt.*Ontvangst bevestigd door kanaal.*wie het bericht heeft gelezen/s);
+  assert.doesNotMatch(await first.innerText(), /taak geslaagd|uitgevoerd|afgeleverd|Antwoord 0/i);
+  assert.equal(await first.locator('img').count(), 0);
+  assert.ok(!(await panel.innerHTML()).includes(example.id));
+  await conversations.nth(1).locator('summary').click();
+  await conversations.nth(1).getByText('Verloop', {exact:true}).waitFor();
+  assert.match(await conversations.nth(1).innerText(), /afgeschermd.*Telegram · Bezorging onzeker.*Ontvangst door kanaal onzeker/s);
+  assert.doesNotMatch(await conversations.nth(1).innerText(), /Ontvangst bevestigd|Werkresultaat gecontroleerd/);
+  await conversations.nth(2).locator('summary').click();
+  await conversations.nth(2).getByText(/Geen vraagtekst beschikbaar/).waitFor();
+  assert.match(await conversations.nth(2).innerText(), /Geen antwoordtekst beschikbaar.*Stopverzoek · Aangevraagd/s);
+  await header.click();
+  await first.waitFor({state:'detached'});
+  assert.doesNotMatch(await panel.innerHTML(), /Privévraag|Voorbeeldantwoord/);
+  privateWork.denied = true;
+  await header.click();
+  await denied.waitFor();
+  assert.equal(privateWork.requests, 3);
+  assert.doesNotMatch(await panel.innerHTML(), /Privévraag|Voorbeeldantwoord|gedeelde antwoord/);
+  await refresh.click();
+  await denied.waitFor({state:'detached'});
+  await header.waitFor();
+  assert.equal(await conversations.count(), 0);
+  privateWork.denied = false;
+  await header.click();
+  await first.locator('summary').click();
+  await first.getByText('Verloop', {exact:true}).waitFor();
+  assert.equal(privateWork.requests, 4);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', {configurable:true, value:true});
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await header.waitFor({state:'detached'});
+  assert.doesNotMatch(await page.content(), /Privévraag|Voorbeeldantwoord/);
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await header.waitFor();
+  assert.equal(privateWork.requests, 4);
+  assert.equal(await conversations.count(), 0);
+  await header.click();
+  await first.locator('summary').click();
+  await first.getByText('Verloop', {exact:true}).waitFor();
+  assert.equal(privateWork.requests, 5);
+}
+
 async function verifyDecisions(page) {
   const panel = page.getByRole('region', {name:'Leerhistorie'});
   const refresh = async (core, expected) => {
@@ -44,6 +154,29 @@ async function verifyDecisions(page) {
   assert.match(measured, /3 keer door advies.*1 gelukt · 1 mislukt · 1 onbekend/s);
   assert.match(measured, /4 keer advies zonder aantoonbare modelwissel.*3 gelukt · 1 mislukt · 0 onbekend/s);
   assert.match(measured, /Of het advies hielp om de hele opdracht af te ronden, blijft onbekend/);
+  const title = 'AIDE² · Wat volgde op het advies?';
+  const unavailable = 'Geen betrouwbare meting van de vervolgstappen beschikbaar.';
+  assert.ok(!measured.includes(title) && !measured.includes(unavailable));
+  const practice = {incidents:4, trials:2, advised:7, verified:3, failed:2, unresolved:2,
+    timed:5, elapsed_ms:3317, measured:4, input_tokens:2100, output_tokens:245, tool_calls:6};
+  const invalidCounts = [{failed:3}, {verified:-1, unresolved:6}, {timed:8}, {measured:8}, {timed:0}, {measured:0},
+    {trials:1.5}, {incidents:'4'}, {tool_calls:null}, {input_tokens:2**53}, {output_tokens:undefined}];
+  for (const [i, bad] of invalidCounts.entries()) {
+    // Change the visible version on every refresh so a previous rejection cannot satisfy the wait.
+    const version = i.toString(16).padStart(2, '0').repeat(32);
+    const text = await refresh({...current, impact:[{...row, version}], practice:{...practice, ...bad}},
+      'Versie ' + version.slice(0, 12));
+    assert.ok(!text.includes(title) && text.includes(unavailable));
+  }
+  const noUsage = await refresh({...current, practice:{...practice, timed:0, elapsed_ms:0, measured:0,
+    input_tokens:0, output_tokens:0, tool_calls:0}}, title);
+  assert.match(noUsage, /Geen tijdmeting beschikbaar.*Geen verbruiksmeting beschikbaar/s);
+  const usage = await refresh({...current, impact:[row], practice}, '3317 ms in totaal bij 5 van 7 adviezen');
+  assert.match(usage, /4 incidenten · 2 proeven.*7 keer advies gegeven/s);
+  assert.match(usage, /Eerste uitlezing na advies.*3 bevestigd · 2 mislukt · 2 nog onbewezen/s);
+  assert.match(usage, /Of de hele opdracht is afgerond, blijft onbekend/);
+  assert.match(usage, /Bij 4 van 7 adviezen samen.*2100 invoertokens · 245 uitvoertokens · 6 keer een hulpmiddel aangeroepen/s);
+  assert.doesNotMatch(usage, /NaN|undefined|€|kosten/i);
 }
 
 (async()=>{let server,origin=process.env.EVA_DASHBOARD_ORIGIN,denied=false,artifactReads=0,writes=0;const errors=[],external=[];
@@ -51,6 +184,20 @@ if(!origin){server=http.createServer((req,res)=>{const u=new URL(req.url,'http:/
 if(u.pathname===base||u.pathname===base+'/'){res.setHeader('Content-Type','text/html');return res.end(fs.readFileSync(path.join(dist,'index.html')));}
 if(u.pathname.startsWith(base+'/assets/')){const f=path.join(dist,'assets',path.basename(u.pathname));res.setHeader('Content-Type',f.endsWith('.js')?'text/javascript':'text/css');return res.end(fs.readFileSync(f));}
 res.setHeader('Content-Type','application/json');
+if(u.pathname===base+'/work/traces'){
+  assert.equal(req.method, 'POST');
+  assert.equal(req.headers['content-type'], 'application/json');
+  assert.equal(u.search, '');
+  let body = '';
+  req.on('data', x => body += x);
+  req.on('end', () => {
+    assert.equal(body, '{}');
+    privateWork.requests++;
+    if(privateWork.denied) res.writeHead(403);
+    res.end(JSON.stringify({traces:privateWork.traces}));
+  });
+  return;
+}
 if(u.pathname===base+'/initiatives/history'){if(denied){res.writeHead(503);return res.end('{}');}return res.end(JSON.stringify(history));}
 if(u.pathname.endsWith('/artifact')){artifactReads++;return res.end('Full synthetic contribution');}
 if(u.pathname===base+'/initiatives/feedback'&&req.method==='POST'){let body='';req.on('data',x=>body+=x);req.on('end',()=>{const p=JSON.parse(body);assert.equal(p.intent_id,card.intent_id);card.feedback=p.feedback;writes++;res.end(JSON.stringify({status:'recorded',intent_id:p.intent_id}));});return;}
@@ -65,10 +212,11 @@ if(server){await page.getByRole('article',{name:'Gedeeld huisinitiatief',exact:t
 await page.getByLabel('Feedback: Synthetic contribution',{exact:true}).fill('Dit is bruikbaar');await page.getByRole('button',{name:'Feedback bewaren'}).click();await page.getByText('Dit is bruikbaar',{exact:true}).waitFor();assert.equal(writes,1);
 await page.getByText('Werkelijk geïnstalleerd volgens het ontvangstbewijs',{exact:true}).waitFor();await page.getByText('Toepassing aangevraagd',{exact:true}).waitFor();await page.getByText('Referentie behouden',{exact:true}).first().waitFor();
 assert.match(await page.getByRole('region',{name:'Leerhistorie'}).innerText(),/Later als gesprekscontext aangeboden/);
-await verifyDecisions(page);}
+await verifyDecisions(page);await verifyTraces(page);}
 if(process.env.EVA_DASHBOARD_SCREENSHOT)await page.screenshot({path:process.env.EVA_DASHBOARD_SCREENSHOT,fullPage:true});
 await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
-if(server){denied=true;await page.getByRole('button',{name:'Vernieuwen',exact:true}).click();await page.getByRole('alert').waitFor();assert.equal(await page.getByText('Versie dddddddddddd',{exact:true}).count(),0);assert.equal(await page.getByText('Synthetic derived style',{exact:true}).count(),0);assert.equal(await page.getByText('Full synthetic contribution',{exact:true}).count(),0);}
+if(server){denied=true;await page.getByRole('button',{name:'Vernieuwen',exact:true}).click();await page.getByRole('alert').waitFor();assert.equal(await page.getByText('AIDE² · Wat volgde op het advies?',{exact:true}).count(),0);assert.equal(await page.getByText('Versie dddddddddddd',{exact:true}).count(),0);assert.equal(await page.getByText('Synthetic derived style',{exact:true}).count(),0);assert.equal(await page.getByText('Full synthetic contribution',{exact:true}).count(),0);}
+if(server)assert.doesNotMatch(await page.content(), /Privévraag|Voorbeeldantwoord|Gesprekken en uitvoering/);
 assert.deepEqual(errors,[]);assert.deepEqual(external,[]);console.log(JSON.stringify({contract:'EvaOwnerLearningBrowserProof/v1',status:'passed',mode:server?'isolated':'installed',feedbackWrite:server?1:0,artifactOnRequest:!!server,mobileWidth:390,authorityFailureClears:!!server,modelCalls:0,javascriptErrors:0}));
 }finally{await browser.close();if(server)await new Promise(r=>server.close(r));}
 })().catch(e=>{console.error(e.stack);process.exitCode=1;});

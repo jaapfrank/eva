@@ -1,4 +1,5 @@
 import React from 'react';
+import { readPrivateWork } from './project-activity';
 const stages = { candidate: 'Kandidaat voorgesteld', evaluation: 'Vergelijking uitgevoerd', selection: 'Keuze vastgelegd', review: 'Klaargezet voor onafhankelijke beoordeling', application_request: 'Toepassing aangevraagd', application_status: 'Toepassingsstatus vastgelegd' };
 const states = { reference_retained: 'Referentie behouden', tie_reference_retained: 'Gelijkspel · referentie behouden', baseline_retained: 'Referentie behouden', candidate_selected: 'Kandidaat geselecteerd', completed: 'Proces afgerond', queued: 'Ingepland', waiting: 'Wacht op vervolg', rejected: 'Afgewezen', unconfirmed: 'Niet bevestigd' };
 const date = value => value ? new Date(value).toLocaleString('nl-NL') : 'Niet vastgelegd';
@@ -76,6 +77,40 @@ function DecisionImpact({ windows }) {
   </>;
 }
 
+function Practice({ report }) {
+  if (report == null) return null;
+  const counts = ['incidents', 'trials', 'advised', 'verified', 'failed', 'unresolved',
+    'timed', 'elapsed_ms', 'measured', 'input_tokens', 'output_tokens', 'tool_calls'];
+  if (!validCounts(report, counts) || report.verified + report.failed + report.unresolved !== report.advised
+      || report.timed > report.advised || report.measured > report.advised
+      || (!report.timed && report.elapsed_ms)
+      || (!report.measured && (report.input_tokens || report.output_tokens || report.tool_calls))) {
+    return <p>Geen betrouwbare meting van de vervolgstappen beschikbaar.</p>;
+  }
+  return <>
+    <h3>AIDE² · Wat volgde op het advies?</h3>
+    <div className="component-health">
+      <article className="card">
+        <strong>Van ervaring naar advies</strong>
+        <p>{report.incidents} {report.incidents === 1 ? 'incident' : 'incidenten'} · {report.trials} {report.trials === 1 ? 'proef' : 'proeven'}</p>
+        <small>{report.advised} keer advies gegeven</small>
+      </article>
+      <article className="card">
+        <strong>Eerste uitlezing na advies</strong>
+        <p>{report.verified} bevestigd · {report.failed} mislukt · {report.unresolved} nog onbewezen</p>
+        <small>Deze controle zegt alleen iets over de uitlezing. Of de hele opdracht is afgerond, blijft onbekend.</small>
+      </article>
+      <article className="card">
+        <strong>Gemeten modelgebruik</strong>
+        <p>{report.timed ? <>{report.elapsed_ms} ms in totaal bij {report.timed} van {report.advised} adviezen</> : 'Geen tijdmeting beschikbaar.'}</p>
+        <small>{report.measured ? <>Bij {report.measured} van {report.advised} adviezen samen<br />
+          {report.input_tokens} invoertokens · {report.output_tokens} uitvoertokens · {report.tool_calls} keer een hulpmiddel aangeroepen</>
+          : 'Geen verbruiksmeting beschikbaar.'}</small>
+      </article>
+    </div>
+  </>;
+}
+
 function CoreLearning({ report }) {
   const counts = ['observations', 'rejected', 'incomplete', 'corrections', 'rules', 'before', 'after', 'cases', 'uses'];
   if (!validReport(report, counts) || report.rejected > report.observations
@@ -115,6 +150,7 @@ function CoreLearning({ report }) {
     </div>
     <h3>AIDE² · Beslissingen in de praktijk</h3>
     <DecisionImpact windows={report.impact} />
+    <Practice report={report.practice} />
   </>;
 }
 
@@ -145,9 +181,107 @@ function SkillCheck({ report }) {
   </>;
 }
 
+const channels = { telegram: 'Telegram', dashboard: 'Dashboard', voice: 'Spraak' };
+const turnStates = { reply_committed: 'Antwoord vastgelegd', silent: 'Geen antwoord', stopped: 'Gestopt', failed: 'Mislukt', open: 'Nog open' };
+const stepKinds = { model: 'Modelaanvraag', tool: 'Hulpmiddel', stop: 'Stopverzoek', reply: 'Antwoord', telegram: 'Telegram', work: 'Poging' };
+const stepStates = {
+  model: { admitted: 'Toegelaten', recorded: 'Afgerond', failed: 'Mislukt' },
+  tool: { admitted: 'Toegelaten', prepared: 'Voorbereid', dispatch_admitted: 'Verzending toegestaan',
+    dispatched: 'Verzonden', proof_recorded: 'Bewijs vastgelegd', conflict: 'Tegenstrijdige informatie',
+    timed_out: 'Wachttijd verstreken', rejected: 'Geweigerd', failed: 'Mislukt', needs_help: 'Hulp nodig' },
+  stop: { requested: 'Aangevraagd' },
+  reply: { reply_committed: 'Vastgelegd', silent: 'Geen antwoord' },
+  telegram: { delivery_acknowledged: 'Ontvangst bevestigd door Telegram', delivery_ambiguous: 'Bezorging onzeker' },
+  work: { admitted: 'Toegelaten', call_started: 'Gestart', succeeded: 'Resultaat gemeld',
+    verified: 'Werkresultaat gecontroleerd', ambiguous: 'Uitkomst onzeker', failed: 'Mislukt',
+    needs_help: 'Hulp nodig', stopped: 'Gestopt', delivery_claimed: 'Bezorging opgepakt',
+    delivery_ambiguous: 'Ontvangst door kanaal onzeker', delivery_acknowledged: 'Ontvangst bevestigd door kanaal' },
+};
+const known = (labels, key) => typeof key === 'string' && Object.hasOwn(labels, key);
+const validTime = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)$/.test(value)
+  && Number.isFinite(Date.parse(value));
+const traceText = value => typeof value === 'string' && value.length <= 1000 && Array.from(value).length <= 500;
+
+function validTrace(row) {
+  if (!Array.isArray(row?.steps) || row.steps.length > 513) return false;
+  const work = row.steps.filter(step => step?.kind === 'work').length;
+  const telegram = row.steps.filter(step => step?.kind === 'telegram').length;
+  return work <= 256 && telegram <= (row.channel === 'telegram' ? 1 : 0) && row.steps.length - work - telegram <= 256
+    && typeof row?.id === 'string' && /^[a-f0-9]{64}$/.test(row.id) && validTime(row.at)
+    && known(channels, row.channel) && known(turnStates, row.status)
+    && [row.question, row.answer, row.next_step].every(traceText)
+    && row.steps.every(step =>
+      validTime(step?.at) && known(stepStates, step.kind) && known(stepStates[step.kind], step.status)
+      && Number.isSafeInteger(step.index) && step.index >= 0
+      && (step.action === '' || (step.kind === 'tool' && typeof step.action === 'string'
+          && /^[a-z][a-z0-9_]{0,63}$/.test(step.action))));
+}
+
+function Disclosure({ title, children }) {
+  // A collapsed view must not keep private excerpts in the document.
+  const [open, setOpen] = React.useState(false);
+  return <details className="card" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary style={{ cursor: 'pointer' }}><strong>{title}</strong></summary>
+    {open && children}
+  </details>;
+}
+
+function OwnerTraces() {
+  const [traces, setTraces] = React.useState();
+  React.useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    readPrivateWork('/internal/v1/dashboard/work/traces', signal).then(data => {
+      if (!signal.aborted) setTraces(Array.isArray(data?.traces) ? data.traces : null);
+    }).catch(() => { if (!signal.aborted) setTraces(null); });
+    return () => controller.abort();
+  }, []);
+  if (traces === undefined) return <p role="status">Gesprekken ophalen…</p>;
+  if (traces === null) return <p role="alert">Open het lokale eigenaarsdashboard om gesprekken te bekijken.</p>;
+  const unique = new Map(traces.filter(validTrace).map(row => [row.id, row]));
+  const rows = [...unique.values()].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 30);
+  if (!rows.length) return <p>Geen gesprekken beschikbaar.</p>;
+  return <>
+    <small>Alleen voor de eigenaar. Je ziet maximaal 30 recente gesprekken.
+      Een vastgelegd antwoord of een verzonden opdracht bewijst nog geen geslaagde uitvoering.</small>
+    {rows.map(row => <Disclosure key={row.id}
+      title={channels[row.channel] + ' · ' + date(row.at) + ' · ' + turnStates[row.status]}>
+      <TraceContent row={row} />
+    </Disclosure>)}
+  </>;
+}
+
+function TraceSteps({ steps }) {
+  return <ol>{steps.map((step, i) =>
+    <li key={i}>
+      <small><time dateTime={step.at}>{date(step.at)}</time></small><br />
+      {stepKinds[step.kind]}{step.index > 0 && ' ' + step.index}{step.action && <> · <code>{step.action}</code></>}
+      {' · '}{stepStates[step.kind][step.status]}
+    </li>)}</ol>;
+}
+
+function TraceContent({ row }) {
+  const foreground = row.steps.filter(step => step.kind !== 'work');
+  const work = row.steps.filter(step => step.kind === 'work');
+  return <>
+    <p className="memory-excerpt"><strong>Vraag</strong><br />{row.question || 'Geen vraagtekst beschikbaar.'}</p>
+    <p className="memory-excerpt"><strong>Antwoord van Eva</strong><br />{row.answer || 'Geen antwoordtekst beschikbaar.'}</p>
+    <strong>Verloop</strong>
+    {foreground.length ? <TraceSteps steps={foreground} /> : <p>Geen gespreksstappen vastgelegd.</p>}
+    {work.length > 0 && <>
+      <strong>Achtergrondwerk</strong>
+      <TraceSteps steps={work} />
+    </>}
+    {row.steps.some(step => step.status === 'delivery_acknowledged') &&
+      <small>De ontvangstbevestiging van het kanaal zegt niets over wie het bericht heeft gelezen.</small>}
+    <p><strong>Volgende stap</strong><br />{row.next_step || 'Geen vervolgstap vastgelegd.'}</p>
+  </>;
+}
+
 export default function OwnerLearning({ learning }) {
   return <section className="owner-panel" aria-label="Leerhistorie"><h2>Leren en dromen</h2>
     <p>Reflectie, voorstellen en werkelijk toepassen zijn afzonderlijke stappen. Deze pagina leest bestaande registraties en start geen verbeterproef.</p>
+    <Disclosure title="Gesprekken en uitvoering"><OwnerTraces /></Disclosure>
     <h3>AIDE² · Leren in de kern van Eva</h3>
     <CoreLearning report={learning.core_learning} />
     <h3>AIDE² · Testresultaten en gebruik</h3>

@@ -8,14 +8,18 @@ const known = row => row && typeof row.name === 'string' && row.name.trim() && r
     : typeof row.branch === 'string' && (row.status === 'stale' || (typeof row.latest?.subject === 'string'
       && /^[a-f0-9]{12}$/.test(row.latest?.revision) && Number.isFinite(Date.parse(row.latest?.at))))));
 
-export async function readProjects(endpoint, signal) {
-  const response = await fetch(endpoint + '/projects', {
+export async function readPrivateWork(url, signal) {
+  const response = await fetch(url, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
     credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
   });
   if (response.status === 401 || response.status === 403) throw new Error('Toegang tot privéwerk is verlopen.');
   if (!response.ok) return null;
-  const data = await response.json().catch(() => null);
+  return response.json().catch(() => null);
+}
+
+export async function readProjects(endpoint, signal) {
+  const data = await readPrivateWork(endpoint + '/projects', signal);
   return data?.contract === 'EvaOwnerProjects/v1' && Array.isArray(data.projects)
     && data.projects.length <= 7 && data.projects.every(known) ? data.projects : null;
 }
