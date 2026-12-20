@@ -1018,7 +1018,10 @@
       }
       const shared = cfg.sharedFrames === true;
       const src = shared ? null : ctx.createMediaStreamSource(captureStream);
-      const sp = shared ? null : ctx.createScriptProcessor(2048, 1, 1);
+      // The cold browser tap has no wake pre-roll. Feed its opening buffer
+      // every ~21 ms at 48 kHz, without changing native or shared capture.
+      const coldTap = cfg.cloneTrack && typeof cfg.onPcm16Chunk === 'function';
+      const sp = shared ? null : ctx.createScriptProcessor(coldTap ? 1024 : 2048, 1, 1);
       const zeroGain = shared ? null : ctx.createGain();
       if (zeroGain) zeroGain.gain.value = 0;
       const PCM_RATE = 16000;
