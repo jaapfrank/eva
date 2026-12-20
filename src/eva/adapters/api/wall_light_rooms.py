@@ -44,8 +44,7 @@ WALL_LIGHT_ROOMS_JS = r"""
       add(card, 'div', 'cal-empty', 'Home Assistant is niet verbonden.');
       return;
     }
-    // Filter the presentation only. Offline lights still belong to a room.
-    const rooms = (ha.rooms || []).filter(room => Array.isArray(room.lights) && room.lights.length);
+    const rooms = ha.rooms || [];
     const count = rooms.filter((room) => room.room_key).length;
     if (count) add(header, 'span', 'check-meta', count === 1 ? '1 kamer' : count + ' kamers');
     const status = add(card, 'div', 'check-meta');
@@ -76,8 +75,9 @@ WALL_LIGHT_ROOMS_JS = r"""
       title.style.whiteSpace = 'normal';
       title.style.overflowWrap = 'anywhere';
       const live = total - room.offline;
-      add(group, 'span', 'ha-tile-state',
+      add(group, 'span', 'ha-tile-state', !total ? 'Geen lampen' :
         room.on + ' van ' + total + ' aan' + (room.offline ? ' · ' + room.offline + ' offline' : ''));
+      if (!total) continue;
       if (room.room_key) {
         const actions = add(group, 'div', 'pill-row');
         button(actions, 'Aan', room.label, {room_key: room.room_key, desired: 'on'}, room.on === live);
