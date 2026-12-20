@@ -2475,7 +2475,12 @@
         event({type:'output_transcript.added',delta:text});
         if (offload) {
           played=await playDisplay(id,approved,active,timing,elapsed);
-          if (played && !script) counts.played_replies++;
+          // A completed handoff is not a barge-in. A new answer ID can
+          // open immediately, but the retired speaker IDs stay blocked.
+          if (played && active() && !script) {
+            interrupted=false;
+            counts.played_replies++;
+          }
           return;
         }
         let failedPreview=false;

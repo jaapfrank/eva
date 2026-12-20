@@ -103,6 +103,18 @@ test('a late handoff mutes the boosted WebRTC element before playback and stale 
   await tick();
   assert.equal(w.pc.evaDelivery.played_replies,1);
   assert.equal(w.element.muted,true);
+  const next={role:'user',id:'next',transcript:'Waarom is de lucht blauw?'};
+  w.deliver({type:'turn.created',turn:next});
+  w.deliver({type:'turn.created',turn:{role:'assistant',id:'direct'}});
+  assert.equal(w.element.muted,true);
+  const answer={role:'assistant',id:'fresh',transcript:'Door verstrooiing.'};
+  w.deliver({type:'turn.created',turn:answer});
+  assert.equal(w.element.muted,false);
+  assert.equal(w.track.enabled,true);
+  assert.equal(w.element._evaBoostGraph.gain.gain.value,1);
+  w.deliver({type:'turn.done',turn:next});
+  w.deliver({type:'turn.done',turn:answer});
+  assert.equal(w.calls.length,2);
   w.pc.evaCloseCore();
 });
 
