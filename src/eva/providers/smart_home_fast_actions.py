@@ -282,6 +282,12 @@ class SmartHomeFastActions:
                 or learned_controls.lookup(turn, self._ha.endpoint_url, SMART_HOME_LIVE.name))
         return call if call is not None and self._may_reuse(turn, call) else None
 
+    def discovered_read_result(self, turn, receipts):
+        if (len(receipts) == 2 and receipts[0].call.name == "discover_tools"
+                and learned_controls.is_read(receipts[1].call) and self._may_reuse(turn, receipts[1].call)):
+            return learned_controls.first_read_result(turn, receipts[1], SMART_HOME_LIVE.name, prior=receipts[:1])
+        return None
+
     def explicit_command_result(self, turn, receipt):
         if receipt.output.get("action_admitted") is False:
             return None

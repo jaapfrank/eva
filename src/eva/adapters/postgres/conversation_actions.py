@@ -413,6 +413,11 @@ class PostgresConversationActions:
         reader = getattr(provider, "explicit_command_result", None)
         return reader(turn, receipt) if callable(reader) else None
 
+    def discovered_read_result(self, turn, receipts):
+        provider = self._external_tool_by_action.get(receipts[-1].call.name)
+        reader = getattr(provider, "discovered_read_result", None)
+        return reader(turn, receipts) if callable(reader) else None
+
     def direct_voice_reply(self, turn, receipts):
         if len(receipts) != 1:
             return None

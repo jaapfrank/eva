@@ -200,6 +200,25 @@ def _subject(intent):
                                   "bij", "van", "in", "op", "actuele", "huidige"}
 
 
+def _catalog_before_read(index: ConversationActionReceipt, reading: ConversationActionReceipt) -> bool:
+    """Only a successful, attested catalog read may precede a new read binding."""
+    if index.call.name != "discover_tools" or not is_read(reading.call):
+        return False
+    from eva.application.outcome_learning import receipt_failures
+    from eva.application.practice_skill import is_read_evidence
+    from eva.application.tool_discovery import catalog_receipt
+
+    proof = index.output.get("proof")
+    evidence = proof.get("evidence") if isinstance(proof, dict) else None
+    return (catalog_receipt(index) and index.output.get("durable") is True and isinstance(evidence, dict)
+            and evidence.get("source") == "mcp_gateway_read" and is_read_evidence(evidence)
+            and isinstance(observation := evidence.get("observation"), dict) and observation.get("ok") is True
+            and observation == index.output.get("result")
+            and not any(r.output.get("action_admitted") is False or r.output.get("external_state_verified") is False
+                        or r.output.get("verification_conflict") or r.output.get("recoverable_read_error")
+                        or receipt_failures(r) for r in (index, reading)))
+
+
 def _verified_binding(turn, receipts, name):
     if not receipts:
         return
@@ -208,9 +227,11 @@ def _verified_binding(turn, receipts, name):
     if not (intent := _intent(turn, fact=fact)):
         return
     if (receipt.call.name != name or receipt.call.call_id.startswith(("eva_lights_", _PREFIX))
-            or receipt.output.get("status") != "verified"
-            or any(r.call.name != name or r.output.get("action_admitted") is not False for r in receipts[:-1])):
+            or receipt.output.get("status") != "verified"):
         return
+    if any(r.call.name != name or r.output.get("action_admitted") is not False for r in receipts[:-1]):
+        if len(receipts) != 2 or not _catalog_before_read(receipts[0], receipt):
+            return
     if fact:
         target = receipt.call.arguments.get("target")
         if _arguments(intent, target, "read_local_fact") and result(receipt):
@@ -260,9 +281,9 @@ def _verified_binding(turn, receipts, name):
     return intent, item, answer
 
 
-def first_read_result(turn, receipt, name):
+def first_read_result(turn, receipt, name, *, prior=()):
     """Only a complete single reading can finish the initial model turn."""
-    if is_read(receipt.call) and (binding := _verified_binding(turn, (receipt,), name)):
+    if is_read(receipt.call) and (binding := _verified_binding(turn, (*prior, receipt), name)):
         return binding[2]
     return None
 

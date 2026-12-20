@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from eva.adapters.model.tool_namespaces import direct_tool_hints, function_defer_loading
-from eva.adapters.model.tool_relevance import compact_catalog, direct_candidates
+from eva.adapters.model.tool_relevance import compact_catalog, preference_for_turn
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
 from eva.application.character_style import PRIVATE_FILE, dialogue_direction, has_selected_style, personal_style, resolve_character
 from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
@@ -2582,14 +2582,8 @@ class PydanticConversationModel:
         self_context: tuple[str, ...] = (),
         context_archive=None,
     ) -> ConversationModelResult:
-        from eva.application.background_execution import background_execution_namespace
-        from eva.application.voice_context import current_voice_context
-        preferred = None
-        if (turn.audience.kind == "private_person" and current_voice_context() is None
-                and turn.observation_binding is None and not guest_turn(turn) and not guest_turn(memory.recall)
-                and background_execution_namespace(turn) is None):
-            preferred = direct_candidates(turn.text, self._conversation_tool_descriptors, available_actions,
-                                          completed_action, prior_actions, conversation_id=turn.conversation_id)
+        preferred = preference_for_turn(turn, memory, self._conversation_tool_descriptors, available_actions,
+                                        completed_action, prior_actions, self_context, self._discoverable_action_names)
         with direct_tool_hints(preferred or frozenset()):
             return self._generate_with_catalog(turn, identity, memory, recent_messages, available_actions,
                 completed_action, prior_actions, self_context, context_archive, preferred)

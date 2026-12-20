@@ -1724,13 +1724,18 @@ class LivingConversation:
                 voice.event({"type": "action_finished", "name": call.name,
                              "status": completed.output.get("status", "unknown")})
             from eva.application.outcome_learning import receipt_failures
-            if (len(receipts) == 1 and not memory_searched and not is_ephemeral_guest and initiative is None
-                    and callable(command_result) and callable(guard_factory)
+            # The provider must attest the full sequence. A catalog lookup alone
+            # never proves the requested result or permits skipping another goal.
+            after_lookup = (len(receipts) == 2 and receipts[0].call.name == "discover_tools"
+                            and voice is None and turn.audience.kind == "private_person")
+            finish = getattr(self._actions, "discovered_read_result", None) if after_lookup else command_result
+            if ((len(receipts) == 1 or after_lookup) and not memory_searched and not is_ephemeral_guest
+                    and initiative is None and callable(finish) and callable(guard_factory)
                     and not needs_read_grant(completed) and not receipt_failures(completed)):
                 checkpoint()
                 check_cancellation()
-                direct = command_result(turn, completed)
-                direct_guard = guard_factory(turn, (completed,)) if direct else None
+                direct = finish(turn, tuple(receipts)) if after_lookup else finish(turn, completed)
+                direct_guard = guard_factory(turn, tuple(receipts)) if direct else None
                 if isinstance(direct, str) and direct.strip() and callable(direct_guard):
                     reply_guard = direct_guard
                     generated = ConversationModelResult(direct, "eva:direct-command" if explicit else generated.provider)
