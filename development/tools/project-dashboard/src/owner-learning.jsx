@@ -202,6 +202,11 @@ const validTime = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\
   && Number.isFinite(Date.parse(value));
 const traceText = value => typeof value === 'string' && value.length <= 1000 && Array.from(value).length <= 500;
 
+function timedStep(step) {
+  return (step.kind === 'model' && ['recorded', 'failed'].includes(step.status))
+    || (step.kind === 'tool' && ['proof_recorded', 'failed', 'conflict', 'timed_out', 'needs_help', 'rejected'].includes(step.status));
+}
+
 function validTrace(row) {
   if (!Array.isArray(row?.steps) || row.steps.length > 513) return false;
   const work = row.steps.filter(step => step?.kind === 'work').length;
@@ -213,6 +218,7 @@ function validTrace(row) {
     && row.steps.every(step =>
       validTime(step?.at) && known(stepStates, step.kind) && known(stepStates[step.kind], step.status)
       && Number.isSafeInteger(step.index) && step.index >= 0
+      && (!Object.hasOwn(step, 'elapsed_ms') || (timedStep(step) && validCounts(step, ['elapsed_ms'])))
       && (step.action === '' || (step.kind === 'tool' && typeof step.action === 'string'
           && /^[a-z][a-z0-9_]{0,63}$/.test(step.action))));
 }
@@ -244,30 +250,62 @@ function OwnerTraces() {
   return <>
     <small>Alleen voor de eigenaar. Je ziet maximaal 30 recente gesprekken.
       Een vastgelegd antwoord of een verzonden opdracht bewijst nog geen geslaagde uitvoering.</small>
-    {rows.map(row => <Disclosure key={row.id}
+    {rows.map((row, i) => <Disclosure key={row.id}
       title={channels[row.channel] + ' · ' + date(row.at) + ' · ' + turnStates[row.status]}>
-      <TraceContent row={row} />
+      <TraceContent row={row} history={rows.slice(i + 1)} />
     </Disclosure>)}
   </>;
 }
 
-function TraceSteps({ steps }) {
+function previousTurn(row, history) {
+  // Compare only within the currently authorized page. Never group hidden,
+  // truncated or unanswered requests, even when their placeholders match.
+  // A voice channel can span several rooms. The private trace has no device binding.
+  if (row.channel === 'voice') return;
+  if (!row.question.trim() || row.question.includes('[afgeschermd]') || row.question.endsWith('…')
+      || row.status !== 'reply_committed') return;
+  const [previous, older] = history.filter(item => item.channel === row.channel && item.question === row.question);
+  if (previous?.status !== 'reply_committed' || Date.parse(previous.at) >= Date.parse(row.at)
+      || (older && Date.parse(older.at) === Date.parse(previous.at))) return;
+  return previous;
+}
+
+function StepTime({ step, previous }) {
+  if (!timedStep(step)) return null;
+  if (step.elapsed_ms === undefined) return <small> · Duur onbekend</small>;
+  const earlier = step.action && step.status === 'proof_recorded' && previous?.steps.filter(item =>
+    item.kind === 'tool' && item.index === step.index && item.action === step.action
+    && item.status === step.status && item.elapsed_ms !== undefined);
+  return <> · <strong>{step.elapsed_ms} ms</strong>
+    {earlier?.length === 1 && <small> · Bij de vorige gelijke vraag in dit kanaal {earlier[0].elapsed_ms} ms</small>}
+  </>;
+}
+
+function TraceSteps({ steps, previous }) {
   return <ol>{steps.map((step, i) =>
     <li key={i}>
       <small><time dateTime={step.at}>{date(step.at)}</time></small><br />
       {stepKinds[step.kind]}{step.index > 0 && ' ' + step.index}{step.action && <> · <code>{step.action}</code></>}
-      {' · '}{stepStates[step.kind][step.status]}
+      {' · '}{stepStates[step.kind][step.status]}<StepTime step={step} previous={previous} />
     </li>)}</ol>;
 }
 
-function TraceContent({ row }) {
+function TraceContent({ row, history }) {
   const foreground = row.steps.filter(step => step.kind !== 'work');
   const work = row.steps.filter(step => step.kind === 'work');
+  const models = new Set(foreground.filter(step => step.kind === 'model').map(step => step.index)).size;
+  const tools = new Set(foreground.filter(step => step.kind === 'tool').map(step => step.index)).size;
   return <>
     <p className="memory-excerpt"><strong>Vraag</strong><br />{row.question || 'Geen vraagtekst beschikbaar.'}</p>
     <p className="memory-excerpt"><strong>Antwoord van Eva</strong><br />{row.answer || 'Geen antwoordtekst beschikbaar.'}</p>
     <strong>Verloop</strong>
-    {foreground.length ? <TraceSteps steps={foreground} /> : <p>Geen gespreksstappen vastgelegd.</p>}
+    {(tools > 0 || models > 0) && <p>
+      {tools > 0 && <>{tools} {tools === 1 ? 'stap met een hulpmiddel' : 'stappen met hulpmiddelen'} · </>}
+      {models
+        ? models + (models === 1 ? ' modelaanvraag' : ' modelaanvragen')
+        : 'Geen modelaanvraag geregistreerd'}<br />
+      <small>Elke tijdmeting geldt voor één stap.</small></p>}
+    {foreground.length ? <TraceSteps steps={foreground} previous={previousTurn(row, history)} /> : <p>Geen gespreksstappen vastgelegd.</p>}
     {work.length > 0 && <>
       <strong>Achtergrondwerk</strong>
       <TraceSteps steps={work} />

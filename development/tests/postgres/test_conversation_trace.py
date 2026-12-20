@@ -250,6 +250,7 @@ def test_direct_tool_between_two_model_requests_in_one_second(selected_private_c
         ("model", "admitted", 1), ("model", "recorded", 1), ("tool", "proof_recorded", 1),
         ("model", "admitted", 2), ("model", "recorded", 2), ("reply", "reply_committed", 0)]
     assert [datetime.fromisoformat(s["at"]).microsecond for s in row["steps"]] == list(range(100000, 700000, 100000))
+    assert [s.get("elapsed_ms") for s in row["steps"] if s["status"] == "recorded"] == [100, 100]
     step = row["steps"][2]
     assert step["action"] == call.name and "elapsed_ms" in step and step["elapsed_ms"] >= 0
     data = c.timeline.events("conversation:" + doc.source_ref)[-1].payload["data"]["action_timing"]
@@ -349,3 +350,41 @@ def test_unbound_or_shared_action_never_adds_metadata(channel, principal):
     with action_timing.capture(turn):
         action_timing.completed(logging.getLogger(), turn, receipt, 1, 5)
         assert not action_timing.reply_metadata(turn)
+
+
+@pytest.mark.parametrize("delay", [7, 35])
+def test_actual_reply_time_controls_correction_and_preserves_receipt(selected_private_case, monkeypatch, delay):
+    import logging
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+    from eva.application import action_timing
+    from eva.application.conversation import ConversationActionCall, ConversationActionReceipt, ConversationTurn, GroundedReply
+    from tests.postgres.test_outcome_practice import _replay
+
+    c = selected_private_case
+    doc = _seed(c, "original", 60, "Controleer de bron.")
+    _step(c, doc, conflict=True)
+    turn = ConversationTurn.private(doc.tenant_id, doc.installation_id, doc.principal_id, doc.conversation_id,
+                                    doc.source_ref, "Controleer de bron.", doc.occurred_at)
+    finished = NOW - timedelta(seconds=60-delay) + timedelta(milliseconds=375)
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return finished
+
+    monkeypatch.setattr(action_timing, "datetime", Clock)
+    journal = PostgresConversationJournal(c.engine, c.reader._scope)
+    reply = GroundedReply(turn.conversation_id, turn.message_id, "Bron geraadpleegd.", (), turn.occurred_at, "test")
+    with journal.execution(turn):
+        receipt = ConversationActionReceipt(ConversationActionCall("id", "discover_connector_tools", {}),
+                                            {"durable": True, "status": "verified"})
+        action_timing.completed(logging.getLogger(), turn, receipt, 1, 725)
+        journal.commit_reply(turn, reply)
+        assert journal.committed_reply(turn) == reply
+    trace, = _read(c)
+    assert [(s["status"], s["elapsed_ms"]) for s in trace["steps"] if "elapsed_ms" in s] == [("conflict", 725)]
+    assert datetime.fromisoformat(trace["steps"][-1]["at"]) == finished
+    _seed(c, "correction", 30, "Dat klopt niet.")
+    first, *flags = _replay(c)
+    assert first["task_outcome"] == "reply_committed" and first["outcome"] == "step_failed"
+    assert [(f["signal"], f["elapsed_ms"]) for f in flags] == ([("correction", 7375)] if delay == 7 else [])

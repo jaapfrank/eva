@@ -153,6 +153,8 @@ def _clarifications(conn, owner, principals, now, private, practice=None):
     certain = sa.func.min(e.thread_id).over(partition_by=stamp) == sa.func.max(e.thread_id).over(partition_by=stamp)
     log = sa.select(actor.label("actor"), channel.label("channel"), e.occurred_at, e.thread_id, e.sequence, e.payload_sha256,
         certain.label("certain"), question.label("question"), reply.label("reply"),
+        sa.func.max(sa.case((reply, data["action_timing"]["completed_at"].astext))).over(
+            partition_by=(actor, channel, e.thread_id)).label("finished"),
         sa.func.max(sa.case((reply, e.occurred_at))).over(
             partition_by=(actor, channel, e.thread_id)).label("reply_at"),
         sa.case((e.event_type == "INGRESS_COMMITTED", signal)).label("signal")).where(
@@ -168,12 +170,20 @@ def _clarifications(conn, owner, principals, now, private, practice=None):
         log.payload_sha256, sa.func.lag(log.occurred_at, 2).over(**order).label("asked_at"),
         sa.func.lag(sa.case((log.certain & log.question, log.thread_id)), 2).over(**order).label("asked"),
         sa.func.lag(sa.case((log.certain & log.reply, log.thread_id))).over(**order).label("answered"),
+        sa.func.lag(log.finished).over(**order).label("finished"),
         sa.func.lag(log.occurred_at).over(**order).label("answered_at")).subquery().c
-    flags = conn.execute(sa.select(*prior).where(
+    candidates = sa.select(*prior).where(
         prior.signal.is_not(None), prior.certain, prior.question, prior.asked == prior.answered,
         prior.asked != prior.thread_id, prior.answered_at < prior.occurred_at,
-        prior.answered_at >= prior.occurred_at - timedelta(minutes=15)
-    ).order_by(prior.occurred_at.desc(), prior.thread_id).limit(64)).all()
+    ).order_by(prior.occurred_at.desc(), prior.thread_id)
+    from eva.bootstrap.outcome_practice import reply_time
+    flags = []
+    with conn.execute(candidates.execution_options(yield_per=64)) as rows:
+        for row in rows:
+            if row.occurred_at - timedelta(minutes=15) <= reply_time(row.answered_at, row.finished) < row.occurred_at:
+                flags.append(row)
+                if len(flags) == 64:
+                    break
     if practice is not None:
         from eva.bootstrap.outcome_practice import samples
         practice.extend(samples(conn, owner, now, log, flags))

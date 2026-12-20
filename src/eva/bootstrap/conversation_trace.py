@@ -94,7 +94,7 @@ def _markers(conn: sa.Connection, owner: PostgresOwnerInitiatives, now: datetime
                         else_=d["message_id"].astext))
     markers: dict[_Key, list[Step]] = defaultdict(list)
     tools: dict[str, tuple[_Key, int, str]] = {}
-    models: dict[str, tuple[_Key, int]] = {}
+    models: dict[str, tuple[_Key, int, datetime]] = {}
     counts: dict[_Key, int] = defaultdict(int)
     dispatches: list[tuple[_Key, datetime, str]] = []
 
@@ -143,11 +143,16 @@ def _markers(conn: sa.Connection, owner: PostgresOwnerInitiatives, now: datetime
         elif isinstance(request, str) and thread == "conversation-model:" + request:
             if event == "CONVERSATION_MODEL_ADMITTED" and seq == 1:
                 counts[key] += 1
-                models[request] = (key, counts[key])
+                models[request] = (key, counts[key], at)
                 add(key, at, "model", "admitted", counts[key])
             elif (event == "CONVERSATION_MODEL_RECORDED" and seq == 2 and request in models
                   and models[request][0] == key and outcome in (None, "succeeded", "failed")):
-                add(key, at, "model", "failed" if outcome == "failed" else "recorded", models[request][1])
+                _, index, began = models[request]
+                add(key, at, "model", "failed" if outcome == "failed" else "recorded", index)
+                parts = fractions.get(key, {})
+                if at >= began and all(type(parts.get(f"{request}:{i}")) is int
+                                       and 0 <= parts[f"{request}:{i}"] < 1_000_000 for i in (1, 2)):
+                    markers[key][-1]["elapsed_ms"] = (at - began) // timedelta(milliseconds=1)
     for key, at, op in dispatches:
         if op in tools and tools[op][0] == key:
             add(key, at, "tool", "dispatch_admitted", *tools[op][1:])
@@ -288,7 +293,7 @@ def _completions(value: object, start: datetime, now: datetime) -> tuple[list[St
     if not isinstance(value, dict):
         return None
     rows, fractions = value.get("completions"), value.get("fractions")
-    if (not isinstance(rows, list) or not 1 <= len(rows) <= 256
+    if (not isinstance(rows, list) or len(rows) > 256
             or not isinstance(fractions, dict) or len(fractions) > 512):
         return None
     steps: list[Step] = []
@@ -342,6 +347,7 @@ def traces(conn: sa.Connection, owner: PostgresOwnerInitiatives, principals: set
     fractions: dict[_Key, dict[str, int]] = {}
     final: dict[_Key, Step] = {}
     e = operational_events.c
+    durations: dict[_Key, dict[str, int]] = {}
     replies: dict[_Key, str] = {}
     for row in conn.execute(sa.select(e.thread_id, e.occurred_at, e.payload, e.payload_sha256).where(
             e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id,
@@ -363,12 +369,22 @@ def traces(conn: sa.Connection, owner: PostgresOwnerInitiatives, principals: set
         at = row.occurred_at
         if timing := _completions(data.get("action_timing"), turns[key].at, now):
             direct[key], fractions[key], at = timing
+            times = data["action_timing"].get("durable_ms")
+            if isinstance(times, dict) and len(times) <= 256:
+                durations[key] = times
         final[key] = Step(at=_stamp(at), kind="reply", index=0, action="",
                           status="reply_committed" if mode == "reply" else "silent")
     markers = _markers(conn, owner, now, turns, fractions)
     for key, step in final.items():
         durable = {s["index"] for s in markers[key] if s["kind"] == "tool"}
         markers[key].extend(s for s in direct.get(key, []) if s["index"] not in durable)
+        for s in markers[key]:
+            if (s["kind"] == "tool" and s["index"] in durable and s["action"]
+                    and s["status"] in _FAILED | {"proof_recorded"}):
+                duration_id = str(s["index"]) + ":" + sha256(s["action"].encode()).hexdigest()
+                ms = durations.get(key, {}).get(duration_id)
+                if type(ms) is int and 0 <= ms < 2**53:
+                    s["elapsed_ms"] = ms
         markers[key].append(step)
     _telegram(conn, owner, now, turns, replies, markers)
     traces_out: list[Trace] = []

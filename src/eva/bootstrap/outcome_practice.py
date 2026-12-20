@@ -1,5 +1,5 @@
 """Turn scoped tool checkpoints into anonymous, reproducible AIDE² observations."""
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import groupby
 import re
 from types import SimpleNamespace
@@ -21,6 +21,18 @@ from eva.operations.aide2_decisions import scope_key
 # one second actually spent waiting for proof after the dispatch.
 _DELAY = timedelta(seconds=2)
 _CATALOG = {"discover_tools", "discover_connector_tools", "list_reusable_procedures"}
+
+
+def reply_time(recorded: datetime, completed: object) -> datetime:
+    """The host records completion alongside the original exchange timestamp."""
+    if isinstance(completed, str) and len(completed) <= 40:
+        try:
+            actual = datetime.fromisoformat(completed)
+            if actual.tzinfo == UTC and actual >= recorded:
+                return actual
+        except ValueError:
+            pass
+    return recorded
 
 
 def _mcp_read(admitted, prepared, output, dispatch, evidence) -> bool:
@@ -45,7 +57,7 @@ def _steps(conn, owner, now, log):
     a = operational_events.alias("practice_admission")
     admission = a.c.payload["data"]
     private = log.actor.table
-    eligible = sa.select(a.c.thread_id, log.thread_id.label("source"), log.actor, log.channel, log.reply_at,
+    eligible = sa.select(a.c.thread_id, log.thread_id.label("source"), log.actor, log.channel, log.reply_at, log.finished,
                          log.occurred_at.label("started")).select_from(a.join(private, sa.and_(
         log.question, log.actor == admission["principal_id"].astext,
         log.thread_id == sa.literal("conversation:") + admission["source_message_id"].astext,
@@ -60,7 +72,7 @@ def _steps(conn, owner, now, log):
         operational_checkpoints, sa.and_(e.tenant_id == c.tenant_id, e.installation_id == c.installation_id,
                                        e.thread_id == c.thread_id, e.operation_id == c.operation_id))
     query = sa.select(operational_events, eligible.c.source, eligible.c.actor, eligible.c.channel,
-                      eligible.c.started, eligible.c.reply_at, c.revision, c.status.label("current_status"),
+                      eligible.c.started, eligible.c.reply_at, eligible.c.finished, c.revision, c.status.label("current_status"),
                       c.phase.label("current_phase"), c.checkpoint_id.label("current_id")).select_from(events).where(
         e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id,
         c.revision.in_((3, 4)), c.status.in_(("completed", "failed")),
@@ -135,7 +147,8 @@ def _steps(conn, owner, now, log):
         if verified and not negative and len(rows) == 4 and name in _CATALOG and observed:
             catalog = canonical_sha256([name, admitted["action_arguments"], prepared,
                 admitted.get("request_tool_configuration_sha256"), observed])
-        task = "reply_committed" if first.reply_at and first.reply_at >= end.occurred_at else "unknown"
+        final = reply_time(first.reply_at, first.finished) if first.reply_at else None
+        task = "reply_committed" if final and end.occurred_at <= final <= now else "unknown"
         key = canonical_sha256([bytes(r.payload_sha256).hex() for r in rows])
         resource = subject(SimpleNamespace(name=name, arguments=admitted["action_arguments"]))
         read = verified and output.get("external_state_verified") is not False and is_read_evidence(evidence)
@@ -180,7 +193,8 @@ def samples(conn, owner, now, log, corrections):
     for flag in corrections:
         if flag.signal in {"dispute", "misunderstanding", "rephrase"}:
             count, _, last = steps.get(flag.asked, (0, None, flag.asked_at))
-            if last <= flag.answered_at:
+            finished = reply_time(flag.answered_at, flag.finished)
+            if last <= finished:
                 check = reads.get(flag.thread_id)
                 result_code = check[1] if check and resources.get(flag.asked) == {check[0]} else "unresolved"
                 prior = canonical_sha256({"conversation_id": flag.channel,
@@ -188,5 +202,5 @@ def samples(conn, owner, now, log, corrections):
                 scope = scope_key(owner._tenant_id, owner._installation_id, flag.actor)
                 key = attempt_key(scope, flag.channel, flag.thread_id.removeprefix("conversation:"), prior)
                 add(flag.actor, bytes(flag.payload_sha256).hex(), "correction", "corrected", "reply_committed",
-                    count, flag.asked_at, flag.answered_at, recheck=(key, result_code))
+                    count, flag.asked_at, finished, recheck=(key, result_code))
     return [row for _, _, row in sorted(result, key=lambda x: (x[0], x[1]))[-64:]]

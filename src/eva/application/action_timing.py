@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 class _Timings(TypedDict):
     completions: list[JsonValue]
     fractions: dict[str, JsonValue]
+    durable_ms: dict[str, JsonValue]
 
 
 _ACTIVE: ContextVar[tuple[ConversationTurn, _Timings] | None] = ContextVar("action_timings", default=None)
@@ -31,7 +32,7 @@ def capture(turn: ConversationTurn) -> Iterator[None]:
                and not turn.conversation_id.startswith("telegram:-")
                and (not turn.conversation_id.startswith("voice:room:")
                     or turn.conversation_id == f"voice:room:{turn.principal_id}"))
-    token = _ACTIVE.set((turn, _Timings(completions=[], fractions={})) if private else None)
+    token = _ACTIVE.set((turn, _Timings(completions=[], fractions={}, durable_ms={})) if private else None)
     try:
         yield
     finally:
@@ -49,10 +50,14 @@ def model_time(turn: ConversationTurn, request_id: str, sequence: int) -> dateti
 
 def reply_metadata(turn: ConversationTurn) -> dict[str, JsonValue]:
     active = _ACTIVE.get()
-    if not active or active[0] is not turn or not active[1]["completions"]:
+    if not active or active[0] is not turn:
         return {}
-    return {"action_timing": {"completions": active[1]["completions"], "fractions": active[1]["fractions"],
-                              "completed_at": datetime.now(UTC).isoformat()}}
+    # The canonical reply timestamp can equal ingress even after seconds of
+    # work. Keep completion separate without changing journal replay identity.
+    values = active[1]
+    result: dict[str, JsonValue] = {"completed_at": datetime.now(UTC).isoformat(),
+        "completions": values["completions"], "fractions": values["fractions"], "durable_ms": values["durable_ms"]}
+    return {"action_timing": result}
 
 
 def _status(receipt: ConversationActionReceipt) -> str:
@@ -84,7 +89,13 @@ def completed(logger: Logger, turn: ConversationTurn, receipt: ConversationActio
         "elapsed_ms": elapsed_ms, "received_at": at,
     }, separators=(",", ":")))
     active = _ACTIVE.get()
-    if (active and active[0] is turn and receipt.output.get("durable") is not True
-            and 1 <= index <= 256 and len(active[1]["completions"]) < 256):
+    if not active or active[0] is not turn or not 1 <= index <= 256:
+        return
+    if receipt.output.get("durable") is True:
+        # Only the existing checkpoint can supply the outcome of a durable step.
+        key = f"{index}:" + sha256(receipt.call.name.encode()).hexdigest()
+        if len(active[1]["durable_ms"]) < 256:
+            active[1]["durable_ms"][key] = elapsed_ms
+    elif len(active[1]["completions"]) < 256:
         active[1]["completions"].append({"index": index, "status": _status(receipt), "at": at,
             "elapsed_ms": elapsed_ms, "action_sha256": sha256(receipt.call.name.encode()).hexdigest()})

@@ -16,9 +16,11 @@ async function verifyTraces(page) {
   const example = {id:'f'.repeat(64), at, channel:'telegram', status:'reply_committed',
     question:'Privévraag <img src="/private" alt="proef">', answer:'Voorbeeldantwoord',
     next_step:'Controleer het resultaat.', steps:[
-      {at, kind:'model', index:1, action:'', status:'recorded'},
+      {at, kind:'model', index:1, action:'', status:'recorded', elapsed_ms:4312},
       {at, kind:'tool', index:1, action:'zoek_bron', status:'dispatched'},
-      {at, kind:'tool', index:1, action:'zoek_bron', status:'proof_recorded'},
+      {at, kind:'tool', index:1, action:'zoek_bron', status:'proof_recorded', elapsed_ms:7},
+      {at, kind:'tool', index:2, action:'bereken', status:'proof_recorded', elapsed_ms:0},
+      {at, kind:'tool', index:3, action:'controleer', status:'conflict'},
       {at, kind:'work', index:1, action:'', status:'admitted'},
       {at, kind:'reply', index:0, action:'', status:'reply_committed'},
       {at, kind:'telegram', index:0, action:'', status:'delivery_acknowledged'},
@@ -31,13 +33,22 @@ async function verifyTraces(page) {
       [{at, kind:'stop', status:'requested', index:0, action:''}] : []}));
   const uncertain = { ...example, id:'1'.repeat(64), at:new Date(Date.parse(at) - 500).toISOString(),
     question:'[afgeschermd]', answer:'[afgeschermd]', steps:[
+      {at, kind:'tool', index:1, action:'zoek_bron', status:'proof_recorded', elapsed_ms:11},
       {at, kind:'telegram', index:0, action:'', status:'delivery_ambiguous'},
       {at, kind:'work', index:1, action:'', status:'delivery_ambiguous'}]};
+  const previous = {...example, id:'5'.repeat(64), at:new Date(Date.parse(at)-2000).toISOString(),
+    answer:'Besloten eerdere inhoud', steps:[{...example.steps[2], elapsed_ms:1082}]};
+  const otherChannel = {...previous, id:'6'.repeat(64), channel:'dashboard',
+    at:new Date(Date.parse(at)-1500).toISOString(), steps:[{...example.steps[2], elapsed_ms:1789}]};
+  const hidden = {...previous, id:'7'.repeat(64), question:'[afgeschermd]',
+    at:new Date(Date.parse(at)-3000).toISOString(), steps:[{...example.steps[2], elapsed_ms:1889}]};
   // Legacy shared history must never provide data, including after an owner request fails.
   history.learning.traces = [{...example, question:'Gebruik dit gedeelde antwoord nooit'}];
-  privateWork.traces = [null, ...older, uncertain, example,
-    {...example, id:'2'.repeat(64), steps:[uncertain.steps[0], uncertain.steps[0]]},
-    {...example, id:'3'.repeat(64), steps:Array(257).fill(uncertain.steps[1])},
+  privateWork.traces = [null, ...older, uncertain, example, previous, otherChannel, hidden,
+    ...[-1, 0.1, null, "7", Number.MAX_SAFE_INTEGER+1].map((elapsed_ms,i) =>
+      ({...example, id:'8'+String(i).repeat(63), steps:[{...example.steps[2], elapsed_ms}]})),
+    {...example, id:'2'.repeat(64), steps:[uncertain.steps[1], uncertain.steps[1]]},
+    {...example, id:'3'.repeat(64), steps:Array(257).fill(uncertain.steps[2])},
     {...example, id:'4'.repeat(64), steps:Array(257).fill(example.steps[0])},
     {...example, id:'c'.repeat(64), status:'constructor'},
     {...example, id:'d'.repeat(64), steps:[{...example.steps[1], action:'<img>'}]},
@@ -65,7 +76,9 @@ async function verifyTraces(page) {
   assert.match(summaries[0], /^Telegram .*Antwoord vastgelegd$/);
   assert.match(summaries[1], /^Telegram .*Antwoord vastgelegd$/);
   assert.match(summaries[2], /^Spraak .*Gestopt$/);
-  assert.ok(summaries.slice(3).every(t => /^Dashboard .*Nog open$/.test(t)));
+  assert.match(summaries[3], /^Dashboard .*Antwoord vastgelegd$/);
+  for (const index of [5, 7]) assert.match(summaries[index], /^Telegram .*Antwoord vastgelegd$/);
+  assert.ok(summaries.every((t, i) => i <= 3 || i === 5 || i === 7 || /^Dashboard .*Nog open$/.test(t)));
   assert.doesNotMatch(await panel.innerHTML(), /Privévraag|Voorbeeldantwoord|zoek_bron/);
   const first = conversations.first();
   await first.locator('summary').click();
@@ -73,15 +86,28 @@ async function verifyTraces(page) {
   assert.match(await first.innerText(), /Privévraag <img.*Voorbeeldantwoord.*Modelaanvraag 1 · Afgerond.*Hulpmiddel 1 · zoek_bron · Verzonden.*Bewijs vastgelegd.*Controleer het resultaat/s);
   assert.match(await first.innerText(), /Antwoord · Vastgelegd.*Ontvangst bevestigd door Telegram.*Achtergrondwerk.*Poging 1 · Toegelaten.*Resultaat gemeld.*Werkresultaat gecontroleerd.*Bezorging opgepakt.*Ontvangst bevestigd door kanaal.*wie het bericht heeft gelezen/s);
   assert.doesNotMatch(await first.innerText(), /taak geslaagd|uitgevoerd|afgeleverd|Antwoord 0/i);
+  assert.match(await first.innerText(), /Modelaanvraag 1 · Afgerond · 4312 ms/);
+  assert.match(await first.innerText(), /3 stappen met hulpmiddelen · 1 modelaanvraag/);
+  assert.match(await first.innerText(), /Bewijs vastgelegd · 7 ms · Bij de vorige gelijke vraag in dit kanaal 1082 ms/);
+  assert.match(await first.innerText(), /bereken · Bewijs vastgelegd · 0 ms/);
+  assert.match(await first.innerText(), /Tegenstrijdige informatie · Duur onbekend/);
+  assert.doesNotMatch(await panel.innerHTML(), /Besloten eerdere inhoud|1789 ms|1889 ms/);
+  await page.setViewportSize({width:390,height:844});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
+  await page.setViewportSize({width:1440,height:1000});
   assert.equal(await first.locator('img').count(), 0);
   assert.ok(!(await panel.innerHTML()).includes(example.id));
   await conversations.nth(1).locator('summary').click();
   await conversations.nth(1).getByText('Verloop', {exact:true}).waitFor();
   assert.match(await conversations.nth(1).innerText(), /afgeschermd.*Telegram · Bezorging onzeker.*Ontvangst door kanaal onzeker/s);
-  assert.doesNotMatch(await conversations.nth(1).innerText(), /Ontvangst bevestigd|Werkresultaat gecontroleerd/);
+  assert.doesNotMatch(await conversations.nth(1).innerText(), /Ontvangst bevestigd|Werkresultaat gecontroleerd|vorige gelijke vraag|1889 ms/);
+  assert.match(await conversations.nth(1).innerText(), /1 stap met een hulpmiddel · Geen modelaanvraag geregistreerd/);
   await conversations.nth(2).locator('summary').click();
   await conversations.nth(2).getByText(/Geen vraagtekst beschikbaar/).waitFor();
   assert.match(await conversations.nth(2).innerText(), /Geen antwoordtekst beschikbaar.*Stopverzoek · Aangevraagd/s);
+  await first.locator('summary').click();
+  await first.getByText('Verloop', {exact:true}).waitFor({state:'detached'});
+  assert.doesNotMatch(await panel.innerHTML(), /1082 ms|4312 ms|Privévraag|Voorbeeldantwoord/);
   await header.click();
   await first.waitFor({state:'detached'});
   assert.doesNotMatch(await panel.innerHTML(), /Privévraag|Voorbeeldantwoord/);
