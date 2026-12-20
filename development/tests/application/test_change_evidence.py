@@ -209,15 +209,23 @@ def _durable(row):
     ("/api/states/switch.sample", {"state": "on"}),
     ("/api/services/switch/turn_on", {"entity_id": "switch.sample"}),
     ("/api/config/automation/config/example", {"alias": "test"}),
+    ("/api/services/climate/set_temperature", {"entity_id": "climate.example", "temperature": 20.5}),
+    ("/api/services/media_player/volume_set", {"entity_id": "media_player.example", "volume_level": 0.25}),
 ])
 @pytest.mark.parametrize("matches", [True, False])
 def test_host_reads_exact_target_without_a_model_lookup(target, params, matches):
     from tests.application.test_delegated_rest_evidence import rest, STATE
 
     sent = _durable(rest("POST", target, body=params))
-    path = target if "alias" in params else STATE
-    observed = ({"alias": "test" if matches else "other"} if "alias" in params
-                else {"entity_id": "switch.sample", "state": "on" if matches else "off"})
+    if "alias" in params:
+        path, observed = target, {"alias": "test" if matches else "other"}
+    elif "temperature" in params or "volume_level" in params:
+        key = "temperature" if "temperature" in params else "volume_level"
+        path = "/api/states/" + params["entity_id"]
+        observed = {"entity_id": params["entity_id"], "state": "heat" if key == "temperature" else "playing",
+                    "attributes": {key: params[key] if matches else 0}}
+    else:
+        path, observed = STATE, {"entity_id": "switch.sample", "state": "on" if matches else "off"}
 
     class Source(Meter):
         action_names = ("home_assistant_request",)

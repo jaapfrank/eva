@@ -138,6 +138,35 @@ def _rest_readbacks(receipt, expected):
             yield STATE_PREFIX + args["target"], row
 
 
+def _setting(path: str, body: dict[str, object]) -> tuple[str, dict[str, object]] | None:
+    """Map exact service fields to observable settings, never measured room temperature."""
+    entity = body.get("entity_id")
+    if not isinstance(entity, str) or not STATE_RESOURCE.fullmatch(STATE_PREFIX + entity):
+        return None
+    domain = entity.partition(".")[0]
+    fields = body.keys() - {"entity_id"}
+    expected: dict[str, object] = {"entity_id": entity}
+    if domain == "climate" and path in ("/api/services/climate/set_temperature", "/api/services/climate/set_hvac_mode"):
+        if path.endswith("/set_temperature"):
+            if not fields <= {"temperature", "hvac_mode"} or not isinstance(body.get("temperature"), Decimal):
+                return None
+            expected["attributes"] = {"temperature": body["temperature"]}
+        elif fields != {"hvac_mode"}:
+            return None
+        if "hvac_mode" in fields:
+            if body["hvac_mode"] not in ("heat", "off", "auto", "cool", "heat_cool", "dry", "fan_only"):
+                return None
+            expected["state"] = body["hvac_mode"]
+    elif domain == "media_player" and path == "/api/services/media_player/volume_set":
+        level = body.get("volume_level")
+        if fields != {"volume_level"} or not isinstance(level, Decimal) or not 0 <= level <= 1:
+            return None
+        expected["attributes"] = {"volume_level": level}
+    else:
+        return None
+    return STATE_PREFIX + entity, expected
+
+
 def _service_targets(path, raw):
     """Check contradictions for explicit on/off targets only. Do not infer area or device effects."""
     match = BINARY_SERVICE.fullmatch(path)
@@ -163,6 +192,10 @@ def _checked(path, wanted, actual) -> bool | None:
         return True if actual is not None else None  # Only the state, never additional parameters.
     if not isinstance(actual, dict) or (not path.startswith(STATE_PREFIX) and actual.get("id", entity) != entity):
         return False
+    if path.startswith(STATE_PREFIX):
+        state = actual.get("state")
+        if not isinstance(state, str) or state.strip().casefold() in {"", "unknown", "unavailable"}:
+            return False
     if not wanted:
         return None  # Legacy empty configuration: require a full read, without claiming values.
     return _matches_fields(wanted, actual)
@@ -171,6 +204,7 @@ def _checked(path, wanted, actual) -> bool | None:
 def rest_change_verified(receipts) -> bool | None:
     """Only prove supported writes against fresh observations. None leaves other protocols alone."""
     failed, expected, observed = set(), {}, {}
+    power: dict[str, str] = {}
     unsupported = False
     try:
         for receipt in receipts:
@@ -201,17 +235,28 @@ def rest_change_verified(receipts) -> bool | None:
             target = _automation_config_target(args)
             resource = unquote(urlsplit(path).path)
             if not target and not resource.startswith(STATE_PREFIX):
+                if (method == "POST" and not args.get("target_query") and body
+                        and isinstance(fields := _ha_json(body), dict) and (setting := _setting(path, fields))):
+                    entity, values = setting
+                    previous = expected.get(entity)
+                    if isinstance(previous, str):
+                        power[entity] = previous
+                    expected[entity] = _patch(previous, values)
+                    observed.pop(entity, None)
+                    continue
                 unsupported |= exact_readback_path(args) is None
                 if method == "POST":
                     for entity, service in _service_targets(resource, body):
                         if isinstance(expected.get(entity), dict):
                             # A service response cannot discharge a pending state write.
-                            expected[entity]["state"] = service.removeprefix("turn_")
+                            expected[entity].pop("state", None)
+                            power[entity] = service
                         else:
                             expected[entity] = service
                         observed.pop(entity, None)
                 continue
             target = target or resource
+            power.pop(target, None)
             observed.pop(target, None)
             if method == "DELETE":
                 expected[target] = None
@@ -230,6 +275,7 @@ def rest_change_verified(receipts) -> bool | None:
                 values["entity_id"] = entity
             expected[target] = values
         checks = [_checked(path, wanted, observed.get(path)) for path, wanted in expected.items()]
+        checks.extend(_checked(path, service, observed.get(path)) for path, service in power.items())
         if failed or False in checks:
             return False
         return True if checks and None not in checks and not unsupported else None
@@ -251,6 +297,8 @@ def exact_readback_path(args) -> str | None:
             return path
         if STATE_RESOURCE.fullmatch(path):
             return path if isinstance(body.get("state"), str) else None
+        if method == "POST" and (setting := _setting(path, body)):
+            return setting[0]
         if method == "POST" and set(body) == {"entity_id"} and isinstance(body["entity_id"], str):
             return next((target for target, _ in _service_targets(path, args["body_json"])), None)
     except (InvalidOperation, ValueError, TypeError, RecursionError):

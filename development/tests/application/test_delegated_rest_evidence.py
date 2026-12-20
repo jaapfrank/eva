@@ -167,3 +167,53 @@ def test_later_service_or_partial_patch_cannot_discharge_a_pending_state_write()
     final = rest("GET", STATE, value={"entity_id": "switch.sample", "state": "on",
                                       "attributes": {"label": "sample", "mode": "night"}})
     assert complete([before, patch, final])
+
+
+def test_climate_settings_require_fresh_target_values_and_keep_sibling_settings():
+    entity = "climate.example"
+    path = "/api/states/" + entity
+    heat = rest("POST", "/api/services/climate/set_hvac_mode", body={"entity_id": entity, "hvac_mode": "heat"})
+    setpoint = rest("POST", "/api/services/climate/set_temperature", body={"entity_id": entity, "temperature": 21})
+    row = {"state": "heat", "entity_id": entity, "attributes": {"temperature": 21.0, "current_temperature": 18}}
+    read = rest("GET", path, value=row)
+    assert rest_change_verified([heat, setpoint, read]) is True
+    assert rest_change_verified([setpoint, read, heat]) is False
+    assert rest_change_verified([setpoint, read, heat, read]) is True
+    assert rest_change_verified([setpoint, rest("GET", path, value={**row, "state": "unavailable"})]) is False
+    for changes in ({"state": "cool"}, {"entity_id": "climate.other"}, {"attributes": {"current_temperature": 21}},
+                    {"attributes": {"temperature": "21"}}, {"attributes": {"temperature": 21.5}}):
+        wrong = rest("GET", path, value={**row, **changes})
+        assert not complete([heat, setpoint, read, wrong])
+    assert not complete([heat, setpoint, rest("GET", path, value=row, result={"truncated": True})])
+    assert not complete([heat, setpoint, rest("GET", path, value="heat", args={"response_pointer": "/state"})])
+
+
+@pytest.mark.parametrize("body", [
+    {"entity_id": "climate.example", "temperature": True},
+    {"entity_id": "climate.example", "temperature": 21, "extra": 1},
+    {"entity_id": "climate.example", "temperature": 21, "hvac_mode": "unknown"},
+    {"entity_id": ["climate.example"], "temperature": 21},
+    {"entity_id": "switch.example", "temperature": 21},
+    {"entity_id": "climate.example/other", "temperature": 21},
+])
+def test_readback_requires_one_explicit_target_and_supported_service_fields(body):
+    from eva.adapters.connectors.home_assistant_completion import exact_readback_path
+    write = rest("POST", "/api/services/climate/set_temperature", body=body)
+    assert exact_readback_path(write.call.arguments) is None
+
+
+def test_volume_zero_is_distinct_from_false_and_does_not_replace_a_power_request():
+    entity = "media_player.example"
+    path = "/api/states/" + entity
+    power = rest("POST", "/api/services/media_player/turn_on", body={"entity_id": entity})
+    url = "/api/services/media_player/volume_set"
+    level = rest("POST", url, body={"entity_id": entity, "volume_level": 0})
+    row = {"state": "on", "entity_id": entity, "attributes": {"volume_level": 0.0}}
+    assert rest_change_verified([power, level, rest("GET", path, value=row)]) is True
+    playing = rest("GET", path, value={**row, "state": "playing"})
+    assert rest_change_verified([power, level, playing]) is True
+    assert rest_change_verified([level, power, playing]) is True
+    assert rest_change_verified([level, power, rest("GET", path, value={**row, "attributes": {}})]) is False
+    assert rest_change_verified([power, level, rest("GET", path, value={**row, "state": "off"})]) is False
+    wrong = rest("GET", path, value={**row, "attributes": {"volume_level": False}})
+    assert not complete([level, wrong])
