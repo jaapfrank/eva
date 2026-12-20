@@ -164,7 +164,7 @@ def _clarifications(conn, owner, principals, now, private, practice=None):
     ).subquery().c
     order = {"partition_by": (log.actor, log.channel),
              "order_by": (log.occurred_at, log.thread_id, log.sequence)}
-    prior = sa.select(log.occurred_at, log.thread_id, log.signal, log.certain, log.question, log.actor,
+    prior = sa.select(log.occurred_at, log.thread_id, log.channel, log.signal, log.certain, log.question, log.actor,
         log.payload_sha256, sa.func.lag(log.occurred_at, 2).over(**order).label("asked_at"),
         sa.func.lag(sa.case((log.certain & log.question, log.thread_id)), 2).over(**order).label("asked"),
         sa.func.lag(sa.case((log.certain & log.reply, log.thread_id))).over(**order).label("answered"),

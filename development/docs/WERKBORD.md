@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 20 december · #367 en #365. De pakketproef en uitrolcontrole draaien op de ontwikkelversie. Controleer bij een volgende echte opdracht of het gekozen advies opnieuw wordt gebruikt en leidt tot een bewezen resultaat zonder extra stappen. #353 en #72. Controleer op het fysieke scherm één stem bij de overdracht en de volgende vraag. Meet vanaf het laatste gebruikersgeluid tot de eerste hoorbare lettergreep. #100 en #131 hebben nog een herstart- en updateproef op het apparaat nodig.
+Volgende stap: 20 december · #344, #367 en #365. Controleer in Gesprekken en uitvoering de volgende echte opdracht, de bezorging en het bewijs na een hersteladvies. Vergelijk stappen en duur alleen bij gelijkwaardige uitkomsten. #353 en #72. Controleer op het fysieke scherm één stem bij de overdracht en de volgende vraag. Meet vanaf het laatste gebruikersgeluid tot de eerste hoorbare lettergreep. #100 en #131 hebben nog een herstart- en updateproef op het apparaat nodig.
 
 ## Voortgang
 

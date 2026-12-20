@@ -91,7 +91,12 @@ def owner_report(directory, *, scopes=None):
     if not doc or (scopes is not None and doc.get("scopes") != sorted(scopes)):
         return {}
     report = doc["report"]
-    return {"checked_at": report["checked_at"], "impact": _windows(doc),
+    extra = {}
+    if scopes and directory.parts[-2:] == ("work", "model-providers"):
+        from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
+        from eva.operations.aide2_practice import totals
+        extra["practice"] = totals(Aide2SelfEvolutionEngine(runtime_root=directory.parent.parent), set(scopes))
+    return {"checked_at": report["checked_at"], "impact": _windows(doc), **extra,
             **{k: report[k] for k in (*_COUNTERS, *_HOLDOUT) if k in report}}
 
 
@@ -170,6 +175,9 @@ def _result(receipt):
     proof = data.get("proof")
     evidence = proof.get("evidence") if isinstance(proof, dict) else None
     observation = evidence.get("observation") if isinstance(evidence, dict) else None
+    from eva.application.practice_skill import is_read_evidence
+    if data.get("durable") is True and is_read_evidence(evidence):
+        return "verified"
     for value in (data.get("result"), data.get("operation_result"), observation):
         if service_case(value) is not None:
             return "verified"
@@ -177,12 +185,23 @@ def _result(receipt):
 
 
 def same_subject(original, requested):
-    """Match the checked resource across tools, never just a matching tool name."""
-    def subjects(call):
-        return {k: v for k, v in call.arguments.items() if isinstance(v, str) and v
-                and (k.endswith("_id") or k in {"resource", "target"})}
-    source = subjects(original)
-    return bool(source) and source == subjects(requested)
+    from eva.application.practice_skill import subject
+    source = subject(original)
+    return bool(source) and source == subject(requested)
+
+
+def _related(practice, requested):
+    if practice.signal == "correction":
+        return False
+    if practice.signal != "tool_detour":
+        return same_subject(practice.original.call, requested)
+    tools = practice.original.output["proof"]["evidence"]["observation"]["tools"]
+    if requested.name == "use_connector_tool":
+        key, value = "tool_id", requested.arguments.get("tool_id")
+    else:
+        key, value = "name", requested.name
+    return bool(value) and isinstance(tools, list) and any(
+        isinstance(tool, dict) and tool.get(key) == value for tool in tools)
 
 
 class DecisionMeasurement:
@@ -240,6 +259,11 @@ class DecisionMeasurement:
     def advised(self, *, changed, elapsed_ms=None, usage=None):
         if self.stage == "pending":
             self._record("changed" if changed else "unchanged", elapsed_ms, usage)
+            if self.practice is not None and self.stage in ("changed", "unchanged"):
+                try:
+                    self.practice.record(elapsed_ms, usage)
+                except Exception as error:
+                    _LOG.warning("AIDE2 practice counter unavailable type=%s", type(error).__name__)
 
     def result(self, requested, receipt):
         if self.stage not in ("changed", "unchanged"):
@@ -250,14 +274,13 @@ class DecisionMeasurement:
                 final = ("unchanged_" if self.stage == "unchanged" else "") + result
                 self._record(final)
                 if self.stage == final and self.practice is not None:
-                    from eva.operations.aide2_practice import feedback
-                    engine, scope, signal, node_id, key, original = self.practice
+                    from eva.application.practice_skill import is_read_evidence
                     proof = receipt.output.get("proof")
                     evidence = proof.get("evidence") if isinstance(proof, dict) else None
-                    if (isinstance(evidence, dict) and evidence.get("operation_kind") == "read"
-                            and receipt.output.get("durable") is True
-                            and (original is None or same_subject(original, requested))):
-                        feedback(engine, scope, signal, node_id, key, result)
+                    if (receipt.output.get("durable") is True and is_read_evidence(evidence)
+                            and receipt.output.get("external_state_verified") is not False
+                            and _related(self.practice, requested)):
+                        self.practice.record(outcome=result)
         except Exception as error:
             _LOG.warning("AIDE2 step result unavailable type=%s", type(error).__name__)
         finally:
@@ -279,7 +302,23 @@ def decision_for(turn, receipt, recent=(), *, calls=None, limit=None, previous=N
         directory, doc = active
         program = doc["program"]
         advice = []
-        if recheck in program["fields"]:
+        practice = None
+        if signal and directory.parts[-2:] == ("work", "model-providers"):
+            try:
+                from eva.application.practice_skill import attempt_key
+                from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
+                from eva.operations.aide2_practice import PracticeUse, hint
+                engine = Aide2SelfEvolutionEngine(runtime_root=directory.parent.parent)
+                scope = scope_key(turn.tenant_id, turn.installation_id, turn.principal_id)
+                text, node_id, kind, key = hint(engine, scope, signal)
+                if text:
+                    origin = receipt.call.call_id if receipt else recent[-1].source_turn_sha256
+                    digest = attempt_key(scope, turn.conversation_id, turn.message_id, origin)
+                    practice = PracticeUse(engine, scope, kind, node_id, key, digest, receipt)
+                    advice.append(text)
+            except Exception as error:
+                _LOG.warning("AIDE2 practice unavailable type=%s", type(error).__name__)
+        if not advice and recheck in program["fields"]:
             advice.append("Herlees de vorige vraag en jouw antwoord. Bepaal precies wat nu wordt verduidelijkt, "
                           "behoud de rest van het doel en controleer de betwiste aanname bij de bron. "
                           "Een herformulering is geen nieuwe toestemming. Herhaal geen uitgevoerde handeling.")
@@ -293,16 +332,6 @@ def decision_for(turn, receipt, recent=(), *, calls=None, limit=None, previous=N
             advice.append("Verhoogd risico op onvoltooid werk. Rond de vereiste controle en oplevering eerst af. "
                           "Sla concreet resultaat en open stappen nu op. Stop optioneel verkennen. Laat verplichte "
                           "stappen staan en benut een andere toegestane bron bij een blokkade.")
-        practice = None
-        if signal and not advice and directory.parts[-2:] == ("work", "model-providers"):
-            from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
-            from eva.operations.aide2_practice import hint
-            engine = Aide2SelfEvolutionEngine(runtime_root=directory.parent.parent)
-            scope = scope_key(turn.tenant_id, turn.installation_id, turn.principal_id)
-            text, node_id, kind, key = hint(engine, scope, signal)
-            if text:
-                advice.append(text)
-                practice = (engine, scope, kind, node_id, key, receipt.call if receipt else None)
         return tuple(advice), DecisionMeasurement(directory, doc, practice) if advice else None
     except Exception as error:
         _LOG.warning("AIDE2 decision unavailable type=%s", type(error).__name__)

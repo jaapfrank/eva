@@ -65,6 +65,28 @@ Een nul zonder gemeten beurten is geen kostenmeting. Vergelijk alleen vergelijkb
 Houd mislukte, onvolledige en onbewezen taken apart en controleer bij herhaling ook op dubbele effecten.
 Vergelijk pas kosten met bekende tarieven. De meetgegevens zijn geen bewijs dat een advies de oorzaak was.
 
+Op het **lokale eigenaarsdashboard** toont **Gesprekken en uitvoering** de laatste 30 geschikte privébeurten.
+De inhoud wordt pas opgevraagd na openklappen via `POST /internal/v1/dashboard/work/traces`.
+De lokale eigenaarstoets bindt methode, pad en afzender. De gedeelde schermkoppeling geeft geen toegang.
+De gedeelde tijdlijn van PostgreSQL blijft de bron. Van maximaal 64 recente kandidaten uit 14 dagen
+verschijnen alleen beurten met een geldige, bewaarde privébron. Verwijderde, gedeelde en
+projectgebonden inhoud, geciteerde berichten en media blijven buiten deze weergave.
+Een beurt die uitsluitend op het toestel bestaat is niet terug te halen uit de kern.
+De weergave kort beide teksten af op 500 tekens en schermt bij een vermoeden van een geheim
+beide kanten af. Er komt geen kopie in AIDE² of de systeemlog.
+
+De tijdlijn toont maximaal 256 recente voorgrondstappen per beurt, plus gekoppelde digitale
+achtergrondpogingen uit de laatste 64 taken. Een bevestiging door Telegram bewijst dat het kanaal
+het bericht aannam. Een tool kan nog een conflict melden of op bewijs wachten. Controleer bij een
+onzekere bezorging eerst de bestemming. Controleer bij een conflict eerst de werkelijke toestand.
+De tijdlijn voert niets opnieuw uit.
+
+Het praktijkoverzicht telt per behouden incident de laatste 32 unieke adviesmomenten.
+Herlezing na een correctie telt alleen bij dezelfde bronbeurten en hetzelfde eenduidige object.
+Verdwijnt die bron, dan vervalt de onderbouwing voor escalatie. Doorlooptijd van een modelbeurt
+en verstreken tijd tot een incident zijn verschillende metingen. De tijdstippen in het log
+hebben een resolutie van één seconde.
+
 ## Naslag en actueel nieuws
 
 De lokale catalogus bij `discover_tools` is optioneel. Een zoekterm levert hoogstens vier verwijzingen.

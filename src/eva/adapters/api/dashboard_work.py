@@ -36,6 +36,8 @@ def install_dashboard_work(app, *, access, runtime):
             raise HTTPException(422, "invalid owner work request") from error
         except Exception as error:
             raise HTTPException(503, "owner work unavailable") from error
+        if not isinstance(result, dict):
+            raise HTTPException(503, "owner work response unavailable")
         status = 404 if result.get("status") == "not_found" else 200
         return JSONResponse(result, status_code=status, headers={"Cache-Control": "no-store"})
 
@@ -65,6 +67,20 @@ def install_dashboard_work(app, *, access, runtime):
         try: result = conversation_jobs(runtime)
         except Exception: raise HTTPException(503, "conversation work unavailable") from None
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/internal/v1/dashboard/work/traces")
+    def traces(request: Request, payload: dict):
+        access.require_local_work(request)
+        if request.query_params or payload:
+            raise HTTPException(422, "conversation scope is server-bound")
+        if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
+            raise HTTPException(403, "conversation history origin differs")
+        from eva.bootstrap.dashboard_learning import conversation_history
+        try:
+            result = conversation_history(runtime)
+        except Exception:
+            raise HTTPException(503, "private history unavailable") from None
+        return JSONResponse(result, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     @app.post("/internal/v1/dashboard/work/context")
     def context(request: Request, payload: dict):

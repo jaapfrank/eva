@@ -8,7 +8,7 @@ from typing import Any
 
 from eva.application.skill_package_execution import PACKAGE_RUNNER, procedure_input
 from eva.application.skill_packages import AgentSkillPackage, SkillResource, replace_python_resource
-from eva.contracts.canonical_json import canonical_sha256
+from eva.contracts.canonical_json import JsonValue, canonical_sha256
 
 
 # Normalized, finite features only. No subject, service payload, consent or tool arguments.
@@ -21,6 +21,51 @@ _FIXTURES = (
     ("shared:dispute", "defer"), ("verified:write", "defer"), ("verified:catalog", "defer"),
     ("failed:unknown", "defer"), ("pending:write", "defer"),
 )
+
+
+def is_read_evidence(evidence: object) -> bool:
+    """Only inspect the adapter-owned envelope of an already verified step."""
+    if not isinstance(evidence, dict) or evidence.get("external_state_verified") is False:
+        return False
+    source = evidence.get("source")
+    observation = evidence.get("observation")
+    if not isinstance(observation, dict) or not observation or evidence.get("operation_kind", "read") != "read":
+        return False
+    if source in ("external_email_read", "mcp_gateway_read"):
+        return evidence.get("observation_sha256") == canonical_sha256(observation)
+    if source == "home_assistant_read":
+        return bool(observation.get("entity_id") or observation.get("entity_ids"))
+    return (evidence.get("operation_kind") == "read"
+            and source not in ("mcp_gateway_invocation_response", "stored_connector_result", "mcp_gateway_readback"))
+
+
+def subject(call: Any) -> str:
+    """An object within a connector, never just a tool ID or an unbound name."""
+    from eva.application.connector_receipts import CONNECTOR_ACTION_NAME, parse_connector_arguments
+    from eva.application.conversation import ConversationConflict
+    namespace = ""
+    args = call.arguments
+    if call.name == CONNECTOR_ACTION_NAME:
+        try:
+            tool, args = parse_connector_arguments(call)
+        except ConversationConflict:
+            return ""
+        namespace, _, fingerprint = tool.rpartition(":")
+        if not namespace or not fingerprint:
+            return ""
+    fields: dict[str, JsonValue] = {k: v for k, v in args.items() if isinstance(v, str) and v.strip()
+              and k not in {"tool_id", "call_id", "request_id", "principal_id", "tenant_id", "installation_id", "service_id", "connector_id"}
+              and (k.endswith("_id") or k in {"resource", "target"})}
+    if not fields:
+        return ""
+    for key in ("service_id", "connector_id", "kind"):
+        if key in args:
+            fields[key] = args[key]
+    return canonical_sha256([namespace, fields])
+
+
+def attempt_key(scope: str, channel: str, message: str, origin: str) -> str:
+    return canonical_sha256([scope, channel, message, origin])
 
 
 def feature(receipt: Any, previous: Any, correction: str | None) -> str:

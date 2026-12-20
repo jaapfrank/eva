@@ -229,7 +229,7 @@ class ConversationModelUsage:
             not isinstance(value, int) or isinstance(value, bool) for value in values
         ):
             raise ValueError("measured model usage is invalid")
-        attempts, tools, inputs, outputs = (int(value) for value in values)
+        attempts, tools, inputs, outputs = (int(value) for value in values if value is not None)
         if attempts < 0 or min(tools, inputs, outputs) < 0 or (
                 attempts == 0 and (self.measurement != "measured" or any((tools, inputs, outputs)))):
             raise ValueError("measured model usage is invalid")
@@ -661,15 +661,13 @@ class ConversationToolDescriptor:
         if len(self.completion_guidance.encode("utf-8")) > 4_096:
             raise ValueError("conversation tool completion guidance is invalid")
         validate_json_value(self.input_schema)
+        required = self.input_schema.get("required")
         if (
             self.input_schema.get("type") != "object"
             or self.input_schema.get("additionalProperties") is not False
             or not isinstance(self.input_schema.get("properties"), dict)
-            or not isinstance(self.input_schema.get("required"), list)
-            or any(
-                not isinstance(value, str)
-                for value in self.input_schema.get("required", [])
-            )
+            or not isinstance(required, list)
+            or any(not isinstance(value, str) for value in required)
             or len(json.dumps(self.input_schema, ensure_ascii=False).encode("utf-8"))
             > 16_384
         ):
@@ -801,6 +799,13 @@ class RecentConversationMessage:
             raise ValueError(
                 "recent conversation timestamp must be canonical UTC"
             ) from error
+
+
+def _text_items(value: object) -> tuple[str, ...]:
+    """Optional conversation hooks may return only the agreed sequence of strings."""
+    if not isinstance(value, (tuple, list)) or not all(isinstance(item, str) for item in value):
+        raise ConversationConflict("invalid conversation hook result")
+    return tuple(value)
 
 
 class ConversationMemoryPort(Protocol):
@@ -961,7 +966,7 @@ class LivingConversation:
             if self._actions is None
             else getattr(self._actions, "memory_query_hints", None)
         )
-        memory_query_hints = hint_loader(turn) if callable(hint_loader) else ()
+        memory_query_hints = _text_items(hint_loader(turn)) if callable(hint_loader) else ()
         from eva.application.initiative_execution import require_initiative_context
         initiative = require_initiative_context(turn)
         contact_model = self._contact_model if initiative is None else None
@@ -1060,6 +1065,8 @@ class LivingConversation:
                 if fast and callable(fast_recall)
                 else self._memory.recall_for_presence(query)
             )
+            if not isinstance(recalled, PresenceMemory):
+                raise ConversationConflict("invalid recall result")
             return self._bound_observation_memory(turn, recalled)
 
         usages: list[ConversationModelUsage] = []
@@ -1103,7 +1110,7 @@ class LivingConversation:
                 # a schedule receipt or replay of an interrupted planning turn.
                 if receipt.output.get("status") != "verified" or not callable(selector):
                     return ()
-                return tuple(name for name in selector(turn)
+                return tuple(name for name in _text_items(selector(turn))
                              if name == "schedule_digital_work")
             if not callable(selector):
                 return ()
@@ -1119,7 +1126,7 @@ class LivingConversation:
                         return ()
                     next_read = alternative_read(receipts, choices)
                     return () if next_read is None else (next_read.name,)
-            return selector(turn)
+            return _text_items(selector(turn))
 
         checkpoint()
         completed = None if self._actions is None else self._actions.pending(turn)
@@ -1196,7 +1203,7 @@ class LivingConversation:
             if completed is None:
                 action_selector = getattr(self._actions, "available_action_names", None)
                 available_names = (
-                    action_selector(turn)
+                    _text_items(action_selector(turn))
                     if callable(action_selector)
                     else self._actions.action_names
                 )
@@ -1236,6 +1243,8 @@ class LivingConversation:
             style_reader = getattr(self._memory, "read_style_context", None)
             style_mirror = (style_reader(query)
                             if not callable(contact_reader) and callable(style_reader) else None)
+            if style_mirror is not None and not isinstance(style_mirror, str):
+                raise ConversationConflict("invalid style context")
             memory = PresenceMemory(MemoryRecall(
                 schema_version=1, contract="MemoryRecall/v1",
                 recall_id=query.recall_id, query_purpose=query.query_purpose,
@@ -1343,7 +1352,7 @@ class LivingConversation:
                 "result, ask for a missing detail or name the access problem in this turn.")
         provider_instructions = getattr(self._actions, "conversation_instructions", None)
         if callable(provider_instructions) and not direct_contact:
-            self_context = (*self_context, *provider_instructions(turn, available_names))
+            self_context = (*self_context, *_text_items(provider_instructions(turn, available_names)))
         if "search_public_info" in available_names:
             self_context = (*self_context,
                 "For a short public factual question needing current information or sources, use "

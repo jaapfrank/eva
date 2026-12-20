@@ -69,7 +69,7 @@ def _component_records(conn, owner, works, principals):
         "apply_reviewed_component_improvement":"application_request","get_reviewed_component_application":"application_status"}
     result=[]
     for row in rows[:64]:
-        d=_data(row);stage=stages.get(d.get("name"))
+        d=_data(row);stage=stages.get(str(d.get("name")))
         if stage is None:continue
         output=d.get("output",{});report=output.get("operation_result",{});
         if output.get("status")!="verified" or not isinstance(report,dict):raise RuntimeError("component receipt is invalid")
@@ -84,6 +84,87 @@ def _component_records(conn, owner, works, principals):
     return result,len(rows)>64 or len(works)>64
 
 
+def _work_steps(conn, owner, works, traces, now):
+    """Match only signed private digital work. A result and its delivery are separate events."""
+    from eva.adapters.postgres.delegated_work_delivery import PostgresDelegatedWorkDeliveryStore as Delivery
+    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
+    from itertools import groupby
+
+    by_id = {item["id"]: item for item in traces}
+    deliveries = {}
+    for work in sorted(works[:64], key=lambda w: w.created_at):
+        spec = work.spec
+        if (type(spec) is not DelegatedDigitalWorkSpec or spec.audience != "private"
+                or spec.owner_principal_id != str(owner._owner) or spec.principal_binding_id != str(owner._binding)
+                or work.retention_until <= now):
+            continue
+        s = spec.source
+        if (s.tenant_id, s.installation_id) != (owner._tenant_id, owner._installation_id):
+            continue
+        item = by_id.get(canonical_sha256([s.tenant_id, s.installation_id, s.principal_id,
+                                           s.conversation_id, s.message_id]))
+        if item is None:
+            continue
+        def step(at, status):
+            return dict(at=at.isoformat(), kind="work", status=status, index=spec.generation, action="")
+        item["steps"].append(step(work.created_at, "admitted"))
+        if work.call_started_at:
+            item["steps"].append(step(work.call_started_at, "call_started"))
+        if work.state not in ("admitted", "call_started"):
+            item["steps"].append(step(work.updated_at, work.state))
+        deliveries[Delivery._delivery_thread(spec.work_id)] = item, spec
+        if work.state in ("failed", "needs_help", "ambiguous"):
+            item["next_step"] = "Bekijk de fout bij Werk en controleer het externe resultaat vóór een nieuwe poging."
+        elif work.state in ("admitted", "call_started"):
+            item["next_step"] = "Bekijk de voortgang bij Werk. Start de opdracht niet nogmaals."
+    if not deliveries:
+        return
+    e = events.c
+    result = conn.execute(sa.select(events).where(e.tenant_id == owner._scope.tenant_id,
+        e.installation_id == owner._scope.installation_id, e.thread_id.in_(deliveries),
+        e.sequence <= 2).order_by(e.thread_id, e.sequence))
+    for thread, rows in groupby(result, key=lambda row: row.thread_id):
+        item, spec = deliveries[thread]
+        claim, *rest = rows
+        data = _data(claim)
+        if (claim.sequence != 1 or claim.event_type != "DELEGATED_DELIVERY_CLAIMED"
+                or data.get("work_id") != spec.work_id or data.get("owner_principal_id") != str(owner._owner)
+                or data.get("principal_binding_id") != str(owner._binding) or "artifact_sha256" in data):
+            continue
+        row = rest[0] if rest else claim
+        status = "delivery_claimed"
+        if row.event_type == "DELEGATED_DELIVERY_ACKNOWLEDGED" and _data(row).get("receipt"):
+            status = "delivery_acknowledged"
+        elif row.event_type == "DELEGATED_DELIVERY_AMBIGUOUS" and _data(row).get("error_code"):
+            status = "delivery_ambiguous"
+            item["next_step"] = "Controleer het ontvangende kanaal. Het resultaat is mogelijk al bezorgd."
+        item["steps"].append(dict(at=row.occurred_at.isoformat(), kind="work", status=status,
+                                  index=spec.generation, action=""))
+
+
+def conversation_history(runtime):
+    from eva.bootstrap.conversation_trace import traces
+    from eva.bootstrap.dashboard_work_context import owner_turn
+    from eva.bootstrap.outcome_replay import _private_sources
+
+    service, turn = owner_turn(runtime)
+    owner = runtime._owner_initiatives()
+    if owner._owner != service.owner_principal_id or owner._binding != service.principal_binding_id:
+        raise ValueError("private conversation authority differs")
+    principals = _principals(service)
+    works = service.store.list_owned(**service._owner, limit=64)
+    with owner._engine.begin() as conn:
+        current = datetime.now(UTC).replace(microsecond=0)
+        owner._authorize(conn, current)
+        private = _private_sources(conn, owner, principals, current)
+        rows = traces(conn, owner, principals, current, private)
+        _work_steps(conn, owner, works, rows, current)
+    service.validate_authority(turn)
+    if _principals(service) != principals:
+        raise RuntimeError("private alias changed during history read")
+    return {"traces": rows}
+
+
 def initiative_history(runtime):
     from eva.bootstrap.dashboard_work_context import owner_turn
     service,turn=owner_turn(runtime);owner=runtime._owner_initiatives();now=datetime.now(UTC).replace(microsecond=0)
@@ -96,13 +177,14 @@ def initiative_history(runtime):
         for card in page["cards"]:
             thread="intent:"+card["intent_id"];timeline.load(thread);history=timeline.events(thread)
             first=history[0];adoption=first.payload["data"]
-            if first.event_type!="PERSONAL_INTENT_ADOPTED" or adoption.get("principal_id")!=str(owner._owner):raise RuntimeError("initiative history owner differs")
+            if first.event_type!="PERSONAL_INTENT_ADOPTED" or not isinstance(adoption,dict) or adoption.get("principal_id")!=str(owner._owner):raise RuntimeError("initiative history owner differs")
             outcome=next((e for e in reversed(history) if e.event_type in {"PERSONAL_INITIATIVE_COMPLETED","PERSONAL_PROTOTYPE_COMPLETED"}),None)
             card["adopted_at"]=first.occurred_at.isoformat()
             card["result_at"]=None if outcome is None else outcome.occurred_at.isoformat()
             card["work_id"]=None
             if outcome is not None:
-                identifier=outcome.payload["data"].get("work_id")
+                detail = outcome.payload["data"]
+                identifier = detail.get("work_id") if isinstance(detail, dict) else None
                 if identifier and any(w.spec.work_id==identifier for w in works):card["work_id"]=identifier
             card["feedback_later_use"]="Geen afzonderlijke latere gedragstoepassing bij deze bijdrage geregistreerd."
             feedback = next((item for item in reversed(history)
@@ -124,7 +206,8 @@ def initiative_history(runtime):
         try:content=memory._recall_style_mirror(bank,principal);state="available" if content else "absent"
         except Exception:content=None;state="unavailable"
         mirrors.append({"state":state,"content":content,"meaning":"Afgeleide communicatiestijl, geen nieuw zelfstandig getoetst feit."})
-    with owner._engine.begin() as conn:owner._authorize(conn,datetime.now(UTC))
+    with owner._engine.begin() as conn:
+        owner._authorize(conn,datetime.now(UTC))
     service.validate_authority(turn)
     if _principals(service)!=principals:raise RuntimeError("private alias changed during history read")
     from eva.data_paths import core_model_provider_dir

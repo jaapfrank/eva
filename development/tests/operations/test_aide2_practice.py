@@ -85,7 +85,7 @@ def test_tree_scope_repeat_failure_and_reassessment(practice):
         assert decision_for(guest, conflict()) == ((), None)
     request = dict(actie="stel_kern_pr_voor", doel_pad_of_id=incident["incident_id"], nieuwe_code_of_json="{}")
     assert not bind_proposal(user, request)
-    follow(user, resource="another")
+    follow(turn(message="other-object"), resource="another")
     assert not bind_proposal(user, request)
     follow(user)
     assert not bind_proposal(other, request)
@@ -94,10 +94,15 @@ def test_tree_scope_repeat_failure_and_reassessment(practice):
     assert not eligible(engine, dict(request, nieuwe_code_of_json="altered"))
     assert eligible(engine, request) and not eligible(engine, request)
     assert bind_proposal(user, request)
-    follow(user, ok=True)
+    follow(turn(message="confirmation"), ok=True)
     assert not eligible(engine, request)
     assert not bind_proposal(user, request)
     stats = owner_report(engine.mp_dir)["impact"][0]
+    actual = owner_report(engine.mp_dir, scopes=[row["scope_sha256"]])["practice"]
+    assert actual == dict(incidents=1, trials=1, advised=3, verified=1, failed=1, unresolved=1,
+                          timed=3, elapsed_ms=51, measured=3, input_tokens=21, output_tokens=6, tool_calls=3)
+    assert not owner_report(engine.mp_dir, scopes=["a" * 64])
+    assert "practice" not in owner_report(engine.mp_dir)
     assert stats["changed_elapsed_ms"] == 51 and stats["changed_measured"] == 3
     assert stats["changed_output_tokens"] == 6 and stats["changed_input_tokens"] == 21
     engine.sync_practice([row, dict(row, signal="resumed", outcome="step_verified")], executor=runner)
@@ -176,3 +181,53 @@ def test_only_bound_private_trial_can_reach_real_draft(practice, tmp_path, draft
     assert result["evidence"]["tests"] == {test: 1} and not result["image_rehearsal_passed"]
     assert (repo / path).read_text() == "VALUE = 1\n"
     assert not _invoke_raw(hub, name, prepared.arguments)["ok"]
+
+
+def test_tool_or_account_alone_cannot_identify_the_previous_object():
+    from eva.operations.aide2_decisions import same_subject
+    def connector(prefix, key):
+        return Call("a", "use_connector_tool", {"tool_id": prefix + ":" + "c"*64,
+                    "arguments_json": json.dumps({"entity_id": key})})
+    first = connector("fixture", "lamp.1")
+    assert same_subject(first, connector("fixture", "lamp.1"))
+    assert not same_subject(first, connector("fixture", "lamp.2"))
+    assert not same_subject(first, connector("other", "lamp.1"))
+    inbox = Call("a", "read_personal_source", {"service_id": "mail", "kind": "latest_received_email"})
+    sent = Call("b", "read_personal_source", {"service_id": "mail", "kind": "latest_sent_email"})
+    assert not same_subject(inbox, sent)
+    assert not same_subject(inbox, inbox)
+
+
+def test_live_envelopes_require_adapter_owned_read_evidence(practice):
+    user, engine, row = practice
+    engine.sync_practice([row], executor=FixtureRunner())
+    observation = {"contract": "EvaMailMessage/v1", "summary": {"message_id": "fixture"}}
+    for i, evidence in enumerate([
+        {"source": "external_email_read", "observation_sha256": canonical_sha256(observation)},
+        {"source": "mcp_gateway_read", "observation_sha256": "0"*64},
+        {"source": "mcp_gateway_invocation_response", "operation_kind": "read"},
+        {"source": "home_assistant_read", "external_state_verified": False}
+    ]):
+        _, trace = decision_for(replace(user, message_id=f"check-{i}"), conflict())
+        trace.advised(changed=True)
+        request = Call("read", "lookup", {"resource": "fixture"})
+        trace.result(request, Receipt(request, {"durable": True, "status": "verified",
+                     "proof": {"evidence": {**evidence, "observation": observation}}}))
+    counts = owner_report(engine.mp_dir, scopes=[row["scope_sha256"]])["practice"]
+    assert counts["advised"] == 4 and counts["verified"] == 1 and counts["unresolved"] == 3
+
+
+def test_losing_later_read_proof_revokes_earlier_escalation(practice):
+    from eva.application.practice_skill import attempt_key
+    user, engine, row = practice
+    engine.sync_practice([row], executor=FixtureRunner())
+    follow(user)
+    incident = json.loads(engine.state_file.read_text())["incidents"][0]
+    args = dict(actie="stel_kern_pr_voor", doel_pad_of_id=incident["incident_id"], nieuwe_code_of_json="{}")
+    digest = attempt_key(row["scope_sha256"], user.conversation_id, user.message_id, "first")
+    later = dict(row, event_sha256="e"*64, recheck=(digest, "failed"))
+    engine.sync_practice([row, later], executor=FixtureRunner())
+    assert bind_proposal(user, args)
+    engine.sync_practice([row], executor=FixtureRunner())
+    assert not eligible(engine, args) and not bind_proposal(user, args)
+    assert not owner_report(engine.mp_dir, scopes=[row["scope_sha256"]])["practice"]["advised"]

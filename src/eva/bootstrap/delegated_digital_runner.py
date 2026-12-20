@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 import hashlib
 import json
-from typing import Any
+from typing import Any, Callable, Iterable
 
 from eva.data_paths import runtime_data_dir
 from eva.adapters.connectors.delegated_completion import (
@@ -38,7 +38,7 @@ from eva.adapters.subagents.tool_free_child import ToolFreeChildOutcome
 from eva.application.background_execution import BackgroundExecutionScope, background_execution, independent_task
 from eva.application.initiative_execution import initiative_execution
 from eva.application.cancellation import CancellationSignal, cancellation_scope
-from eva.application.conversation import ConversationActionReceipt, ConversationConflict, ConversationExecutionLimitReached, ConversationModelUsage, LivingConversation
+from eva.application.conversation import ConversationActionReceipt, ConversationConflict, ConversationExecutionLimitReached, ConversationModelUsage, ConversationTurn, LivingConversation
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.delegated_work import DelegatedWorkUsage
 from eva.contracts.timestamps import parse_utc_timestamp
@@ -646,7 +646,7 @@ class BackgroundConnectorActions:
         for tool in self._tools:
             if not tool.available_for(turn):
                 continue
-            current_names = getattr(tool, "available_action_names", None)
+            current_names: Callable[[ConversationTurn], Iterable[str]] | None = getattr(tool, "available_action_names", None)
             names = current_names(turn) if callable(current_names) else tool.action_names
             available.update(name for name in names if name in tool.action_names)
         return tuple(name for name in self.action_names if name in available)
@@ -665,7 +665,7 @@ class BackgroundConnectorActions:
         self._authorize(turn)
         route = self._by_name.get("use_connector_tool")
         archive = getattr(route, "archive_model_context", None)
-        if ("use_connector_tool" not in self._allowed or archive is None
+        if ("use_connector_tool" not in self._allowed or route is None or archive is None
                 or not route.available_for(turn)):
             raise ConversationConflict("historical context reader is not admitted")
         manifest = archive(turn, index)
@@ -677,10 +677,13 @@ class BackgroundConnectorActions:
         names = tuple(name for name in available_names if name in self._allowed)
         values = list(self._skill_hints(turn, names)) if self._skill_hints else []
         for provider in self._tools:
-            guidance = getattr(provider, "conversation_instructions", None)
+            guidance: Callable[[ConversationTurn, tuple[str, ...]], Iterable[str]] | None = getattr(provider, "conversation_instructions", None)
             if callable(guidance):
                 values.extend(guidance(turn, names))
         return tuple(dict.fromkeys(values))
+
+    def memory_query_hints(self, turn: ConversationTurn) -> tuple[str, ...]:
+        return ()  # _TaskMemory already adds the admitted task and latest correction.
 
     def active_context(self, turn):
         self._authorize(turn)
@@ -878,12 +881,14 @@ class DelegatedDigitalRunner:
 
         def remaining_model_output(turn):
             authorize(turn)
+            if journal is None:
+                raise ConversationConflict("background model journal unavailable")
             actual = journal.model_usage(turn)
             # An empty durable journal is unmeasured. Admitted requests without
             # known usage become partial totals, so they cannot renew allowance.
-            if actual.measurement == "partial":
-                raise ConversationModelUsageError("background model output usage is incomplete", model_usage=actual)
             consumed = actual.output_tokens if actual.measurement == "measured" else 0
+            if actual.measurement == "partial" or consumed is None:
+                raise ConversationModelUsageError("background model output usage is incomplete", model_usage=actual)
             remaining = spec.grant.maximum_output_tokens - consumed
             if remaining <= 0:
                 raise _DigitalBudgetExceeded("background model output budget exhausted")
@@ -918,13 +923,16 @@ class DelegatedDigitalRunner:
                 # No owner-loader bypass. Reconstruct only a host-bound native
                 # intent and propagate its current guard into the worker thread.
                 native_guard = self.store._native_guard(spec)
-                source = native_guard.turn
+                loaded = native_guard.turn
                 native_context = initiative_execution(native_guard)
                 native_context.__enter__()
             else:
                 task_loader = getattr(self.source_loader, "for_task", None)
-                source = (task_loader(spec) if callable(task_loader) else
+                loaded = (task_loader(spec) if callable(task_loader) else
                           self.source_loader(spec.source.model_dump(mode="json")))
+            if not isinstance(loaded, ConversationTurn):
+                raise _BlockedWorkPlan("original turn unavailable")
+            source = loaded
             if canonical_sha256(PostgresConversationJournal._ingress_data(source)) != spec.source_ingress_sha256:
                 raise ConversationConflict("background original ingress differs")
             if cancellation_event is not None and cancellation_event.is_set():
@@ -976,7 +984,6 @@ class DelegatedDigitalRunner:
                 allowed_names={name for tool in connector_tools for name in tool.action_names}
                     & set(spec.grant.capability_ids))
             is_repair = native_guard is not None and native_guard._repair_incident_id is not None
-            independent_repair = is_repair and native_guard.repair_role is not None
             participating_tools = ((progress, improvements, programming) if is_repair else
                                    (*connector_tools, progress, improvements, programming, program))
             allowed_names = spec.grant.capability_ids
@@ -1053,7 +1060,7 @@ class DelegatedDigitalRunner:
                                     budget_context=lambda: _remaining_budget_context(spec.grant, latest_usage,
                                         calls=actions.calls, dispatches=actions.dispatches, receipts=actions.receipts,
                                         response_output_tokens=(max(0, spec.grant.maximum_output_tokens - latest_usage.output_tokens)
-                                            if latest_usage.measurement == "measured" else None),
+                                            if latest_usage.measurement == "measured" and latest_usage.output_tokens is not None else None),
                                         response_input_tokens=self.profile.maximum_response_input_tokens,
                                         remaining_wall_seconds=max(0, int((deadline - self.clock()).total_seconds())),
                                         observed_at=self.clock()))
@@ -1100,9 +1107,8 @@ class DelegatedDigitalRunner:
                             reply = None
                             raise _BlockedWorkPlan("connector arguments were not corrected")
                         if _INTERNAL_TOOL_REJECTION_MARKER in (reply.text or ""):
-                            turn_ref: Any = source
-                            actual = journal.model_usage(turn_ref)
-                            checkpoint(turn_ref, actual)
+                            actual = journal.model_usage(source)
+                            checkpoint(source, actual)
                             rej_key = ("tool_rejection", actions.calls)
                             if rej_key in prompted_states:
                                 raise _UnfinishedWorkPlan("background task stopped on invalid tool call arguments")
@@ -1154,9 +1160,6 @@ class DelegatedDigitalRunner:
                                     return replace(reply, text=inventory)
                         if (progress_state and progress_state.get("work_id") == spec.work_id
                                 and any(step["state"] == "blocked" for step in remaining)):
-                            from eva.application.conversation import ConversationTurn
-                            if not isinstance(source, ConversationTurn):
-                                raise _BlockedWorkPlan("original turn unavailable")
                             actual = journal.model_usage(source)
                             checkpoint(source, actual)
                             if (native_guard is not None or type(spec) is not DelegatedDigitalWorkSpec
@@ -1197,7 +1200,8 @@ class DelegatedDigitalRunner:
                             raise _BlockedWorkPlan("catalog cannot verify task execution")
                         if state_key in prompted_states:
                             raise _UnfinishedWorkPlan("task made no progress after continuation")
-                        if actual.measurement != "measured":
+                        if (actual.measurement != "measured" or actual.model_attempts is None
+                                or actual.input_tokens is None or actual.output_tokens is None):
                             raise _UnfinishedWorkPlan("remaining attempt usage is not measured")
                         if (actual.model_attempts >= spec.grant.maximum_model_runs
                                 or actual.input_tokens >= spec.grant.maximum_input_tokens
@@ -1298,10 +1302,10 @@ class DelegatedDigitalRunner:
                 if not content:
                     raise _UnfinishedWorkPlan("no verified private draft")
                 output = content  # Return the exact persisted work, never a later paraphrase.
-            result = DelegatedDigitalWorkResult(contract="DelegatedDigitalWorkResult/v4", schema_version=4,
+            result = DelegatedDigitalWorkResult.from_payload(dict(contract="DelegatedDigitalWorkResult/v4", schema_version=4,
                 work_id=spec.work_id, call_id=call_id, output=output,
                 output_sha256=hashlib.sha256(output.encode()).hexdigest(), spec_sha256=spec.sha256,
-                usage=usage.to_payload(), completed_at=self.clock().strftime("%Y-%m-%dT%H:%M:%SZ"))
+                usage=usage.to_payload(), completed_at=self.clock().strftime("%Y-%m-%dT%H:%M:%SZ")))
             outcome = ToolFreeChildOutcome("succeeded", result, usage, False, None)
         except Exception as error:
             from eva.adapters.model.contracts import ResearchCitationError

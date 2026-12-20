@@ -206,6 +206,8 @@ def install_dashboard_initiatives(app, *, access, runtime):
         if request.query_params:
             raise HTTPException(422, "initiative scope is server-bound")
         result = invoke("dashboard_initiative_artifact", intent_id)
+        if not isinstance(result, dict):
+            raise HTTPException(503, "initiative artifact unavailable")
         return Response(result["content"], media_type="text/markdown", headers={
             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
             "Content-Disposition": "attachment; filename*=UTF-8''" + quote(result["filename"], safe=""),

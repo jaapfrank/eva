@@ -1,6 +1,7 @@
 """Turn scoped tool checkpoints into anonymous, reproducible AIDE² observations."""
 from datetime import timedelta
 from itertools import groupby
+import re
 from types import SimpleNamespace
 
 import sqlalchemy as sa
@@ -10,6 +11,7 @@ from eva.adapters.postgres.operational_timeline import (
     _event_from_row, _state_from_event, operational_checkpoints, operational_events,
 )
 from eva.application.outcome_learning import negative_fields
+from eva.application.practice_skill import attempt_key, is_read_evidence, subject
 from eva.bootstrap.dashboard_learning import _data
 from eva.contracts.canonical_json import canonical_sha256
 from eva.operations.aide2_decisions import scope_key
@@ -19,6 +21,23 @@ from eva.operations.aide2_decisions import scope_key
 # one second actually spent waiting for proof after the dispatch.
 _DELAY = timedelta(seconds=2)
 _CATALOG = {"discover_tools", "discover_connector_tools", "list_reusable_procedures"}
+
+
+def _mcp_read(admitted, prepared, output, dispatch, evidence) -> bool:
+    config = prepared.get("tool_configuration_sha256")
+    return (isinstance(config, str) and re.fullmatch("[0-9a-f]{64}", config) is not None
+            and prepared.get("expected_proof") == {}
+            and isinstance(prepared.get("observation_tool_name"), str) and bool(prepared["observation_tool_name"])
+            and canonical_sha256(prepared.get("observation_arguments")) == canonical_sha256(prepared["arguments"])
+            and output.get("transport") == "mcp_gateway"
+            and output.get("operation_kind", "read") == "read"
+            and output.get("external_state_verified") is not False
+            and output.get("tool_configuration_sha256") == config
+            and evidence.get("source") == "mcp_gateway_read" and is_read_evidence(evidence)
+            and all(canonical_sha256(prepared.get(k)) == canonical_sha256(admitted.get("request_" + k))
+                    for k in ("tool_configuration_sha256", "observation_tool_name", "observation_arguments"))
+            and (not dispatch or (dispatch.get("provider_ref") == config
+                 and dispatch.get("details") == {"operation_kind": "read", "provider_call_deferred": True})))
 
 
 def _steps(conn, owner, now, log):
@@ -94,7 +113,9 @@ def _steps(conn, owner, now, log):
         verified = end.event_type == "STATE_VERIFIED"
         if not isinstance(evidence, dict) or (verified and (
                 states[-1].phase != "state_verified" or states[-1].status != "completed" or "evidence" not in proof
-                or not expected or any(canonical_sha256(proof.get(k)) != canonical_sha256(expected)
+                or ((not expected or evidence.get("source") == "mcp_gateway_read")
+                    and not _mcp_read(admitted, prepared, output, dispatch, evidence))
+                or any(canonical_sha256(proof.get(k)) != canonical_sha256(expected)
                                        for k in ("expected", "observed")))):
             continue
         observed = evidence.get("observation")
@@ -116,35 +137,56 @@ def _steps(conn, owner, now, log):
                 admitted.get("request_tool_configuration_sha256"), observed])
         task = "reply_committed" if first.reply_at and first.reply_at >= end.occurred_at else "unknown"
         key = canonical_sha256([bytes(r.payload_sha256).hex() for r in rows])
+        resource = subject(SimpleNamespace(name=name, arguments=admitted["action_arguments"]))
+        read = verified and output.get("external_state_verified") is not False and is_read_evidence(evidence)
+        scope = scope_key(owner._tenant_id, owner._installation_id, first.actor)
+        origin = attempt_key(scope, first.channel, turn.message_id, admitted["action_call_id"])
         yield first.source, step, first.actor, first.started, end.occurred_at, signals, catalog, (
-            "step_verified" if verified and not negative else "step_failed"), task, key
+            "step_verified" if verified and not negative else "step_failed"), task, key, resource, read, origin
 
 
 def samples(conn, owner, now, log, corrections):
     result, steps = [], {}
+    resources, reads, pending = {}, {}, {}
 
-    def add(actor, key, signal, outcome, task, count, started, ended):
+    def add(actor, key, signal, outcome, task, count, started, ended, **extra):
         if ended < started:
             return
         result.append((ended, key, dict(
             scope_sha256=scope_key(owner._tenant_id, owner._installation_id, actor),
             event_sha256=key, signal=signal, outcome=outcome, task_outcome=task, steps=count,
-            elapsed_ms=(ended - started) // timedelta(milliseconds=1))))
+            elapsed_ms=(ended - started) // timedelta(milliseconds=1), **extra)))
 
     for row in sorted(_steps(conn, owner, now, log), key=lambda r: (r[0], r[1])):
-        source, index, actor, start, end, signals, catalog, outcome, task, key = row
+        source, index, actor, start, end, signals, catalog, outcome, task, key, resource, read, origin = row
         count, previous, prior_time = steps.get(source, (0, None, start))
         if index != count or end < prior_time:
             continue
         steps[source] = (count + 1, catalog, end)
+        if read:
+            for prior, target in pending.get(source, ()):
+                if (resource and resource == target) or prior["signal"] == "tool_detour":
+                    prior["recheck"] = (prior["recheck"][0], "verified" if outcome == "step_verified" else "failed")
+        pending[source] = []
+        if resource:
+            resources.setdefault(source, set()).add(resource)
+            if read and index == 0:
+                reads[source] = (resource, "verified" if outcome == "step_verified" else "failed")
         if catalog and catalog == previous:
             signals.append("tool_detour")
         for signal in signals:
-            add(actor, key, signal, outcome, task, count + 1, start, end)
+            add(actor, key, signal, outcome, task, count + 1, start, end, recheck=(origin, "unresolved"))
+            pending[source].append((result[-1][2], resource))
     for flag in corrections:
         if flag.signal in {"dispute", "misunderstanding", "rephrase"}:
             count, _, last = steps.get(flag.asked, (0, None, flag.asked_at))
             if last <= flag.answered_at:
+                check = reads.get(flag.thread_id)
+                result_code = check[1] if check and resources.get(flag.asked) == {check[0]} else "unresolved"
+                prior = canonical_sha256({"conversation_id": flag.channel,
+                                          "message_id": flag.asked.removeprefix("conversation:")})
+                scope = scope_key(owner._tenant_id, owner._installation_id, flag.actor)
+                key = attempt_key(scope, flag.channel, flag.thread_id.removeprefix("conversation:"), prior)
                 add(flag.actor, bytes(flag.payload_sha256).hex(), "correction", "corrected", "reply_committed",
-                    count, flag.asked_at, flag.answered_at)
+                    count, flag.asked_at, flag.answered_at, recheck=(key, result_code))
     return [row for _, _, row in sorted(result, key=lambda x: (x[0], x[1]))[-64:]]

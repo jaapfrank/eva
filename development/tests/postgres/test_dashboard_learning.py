@@ -63,7 +63,9 @@ def test_reflection_and_later_context_are_same_owner_and_exact_digest(context_en
 def test_component_request_is_not_application_and_no_raw_patch_is_exposed(context_engine, monkeypatch):
     r, service, turn, owner = prepared(context_engine, 'learning-component', monkeypatch)
     wid, _ = digital(service, turn)
+    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
     spec = service.store.load(wid, **service._owner).spec
+    assert isinstance(spec, DelegatedDigitalWorkSpec)
     for step, (name, result) in enumerate([
         ('compare_own_component_improvements', {'state':'baseline_retained'}),
         ('apply_reviewed_component_improvement', {'state':'completed','installed':True}),
@@ -102,3 +104,28 @@ def test_decision_measurements_are_owner_scoped_after_restart(context_engine, mo
     assert "scopes" not in report and "program" not in report
     other, _, _, _ = prepared(context_engine, "decision-other", monkeypatch)
     assert not initiative_history(other)["learning"]["core_learning"]
+
+
+def test_dashboard_links_only_the_original_private_job_and_reports_stop(context_engine, monkeypatch, tmp_path):
+    from eva.bootstrap.dashboard_learning import _work_steps
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    runtime, service, source, owner = prepared(context_engine, "trace-private", monkeypatch)
+    wid, _ = digital(service, source)
+    digest = canonical_sha256([source.tenant_id, source.installation_id, source.principal_id,
+                               source.conversation_id, source.message_id])
+    def read(now):
+        rows: list[dict] = [dict(id=digest, steps=[]), dict(id="a"*64, steps=[])]
+        works = service.store.list_owned(**service._owner, limit=65)
+        with owner._engine.begin() as conn:
+            owner._authorize(conn, NOW)
+            _work_steps(conn, owner, works, rows, now)
+        assert not rows[1]["steps"] and wid not in repr(rows) and source.text not in repr(rows)
+        return [s["status"] for s in rows[0]["steps"]]
+
+    assert read(NOW) == ["admitted"]
+    service.execute("stop", source, work_id=wid, request_key="stop")
+    assert read(NOW + timedelta(seconds=2)) == ["admitted", "stopped"]
+    assert read(NOW + timedelta(days=366)) == []
+    from eva.bootstrap.dashboard_learning import conversation_history
+    assert "traces" not in initiative_history(runtime)["learning"]
+    assert conversation_history(runtime)["traces"] == []

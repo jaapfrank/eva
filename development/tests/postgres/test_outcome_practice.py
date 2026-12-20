@@ -12,7 +12,7 @@ from eva.adapters.postgres.owner_initiatives import PostgresOwnerInitiatives
 from eva.application.orchestration import ToolDispatchResult, ToolProofObservation, ToolRequest, VerifiedToolOrchestrator
 from eva.bootstrap.outcome_replay import _clarifications, _private_sources
 from eva.operations.aide2_decisions import scope_key
-from eva.contracts.canonical_json import JsonValue
+from eva.contracts.canonical_json import JsonValue, canonical_sha256
 from tests.postgres.test_people_memory_overview import (
     NOW, people_memory_engine, selected_private_case,  # noqa: F401
 )
@@ -35,7 +35,8 @@ def _replay(c, alias=False):
 
 
 def _step(c, doc, *, index=0, name="discover_connector_tools", delay=0, start=1,
-          restart=False, conflict=False, item="private-marker", mismatch=False, negative=False, timeout=False):
+          restart=False, conflict=False, item="private-marker", mismatch=False, negative=False, timeout=False,
+          mcp=False, bad_hash=False, wrong_binding=False):
     turn = SimpleNamespace(tenant_id=doc.tenant_id, installation_id=doc.installation_id,
         principal_id=doc.principal_id, conversation_id=doc.conversation_id, message_id=doc.source_ref)
     op = PostgresExternalConversationTools._historical_operation_id(turn, name, {}, index)
@@ -43,13 +44,21 @@ def _step(c, doc, *, index=0, name="discover_connector_tools", delay=0, start=1,
         op = op[:-1] + ("1" if op[-1] != "1" else "0")
     args: dict[str, JsonValue] = {"test": item}
     expected: dict[str, JsonValue] = {"label": "done"}
+    config = "a" * 64 if mcp else None
+    if mcp:
+        args, expected = {"resource": item}, {}
     req = ToolRequest(thread_id="tool:" + op, operation_id=op, checkpoint_prefix="checkpoint:" + op,
-        tool_name="test.read", arguments=args, expected_proof=expected)
+        tool_name="test.read", arguments=args, expected_proof=expected, tool_configuration_sha256=config,
+        observation_tool_name="test.read" if mcp else None, observation_arguments=args if mcp else None)
     then = datetime.fromisoformat(doc.occurred_at)
     admission = dict(action_name=name, action_arguments=args, action_call_id=f"call-{index}",
         receipt_output={}, request_arguments=args,
         request_expected_proof=expected, request_tool_name=req.tool_name, step_index=index,
         source_message_id=doc.source_ref, principal_id=doc.principal_id, conversation_id=doc.conversation_id)
+    if config:
+        admission.update(request_observation_tool_name="test.read", request_observation_arguments=args,
+                         request_tool_configuration_sha256=config, receipt_output={
+            "transport": "mcp_gateway", "tool_configuration_sha256": "b" * 64 if wrong_binding else config})
     c.timeline.create_thread(thread_id=req.thread_id, checkpoint_id=req.checkpoint_prefix + ":admitted",
         occurred_at=then, data=admission, event_type="TOOL_REQUEST_ADMITTED", operation_id=op)
     clock = [then + timedelta(seconds=start)]
@@ -60,12 +69,18 @@ def _step(c, doc, *, index=0, name="discover_connector_tools", delay=0, start=1,
             calls.append(request)
             if restart:
                 raise asyncio.CancelledError
+            if mcp:
+                return ToolDispatchResult(True, config, {"operation_kind": "read", "provider_call_deferred": True})
             return ToolDispatchResult(True, "example", {})
 
         async def observe(self, request, dispatch):
             if timeout:
                 return ToolProofObservation("pending", {}, {})
             clock[0] += timedelta(seconds=delay)
+            if mcp:
+                observation = {"ok": not negative, "example": item}
+                return ToolProofObservation("verified", {}, {"source": "mcp_gateway_read", "observation": observation,
+                    "observation_sha256": "f" * 64 if bad_hash else canonical_sha256(observation)})
             return ToolProofObservation("conflict" if conflict else "verified", expected,
                                         {"observation": {"tools": [item], "ok": not negative}})
 
@@ -101,6 +116,8 @@ def test_private_practice_replay_is_stable_and_contains_no_payload(selected_priv
         ("tool_detour", "step_verified", 3, 9000), ("resumed", "step_verified", 4, 13000),
         ("correction", "corrected", 4, 20000)]
     for row in rows:
+        digest, status = row.pop("recheck")
+        assert re.fullmatch("[0-9a-f]{64}", digest) and status == "unresolved"
         assert set(row) == {"signal", "outcome", "steps", "elapsed_ms", "scope_sha256", "event_sha256", "task_outcome"}
         assert row["task_outcome"] == "reply_committed"
         assert re.fullmatch("[0-9a-f]{64}", row["event_sha256"])
@@ -164,3 +181,65 @@ def test_timeout_remains_failed_and_one_slow_execution_is_not_proof_delay(select
     row, = _replay(c)
     assert row["signal"] == "delayed_proof" and row["outcome"] == "step_failed"
     assert row["steps"] == 2 and row["elapsed_ms"] == 45000
+
+
+@pytest.mark.parametrize("changes,expected", [
+    ({}, "verified"), ({"negative": True}, "failed"), ({"item": "different"}, "unresolved"),
+    ({"bad_hash": True}, "unresolved"), ({"wrong_binding": True}, "unresolved"),
+])
+def test_correction_needs_same_retained_object_after_restart(selected_private_case, tmp_path, monkeypatch,
+                                                            changes, expected):
+    from datetime import UTC
+    from eva.application.conversation import ConversationTurn, RecentConversationMessage as Message
+    from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
+    from eva.operations.aide2_decisions import decision_for, owner_report, update
+    from tests.application.test_outcome_learning import validated_cases
+    from tests.operations.test_aide2_practice import FixtureRunner
+
+    c = selected_private_case
+    _seed(c, "example", 320, "Een vraag", "Een antwoord")
+    _seed(c, "earlier", 300, "Ik bedoelde de andere.")
+    first = _seed(c, "original", 180, "Een nieuwe vraag", "Een ander antwoord", delay=10)
+    _step(c, first, mcp=True, name="read_object", restart=True)
+    engine = Aide2SelfEvolutionEngine(runtime_root=tmp_path)
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(engine.mp_dir))
+    rows = _replay(c)
+    assert [r["signal"] for r in rows] == ["correction", "resumed"]
+    scopes = [rows[0]["scope_sha256"]]
+    update(engine, engine.mp_dir, scopes, validated_cases(), 1, datetime.now(UTC))
+    engine.sync_practice(rows, executor=FixtureRunner())
+    text = "Ik bedoelde de andere."
+    doc = _seed(c, "current", 60, text)
+    user = ConversationTurn.private(doc.tenant_id, doc.installation_id, doc.principal_id,
+                                    doc.conversation_id, doc.source_ref, text, doc.occurred_at)
+    prior = canonical_sha256({"conversation_id": first.conversation_id, "message_id": first.source_ref})
+    recent = (Message("Gebruiker", "Een nieuwe vraag", first.occurred_at, source_turn_sha256=prior),
+              Message("Eva", "Een ander antwoord", _stamp(170), source_turn_sha256=prior))
+    for _ in range(2):
+        advice, trace = decision_for(user, None, recent)
+        assert len(advice) == 1 and trace.practice is not None
+        trace.advised(changed=False, elapsed_ms=21)
+    assert owner_report(engine.mp_dir, scopes=scopes)["practice"]["unresolved"] == 1
+    _step(c, doc, mcp=True, name="read_object", **changes)
+    for _ in range(2):
+        fresh = Aide2SelfEvolutionEngine(runtime_root=tmp_path)
+        fresh.sync_practice(_replay(c), executor=FixtureRunner())
+    counts = owner_report(engine.mp_dir, scopes=scopes)["practice"]
+    assert counts["advised"] == counts[expected] == 1
+    assert counts["elapsed_ms"] == 21 and not counts["measured"]
+    if expected == "failed":
+        from dataclasses import replace
+        from eva.operations.aide2_practice import bind_proposal, eligible
+        later = replace(user, message_id="next-round")
+        advice, trace = decision_for(later, None, recent)
+        key = trace.practice.key
+        assert key in advice[0]
+        trace.advised(changed=True)
+        args = dict(actie="stel_kern_pr_voor", doel_pad_of_id=key, nieuwe_code_of_json="{}")
+        assert bind_proposal(later, args) and eligible(fresh, args) and not eligible(fresh, args)
+    c.outbox.erase_content(principal_sha256=hashlib.sha256(doc.principal_id.encode()).hexdigest(),
+                           document_id=doc.document_id, operation_sha256="b4" * 32, erased_at=NOW)
+    engine.sync_practice(_replay(c), executor=FixtureRunner())
+    assert owner_report(engine.mp_dir, scopes=scopes)["practice"]["advised"] == 0
+    assert "failed_node" not in engine.state_file.read_text()
+    assert all(v not in engine.state_file.read_text() for v in (text, "private-marker", doc.source_ref))
