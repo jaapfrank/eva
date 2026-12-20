@@ -147,3 +147,100 @@ def test_document_destination_cannot_substitute_another_owner(delegated_engine, 
     monkeypatch.setattr(delivery, "_documents", SimpleNamespace(load=lambda work_id, *, connection: result))
     with pytest.raises(ValueError, match='destination owner differs'):
         delivery.authorize_delivery('document-task:wrong-owner', **authority)
+
+
+@pytest.mark.parametrize("kind", ["summary", "document"])
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("losses", [1, 2])
+def test_receipt_write_interruption_recovers_without_resending(delegated_engine, monkeypatch, kind, committed, losses):
+    from contextlib import contextmanager
+    from sqlalchemy.exc import OperationalError
+    from eva.adapters.connectors.telegram import TelegramProactiveDelivery
+    from eva.operations.delegated_work_delivery import DelegatedWorkDeliveryWorker
+
+    label = f"receipt-{kind}-{committed}-{losses}"
+    if kind == "document":
+        from tests.postgres.test_saved_work_artifact_delivery import saved_chain
+        store, spec, delivery, _, authority, _ = saved_chain(delegated_engine, label)
+        requested = spec.work_id
+    else:
+        store, spec, destination, delivery, _, authority = setup(delegated_engine, label)
+        admit(store, spec, destination)
+        succeed(store, spec)
+        requested = None
+    clock = lambda: NOW + timedelta(seconds=14)
+    sent = []
+    interrupted = []
+    transaction = store.delivery_transaction
+
+    @contextmanager
+    def lose_response():
+        fail = bool(sent) and len(interrupted) < losses
+        with transaction() as connection:
+            yield connection
+            if fail:
+                interrupted.append(True)
+                if not committed:
+                    raise OperationalError(None, None, ConnectionError())
+        if fail:
+            raise ConnectionError("ack committed, response lost")
+
+    monkeypatch.setattr(store, "delivery_transaction", lose_response)
+
+    def send(text, *, expected_chat_id, reply_to_message_id):
+        sent.append((expected_chat_id, reply_to_message_id))
+        return "telegram:42:91"
+
+    transport = TelegramProactiveDelivery(bot_token="123456:fixture", chat_id="42")
+    monkeypatch.setattr(transport, "deliver_text", send)
+    monkeypatch.setattr(transport, "deliver_document", send)
+    worker = DelegatedWorkDeliveryWorker(delivery, transport, clock=clock)
+    assert worker.run_once(saved_document_work_id=requested) == "acknowledged"
+    assert interrupted == [True] * losses
+    restarted = PostgresDelegatedWorkDeliveryStore(store,
+        destination_authority=delivery._destination_authority, clock=clock)
+    assert restarted.status(spec.work_id, **authority) == "delivery_acknowledged"
+    assert DelegatedWorkDeliveryWorker(restarted, transport, clock=clock).run_once(
+        saved_document_work_id=requested) == "idle"
+    assert sent == [("42", 1)]
+    with store.delivery_transaction() as connection:
+        receipts = connection.scalars(sa.select(operational_events.c.payload).where(
+            operational_events.c.tenant_id == store.scope.tenant_id,
+            operational_events.c.installation_id == store.scope.installation_id,
+            operational_events.c.event_type == "DELEGATED_DELIVERY_ACKNOWLEDGED"))
+        assert [event["data"]["receipt"] for event in receipts].count("telegram:42:91") == 1
+
+
+@pytest.mark.parametrize("conflict", ["expired", "different", "unreachable"])
+def test_worker_claims_success_only_on_matching_receipt(delegated_engine, monkeypatch, conflict):
+    from eva.adapters.connectors.telegram import TelegramProactiveDelivery
+    from eva.operations.delegated_work_delivery import DelegatedWorkDeliveryWorker
+
+    store, spec, dest, delivery, _, authority = setup(delegated_engine, "conflict-" + conflict)
+    admit(store, spec, dest)
+    succeed(store, spec)
+    now = [NOW + timedelta(seconds=4)]
+    sent, writes = [], []
+    record = delivery.acknowledge
+
+    def send(text, **kwargs):
+        sent.append(text)
+        if conflict == "expired":
+            now[0] += timedelta(seconds=121)
+        return "telegram:42:91"
+
+    def lose_response(claim, receipt, **kwargs):
+        writes.append(receipt)
+        record(claim, "telegram:42:92" if conflict == "different" and len(writes) == 1 else receipt, **kwargs)
+        raise ConnectionError("response lost")
+
+    transport = TelegramProactiveDelivery(bot_token="123456:fixture", chat_id="42")
+    monkeypatch.setattr(transport, "deliver_text", send)
+    monkeypatch.setattr(delivery, "acknowledge", lose_response)
+    worker = DelegatedWorkDeliveryWorker(delivery, transport, clock=lambda: now[0])
+    assert worker.run_once() == "ambiguous"
+    assert len(writes) == (3 if conflict == "unreachable" else 2)
+    assert delivery.status(spec.work_id, **authority) == (
+        "delivery_ambiguous" if conflict == "expired" else "delivery_acknowledged")
+    assert worker.run_once() == "idle"
+    assert len(sent) == 1
