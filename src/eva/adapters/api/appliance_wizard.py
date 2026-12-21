@@ -1431,7 +1431,7 @@ def _wall_call_health(value: object) -> str:
     for key in ("ready", "provider", "opening", "input", "waiting", "answer", "local_wake", "opening_sent", "user_turn", "early_reply"):
         if type(value.get(key)) is bool:
             fields.append(f"{key}={int(value[key])}")
-    for key in ("duration_ms", "received", "sent", "lost", "up_lost", "concealed", "jitter_ms", "core_ms", "play_ms", "handoffs", "no_final", "submitted", "core_replies", "played_replies"):
+    for key in ("duration_ms", "received", "sent", "lost", "up_lost", "concealed", "jitter_ms", "core_ms", "queue_ms", "play_ms", "pcm_blocks", "playback_code", "handoffs", "no_final", "submitted", "core_replies", "played_replies"):
         number = value.get(key)
         if type(number) is int and 0 <= number <= 120_000_000:
             fields.append(f"{key}={number}")

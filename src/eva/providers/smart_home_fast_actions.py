@@ -280,7 +280,8 @@ class SmartHomeFastActions:
                 or not self.available_for(turn)):
             return None
         call = (house_lights.light_call(turn, SMART_HOME_LIVE.name)
-                or learned_controls.lookup(turn, self._ha.endpoint_url, SMART_HOME_LIVE.name))
+                or learned_controls.lookup(turn, self._ha.endpoint_url, SMART_HOME_LIVE.name,
+                                           live_catalog=callable(getattr(self._device_context, "catalog", None))))
         if call is None and (source := self._first_source(turn)):
             call = source[0]
         return call if call is not None and self._may_reuse(turn, call) else None
@@ -420,7 +421,8 @@ class SmartHomeFastActions:
         domain, _, _ = str(call.arguments.get("target") or "").partition(".")
         if self._device_context is not None and domain and learned_controls.is_read(call):
             try:
-                return self._device_context.catalog(domain, timeout=0.15)
+                domains = ("light", "switch") if domain in {"light", "switch"} else domain
+                return self._device_context.catalog(domains, timeout=0.15)
             except (OSError, RuntimeError, ValueError):
                 pass
         return self._fetch_states()

@@ -1403,6 +1403,55 @@
   // The WebRTC stream and a returned media file are inputs, never two
   // audible players. Both feed the same mono speech bus and limiter. The
   // microphone's MediaStreamDestination is deliberately not connected here.
+  // A wall answer uses the same device clock, limiter and speaker as direct
+  // dialogue. Keep decoded samples out of the microphone's WebRTC sender.
+  function wallPcm(ctx,level,release) {
+    const active=new Set();
+    let next=0, stopped=false, sealed=false, finish;
+    const drained=new Promise(resolve=>finish=resolve);
+    function stop() {
+      if (stopped) return;
+      stopped=true;
+      for (const n of active) {
+        n.onended=null;
+        n.stop();
+        n.disconnect();
+      }
+      active.clear();
+      release();
+      finish(false);
+    }
+    return {
+      disconnect:stop,
+      append(bytes) {
+        if (stopped || sealed || !bytes.length || bytes.length%2 || bytes.length>3840)
+          throw Error('Invalid wall packet');
+        const buf=ctx.createBuffer(1,bytes.length/2,24000);
+        const channel=buf.getChannelData(0), view=new DataView(bytes.buffer);
+        for (let i=0;i<channel.length;i++) channel[i]=view.getInt16(2*i,true)/32768;
+        const node=ctx.createBufferSource();
+        node.buffer=buf;
+        node.connect(level);
+        node.onended=()=>{
+          active.delete(node);
+          node.disconnect();
+          if (sealed && !active.size) finish(!stopped);
+        };
+        active.add(node);
+        // Keep a small lead for HTTP jitter. Never reschedule a block that
+        // was already heard when the next packet arrives late.
+        if (next<=ctx.currentTime) next=ctx.currentTime+0.085;
+        node.start(next);
+        next+=buf.duration;
+      },
+      drain() {
+        sealed=true;
+        if (!active.size) finish(!stopped);
+        return drained;
+      }
+    };
+  }
+
   function wallSpeaker(ctx,stream,signal) {
     if (!ctx || ctx.state!=='running' || !ctx.createMediaElementSource) return null;
     const nodes=[];
@@ -1436,6 +1485,14 @@
       },{once:true});
       return {
         gate(open) { direct.gain.value=open && !file && !signal.aborted ? 1 : 0; },
+        pcm() {
+          if (signal.aborted || ctx.state!=='running') return null;
+          direct.gain.value=0;
+          file?.disconnect();
+          const player=wallPcm(ctx,level,()=>{ if (file===player) file=null; });
+          file=player;
+          return player;
+        },
         read(audio) {
           direct.gain.value=0;
           const source=ctx.createMediaElementSource(audio);
@@ -1643,7 +1700,11 @@
     };
     if (cfg.forLiveCall===true && !cfg.readFor) payload.direct_dialogue=true;
     if (payload.direct_dialogue && cfg.bindSpeakerTurn) payload.bind_speaker_turn=true;
-    if (payload.bind_speaker_turn && window.EvaDisplayNative) payload.display_audio=true;
+    if (payload.bind_speaker_turn && window.EvaDisplayNative) {
+      payload.display_audio=true;
+      if (window.evaNativeMic && typeof ReadableStream==='function' && typeof TextDecoder==='function')
+        payload.display_pcm=true;
+    }
     if (cfg.localPreview && payload.for_live_call && !cfg.readFor) payload.local_preview=true;
     if (cfg.readFor) {
       payload.media = 'render';
@@ -2224,6 +2285,7 @@
     };
     signal.addEventListener('abort',()=>gate(false),{once:true});
     gate.readFile=audio=>speaker?.read(audio);
+    gate.readPcm=()=>speaker?.pcm?.();
     gate.reader=output=>{
       gate(false);
       attach({streams:[output.stream],track:output.stream.getAudioTracks()[0]});
@@ -2262,7 +2324,8 @@
     const shared = window.prepareEvaSpeechAudio?.();
     const nativeDialogue=direct && window.EvaDisplayNative;
     const offload=nativeDialogue && data.display_audio===true;
-    const streamAudio=offload && window.MediaSource?.isTypeSupported?.('audio/mpeg') &&
+    const pcmAudio=offload && data.display_pcm===true;
+    const streamAudio=pcmAudio || offload && window.MediaSource?.isTypeSupported?.('audio/mpeg') &&
       typeof ReadableStream==='function' && typeof TextDecoder==='function';
     let ctx=shared, output, fileStop;
     function prepareOutput() {
@@ -2308,6 +2371,7 @@
       clearTimeout(tailTimer);
       speak?.(false);
       clearTimeout(question?.timer);
+      clearTimeout(question?.empty);
       question=null;
     }
     function handoff(q) {
@@ -2456,35 +2520,52 @@
     function playDisplay(id,text,active,timing,elapsed) {
       fileStop?.();
       speak(false);
-      const transfer=new AbortController(), audio=new Audio();
+      const transfer=new AbortController(), audio=pcmAudio ? null : new Audio();
       return new Promise(resolve=>{
-        let finished=false, url, stream, idle, detach, started=false, complete=false;
+        let finished=false, url, stream, idle, detach, started=false, complete=false, privacy;
+        // Last stage reached: 1 request, 2 speaker, 3 reading, 4 drain,
+        // 5 complete, 6 interrupted, 7 privacy switch, 8 timeout.
+        const stage=code=>{ if (timing && pcmAudio && !finished) timing.playback_code=code; };
+        stage(1);
         const guestAtStart=!!window.evaWallPrivate;
         const finish=ok=>{
           if (finished) return;
+          if (ok) stage(5);
           finished=true;
+          clearTimeout(privacy);
           clearTimeout(timeout);
           clearTimeout(idle);
           transfer.abort();
           if (stream) stream.cancel().catch(()=>{});
-          audio.onended=audio.onerror=audio.onplaying=null;
-          audio.pause();
           detach?.();
-          audio.removeAttribute('src');
-          audio.load();
+          if (audio) {
+            audio.onended=audio.onerror=audio.onplaying=null;
+            audio.pause();
+            audio.removeAttribute('src');
+            audio.load();
+          }
           if (url) URL.revokeObjectURL(url);
-          if (fileStop===cancelFile) fileStop=null;
+          if (fileStop===interrupt) fileStop=null;
           resolve(ok);
         };
-        const timeout=setTimeout(()=>finish(false),70000);
-        const cancelFile=fileStop=()=>finish(false);
-        audio.onended=()=>finish(active() && complete && started);
-        audio.onerror=cancelFile;
-        audio.onplaying=()=>{
-          if (!active()) return cancelFile();
-          if (!started && timing) timing.play_ms=elapsed();
-          started=true;
-        };
+        const timedOut=()=>{stage(8);finish(false);};
+        const timeout=setTimeout(timedOut,70000);
+        const cancelFile=()=>finish(false);
+        const interrupt=fileStop=()=>{stage(6);cancelFile();};
+        function checkPrivacy() {
+          if (finished) return;
+          if (!active() || guestAtStart!==!!window.evaWallPrivate) { stage(7);cancelFile();return; }
+          privacy=setTimeout(checkPrivacy,100);
+        }
+        if (audio) {
+          audio.onended=()=>finish(active() && complete && started);
+          audio.onerror=cancelFile;
+          audio.onplaying=()=>{
+            if (!active()) return cancelFile();
+            if (!started && timing) timing.play_ms=elapsed();
+            started=true;
+          };
+        }
         async function load() {
           const res=await fetch('/internal/v1/appliance/living/realtime/turn',{
             method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
@@ -2492,8 +2573,9 @@
               speech_for:id,text,...(streamAudio ? {stream_audio:true} : {})})
           });
           if (finished || !res.ok || !active()) return cancelFile();
-          detach=speak.readFile(audio);
+          if (audio) detach=speak.readFile(audio);
           if (!streamAudio || !res.headers || (res.headers.get('content-type')||'').split(';')[0]!=='application/x-ndjson') {
+            if (!audio) return cancelFile();
             const result=await res.json();
             if (finished || !active() || result.turn_id!==id || typeof result.wav!=='string' || !result.wav.startsWith('UklG') ||
                 result.wav.length>4300000) return cancelFile();
@@ -2501,21 +2583,32 @@
             audio.src='data:audio/wav;base64,'+result.wav;
             return audio.play();
           }
-          idle=setTimeout(cancelFile,12000);
+          idle=setTimeout(timedOut,12000);
           stream=res.body.getReader();
-          const media=new MediaSource(), decoder=new TextDecoder();
-          const opened=new Promise(resolve=>media.addEventListener('sourceopen',resolve,{once:true}));
-          audio.preload='auto';
-          audio.src=url=URL.createObjectURL(media);
-          audio.play().catch(cancelFile);
-          await opened;
-          if (finished || !active()) return cancelFile();
-          const buffer=media.addSourceBuffer('audio/mpeg');
-          buffer.onerror=cancelFile;
+          const decoder=new TextDecoder();
+          let media, buffer, pcm;
+          if (pcmAudio) {
+            stage(2);
+            pcm=speak.readPcm();
+            if (!pcm) return cancelFile();
+            detach=()=>pcm.disconnect();
+            stage(3);
+            checkPrivacy();
+          } else {
+            media=new MediaSource();
+            const opened=new Promise(resolve=>media.addEventListener('sourceopen',resolve,{once:true}));
+            audio.preload='auto';
+            audio.src=url=URL.createObjectURL(media);
+            audio.play().catch(cancelFile);
+            await opened;
+            if (finished || !active()) return cancelFile();
+            buffer=media.addSourceBuffer('audio/mpeg');
+            buffer.onerror=cancelFile;
+          }
           let rest='', size=0, count=0;
           while (!finished && active()) {
             const chunk=await stream.read();
-            if (finished || chunk.done || !active() || (size+=chunk.value.length)>2300000) return cancelFile();
+            if (finished || chunk.done || !active() || (size+=chunk.value.length)>(pcm ? 4100000 : 2300000)) return cancelFile();
             const lines=(rest+decoder.decode(chunk.value,{stream:true})).split('\n');
             rest=lines.pop();
             if (rest.length>131072) return cancelFile();
@@ -2523,21 +2616,32 @@
               if (finished || !active() || guestAtStart!==!!window.evaWallPrivate) return cancelFile();
               const part=JSON.parse(line);
               if (part.turn_id!==id) return cancelFile();
-              if (part.done===true && count && !part.mp3) {
+              if (part.done===true && count && !part.mp3 && !part.pcm24) {
                 clearTimeout(idle);
                 complete=true;
-                media.endOfStream();
+                stage(4);
+                if (pcm) finish(await pcm.drain() && active() && guestAtStart===!!window.evaWallPrivate);
+                else media.endOfStream();
                 return;
               }
-              if (part.done || typeof part.mp3!=='string' || !part.mp3 || part.mp3.length>131072)
+              const packet=pcm ? part.pcm24 : part.mp3;
+              if (part.done || typeof packet!=='string' || !packet || packet.length>(pcm ? 5120 : 131072))
                 return cancelFile();
-              const bytes=Uint8Array.from(atob(part.mp3),ch=>ch.charCodeAt(0));
-              await new Promise(resolve=>{
-                buffer.onupdateend=resolve;
-                buffer.appendBuffer(bytes);
-              });
+              const bytes=Uint8Array.from(atob(packet),ch=>ch.charCodeAt(0));
+              if (pcm) {
+                pcm.append(bytes);
+                if (timing) {
+                  if (!count) timing.queue_ms=elapsed();
+                  timing.pcm_blocks=count+1;
+                }
+              } else {
+                await new Promise(resolve=>{
+                  buffer.onupdateend=resolve;
+                  buffer.appendBuffer(bytes);
+                });
+              }
               clearTimeout(idle);
-              idle=setTimeout(cancelFile,8000);
+              idle=setTimeout(timedOut,8000);
               count++;
             }
           }
@@ -2915,6 +3019,14 @@
         confirm();
       }
       if (m.turn.id!==inputId) return;
+      // A placeholder final can precede the populated final on the same
+      // delegated turn. Never use fragments or act after its original deadline.
+      if (offload && !words && question?.id===acknowledged && question?.timer) {
+        const q=question;
+        q.empty ??= setTimeout(()=>incomplete(q),650);
+        return;
+      }
+      clearTimeout(question?.empty);
       inputId='';
       if (!meaningful(words)) {
         if (direct) incomplete(question);

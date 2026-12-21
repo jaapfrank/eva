@@ -67,7 +67,7 @@ class _Output:
                     check()
                     if reader.get("media") != "render" or reader.get("protocol") != "codex_v3":
                         raise InactiveTurn()
-                    _send(proc.stdin, {"sdp": reader["answer_sdp"], "stream": True})
+                    _send(proc.stdin, {"sdp": reader["answer_sdp"], "stream": True, "pcm": turns.server_pcm})
                     if _line(proc, 32, 8, check) != "ready":
                         raise InactiveTurn()
                     while not self.submitted.wait(.2):
@@ -218,6 +218,7 @@ def response(service, call, turns, tid, text, check, permitted):
     async def packets(output: _Output):
         completed = retried = False
         reason = "client"
+        field = "pcm24" if turns.server_pcm else "mp3"
         deadline = 0.0
         saved = []
         try:
@@ -259,7 +260,9 @@ def response(service, call, turns, tid, text, check, permitted):
                     with turns.lock:
                         if turns.current == tid:
                             turns.last_clip = (key, time.monotonic() + 30, tuple(saved))
-                body = {"done": True} if completed else {"mp3": packet}
+                if completed:
+                    print(f"Eva wall playback sent format={field}", flush=True)
+                body = {"done": True} if completed else {field: packet}
                 yield json.dumps({"turn_id": tid, **body}, separators=(",", ":")) + "\n"
                 if completed:
                     return

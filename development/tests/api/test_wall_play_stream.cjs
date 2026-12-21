@@ -62,11 +62,21 @@ function wall(mode, schedule=setTimeout) {
   const window={EvaDisplayNative:{},MediaSource,document:{
     getElementById:id=>id==='wall-rt-audio' ? element : null
   }};
+  const queued=[];
+  const clock={currentTime:1,
+    createBuffer(_,len,rate){return {duration:len/rate,getChannelData:()=>new Float32Array(len)};},
+    createBufferSource(){return {connect(){},disconnect(){},stop(){this.stopped=true;},
+      start(when){this.when=when;queued.push(this);}};}
+  };
+  if (mode==='pcm') {
+    const make=vm.runInNewContext('('+src.slice(src.indexOf('function wallPcm('),src.indexOf('  function wallSpeaker('))+')');
+    window.evaNativeMic={speaker:()=>({gate(){},pcm:()=>make(clock,{},()=>{})})};
+  }
   vm.runInNewContext(src,{window, MediaSource, ReadableStream, URL, fetch,
     atob, TextDecoder, TextEncoder, AbortController, setTimeout:schedule, clearTimeout,
     Audio:Player, Date:{now:()=>now.ms}});
   window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',direct_dialogue:true,
-    session_id:'mic',turn_token:'opaque',display_audio:true}, msg=>errors.push(msg));
+    session_id:'mic',turn_token:'opaque',display_audio:true,display_pcm:mode==='pcm'}, msg=>errors.push(msg));
   pc.ontrack({track,streams:[{}]});
   deliver({type:'session.started'});
   const turn={id:'u',role:'user',transcript:'Lees mijn bericht.'};
@@ -79,8 +89,11 @@ function wall(mode, schedule=setTimeout) {
     assert.equal(track.enabled,true);
   }
   deliver({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+  if (mode==='pcm') {
+    for(let i=0;i<2;i++) deliver({type:'turn.done',turn:{...turn,transcript:''}});
+  }
   deliver({type:'turn.done',turn});
-  return {pc, track, element, deliver, calls, signals, errors, chunks, urls, audio, now,
+  return {pc, track, queued, window, element, deliver, calls, signals, errors, chunks, urls, audio, now,
     interrupt:()=>deliver({type:'turn.created',turn:{...turn,id:'new'}}),
     headers:()=>releaseHeaders(), close:()=>controller.close(),
     send:s=>controller.enqueue(new TextEncoder().encode(s))};
@@ -204,6 +217,47 @@ test('a stalled packet stream releases the player and its fetch',async()=>{
     assert.equal(w.pc.evaDelivery.played_replies,0);
     assert.deepEqual(w.urls,['blob:wall']);
     assert.equal(w.errors.length,1);
+    w.pc.evaCloseCore();
+  }
+});
+
+
+test('native speaker drains scheduled PCM once, after duplicate empty finals',async t=>{
+  const w=wall('pcm');
+  t.after(()=>w.pc.evaCloseCore());
+  await tick();
+  w.send(record({pcm24:Buffer.alloc(3840,1).toString('base64')}).repeat(5)+record({done:true}));
+  await tick();
+  assert.equal(w.queued.length,5);
+  assert.equal(w.pc.evaDelivery.no_final,0);
+  assert.equal(w.pc.evaDelivery.submitted,1);
+  assert.equal(w.pc.evaDelivery.played_replies,0);
+  assert.equal(w.audio.length,0);
+  for(const [i,n] of w.queued.entries()) {
+    assert.ok(Math.abs(n.when-(1.085+i*0.08))<1e-6);
+    n.onended();
+  }
+  await tick();
+  assert.equal(w.pc.evaDelivery.played_replies,1);
+  assert.equal(w.pc.evaTiming.playback_code,5);
+  assert.equal(w.calls.length,2);
+});
+
+test('native interruption, privacy change or wrong turn cuts all queued speech',async()=>{
+  for (const kind of ['interrupt','guest','wrong']) {
+    const w=wall('pcm');
+    await tick();
+    w.send(record({pcm24:'AQI='}).repeat(3));
+    await tick();
+    if (kind==='interrupt') w.interrupt();
+    if (kind==='guest') { w.window.evaWallPrivate=true; await new Promise(resolve=>setTimeout(resolve,140)); }
+    if (kind==='wrong') w.send(record({turn_id:'old',pcm24:'AQI='}));
+    await tick();
+    assert.equal(w.queued.length,3);
+    assert.ok(w.queued.every(n=>n.stopped));
+    assert.equal(w.pc.evaDelivery.played_replies,0);
+    assert.equal(w.signals[1].aborted,true);
+    assert.equal(w.calls.length,2);
     w.pc.evaCloseCore();
   }
 });

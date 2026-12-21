@@ -52,6 +52,46 @@ def test_stream_requires_exact_core_text_and_new_authority_for_every_replay(voic
     assert handler.call_count == 2
 
 
+def test_pcm_preserves_samples_and_flushes_the_tail(voice_call, monkeypatch, capsys):
+    import base64
+    from eva.voice_service.display_reader import PcmPackets
+
+    samples = bytes(range(256)) * 30 + b"ab"
+    codec = PcmPackets()
+    codec.send(SimpleNamespace(planes=[samples + b"pad"], samples=len(samples)//2))
+    codec.send(None)
+    blocks = capsys.readouterr().out.splitlines()
+    assert [len(base64.b64decode(b)) for b in blocks] == [3840, 3840, 2]
+    assert b"".join(base64.b64decode(b) for b in blocks) == samples
+    service, request, handler = voice_call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = True
+    out = fake_output(monkeypatch, turns)
+    out.packets.get_nowait()
+    out.packets.get_nowait()
+    for block in blocks:
+        out.packets.put(block)
+    out.packets.put(None)
+    body = dict(request, stream_audio=True)
+    words = submit_voice_turn(service, body)["text"]
+    read = dict(body, speech_for=request["turn_id"], text=words)
+    response = speak(service, read)
+    assert isinstance(response, StreamingResponse)
+
+    async def consume(stream: StreamingResponse):
+        packets = []
+        async for part in stream.body_iterator:
+            assert isinstance(part, str)
+            packets.append(json.loads(part))
+        return packets
+
+    assert asyncio.run(consume(response)) == [
+        *({"turn_id": "turn_1", "pcm24": b} for b in blocks), {"turn_id": "turn_1", "done": True}]
+    with pytest.raises(InactiveTurn):
+        speak(service, read)
+    assert handler.call_count == 1
+
+
 def test_delayed_preview_cannot_cancel_active_player(monkeypatch):
     turns = CoreTurns()
     turns.server_audio = True

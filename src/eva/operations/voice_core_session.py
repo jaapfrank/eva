@@ -32,6 +32,7 @@ class CoreTurns:
         self.bind_speaker_turn = False
         self.audio_count = 0
         self.server_audio = False
+        self.server_pcm = False
         self.surface = ""
         self.last_clip: tuple[bytes, float, tuple[str, ...]] | None = None
         self.reader: Any = None
@@ -256,6 +257,9 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
             if display:
                 turns.server_audio = True
                 response["display_audio"] = True
+                if payload.get("display_pcm") is True:
+                    turns.server_pcm = True
+                    response["display_pcm"] = True
                 response["stream_preview"] = True
             return live, response
         response["prepare_voice"] = True

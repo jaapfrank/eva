@@ -141,7 +141,7 @@ def _bound(turn, endpoint, name):
     return ConversationActionCall(_PREFIX + key, name, args), item, intent
 
 
-def lookup(turn, endpoint, name):
+def lookup(turn, endpoint, name, *, live_catalog: bool = True):
     from eva.application.voice_context import current_voice_context
     found = _bound(turn, endpoint, name)
     if not found:
@@ -149,7 +149,7 @@ def lookup(turn, endpoint, name):
     call, item, _ = found
     # Older bindings checked only one domain. Re-resolve the entire name
     # against both domains instead of hiding a newly added namesake.
-    if (item["operation"] == "read_status" and item["target"].startswith(("light.", "switch."))
+    if (live_catalog and item["operation"] == "read_status" and item["target"].startswith(("light.", "switch."))
             and current_voice_context() is None and not turn.conversation_id.startswith(("household:", "telegram:-"))):
         return None
     return call
@@ -448,7 +448,8 @@ def resolve_rows(turn, endpoint, call, rows):
             matching.append(row)
         elif (eid.partition(".")[0] == target.partition(".")[0]
               or (intent[0] == "percent" and eid.startswith(("light.", "media_player.")))
-              or (intent[0] in {"on", "off"} and eid.startswith(("light.", "switch.")))):
+              or (eid.startswith(("light.", "switch.")) and (intent[0] in {"on", "off"}
+                  or (intent[0] == "read" and target.startswith(("light.", "switch.")))))):
             label = _label(raw, eid)
             label = measurement_label(label, attrs.get("device_class"), attrs.get("unit_of_measurement"))
             duplicate = (eid.startswith("sensor.") and "temperatuur" in reading_subject(intent[1])

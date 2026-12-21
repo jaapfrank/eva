@@ -65,9 +65,23 @@ class Encoder:
             self.packets.clear()
 
 
-async def stream_audio(track, submitted, matched, ended):
+class PcmPackets:
+    """80 ms of 24 kHz mono s16le per line. Keep the final partial packet."""
+
+    def __init__(self) -> None:
+        self.buffer = bytearray()
+
+    def send(self, frame: Any) -> None:
+        if frame is not None:
+            self.buffer.extend(bytes(frame.planes[0])[:2 * frame.samples])
+        while self.buffer and (frame is None or len(self.buffer) >= 3840):
+            print(base64.b64encode(self.buffer[:3840]).decode("ascii"), flush=True)
+            del self.buffer[:3840]
+
+
+async def stream_audio(track, submitted, matched, ended, *, pcm=False):
     # Drain RTP during negotiation. Keep a little lead-in for soft consonants.
-    codec = Encoder()
+    codec = PcmPackets() if pcm else Encoder()
     resample = import_module("av").AudioResampler(format="s16p", layout="mono", rate=24000)
     lead = deque(maxlen=5)
     heard = False
@@ -102,9 +116,9 @@ async def stream_audio(track, submitted, matched, ended):
                 return
 
 
-async def stream_script(channel, messages, track):
+async def stream_script(channel, messages, track, *, pcm=False):
     submitted, matched, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    capture = asyncio.create_task(stream_audio(track, submitted, matched, ended))
+    capture = asyncio.create_task(stream_audio(track, submitted, matched, ended, pcm=pcm))
     try:
         while True:
             kind = json.loads(await messages.get())["type"]
@@ -177,7 +191,7 @@ async def render(peer):
     job = json.loads(sys.stdin.readline(131072))
     await peer.setRemoteDescription(rtc.RTCSessionDescription(sdp=job["sdp"], type="answer"))
     if job.get("stream") is True:
-        return await stream_script(channel, messages, await track)
+        return await stream_script(channel, messages, await track, pcm=job.get("pcm") is True)
     frames, ended = [], asyncio.Event()
     capture = asyncio.create_task(receive(await track, frames, ended))
     try:
