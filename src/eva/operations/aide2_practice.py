@@ -1,12 +1,17 @@
 """Private rehearsal in the existing AIDE² incident log and skill tree."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
+from time import monotonic
 from datetime import datetime, UTC, timedelta
 import logging
 import re
 from typing import Any
 
+from eva.application.conversation import ConversationTurn
+from eva.application.orchestration import ToolProofObservation, ToolRequest
 from eva.application.practice_skill import ROUTES, comparison, package, rules
 from eva.contracts.canonical_json import canonical_sha256
 from eva.operations.aide2_engine import Aide2SelfEvolutionEngine as Engine
@@ -51,6 +56,7 @@ def _selected(tree: Record) -> Record:
 def sync(engine: Engine, rows: list[Record], executor: Any) -> None:
     # Each input is a complete, bounded snapshot, including expiry and revocation.
     confirmations: dict[tuple[str, str, str], str] = {}
+    recovered: set[tuple[str, str, str]] = set()
     snapshot: dict[str, Record] = {}
     for raw in rows:
         row = dict(raw)
@@ -61,7 +67,10 @@ def sync(engine: Engine, rows: list[Record], executor: Any) -> None:
             if (not re.fullmatch("[a-f0-9]{64}", digest)
                     or outcome not in ("failed", "verified", "unresolved")):
                 raise ValueError("invalid practice proof")
-            confirmations[row["scope_sha256"], row["signal"], digest] = outcome
+            identity = (row["scope_sha256"], row["signal"], digest)
+            confirmations[identity] = outcome
+            if row["signal"] == "conflict" and row["outcome"] == "step_verified" and outcome == "verified":
+                recovered.add(identity)
     if len(rows) > 64 or len(snapshot) != len(rows):
         raise ValueError("unbounded or duplicate practice records")
     groups: dict[str, set[str]] = {}
@@ -84,7 +93,9 @@ def sync(engine: Engine, rows: list[Record], executor: Any) -> None:
                 for use in item["attempts"]:
                     result = confirmations[scope, signal, use["digest"]]
                     # Non-correction checks must agree with the live resource and receipt checks.
-                    if signal == "correction" or result != use["outcome"]:
+                    if (scope, signal, use["digest"]) in recovered:
+                        use["outcome"] = "verified"
+                    elif signal == "correction" or result != use["outcome"]:
                         use["outcome"] = result if signal == "correction" else "unresolved"
                 last = next((use for use in reversed(item["attempts"])
                              if use["outcome"] != "unresolved" and use["node"] == node.get("node_id")), None)
@@ -286,3 +297,61 @@ class PracticeUse:
             else:
                 return
             self.engine._save_state_unlocked(doc)
+
+
+Readback = Callable[[ToolRequest, ToolProofObservation], Awaitable[ToolProofObservation | None]]
+
+
+async def recheck_conflict(
+    turn: ConversationTurn, request: ToolRequest, first: ToolProofObservation,
+    retry: Readback,
+    ensure_running: Callable[[ConversationTurn], None],
+) -> ToolProofObservation:
+    """Apply a selected readback skill to an opt-in provider, never repeat a dispatch."""
+    from eva.application.background_execution import background_execution_namespace
+    from eva.application.cancellation import check_cancellation, WorkInterrupted
+    from eva.application.conversation import ConversationConflict, ConversationStopped
+    from eva.application.practice_skill import attempt_key
+    from eva.application.voice_context import current_voice_context
+    from eva.operations.aide2_decisions import _active, scope_key
+
+    if (first.disposition != "conflict" or current_voice_context() is not None
+            or background_execution_namespace(turn) is not None
+            or turn.conversation_id.startswith(("household:", "telegram:-"))):
+        return first
+    try:
+        active = _active(turn)
+        if not active or active[0].parts[-2:] != ("work", "model-providers"):
+            return first
+        scope = scope_key(turn.tenant_id, turn.installation_id, turn.principal_id)
+        engine = Engine(runtime_root=active[0].parent.parent)
+        _, node, kind, key = hint(engine, scope, "failed:verification_conflict")
+        if not node or kind != "conflict":
+            return first
+        digest = attempt_key(scope, turn.conversation_id, turn.message_id, request.operation_id)
+        use = PracticeUse(engine, scope, kind, node, key, digest, None)
+        started = monotonic()
+        await asyncio.to_thread(ensure_running, turn)
+        check_cancellation()
+        try:
+            second = await asyncio.wait_for(retry(request, first), timeout=0.65)
+        except (WorkInterrupted, ConversationConflict, ConversationStopped):
+            raise
+        except (OSError, RuntimeError, ValueError):
+            second = first
+        check_cancellation()
+        if second is None:
+            return first
+        await asyncio.to_thread(ensure_running, turn)
+        check_cancellation()
+        use.record(round(1000 * (monotonic() - started)))
+        if second.disposition != "verified" or second.observed != request.expected_proof:
+            return replace(first, evidence={**first.evidence, "practice_readback": {"unresolved": True}})
+        # Credit only after the retained PostgreSQL proof has been independently replayed.
+        return replace(second, evidence={**second.evidence, "practice_readback": {
+            "previous": first.evidence, "observed": first.observed}})
+    except (WorkInterrupted, ConversationConflict, ConversationStopped):
+        raise
+    except Exception as error:
+        _LOG.warning("AIDE2 readback unavailable type=%s", type(error).__name__)
+        return first

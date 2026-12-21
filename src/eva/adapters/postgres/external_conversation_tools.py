@@ -849,6 +849,8 @@ class PostgresExternalConversationTools:
             turn.tenant_id, turn.installation_id, "conversation stop scope is required",
         ))
 
+        ensure_running = self._ensure_running
+
         class StopCheckedProvider:
             async def execute(self, request: ToolRequest) -> ToolDispatchResult:
                 verify_configuration(request)
@@ -878,7 +880,13 @@ class PostgresExternalConversationTools:
                 if guard is not None:
                     await asyncio.to_thread(guard.authorize_request, request, phase="observe")
                 with result_capture(capture):
-                    return await provider.observe(request, dispatch)
+                    observed = await provider.observe(request, dispatch)
+                    retry = getattr(provider, "recheck_conflict", None)
+                    if (observed.disposition == "conflict" and guard is None and callable(retry)
+                            and dispatch is not None and dispatch.accepted):
+                        from eva.operations.aide2_practice import Readback, recheck_conflict
+                        return await recheck_conflict(turn, request, observed, cast(Readback, retry), ensure_running)
+                    return observed
 
         # The orchestrator only reads the frozen checkpoint/event views and
         # writes the supported waiting_for_proof, failed and completed statuses.

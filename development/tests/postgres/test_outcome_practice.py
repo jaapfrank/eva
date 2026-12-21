@@ -243,3 +243,80 @@ def test_correction_needs_same_retained_object_after_restart(selected_private_ca
     assert owner_report(engine.mp_dir, scopes=scopes)["practice"]["advised"] == 0
     assert "failed_node" not in engine.state_file.read_text()
     assert all(v not in engine.state_file.read_text() for v in (text, "private-marker", doc.source_ref))
+
+
+@pytest.mark.parametrize("later", ["off", "unavailable", "timeout", "replacement"])
+def test_selected_skill_recovers_one_group_without_second_dispatch(selected_private_case, tmp_path, monkeypatch, later):
+    from dataclasses import replace
+    from datetime import UTC
+    from eva.application.conversation import ConversationTurn
+    from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
+    from eva.operations.aide2_decisions import owner_report, update
+    from tests.connectors.test_home_assistant_named_group import adapter, command, row
+    from tests.operations.test_aide2_practice import FixtureRunner
+
+    c = selected_private_case
+    engine = Aide2SelfEvolutionEngine(runtime_root=tmp_path)
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(engine.mp_dir))
+    tool = adapter(monkeypatch, [])
+    name = "set_home_assistant_light"
+    writes, reads = [], []
+
+    async def execute(request):
+        writes.append(request.operation_id)
+        return ToolDispatchResult(True, "fixture", {})
+
+    async def get(method, path, payload=None):
+        assert method == "GET"
+        if path.endswith("light.atelier"):
+            reads.append(path)
+            if len(reads) == 3 and later == "timeout":
+                raise TimeoutError
+            if len(reads) == 3 and later == "replacement":
+                return row("atelier", members=["light.c"])
+            return row("atelier", members=["light.a", "light.b"])
+        if path.endswith("light.a"):
+            return row("a")
+        assert path.endswith("light.b")
+        return row("b", state=later if len(reads) == 3 else "unavailable")
+
+    monkeypatch.setattr(tool, "execute", execute)
+    monkeypatch.setattr(tool, "_request_json", get)
+    from unittest.mock import Mock
+    provider = Mock(wraps=tool)
+    provider.observe = tool.observe
+    provider.execute = execute
+    provider.recheck_conflict = tool.recheck_conflict
+    tools = PostgresExternalConversationTools(c.engine, Mock(action_names=(name,)), provider)
+    for index in range(2):
+        doc = _seed(c, "example-" + str(index), 180 - 90 * index, "Doe het atelierlicht uit")
+        turn = ConversationTurn.private(doc.tenant_id, doc.installation_id, doc.principal_id,
+                                        doc.conversation_id, doc.source_ref, "Doe het atelierlicht uit", doc.occurred_at)
+        scopes = [scope_key(doc.tenant_id, doc.installation_id, doc.principal_id)]
+        op = tools._historical_operation_id(turn, name, {}, 0)
+        req = replace(command(), operation_id=op, thread_id="tool:" + op, checkpoint_prefix="checkpoint:" + op)
+        then = datetime.fromisoformat(doc.occurred_at)
+        admission = dict(action_name=name, action_arguments={"target": "atelier", "state": "off"},
+            action_call_id="test", receipt_output={}, request_arguments=req.arguments,
+            request_expected_proof=req.expected_proof, request_tool_name=req.tool_name, step_index=0,
+            source_message_id=doc.source_ref, principal_id=doc.principal_id, conversation_id=doc.conversation_id)
+        c.timeline.create_thread(thread_id=req.thread_id, checkpoint_id=req.checkpoint_prefix + ":admitted",
+            occurred_at=then, data=admission, event_type="TOOL_REQUEST_ADMITTED", operation_id=op)
+        runner = tools._orchestrator(turn, c.timeline)
+        runner._clock = lambda: then + timedelta(seconds=1)
+        result = asyncio.run(runner.run(req))
+        assert result.status == ("verified" if index and later == "off" else "failed")
+        if index and later == "off":
+            assert asyncio.run(runner.run(req)).status == "verified"
+        assert len(writes) == index + 1 and len(reads) == 1 + 2 * index
+        if not index:
+            update(engine, engine.mp_dir, scopes, [], 0, datetime.now(UTC))
+        else:
+            assert owner_report(engine.mp_dir, scopes=scopes)["practice"]["verified"] == 0
+        engine.sync_practice(_replay(c), executor=FixtureRunner())
+    fresh = Aide2SelfEvolutionEngine(runtime_root=tmp_path)
+    fresh.sync_practice(_replay(c), executor=FixtureRunner())
+    summary = owner_report(fresh.mp_dir, scopes=scopes)["practice"]
+    assert summary["advised"] == 1
+    assert summary["verified" if later == "off" else "unresolved"] == 1
+    assert "atelier" not in repr(_replay(c))

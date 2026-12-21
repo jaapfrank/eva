@@ -144,6 +144,53 @@ def lookup(turn, endpoint, name):
     return found[0] if found else None
 
 
+def first_source(turn, name: str, catalog) -> tuple[ConversationActionCall, list] | None:
+    """Resolve an exact, current private observation without teaching from a guess."""
+    from eva.application.voice_context import current_voice_context
+    if current_voice_context() is not None or turn.conversation_id.startswith(("household:", "telegram:-")):
+        return None
+    if (fact := _intent(turn, fact=True)) and fact[1].endswith((":current", ":day")):
+        kind, focus, _ = fact[1].split(":")
+        target = kind if focus == "summary" else focus
+        args = _arguments(fact, target, "read_local_fact")
+        if args:
+            return ConversationActionCall("eva_source_" + _digest([turn.message_id, args])[:32], name, args), []
+
+    intent = _intent(turn)
+    if not intent or intent[0] != "read" or not callable(catalog):
+        return None
+    words = _sensor_terms(_subject(intent[1]))
+    if not words or not words - {"temperatuur", "sensor"} or words & {"aan", "uit"}:
+        return None
+    rows = catalog("sensor", timeout=0.15)
+    if not isinstance(rows, list):
+        return None
+    matches = []
+    for row in rows:
+        attrs = row.get("attributes") or {}
+        label = attrs.get("friendly_name")
+        if not isinstance(label, str):
+            continue
+        label = _measurement_label(label, attrs.get("device_class"), attrs.get("unit_of_measurement"))
+        if _sensor_terms(set(re.findall(r"[^\W_]+", label.lower()))) == words:
+            matches.append(row)
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    attrs = row["attributes"]
+    unit = attrs.get("unit_of_measurement")
+    temperature = "temperatuur" in words
+    if (not unit or not attrs.get("device_class") or row.get("state") in (None, "", "unknown", "unavailable")
+            or temperature and (attrs.get("device_class") != "temperature" or str(unit).lower() != "°c")):
+        return None
+    target = row.get("entity_id")
+    args = _arguments(intent, target, "read_climate" if temperature else "read_status")
+    if not args or not target.startswith("sensor."):
+        return None
+    key = _digest([turn.message_id, args, attrs["friendly_name"], unit, attrs["device_class"]])
+    return ConversationActionCall("eva_source_" + key[:32], name, args), matches
+
+
 def _single(out):
     rows = []
     for key in ("entities", "climate_zones", "sensors", "outdoor_weather"):

@@ -52,6 +52,27 @@ def _mcp_read(admitted, prepared, output, dispatch, evidence) -> bool:
                  and dispatch.get("details") == {"operation_kind": "read", "provider_call_deferred": True})))
 
 
+def _recovered_group(name: str, expected: dict, evidence: dict) -> bool:
+    """A later aggregate state alone cannot confirm the same group members."""
+    marker = evidence.get("practice_readback")
+    if name != "set_home_assistant_light" or not isinstance(marker, dict):
+        return False
+    first, observed = marker.get("previous"), marker.get("observed")
+    if not isinstance(first, dict) or not isinstance(observed, dict):
+        return False
+    states, current = first.get("member_states"), evidence.get("member_states")
+    wanted = expected.get("state")
+    return (wanted in ("on", "off") and isinstance(expected.get("entity_id"), str)
+            and expected["entity_id"].startswith("light.")
+            and first.get("source") == evidence.get("source") == "home_assistant"
+            and observed.get("entity_id") == first.get("entity_id") == evidence.get("entity_id") == expected["entity_id"]
+            and first.get("group_verification") == "partial" and evidence.get("group_verification") == "complete"
+            and evidence.get("group_state_confirmed") is True and evidence.get("unverified_member_ids") == []
+            and isinstance(states, dict) and 1 <= len(states) <= 32 and observed.get("member_states") == states
+            and any(v in ("unknown", "unavailable") for v in states.values())
+            and current == dict.fromkeys(states, wanted))
+
+
 def _steps(conn, owner, now, log):
     """Only direct retained private ingress from the same authorized exchange window."""
     a = operational_events.alias("practice_admission")
@@ -154,6 +175,11 @@ def _steps(conn, owner, now, log):
         read = verified and output.get("external_state_verified") is not False and is_read_evidence(evidence)
         scope = scope_key(owner._tenant_id, owner._installation_id, first.actor)
         origin = attempt_key(scope, first.channel, turn.message_id, admitted["action_call_id"])
+        recovered = verified and not negative and _recovered_group(name, expected, evidence)
+        if recovered:
+            signals.append("conflict")
+        if recovered or ("conflict" in signals and evidence.get("practice_readback") == {"unresolved": True}):
+            origin = attempt_key(scope, first.channel, turn.message_id, first.operation_id)
         yield first.source, step, first.actor, first.started, end.occurred_at, signals, catalog, (
             "step_verified" if verified and not negative else "step_failed"), task, key, resource, read, origin
 
@@ -188,7 +214,11 @@ def samples(conn, owner, now, log, corrections):
         if catalog and catalog == previous:
             signals.append("tool_detour")
         for signal in signals:
-            add(actor, key, signal, outcome, task, count + 1, start, end, recheck=(origin, "unresolved"))
+            recovered = signal == "conflict" and outcome == "step_verified"
+            add(actor, key, signal, outcome, task, count + 1, start, end,
+                recheck=(origin, "verified" if recovered else "unresolved"))
+            if recovered:
+                continue
             pending[source].append((result[-1][2], resource))
     for flag in corrections:
         if flag.signal in {"dispute", "misunderstanding", "rephrase"}:

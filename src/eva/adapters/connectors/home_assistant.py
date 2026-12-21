@@ -981,6 +981,7 @@ class HomeAssistantToolAdapter:
         self,
         command: ToolRequest,
         dispatch: ToolDispatchResult | None,
+        *, original_members: frozenset[str] | None = None,
     ) -> ToolProofObservation:
         if command.tool_name in {
             "home_assistant.read_history",
@@ -1054,13 +1055,35 @@ class HomeAssistantToolAdapter:
         attributes = state.get("attributes")
         if (entity_id.startswith("light.") and isinstance(attributes, dict)
                 and "entity_id" in attributes):
+            members = attributes["entity_id"]
+            if original_members is not None and (not isinstance(members, list)
+                    or not all(isinstance(m, str) for m in members) or frozenset(members) != original_members):
+                return ToolProofObservation("conflict", observed, evidence)
             return await self._observe_named_light_group(
-                entity_id, attributes["entity_id"], expected, observed, evidence)
+                entity_id, members, expected, observed, evidence)
         return ToolProofObservation(
             "verified" if observed == expected else "pending",
             observed,
             evidence,
         )
+
+    async def recheck_conflict(
+        self, command: ToolRequest, first: ToolProofObservation,
+    ) -> ToolProofObservation | None:
+        """One GET-only check of the same group under the original proof contract."""
+        evidence = first.evidence
+        states = evidence.get("member_states")
+        if (command.tool_name not in {"home_assistant.light.turn_on", "home_assistant.light.turn_off"}
+                or evidence.get("group_verification") != "partial" or not isinstance(states, dict)
+                or not any(v in ("unknown", "unavailable") for v in states.values())
+                or not all(v in ("on", "off", "unknown", "unavailable") for v in states.values())):
+            return None
+        check = await self.observe(command, None, original_members=frozenset(states))
+        if (check.disposition != "verified" or check.observed != command.expected_proof
+                or check.evidence.get("group_verification") != "complete"
+                or check.evidence.get("unverified_member_ids") != []):
+            return first
+        return check
 
     async def _observe_named_light_group(
         self, entity_id, members, expected, observed, evidence,

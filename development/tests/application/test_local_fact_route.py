@@ -174,3 +174,36 @@ def test_known_paraphrases_share_kind_focus_and_day_type():
     assert key != route.question_key("Gaat het morgen regenen?")
     assert key != route.question_key("Welke datum is het morgen?")
     assert route.question_key("Hoe laat is het?") == route.question_key("Wat is de tijd?")
+
+
+def test_first_measurement_uses_only_an_exact_live_source(local, monkeypatch, tmp_path):
+    from dataclasses import replace
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    provider = local.provider
+    provider._ha = replace(provider._ha, api_enabled=True)
+    row = {"entity_id": "sensor.example", "state": "18.5", "attributes": {
+        "friendly_name": "Atelier sensor temperature", "unit_of_measurement": "°C", "device_class": "temperature"}}
+    rows = [row]
+    provider._device_context = SimpleNamespace(catalog=lambda *_a, **_kw: rows)
+    user = turn(text="Hoe warm is het in het atelier?", principal="tester")
+    call = provider.explicit_action(user)
+    assert call and call.call_id.startswith("eva_source_")
+    row["state"] = "19.5"
+    receipt = provider.execute(user, call)
+    answer = provider.explicit_command_result(user, receipt)
+    assert "19,5 graden" in answer and not local.reads
+    rows.append({**row, "entity_id": "sensor.second"})
+    assert provider.explicit_action(user) is None
+    assert provider.execute(user, call).output["action_admitted"] is False
+    rows.pop()
+    for other in (replace(user, conversation_id="telegram:-42"), replace(user, text="Hoe warm was het in het atelier?"),
+                  replace(user, text="Hoe warm is het in het atelier en zet de lamp aan?"),
+                  turn(text=user.text, principal="visitor")):
+        assert provider.explicit_action(other) is None
+    row["state"] = "unavailable"
+    assert provider.explicit_action(user) is None
+    for question in ("Hoe laat is het?", "Welke dag is het morgen?", "Hoe is het weer nu?"):
+        request = turn(text=question, principal="tester")
+        first = provider.explicit_action(request)
+        assert first and first.arguments["operation"] == "read_local_fact"
+        assert provider.explicit_command_result(request, provider.execute(request, first))

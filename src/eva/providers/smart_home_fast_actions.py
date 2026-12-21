@@ -281,7 +281,18 @@ class SmartHomeFastActions:
             return None
         call = (house_lights.light_call(turn, SMART_HOME_LIVE.name)
                 or learned_controls.lookup(turn, self._ha.endpoint_url, SMART_HOME_LIVE.name))
+        if call is None and (source := self._first_source(turn)):
+            call = source[0]
         return call if call is not None and self._may_reuse(turn, call) else None
+
+    def _first_source(self, turn):
+        try:
+            return learned_controls.first_source(turn, SMART_HOME_LIVE.name,
+                                                  getattr(self._device_context, "catalog", None))
+        except (ConversationConflict, WorkInterrupted):
+            raise
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+            return None
 
     def discovered_read_result(self, turn, receipts):
         if (len(receipts) == 2 and receipts[0].call.name == "discover_tools"
@@ -479,6 +490,14 @@ class SmartHomeFastActions:
             raise ConversationConflict("General Home Assistant API is required for this smart-home domain write")
 
         try:
+            if call.call_id.startswith("eva_source_"):
+                if not self._may_reuse(turn, call) or not learned_controls.is_read(call):
+                    return learned_controls.missed(call)
+                source = self._first_source(turn)
+                if not source or source[0] != call:
+                    return learned_controls.missed(call)
+                if op != "read_local_fact":
+                    return self._dispatch(call, args, op=op, current=source[1])
             if op == "read_local_fact":
                 from eva.providers.local_fact_route import read_fact
                 saved = call.call_id.startswith("eva_saved_")
