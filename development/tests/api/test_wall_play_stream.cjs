@@ -8,7 +8,7 @@ const src = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 const tick = () => new Promise(resolve=>setImmediate(resolve));
 
-function wall(mode, schedule=setTimeout) {
+function wall(mode, schedule=setTimeout, delayedTrack=false) {
   const calls=[], signals=[], errors=[], chunks=[], urls=[], audio=[];
   const now={ms:0};
   let output, opened, controller, releaseHeaders;
@@ -76,12 +76,14 @@ function wall(mode, schedule=setTimeout) {
     Audio:Player, Date:{now:()=>now.ms}});
   window.evaBindCoreVoice(pc,dc,{protocol:'codex_v3',media:'input',direct_dialogue:true,
     session_id:'mic',turn_token:'opaque',display_audio:true,display_pcm:mode==='pcm'}, msg=>errors.push(msg));
-  pc.ontrack({track,streams:[{}]});
+  if (!delayedTrack) pc.ontrack({track,streams:[{}]});
   deliver({type:'session.started'});
   const turn={id:'u',role:'user',transcript:'Lees mijn bericht.'};
   deliver({type:'turn.created',turn});
-  assert.equal(element.muted,true);
-  assert.equal(track.enabled,false);
+  if (!delayedTrack) {
+    assert.equal(element.muted,true);
+    assert.equal(track.enabled,false);
+  }
   if (mode==='late') {
     deliver({type:'turn.created',turn:{role:'assistant',id:'direct'}});
     assert.equal(element.muted,false);
@@ -240,6 +242,35 @@ test('native speaker drains scheduled PCM once, after duplicate empty finals',as
   assert.equal(w.pc.evaDelivery.played_replies,1);
   assert.equal(w.pc.evaTiming.playback_code,5);
   assert.equal(w.calls.length,2);
+});
+
+test('core audio plays before the first incoming track, once, and measures rendered samples',async t=>{
+  const w=wall('pcm',setTimeout,true);
+  t.after(()=>w.pc.evaCloseCore());
+  await tick();
+  w.send(record({pcm24:Buffer.alloc(3840,1).toString('base64')})+record({done:true}));
+  await tick();
+  assert.equal(w.queued.length,1);
+  assert.equal(w.pc.evaTiming.play_ms,undefined);
+  w.now.ms=330;
+  w.queued[0].onended();
+  await tick();
+  assert.equal(w.pc.evaTiming.play_ms,330);
+  assert.equal(w.pc.evaDelivery.played_replies,1);
+  assert.equal(w.calls.length,2);
+});
+
+test('silent samples cannot confirm a spoken reply',async t=>{
+  const w=wall('pcm');
+  t.after(()=>w.pc.evaCloseCore());
+  await tick();
+  w.send(record({pcm24:Buffer.alloc(3840).toString('base64')})+record({done:true}));
+  await tick();
+  w.queued[0].onended();
+  await tick();
+  assert.equal(w.pc.evaDelivery.played_replies,0);
+  assert.equal(w.pc.evaTiming.play_ms,undefined);
+  assert.notEqual(w.pc.evaTiming.playback_code,5);
 });
 
 test('native interruption, privacy change or wrong turn cuts all queued speech',async()=>{

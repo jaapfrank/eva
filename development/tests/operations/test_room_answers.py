@@ -121,3 +121,42 @@ def test_owner_request_opens_only_video_and_never_a_second_document(voice_call, 
     assert wall_request.destination.get() is None
     active = wall_overlay.get_active_wall_overlay(tmp_path)
     assert active and active["source"] == wall_media._screen(req)
+
+
+def test_unverified_visitor_only_gets_current_room_measurements(monkeypatch):
+    turn = ConversationTurn.private("tenant", "station", "guest-room-visitor", "household:guest:1",
+                                    "guest:2", "Hoe warm is het in de leeszaal?", "2026-03-15T10:00:00Z")
+    ha = HomeAssistantProviderSettings("http://test.invalid", "token", False, (), (), (), True)
+    row = {"entity_id": "climate.geheim", "area_id": "a", "state": "off", "attributes": {
+        "current_temperature": 20.5, "temperature": 24, "current_humidity": 51, "friendly_name": "geheim"}}
+    data = {"areas": [{"area_id": "a", "name": "Leeszaal"}], "entities": [row]}
+    inventory = Mock(return_value=data)
+    provider = SmartHomeFastActions(ha, device_context=SimpleNamespace(inventory=inventory))
+    runtime = SimpleNamespace(_conversation_actions=SimpleNamespace(_step_tools=lambda _: (provider,)))
+
+    def ask(words):
+        return room_answer(runtime, turn, words)
+
+    assert ask(turn.text) == "Daar is het nu 20,5 graden."
+    assert ask("Hé Eva, wat is nu de temperatuur in de leeszaal?") == "Daar is het nu 20,5 graden."
+    assert ask("Hoe hoog is de luchtvochtigheid in de leeszaal?") == "De luchtvochtigheid is daar nu 51 procent."
+    inventory.reset_mock()
+    for words in ("Wie is er in de leeszaal?", "Zet de verwarming in de leeszaal op twintig.",
+                  "Hoe warm is het in de leeszaal en zet de lamp aan?", "Wat is de temperatuur van de oven?",
+                  "Hoe warm wordt het in de leeszaal morgen?", "Waar staat de thermostaat in de leeszaal op?"):
+        assert ask(words) is None
+    inventory.assert_not_called()
+    assert ask("Hoe warm is het in de zaal?") is None
+    data["entities"].append({**row, "entity_id": "climate.andere"})
+    assert ask(turn.text) is None
+    data["entities"].pop()
+    row["attributes"].pop("current_temperature")
+    assert ask(turn.text) is None
+    row["attributes"].update(current_temperature=68, unit_of_measurement="°F")
+    row["entity_id"] = "climate.leeszaal"
+    provider = SmartHomeFastActions(ha)
+    fetch = Mock(return_value=[row])
+    monkeypatch.setattr(provider, "_fetch_states", fetch)
+    assert ask(turn.text) == "Daar is het nu 20 graden."
+    row["state"] = "unavailable"
+    assert ask(turn.text) is None

@@ -1026,9 +1026,14 @@
     const words = t === 'input_transcript.added' || t === 'conversation.item.input_audio_transcription.completed';
     const end = t === 'turn.done' && role === 'user';
     const request = t === 'delegation.created' || t === 'response.function_call_arguments.done';
-    const id = ev.item_id || ev.turn?.id;
+    const id = ev.item_id || ev.turn?.id || ev.turn_id;
     if (start) {
       sess.voiceInputId = id;
+      // RTP can start playing before the final transcript. Seal only the
+      // matching microphone window. Verification still requires actual words.
+      if (sess.pc) sess.pc.evaHoldSpeaker = input => {
+        if (input && input === sess.voiceInputId && !sess.voiceSampleSent) mon.holdTurn?.();
+      };
       // A displaced start has no isolated sample. The live window may
       // already contain the next speaker. Never submit it for this ID.
       sess.voiceSampleSent = ev.withoutSample === true;
@@ -1054,6 +1059,8 @@
         sess.voiceHasWords = /[\p{L}\p{N}]/u.test(input.replace(/\[[^\]]*(?:\]|$)|\([^)]*(?:\)|$)|<[^>]*(?:>|$)/g, ''));
       }
     }
+    if (sess.voiceHasWords && !sess.voiceSampleSent && sess.voiceInputId && (words || start))
+      mon.noteWords?.();
     // A tool call, VAD marker or assistant response by itself is not speech.
     const ready = end || request || (role === 'assistant' && t === 'turn.created') ||
       t === 'conversation.item.input_audio_transcription.completed';
@@ -1120,13 +1127,14 @@
       const windowSamples = wall ? 64000 : 40000;
       const levels = [];
       let lowActive = Infinity;
-      let held = false, openingHeld = false, sampleExpiry = null;
+      let held = false, openingHeld = false, sampleExpiry = null, spokenTurn;
       const resetWindow = () => {
         lead.length = 0;
         chunks = []; totalSamples = 0; activeFrames = 0; silenceFrames = 0; burstPeakRms = 0;
         clearTimeout(sampleExpiry);
         sampleExpiry = null;
         held = openingHeld = false;
+        spokenTurn = undefined;
         levels.length = 0;
         lowActive = Infinity;
       };
@@ -1312,6 +1320,9 @@
             // The mic is ahead of the buffered opening. Later room sounds
             // don't belong to the first question still travelling to Realtime.
             if (activeFrames >= 16 && cfg.bufferingOpening?.()) held = openingHeld = true;
+            // A delayed final may arrive after a new sound in the room.
+            // Preserve a confirmed phrase for this exact input only.
+            if (spokenTurn && spokenTurn === cfg.speakerTurn?.()) held = true;
             expireSample();
           }
         } else if (!paused && allowCheck && totalSamples >= 14400 &&
@@ -1378,8 +1389,13 @@
         } : null,
         beginTurn() {
           if (!wall) return;
-          if (held && !openingHeld) resetWindow();
+          if ((held && !openingHeld) || (spokenTurn && spokenTurn !== cfg.speakerTurn?.())) resetWindow();
           openingHeld = false;
+        },
+        noteWords() {
+          if (!nativeMic || stopped || held || !activeFrames) return;
+          spokenTurn = cfg.speakerTurn?.();
+          if (spokenTurn && silenceFrames >= 35) held = true;
         },
         holdTurn() {
           if (!wall || stopped || !totalSamples) return;
@@ -1471,7 +1487,7 @@
   window.evaBrowserPcm = output => wallPcm(output.context,output,()=>{});
   function wallPcm(ctx,level,release) {
     const active=new Set();
-    let next=0, stopped=false, sealed=false, finish;
+    let next=0, stopped=false, sealed=false, finish, heard=false;
     const drained=new Promise(resolve=>finish=resolve);
     function stop() {
       if (stopped) return;
@@ -1487,19 +1503,21 @@
     }
     return {
       disconnect:stop,
-      append(bytes) {
+      append(bytes, onPlayed) {
         if (stopped || sealed || !bytes.length || bytes.length%2 || bytes.length>3840)
           throw Error('Invalid wall packet');
         const buf=ctx.createBuffer(1,bytes.length/2,24000);
         const channel=buf.getChannelData(0), view=new DataView(bytes.buffer);
         for (let i=0;i<channel.length;i++) channel[i]=view.getInt16(2*i,true)/32768;
+        const voiced=!heard && channel.some(x=>Math.abs(x)>0.001);
         const node=ctx.createBufferSource();
         node.buffer=buf;
         node.connect(level);
         node.onended=()=>{
           active.delete(node);
           node.disconnect();
-          if (sealed && !active.size) finish(!stopped);
+          if (!stopped && !heard && voiced) { heard=true; onPlayed?.(); }
+          if (sealed && !active.size) finish(!stopped && heard);
         };
         active.add(node);
         // Keep a small lead for HTTP jitter. Never reschedule a block that
@@ -1510,19 +1528,24 @@
       },
       drain() {
         sealed=true;
-        if (!active.size) finish(!stopped);
+        if (!active.size) finish(!stopped && heard);
         return drained;
       }
     };
   }
 
   function wallSpeaker(ctx,stream,signal,tap) {
-    if (!ctx || ctx.state!=='running' || !ctx.createMediaElementSource) return null;
+    if (!ctx || ctx.state==='closed' || !ctx.createMediaElementSource) return null;
     const nodes=[];
     const keep=node=>{nodes.push(node);return node;};
     const release=()=>{ for (const n of nodes.splice(0)) n.disconnect(); };
     try {
-      const remote=keep(ctx.createMediaStreamSource(stream));
+      let remote;
+      function attach(input) {
+        if (!input || remote || signal.aborted) return;
+        remote=keep(ctx.createMediaStreamSource(input));
+        remote.connect(direct);
+      }
       const direct=keep(ctx.createGain()), level=keep(ctx.createGain());
       const compressor=keep(ctx.createDynamicsCompressor()), limiter=keep(ctx.createWaveShaper());
       direct.gain.value=0;
@@ -1535,7 +1558,7 @@
       compressor.attack.value=0.004;
       compressor.release.value=0.16;
       limiter.curve=speechPeakCurve().map(value=>value*0.68);
-      remote.connect(direct);
+      attach(stream);
       direct.connect(level);
       level.connect(compressor);
       compressor.connect(limiter);
@@ -1549,7 +1572,15 @@
         release();
       },{once:true});
       return {
-        gate(open) { direct.gain.value=open && !file && !signal.aborted ? 1 : 0; },
+        attach,
+        wake() {
+          if (!signal.aborted && (ctx.state==='suspended' || ctx.state==='interrupted'))
+            return ctx.resume();
+        },
+        gate(open) {
+          if (open) this.wake()?.catch(()=>{});
+          direct.gain.value=open && !file && !signal.aborted ? 1 : 0;
+        },
         pcm() {
           if (signal.aborted || ctx.state!=='running') return null;
           direct.gain.value=0;
@@ -2344,12 +2375,19 @@
       attach(remote);
       if (element) {
         element._evaVoiceTrack=ev.track;
-        speaker=window.evaNativeMic?.speaker?.(element.srcObject,signal);
+        if (speaker) speaker.attach?.(element.srcObject);
+        else speaker=window.evaNativeMic?.speaker?.(element.srcObject,signal);
       }
       gate(enabled);
     };
     signal.addEventListener('abort',()=>gate(false),{once:true});
     gate.readFile=audio=>speaker?.read(audio);
+    // A Core answer does not need an incoming RTP track. Bring the existing
+    // device clock back up before consuming the single-use speech receipt.
+    gate.wake=()=>{
+      speaker ||= window.evaNativeMic?.speaker?.(element?.srcObject,signal);
+      return speaker?.wake?.();
+    };
     gate.readPcm=()=>speaker?.pcm?.() || (!window.evaNativeMic && pc.geminiContext
       ? window.evaBrowserPcm(pc.geminiContext.destination) : null);
     gate.reader=output=>{
@@ -2647,6 +2685,16 @@
           };
         }
         async function load() {
+          if (pcmAudio) {
+            stage(2);
+            const waking=speak.wake();
+            if (waking) {
+              idle=setTimeout(timedOut,3000);
+              await waking;
+              clearTimeout(idle);
+            }
+            if (finished || !active() || guestAtStart!==!!window.evaWallPrivate) return cancelFile();
+          }
           const res=await fetch('/internal/v1/appliance/living/realtime/turn',{
             method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
             signal:transfer.signal,body:JSON.stringify({session_id:data.session_id,turn_token:data.turn_token,
@@ -2709,7 +2757,9 @@
                 return cancelFile();
               const bytes=Uint8Array.from(atob(packet),ch=>ch.charCodeAt(0));
               if (pcm) {
-                pcm.append(bytes);
+                pcm.append(bytes,()=>{
+                  if (!finished && active() && timing) timing.play_ms=elapsed();
+                });
                 if (timing) {
                   if (!count) timing.queue_ms=elapsed();
                   timing.pcm_blocks=count+1;
@@ -2945,7 +2995,10 @@
           // An acknowledged handoff can precede even the first word.
           // A bare VAD start without a handoff still does nothing.
           if (!question && !busy && candidate?.start.turn.id===pendingId) confirm();
-          if (question?.id===pendingId) waitForFinal(question);
+          if (question?.id===pendingId) {
+            pc.evaHoldSpeaker?.(pendingId);
+            waitForFinal(question);
+          }
           speak(false);
           if (!offload) warm();
         }
@@ -2969,6 +3022,7 @@
           if (offload && !interrupted && !fileStop && !q.visual &&
               m.type==='turn.created' && rid && !q.earlyAnswer) {
             q.earlyAnswer=rid;
+            pc.evaHoldSpeaker?.(q.id);
             speak(true);
           }
           if (pending.length<64) pending.push(m);

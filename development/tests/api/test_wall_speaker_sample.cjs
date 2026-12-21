@@ -20,7 +20,7 @@ function monitor(fetcher = async () => ({status:'no_speech'}), callbacks = {}) {
       return {ok:true, json:async () => ({match})};
     }
   });
-  const session = { speakerMon: window.createEvaLiveSpeakerMonitor({}, {
+  const session = { pc:{}, speakerMon: window.createEvaLiveSpeakerMonitor({}, {
     ctx: {sampleRate:16000}, clientId:'wall', sharedFrames:true,
     isPaused: () => paused, onMatch: m => matches.push(m), ...callbacks
   }) };
@@ -29,7 +29,7 @@ function monitor(fetcher = async () => ({status:'no_speech'}), callbacks = {}) {
   function feed(count, rms = i => i%2 ? 0.006 : 0.011) {
     for (let i=0; i<count; i++) verifier.onFrame(frame, rms(i), 0.004);
   }
-  return {mon:session.speakerMon, event: ev => window.evaWallSpeakerEvent(session, ev), feed, matches, requests, pause(on) {paused=on;}};
+  return {pc:session.pc,mon:session.speakerMon, event: ev => window.evaWallSpeakerEvent(session, ev), feed, matches, requests, pause(on) {paused=on;}};
 }
 
 test('wall forwards soft speech above its measured room floor for speaker verification', async () => {
@@ -322,5 +322,50 @@ test('native microphone keeps quiet onsets across three turns and excludes playb
   }
   assert.deepEqual(f.requests.map(r => r.speaker_turn), ['session:one', 'session:two', 'session:three']);
   assert.ok(f.requests.every(r => Buffer.from(r.audio_pcm_b64, 'base64').length === 36 * 640));
+  f.mon.stop();
+});
+
+test('only a matching handoff freezes the current voice before early assistant audio', async () => {
+  const f=monitor(undefined,{native:true,speakerTurn:()=> 'session:one'});
+  f.event({type:'turn.created',turn:{role:'user',id:'one'}});
+  f.feed(18);
+  f.pc.evaHoldSpeaker('prior');
+  f.feed(31);
+  f.pc.evaHoldSpeaker('one');
+  f.feed(220,()=>0.06);
+  assert.equal(f.requests.length,0);
+  f.event({type:'turn.done',turn:{role:'user',id:'one',transcript:'Mijn vraag'}});
+  await f.mon.getPendingPromise();
+  assert.equal(f.requests[0].speaker_turn,'session:one');
+  assert.equal(Buffer.from(f.requests[0].audio_pcm_b64,'base64').length,49*640);
+  f.mon.stop();
+});
+
+test('native words survive delayed final and a later room sound, only within the same turn', async () => {
+  let key='session:one';
+  const f=monitor(undefined,{native:true,speakerTurn:()=>key});
+  const first=()=>{
+    f.feed(44);
+    f.event({type:'turn.created',turn:{role:'user',id:'one'}});
+    f.event({type:'input_transcript.added',turn_id:'one',delta:'Mijn vraag'});
+    f.feed(40,()=>0);
+    f.feed(29,()=>0.09);
+  };
+  first();
+  assert.equal(f.requests.length,0);
+  f.event({type:'turn.done',turn:{role:'user',id:'one',transcript:'Mijn vraag'}});
+  await f.mon.getPendingPromise();
+  assert.equal(Buffer.from(f.requests[0].audio_pcm_b64,'base64').length,(44+35)*640);
+  f.mon.finishTurn();
+  first();
+  key='session:two';
+  f.event({type:'turn.created',turn:{role:'user',id:'two'}});
+  f.event({type:'turn.done',turn:{role:'user',id:'one',transcript:'Mijn vraag'}});
+  f.feed(54);
+  f.event({type:'turn.done',turn:{role:'user',id:'two',transcript:'Andere vraag'}});
+  await f.mon.getPendingPromise();
+  assert.equal(f.requests.length,2);
+  assert.equal(f.requests[1].speaker_turn,key);
+  assert.equal(Buffer.from(f.requests[1].audio_pcm_b64,'base64').length,54*640);
   f.mon.stop();
 });
