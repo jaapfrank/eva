@@ -97,3 +97,26 @@ def localized_label(row: dict[str, object], label: str, words: set[str]) -> str 
         if device and set(re.findall(r"[^\W_]+", projected.lower())) == words:
             return projected
     return None
+
+
+def reading_subject(intent: str) -> set[str]:
+    # Preserve the measured quantity, source and polarity. Question framing
+    # and word order are immaterial only for these read-only bindings.
+    return set(intent.split()) - {"wat", "hoe", "welke", "hoeveel", "hoog", "bedraagt", "meet",
+                                  "is", "staat", "geeft", "meldt", "toont", "registreert", "leest",
+                                  "bij", "van", "in", "op", "actuele", "huidige"}
+
+
+def measurement_label(label: str, kind: object, unit: object) -> str:
+    # HA often supplies an English class suffix on an otherwise local label.
+    # Require the declared quantity AND unit; never infer a quantity from a name.
+    if kind == "temperature" and str(unit).lower() == "°c":
+        return re.sub(r"(?i)\btemperature\b", "temperatuur", label)
+    return label
+
+
+def sensor_terms(words: set[str]) -> set[str]:
+    # The device type can be absent in speech. Keep all discriminating words.
+    if "temperatuur" in words and words - {"temperatuur", "sensor"}:
+        return words - {"sensor"}
+    return words
