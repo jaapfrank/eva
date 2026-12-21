@@ -20,9 +20,18 @@ class WallReply(str):
     body: str
 
 
+_SPOKEN_ONLY = "[[eva.speech-only]]"
+
+
 def screen_prompt(prompt: str, words: str) -> str:
     instruction = (
-        "[Wandscherm, deze beurt. Geef de gevraagde inhoud zelf als platte tekst met regels. "
+        "[Wandscherm, deze beurt. Voer de gevraagde actie op dit apparaat uit met een passend hulpmiddel. "
+        "Ontbreekt een bediening, zoek naar een toegestane route en laat een ontbrekende bouwsteen "
+        "zo nodig ontwikkelen en testen. Een link of beschrijving vervangt geen actie. "
+        "Bij bediening of een blokkade geef je de feitelijke status in één korte zin. "
+        f"Sluit die ene regel af met {_SPOKEN_ONLY} om geen kaart te tonen. "
+        "Bevestig alleen wat een uitvoercontrole aantoont. "
+        "Alleen voor een document of overzicht volgt de opmaak als platte tekst met regels. "
         "Eerste regel is een korte natuurlijke gesproken inleiding die ook als kop past. "
         "Daaronder staat de volledige inhoud. Meld nooit dat iets al getoond is. "
         "Zoek bij terugvragen de eerdere inhoud in het eigen gesprek, initiatieven en geheugen. "
@@ -42,6 +51,12 @@ def wall_reply(value: str) -> str:
     if (not head or len(body) > 12000
             or re.search(r"(?i)\b(?:getoond|weergegeven|geopend|neergezet|op (?:het |je |jouw )?(?:wand)?scherm|daar staat)\b", head)):
         return "Ik heb nog geen bruikbare weergave voor je."
+    # Presentation only. The suffix cannot invoke anything or certify a display.
+    if not body and head.endswith(_SPOKEN_ONLY):
+        status = head.removesuffix(_SPOKEN_ONLY).strip()
+        if 0 < len(status) <= 240:
+            return status
+        return "Ik mis een korte terugmelding van de bediening."
     if not body and head.endswith("?"):
         return head
     if not body or len(head) > 180:

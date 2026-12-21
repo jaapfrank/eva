@@ -360,6 +360,14 @@ def test_requested_wall_document_requires_current_speaker_and_only_reads_heading
     compact = submit_voice_turn(service, dict(first, turn_id="compact"))
     assert compact["screen_text"] == "De bibliotheek sluit om vijf uur."
     assert compact["text"] != compact["screen_text"]
+    for tid, status in (("ready", "De muziek speelt."), ("missing", "Ik zoek nog een geschikte bediening.")):
+        service._try_core_conversation_turn.return_value = (status + " [[eva.speech-only]]", None)
+        spoken = submit_voice_turn(service, dict(first, turn_id=tid, transcript="Start de muziek op dit scherm"))
+        assert spoken == {"turn_id": tid, "text": status}
+        assert "[[eva.speech-only]]" in service._try_core_conversation_turn.call_args.args[0]
+    service._try_core_conversation_turn.return_value = ("Het staat op het scherm. [[eva.speech-only]]", None)
+    blocked = submit_voice_turn(service, dict(first, turn_id="unsupported"))
+    assert "screen_text" not in blocked and "staat op" not in blocked["text"]
 
 
 def test_wall_calendar_can_select_a_future_week_and_keeps_real_today(tmp_path):

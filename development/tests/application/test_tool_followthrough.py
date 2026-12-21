@@ -328,3 +328,28 @@ def test_no_extra_work_after_a_real_receipt():
     actions = Applied()
     answer, requests = speak(actions, MEASURE, CLAIM)
     assert answer.text == CLAIM and len(requests) == 2 and list(actions.jobs.values()) == [USE]
+
+
+def test_admitted_voice_reconsiders_before_speaking_and_checks_an_empty_catalog():
+    from eva.application.voice_context import VoiceContext, voice_context
+    actions = Meter()
+    actions.rows = []
+    msg = replace(TASK, conversation_id="voice:fixture")
+    emitted = []
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None, allow_interim_speech=False)), \
+            stream_conversation_text(emitted.append):
+        reply, requests = speak(actions, "Ik kan dit scherm niet bedienen.", LOOKUP, MEASURE, CORRECT, msg=msg)
+    assert reply.text == CORRECT and emitted == [CORRECT]
+    assert requests[1]["available_actions"] == (FIND,)
+    assert "geen uitvoerbare tool" in " ".join(requests[2]["self_context"])
+    assert list(actions.jobs.values()) == [FIND, USE]
+
+
+def test_unverified_voice_or_active_work_does_not_gain_discovery():
+    from eva.application.voice_context import VoiceContext, voice_context
+    for extra in ({"request_identity": lambda: {}}, {"active_work": (("existing", "test"),)}):
+        ctx = VoiceContext((), (), lambda _: None, lambda _: None)
+        with voice_context(replace(ctx, **extra)):
+            actions = Meter()
+            answer, _ = speak(actions, DENIAL, msg=replace(TASK, conversation_id="voice:fixture"))
+            assert answer.text == DENIAL and not actions.jobs

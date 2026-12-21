@@ -163,11 +163,14 @@ def preference_for_turn(turn, memory, descriptors, available, completed, prior, 
     plain = voice is None and not any((turn.reply_context, turn.media_context, turn.project_id))
     return direct_candidates(current_utterance(turn.text), descriptors, available, completed, prior,
                              conversation_id=turn.conversation_id if voice is None else "",
-                             history=history if plain else (), deferred=deferred)
+                             history=history if plain else (), deferred=deferred,
+                             private_voice=(voice is not None and not voice.active_work and not voice.known_results
+                                            and turn.audience.principal_id == turn.principal_id
+                                            and turn.conversation_id.startswith(("voice:", "dashboard:"))))
 
 
 def direct_candidates(text, descriptors, available, completed, prior=(), *, conversation_id="",
-                      history=(), deferred=()):
+                      history=(), deferred=(), private_voice=False):
     """Keep useful schemas visible only in this turn. Never schedule or replay a call."""
     catalog = {name: descriptors[name] for name in available
                if name in descriptors and name != "discover_tools"}
@@ -178,7 +181,7 @@ def direct_candidates(text, descriptors, available, completed, prior=(), *, conv
     builder = "build_and_run_capability"
     private_chat = (conversation_id.startswith(("dashboard:", "telegram:"))
                     and not conversation_id.startswith("telegram:-"))
-    pinned = (builder,) if private_chat and catalog.pop(builder, None) is not None else ()
+    pinned = (builder,) if (private_chat or private_voice) and catalog.pop(builder, None) is not None else ()
     recent = []
     # The latest receipt wins. A failure supersedes earlier success even if
     # the original request would independently rank that same function highly.

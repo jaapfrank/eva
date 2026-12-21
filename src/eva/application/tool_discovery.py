@@ -42,6 +42,24 @@ def _result(receipt):
                     or _evidence(receipt).get("observation"))
 
 
+def missing_tool_guidance(receipt) -> tuple[str, ...]:
+    """An empty verified catalog can contain references, but no callable action."""
+    if receipt.call.name != "discover_tools" or receipt_failures(receipt):
+        return ()
+    result = _result(receipt)
+    if result.get("ok") is not True or result.get("tools") != []:
+        return ()
+    return (
+        "Deze zoekopdracht vond geen uitvoerbare tool. Eventuele skills zijn naslag zonder rechten. "
+        "Bij een gevraagde actie zoek je nu op functie en doelapparaat of combineer je bestaande tools. "
+        "Ontbreekt een lokale bewerking, bouw, test en gebruik die met build_and_run_capability. "
+        "Ontbreekt de bediening zelf, onderzoek de beschikbare extensies. Gebruik voor noodzakelijk "
+        "meertraps ontwikkelwerk zo nodig start_digital_work met het oorspronkelijke doel, het "
+        "juiste apparaat, een test en een controle van de uitkomst. Gebruik alleen aangeboden tools "
+        "binnen het mandaat. Omzeil geen toegangsgrens. Meld een voorstel of gestarte taak nooit als uitgevoerd.",
+    )
+
+
 def archive_receipt(receipt):
     """Selecting already retained bytes cannot create new external evidence."""
     tool_id = receipt.call.arguments.get("tool_id")

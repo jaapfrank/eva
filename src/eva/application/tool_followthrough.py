@@ -15,6 +15,7 @@ from eva.application.tool_discovery import (
     catalog_receipt,
     discovery_only,
     inventory_answer,
+    missing_tool_guidance,
 )
 
 if TYPE_CHECKING:
@@ -27,7 +28,8 @@ _DENIAL = re.compile(
     r"(?:directe? |passende |geschikte )?(?:toegang|koppeling|tool|verbinding|vaardigheid|hulpmiddel)|"
     r"(?:(?:dat|dit) kan ik|ik kan (?:dit|dat)) (?:hier |nog |zelf |nu )*niet(?=[.!]|$| (?:uitvoeren|berekenen|maken)\b)|"
     r"ik kan (?:hier |nu |zelf |momenteel )*niet (?:bij|inloggen|verbinden|zien|uitlezen|ophalen)|"
-    r"ik kan [^?.!\n]{1,90} niet (?:openen|bereiken|ophalen|uitlezen|raadplegen|bekijken|inzien|uitvoeren|berekenen)|"
+    r"ik kan (?:[^?.!\n]{1,90} )?(?:niet|geen) (?:[^?.!\n]{1,80} )?"
+    r"(?:openen|bereiken|ophalen|uitlezen|raadplegen|bekijken|inzien|uitvoeren|berekenen|bedienen|afspelen|tonen|maken)|"
     r"(?:ik mag (?:[^.!?\n]{1,90} )?|(?:dit|dat) mag ik (?:hier |nu )*)niet "
     r"(?:zeggen|vertellen|delen|tonen|voorlezen|laten zien|ophalen|inzien|bekijken|raadplegen|uitlezen)|"
     r"ik kan (?:er|daar|hier) (?:nu |even |zelf |momenteel )*niet bij|"
@@ -222,7 +224,9 @@ class ToolReview:
         check = active and (voice is None or (
             voice.request_identity is None and not voice.active_work and not voice.known_results))
         explain = active and _explanation_only(turn.text)
-        return cls(active and voice is None, explain and voice is None, check_changes=check,
+        # Reuse the private-turn review for an admitted voice request. Identity
+        # challenges and in-flight work must not initiate fresh actions.
+        return cls(check, explain and check, check_changes=check,
                    block_retry=explain or after_unbound_turn(turn.text))
 
     def authorized(self, names: tuple[str, ...]) -> tuple[str, ...]:
@@ -349,7 +353,8 @@ class ToolReview:
             return ("Je mag alleen uitleg geven. Als de gebruiker een lijst vroeg, antwoord met exact "
                     + INVENTORY_MARKER + ". Voer geen handelingen uit.",)
         if self.listing:
-            return ((_CHECK,) if self.checked else ()) + (DISCOVERY_GUIDANCE + _DETAIL,)
+            return (((_CHECK,) if self.checked else ()) + (DISCOVERY_GUIDANCE + _DETAIL,)
+                    + missing_tool_guidance(completed))
         if self.promised and completed is self.promise_source:
             if self.change_claim:
                 return ("Er is in deze beurt nog niets gewijzigd. Beoordeel alleen de oorspronkelijke vraag. "

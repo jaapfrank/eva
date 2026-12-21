@@ -290,3 +290,22 @@ def test_public_source_and_self_built_tool_use_live_input_after_restart(tmp_path
     assert updated["data"] == {"units": 22} and result["output"] == {"boxes": 8}
     assert result["code_sha256"] == kinds[3]["code_sha256"] and "acht" in reply.text
     assert fetch.call_count == 2 and "ABC" not in second.hub.services_file.read_text()
+
+
+def test_spoken_skill_failure_reaches_the_real_builder_and_verifier(tmp_path):
+    from eva.application.voice_context import VoiceContext, voice_context
+    source = replace(turn(text="Bereken telkens hoeveel dozen nodig zijn. Nu 19 stuks, maximaal 3 per doos."),
+                     conversation_id="voice:fixture")
+    actions = LocalSkills(tmp_path)
+    params = {"units": 19, "size": 3, "_checks": CHECKS}
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None, allow_interim_speech=False)):
+        reply, _ = dialogue(tmp_path, actions, source,
+            call("lookup", "list", {"query": "dozen"}),
+            call("bad", "create_or_update", params, BAD),
+            ScriptedPhase.text(PREMATURE),
+            call("repair", "create_or_update", params, GOOD),
+            ScriptedPhase.text("Je hebt zeven dozen nodig."))
+    assert reply.text == "Je hebt zeven dozen nodig."
+    assert actions.receipts[1].output["result"]["status"] == "verification_failed"
+    assert actions.receipts[2].output["result"]["status"] == "created_and_verified"
+    assert actions.receipts[2].output["result"]["output"] == {"boxes": 7}
