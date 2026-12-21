@@ -48,6 +48,10 @@ class _Output:
     def run(self, service, call, turns):
         reader = None
         try:
+            if getattr(turns, "gemini_language", None):
+                from eva.operations.wall_gemini import render
+                asyncio.run(render(service, self, call, turns.gemini_language))
+                return
             with subprocess.Popen(
                 [os.environ["EVA_DISPLAY_READER_PYTHON"], "-I", "-B", str(_READER)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

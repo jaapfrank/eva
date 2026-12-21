@@ -66,7 +66,7 @@
         const ctx=new AudioContext({latencyHint:'interactive'});
         const dest=ctx.createMediaStreamDestination();
         const queue=[];
-        let live=false, monitor, timer, samples=0, next=0, ended=false, prev=0, hp=0;
+        let live=false, monitor, feed, timer, samples=0, next=0, ended=false, prev=0, hp=0;
         // A single, continuous RTP sender. Queue only while negotiating, then
         // run down the pre-roll without replacing tracks or skipping syllables.
         function pump() {
@@ -87,6 +87,11 @@
               hp=0.957*(hp+s-prev); prev=s; square+=hp*hp;
             }
             monitor?.feed(frame.subarray(i,i+320),Math.sqrt(square/320),0.004);
+          }
+          if (feed) {
+            feed(frame);
+            next=Math.max(next,ctx.currentTime)+buf.duration;
+            return pump();
           }
           const node=ctx.createBufferSource();
           node.buffer=buf;
@@ -126,7 +131,7 @@
         };
         armed=null; change('talk'); deadline();
         ctx.resume().catch(()=>{if (!ended) fail();});
-        return {stream:dest.stream,ctx,start(mon) {monitor=mon; live=true; pump();}};
+        return {stream:dest.stream,ctx,start(mon,send) {monitor=mon; feed=send; live=true; pump();}};
       }
     };
   }
@@ -2319,7 +2324,7 @@
     const sink = pc.ontrack, handle = dc.onmessage;
     pc.ontrack = () => {};
     const passive = data.media === 'script';
-    const direct = dc.evaDirect = data.media==='input' && data.protocol==='codex_v3' && data.direct_dialogue===true;
+    const direct = dc.evaDirect = data.media==='input' && ['codex_v3','gemini_live'].includes(data.protocol) && data.direct_dialogue===true;
     if (!data.session_id || (!passive && (data.media !== 'input' || !data.turn_token))) throw Error('Core voice unavailable');
     const shared = window.prepareEvaSpeechAudio?.();
     const nativeDialogue=direct && window.EvaDisplayNative;
@@ -2342,6 +2347,26 @@
     let tailTimer, displacedStart, interrupted=false;
     const pastAnswers=new Set();
     const counts=pc.evaDelivery={handoffs:0, no_final:0, submitted:0, core_replies:0, played_replies:0};
+    if (data.protocol==='gemini_live') {
+      let livePcm;
+      pc.cancelLiveAudio=()=>{ livePcm?.disconnect(); livePcm=null; };
+      pc.resetLiveTurn=()=>{ cancel(); candidate=null; inputId=''; };
+      pc.liveAudio=(answer,blocks,id,words)=>{
+        if (closed || question?.id!==id || fileStop || wantsDocument(words)) return;
+        if (!livePcm) event({type:'input_audio_buffer.speech_stopped',item_id:id});
+        clearTimeout(question.timer);
+        livePcm ||= speak.readPcm();
+        if (!livePcm) throw Error('Speaker unavailable');
+        for (const packet of blocks) livePcm.append(Uint8Array.from(atob(packet),ch=>ch.charCodeAt(0)));
+        question.output=true;
+      };
+      pc.finishLiveAudio=async(answer,done)=>{
+        const current=livePcm;
+        if (!current || question?.answer!==answer) return;
+        if (await current.drain() && !closed && question?.answer===answer) done();
+        if (current===livePcm) pc.cancelLiveAudio();
+      };
+    }
     function incomplete(q) {
       if (!q || q!==question || q.words || closed) return;
       // Retire this ID before asking again. Never use draft words or the
@@ -2363,6 +2388,7 @@
       q.timer=setTimeout(()=>incomplete(q),q.id===acknowledged ? 8000 : 25000);
     }
     function silence() {
+      pc.cancelLiveAudio?.();
       if (direct && question) {
         interrupted=true;
         if (question.answer) pastAnswers.add(question.answer);
@@ -3041,9 +3067,10 @@
         if (!q || q.id!==m.turn.id || q.words) return;
         clearTimeout(q.timer);
         q.words=words;
-        if (acknowledged===q.id || (offload && wantsDocument(words))) handoff(q);
+        if (acknowledged===q.id || (offload && wantsDocument(words)) ||
+            (data.protocol==='gemini_live' && m.handoff===true)) handoff(q);
         else {
-          q.timer=setTimeout(()=>handoff(q),4500);
+          if (data.protocol!=='gemini_live') q.timer=setTimeout(()=>handoff(q),4500);
           const pending=q.pending || [];
           q.pending=null;
           const created=pending.find(e=>e.type==='turn.created');

@@ -10,6 +10,28 @@ from collections.abc import Mapping
 from typing import Any
 
 
+def audio_key(service, kind: str) -> str | None:
+    """A dedicated trial key never opts either global audio provider into paid use."""
+    if kind == "wall_trial":
+        slot = "wall_gemini_trial"
+    else:
+        raw_rt = service._load_state().get("realtime_voice")
+        if not isinstance(raw_rt, Mapping) or raw_rt.get("allow_paid_audio_api") is not True:
+            return None
+        slot = "openai_realtime" if kind == "openai" else "gemini_live"
+    hub = service._integration_hub()
+    if slot in hub.vault.list_metadata():
+        try:
+            _, secret = hub.vault.use_secret_for_approved_device(
+                device_id=slot, is_device_approved=True, callback=lambda u, s: (u, s),
+            )
+            if secret.strip():
+                return secret.strip()
+        except Exception:
+            pass
+    return None
+
+
 class InactiveTurn(RuntimeError):
     status_code = 409
 
@@ -33,6 +55,7 @@ class CoreTurns:
         self.audio_count = 0
         self.server_audio = False
         self.server_pcm = False
+        self.gemini_language: str | None = None
         self.surface = ""
         self.last_clip: tuple[bytes, float, tuple[str, ...]] | None = None
         self.reader: Any = None

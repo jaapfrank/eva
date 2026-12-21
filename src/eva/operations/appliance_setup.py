@@ -7740,21 +7740,8 @@ class ApplianceSetupService:
     # ------------------------------------------------------------------
 
     def _find_realtime_api_key(self, kind: str) -> str | None:
-        raw_rt = self._load_state().get("realtime_voice")
-        if not isinstance(raw_rt, Mapping) or raw_rt.get("allow_paid_audio_api") is not True:
-            return None
-        hub = self._integration_hub()
-        slot = "openai_realtime" if kind == "openai" else "gemini_live"
-        if slot in hub.vault.list_metadata():
-            try:
-                _, secret = hub.vault.use_secret_for_approved_device(
-                    device_id=slot, is_device_approved=True, callback=lambda u, s: (u, s),
-                )
-                if secret.strip():
-                    return secret.strip()
-            except Exception:
-                pass
-        return None
+        from eva.operations.voice_core_session import audio_key
+        return audio_key(self, kind)
 
     def _realtime_voice_status(
         self, state: Mapping[str, Any], codex_status: Mapping[str, Any]

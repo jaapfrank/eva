@@ -18,7 +18,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>Eva · Gezins-Hoofdscherm</title>
-<script src="/internal/v1/appliance/static/eva-voice.js"></script><script src="/internal/v1/appliance/static/eva-wall-view.js"></script><script src="/internal/v1/appliance/static/eva-wall-overlay.js" defer></script>
+<script src="/internal/v1/appliance/static/eva-voice.js"></script><script src="/internal/v1/appliance/static/eva-wall-live.js"></script><script src="/internal/v1/appliance/static/eva-wall-view.js"></script><script src="/internal/v1/appliance/static/eva-wall-overlay.js" defer></script>
 <style>
   :root {
     --bg: #070c18;
@@ -794,6 +794,14 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 
     <div class="drawer-section" id="wall-voice-section">
       <h3>🎙️ Eva-stem &amp; Taal</h3>
+      <div id="wall-live-trial" hidden>
+        <p>Start één gesprek met Eva. Na afloop werkt “Hé Eva” weer met ChatGPT.</p>
+        <div class="inline-form">
+          <button type="button" class="btn btn-sm" id="wall-start-chat">ChatGPT Realtime</button>
+          <button type="button" class="btn btn-sm" id="wall-start-live">Gemini Live · eigen proef</button>
+        </div>
+        <p>Alleen voor de volwassen ontwikkelaar. Bij Gemini gaat dit gesprek naar Google.</p>
+      </div>
       <div class="inline-form">
         <select class="input" id="wall-lang-sel" style="max-width:140px;"><option value="nl-NL">🇳🇱 NL</option><option value="en-US">🇺🇸 EN</option><option value="de-DE">🇩🇪 DE</option><option value="fr-FR">🇫🇷 FR</option><option value="es-ES">🇪🇸 ES</option></select>
         <select class="input" id="wall-voice-sel" style="flex:1;"></select>
@@ -1539,29 +1547,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('cfg-title').value = draftConfig.title || 'Gezinsbord';
     $('cfg-default-kiosk').checked = !!draftConfig.wall_as_default_kiosk;
     $('cfg-screensaver').value = String(draftConfig.screensaver_after_minutes || 0);
-    const rv = (snapshot && snapshot.realtime_voice) || {};
-    const vSel = $('wall-voice-sel');
-    if (vSel) {
-      const voiceHints = {
-        juniper: 'juniper · Warm & natuurlijk',
-        sol: 'sol · Helder & energiek',
-        vale: 'vale · Rustig & zacht',
-        breeze: 'breeze · Licht & vriendelijk',
-        cove: 'cove · Diep & kalm',
-        spruce: 'spruce · Helder & zakelijk',
-        ember: 'ember · Warm & expressief',
-        maple: 'maple · Zacht & vrolijk',
-        arbor: 'arbor · Rustig & laag'
-      };
-      const voices = Array.isArray(rv.voices) && rv.voices.length
-        ? rv.voices
-        : ['juniper', 'sol', 'vale', 'breeze', 'cove', 'spruce', 'ember', 'maple', 'arbor'];
-      const curVoice = rv.voice || 'juniper';
-      vSel.innerHTML = voices
-        .map((v) => `<option value="${escapeHtml(v)}" ${v === curVoice ? 'selected' : ''}>${escapeHtml(voiceHints[v] || v)}</option>`)
-        .join('');
-    }
-    if ($('wall-voice-msg')) $('wall-voice-msg').textContent = '';
+    window.evaWallVoiceSettings?.(snapshot);
     renderDrawerDynamic();
 
     if (window.EvaDisplayNative && typeof window.EvaDisplayNative.openSetup === 'function') {
@@ -1904,7 +1890,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '', wakeTail = null } = {}) {
+  async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '', wakeTail = null, gemini = false } = {}) {
     if (typeof isEmbeddedWall !== 'undefined' && isEmbeddedWall) { if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.requestToggle(); return; }
     if (wallLiveOpening || (typeof wallSuspended !== 'undefined' && wallSuspended)) return;
     if (wallLiveSession) { stopWallLiveCall(); return; }
@@ -1967,8 +1953,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
     let pc, dc;
     try {
-      pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-      dc = pc.createDataChannel('oai-events');
+      if (gemini) {
+        pc=window.evaWallLiveTransport(nativeInput.ctx,wallClientId,message=>{
+          if (wallLiveSession?.pc===pc) stopWallLiveCall(message,{reason:'channel'});
+        });
+      } else pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      dc = gemini ? pc.channel : pc.createDataChannel('oai-events');
       window.prepareEvaSpeechAudio?.();
     } catch (_err) {
       wakeTail?.abort();
@@ -2076,7 +2066,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sess.initialSent = true;
       clearTimeout(sess.connectTimer);
       sess.connected = true;
-      nativeInput?.start(sess.speakerMon);
+      nativeInput?.start(sess.speakerMon,pc.feed);
       touchWallLiveActivity();
       if (sess.postWakeCap) {
         $('eva-voice-status').textContent = '🎙️ Ik luister…';
@@ -2379,7 +2369,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }, 10500);
     try {
       const rtCfg = (snapshot && snapshot.realtime_voice) || {};
-      const neg = window.evaNegotiateWebrtcOffer
+      const neg = gemini ? await pc.connect(sess.connectAbort.signal) : window.evaNegotiateWebrtcOffer
         ? await window.evaNegotiateWebrtcOffer(pc, {
             endpoint: '/internal/v1/appliance/living/realtime/core/webrtc',
             clientId: wallClientId, forLiveCall: true, bindSpeakerTurn: true, localPreview: displayCall && location.protocol==='https:',
@@ -2410,7 +2400,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sess.protocol = (data.media || data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
       sess.sessionUpdate = data.session_update || null;
       if (data.media) window.evaBindCoreVoice(pc,dc,data,msg => { $('eva-voice-status').textContent=msg; },()=>sess.speakerMon?.previewPcm?.());
-      await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
+      if (gemini) pc.activate();
+      else await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
       if (wallLiveSession !== sess) return;
       wallLiveIdleTimer = setInterval(() => {
         if (wallLiveSession !== sess) return;
@@ -2878,6 +2869,13 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (d.resumed_goal_nl) sendEvaTextTurn(`[Systeembevestiging: '${pend.title || pend.service_id}' is zojuist gekoppeld in de Kluis.] Rond nu direct het wachtende doel af: ${d.resumed_goal_nl}`);
     } finally { btn.disabled = false; }
   };
+  window.evaWallStartTrial?.(gemini=>{
+    if (wallLiveOpening || wallLiveSession) {
+      $('wall-voice-msg').textContent='Sluit eerst het actieve gesprek.'; return;
+    }
+    $('drawer-backdrop').classList.remove('open');
+    startWallLiveCall({gemini});
+  });
   $('wall-voice-test-btn').onclick = async () => {
     const btn = $('wall-voice-test-btn');
     if (btn) { btn.disabled = true; btn.textContent = '⏳ Verbinden…'; }

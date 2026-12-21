@@ -163,6 +163,9 @@ def wall_monitor_result(service, match, bound):
 def clear_live_speaker_match(service: Any, *, session_id: str | None = None) -> None:
     """Clear live speaker identity on call end so the next speaker never inherits previous rights."""
     with _SPEAKER_STATE_LOCK:
+        if (session_id and session_id.startswith("rt_gem_")
+                and session_id not in getattr(service, "_voice_call_client_bindings", {})):
+            return  # The paired stop request and websocket teardown can race.
         service._latest_live_speaker_started_at = time.monotonic()
         service._latest_live_speaker_match = None
         service._latest_live_speaker_client_id = ""

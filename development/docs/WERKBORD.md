@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 20 december · #340, #342, #344 en #73. Controleer in de privégeschiedenis de duur per modelronde en hulpmiddel, de timing van correcties en de uitkomst bij teruglezen. Voor volume en klimaat gelden de gevraagde instellingen. Toets hergebruik en eenmalige bezorging bij #365 en #367. #353 en #72 wachten op de fysieke proef met meerdere sprekers en vervolgvragen. Behoud stem en afspeelroute. #100 en #131 hebben nog een herstart- en updateproef op het apparaat nodig.
+Volgende stap: 21 december · #73. De Android-wand kan per proefgesprek wisselen tussen Gemini Live en ChatGPT Realtime. Vier vaste vragen bereikten bij Gemini de audio-uitgang. Bij ChatGPT ontbrak één definitieve invoer en brak een herhaalde weergave af. Controleer met de eigen stem de herkenning, het geheugen en de hoorbare uitvoer. 20 december · #340, #342, #344 en #73. Controleer in de privégeschiedenis de duur per modelronde en hulpmiddel, de timing van correcties en de uitkomst bij teruglezen. Voor volume en klimaat gelden de gevraagde instellingen. Toets hergebruik en eenmalige bezorging bij #365 en #367. #353 en #72 wachten op de fysieke proef met meerdere sprekers en vervolgvragen. Behoud stem en afspeelroute. #100 en #131 hebben nog een herstart- en updateproef op het apparaat nodig.
 
 ## Voortgang
 

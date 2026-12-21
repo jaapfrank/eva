@@ -40,7 +40,7 @@ _WELCOME_COOKIE = "eva_welcome_stage"
 _CORTEX_STATIC_DIR = Path(__file__).resolve().parent / "cortex_static"
 _DASHBOARD_STATIC_DIR = Path(__file__).resolve().parent / "dashboard_static"
 _ALLOWED_DASHBOARD_STATIC = {
-    "eva-voice.js", "vad-worklet.js", "eva-wall-overlay.js", "eva-wall-view.js",
+    "eva-voice.js", "eva-wall-live.js", "vad-worklet.js", "eva-wall-overlay.js", "eva-wall-view.js",
     "eva-wake-local.js", "eva-wake-local.wasm", "eva-wake-local.bin",
 }
 _STAGE_ASSETS: dict[str, str] = {
@@ -2955,6 +2955,32 @@ def create_appliance_wizard_app(
                 "X-Content-Type-Options": "nosniff",
             },
         )
+
+    @app.websocket("/internal/v1/appliance/living/realtime/wall-live")
+    async def ws_wall_trial(websocket: WebSocket) -> None:
+        from eva.operations.wall_gemini import wall_live
+        cookie = websocket.cookies.get(_SESSION_COOKIE)
+        host = websocket.headers.get("host")
+        client_id = websocket.query_params.get("client_id", "")
+        def permitted():
+            return service.is_paired_session(cookie)
+        if (not host or websocket.url.scheme != "wss" or websocket.headers.get("origin") != f"https://{host}"
+                or not service.client_permitted(websocket.client.host if websocket.client else None)
+                or not permitted() or not re.fullmatch(r"display_[a-zA-Z0-9_-]{1,56}", client_id)):
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        try:
+            await wall_live(service, websocket, client_id, permitted)
+        except WebSocketDisconnect:
+            return
+        except Exception as exc:
+            print("Eva wall Gemini stopped", type(exc).__name__, flush=True)
+        finally:
+            try:
+                await websocket.close()
+            except (RuntimeError, WebSocketDisconnect):
+                pass
 
     @app.websocket("/internal/v1/appliance/living/realtime/gemini-ws")
     async def ws_living_gemini_live(websocket: WebSocket) -> None:

@@ -384,6 +384,13 @@ def _shared_voice_direction() -> str:
     return VOICE_DIRECTION + " " + personal_style(_voice_profile({}), "speech")
 
 
+def live_dialogue(language: str, surface: object) -> tuple[str, str]:
+    cue = dialogue_cue(language, _voice_profile({}))
+    if isinstance(surface, str) and surface:
+        cue += " " + surface
+    return cue, cue + " " + _shared_voice_direction()
+
+
 def _load_live_character_voice_fallback() -> dict[str, Any]:
     mp_dir = model_provider_dir()
     raw = _read_voice_json_mtime_cached(mp_dir / PRIVATE_FILE)
@@ -2171,11 +2178,7 @@ class RealtimeVoiceHub:
                 lang = _snapshot_language(stage_snapshot)
                 cue = lang.lock_top + " Je bent Eva. Schrijf alles wat je hoort letterlijk uit in de gekozen taal."
                 if stage_snapshot.get("direct_dialogue") is True:
-                    cue = dialogue_cue(lang.native_name, _voice_profile({}))
-                    surface = stage_snapshot.get("voice_surface")
-                    if isinstance(surface, str) and surface:
-                        cue += " " + surface
-                    v3_instructions = cue + " " + _shared_voice_direction()
+                    cue, v3_instructions = live_dialogue(lang.native_name, stage_snapshot.get("voice_surface"))
                 v3_initial_items = [{"role": "developer", "text": cue}]
             dial = Dial()
             dial.start_lookup()
