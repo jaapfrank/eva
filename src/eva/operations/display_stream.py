@@ -21,6 +21,25 @@ def _digest(text):
     return hashlib.sha256(text.encode()).digest()
 
 
+# Service-local, synthetic PCM only. No prompts, private replies or microphone
+# samples. Core must independently recompute and authorize the identical fact.
+_FACT_LOCK = threading.Lock()
+_FACTS: dict[tuple[tuple[str, ...], bytes], tuple[float, tuple[str, ...]]] = {}
+
+
+def _fact_audio(scope: tuple[str, ...], key: bytes, blocks: tuple[str, ...] = ()) -> tuple[str, ...]:
+    with _FACT_LOCK:
+        now = time.monotonic()
+        for item, (expiry, _) in list(_FACTS.items()):
+            if expiry <= now:
+                del _FACTS[item]
+        if blocks:
+            _FACTS[scope, key] = (now + 1800, blocks)
+            if len(_FACTS) > 16:
+                del _FACTS[next(iter(_FACTS))]
+        return _FACTS.get((scope, key), (0, ()))[1]
+
+
 class _Output:
     """A bounded queue separates the private RTP reader from HTTP backpressure."""
 
@@ -183,19 +202,21 @@ def response(service, call, turns, tid, text, check, permitted):
         return wall_guest(service, service._load_state())
 
     audience = guest() if permitted else None
-
     key = _digest(text)
     with turns.lock:
         if turns.current != tid:
             raise InactiveTurn()
+        public = turns.public_fact
+        scope = turns.render_scope if public and turns.server_pcm and not turns.gemini_language else ()
+        cached = _fact_audio(scope, key) if scope else ()
         current = turns.reader
         clip, turns.last_clip = turns.last_clip, None
-        replay = clip and clip[0] == key and time.monotonic() < clip[1]
+        replay = cached or (clip[2] if clip and clip[0] == key and time.monotonic() < clip[1] else ())
         if current and (replay or (current.key and (current.tid != tid or current.key != key))):
             current.stop.set()
-        if replay and clip:
+        if replay:
             output = turns.reader = _Output()
-            for block in clip[2]:
+            for block in replay:
                 output.packets.put_nowait(block)
             output.packets.put_nowait(None)
             output.key = key
@@ -206,6 +227,9 @@ def response(service, call, turns, tid, text, check, permitted):
         output.claimed = True
         if not output.key:
             output.send(text)
+
+    def allowed():
+        return permitted() and (public or guest() == audience)
 
     def retry_reader(previous):
         # The operation is already committed. Only replace a failed renderer
@@ -232,7 +256,7 @@ def response(service, call, turns, tid, text, check, permitted):
                     reason = "reader" if output.failed else "cancelled"
                     if not output.failed or saved or replay or retried:
                         break
-                    if permitted and not await asyncio.to_thread(lambda: permitted() and guest() == audience):
+                    if permitted and not await asyncio.to_thread(allowed):
                         reason = "audience"
                         break
                     check()
@@ -250,7 +274,7 @@ def response(service, call, turns, tid, text, check, permitted):
                     continue
                 check()
                 if permitted and time.monotonic() >= deadline:
-                    if not await asyncio.to_thread(lambda: permitted() and guest() == audience):
+                    if not await asyncio.to_thread(allowed):
                         reason = "audience"
                         break
                     deadline = time.monotonic() + .5
@@ -263,7 +287,10 @@ def response(service, call, turns, tid, text, check, permitted):
                 if completed and 0 < len(saved) <= 120 and len(text) <= 240:
                     with turns.lock:
                         if turns.current == tid:
-                            turns.last_clip = (key, time.monotonic() + 30, tuple(saved))
+                            if scope:
+                                _fact_audio(scope, key, tuple(saved))
+                            else:
+                                turns.last_clip = (key, time.monotonic() + 30, tuple(saved))
                 if completed:
                     print(f"Eva wall playback sent format={field}", flush=True)
                 body = {"done": True} if completed else {field: packet}

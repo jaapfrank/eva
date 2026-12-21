@@ -7,7 +7,11 @@ import secrets
 import threading
 import time
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
+
+from eva.operations.spoken_fact_request import FactRequest, wall_followup
 
 
 def live_choice(state: Mapping[str, Any]) -> dict[str, Any]:
@@ -73,6 +77,9 @@ class CoreTurns:
         self.gemini_voice: str | None = None
         self.surface = ""
         self.last_clip: tuple[bytes, float, tuple[str, ...]] | None = None
+        self.last_public: tuple[FactRequest, float] | None = None
+        self.public_fact = False
+        self.render_scope: tuple[str, ...] = ()
         self.reader: Any = None
         self.reader_setup = threading.Lock()
         self.current: str | None = None
@@ -99,6 +106,7 @@ class CoreTurns:
             self.seen.add(turn_id)
             self.current = turn_id
             self.expected = None
+            self.public_fact = False
             self.audio_count = 0
             self.previews = 0
 
@@ -195,11 +203,28 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
                        show_on_wall=turns.server_audio and payload.get("show_on_wall") is True)
     context = _CURRENT_CODEX_VOICE_CALL.set(call)
     try:
-        reply = service._execute_codex_voice_delegation(words.strip())
+        text, topic = words.strip(), None
+        with turns.lock:
+            if turns.current != turn_id:
+                raise InactiveTurn()
+            prior, turns.last_public = turns.last_public, None
+        if turns.server_audio and not getattr(call, "show_on_wall", False):
+            try:
+                today = datetime.now(ZoneInfo(turns.zone or "Europe/Amsterdam")).date()
+                text, topic = wall_followup(text, prior[0] if prior and time.monotonic() < prior[1] else None, today)
+            except (ValueError, KeyError):
+                pass
+        reply = service._execute_codex_voice_delegation(text)
         require_live_microphone(service, call)
         if turns.server_audio:
             from eva.operations.display_speech import WallReply, authorize
+            from eva.operations.appliance_core_reply import PublicFact
             authorize(turns, turn_id, reply)
+            if isinstance(reply, PublicFact):
+                with turns.lock:
+                    if turns.current == turn_id and topic and topic.kind == "weather":
+                        turns.last_public = (topic, time.monotonic() + 90)
+                return {"turn_id": turn_id, "text": str(reply), "public_fact": True}
             if isinstance(reply, WallReply) and call.show_on_wall:
                 return {"turn_id": turn_id, "text": str(reply), "screen_text": reply.body}
         return {"turn_id": turn_id, "text": reply}
@@ -304,6 +329,8 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
             turns.surface = surface
             if display:
                 turns.server_audio = True
+                turns.render_scope = (req_model, req_voice, str((state.get("profile") or {}).get("language")),
+                                      str(payload.get("client_id") or "")[:128])
                 response["display_audio"] = True
                 if payload.get("display_pcm") is True:
                     turns.server_pcm = True

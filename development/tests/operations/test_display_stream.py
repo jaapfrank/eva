@@ -152,3 +152,47 @@ def test_preview_budget_survives_direct_dialogue_but_is_bounded():
             turns.preview(str(index))
     with pytest.raises(InactiveTurn):
         turns.preview("another")
+
+def test_only_public_pcm_can_cross_calls_after_new_core_check(voice_call, monkeypatch):
+    from eva.operations.appliance_core_reply import spoken_result
+    from eva.operations import wall_dashboard
+
+    service, request, handler = voice_call
+    service._load_state = lambda: {}
+    rights = SimpleNamespace(guest=False, paired=True)
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: rights.guest)
+    monkeypatch.setattr(ds, "_FACTS", {})
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = True
+    scope = ("model", "voice", "nl", "display")
+    turns.render_scope = scope
+    fake_output(monkeypatch, turns)
+    words = "Het is elf uur."
+    handler.return_value = spoken_result(words, "core:public-computation")
+
+    async def consume(stream):
+        return [json.loads(chunk) async for chunk in stream.body_iterator]
+
+    def read(tid):
+        reply = submit_voice_turn(service, dict(request, turn_id=tid))
+        assert reply["public_fact"] is True
+        return speak(service, dict(request, speech_for=tid, text=words, stream_audio=True),
+                     permitted=lambda: rights.paired)
+
+    stream = read("a")
+    rights.guest = True
+    assert asyncio.run(consume(stream))[0]["pcm24"] == "bXAz"
+    assert ds._fact_audio(scope, ds._digest(words))
+    assert not ds._fact_audio(scope, ds._digest(words + "!"))
+    assert not ds._fact_audio(("model", "other", "nl", "display"), ds._digest(words))
+    assert not turns.last_clip
+    monkeypatch.setattr(ds, "_reserve", lambda *_a, **_kw: pytest.fail("new render"))
+    assert asyncio.run(consume(read("b")))[0]["turn_id"] == "b"
+    stream = read("c")
+    rights.paired = False
+    assert not asyncio.run(consume(stream))
+    handler.return_value = spoken_result(words, "model")
+    assert "public_fact" not in submit_voice_turn(service, dict(request, turn_id="d", public_fact=True))
+    with pytest.raises(InactiveTurn):
+        speak(service, dict(request, speech_for="d", text=words + "!", stream_audio=True))
+    assert handler.call_count == 4

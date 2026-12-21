@@ -1032,7 +1032,11 @@
       // RTP can start playing before the final transcript. Seal only the
       // matching microphone window. Verification still requires actual words.
       if (sess.pc) sess.pc.evaHoldSpeaker = input => {
-        if (input && input === sess.voiceInputId && !sess.voiceSampleSent) mon.holdTurn?.();
+        if (!input || input !== sess.voiceInputId || sess.voiceSampleSent) return;
+        mon.holdTurn?.();
+        // Begin verification in parallel with the final transcript. No words,
+        // no sample. submit() still awaits this same ID-bound check.
+        if (sess.voiceHasWords) flushSpeaker();
       };
       // A displaced start has no isolated sample. The live window may
       // already contain the next speaker. Never submit it for this ID.
@@ -1064,11 +1068,13 @@
     // A tool call, VAD marker or assistant response by itself is not speech.
     const ready = end || request || (role === 'assistant' && t === 'turn.created') ||
       t === 'conversation.item.input_audio_transcription.completed';
-    if (!sess.voiceSampleSent && ready && sess.voiceHasWords) {
+    function flushSpeaker() {
       sess.voiceSampleSent = true;
       const check=mon.flush?.();
       if (sess.pc && sess.voiceInputId) sess.pc.evaProbe={id:sess.voiceInputId,check,reason:mon.sampleStatus?.()};
-    } else if ((end || t === 'conversation.item.input_audio_transcription.completed') && !sess.voiceHasWords) {
+    }
+    if (!sess.voiceSampleSent && ready && sess.voiceHasWords) flushSpeaker();
+    else if ((end || t === 'conversation.item.input_audio_transcription.completed') && !sess.voiceHasWords) {
       mon.discardTurn?.();
     }
   };
@@ -2635,7 +2641,7 @@
     })().catch(()=>null);
     // A single HTML audio element keeps the native receiver on its original
     // track. MediaSource consumes this turn's response as the packets arrive.
-    function playDisplay(id,text,active,timing,elapsed) {
+    function playDisplay(id,text,active,timing,elapsed,publicFact) {
       fileStop?.();
       speak(false);
       const transfer=new AbortController(), audio=pcmAudio ? null : new Audio();
@@ -2646,6 +2652,7 @@
         const stage=code=>{ if (timing && pcmAudio && !finished) timing.playback_code=code; };
         stage(1);
         const guestAtStart=!!window.evaWallPrivate;
+        const allowed=()=>publicFact || guestAtStart===!!window.evaWallPrivate;
         const finish=ok=>{
           if (finished) return;
           if (ok) stage(5);
@@ -2672,7 +2679,7 @@
         const interrupt=fileStop=()=>{stage(6);cancelFile();};
         function checkPrivacy() {
           if (finished) return;
-          if (!active() || guestAtStart!==!!window.evaWallPrivate) { stage(7);cancelFile();return; }
+          if (!active() || !allowed()) { stage(7);cancelFile();return; }
           privacy=setTimeout(checkPrivacy,100);
         }
         if (audio) {
@@ -2693,7 +2700,7 @@
               await waking;
               clearTimeout(idle);
             }
-            if (finished || !active() || guestAtStart!==!!window.evaWallPrivate) return cancelFile();
+            if (finished || !active() || !allowed()) return cancelFile();
           }
           const res=await fetch('/internal/v1/appliance/living/realtime/turn',{
             method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
@@ -2741,14 +2748,14 @@
             rest=lines.pop();
             if (rest.length>131072) return cancelFile();
             for (const line of lines) {
-              if (finished || !active() || guestAtStart!==!!window.evaWallPrivate) return cancelFile();
+              if (finished || !active() || !allowed()) return cancelFile();
               const part=JSON.parse(line);
               if (part.turn_id!==id) return cancelFile();
               if (part.done===true && count && !part.mp3 && !part.pcm24) {
                 clearTimeout(idle);
                 complete=true;
                 stage(4);
-                if (pcm) finish(await pcm.drain() && active() && guestAtStart===!!window.evaWallPrivate);
+                if (pcm) finish(await pcm.drain() && active() && allowed());
                 else media.endOfStream();
                 return;
               }
@@ -2791,7 +2798,7 @@
       const timing = script ? null : (pc.evaTiming={});
       busy++;
       if (!script) event({type:'delegation.created'});
-      let text='', played=false, approved=transcript;
+      let text='', played=false, approved=transcript, publicFact=false;
       try {
         if (script) text=clean(transcript);
         else {
@@ -2818,6 +2825,7 @@
             onFailure?.('Het document kon niet worden getoond.'); return;
           }
           approved=result.text;
+          publicFact=result.public_fact===true;
           text=clean(approved);
           timing.core_ms=elapsed();
           if (text) counts.core_replies++;
@@ -2829,7 +2837,7 @@
         event({type:'turn.created',turn:{role:'assistant',id:'core_'+id}});
         event({type:'output_transcript.added',turn_id:'core_'+id,delta:text});
         if (offload) {
-          played=await playDisplay(id,approved,active,timing,elapsed);
+          played=await playDisplay(id,approved,active,timing,elapsed,publicFact);
           // A completed handoff is not a barge-in. A new answer ID can
           // open immediately, but the retired speaker IDs stay blocked.
           if (played && active() && !script) {

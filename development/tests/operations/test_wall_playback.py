@@ -57,3 +57,82 @@ def test_other_display_cannot_receive_an_unregistered_screens_request(tmp_path):
     assert not player.get_active_wall_overlay(tmp_path)
     player.show_wall_overlay(tmp_path, kind="media", source=A, media_ref=REF)
     assert player.playback(hub, "playback", "")["status"] == "idle"
+
+
+def test_public_title_requires_unique_verified_video_and_player(tmp_path, monkeypatch):
+    from eva.operations import wall_youtube as yt
+
+    hub = SimpleNamespace(runtime_root=tmp_path)
+    player.register(tmp_path, A)
+    titles = {"abcdefghijk": "Proef: één!", "12345678901": "Proef twee"}
+    seen = []
+
+    def get(client, endpoint, **params):
+        seen.append(endpoint)
+        if endpoint == "https://en.wikipedia.org/w/api.php":
+            assert params["gsrsearch"] == "proef één"
+            urls = ["https://www.youtube.com/watch?v=" + k + "&si=fixture" for k in titles]
+            return {"query": {"pages": [{"index": 1, "extlinks": [{"url": link} for link in [
+                "https://invalid.test/watch?v=abcdefghijk", *urls, urls[0]]]}]}}
+        assert endpoint == "https://www.youtube.com/oembed"
+        key = params["url"].split("=")[1]
+        return {"type": "video", "title": titles[key], "author_name": "A" if key == "abcdefghijk" else "B"}
+
+    monkeypatch.setattr(yt, "_get", get)
+    assert player.playback(hub, "play", "Proef één")["status"] == "review_required"
+    assert player.playback(hub, "play", "Proef één", public_review="")["status"] == "review_required"
+    for invalid in ("youtube:bad", "https://youtube.com.invalid/watch?v=abcdefghijk",
+                    "https://youtube.com/watch?v=abcdefghijk&v=12345678901", "Mijn wachtwoord", "x@example.org"):
+        assert not player.playback(hub, "play", invalid, public_review="public_unlinked")["ok"]
+    assert seen == []
+    titles["12345678901"] = "Proef één"
+    duplicate = player.playback(hub, "play", "Proef: één", public_review="public_unlinked")
+    assert duplicate["status"] == "ambiguous_video" and duplicate["channels"] == ["A", "B"]
+    assert not player.get_active_wall_overlay(tmp_path) and len(seen) == 3
+    titles["12345678901"] = "Proef twee"
+
+    def receipt(_):
+        ov = player.get_active_wall_overlay(tmp_path)
+        assert ov and ov["media_ref"] == REF and ov["muted"]
+        assert player.record(tmp_path, A, ov["overlay_id"], "blocked")
+
+    monkeypatch.setattr(player.time, "sleep", receipt)
+    result = player.playback(hub, "play_muted", "PROEF: ÉÉN", public_review="public_unlinked")
+    assert result["title"] == "Proef: één!" and result["status"] == "blocked" and not result["playing"]
+
+
+def test_searched_link_uses_original_title_and_only_one_clip(tmp_path, monkeypatch):
+    from eva.operations import wall_youtube as yt
+    from eva.operations.mcp_plugins.family_and_memory import FamilyAndMemoryMixin
+
+    def parse(args, autonomous):
+        assert autonomous and args["params_json"] == '{"url": "https://youtu.be/abcdefghijk"}'
+        return {"ok": True, "output": {"clip": REF[8:]}}
+
+    hub = FamilyAndMemoryMixin()
+    monkeypatch.setattr(hub, "runtime_root", tmp_path, raising=False)
+    monkeypatch.setattr(hub, "handle_capability_tool", parse, raising=False)
+    player.register(tmp_path, A)
+    monkeypatch.setattr(yt, "_candidates", lambda *_: [])
+    assert player.playback(hub, "play", "Andere titel", public_review="public_unlinked")["status"] == "title_unconfirmed"
+
+    def get(client, endpoint, **params):
+        assert endpoint == "https://www.youtube.com/oembed"
+        assert params["url"] == "https://www.youtube.com/watch?v=abcdefghijk"
+        return {"type": "video", "title": "Exacte titel", "author_name": "Voorbeeld"}
+
+    monkeypatch.setattr(yt, "_get", get)
+    url = "https://www.youtube.com/watch?si=fixture&v=abcdefghijk&list=fixture&t=2"
+    assert player.playback(hub, "play", url, title="Andere titel", public_review="public_unlinked")["status"] == "title_mismatch"
+    assert not player.get_active_wall_overlay(tmp_path)
+
+    def receipt(_):
+        ov = player.get_active_wall_overlay(tmp_path)
+        assert ov and ov["media_ref"] == REF and not ov["muted"]
+        assert player.record(tmp_path, A, ov["overlay_id"], "playing")
+
+    monkeypatch.setattr(player.time, "sleep", receipt)
+    args = {"actie": "play", "entity_id": url, "titel": "Exacte titel"}
+    assert hub.handle_wall_dashboard_tool(args)["status"] == "review_required"
+    result = hub.handle_wall_dashboard_tool({**args, "public_review": "public_unlinked"})
+    assert result["playing"] and result["title"] == "Exacte titel"

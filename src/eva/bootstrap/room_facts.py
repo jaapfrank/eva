@@ -86,6 +86,14 @@ def room_answer(runtime: Any, turn: ConversationTurn, words: str) -> str | None:
         return None
     try:
         now = datetime.now(ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC")))
+        from eva.operations.spoken_fact_request import wall_followup
+        # The suffix is context, never authority. Accept only a supported
+        # public weather read and validate the original request independently.
+        raw, marker, topic = words.partition(" [Opnieuw lezen uit Home Assistant: ")
+        if marker and words.endswith("]"):
+            previous = parse_fact(topic[:-1], now.date())
+            if previous and previous.kind == "weather" and wall_followup(raw, previous, now.date())[0] == words:
+                words = topic[:-1]
         req = parse_fact(words, now.date())
         query = " ".join(words.casefold().replace(",", " ").rstrip("?.!").split())
         for _ in range(2):

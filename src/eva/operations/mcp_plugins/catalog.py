@@ -57,7 +57,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "use_vault_service",
         "operation_kind": "invoke",
-        "description": "Kluisdienst (HA, UniFi, mail, agenda, API, SMB, SSH).",
+        "description": "HA/UniFi/mail/agenda/API/SMB/SSH.",
         "completion_guidance": "Rapporteer feitelijk; open bij needs_credentials request_owner_connection. Privé lezen: read_personal_source. Voor Eva-mail: prepare_eva_email; geen persoonlijke SMTP.",
         "input_schema": _obj({
             "service_id": _str(63, min_len=3),
@@ -68,7 +68,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "build_and_run_capability",
         "operation_kind": "invoke",
-        "description": "Python-skills bouwen/draaien.",
+        "description": "Python-skills.",
         "completion_guidance": "Meld het resultaat.",
         "input_schema": _obj({
             "action": _str(32, enum=["list", "inspect", "create_or_update", "run", "delete"]),
@@ -79,7 +79,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "beheer_gezins_kennisbank",
         "operation_kind": "invoke",
-        "description": "Gezinsfeiten, codes, recepten, koppeldoelen.",
+        "description": "Feiten/codes/recepten/koppeldoelen.",
         "completion_guidance": "Geef gevonden feiten exact terug.",
         "input_schema": _obj({
             "action": _str(32, enum=["opslaan", "zoeken", "zoek_vervolgdoelen", "overzicht", "verwijder"]),
@@ -101,7 +101,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "beheer_gezinsbord",
         "operation_kind": "invoke",
-        "description": "Boodschappen, weekfocus, gezinsnotitie.",
+        "description": "Boodschappen/weekfocus/notities.",
         "completion_guidance": "Bevestig kort de wijziging.",
         "input_schema": _obj({
             "actie": _str(32, enum=["overzicht", "boodschap_toevoegen", "boodschap_afvinken", "focus_toevoegen", "focus_afvinken", "gezinsnotitie"]),
@@ -128,7 +128,7 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "maak_en_publiceer_creatie",
         "operation_kind": "invoke",
-        "description": "Publiceer/lees webapps, dashboards, rapporten of CSV.",
+        "description": "Webapps, dashboards, rapporten, CSV.",
         "completion_guidance": "Noem de live link in het Atelier.",
         "input_schema": _obj({
             "slug": _str(60, min_len=3),
@@ -205,14 +205,14 @@ BUILTIN_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "beheer_wandscherm",
         "operation_kind": "invoke",
-        "description": "Wandscherm. YouTube: entity_id=URL.",
+        "description": "YouTube play: entity_id=titel/URL.",
         "completion_guidance": "Ontwerp via overzicht + beheer_widget. Controleer door teruglezen. Meld opslag apart van zichtbare weergave.",
         "input_schema": _obj({
             "actie": _str(32, enum=["overzicht", "stel_stijl_in", "beheer_widget", "beheer_gezinslid", "agenda_toevoegen", "agenda_verwijderen", "huis_knop_vastpinnen", "maak_nieuw_bord", "wissel_bord", "verwijder_bord", "toon_live_camera", "sluit_overlay", "play", "play_muted", "playback"]),
             "titel": _str(120), "thema": _str(24), "indeling": _str(24), "agenda_weergave": _str(24),
             "widget": _str(64), "stijl_json": _str(3000), "zichtbaar": _str(8, enum=["", "ja", "nee"]), "kolom": _str(16), "grootte": _str(16),
             "naam": _str(40), "kleur": _str(12), "datum": _str(16), "starttijd": _str(8), "eindtijd": _str(8),
-            "entity_id": _str(160), "verwijder": _str(8, enum=["", "ja", "nee"]), "duur_seconden": {"type": "integer"},
+            "entity_id": _str(160), "public_review": _str(enum=["", "public_unlinked"]), "verwijder": _str(8, enum=["", "ja", "nee"]), "duur_seconden": {"type": "integer"},
         }),
     },
     {
@@ -242,7 +242,7 @@ TOOL_GUIDES_NL: dict[str, str] = {
     "bestuur_echte_browser": "Playwright Chromium met automatische HA-token injectie op gekoppelde HA-origin en SSRF/CAPTCHA-bescherming.",
     "maak_en_publiceer_creatie": "Bouw of lees HTML-webapps/live dashboards/rapporten/CSV's in `/creaties/<slug>` (voor dashboards injecteert Eva automatisch live huis-/weer-/muziekdata).",
     "beheer_dagelijkse_automatiseringen": "Plan dagelijkse acties of roep `stuur_persoonlijke_briefing` aan met soort `weer`/`eerste_afspraak_route`/`dagoverzicht`/`weekoverzicht` (doel=naam of leeg voor huidige spreker).",
-    "beheer_wandscherm": "YouTube afspelen via play (of play_muted), entity_id=YouTube-link of youtube: plus de 11 tekens uit de gevonden video, nooit raden. Zoek bij titel eerst openbaar de juiste link. Alleen playing bewijst afspelen. Bij loading alleen playback, sluit_overlay stopt. Ontwerp zelf de kaartopmaak via overzicht + beheer_widget.stijl_json. Pas `/wand` thema (skylight-light/midnight-glass/warm-linen/forest-burrow), indeling (agenda-focus/burrow-grid/compact-portrait), widgets (calendar/music/groceries/tasks/notes/timers/home_status/weather_clock), borden (`maak_nieuw_bord`/`wissel_bord`) of live camera-overlay (`toon_live_camera` met entity_id=camera.<id>, titel, duur_seconden=5..300 / `sluit_overlay`) aan.",
+    "beheer_wandscherm": "YouTube afspelen via play (of play_muted), entity_id=alleen de openbare videotitel of YouTube-link. Gebruik de titel direct, nooit een gegokte code. Geef public_review=public_unlinked alleen na eigen controle op een losse publieke titel zonder privécontext, anders leeg. Vraag de gebruiker niet om die beoordeling. Vraag bij ambiguous_video naar het kanaal. Bij title_unconfirmed zoek via search_public_info (answer_directly=false) en controleer één resultaat via entity_id=URL en titel=gevraagde titel. Alleen playing bewijst afspelen. Bij loading alleen playback, sluit_overlay stopt. Ontwerp zelf de kaartopmaak via overzicht + beheer_widget.stijl_json. Pas `/wand` thema (skylight-light/midnight-glass/warm-linen/forest-burrow), indeling (agenda-focus/burrow-grid/compact-portrait), widgets (calendar/music/groceries/tasks/notes/timers/home_status/weather_clock), borden (`maak_nieuw_bord`/`wissel_bord`) of live camera-overlay (`toon_live_camera` met entity_id=camera.<id>, titel, duur_seconden=5..300 / `sluit_overlay`) aan.",
     "beheer_werkgeheugen_en_skills": "Werk omgevings-/persoonskaart bij of bewaar/laad herbruikbare Markdown-skills.",
 }
 

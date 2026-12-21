@@ -325,6 +325,21 @@ test('native microphone keeps quiet onsets across three turns and excludes playb
   f.mon.stop();
 });
 
+test('a handoff with words starts one speaker check before the final transcript', async () => {
+  const f=monitor(undefined,{native:true,speakerTurn:()=> 'session:one'});
+  f.event({type:'turn.created',turn:{role:'user',id:'one'}});
+  f.feed(44);
+  f.event({type:'input_transcript.added',turn_id:'one',delta:'Een vraag'});
+  f.pc.evaHoldSpeaker('prior');
+  assert.equal(f.requests.length,0);
+  f.pc.evaHoldSpeaker('one');
+  await f.mon.getPendingPromise();
+  assert.equal(f.requests[0].speaker_turn,'session:one');
+  f.event({type:'turn.done',turn:{role:'user',id:'one',transcript:'Een vraag'}});
+  assert.equal(f.requests.length,1);
+  f.mon.stop();
+});
+
 test('only a matching handoff freezes the current voice before early assistant audio', async () => {
   const f=monitor(undefined,{native:true,speakerTurn:()=> 'session:one'});
   f.event({type:'turn.created',turn:{role:'user',id:'one'}});

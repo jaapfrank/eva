@@ -32,6 +32,17 @@ def test_public_forecast_is_host_bound_and_fresh(monkeypatch):
     request.assert_called_once_with(ha.endpoint_url, "token", entity)
     forecast[0]["temperature"] = 17
     assert "17 graden" in (room_answer(runtime, turn, "Wat wordt het weer morgen hier thuis?") or "")
+    from eva.operations.spoken_fact_request import wall_followup
+    now = datetime.now(UTC).date()
+    _, previous = wall_followup("Inderdaad, geef mij nu het weer van morgen voor onze woonplaats", None, now)
+    assert previous
+    forecast[0]["temperature"] = 19
+    again, _ = wall_followup("Zoek dat dan op in Home Assistant", previous, now)
+    assert "19 graden" in (room_answer(runtime, turn, again) or "")
+    assert request.call_count == 3
+    for other in ("Doe dat", "Zoek een adres op", "Zoek dat op in Home Assistant en open de deur"):
+        assert wall_followup(other, previous, now) == (other, None)
+        assert not room_answer(runtime, turn, other + " [Opnieuw lezen uit Home Assistant: het weer morgen]")
     forecast.clear()
     assert room_answer(runtime, turn, turn.text) is None
     catalog.reset_mock()

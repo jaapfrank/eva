@@ -80,26 +80,60 @@ def _status(root: Path, key: str) -> str:
     return receipt["status"]
 
 
-def playback(hub: Any, action: str, reference: str) -> dict[str, Any]:
+def playback(hub: Any, action: str, reference: str, *, title: str = "",
+             public_review: str | None = None) -> dict[str, Any]:
     root = hub.runtime_root
     muted = action == "play_muted"
+    video = {}
+    selected = None
     if action != "playback":
+        from eva.operations.wall_youtube import clip_id, resolve_title
+        reference = reference.strip()
         if reference.startswith("https://"):
+            clip = clip_id(reference)
+            if not clip:
+                return {"ok": False, "status": "invalid_video"}
             result = hub.handle_capability_tool({
                 "action": "run", "capability_id": "youtube_wall",
-                "params_json": json.dumps({"url": reference}),
+                "params_json": json.dumps({"url": "https://youtu.be/" + clip}),
             }, autonomous=True)
             if not result.get("ok"):
                 return {"ok": False, "status": "missing_link_parser",
                         "message_nl": "Gebruik de gecontroleerde videoverwijzing youtube: plus de clipcode."}
-            reference = "youtube:" + str(result["output"].get("clip") or "")
+            if result.get("output", {}).get("clip") != clip:
+                return {"ok": False, "status": "invalid_video"}
+            reference = "youtube:" + clip
+        by_link = reference.startswith("youtube:")
+        if by_link and not re.fullmatch(r"youtube:[a-zA-Z0-9_-]{11}", reference):
+            return {"ok": False, "status": "invalid_video"}
+        if (not by_link and reference) or (by_link and title):
+            # Release the file lock during public metadata lookup. A disconnected
+            # screen or expired request must never redirect playback elsewhere.
+            with private_file_lock(_path(root)):
+                pending = _requests(root)
+                sources = {v[0] for v in pending.values()}
+                available = set(_recent(_path(root)))
+                if sources:
+                    available &= sources
+                if len(sources) > 1 or len(available) != 1:
+                    return {"ok": False, "status": "ambiguous_display" if available or len(sources) > 1 else "no_player"}
+                selected = (next(iter(available)), set(pending))
+            result = resolve_title(title if by_link else reference, known_clip=reference[8:] if by_link else "",
+                                   public_review=public_review)
+            if not result.get("ok"):
+                return result
+            reference = result["reference"]
+            video = {"title": result["title"], "channel": result["channel"]}
         if not re.fullmatch(r"youtube:[a-zA-Z0-9_-]{11}", reference):
             return {"ok": False, "status": "invalid_video"}
 
     with private_file_lock(_path(root)):
         active = get_active_wall_overlay(root)
         players = _recent(_path(root))
-        sources = {v[0] for v in _requests(root).values()}
+        pending = _requests(root)
+        if selected and (selected[0] not in players or set(pending) != selected[1]):
+            return {"ok": False, "status": "display_changed"}
+        sources = {v[0] for v in pending.values()}
         if len(sources) > 1:
             return {"ok": False, "status": "ambiguous_display"}
         if active and active["kind"] == "media" and active["source"] not in players:
@@ -128,7 +162,7 @@ def playback(hub: Any, action: str, reference: str) -> dict[str, Any]:
         while state == "loading" and time.monotonic() < deadline:
             time.sleep(.15)
             state = _status(root, key)
-    return {"ok": state == "playing" or action == "playback", "status": state,
+    return {**video, "ok": state == "playing" or action == "playback", "status": state,
             "playing": state == "playing", "muted_on_start": active["muted"],
             "message_nl": "Afspelen bevestigd." if state == "playing" else
             "Een tik is nodig om te starten." if state == "blocked" else

@@ -8,7 +8,7 @@ const src = fs.readFileSync(path.resolve(__dirname,
   '../../../src/eva/adapters/api/dashboard_static/eva-voice.js'), 'utf8');
 const tick = () => new Promise(resolve=>setImmediate(resolve));
 
-function wall(mode, schedule=setTimeout, delayedTrack=false) {
+function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}) {
   const calls=[], signals=[], errors=[], chunks=[], urls=[], audio=[];
   const now={ms:0};
   let output, opened, controller, releaseHeaders;
@@ -53,7 +53,7 @@ function wall(mode, schedule=setTimeout, delayedTrack=false) {
     const body=JSON.parse(opts.body);
     calls.push(body);
     signals.push(opts.signal);
-    if (!body.speech_for) return Response.json({turn_id:body.turn_id,text:'Voorbeeld.'});
+    if (!body.speech_for) return Response.json({turn_id:body.turn_id,text:'Voorbeeld.',...turnReply});
     if (mode==='old' || mode==='unsupported') return Response.json({turn_id:body.speech_for,wav:'UklG'});
     if (mode==='delayed') await new Promise(resolve=>releaseHeaders=resolve);
     return new Response(new ReadableStream({start(c){controller=c;}}),
@@ -271,6 +271,30 @@ test('silent samples cannot confirm a spoken reply',async t=>{
   assert.equal(w.pc.evaDelivery.played_replies,0);
   assert.equal(w.pc.evaTiming.play_ms,undefined);
   assert.notEqual(w.pc.evaTiming.playback_code,5);
+});
+
+test('a verified public fact keeps playing PCM across a guest switch',async t=>{
+  const w=wall('pcm',setTimeout,false,{public_fact:true});
+  t.after(()=>w.pc.evaCloseCore());
+  const block=record({pcm24:Buffer.alloc(3840,1).toString('base64')});
+  await tick();
+  w.send(block);
+  await tick();
+  assert.equal(w.queued.length,1);
+  w.window.evaWallPrivate=true;
+  await new Promise(resolve=>setTimeout(resolve,140));
+  assert.equal(w.signals[1].aborted,false);
+  assert.ok(!w.queued[0].stopped);
+  w.send(block+record({done:true}));
+  await tick();
+  assert.equal(w.queued.length,2);
+  assert.equal(w.pc.evaDelivery.played_replies,0);
+  for (const n of w.queued) n.onended();
+  await tick();
+  assert.equal(w.pc.evaDelivery.played_replies,1);
+  assert.equal(w.pc.evaTiming.playback_code,5);
+  assert.equal(w.calls.length,2);
+  assert.deepEqual(w.errors,[]);
 });
 
 test('native interruption, privacy change or wrong turn cuts all queued speech',async()=>{

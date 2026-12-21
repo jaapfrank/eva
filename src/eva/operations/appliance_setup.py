@@ -66,7 +66,7 @@ from eva.application.soul_markdown import (
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.runtime_budget import RuntimeResourceBudget, RuntimeResourceBudgetError
 from eva.operations.identity_pack_lifecycle import IdentityPackLifecycleError, bootstrap_identity_authority
-from eva.operations.appliance_core_reply import PROVIDER_RATE_LIMITED, read_core_reply, unconfirmed_reply_message
+from eva.operations.appliance_core_reply import PROVIDER_RATE_LIMITED, read_core_reply, spoken_result, unconfirmed_reply_message
 from eva.application.character_style import PRIVATE_FILE, STYLE_FILE, humour_axis, public_axes
 from eva.operations.character_examples import GROUNDING_RULE, build_example_responses, refresh_stale_tone
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
@@ -4620,7 +4620,7 @@ class ApplianceSetupService:
             if audience_mode == "owner":
                 res = self.test_live_contact({"text": clean_txt})
                 reply = str(res.get("reply_text") or "").strip()
-                return (reply or None), None
+                return (spoken_result(reply, res.get("provider")) if reply else None), None
             req_body: dict[str, Any] = {
                 "text": clean_txt,
                 "audience_mode": audience_mode,
@@ -4645,7 +4645,7 @@ class ApplianceSetupService:
                 return None, f"HTTP {status_code}"
             if result.failed:
                 return None, str(result.error_code or "model_unavailable")
-            return (result.text, None) if result.text else (None, "no_confirmed_reply")
+            return (spoken_result(result.text, result.provider), None) if result.text else (None, "no_confirmed_reply")
         except ApplianceSetupError as exc:
             return None, exc.error_code or str(exc)
         except Exception as exc:

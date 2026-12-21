@@ -14,6 +14,9 @@ REPEAT = "Het duurt te lang. Je hoeft alleen het weer te checken."
 
 
 @pytest.mark.parametrize(("question", "expected"), [
+    ("Oké, ja dat kan. Wat wordt het weer morgen?", FORECAST),
+    ("Inderdaad, dus geef mij nu het weer van morgen voor onze woonplaats.", FORECAST),
+    ("Het weerbericht van morgen bij ons thuis", FORECAST),
     ("Hoe laat is het?", FactRequest("clock")),
     ("Hé Eva, kun je me even vertellen hoe laat het is?", FactRequest("clock")),
     ("Hoe laat is ’t dan nu?", FactRequest("clock")),
@@ -73,6 +76,7 @@ def test_no_implicit_context(text):
 
 
 @pytest.mark.parametrize("text", [
+    "Het weer van morgen voor Oslo", "Het weer van morgen voor onze woonplaats en elders",
     "", "Hoe laat is het in Londen?", "Hoe is het weer morgen in Parijs?",
     "Mijn vraag is eigenlijk, wat wordt het weer in Arnhem morgen? Ben je er nog?",
     "En in Spanje?", "En overmorgen in Rome?", "Wat is de datum in Tokio?",

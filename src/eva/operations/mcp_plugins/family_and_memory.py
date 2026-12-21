@@ -201,7 +201,7 @@ class FamilyAndMemoryMixin:
         actie = str(mapped.get("actie") or "").strip().lower()
         if actie in ("play", "play_muted", "playback"):
             from eva.operations.wall_playback import playback
-            return playback(self, actie, str(mapped.get("entity_id") or ""))
+            return playback(self, actie, str(mapped.get("entity_id") or ""), title=str(mapped.get("titel") or "").strip(), public_review=mapped.get("public_review"))
         if actie == "toon_live_camera":
             from eva.operations.wall_overlay import camera_result, show_wall_overlay
             try:

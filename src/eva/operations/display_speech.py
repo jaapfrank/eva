@@ -76,8 +76,10 @@ def configured() -> bool:
 
 
 def authorize(turns, tid, text):
+    from eva.operations.appliance_core_reply import PublicFact
     with turns.lock:
         if turns.current == tid and isinstance(text, str) and text.strip():
+            turns.public_fact = isinstance(text, PublicFact)
             turns.expected = (hashlib.sha256(text.encode()).digest(), time.monotonic() + 15)
 
 

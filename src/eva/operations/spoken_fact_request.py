@@ -17,6 +17,7 @@ class FactRequest:
 # a question: the skipped part could change the place, negate it or ask for work.
 _INTRO = re.compile(
     r"^(?:(?:hé|he|hey|hoi|hallo|oké|oke) (?:eva )?|eva |en |nou |zeg |"
+    r"inderdaad |dus |ja dat (?:kan|klopt) |(?:geef|vertel) (?:me|mij|ons) (?:nu |even )?(?=(?:het weer|de weers))|"
     r"ik ben (?:(?:eigenlijk|nu|even) )?(?:jou|je|eva) aan het (?:verbeteren|testen) |"
     r"(?:mijn|de) vraag is (?:eigenlijk )?|ik (?:wil|wilde) (?:alleen maar |even )?weten |"
     r"(?:kun|kan|wil|zou) (?:je|jij) (?:me |mij )?(?:even |eens )?(?:vertellen |zeggen )?|"
@@ -80,6 +81,8 @@ def parse_fact(text: str, today: date, *, previous: FactRequest | None = None) -
     if _CLOCK.fullmatch(words):
         return FactRequest("clock")
 
+    # 'Van morgen' qualifies a forecast. Never drop a destination, condition or second request.
+    words = re.sub(r"\b(weer|weersverwachting|weerbericht) van (?=vandaag\b|(?:over)?morgen\b)", r"\1 ", words)
     times = _WHEN.findall(words)
     if len(times) > 1:
         return None
@@ -108,6 +111,7 @@ def parse_fact(text: str, today: date, *, previous: FactRequest | None = None) -
 
     if when == "gisteren" or (when == "dan" and not prior_weather):
         return None
+    words = re.sub(r" (?:voor|in|bij) (?:onze woonplaats|ons thuis|ons in de buurt|hier thuis|thuis)$", "", words)
     outdoor = "buiten" in words
     words = words.removesuffix(" thuis").removesuffix(" hier").removesuffix(" buiten")
     for focus, pattern in _WEATHER.items():
@@ -127,3 +131,29 @@ def parse_fact(text: str, today: date, *, previous: FactRequest | None = None) -
         if words in {"weer", "weersverwachting"}:
             return FactRequest("weather", day)
     return None
+
+def wall_followup(text: str, previous: FactRequest | None, today: date) -> tuple[str, FactRequest | None]:
+    """Carry one public subject, never a speaker, transcript, station or result."""
+    request = parse_fact(text, today)
+    if request or not previous or previous.kind != "weather" or len(text) > 240:
+        return text, request
+    follow = parse_fact(text, today, previous=previous)
+    words = " ".join(re.sub(r"[.,?!:…]", " ", text.casefold()).split())
+    if not follow and re.fullmatch(
+        r"(?:(?:maar|dan|nou|nee|ja|dus|even|kun je|wil je|kan je) )*"
+        r"(?:zoek|kijk|controleer|check) (?:dat|dit|het)(?: (?:dan|nou|even|eens|zelf|toch|nog|een keer|"
+        r"op|na|uit|in home assistant|via home assistant|bij home assistant|alsjeblieft))*", words
+    ):
+        follow = previous
+    if not follow or follow.kind != "weather":
+        return text, request
+    topic = {"summary": "het weer", "temperature": "hoe warm is het buiten", "wind": "hoe hard waait het",
+             "rain": "regent het", "chance": "wat is de regenkans", "amount": "hoeveel regen valt er"}[follow.focus]
+    if follow.day:
+        offset = (follow.day - today).days
+        if not 0 <= offset < 7:
+            return text, None
+        topic += " " + (["vandaag", "morgen", "overmorgen"][offset] if offset <= 2 else _DAYS[follow.day.weekday()])
+    if parse_fact(topic, today) != follow:
+        return text, None
+    return f"{text} [Opnieuw lezen uit Home Assistant: {topic}]", follow

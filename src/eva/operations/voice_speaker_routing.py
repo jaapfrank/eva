@@ -679,7 +679,9 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                     or prepare(service, clean, session_id=sid)[1:] != (audience, member)):
                 result = "Ik kan het antwoord hier niet meer veilig delen. Controleer de uitkomst privé."
             else:
-                result = str(reply or "").strip() or unconfirmed_reply_message(error)
+                from eva.operations.appliance_core_reply import PublicFact
+                result = reply if isinstance(reply, PublicFact) and not error else (
+                    str(reply or "").strip() or unconfirmed_reply_message(error))
                 if visual and reply and not error:
                     result = wall_reply(result)
         except Exception:
