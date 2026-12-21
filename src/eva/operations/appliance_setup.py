@@ -67,7 +67,7 @@ from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.runtime_budget import RuntimeResourceBudget, RuntimeResourceBudgetError
 from eva.operations.identity_pack_lifecycle import IdentityPackLifecycleError, bootstrap_identity_authority
 from eva.operations.appliance_core_reply import PROVIDER_RATE_LIMITED, read_core_reply, unconfirmed_reply_message
-from eva.application.character_style import PRIVATE_FILE, STYLE_FILE, public_axes
+from eva.application.character_style import PRIVATE_FILE, STYLE_FILE, humour_axis, public_axes
 from eva.operations.character_examples import GROUNDING_RULE, build_example_responses, refresh_stale_tone
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
@@ -1674,15 +1674,15 @@ class ApplianceSetupService:
 
         assert lifecycle is not None
         self._publish_runtime_identity_files()
+        pack = lifecycle.current_identity()
+        if not (isinstance(raw_axes, Mapping) and raw_axes.get("humour_style")) and pack.humour != preset.humour:
+            norm_axes["humour_style"] = humour_axis(pack.humour, norm_axes["humour_style"])
         saved_char = {
-            "contract": "EvaCharacterSettings/v1",
-            "preset_id": preset_id,
-            "display_name": lifecycle.current_identity().display_name,
-            "pronouns": list(lifecycle.current_identity().pronouns),
-            "language": lifecycle.current_identity().language,
-            "temperament": list(lifecycle.current_identity().temperament),
-            "humour": lifecycle.current_identity().humour,
-            "voice_qualities": list(lifecycle.current_identity().voice_style.qualities),
+            "contract": "EvaCharacterSettings/v1", "preset_id": preset_id,
+            "display_name": pack.display_name, "pronouns": list(pack.pronouns),
+            "language": pack.language, "temperament": list(pack.temperament),
+            "humour": pack.humour,
+            "voice_qualities": list(pack.voice_style.qualities),
             "proactivity": proactivity,
             "personality_axes": norm_axes,
             "persona_note": persona_note,

@@ -95,3 +95,36 @@ test('the family calendar labels the last included date even through DST',()=>{
   assert.equal(window.evaCalendarSpan({date:'2027-03-26',end_exclusive:'2027-03-30'}),'2027-03-26 t/m 2027-03-29');
   assert.equal(window.evaCalendarSpan({date:'2027-03-26',end_exclusive:'2027-03-27'}),'2027-03-26');
 });
+
+test('capture-time echo stays silent through an opening backlog, then a follow-up is heard',()=>{
+  let listen;
+  const sent=[], heard=[];
+  const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener:(name,fn)=>{listen=fn;}};
+  window.top=window;
+  class AudioContext {
+    currentTime=0;
+    async resume(){} async close(){}
+    createMediaStreamDestination(){return {stream:{getTracks:()=>[]}};}
+    createBuffer(_,len,rate){return {getChannelData:()=>new Float32Array(len),duration:len/rate};}
+    createBufferSource(){return {connect(){},start(){},stop(){},disconnect(){}};}
+  }
+  let pending;
+  const schedule=(fn,ms)=>{if(ms<4000)pending=fn;return 1;};
+  vm.runInNewContext(src,{window,location:{pathname:'/wand'},AudioContext,atob,btoa,AbortController,setTimeout:schedule,clearTimeout(){}});
+  const port={postMessage(){}};
+  listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
+  const push=n=>port.onmessage({data:':'+Buffer.from(new Int16Array(960).fill(n).buffer).toString('base64')});
+  const mic=window.evaNativeMic.open(()=>assert.fail()), ctx=mic.ctx;
+  for(let i=0;i<12;i++)push(100);
+  mic.start({feed:f=>heard.push(f[0])},f=>sent.push(f[0]));
+  const player=window.evaBrowserPcm({context:ctx});
+  player.append(new Uint8Array(3840));
+  ctx.currentTime=.12;push(200);
+  ctx.currentTime=.31;push(250);
+  ctx.currentTime=.48;push(300);
+  for(let i=0;i<20 && sent.length<15;i++){ctx.currentTime+=.06;pending();}
+  assert.deepEqual(sent,[...Array(12).fill(100),0,0,300]);
+  assert.deepEqual(heard,sent.flatMap(x=>[x,x,x]));
+  player.disconnect();
+  window.evaNativeMic.finish();
+});

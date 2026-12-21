@@ -4398,6 +4398,28 @@ def test_wall_health_allows_only_fixed_codes_and_bounded_counters() -> None:
     health = {"reason": "channel", "peer": "failed", "provider": True, "ready": False,
               "lost": 3, "jitter_ms": 41, "concealed": -1, "input": "text", "received": True,
               "duration_ms": 11111, "sent": 10**12, "session_id": "private", "transcript": "private"}
+    assert _wall_call_health(dict(reason="manual", live_inputs=1, live_starts=4, live_finishes=1,
+                                    live_resets=3, transcript="private")) == (
+        "reason=manual live_inputs=1 live_starts=4 live_finishes=1 live_resets=3"
+    )
     assert _wall_call_health(health) == (
         "reason=channel peer=failed ready=0 provider=1 duration_ms=11111 lost=3 jitter_ms=41"
     )
+
+
+def test_custom_humour_reaches_shared_voice_and_respects_explicit_style(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from eva.application.character_style import humour_axis
+    from eva.operations.appliance_realtime_voice import live_dialogue
+
+    service = _service(tmp_path)
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(service._model_providers_dir()))
+    chosen = {"preset_id": "creatief_nieuwsgierig", "humour": "Licht, droog en sarcastisch",
+              "persona_note": "private-note", "proactivity": "proactive"}
+    first = service.save_character(chosen)
+    assert first["character"]["personality_axes"]["humour_style"] == "droog_gevat"
+    prompt = live_dialogue("Nederlands", "")[1]
+    assert "sarcastisch" in prompt and "private-note" not in prompt
+    other = service.save_character({**chosen, "personality_axes": {"humour_style": "subtiel_warm"}})
+    assert other["character"]["personality_axes"]["humour_style"] == "subtiel_warm"
+    assert "sarcastisch" not in live_dialogue("Nederlands", "")[1]
+    assert humour_axis("Graag zonder sarcasme", "subtiel_warm") == "subtiel_warm"

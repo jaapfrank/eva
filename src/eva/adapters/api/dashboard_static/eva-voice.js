@@ -1,5 +1,9 @@
 // Shared browser wake-word AudioWorklet + adaptive noise-floor + 2.5s pre-roll ring buffer (#72).
 (function () {
+  // AudioRecord may return our own playback even with Android echo cancellation.
+  // Use the playback clock, independent of captions, model timing and UI state.
+  const pcmEnd=new WeakMap();
+  const echoTail=0.24; // speaker latency, room reflections and the last 60 ms capture block
   // Only the Android app transfers this private MessagePort to the paired top-level page.
   // The WebView never opens the mic, processes idle PCM or starts a second recorder.
   if (window.EvaDisplayNative?.hasWallMicrophone?.() && window.top===window && location.pathname==='/wand') {
@@ -112,6 +116,11 @@
           ctx, fail:onError,
           push(pcm) {
             deadline();
+            // The opening queue can trail capture by seconds. Suppress at
+            // arrival so delayed echo cannot become speech or identity.
+            if (feed && ctx.currentTime < (pcmEnd.get(ctx) ?? -Infinity)+echoTail) {
+              pcm = new Int16Array(pcm.length);
+            }
             if (wakeClient) {
               const first=[];
               for (let i=0;i<pcm.length;i+=320) first.push(pcm.subarray(i,i+320));
@@ -1435,6 +1444,7 @@
     function stop() {
       if (stopped) return;
       stopped=true;
+      if (active.size && pcmEnd.get(ctx)===next) pcmEnd.set(ctx,ctx.currentTime);
       for (const n of active) {
         n.onended=null;
         n.stop();
@@ -1466,6 +1476,7 @@
         if (next<=ctx.currentTime) next=ctx.currentTime+0.085;
         node.start(next);
         next+=buf.duration;
+        pcmEnd.set(ctx,next);
       },
       drain() {
         sealed=true;
@@ -1880,7 +1891,7 @@
       },
       finish(reason) {
         finished = true;
-        return {...metrics, ...pc.evaTiming, ...pc.evaDelivery, reason, duration_ms:Date.now()-started, ready:Boolean(sess.ready),
+        return {...metrics, ...pc.evaTiming, ...pc.evaDelivery, ...pc.evaLiveStats, reason, duration_ms:Date.now()-started, ready:Boolean(sess.ready),
           provider:Boolean(sess.providerStarted), opening:Boolean(sess.postWakeCap),
           input:Boolean(sess.userSpeaking), waiting:Boolean(sess.awaitingAssistantReply),
           local_wake:localWake, opening_sent:Boolean(sess.openingSent),

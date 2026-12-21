@@ -69,8 +69,7 @@ function wall(mode, schedule=setTimeout) {
       start(when){this.when=when;queued.push(this);}};}
   };
   if (mode==='pcm') {
-    const make=vm.runInNewContext('('+src.slice(src.indexOf('function wallPcm('),src.indexOf('  function wallSpeaker('))+')');
-    window.evaNativeMic={speaker:()=>({gate(){},pcm:()=>make(clock,{},()=>{})})};
+    window.evaNativeMic={speaker:()=>({gate(){},pcm:()=>window.evaBrowserPcm({context:clock})})};
   }
   vm.runInNewContext(src,{window, MediaSource, ReadableStream, URL, fetch,
     atob, TextDecoder, TextEncoder, AbortController, setTimeout:schedule, clearTimeout,

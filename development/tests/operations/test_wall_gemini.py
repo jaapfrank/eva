@@ -63,12 +63,14 @@ def test_early_pcm_and_interrupted_input():
 
 
 def test_output_reader_has_no_access_to_input_or_tools():
-    reader = settings("Dutch")
+    reader = settings("nl-NL")
     assert "tools" not in reader and "inputAudioTranscription" not in reader
-    chat = settings("Dutch", dialogue="test")
+    chat = settings("nl-NL", dialogue="test")
     tools = chat["tools"][0]["functionDeclarations"]
     assert [t["name"] for t in tools] == ["eva_core"]
     assert chat["generationConfig"] == reader["generationConfig"]
+    assert chat["generationConfig"]["speechConfig"]["languageCode"] == "nl-NL"
+    assert settings("fr-FR")["generationConfig"]["speechConfig"]["languageCode"] == "fr-FR"
 
 
 def test_delayed_second_close_leaves_new_speaker_alone():

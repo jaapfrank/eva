@@ -1,6 +1,7 @@
 """One set of style choices for speech and written replies, without identity or permissions."""
 
 from collections.abc import Callable, Mapping
+import re
 from pathlib import Path
 from typing import Any
 
@@ -172,6 +173,24 @@ def personal_style(profile: dict[str, Any], scene: str) -> str:
         "Respecteer de gevraagde vorm. Houd je eigen commentaar buiten tekst die je voor iemand schrijft. "
         "Stijl geeft nooit toestemming om te handelen."
     )
+
+
+def humour_axis(description: str, fallback: str) -> str:
+    """Map unambiguous style words in the setup form to an existing public choice.
+
+    Never send the free text to the shared screen. An explicit studio choice
+    takes precedence at save time and mixed/negative instructions stay private.
+    """
+    words = set(re.findall(r"[a-z]+", description.casefold()))
+    if words & {"niet", "nooit", "geen", "zonder", "minder", "behalve", "vermijd"}:
+        return fallback
+    groups = {
+        "droog_gevat": {"droog", "droge", "droogkomisch", "droogkomische", "sarcasme", "sarcastisch", "sarcastische"},
+        "speels_plagerig": {"speels", "speelse", "plagerig", "plagerige"},
+        "subtiel_warm": {"warm", "warme", "mild", "milde"},
+    }
+    matches = [style for style, terms in groups.items() if words & terms]
+    return matches[0] if len(matches) == 1 else fallback
 
 
 def public_axes(profile: object) -> dict[str, str]:

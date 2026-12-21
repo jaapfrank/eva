@@ -15,12 +15,14 @@ MODEL = "gemini-3.8-live"
 VOICE = "Aoede"
 
 
-def settings(language: str, *, dialogue: str = "", voice: str = VOICE) -> dict:
+def settings(locale: str, *, dialogue: str = "", voice: str = VOICE) -> dict:
+    from eva.operations.appliance_realtime_voice import resolve_language_profile
+    language = resolve_language_profile(locale)
     setup = {
         "model": "models/" + MODEL,
         "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
-            "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}},
-        "systemInstruction": {"parts": [{"text": dialogue or media_instructions(True, language)}]},
+            "languageCode": language.code, "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}},
+        "systemInstruction": {"parts": [{"text": dialogue or media_instructions(True, language.native_name)}]},
     }
     if dialogue:
         setup.update({
@@ -152,7 +154,7 @@ async def wall_live(service, client, client_id: str, permitted):
     start = time.monotonic()
     hub = service._realtime_hub
     sid = "rt_gem_" + uuid4().hex
-    async with live_media(key, settings(lang.native_name, dialogue=cue, voice=voice)) as upstream:
+    async with live_media(key, settings(lang.code, dialogue=cue, voice=voice)) as upstream:
         if not permitted():
             return
         lease = hub._register_media(sid, None, client_id, "input")
@@ -160,7 +162,7 @@ async def wall_live(service, client, client_id: str, permitted):
             lease.update(session_id=sid)
             call, turns = microphone(hub, lease)
             turns.bind_speaker_turn = turns.server_audio = turns.server_pcm = True
-            turns.gemini_language = lang.native_name
+            turns.gemini_language = lang.code
             turns.gemini_voice = voice
             turns.surface = surface
             turns.zone = (state.get("profile") or {}).get("time_zone")

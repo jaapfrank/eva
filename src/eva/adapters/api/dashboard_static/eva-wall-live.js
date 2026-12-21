@@ -51,6 +51,7 @@
     const pc=Object.assign(new EventTarget(),{close:dispose,connectionState:'connecting',addTrack(){},channel:dc});
     let socket, closed=false, active, rejectStart, stream, deadline;
     const queued=[];
+    const stats=pc.evaLiveStats={live_inputs:0,live_starts:0,live_finishes:0,live_resets:0};
     const controller=new AbortController();
     pc.signal=controller.signal;
     function dispose(){
@@ -73,12 +74,14 @@
     }
     function receive(m){
       if (m.type==='reset') {
+        stats.live_resets++;
         active=null;
         pc.resetLiveTurn?.();
         return;
       }
       if (m.type==='input'){
         if (!active){
+          stats.live_inputs++;
           active={id:m.id,caption:'',words:''};
           emit('turn.created',{turn:{role:'user',id:m.id}});
         }
@@ -101,6 +104,7 @@
       }
       if (m.type==='pcm') {
         if (!active.started) {
+          stats.live_starts++;
           active.started=true;
           emit('turn.created',{turn:{role:'assistant',id:answer}});
         }
@@ -114,7 +118,9 @@
         const previous=active;
         active=null;
         if (previous.started) pc.finishLiveAudio(answer,()=>{
-          if (!closed) emit('turn.done',{turn:{role:'assistant',id:answer,transcript:previous.caption}});
+          if (closed) return;
+          stats.live_finishes++;
+          emit('turn.done',{turn:{role:'assistant',id:answer,transcript:previous.caption}});
         });
       }
     }
