@@ -22,6 +22,10 @@ def notice_local_wake(request: Request) -> None:
         return
     if "EvaUnifiDisplay/" not in request.headers.get("user-agent", ""):
         return
+    engine = request.headers.get("x-eva-wall-voice")
+    if engine in ("gemini", "chatgpt") and engine != getattr(request.app.state, "wall_engine", None):
+        request.app.state.wall_engine = engine
+        print(f"Eva UniFi voice selector visible={engine}", flush=True)
     opening = request.headers.get("x-eva-wall-input")
     now = time.monotonic()
     if opening in ("direct", "separate") and now >= getattr(request.app.state, "next_input_report", 0):

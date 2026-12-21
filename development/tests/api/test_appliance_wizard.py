@@ -1093,6 +1093,19 @@ def test_realtime_voice_models_vault_keys_and_turn_streaming_fillers(tmp_path: P
     assert cfg_json["realtime_voice"]["has_gemini_key"] is True
     assert "AIzaSy_test_gemini_live_secret_key_999" not in json.dumps(cfg_json)
 
+    wall_url = "/internal/v1/appliance/wall-dashboard/snapshot"
+    wall = client.get(wall_url).json()["realtime_voice"]
+    assert (wall["model"], wall["voice"], wall["transport"]) == ("gemini-3.8-live", "Aoede", "gemini_ws")
+    assert wall["models"] == rt["models"]
+    poll = client.post("/internal/v1/appliance/living/proactive/poll", json={"since_ms": 1}).json()
+    assert (poll["live_model"], poll["live_voice"]) == (wall["model"], wall["voice"])
+    stale = client.post("/internal/v1/appliance/living/realtime/core/webrtc", json={
+        "for_live_call": True, "client_id": "display_test", "model": "gpt-realtime-2.1",
+        "offer_sdp": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
+    })
+    assert stale.status_code == 409 and "spraakmodel" in stale.text
+    assert "AIzaSy_test_gemini_live_secret_key_999" not in json.dumps(wall)
+
     # Switch back to gpt-realtime-2.1-mini and verify stage persistence across reload
     mini_res = client.post(
         "/internal/v1/appliance/living/realtime/config",
@@ -1104,6 +1117,9 @@ def test_realtime_voice_models_vault_keys_and_turn_streaming_fillers(tmp_path: P
     reloaded_st = client.get("/internal/v1/appliance/living/state").json()
     assert reloaded_st["realtime_voice"]["selected_model"] == "gpt-realtime-2.1-mini"
     assert reloaded_st["realtime_voice"]["selected_voice"] == "sol"
+
+    wall = client.get(wall_url).json()["realtime_voice"]
+    assert (wall["model"], wall["voice"], wall["transport"]) == ("gpt-realtime-2.1-mini", "sol", "webrtc")
 
     # 3. Streaming NDJSON turn returns speech clauses + final payload cleanly
     stream_res = client.post(

@@ -8,18 +8,18 @@ import time
 from uuid import uuid4
 
 from eva.adapters.connectors.appliance_gemini_live_ws import live_media
-from eva.operations.voice_core_session import media_instructions, microphone, voice_surface
+from eva.operations.voice_core_session import live_choice, media_instructions, microphone, voice_surface
 from eva.operations.voice_speaker_routing import bind_live_call_client, require_live_microphone
 
 MODEL = "gemini-3.8-live"
 VOICE = "Aoede"
 
 
-def settings(language: str, *, dialogue: str = "") -> dict:
+def settings(language: str, *, dialogue: str = "", voice: str = VOICE) -> dict:
     setup = {
         "model": "models/" + MODEL,
         "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
-            "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": VOICE}}}},
+            "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}},
         "systemInstruction": {"parts": [{"text": dialogue or media_instructions(True, language)}]},
     }
     if dialogue:
@@ -45,11 +45,11 @@ def _packets(content: dict):
                 yield base64.b64encode(data[offset:offset+3840]).decode("ascii")
 
 
-async def render(service, output, call, language: str) -> None:
+async def render(service, output, call, language: str, voice: str) -> None:
     """Read only the single script released by display_stream, outside public chat history."""
-    key = service._find_realtime_api_key("wall_trial")
+    key = service._find_realtime_api_key("gemini")
     output.check(service, call)
-    async with live_media(key, settings(language)) as socket:
+    async with live_media(key, settings(language, voice=voice)) as socket:
         async with asyncio.timeout(22):
             while not output.submitted.is_set():
                 output.check(service, call)
@@ -136,17 +136,23 @@ async def _send(upstream, client, check):
 async def wall_live(service, client, client_id: str, permitted):
     from eva.operations.appliance_realtime_voice import _snapshot_language, live_dialogue
     state = await asyncio.to_thread(service._load_state)
-    key = await asyncio.to_thread(service._find_realtime_api_key, "wall_trial")
+    choice = live_choice(state)
+    if choice["transport"] != "gemini_ws":
+        await client.send_json({"type": "selection_changed"})
+        return
+    voice = choice["voice"]
+    key = await asyncio.to_thread(service._find_realtime_api_key, "gemini")
     if not key:
         await client.send_json({"type": "unavailable"})
         return
-    surface = voice_surface(state, display=True, wall=True)
+    android = client.query_params.get("surface") == "android"
+    surface = voice_surface(state, display=android, wall=True)
     lang = _snapshot_language({"household": {"language": (state.get("profile") or {}).get("language") or "nl-NL"}})
     cue = live_dialogue(lang.native_name, surface)[1] + " Gebruik eva_core voor elke delegatie."
     start = time.monotonic()
     hub = service._realtime_hub
     sid = "rt_gem_" + uuid4().hex
-    async with live_media(key, settings(lang.native_name, dialogue=cue)) as upstream:
+    async with live_media(key, settings(lang.native_name, dialogue=cue, voice=voice)) as upstream:
         if not permitted():
             return
         lease = hub._register_media(sid, None, client_id, "input")
@@ -155,6 +161,7 @@ async def wall_live(service, client, client_id: str, permitted):
             call, turns = microphone(hub, lease)
             turns.bind_speaker_turn = turns.server_audio = turns.server_pcm = True
             turns.gemini_language = lang.native_name
+            turns.gemini_voice = voice
             turns.surface = surface
             turns.zone = (state.get("profile") or {}).get("time_zone")
             service._record_active_voice_client(client_id)
@@ -167,7 +174,7 @@ async def wall_live(service, client, client_id: str, permitted):
                     if not permitted():
                         raise RuntimeError("Pairing ended")
                     checked = time.monotonic()
-            await client.send_json({"type": "ready", **lease, "backend": "gemini_live",
+            await client.send_json({"type": "ready", "voice": voice, "model": MODEL, **lease, "backend": "gemini_live",
                                     "protocol": "gemini_live", "direct_dialogue": True,
                                     "display_audio": True, "display_pcm": True})
             print(f"Eva wall Gemini ready ms={round((time.monotonic()-start)*1000)}", flush=True)

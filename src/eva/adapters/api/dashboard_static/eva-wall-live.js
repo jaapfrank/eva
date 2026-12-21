@@ -2,44 +2,60 @@
 // transport is ready. This transport never creates an RTP sender.
 (function(){
   const $=id=>document.getElementById(id);
-  window.evaWallStartTrial = start=>{
-    for (const id of ['wall-start-live','wall-start-chat']) {
-      const button=$(id);
-      if (button) button.onclick=()=>{ if (window.evaNativeMic) start(id==='wall-start-live'); };
+  const title=spec=>spec.transport==='gemini_ws' ? 'Gemini Live' :
+    spec.model_id.endsWith('-mini') ? 'ChatGPT Realtime Mini' : 'ChatGPT Realtime';
+  window.evaVoiceChoice=rt=>({
+    model:rt?.selected_model || rt?.model || 'gpt-realtime-2.1',
+    voice:rt?.selected_voice || rt?.voice || '',
+    gemini:rt?.transport==='gemini_ws' || (!rt?.transport && (rt?.selected_model || rt?.model || '').startsWith('gemini'))
+  });
+  let shown='';
+  window.evaWallVoiceSettings=(snapshot,active,force=false)=>{
+    const rt=snapshot?.realtime_voice;
+    if (!rt) return;
+    const configured=window.evaVoiceChoice(rt);
+    const current=active?.choice || configured;
+    const badge=$('wall-engine');
+    if (badge) {
+      badge.textContent=(current.gemini?'Gemini':current.model.endsWith('-mini')?'ChatGPT Mini':'ChatGPT')+' ▾';
+      badge.title='Spraakmodel · '+current.voice;
+      badge.dataset.engine=current.gemini?'gemini':'chatgpt';
     }
+    const key=configured.model+'/'+configured.voice;
+    if (!force && key===shown) return;
+    shown=key;
+    const model=$('wall-model-sel'), voice=$('wall-voice-sel'), msg=$('wall-voice-msg');
+    if (!model || !voice) return;
+    const options=rt.models || [];
+    model.replaceChildren(...options.map(spec=>new Option(title(spec),spec.model_id,false,spec.model_id===configured.model)));
+    const fill=()=>{
+      const spec=options.find(x=>x.model_id===model.value);
+      const selected=spec && spec.model_id!==configured.model ? spec.default_voice : configured.voice;
+      voice.replaceChildren(...(spec?.voices || rt.voices || []).map(v=>new Option(v,v,false,v===selected)));
+    };
+    fill();
+    model.onchange=()=>{fill();msg.textContent='Tik op Bewaar om dit op alle schermen te gebruiken.';};
+    if ($('wall-lang-sel') && snapshot.language) $('wall-lang-sel').value=snapshot.language;
+    msg.textContent=active?'De keuze geldt vanaf het volgende gesprek.':'';
   };
-  window.evaWallVoiceSettings = snapshot=>{
-    const rv = (snapshot && snapshot.realtime_voice) || {};
-    const trial=$('wall-live-trial');
-    if (trial) trial.hidden=!(window.evaNativeMic && window.evaWallLiveTransport && location.protocol==='https:');
-    const vSel = $('wall-voice-sel');
-    if (vSel) {
-      const voiceHints = {
-        juniper: 'juniper · Warm & natuurlijk',
-        sol: 'sol · Helder & energiek',
-        vale: 'vale · Rustig & zacht',
-        breeze: 'breeze · Licht & vriendelijk',
-        cove: 'cove · Diep & kalm',
-        spruce: 'spruce · Helder & zakelijk',
-        ember: 'ember · Warm & expressief',
-        maple: 'maple · Zacht & vrolijk',
-        arbor: 'arbor · Rustig & laag'
-      };
-      const voices = Array.isArray(rv.voices) && rv.voices.length
-        ? rv.voices
-        : ['juniper', 'sol', 'vale', 'breeze', 'cove', 'spruce', 'ember', 'maple', 'arbor'];
-      const curVoice = rv.voice || 'juniper';
-      vSel.replaceChildren(...voices.map(v=>new Option(voiceHints[v] || v,v,false,v===curVoice)));
-    }
-    if ($('wall-voice-msg')) $('wall-voice-msg').textContent = '';
+  window.evaVoiceHeaders=()=>{
+    const badge=$('wall-engine');
+    return badge?.offsetWidth && badge.dataset.engine ? {'X-Eva-Wall-Voice':badge.dataset.engine}:{};
   };
-  window.evaWallLiveTransport = function(ctx, client, onError) {
+  window.evaLivePeer=(ctx,client,onError,android=false)=>{
+    if (!window.isSecureContext) throw Error('Open Eva via HTTPS om te praten.');
+    return window.evaWallLiveTransport(ctx,client,onError,android);
+  };
+  window.evaWallLiveTransport = function(ctx, client, onError, android=false) {
     const dc=Object.assign(new EventTarget(),{readyState:'connecting',send(){},close:dispose});
     const pc=Object.assign(new EventTarget(),{close:dispose,connectionState:'connecting',addTrack(){},channel:dc});
-    let socket, closed=false, active, rejectStart, stream;
+    let socket, closed=false, active, rejectStart, stream, deadline;
+    const queued=[];
+    const controller=new AbortController();
+    pc.signal=controller.signal;
     function dispose(){
       if (closed) return;
-      closed=true;
+      closed=true; clearTimeout(deadline); queued.length=0; controller.abort();
       dc.readyState=pc.connectionState='closed';
       dc.dispatchEvent(new Event('close'));
       pc.dispatchEvent(new Event('connectionstatechange'));
@@ -105,15 +121,18 @@
     pc.connect=signal=>new Promise((resolve,reject)=>{
       rejectStart=reject;
       signal.addEventListener('abort',dispose,{once:true});
-      socket=new WebSocket('wss://'+location.host+'/internal/v1/appliance/living/realtime/wall-live?client_id='+encodeURIComponent(client));
+      const scheme=location.protocol==='http:'?'ws:':'wss:';
+      deadline=setTimeout(()=>fail('Gemini Live reageert niet op tijd.'),10000);
+      socket=new WebSocket(scheme+'//'+location.host+'/internal/v1/appliance/living/realtime/wall-live?client_id='+encodeURIComponent(client)+(android?'&surface=android':''));
       socket.onclose=()=>fail();
       socket.onmessage=({data})=>{
         if (closed) return;
         try {
           const m=JSON.parse(data);
-          if (m.type==='unavailable') return fail('De Gemini-proefsleutel ontbreekt in de kluis.');
+          if (m.type==='selection_changed') return fail('Het spraakmodel is gewijzigd. Open een nieuw gesprek.');
+          if (m.type==='unavailable') return fail('De Gemini-sleutel is niet actief in de kluis.');
           if (m.type==='ready' && dc.readyState==='connecting') {
-            rejectStart=null;
+            clearTimeout(deadline); rejectStart=null;
             resolve({ok:true,data:m});
           } else receive(m);
         } catch (_) {fail('De audiostroom van Gemini is onderbroken.');}
@@ -123,13 +142,20 @@
       if (closed) return;
       pc.connectionState='connected';
       dc.readyState='open';
-      stream=ctx.createMediaStreamDestination().stream;
+      const destination=ctx.createMediaStreamDestination();
+      pc.liveOutput=destination;
+      stream=destination.stream;
       pc.ontrack({streams:[stream],track:stream.getAudioTracks()[0]});
       dc.onopen();
       emit('session.started');
+      for (const frame of queued.splice(0)) pc.feed(frame);
     };
     pc.feed=frame=>{
       if (closed) return;
+      if (dc.readyState==='connecting') {
+        if (queued.length>=500) return fail();
+        queued.push(frame.slice()); return;
+      }
       if (socket.readyState!==1 || socket.bufferedAmount>128000) return fail();
       socket.send(frame);
     };

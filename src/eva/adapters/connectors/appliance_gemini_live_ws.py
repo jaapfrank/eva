@@ -26,14 +26,3 @@ async def live_media(key: str, setup: dict):
         if "setupComplete" not in json.loads(await asyncio.wait_for(socket.recv(), 6)):
             raise ValueError("Live setup rejected")
         yield socket
-
-
-async def connect_gemini_live_websocket(uri: str, *, open_timeout: float = 10.0):
-    """Compatibility for the separate immersive stage. Keep credentials out of URLs."""
-    from urllib.parse import parse_qs, urlsplit
-    address, _, query = uri.partition("?")
-    if address not in (_URL, _URL.replace(".v1beta.", ".v1alpha.")):
-        raise ValueError("Unexpected endpoint")
-    key = parse_qs(urlsplit(uri).query)["key"][0]
-    return await _Direct(address, additional_headers={"x-goog-api-key": key},
-                         max_size=4194304, open_timeout=open_timeout)

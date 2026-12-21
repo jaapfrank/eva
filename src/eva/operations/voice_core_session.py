@@ -10,15 +10,28 @@ from collections.abc import Mapping
 from typing import Any
 
 
+def live_choice(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve the same persisted model and voice for every live microphone."""
+    from eva.operations.appliance_realtime_voice import REALTIME_MODEL_CATALOG, VALID_REALTIME_MODELS
+
+    config = state.get("realtime_voice")
+    current = config if isinstance(config, Mapping) else {}
+    spec = VALID_REALTIME_MODELS.get(str(current.get("model"))) or REALTIME_MODEL_CATALOG[0]
+    voice = current.get("voice")
+    if voice not in spec["voices"]:
+        voice = spec["default_voice"]
+    return {"model": spec["model_id"], "voice": voice, "voices": list(spec["voices"]),
+            "transport": spec["transport"], "models": list(REALTIME_MODEL_CATALOG)}
+
+
 def audio_key(service, kind: str) -> str | None:
-    """A dedicated trial key never opts either global audio provider into paid use."""
-    if kind == "wall_trial":
-        slot = "wall_gemini_trial"
-    else:
-        raw_rt = service._load_state().get("realtime_voice")
-        if not isinstance(raw_rt, Mapping) or raw_rt.get("allow_paid_audio_api") is not True:
-            return None
-        slot = "openai_realtime" if kind == "openai" else "gemini_live"
+    """Only explicit audio opt-in can release a configured provider key."""
+    raw_rt = service._load_state().get("realtime_voice")
+    if not isinstance(raw_rt, Mapping) or raw_rt.get("allow_paid_audio_api") is not True:
+        return None
+    if kind not in {"openai", "gemini"}:
+        return None
+    slot = "openai_realtime" if kind == "openai" else "gemini_live"
     hub = service._integration_hub()
     if slot in hub.vault.list_metadata():
         try:
@@ -56,6 +69,7 @@ class CoreTurns:
         self.server_audio = False
         self.server_pcm = False
         self.gemini_language: str | None = None
+        self.gemini_voice: str | None = None
         self.surface = ""
         self.last_clip: tuple[bytes, float, tuple[str, ...]] | None = None
         self.reader: Any = None
@@ -233,6 +247,10 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
     reader_prefix = "tail_" if payload.get("tail") is True else "read_"
     if payload.get("core_voice") == 1 and payload.get("for_live_call") and not live:
         raise ApplianceSetupError("Deze microfoonverbinding is niet actief.", status_code=409)
+    state = service._load_state()
+    choice = live_choice(state)
+    if live and choice["transport"] != "webrtc":
+        raise ApplianceSetupError("Het spraakmodel is gewijzigd. Open een nieuw gesprek.", status_code=409)
     dialogue = live and payload.get("direct_dialogue") is True and payload.get("core_voice") == 1
     local = False
     if live and not dialogue and payload.get("local_preview") is True:
@@ -241,12 +259,13 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
     if live:
         service._record_active_voice_client(payload.get("client_id"))
     offer_sdp = str(payload.get("offer_sdp") or "")
-    state = service._load_state()
     rt_cfg = state.get("realtime_voice") if isinstance(state.get("realtime_voice"), Mapping) else {}
     req_model = str(payload.get("model") or rt_cfg.get("model") or "gpt-realtime-2.1")
     if req_model not in {"gpt-realtime-2.1", "gpt-realtime-2.1-mini"}:
         req_model = "gpt-realtime-2.1"
     req_voice = str(payload.get("voice") or rt_cfg.get("voice") or "marin")
+    if live and rt_cfg:
+        req_model, req_voice = choice["model"], choice["voice"]
     snap = voice_session_snapshot(service, state, None)
     display = False
     surface = ""

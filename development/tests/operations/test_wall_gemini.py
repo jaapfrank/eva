@@ -89,6 +89,10 @@ def test_trial_key_never_enables_global_api_access():
     service._load_state.return_value = {"realtime_voice": {"allow_paid_audio_api": False}}
     assert audio_key(service, "openai") is None
     assert audio_key(service, "gemini") is None
-    assert audio_key(service, "wall_trial") == "fixture"
+    assert audio_key(service, "wall_trial") is None
+    vault.use_secret_for_approved_device.assert_not_called()
+    service._load_state.return_value["realtime_voice"]["allow_paid_audio_api"] = True
+    assert audio_key(service, "wall_trial") is None
+    assert audio_key(service, "gemini") == "fixture"
     assert vault.use_secret_for_approved_device.call_count == 1
-    assert vault.use_secret_for_approved_device.call_args.kwargs["device_id"] == "wall_gemini_trial"
+    assert vault.use_secret_for_approved_device.call_args.kwargs["device_id"] == "gemini_live"

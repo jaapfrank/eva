@@ -679,6 +679,7 @@
         const session = opts.session();
         if (session) {
           session.postWakeCap?.push(frame, rms, tailFloor);
+          if (!session.postWakeCap && session.sharedWake) session.pc?.feed?.(frame);
           session.speakerMon?.feed?.(frame, rms, tailFloor);
           return true;
         }
@@ -794,6 +795,11 @@
           decode(direct.clientId, direct.signal);
       },
       abort,
+      toLive(feed) {
+        if (stopped || overflow || finishing) throw Error('Opening unavailable');
+        for (const frame of opening.concat(chunks)) feed(frame);
+        abort();
+      },
       async forward(sender, mic, ctx, signal) {
         if (finishing || stopped || signal.aborted) throw new Error('cancelled');
         finishing = true;
@@ -960,6 +966,17 @@
 
   // A loud sound is not a conversation turn. Only submit the wall's local sample
   // on speech evidence from Realtime. Never forward transcript content to the verifier.
+  window.evaNoteSpokenTurn = function (sess) {
+    const id = sess?.sessionId;
+    const input = sess?.dc?.evaDirect && sess.voiceInputId;
+    if (sess) Object.assign(sess, {voiceSampleSent:false, voiceHasWords:false, voiceFragment:''});
+    sess?.speakerMon?.finishTurn?.();
+    fetch('/internal/v1/appliance/living/memory-sync', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(id ? {'X-Eva-End-Speaker-Turn':id} : {}),
+        ...(input ? {'X-Eva-End-Speaker-Input':input} : {}) }, body: '{}'
+    }).catch(() => {});
+  };
+
   window.evaWallSpeakerEvent = function (sess, ev) {
     const mon = sess.speakerMon;
     if (!mon) return;
@@ -1410,6 +1427,7 @@
   // microphone's MediaStreamDestination is deliberately not connected here.
   // A wall answer uses the same device clock, limiter and speaker as direct
   // dialogue. Keep decoded samples out of the microphone's WebRTC sender.
+  window.evaBrowserPcm = output => wallPcm(output.context,output,()=>{});
   function wallPcm(ctx,level,release) {
     const active=new Set();
     let next=0, stopped=false, sealed=false, finish;
@@ -2277,6 +2295,8 @@
     }
     pc.ontrack=ev=>{
       if (signal.aborted || remote || ev.track.kind!=='audio') return;
+      // Browser PCM is already gated before scheduling. This stream contains no raw remote track.
+      if (pc.liveOutput && !window.evaNativeMic) { attach(ev); return; }
       remote=ev;
       // Attach once, with the input already silent. The host ontrack
       // callback unmutes its element, so gate the sink AFTER that callback.
@@ -2290,7 +2310,8 @@
     };
     signal.addEventListener('abort',()=>gate(false),{once:true});
     gate.readFile=audio=>speaker?.read(audio);
-    gate.readPcm=()=>speaker?.pcm?.();
+    gate.readPcm=()=>speaker?.pcm?.() || (!window.evaNativeMic && pc.liveOutput
+      ? window.evaBrowserPcm(pc.liveOutput) : null);
     gate.reader=output=>{
       gate(false);
       attach({streams:[output.stream],track:output.stream.getAudioTracks()[0]});
@@ -2327,7 +2348,7 @@
     const direct = dc.evaDirect = data.media==='input' && ['codex_v3','gemini_live'].includes(data.protocol) && data.direct_dialogue===true;
     if (!data.session_id || (!passive && (data.media !== 'input' || !data.turn_token))) throw Error('Core voice unavailable');
     const shared = window.prepareEvaSpeechAudio?.();
-    const nativeDialogue=direct && window.EvaDisplayNative;
+    const nativeDialogue=direct && (window.EvaDisplayNative || data.protocol==='gemini_live');
     const offload=nativeDialogue && data.display_audio===true;
     const pcmAudio=offload && data.display_pcm===true;
     const streamAudio=pcmAudio || offload && window.MediaSource?.isTypeSupported?.('audio/mpeg') &&

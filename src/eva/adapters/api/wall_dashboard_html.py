@@ -730,6 +730,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         <span class="eva-status-line" id="eva-voice-status">Zeg "Hé Eva" of tik op de microfoon</span>
         <input type="text" class="eva-quick-input" id="eva-quick-input" placeholder="Vraag Eva iets of pas het scherm aan… (Enter)" />
       </div>
+      <button type="button" class="dock-chip-btn" id="wall-engine" aria-label="Spraakmodel kiezen">Spraak ▾</button>
       <button type="button" class="dock-chip-btn" id="wake-toggle-btn">👂 Hé Eva</button><span class="dock-chip-btn" id="eva-speaker-pill" hidden style="pointer-events:none;"></span>
     </div>
 
@@ -773,8 +774,21 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       <button type="button" class="btn btn-sm" id="drawer-close">Sluiten ✕</button>
     </div>
     <p style="margin:0;font-size:0.84rem;color:var(--muted);">
-      Alle wijzigingen worden direct opgeslagen. Je kunt dit ook met spraak via Eva doen (bijv. <em>"Eva, schakel naar Skylight Licht"</em>).
+      Kies een model en stem en tik op Bewaar. De keuze geldt voor alle nieuwe gesprekken.
     </p>
+
+    <div class="drawer-section" id="wall-voice-section">
+      <h3>🎙️ Eva-stem &amp; Taal</h3>
+      <label for="wall-model-sel">Spraakmodel op alle schermen</label>
+      <select class="input" id="wall-model-sel"></select>
+      <div class="inline-form">
+        <select class="input" id="wall-lang-sel" style="max-width:140px;"><option value="nl-NL">🇳🇱 NL</option><option value="en-US">🇺🇸 EN</option><option value="de-DE">🇩🇪 DE</option><option value="fr-FR">🇫🇷 FR</option><option value="es-ES">🇪🇸 ES</option></select>
+        <select class="input" id="wall-voice-sel" style="flex:1;"></select>
+        <button type="button" class="btn btn-sm" id="wall-voice-test-btn">🎙️ Bewaar en praat</button>
+        <button type="button" class="btn btn-sm" id="wall-voice-save-btn">💾 Bewaar</button>
+      </div>
+      <div id="wall-voice-msg" style="font-size:0.8rem;color:var(--muted);"></div>
+    </div>
 
     <div class="drawer-section">
       <h3>Titel, Thema &amp; Indeling</h3>
@@ -791,25 +805,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       <div class="inline-form"><input type="text" class="input" id="new-member-name" placeholder="Naam (bijv. Gezin)" /><input type="color" id="new-member-color" value="#38BDF8" style="width:44px;height:40px;border:none;border-radius:10px;background:transparent;cursor:pointer;" /><button type="button" class="btn btn-primary btn-sm" id="add-member-btn">+</button></div>
     </div>
     <div class="drawer-section" id="native-apk-section" style="display:none;"><h3>UniFi Connect Display APK</h3><div id="native-apk-meta" style="font-size:0.82rem;color:var(--muted);"></div><button type="button" class="btn" id="native-open-setup">🖥️ Eva-server &amp; Netwerk kiezen</button></div>
-
-    <div class="drawer-section" id="wall-voice-section">
-      <h3>🎙️ Eva-stem &amp; Taal</h3>
-      <div id="wall-live-trial" hidden>
-        <p>Start één gesprek met Eva. Na afloop werkt “Hé Eva” weer met ChatGPT.</p>
-        <div class="inline-form">
-          <button type="button" class="btn btn-sm" id="wall-start-chat">ChatGPT Realtime</button>
-          <button type="button" class="btn btn-sm" id="wall-start-live">Gemini Live · eigen proef</button>
-        </div>
-        <p>Alleen voor de volwassen ontwikkelaar. Bij Gemini gaat dit gesprek naar Google.</p>
-      </div>
-      <div class="inline-form">
-        <select class="input" id="wall-lang-sel" style="max-width:140px;"><option value="nl-NL">🇳🇱 NL</option><option value="en-US">🇺🇸 EN</option><option value="de-DE">🇩🇪 DE</option><option value="fr-FR">🇫🇷 FR</option><option value="es-ES">🇪🇸 ES</option></select>
-        <select class="input" id="wall-voice-sel" style="flex:1;"></select>
-        <button type="button" class="btn btn-sm" id="wall-voice-test-btn">🔊 Test stem</button>
-        <button type="button" class="btn btn-sm" id="wall-voice-save-btn">💾 Bewaar</button>
-      </div>
-      <div id="wall-voice-msg" style="font-size:0.8rem;color:var(--muted);"></div>
-    </div>
 
     <div class="drawer-section" id="wall-system-section">
       <h3>Systeem &amp; Services</h3>
@@ -1081,7 +1076,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (activeBoardQuery) query.set('bord', activeBoardQuery);
       if (from) query.set('from', from);
       const snapQs = query.toString() ? '?' + query : '';
-      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { credentials: 'same-origin', headers: window.evaNativeMic?.wakeHeaders() || wakeNodes?.wakeHeaders?.() });
+      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { credentials: 'same-origin', headers: {...(window.evaNativeMic?.wakeHeaders() || wakeNodes?.wakeHeaders?.()),...window.evaVoiceHeaders?.()} });
       if (res.status === 401) {
         location.replace('/pair?kiosk=1');
         return;
@@ -1118,6 +1113,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       window.evaWallPrivate = !!data.guest_mode; if (window.evaWallPrivate) window.evaCloseDocument?.();
       window.evaWallViews?.observe(activeBoardQuery || data.active_board || 'gezin', data.guest_mode, revision);
       snapshot = data;
+      window.evaWallVoiceSettings?.(snapshot,wallLiveSession);
       renderAll();
       renderLiveWorkPanel(); if (typeof renderCalmProactiveCards === 'function') renderCalmProactiveCards();
     } catch (_err) {
@@ -1547,7 +1543,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     $('cfg-title').value = draftConfig.title || 'Gezinsbord';
     $('cfg-default-kiosk').checked = !!draftConfig.wall_as_default_kiosk;
     $('cfg-screensaver').value = String(draftConfig.screensaver_after_minutes || 0);
-    window.evaWallVoiceSettings?.(snapshot);
+    window.evaWallVoiceSettings?.(snapshot,wallLiveSession,true);
     renderDrawerDynamic();
 
     if (window.EvaDisplayNative && typeof window.EvaDisplayNative.openSetup === 'function') {
@@ -1836,14 +1832,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
 
   function noteWallSpokenTurnActivity() {
-    const id = wallLiveSession?.sessionId;
-    const input = wallLiveSession?.dc?.evaDirect && wallLiveSession.voiceInputId;
-    if (wallLiveSession) Object.assign(wallLiveSession, {voiceSampleSent:false, voiceHasWords:false, voiceFragment:''});
-    wallLiveSession?.speakerMon?.finishTurn?.();
-    fetch('/internal/v1/appliance/living/memory-sync', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', ...(id ? {'X-Eva-End-Speaker-Turn':id} : {}),
-        ...(input ? {'X-Eva-End-Speaker-Input':input} : {}) }, body: '{}'
-    }).catch(() => {});
+    window.evaNoteSpokenTurn(wallLiveSession);
   }
 
   function touchWallLiveActivity() {
@@ -1856,6 +1845,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const sess = wallLiveSession;
     window.evaNativeMic?.finish(); window.evaCancelClosure?.(sess); wallLiveSession = null;
     evaSpeaking = false;
+    window.evaWallVoiceSettings?.(snapshot,null);
     $('eva-orb-btn').classList.remove('active');
     if (sess) {
       const health = sess.health?.finish(opts?.reason || (opts?.useKeepalive ? 'page' : 'manual'));
@@ -1890,14 +1880,20 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   }
 
-  async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '', wakeTail = null, gemini = false } = {}) {
+  async function startWallLiveCall({ wokenByVoice = false, initialPrompt = '', wakeTail = null } = {}) {
     if (typeof isEmbeddedWall !== 'undefined' && isEmbeddedWall) { if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.requestToggle(); return; }
     if (wallLiveOpening || (typeof wallSuspended !== 'undefined' && wallSuspended)) return;
     if (wallLiveSession) { stopWallLiveCall(); return; }
     if (!window.evaNativeMic && (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)) {
       showEvaReply('Microfoon is alleen beschikbaar via HTTPS (:8766) of de UniFi Display APK.'); return;
     }
-    if (typeof RTCPeerConnection !== 'function') {
+    if (typeof snapshot!=='undefined' && (!snapshot?.realtime_voice || !window.evaVoiceChoice)) {
+      wakeTail?.abort();
+      showEvaReply('De spraakinstelling wordt nog geladen.'); return;
+    }
+    const choice=window.evaVoiceChoice?.(snapshot.realtime_voice) || {};
+    const gemini=choice.gemini;
+    if (!gemini && typeof RTCPeerConnection !== 'function') {
       showEvaReply('WebRTC wordt niet ondersteund op deze browser.'); return;
     }
     touchActivity();
@@ -1954,9 +1950,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     let pc, dc;
     try {
       if (gemini) {
-        pc=window.evaWallLiveTransport(nativeInput.ctx,wallClientId,message=>{
+        pc=window.evaLivePeer(nativeInput?.ctx || wakeCtx || window.prepareEvaSpeechAudio(),wallClientId,message=>{
           if (wallLiveSession?.pc===pc) stopWallLiveCall(message,{reason:'channel'});
-        });
+        },Boolean(nativeInput));
       } else pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
       dc = gemini ? pc.channel : pc.createDataChannel('oai-events');
       window.prepareEvaSpeechAudio?.();
@@ -1968,7 +1964,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       return;
     }
     const sess = {
-      pc, dc, stream, sessionId: null, protocol: 'codex_v3', connected: false, ready: false,
+      pc, dc, stream, choice, sessionId: null, protocol: 'codex_v3', connected: false, ready: false,
       inFlightAssistantTurn: false, userSpeaking: false, awaitingAssistantReply: false,
       hasAssistantSpoken: false, hadDelegation: false, delegationRunning: false,
       delegationPoller: null, initialSent: false, providerStarted: false, claimedToolCalls: new Set(),
@@ -1978,10 +1974,10 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     };
     if (window.createEvaLiveSpeakerMonitor) {
       sess.speakerMon = window.createEvaLiveSpeakerMonitor(sharedWake ? wakeStream : stream, {
-        sharedFrames: displayCall && sharedWake || !!nativeInput, wallMonitor: true, onPreviewReady: () => sess.pc?.evaPreviewReady?.(),
+        sharedFrames: (displayCall || gemini) && sharedWake || !!nativeInput, wallMonitor: true, onPreviewReady: () => sess.pc?.evaPreviewReady?.(),
         bufferingOpening: () => Boolean(sess.postWakeCap && !sess.sawUserTurn && !sess.userSpeaking),
-        hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap),
-        onPcm16Chunk: (frame, rms) => sess.postWakeCap?.push(frame, rms),
+        hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap || pc.feed),
+        onPcm16Chunk: (frame, rms) => sess.postWakeCap ? sess.postWakeCap.push(frame, rms) : pc.feed?.(frame),
         ctx: sharedWake ? wakeCtx : nativeInput?.ctx, clientId: wallClientId, cloneTrack: !sharedWake && !nativeInput, isPaused: () => wallLiveSession !== sess || (evaSpeaking && !(displayCall && sess.userSpeaking)) || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
         speakerTurn: () => dc.evaDirect && sess.sessionId && sess.voiceInputId ? sess.sessionId+':'+sess.voiceInputId : undefined, onChecking() { this.onMatch({status:'checking'}); },
         onUnverified() { this.onMatch({status:'unverified'}); },
@@ -2012,9 +2008,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
     sess.health = window.evaWatchWallCall?.(sess);
     wallLiveSession = sess;
-    if (displayCall && sess.postWakeCap) {
+    if ((displayCall || gemini) && sess.postWakeCap) {
       sess.postWakeCap.prepare(wallClientId, sess.connectAbort.signal, Boolean(sess.postWakeCap.prefix),
-        {tap: !wokenByVoice && !initialPrompt, monitor: sess.speakerMon});
+        {tap: gemini || !wokenByVoice && !initialPrompt, monitor: sess.speakerMon});
     }
     if (typeof voiceBridge !== 'undefined' && voiceBridge) voiceBridge.pushState();
     touchWallLiveActivity();
@@ -2074,6 +2070,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?', {reason:'opening_timeout'});
         }, displayCall ? 45000 : 15500);
         try {
+          if (gemini) {
+            sess.postWakeCap.toLive(pc.feed);
+            sess.ready=true;
+            if (sess.initialPrompt) dc.evaInitial?.(sess.initialPrompt);
+            return;
+          }
           if (sess.audioOpening) {
             const mic = stream.getAudioTracks()[0];
             const sent = await sess.postWakeCap.forward(sess.sender, mic,
@@ -2368,12 +2370,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (wallLiveSession === sess) stopWallLiveCall('Verbinden met Eva duurde te lang. Tik op 🎙️ om opnieuw te proberen.', {reason:'dial'});
     }, 10500);
     try {
-      const rtCfg = (snapshot && snapshot.realtime_voice) || {};
       const neg = gemini ? await pc.connect(sess.connectAbort.signal) : window.evaNegotiateWebrtcOffer
         ? await window.evaNegotiateWebrtcOffer(pc, {
             endpoint: '/internal/v1/appliance/living/realtime/core/webrtc',
             clientId: wallClientId, forLiveCall: true, bindSpeakerTurn: true, localPreview: displayCall && location.protocol==='https:',
-            model: rtCfg.selected_model || rtCfg.model || '', voice: rtCfg.selected_voice || rtCfg.voice || '',
+            model: choice.model, voice: choice.voice,
             signal: sess.connectAbort.signal, srflxDelayMs: 0, hostDelayMs: 180, maxWaitMs: 350
           })
         : await (async () => {
@@ -2810,7 +2811,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     const msg = $('wall-voice-msg');
     if (!sel) return null;
     const voice = sel.value || 'juniper';
-    const model = (snapshot && snapshot.realtime_voice && snapshot.realtime_voice.model) || 'gpt-realtime-2.1';
+    const model = $('wall-model-sel').value;
     try {
       const res = await fetch('/internal/v1/appliance/living/realtime/config', {
         method: 'POST',
@@ -2824,9 +2825,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         return null;
       }
       if (snapshot) {
-        snapshot.realtime_voice = Object.assign({}, snapshot.realtime_voice || {}, { model, voice });
+        lastApplied=++snapshotRequest;
+        snapshot.realtime_voice=d.realtime_voice;
+        window.evaWallVoiceSettings?.(snapshot,wallLiveSession,true);
       }
-      if (msg) msg.textContent = `✓ Stem opgeslagen: ${voice}`;
+      if (msg) msg.textContent = d.realtime_voice.ready ? 'Opgeslagen voor het volgende gesprek op alle schermen.' : 'Opgeslagen. Controleer de aanmelding of sleutel op je laptop.';
       return voice;
     } catch (_e) {
       if (msg) msg.textContent = 'Verbinding mislukt bij opslaan van stem.';
@@ -2869,28 +2872,20 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (d.resumed_goal_nl) sendEvaTextTurn(`[Systeembevestiging: '${pend.title || pend.service_id}' is zojuist gekoppeld in de Kluis.] Rond nu direct het wachtende doel af: ${d.resumed_goal_nl}`);
     } finally { btn.disabled = false; }
   };
-  window.evaWallStartTrial?.(gemini=>{
-    if (wallLiveOpening || wallLiveSession) {
-      $('wall-voice-msg').textContent='Sluit eerst het actieve gesprek.'; return;
-    }
-    $('drawer-backdrop').classList.remove('open');
-    startWallLiveCall({gemini});
-  });
+  $('wall-engine').onclick=()=>{openDrawer();$('wall-voice-section').scrollIntoView({block:'nearest'});};
   $('wall-voice-test-btn').onclick = async () => {
     const btn = $('wall-voice-test-btn');
     if (btn) { btn.disabled = true; btn.textContent = '⏳ Verbinden…'; }
     try {
-      const voice = await saveWallVoiceSelection();
-      if (!voice) return;
-      if (wallLiveSession) stopWallLiveCall();
-      const activeLang = ((snapshot && snapshot.language) || 'nl-NL').toLowerCase();
-      const sample = activeLang.startsWith('nl')
-        ? `Spreek alleen deze ene proefzin warm uit in het Nederlands: Hoi! Dit is de stem ${voice}. Vind je deze fijn klinken?`
-        : `Speak only this one sample sentence aloud: Hi! This is the ${voice} voice. Do you like how this sounds?`;
+      if (wallLiveSession || wallLiveOpening) {
+        $('wall-voice-msg').textContent='Sluit eerst het lopende gesprek.';
+        return;
+      }
+      if (!await saveWallVoiceSelection() || wallLiveSession || wallLiveOpening) return;
       $('drawer-backdrop').classList.remove('open');
-      await startWallLiveCall({ wokenByVoice: false, initialPrompt: sample });
+      await startWallLiveCall();
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '🔊 Test stem'; }
+      if (btn) { btn.disabled = false; btn.textContent = '🎙️ Bewaar en praat'; }
     }
   };
 

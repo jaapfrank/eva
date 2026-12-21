@@ -49,7 +49,7 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
     },
     navigator: { mediaDevices: { getUserMedia: () => { microphoneRequests++; return microphone(); } } },
     wallLiveSession: null, wallLiveOpening: false, wallLiveIdleTimer: null, currentSpeechAudio: null,
-    wallClientId: 'fixture', evaSpeaking: false, snapshot: { language: 'nl-NL' },
+    wallClientId: 'fixture', evaSpeaking: false, snapshot: { language: 'nl-NL', realtime_voice:{model:'gpt-realtime-2.1',voice:'juniper'} },
     touchActivity() {}, touchWallLiveActivity() {sandbox.wallLiveLastActivityMs=now;},
     Date:{now:()=>now}, WALL_LIVE_INITIAL_LISTEN_MS:20000, wallLiveLastActivityMs:now,
     noteWallSpokenTurnActivity() {}, showEvaReply() {}, stopWakeWordSentinel() {},
@@ -70,6 +70,8 @@ async function fixture({ codex = true, status = 200, result = {}, launch = true,
     },
   });
   const window={};
+  vm.runInContext(fs.readFileSync(path.resolve(__dirname,
+    '../../../src/eva/adapters/api/dashboard_static/eva-wall-live.js'), 'utf8'),sandbox);
   vm.runInNewContext(script,{window,fetch:()=>assert.fail('an extra request was made')});
   for (const name of ['evaWallSpeakerEvent','evaStaleReply','evaConversationPause','evaFinishExchange','evaFollowupMs','evaCancelClosure'])
     sandbox.window[name]=window[name];

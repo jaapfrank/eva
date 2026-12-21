@@ -2957,16 +2957,20 @@ def create_appliance_wizard_app(
         )
 
     @app.websocket("/internal/v1/appliance/living/realtime/wall-live")
-    async def ws_wall_trial(websocket: WebSocket) -> None:
+    async def ws_live_voice(websocket: WebSocket) -> None:
         from eva.operations.wall_gemini import wall_live
         cookie = websocket.cookies.get(_SESSION_COOKIE)
         host = websocket.headers.get("host")
         client_id = websocket.query_params.get("client_id", "")
         def permitted():
             return service.is_paired_session(cookie)
-        if (not host or websocket.url.scheme != "wss" or websocket.headers.get("origin") != f"https://{host}"
+        local = (websocket.url.scheme == "ws" and websocket.client is not None
+                 and websocket.client.host in ("127.0.0.1", "::1")
+                 and websocket.url.hostname in ("localhost", "127.0.0.1", "::1"))
+        origin = f"http://{host}" if local else f"https://{host}"
+        if (not host or (not local and websocket.url.scheme != "wss") or websocket.headers.get("origin") != origin
                 or not service.client_permitted(websocket.client.host if websocket.client else None)
-                or not permitted() or not re.fullmatch(r"display_[a-zA-Z0-9_-]{1,56}", client_id)):
+                or not permitted() or not re.fullmatch(r"(?:display|pocket)_[a-zA-Z0-9_-]{1,56}", client_id)):
             await websocket.close(code=1008)
             return
         await websocket.accept()
@@ -2980,35 +2984,6 @@ def create_appliance_wizard_app(
             try:
                 await websocket.close()
             except (RuntimeError, WebSocketDisconnect):
-                pass
-
-    @app.websocket("/internal/v1/appliance/living/realtime/gemini-ws")
-    async def ws_living_gemini_live(websocket: WebSocket) -> None:
-        host = websocket.client.host if websocket.client else None
-        if not service.client_permitted(host):
-            await websocket.close(code=1008)
-            return
-        if not service.is_paired_session(websocket.cookies.get(_SESSION_COOKIE)):
-            await websocket.close(code=1008)
-            return
-        await websocket.accept()
-        model = str(websocket.query_params.get("model") or "gemini-3.8-live")
-        voice = str(websocket.query_params.get("voice") or "Aoede")
-        host_hdr = websocket.headers.get("host") or "127.0.0.1:8765"
-        scheme = "https" if websocket.url.scheme in {"wss", "https"} else "http"
-        try:
-            await service.bridge_gemini_live_websocket(
-                websocket,
-                model=model,
-                voice=voice,
-                base_origin=f"{scheme}://{host_hdr}",
-            )
-        except WebSocketDisconnect:
-            pass
-        finally:
-            try:
-                await websocket.close()
-            except Exception:
                 pass
 
     @app.get("/welkom/{token}", response_class=HTMLResponse)

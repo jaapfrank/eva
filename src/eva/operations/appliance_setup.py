@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -90,7 +89,6 @@ from eva.operations.appliance_realtime_voice import (
     RealtimeVoiceHub,
     VALID_REALTIME_MODELS,
     resolve_language_profile,
-    run_gemini_live_bridge,
     synthesize_neural_dutch_mp3,
 )
 from eva.operations.installer_identity_lifecycle import InstallerIdentityLifecycle
@@ -6264,7 +6262,7 @@ class ApplianceSetupService:
             kind = str(payload.get("kind") or "").strip().lower()
             val = str(payload.get("value") or "").strip()
             if kind == "voice" and val:
-                self.save_realtime_voice({"voice": val, "model": str(payload.get("model") or "gpt-realtime-2.1")})
+                self.save_realtime_voice_preference({"voice": val, "model": str(payload.get("model") or self._load_state().get("realtime_voice", {}).get("model") or "gpt-realtime-2.1")})
                 return {"ok": True, "summary_nl": f"Eva's stemprofiel bijgewerkt naar '{val}'."}
             if kind == "character_preset" and val:
                 char = self._load_character()
@@ -7746,15 +7744,10 @@ class ApplianceSetupService:
     def _realtime_voice_status(
         self, state: Mapping[str, Any], codex_status: Mapping[str, Any]
     ) -> dict[str, Any]:
-        rt_cfg = state.get("realtime_voice") if isinstance(state.get("realtime_voice"), Mapping) else {}
-        sel_model = str(rt_cfg.get("model") or "gpt-realtime-2.1")
-        if sel_model not in VALID_REALTIME_MODELS:
-            sel_model = "gpt-realtime-2.1"
+        from eva.operations.voice_core_session import live_choice
+        choice = live_choice(state)
+        sel_model, sel_voice = choice["model"], choice["voice"]
         spec = VALID_REALTIME_MODELS[sel_model]
-        sel_voice = str(rt_cfg.get("voice") or spec["default_voice"])
-        if sel_voice not in spec["voices"]:
-            sel_voice = str(spec["default_voice"])
-
         has_oai = bool(self._find_realtime_api_key("openai"))
         has_gem = bool(self._find_realtime_api_key("gemini"))
         codex_ok = bool(
@@ -8186,37 +8179,6 @@ class ApplianceSetupService:
                 return {"ok": True, "stored": False, "reason": "guest_mode_active"}
             _write_text_private(self._model_providers_dir() / "stage-last-active.txt", _utc_now_iso() + "\n")
         return {"ok": True, "stored": False, "reason": "activity_only"}
-
-    async def bridge_gemini_live_websocket(
-        self, websocket: Any, *, model: str, voice: str, base_origin: str | None = None
-    ) -> None:
-        state = self._load_state()
-        rt_cfg = state.get("realtime_voice") if isinstance(state.get("realtime_voice"), Mapping) else {}
-        eff_model = model or str(rt_cfg.get("model") or "gemini-3.8-live")
-        if not eff_model.startswith("gemini"):
-            eff_model = "gemini-3.8-live"
-        eff_voice = voice or str(rt_cfg.get("voice") or "Aoede")
-        from eva.operations.voice_speaker_routing import voice_session_snapshot
-        snap = await asyncio.to_thread(voice_session_snapshot, self, state, websocket.query_params.get("client_id"))
-        gem_key = await asyncio.to_thread(self._find_realtime_api_key, "gemini")
-        await run_gemini_live_bridge(
-            browser_ws=websocket,
-            gemini_api_key=gem_key or "",
-            requested_model=eff_model,
-            voice=eff_voice,
-            stage_snapshot=snap,
-            execute_core_turn=lambda txt: self.handle_living_turn(
-                {
-                    "text": txt,
-                    "channel": "🎙️ Gemini Live", "client_id": websocket.query_params.get("client_id"),
-                    "speaker_match": self._recent_live_speaker_match(max_age_s=28.0),
-                },
-                base_origin=base_origin,
-            ),
-            set_guest_mode_fn=lambda on: self.set_guest_mode(enabled=on),
-            execute_vision_look=lambda cam, q: self.handle_vision_look({"camera_hint": cam, "prompt": q}),
-            execute_fast_tool=lambda fn, a: self._confirmed_fast_result({"tool": fn, "args": a}),
-        )
 
     # ------------------------------------------------------------------
     # Main Family Wall Display (`UC-Display-SE-21`), Local LAN HTTPS (:8766) & Camera Vision Bridge
@@ -9065,6 +9027,12 @@ class ApplianceSetupService:
         if since_ms > 0:
             from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
 
+            from eva.operations.voice_core_session import live_choice
+            state = self._load_state()
+            choice = live_choice(state)
+            live = {"live_model": choice["model"], "live_voice": choice["voice"]}
+            if state.get("guest_mode_active") or state.get("privacy_shield_active"):
+                return {"ok": True, "messages": [], "guest_mode": True, **live}
             cutoff_ms = max(since_ms, int(time.time() * 1000) - 600_000)
             with self._lock:
                 recent = [dict(x) for x in self._stage_broadcast_events if int(x.get("created_ms") or 0) >= cutoff_ms]
@@ -9075,7 +9043,8 @@ class ApplianceSetupService:
                 if str(ext.get("id")) not in seen_ids:
                     recent.append(ext)
             recent.sort(key=lambda r: int(r.get("created_ms") or 0))
-            return {"ok": True, "messages": recent[-16:], "active_work": active_work_info, "active_voice_client_id": active_voice_cid}
+            return {"ok": True, "messages": recent[-16:], "active_work": active_work_info,
+                    "active_voice_client_id": active_voice_cid, "guest_mode": False, **live}
         return {"ok": True, "messages": [], "active_work": active_work_info, "active_voice_client_id": active_voice_cid}
 
     def toggle_stage_spatial_card_item(
@@ -9138,11 +9107,8 @@ class ApplianceSetupService:
         snap["boards"] = boards_list
         snap["server_boot_id"] = self._server_boot_id
         snap["language"] = resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code
-        raw_rt_cfg = state.get("realtime_voice")
-        rt_cfg: Mapping[str, Any] = raw_rt_cfg if isinstance(raw_rt_cfg, Mapping) else {}
-        rt_model = str(rt_cfg.get("model") or "gpt-realtime-2.1")
-        rt_spec = VALID_REALTIME_MODELS.get(rt_model) or VALID_REALTIME_MODELS["gpt-realtime-2.1"]
-        snap["realtime_voice"] = {"model": rt_model if rt_model in VALID_REALTIME_MODELS else "gpt-realtime-2.1", "voice": str(rt_cfg.get("voice") or rt_spec["default_voice"]), "voices": list(rt_spec["voices"])}
+        from eva.operations.voice_core_session import live_choice
+        snap["realtime_voice"] = live_choice(state)
         from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
 
         hub = self._integration_hub()
