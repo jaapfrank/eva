@@ -89,6 +89,9 @@ def test_public_title_requires_unique_verified_video_and_player(tmp_path, monkey
     duplicate = player.playback(hub, "play", "Proef: één", public_review="public_unlinked")
     assert duplicate["status"] == "ambiguous_video" and duplicate["channels"] == ["A", "B"]
     assert not player.get_active_wall_overlay(tmp_path) and len(seen) == 3
+    for query in ("Proef één A", "Proef één van A", "A Proef één"):
+        assert yt.resolve_title(query, known_clip=REF[8:], public_review="public_unlinked")["ok"]
+    assert yt.resolve_title("Proef één B", known_clip=REF[8:], public_review="public_unlinked")["status"] == "title_mismatch"
     titles["12345678901"] = "Proef twee"
 
     def receipt(_):

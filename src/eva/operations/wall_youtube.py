@@ -102,9 +102,18 @@ def resolve_title(title: str, *, known_clip: str = "", public_review: str | None
                     return clip, row["title"], str(row.get("author_name", ""))[:80]
                 return None
 
-            candidates = [known_clip] if known_clip else _candidates(client, _key(title))
+            query = _key(title)
+            candidates = [known_clip] if known_clip else _candidates(client, query)
+
+            def matches_title(name: str, channel: str) -> bool:
+                # A spoken query can include the channel. Both parts must
+                # match the host metadata, never a partial title or rank.
+                name, channel = _key(name), _key(channel)
+                return bool(name) and (name == query or bool(channel) and query in (
+                    f"{name} {channel}", f"{name} van {channel}", f"{channel} {name}"))
+
             with ThreadPoolExecutor(max_workers=5) as pool:
-                matches = [r for r in pool.map(check, candidates) if r and _key(r[1]) == _key(title)]
+                matches = [r for r in pool.map(check, candidates) if r and matches_title(r[1], r[2])]
     except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
         return {"ok": False, "status": "search_unavailable"}
     if not matches:

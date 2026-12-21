@@ -146,11 +146,14 @@ def wall_monitor_result(service, match, bound):
     """Report only a fixed status and disclose the speaker only after the guest check."""
     if match.get("status") == "household_voice_candidate" and service._stage_guest(
             {"channel": "Wandscherm", "speaker_match": match}):
-        match = {"status": "unknown_voice"}
+        match = {"status": "unknown_voice", "reason": "guest_shield"}
     if bound:
         status = match.get("status")
         code = status if status in ("household_voice_candidate", "unknown_voice", "no_speech", "superseded") else "unavailable"
         detail = ""
+        if code == "unknown_voice":
+            reason = match.get("reason")
+            detail = " reason=" + (reason if reason in ("guest_shield", "f0_pitch_mismatch") else "no_confident_match")
         if code == "no_speech":
             reason = match.get("reason")
             if reason in ("silero_vad_no_speech", "non_speech_ambient_audio", "insufficient_voiced_audio"):
@@ -166,9 +169,17 @@ def clear_live_speaker_match(service: Any, *, session_id: str | None = None) -> 
         if (session_id and session_id.startswith("rt_gem_")
                 and session_id not in getattr(service, "_voice_call_client_bindings", {})):
             return  # The paired stop request and websocket teardown can race.
-        service._latest_live_speaker_started_at = time.monotonic()
-        service._latest_live_speaker_match = None
-        service._latest_live_speaker_client_id = ""
+        # Closing another microphone must not erase a newer, fully bound
+        # measurement on a still-live call. Unbound and pending states fail closed.
+        bindings = getattr(service, "_voice_call_client_bindings", {})
+        other, _, turn = (getattr(service, "_latest_live_speaker_turn", None) or "").partition(":")
+        client = getattr(service, "_latest_live_speaker_client_id", "")
+        if not (session_id and client and other and turn and session_id != other and isinstance(bindings, dict)
+                and bindings.get(other) == client and not _unresolved_probe(service)):
+            service._latest_live_speaker_started_at = time.monotonic()
+            service._latest_live_speaker_match = None
+            service._latest_live_speaker_client_id = ""
+            service._latest_live_speaker_turn = None
         for table in ("_voice_call_client_bindings", "_voice_sample_gates"):
             entries = getattr(service, table, None)
             if isinstance(entries, dict):
@@ -568,7 +579,7 @@ def _private_replay(service, sid, heard):
 
 def live_codex_reply(service, call, clean, prepare, *, timeout):
     """Keep live responses on their original lease. No retries or broadcasts."""
-    from eva.operations.appliance_core_reply import unconfirmed_reply_message
+    from eva.operations.appliance_core_reply import PublicFact, unconfirmed_reply_message
 
     too_long = "Dat was te lang om in één keer door te geven. Ik heb niets verstuurd. Kun je het korter zeggen?"
     try:
@@ -675,12 +686,12 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 result = reply
                 return
             require_live_microphone(service, call)
-            if audience != "guest" and (_unresolved_probe(service)
+            public = isinstance(reply, PublicFact) and not error and not visual
+            if not public and audience != "guest" and (_unresolved_probe(service)
                     or prepare(service, clean, session_id=sid)[1:] != (audience, member)):
                 result = "Ik kan het antwoord hier niet meer veilig delen. Controleer de uitkomst privé."
             else:
-                from eva.operations.appliance_core_reply import PublicFact
-                result = reply if isinstance(reply, PublicFact) and not error else (
+                result = reply if public else (
                     str(reply or "").strip() or unconfirmed_reply_message(error))
                 if visual and reply and not error:
                     result = wall_reply(result)
