@@ -884,9 +884,9 @@ class PostgresHindsightMemoryRuntime:
                         and all(x is None for x in (turn.media_context, turn.reply_context,
                                                    turn.project_id, turn.observation_binding))):
                     from eva.application.direct_contact import current_utterance
-                    from eva.operations.public_computation import compute_public
+                    from eva.bootstrap.room_facts import room_answer
                     # Recompute after admission, including local time. No client draft is trusted.
-                    answer = compute_public(current_utterance(turn.text))
+                    answer = room_answer(self, turn, current_utterance(turn.text))
                     if answer:
                         checkpoint(turn, latest_usage)
                         return journal.commit_reply(turn, GroundedReply(

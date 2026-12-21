@@ -187,6 +187,7 @@ def _steps(conn, owner, now, log):
 def samples(conn, owner, now, log, corrections):
     result, steps = [], {}
     resources, reads, pending = {}, {}, {}
+    discovered: set[str] = set()
 
     def add(actor, key, signal, outcome, task, count, started, ended, **extra):
         if ended < started:
@@ -207,9 +208,16 @@ def samples(conn, owner, now, log, corrections):
                 if (resource and resource == target) or prior["signal"] == "tool_detour":
                     prior["recheck"] = (prior["recheck"][0], "verified" if outcome == "step_verified" else "failed")
         pending[source] = []
+        # A verified catalog lookup before the first read is not an edit.
+        # Never skip a gap, a failed lookup or a different resource.
+        first_read = index == 0 or source in discovered
+        if first_read and catalog and not resource:
+            discovered.add(source)
+        else:
+            discovered.discard(source)
         if resource:
             resources.setdefault(source, set()).add(resource)
-            if read and index == 0:
+            if read and first_read:
                 reads[source] = (resource, "verified" if outcome == "step_verified" else "failed")
         if catalog and catalog == previous:
             signals.append("tool_detour")

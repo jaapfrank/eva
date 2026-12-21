@@ -109,7 +109,7 @@ def parse_fact(text: str, today: date, *, previous: FactRequest | None = None) -
     if when == "gisteren" or (when == "dan" and not prior_weather):
         return None
     outdoor = "buiten" in words
-    words = words.removesuffix(" hier").removesuffix(" buiten")
+    words = words.removesuffix(" thuis").removesuffix(" hier").removesuffix(" buiten")
     for focus, pattern in _WEATHER.items():
         if re.fullmatch(pattern, words):
             if focus == "temperature" and not (outdoor or day or prior_weather):

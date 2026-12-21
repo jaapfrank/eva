@@ -186,6 +186,8 @@ def test_timeout_remains_failed_and_one_slow_execution_is_not_proof_delay(select
 @pytest.mark.parametrize("changes,expected", [
     ({}, "verified"), ({"negative": True}, "failed"), ({"item": "different"}, "unresolved"),
     ({"bad_hash": True}, "unresolved"), ({"wrong_binding": True}, "unresolved"),
+    ({"index": 1, "start": 2}, "verified"), ({"index": 1, "start": 2, "item": "other"}, "unresolved"),
+    ({"index": 2, "start": 3}, "unresolved"),
 ])
 def test_correction_needs_same_retained_object_after_restart(selected_private_case, tmp_path, monkeypatch,
                                                             changes, expected):
@@ -220,6 +222,8 @@ def test_correction_needs_same_retained_object_after_restart(selected_private_ca
         assert len(advice) == 1 and trace.practice is not None
         trace.advised(changed=False, elapsed_ms=21)
     assert owner_report(engine.mp_dir, scopes=scopes)["practice"]["unresolved"] == 1
+    if "index" in changes:
+        _step(c, doc)
     _step(c, doc, mcp=True, name="read_object", **changes)
     for _ in range(2):
         fresh = Aide2SelfEvolutionEngine(runtime_root=tmp_path)

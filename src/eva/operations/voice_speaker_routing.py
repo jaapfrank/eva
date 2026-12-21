@@ -608,6 +608,8 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
     from eva.operations.spoken_continuation import DISCONNECTED, Superseded, deliver_once
     closed = DISCONNECTED.get()
     deadline = time.monotonic() + timeout
+    from eva.operations.wall_request import destination
+    target = destination.get()
     expired = "Ik kreeg niet op tijd antwoord. Ik kan niet bevestigen wat er is gelukt."
     result = expired
 
@@ -647,6 +649,18 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 from eva.operations.display_speech import screen_prompt, wall_reply
                 if audience == "guest":
                     result = "Ik herkende je stem bij deze vraag niet. Wil je de vraag nog eens stellen?"
+                    return
+                from eva.operations.wall_request import camera_view
+                def check_wall():
+                    verify()
+                    if not target:
+                        raise RuntimeError("No current display")
+                    source = target()
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Display request expired")
+                    return source
+                if target and audience == "owner" and (view := camera_view(service, heard, check_wall)):
+                    result = view
                     return
                 prompt = screen_prompt(prompt, heard)
                 if len(prompt.encode()) > 4096:

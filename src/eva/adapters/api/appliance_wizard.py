@@ -2652,7 +2652,7 @@ def create_appliance_wizard_app(
         from eva.operations.wall_overlay import open_ha_camera_mjpeg_stream
         root = Path(getattr(service, "runtime_root", None) or runtime_data_dir())
         key = request.query_params.get("ovl")
-        entity = await asyncio.to_thread(camera, root, service, key)
+        entity = await asyncio.to_thread(camera, root, service, key, request)
         if entity != request.query_params.get("entity_id"):
             raise HTTPException(403)
         try:
@@ -2758,12 +2758,12 @@ def create_appliance_wizard_app(
 
     @app.post("/internal/v1/appliance/living/realtime/turn")
     async def post_living_realtime_turn(request: Request) -> Response:
-        from eva.operations.voice_core_session import submit_voice_turn
+        from eva.adapters.api.wall_media import submit_wall_turn
         _require_session(request)
         _require_same_origin(request)
         body = await _read_json(request)
         if "speech_for" not in body:
-            return await _acall(submit_voice_turn, service, body)
+            return await _acall(submit_wall_turn, service, body, request, _require_session)
         from eva.operations.display_speech import speak
         def permitted():
             return service.is_paired_session(request.cookies.get(_SESSION_COOKIE))

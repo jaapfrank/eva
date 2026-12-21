@@ -38,7 +38,7 @@ gaat gaan zal zullen wordt worden blijft krijgen komt valt verwacht verwachten v
 voorspeld voorspelling voorspellingen verwachting weersverwachting weersvoorspelling
 """.split())
 _WORDS = _CLOCK | _DATE | _WEATHER | _DAILY | set("""
-wat hoe hoeveel welke welk de het een is zijn hebben we wij zit zitten hier
+wat hoe hoeveel welke welk de het een is zijn hebben we wij zit zitten hier thuis
 momenteel precies actueel actuele huidige lokaal lokale eigenlijk er eruit uit
 ziet staat geeft doet zegt zeggen leest wijst meldt melden toont schijnt op voor met van aan volgens
 buiten veel weinig groot hoog laag snel sterk hard krachtig mooi goed slecht nog ongeveer celsius ons kans
@@ -119,7 +119,16 @@ class _Station:
         return (settings.endpoint_url, settings.credential, False) if settings else None
 
     def _fetch_ha_states(self, url, token):
-        rows = self.provider._fetch_states()
+        catalog = getattr(self.provider._device_context, "catalog", None)
+        try:
+            rows = catalog("weather", timeout=0.05) if callable(catalog) else None
+        except (ConversationConflict, WorkInterrupted):
+            raise
+        except (OSError, RuntimeError):
+            rows = None
+        if not isinstance(rows, list) or not rows or any(
+                not str(r.get("entity_id", "")).startswith("weather.") for r in rows):
+            rows = self.provider._fetch_states()
         check_cancellation()
         return rows
 

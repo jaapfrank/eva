@@ -6,6 +6,7 @@ import asyncio
 from hashlib import sha256
 from ipaddress import ip_address, ip_network
 import json
+import secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -107,12 +108,45 @@ async def _signal(ws, token, entity, offer):
     return {"answer": answer, "candidates": candidates}
 
 
-def _active(root, service, key):
+_SALT = secrets.token_bytes(32)
+
+
+def _screen(request: Request) -> str:
+    from eva.adapters.api.appliance_wizard import _SESSION_COOKIE
+
+    cookie = request.cookies.get(_SESSION_COOKIE)
+    if not cookie:
+        raise HTTPException(403)
+    return "screen:" + sha256(_SALT + cookie.encode()).hexdigest()[:32]
+
+
+def submit_wall_turn(service, body, request, session):
+    from eva.operations.voice_core_session import submit_voice_turn
+    from eva.operations.wall_request import destination
+
+    if body.get("show_on_wall") is not True:
+        return submit_voice_turn(service, body)
+    def current():
+        session(request)
+        return _screen(request)
+    token = destination.set(current)
+    try:
+        return submit_voice_turn(service, body)
+    finally:
+        destination.reset(token)
+
+
+def _matches(overlay, request):
+    source = overlay.get("source", "")
+    return not source.startswith("screen:") or (request is not None and source == _screen(request))
+
+
+def _active(root, service, key, request=None):
     from eva.operations.wall_dashboard import wall_guest
 
     ov = get_active_wall_overlay(root)
     if (not key or not ov or key != ov["overlay_id"] or ov["kind"] != "live_camera"
-            or wall_guest(service, service._load_state())):
+            or not _matches(ov, request) or wall_guest(service, service._load_state())):
         raise HTTPException(403, detail="Geen actieve camerakaart")
     return ov["camera_entity_id"]
 
@@ -126,7 +160,7 @@ def visible_overlay(root, service, session, request):
             session(request)
         except HTTPException:
             return None
-        if wall_guest(service, service._load_state()):
+        if not _matches(ov, request) or wall_guest(service, service._load_state()):
             return None
     return ov
 
@@ -139,7 +173,7 @@ async def checked_stream(stream, root, service, key, session, request):
             if loop.time() >= deadline:
                 try:
                     session(request)
-                    await asyncio.to_thread(_active, root, service, key)
+                    await asyncio.to_thread(_active, root, service, key, request)
                 except HTTPException:
                     return
                 deadline = loop.time() + 1
@@ -160,7 +194,7 @@ def install_wall_media(app, service, session, origin, read_json, default_root):
                 while True:
                     await asyncio.sleep(1)
                     session(request)
-                    await asyncio.to_thread(_active, root, service, key)
+                    await asyncio.to_thread(_active, root, service, key, request)
         except (HTTPException, TimeoutError, OSError, RuntimeError):
             pass
         finally:
@@ -174,7 +208,7 @@ def install_wall_media(app, service, session, origin, read_json, default_root):
         key = body.get("overlay_id")
         if not _video_only(body.get("offer")) or set(body) != {"offer", "overlay_id"}:
             raise HTTPException(400, detail="Ongeldig videoverzoek")
-        entity = await asyncio.to_thread(_active, root, service, key)
+        entity = await asyncio.to_thread(_active, root, service, key, request)
         if len(leases) >= 3:
             raise HTTPException(503, detail="Camera bezet")
         reservation = object()
@@ -191,7 +225,7 @@ def install_wall_media(app, service, session, origin, read_json, default_root):
                                    open_timeout=2, close_timeout=1)
                 result = await _signal(ws, token, entity, body["offer"])
                 session(request)
-                if await asyncio.to_thread(_active, root, service, key) != entity:
+                if await asyncio.to_thread(_active, root, service, key, request) != entity:
                     raise HTTPException(403)
             task = asyncio.create_task(hold(ws, key, request))
             leases.add(task)
@@ -217,7 +251,7 @@ def install_wall_media(app, service, session, origin, read_json, default_root):
         elif event in ("direct-video", "relay-image"):
             from eva.operations.wall_overlay import note_rendered
             key = body.get("overlay_id")
-            await asyncio.to_thread(_active, root, service, key)
+            await asyncio.to_thread(_active, root, service, key, request)
             await asyncio.to_thread(note_rendered, root, key, event)
             print("Eva wall frame received via " + event, flush=True)
         else:

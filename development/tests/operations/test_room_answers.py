@@ -1,0 +1,123 @@
+"""Fictitious station, scoped public facts and a temporary owner wall."""
+from datetime import datetime, timedelta, UTC
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from tests.operations.test_voice_core_session import call as voice_call
+
+from eva.application.conversation import ConversationTurn
+from eva.bootstrap.room_facts import room_answer
+from eva.operations import spoken_facts, wall_overlay, wall_request
+from eva.providers.home_assistant import HomeAssistantProviderSettings
+from eva.providers.smart_home_fast_actions import SmartHomeFastActions
+
+
+def test_public_forecast_is_host_bound_and_fresh(monkeypatch):
+    monkeypatch.setenv("EVA_CONVERSATION_TIMEZONE", "UTC")
+    turn = ConversationTurn.private("tenant", "station", "guest-room-visitor", "household:guest:1",
+                                    "guest:2", "Wat wordt het weer morgen?", "2026-03-15T10:00:00Z")
+    entity = "weather.forecast_thuis"
+    station = {"entity_id": entity, "state": "sunny", "attributes": {
+        "temperature_unit": "°C", "friendly_name": "secret", "temperature": 42}}
+    catalog = Mock(return_value=[station])
+    ha = HomeAssistantProviderSettings("http://test.invalid", "token", False, (), (), (), True)
+    provider = SmartHomeFastActions(ha, device_context=SimpleNamespace(catalog=catalog))
+    runtime = SimpleNamespace(_conversation_actions=SimpleNamespace(_step_tools=lambda _: (provider,)))
+    forecast = [{"datetime": str(datetime.now(UTC).date() + timedelta(days=1)),
+                 "condition": "sunny", "temperature": 12}]
+    request = Mock(return_value={"service_response": {entity: {"forecast": forecast}}})
+    monkeypatch.setattr(spoken_facts, "ha_daily_forecast", request)
+    assert room_answer(runtime, turn, turn.text) == "Morgen wordt het zonnig, met een maximum van 12 graden."
+    request.assert_called_once_with(ha.endpoint_url, "token", entity)
+    forecast[0]["temperature"] = 17
+    assert "17 graden" in (room_answer(runtime, turn, "Wat wordt het weer morgen hier thuis?") or "")
+    forecast.clear()
+    assert room_answer(runtime, turn, turn.text) is None
+    catalog.reset_mock()
+    for words in ("Wat wordt het weer in Rome morgen?", "Wat wordt het weer morgen en open de deur?",
+                  "Waar woon ik?", "Wat is het adres van het weerstation?"):
+        assert room_answer(runtime, turn, words) is None
+    catalog.assert_not_called()
+
+
+def test_only_confirmed_current_camera_on_authorized_wall(monkeypatch, tmp_path):
+    rows = [{"entity_id": "camera.demo", "state": "recording",
+             "attributes": {"friendly_name": "Test erf High resolution channel"}}]
+    fetch = Mock(return_value=rows)
+    service = SimpleNamespace(runtime_root=tmp_path, _load_state=dict, _fastpath=SimpleNamespace(
+        _ha_connection_params=lambda: ("host", "token", False), _fetch_ha_states=fetch))
+    guest = Mock(return_value=False)
+    monkeypatch.setattr(wall_request, "wall_guest", guest)
+    command = "Laat de camera in het erf zien."
+    for words in ("Laat de camera in het erf niet zien", "Laat het plan zien", "Zet de camera uit",
+                  "Laat de camera van gisteren zien"):
+        assert wall_request.camera_view(service, words, Mock()) is None
+    guest.return_value = True
+    assert "dicht" in (wall_request.camera_view(service, command, Mock()) or "")
+    fetch.assert_not_called()
+    guest.return_value = False
+    rows.append({**rows[0], "entity_id": "camera.second"})
+    assert "Welke" in (wall_request.camera_view(service, command, Mock()) or "")
+    assert wall_overlay.get_active_wall_overlay(tmp_path) is None
+    rows.pop()
+    def frame(root, key):
+        current = wall_overlay.get_active_wall_overlay(root)
+        assert current and current["camera_entity_id"] == "camera.demo" and current["overlay_id"] == key
+        return "direct-video"
+    monkeypatch.setattr(wall_overlay, "wait_for_frame", frame)
+    from eva.adapters.api import wall_media
+    from eva.adapters.api.appliance_wizard import _SESSION_COOKIE
+    from eva.operations import wall_dashboard
+    monkeypatch.setattr(wall_dashboard, "wall_guest", guest)
+    from fastapi import Request
+    def screen(value: str):
+        return Request({"type": "http", "headers": [(b"cookie", f"{_SESSION_COOKIE}={value}".encode())]})
+    here, other = screen("alpha"), screen("beta")
+    src = wall_media._screen(here)
+    assert "ontvangen" in (wall_request.camera_view(service, command, lambda: src) or "")
+    live = wall_media.visible_overlay(tmp_path, service, Mock(), here)
+    assert live and wall_media._active(tmp_path, service, live["overlay_id"], here) == "camera.demo"
+    assert not wall_media.visible_overlay(tmp_path, service, Mock(), other)
+    with pytest.raises(wall_media.HTTPException):
+        wall_media._active(tmp_path, service, live["overlay_id"], other)
+    with pytest.raises(RuntimeError):
+        wall_request.camera_view(service, command, Mock(side_effect=[src, src, RuntimeError()]))
+    assert wall_overlay.get_active_wall_overlay(tmp_path) is None
+
+
+def test_owner_request_opens_only_video_and_never_a_second_document(voice_call, monkeypatch, tmp_path):
+    from fastapi import Request
+    from eva.adapters.api import wall_media
+    from eva.adapters.api.appliance_wizard import _SESSION_COOKIE
+    from eva.operations import appliance_realtime_voice as voice, voice_speaker_routing as routing
+    from eva.operations.voice_core_session import microphone
+
+    service, payload, _ = voice_call
+    _, turns = microphone(service._realtime_hub, payload)
+    turns.bind_speaker_turn = turns.server_audio = True
+    service.private_pocket_handoff = None
+    service.runtime_root = tmp_path
+    service._foreground_work = Mock()
+    service._load_state = dict
+    service._fastpath = Mock()
+    service._fastpath._ha_connection_params.return_value = ("host", "token", False)
+    service._fastpath._fetch_ha_states.return_value = [{"entity_id": "camera.demo", "state": "idle",
+        "attributes": {"friendly_name": "Example tuin HD"}}]
+    monkeypatch.setattr(wall_request, "wall_guest", lambda *_: False)
+    monkeypatch.setattr(wall_overlay, "wait_for_frame", lambda *_: None)
+    who = ["guest"]
+    def execute(text):
+        call = voice.current_codex_voice_call()
+        return routing.live_codex_reply(service, call, text, lambda *a, **k: (text, who[0], None), timeout=1)
+    service._execute_codex_voice_delegation = execute
+    body = dict(payload, show_on_wall=True, transcript="Laat de camera in de tuin zien")
+    req = Request({"type": "http", "headers": [(b"cookie", f"{_SESSION_COOKIE}=demo".encode())]})
+    wall_media.submit_wall_turn(service, body, req, Mock())
+    assert wall_overlay.get_active_wall_overlay(tmp_path) is None
+    who[0] = "owner"
+    reply = wall_media.submit_wall_turn(service, dict(body, turn_id="next"), req, Mock())
+    assert "screen_text" not in reply and "nog geen beeld bevestigd" in reply["text"]
+    assert wall_request.destination.get() is None
+    active = wall_overlay.get_active_wall_overlay(tmp_path)
+    assert active and active["source"] == wall_media._screen(req)
