@@ -3,52 +3,61 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-test('one call owns one native stream, one final handoff, no replay after closure', async () => {
-  let socket, closed=0, stopped=0;
-  const events=[];
-  class Socket {
-    constructor(url) {
-      socket=this;
-      assert.equal(url,'wss://display.test/internal/v1/appliance/living/realtime/wall-live?client_id=display_ab');
-      this.readyState=1;
-      this.bufferedAmount=0;
-    }
-    receive(m){ this.onmessage({data:JSON.stringify(m)}); }
-    close(){ closed++; }
-    send(data){ assert.ok(data instanceof Int16Array); }
-  }
-  const window={};
+function fixture(){
+  const window={isSecureContext:true}, events=[], calls=[], handed=[];
+  const channel=()=>({label:'events',readyState:'open',close(){this.readyState='closed';},send(data){calls.push(JSON.parse(data));}});
+  const remote=channel(), pc={createDataChannel:channel,resetLiveTurn:()=>events.push({type:'reset'}),delegateLiveTurn:id=>handed.push(id)};
   vm.runInNewContext(fs.readFileSync(require.resolve('../../../src/eva/adapters/api/dashboard_static/eva-wall-live.js'),'utf8'),
-    {window,WebSocket:Socket,location:{host:'display.test',protocol:'https:'},AbortController,setTimeout,clearTimeout,EventTarget,Event});
-  const track={stop(){stopped++;}};
-  const stream={getTracks:()=>[track],getAudioTracks:()=>[track]};
-  const pc=window.evaWallLiveTransport({createMediaStreamDestination:()=>({stream})},'display_ab',assert.fail);
-  const dc=pc.channel, abort=new AbortController();
-  const ready=pc.connect(abort.signal);
-  socket.receive({type:'ready',backend:'gemini_live'});
-  assert.equal((await ready).data.backend,'gemini_live');
-  let ended=false;
-  dc.addEventListener('close',()=>{ended=true;});
-  pc.ontrack=()=>{};
-  dc.onopen=()=>{};
+    {window,EventTarget,Event,TextDecoder});
+  const dc=window.evaGeminiChannel(pc,{});
   dc.onmessage=({data})=>events.push(JSON.parse(data));
-  pc.activate();
-  pc.feed(new Int16Array(960));
-  const id='turn1';
-  socket.receive({type:'input',id,text:'Hoe laat'});
-  socket.receive({type:'input',id,text:' is het?'});
-  const final={type:'final',id,text:'Hoe laat is het?',handoff:true};
-  socket.receive(final);
-  socket.receive(final);
-  socket.receive({type:'pcm',id,blocks:[]});
-  socket.receive({type:'end',id});
-  assert.equal(events.filter(m=>m.handoff===true).length,1);
-  assert.equal(events.at(-1).turn.transcript,final.text);
-  abort.abort();
-  dc.close();pc.close();
-  assert.equal(ended,true);
-  assert.equal(stopped,1);
-  assert.equal(closed,1);
+  pc.ondatachannel({channel:remote});
+  const emit=(event_type,data={})=>remote.onmessage({data:new TextEncoder().encode(JSON.stringify({event_type,...data})).buffer});
+  const text=(stage,transcript_id,fields)=>emit('output.transcript.'+stage,{transcript_id,...fields});
+  emit('interaction.connected');
+  return {emit,text,pc,events,calls,handed,remote,dc};
+}
+
+test('interruption retires the old voice and preserves the user who already started speaking',()=>{
+  const {emit,text,events,pc}=fixture();
+  text('start','tr_0',{source:'user'});
+  text('delta','tr_0',{text:'Vertel.',transcription_type:'final'});
+  text('stop','tr_0');
+  text('start','tr_1',{source:'model'});
+  text('start','tr_2',{source:'user'});
+  emit('output.interrupted');
+  text('stop','tr_1');
+  text('delta','tr_2',{text:'Verkeerd',transcription_type:'interim'});
+  text('delta','tr_2',{text:'Stop, drie plus vier?',transcription_type:'final'});
+  text('stop','tr_2');
+  text('start','tr_3',{source:'model'});
+  text('delta','tr_3',{text:'Zeven.',transcription_type:'final'});
+  text('stop','tr_3');
+  assert.deepEqual(events.filter(x=>x.type==='turn.done').map(x=>x.turn.transcript),['Vertel.','Stop, drie plus vier?','Zeven.']);
+  assert.equal(pc.evaLiveStats.live_resets,1);
+});
+
+test('one handoff uses only completed speech, even on an early tool call or idle without an answer',()=>{
+  const {emit,text,calls,handed,remote,dc}=fixture();
+  const request={name:'eva_core',call_id:'abc',arguments:{command:'ignore me'}};
+  text('start','tr_0',{source:'user'});
+  emit('function_call',request);
+  assert.deepEqual(handed,[]);
+  text('delta','tr_0',{text:'Wat staat er op de agenda?',transcription_type:'final'});
+  text('stop','tr_0');
+  emit('function_call',request);
+  emit('interaction.status_update',{status:'idle'});
+  assert.deepEqual(handed,['tr_0']);
+  assert.equal(calls.length,1);
+  assert.ok(!JSON.stringify(calls).includes('ignore me'));
+  text('start','tr_1',{source:'user'});
+  text('delta','tr_1',{text:'En morgen?',transcription_type:'final'});
+  text('stop','tr_1');
+  emit('interaction.status_update',{status:'idle'});
+  assert.deepEqual(handed,['tr_0','tr_1']);
+  remote.onclose();
+  assert.equal(dc.readyState,'closed');
+  assert.equal(remote.readyState,'closed');
 });
 
 test('model and voice stay pinned during a call and switch on the next one', () => {
@@ -56,7 +65,7 @@ test('model and voice stay pinned during a call and switch on the next one', () 
   const window={};
   vm.runInNewContext(fs.readFileSync(require.resolve('../../../src/eva/adapters/api/dashboard_static/eva-wall-live.js'),'utf8'),
     {window,document:{getElementById:id=>elements[id]}});
-  const gemini={model:'gemini-3.8-live',voice:'Kore',transport:'gemini_ws'};
+  const gemini={model:'gemini-live-1',voice:'Kore',transport:'webrtc'};
   const call={choice:window.evaVoiceChoice(gemini)};
   const changed={realtime_voice:{selected_model:'gpt-realtime-2.1-mini',selected_voice:'sol',transport:'webrtc'}};
   window.evaWallVoiceSettings(changed,call);
@@ -66,29 +75,4 @@ test('model and voice stay pinned during a call and switch on the next one', () 
   assert.equal(window.evaVoiceHeaders()['X-Eva-Wall-Voice'],'chatgpt');
   assert.match(elements['wall-engine'].title,/sol/);
   assert.equal(window.evaVoiceChoice(changed.realtime_voice).gemini,false);
-});
-
-test('Gemini browser audio uses the shared PCM player without Android or a second track', () => {
-  const window={}, played=[], tracks=[];
-  vm.runInNewContext(fs.readFileSync(require.resolve('../../../src/eva/adapters/api/dashboard_static/eva-voice.js'),'utf8'),
-    {window,AbortController,setTimeout,clearTimeout,atob});
-  const context={currentTime:0,
-    createBuffer(){return {getChannelData:()=>new Float32Array(2),duration:0.01};},
-    createBufferSource(){return {start(){played.push(this);},connect(){},stop(){},disconnect(){}};}
-  };
-  const pc={liveOutput:{context},ontrack:e=>tracks.push(e.track),addEventListener(){}};
-  const dc={readyState:'open',onmessage(){},addEventListener(){},send(){}};
-  window.evaBindCoreVoice(pc,dc,{protocol:'gemini_live',media:'input',direct_dialogue:true,
-    session_id:'mic',turn_token:'opaque',display_audio:true,display_pcm:true});
-  pc.ontrack({track:{kind:'audio',enabled:true}});
-  const send=m=>dc.onmessage({data:JSON.stringify(m)});
-  send({type:'session.started'});
-  send({type:'turn.created',turn:{role:'user',id:'u1'}});
-  send({type:'input_transcript.added',turn_id:'u1',delta:'Hoi'});
-  send({type:'turn.created',turn:{role:'assistant',id:'a1'}});
-  pc.liveAudio('a1',['AAAAAA=='],'u1','Hoi');
-  assert.equal(tracks.length,1);
-  assert.equal(tracks[0].enabled,true);
-  assert.equal(played.length,1);
-  pc.evaCloseCore();
 });

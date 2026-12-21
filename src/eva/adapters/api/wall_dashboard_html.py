@@ -1893,7 +1893,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
     const choice=window.evaVoiceChoice?.(snapshot.realtime_voice) || {};
     const gemini=choice.gemini;
-    if (!gemini && typeof RTCPeerConnection !== 'function') {
+    if (typeof RTCPeerConnection !== 'function') {
       showEvaReply('WebRTC wordt niet ondersteund op deze browser.'); return;
     }
     touchActivity();
@@ -1947,14 +1947,11 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       wakeTail?.abort();
       return;
     }
-    let pc, dc;
+    let pc, dc, echoReady;
     try {
-      if (gemini) {
-        pc=window.evaLivePeer(nativeInput?.ctx || wakeCtx || window.prepareEvaSpeechAudio(),wallClientId,message=>{
-          if (wallLiveSession?.pc===pc) stopWallLiveCall(message,{reason:'channel'});
-        },Boolean(nativeInput));
-      } else pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-      dc = gemini ? pc.channel : pc.createDataChannel('oai-events');
+      pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      dc = gemini ? window.evaGeminiChannel(pc,nativeInput?.ctx || wakeCtx || window.prepareEvaSpeechAudio()) : pc.createDataChannel('oai-events');
+      if (gemini) echoReady=nativeInput?.enableAec(pc.evaLiveStats);
       window.prepareEvaSpeechAudio?.();
     } catch (_err) {
       wakeTail?.abort();
@@ -1976,8 +1973,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sess.speakerMon = window.createEvaLiveSpeakerMonitor(sharedWake ? wakeStream : stream, {
         sharedFrames: (displayCall || gemini) && sharedWake || !!nativeInput, wallMonitor: true, onPreviewReady: () => sess.pc?.evaPreviewReady?.(),
         bufferingOpening: () => Boolean(sess.postWakeCap && !sess.sawUserTurn && !sess.userSpeaking),
-        hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap || pc.feed),
-        onPcm16Chunk: (frame, rms) => sess.postWakeCap ? sess.postWakeCap.push(frame, rms) : pc.feed?.(frame),
+        hasPcmConsumer: () => !sharedWake && Boolean(sess.postWakeCap),
+        onPcm16Chunk: (frame, rms) => sess.postWakeCap?.push(frame, rms),
         ctx: sharedWake ? wakeCtx : nativeInput?.ctx, clientId: wallClientId, cloneTrack: !sharedWake && !nativeInput, isPaused: () => wallLiveSession !== sess || (evaSpeaking && !(displayCall && sess.userSpeaking)) || sess.inFlightAssistantTurn || Date.now() < (sess.speakerPauseUntilMs || 0),
         speakerTurn: () => dc.evaDirect && sess.sessionId && sess.voiceInputId ? sess.sessionId+':'+sess.voiceInputId : undefined, onChecking() { this.onMatch({status:'checking'}); },
         onUnverified() { this.onMatch({status:'unverified'}); },
@@ -2062,7 +2059,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       sess.initialSent = true;
       clearTimeout(sess.connectTimer);
       sess.connected = true;
-      nativeInput?.start(sess.speakerMon,pc.feed);
+      nativeInput?.start(sess.speakerMon);
       touchWallLiveActivity();
       if (sess.postWakeCap) {
         $('eva-voice-status').textContent = '🎙️ Ik luister…';
@@ -2070,12 +2067,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
           if (wallLiveSession === sess) stopWallLiveCall('Ik miste een deel van je zin. Zeg je het nog eens?', {reason:'opening_timeout'});
         }, displayCall ? 45000 : 15500);
         try {
-          if (gemini) {
-            sess.postWakeCap.toLive(pc.feed);
-            sess.ready=true;
-            if (sess.initialPrompt) dc.evaInitial?.(sess.initialPrompt);
-            return;
-          }
           if (sess.audioOpening) {
             const mic = stream.getAudioTracks()[0];
             const sent = await sess.postWakeCap.forward(sess.sender, mic,
@@ -2152,6 +2143,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       try { ev = JSON.parse(msgEv.data); } catch (_e) { return; }
       const t = ev.type || '';
       if (window.evaStaleReply?.(sess, ev, noteWallSpokenTurnActivity)) return;
+      if (t==='turn.interrupted') {
+        sess.inFlightAssistantTurn=evaSpeaking=sess.awaitingAssistantReply=sess.playing=false;
+        $('eva-voice-status').textContent='🟢 Eva luistert…';
+        touchWallLiveActivity();
+        return;
+      }
       window.evaWallSpeakerEvent?.(sess, ev);
       if (t === 'input_transcript.added' && !String(ev.transcript || ev.delta || ev.text || '').trim()) return;
       if (t.startsWith('output_audio_buffer.')) { sess.playing = t === 'output_audio_buffer.started'; touchWallLiveActivity(); }
@@ -2249,7 +2246,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             if (finalEva) showEvaReply(finalEva);
             if (!sess.userSpeaking) window.evaFinishExchange?.(sess, sess.userBuf, finalEva);
             if (!sess.userSpeaking) noteWallSpokenTurnActivity();
-            if (ev.turn.id?.startsWith('core_')) evaSpeaking = false; // File playback has already ended.
+            if (gemini || ev.turn.id?.startsWith('core_')) evaSpeaking = false;
             if (!sess.userSpeaking) sess.userBuf = '';
             setTimeout(() => {
               if (wallLiveSession === sess && !sess.inFlightAssistantTurn) {
@@ -2370,7 +2367,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (wallLiveSession === sess) stopWallLiveCall('Verbinden met Eva duurde te lang. Tik op 🎙️ om opnieuw te proberen.', {reason:'dial'});
     }, 10500);
     try {
-      const neg = gemini ? await pc.connect(sess.connectAbort.signal) : window.evaNegotiateWebrtcOffer
+      const neg = window.evaNegotiateWebrtcOffer
         ? await window.evaNegotiateWebrtcOffer(pc, {
             endpoint: '/internal/v1/appliance/living/realtime/core/webrtc',
             clientId: wallClientId, forLiveCall: true, bindSpeakerTurn: true, localPreview: displayCall && location.protocol==='https:',
@@ -2397,12 +2394,12 @@ WALL_DASHBOARD_HTML = """<!doctype html>
         return;
       }
       sess.sessionId = data.session_id || null;
-      sess.audioOpening = data.backend === 'chatgpt_codex_webrtc' && (!displayCall || !wokenByVoice || sess.postWakeCap?.localWake === true);
+      if (echoReady && (!await echoReady || wallLiveSession!==sess)) return;
+      sess.audioOpening = gemini || data.backend === 'chatgpt_codex_webrtc' && (!displayCall || !wokenByVoice || sess.postWakeCap?.localWake === true);
       sess.protocol = (data.media || data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc') ? 'codex_v3' : 'openai_realtime';
       sess.sessionUpdate = data.session_update || null;
       if (data.media) window.evaBindCoreVoice(pc,dc,data,msg => { $('eva-voice-status').textContent=msg; },()=>sess.speakerMon?.previewPcm?.());
-      if (gemini) pc.activate();
-      else await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
+      await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
       if (wallLiveSession !== sess) return;
       wallLiveIdleTimer = setInterval(() => {
         if (wallLiveSession !== sess) return;

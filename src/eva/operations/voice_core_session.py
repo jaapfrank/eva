@@ -16,7 +16,8 @@ def live_choice(state: Mapping[str, Any]) -> dict[str, Any]:
 
     config = state.get("realtime_voice")
     current = config if isinstance(config, Mapping) else {}
-    spec = VALID_REALTIME_MODELS.get(str(current.get("model"))) or REALTIME_MODEL_CATALOG[0]
+    model = str(current.get("model"))
+    spec = VALID_REALTIME_MODELS.get("gemini-live-1" if model == "gemini-3.8-live" else model) or REALTIME_MODEL_CATALOG[0]
     voice = current.get("voice")
     if voice not in spec["voices"]:
         voice = spec["default_voice"]
@@ -249,9 +250,14 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
         raise ApplianceSetupError("Deze microfoonverbinding is niet actief.", status_code=409)
     state = service._load_state()
     choice = live_choice(state)
-    if live and choice["transport"] != "webrtc":
-        raise ApplianceSetupError("Het spraakmodel is gewijzigd. Open een nieuw gesprek.", status_code=409)
     dialogue = live and payload.get("direct_dialogue") is True and payload.get("core_voice") == 1
+    if live:
+        from eva.operations.wall_gemini import MODEL, negotiate
+        gemini = choice["model"] == MODEL
+        if gemini != str(payload.get("model", "")).startswith("gemini") or (gemini and not dialogue):
+            raise ApplianceSetupError("Het spraakmodel is gewijzigd. Open een nieuw gesprek.", status_code=409)
+        if gemini:
+            return True, negotiate(service, payload, state, choice["voice"])
     local = False
     if live and not dialogue and payload.get("local_preview") is True:
         from eva.operations.local_voice_preview import warm

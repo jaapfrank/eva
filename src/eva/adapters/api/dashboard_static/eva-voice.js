@@ -1,9 +1,50 @@
 // Shared browser wake-word AudioWorklet + adaptive noise-floor + 2.5s pre-roll ring buffer (#72).
 (function () {
-  // AudioRecord may return our own playback even with Android echo cancellation.
-  // Use the playback clock, independent of captions, model timing and UI state.
-  const pcmEnd=new WeakMap();
-  const echoTail=0.24; // speaker latency, room reflections and the last 60 ms capture block
+  // AudioRecord feeds a synthetic Web Audio track. It never passes through
+  // Chromium's microphone processing, so use WebRTC AEC3 before that sender.
+  function nativeAec(ctx,enqueue,onError,stats){
+    const tap=ctx.createAnalyser();
+    const worker=new Worker('/internal/v1/appliance/static/eva-webrtc-aec3.js');
+    tap.fftSize=8192;
+    const history=new Float32Array(tap.fftSize);
+    const step=ctx.sampleRate/16000;
+    let ready=false, closed=false, pending=0, timer, resolve;
+    const loaded=new Promise(done=>{resolve=done;});
+    timer=setTimeout(fail,6000);
+    function close(){
+      closed=true;
+      clearTimeout(timer);
+      resolve(false);
+      worker.terminate();
+      tap.disconnect();
+    }
+    function fail(){
+      if (closed) return;
+      close(); onError();
+    }
+    worker.onerror=worker.onmessageerror=fail;
+    worker.onmessage=({data})=>{
+      if (closed) return;
+      if (data==='ready') { clearTimeout(timer); ready=true; resolve(true); return; }
+      if (!(data instanceof Int16Array)) return fail();
+      pending--;
+      if (!pending) clearTimeout(timer);
+      stats.aec_frames=(stats.aec_frames||0)+data.length/160;
+      enqueue(data);
+    };
+    return {tap,close,loaded,push(pcm){
+      // Initial buffered speech predates the first speaker output.
+      if (!ready) return enqueue(pcm);
+      const reference=new Float32Array(pcm.length);
+      tap.getFloatTimeDomainData(history);
+      for(let i=0;i<pcm.length;i++) {
+        const pos=Math.floor(history.length-(pcm.length-i)*step);
+        reference[i]=history[pos] || 0;
+      }
+      if (pending++===0) timer=setTimeout(fail,600);
+      worker.postMessage({pcm,reference},[pcm.buffer,reference.buffer]);
+    }};
+  }
   // Only the Android app transfers this private MessagePort to the paired top-level page.
   // The WebView never opens the mic, processes idle PCM or starts a second recorder.
   if (window.EvaDisplayNative?.hasWallMicrophone?.() && window.top===window && location.pathname==='/wand') {
@@ -62,7 +103,7 @@
         call?.close(); call=null;
         this.stop();
       },
-      speaker(stream,signal) { return wallSpeaker(call?.ctx,stream,signal); },
+      speaker(stream,signal) { return wallSpeaker(call?.ctx,stream,signal,call?.aec?.tap); },
       open(onError, wakeClient) {
         const identification=new AbortController();
         // One clock at device rate for playback and the RTP sender. The
@@ -70,7 +111,7 @@
         const ctx=new AudioContext({latencyHint:'interactive'});
         const dest=ctx.createMediaStreamDestination();
         const queue=[];
-        let live=false, monitor, feed, timer, samples=0, next=0, ended=false, prev=0, hp=0;
+        let live=false, monitor, timer, samples=0, next=0, ended=false, prev=0, hp=0;
         // A single, continuous RTP sender. Queue only while negotiating, then
         // run down the pre-roll without replacing tracks or skipping syllables.
         function pump() {
@@ -92,11 +133,6 @@
             }
             monitor?.feed(frame.subarray(i,i+320),Math.sqrt(square/320),0.004);
           }
-          if (feed) {
-            feed(frame);
-            next=Math.max(next,ctx.currentTime)+buf.duration;
-            return pump();
-          }
           const node=ctx.createBufferSource();
           node.buffer=buf;
           node.connect(dest);
@@ -116,11 +152,11 @@
           ctx, fail:onError,
           push(pcm) {
             deadline();
-            // The opening queue can trail capture by seconds. Suppress at
-            // arrival so delayed echo cannot become speech or identity.
-            if (feed && ctx.currentTime < (pcmEnd.get(ctx) ?? -Infinity)+echoTail) {
-              pcm = new Int16Array(pcm.length);
-            }
+            if (call.aec) call.aec.push(pcm);
+            else call.enqueue(pcm);
+          },
+          enqueue(pcm) {
+            if (ended) return;
             if (wakeClient) {
               const first=[];
               for (let i=0;i<pcm.length;i+=320) first.push(pcm.subarray(i,i+320));
@@ -133,14 +169,16 @@
             pump();
           },
           close() {
-            identification.abort(); ended=true; queue.length=0; clearTimeout(timer);
+            identification.abort(); call?.aec?.close(); ended=true; queue.length=0; clearTimeout(timer);
             dest.stream.getTracks().forEach(track=>track.stop());
             ctx.close().catch(()=>{});
           }
         };
         armed=null; change('talk'); deadline();
         ctx.resume().catch(()=>{if (!ended) fail();});
-        return {stream:dest.stream,ctx,start(mon,send) {monitor=mon; feed=send; live=true; pump();}};
+        return {stream:dest.stream,ctx,
+          enableAec(stats){ call.aec=nativeAec(ctx,call.enqueue,onError,stats); return call.aec.loaded; },
+          start(mon) {monitor=mon; live=true; pump();}};
       }
     };
   }
@@ -688,7 +726,6 @@
         const session = opts.session();
         if (session) {
           session.postWakeCap?.push(frame, rms, tailFloor);
-          if (!session.postWakeCap && session.sharedWake) session.pc?.feed?.(frame);
           session.speakerMon?.feed?.(frame, rms, tailFloor);
           return true;
         }
@@ -804,11 +841,6 @@
           decode(direct.clientId, direct.signal);
       },
       abort,
-      toLive(feed) {
-        if (stopped || overflow || finishing) throw Error('Opening unavailable');
-        for (const frame of opening.concat(chunks)) feed(frame);
-        abort();
-      },
       async forward(sender, mic, ctx, signal) {
         if (finishing || stopped || signal.aborted) throw new Error('cancelled');
         finishing = true;
@@ -1444,7 +1476,6 @@
     function stop() {
       if (stopped) return;
       stopped=true;
-      if (active.size && pcmEnd.get(ctx)===next) pcmEnd.set(ctx,ctx.currentTime);
       for (const n of active) {
         n.onended=null;
         n.stop();
@@ -1476,7 +1507,6 @@
         if (next<=ctx.currentTime) next=ctx.currentTime+0.085;
         node.start(next);
         next+=buf.duration;
-        pcmEnd.set(ctx,next);
       },
       drain() {
         sealed=true;
@@ -1486,7 +1516,7 @@
     };
   }
 
-  function wallSpeaker(ctx,stream,signal) {
+  function wallSpeaker(ctx,stream,signal,tap) {
     if (!ctx || ctx.state!=='running' || !ctx.createMediaElementSource) return null;
     const nodes=[];
     const keep=node=>{nodes.push(node);return node;};
@@ -1510,6 +1540,7 @@
       level.connect(compressor);
       compressor.connect(limiter);
       limiter.connect(ctx.destination);
+      if (tap) limiter.connect(tap);
       let file;
       signal.addEventListener('abort',()=>{
         direct.gain.value=0;
@@ -1800,7 +1831,7 @@
     if ((ev.type === 'input_transcript.added' || ev.type === 'output_transcript.added') &&
         !ev.delta && !ev.transcript && !ev.text && typeof ev.item?.text === 'string') ev.delta = ev.item.text;
     const role = ev.turn?.role, id = ev.turn?.id || ev.turn_id;
-    const userStart = role === 'user' && ev.type === 'turn.created';
+    const userStart = role === 'user' && ev.type === 'turn.created' || ev.type==='turn.interrupted';
     const words = ev.type === 'input_transcript.added' && String(ev.transcript || ev.delta || ev.text || '').trim();
     if (endSpeakerTurn && sess.answerOpen && !sess.speakerReleased && (userStart || words)) {
       sess.speakerReleased = true;
@@ -2306,8 +2337,6 @@
     }
     pc.ontrack=ev=>{
       if (signal.aborted || remote || ev.track.kind!=='audio') return;
-      // Browser PCM is already gated before scheduling. This stream contains no raw remote track.
-      if (pc.liveOutput && !window.evaNativeMic) { attach(ev); return; }
       remote=ev;
       // Attach once, with the input already silent. The host ontrack
       // callback unmutes its element, so gate the sink AFTER that callback.
@@ -2321,8 +2350,8 @@
     };
     signal.addEventListener('abort',()=>gate(false),{once:true});
     gate.readFile=audio=>speaker?.read(audio);
-    gate.readPcm=()=>speaker?.pcm?.() || (!window.evaNativeMic && pc.liveOutput
-      ? window.evaBrowserPcm(pc.liveOutput) : null);
+    gate.readPcm=()=>speaker?.pcm?.() || (!window.evaNativeMic && pc.geminiContext
+      ? window.evaBrowserPcm(pc.geminiContext.destination) : null);
     gate.reader=output=>{
       gate(false);
       attach({streams:[output.stream],track:output.stream.getAudioTracks()[0]});
@@ -2380,23 +2409,17 @@
     const pastAnswers=new Set();
     const counts=pc.evaDelivery={handoffs:0, no_final:0, submitted:0, core_replies:0, played_replies:0};
     if (data.protocol==='gemini_live') {
-      let livePcm;
-      pc.cancelLiveAudio=()=>{ livePcm?.disconnect(); livePcm=null; };
-      pc.resetLiveTurn=()=>{ cancel(); candidate=null; inputId=''; };
-      pc.liveAudio=(answer,blocks,id,words)=>{
-        if (closed || question?.id!==id || fileStop || wantsDocument(words)) return;
-        if (!livePcm) event({type:'input_audio_buffer.speech_stopped',item_id:id});
-        clearTimeout(question.timer);
-        livePcm ||= speak.readPcm();
-        if (!livePcm) throw Error('Speaker unavailable');
-        for (const packet of blocks) livePcm.append(Uint8Array.from(atob(packet),ch=>ch.charCodeAt(0)));
-        question.output=true;
+      pc.resetLiveTurn=()=>{
+        if (closed) return;
+        cancel(); candidate=null; inputId='';
+        event({type:'turn.interrupted'});
       };
-      pc.finishLiveAudio=async(answer,done)=>{
-        const current=livePcm;
-        if (!current || question?.answer!==answer) return;
-        if (await current.drain() && !closed && question?.answer===answer) done();
-        if (current===livePcm) pc.cancelLiveAudio();
+      pc.interruptReader=()=>{ if (fileStop) pc.resetLiveTurn(); };
+      pc.delegateLiveTurn=id=>{
+        if (!closed && question?.id===id && question.words) {
+          counts.handoffs++;
+          handoff(question);
+        }
       };
     }
     function incomplete(q) {
@@ -2420,7 +2443,6 @@
       q.timer=setTimeout(()=>incomplete(q),q.id===acknowledged ? 8000 : 25000);
     }
     function silence() {
-      pc.cancelLiveAudio?.();
       if (direct && question) {
         interrupted=true;
         if (question.answer) pastAnswers.add(question.answer);
@@ -3099,10 +3121,9 @@
         if (!q || q.id!==m.turn.id || q.words) return;
         clearTimeout(q.timer);
         q.words=words;
-        if (acknowledged===q.id || (offload && wantsDocument(words)) ||
-            (data.protocol==='gemini_live' && m.handoff===true)) handoff(q);
+        if (acknowledged===q.id || (offload && wantsDocument(words))) handoff(q);
         else {
-          if (data.protocol!=='gemini_live') q.timer=setTimeout(()=>handoff(q),4500);
+          q.timer=setTimeout(()=>handoff(q),4500);
           const pending=q.pending || [];
           q.pending=null;
           const created=pending.find(e=>e.type==='turn.created');

@@ -799,7 +799,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       <button type="button" class="pill" id="btn-smart-home" title="Koppel UniFi, Protect, Agenda, E-mail, Home Assistant of bekijk Eva's eigen vaardigheden">
         🔌 <span id="ha-hud-label">Koppelingen &amp; Kluis</span>
       </button>
-      <button type="button" class="pill" id="btn-voice-engine" title="Kies tussen GPT Realtime 2.1, GPT Realtime 2.1 Mini of Gemini 3.8 Live">
+      <button type="button" class="pill" id="btn-voice-engine" title="Kies tussen GPT Realtime 2.1, GPT Realtime 2.1 Mini of Gemini Live 1">
         ⚡ <span id="voice-engine-label">gpt-realtime-2.1</span>
       </button>
       <button type="button" class="pill" id="btn-family">
@@ -1668,7 +1668,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
     function noteSpokenTurnActivity() {
       if (!liveCallSession?.userSpeaking)
-        window.evaNoteSpokenTurn(liveCallSession?.pc?.feed ? liveCallSession : null);
+        window.evaNoteSpokenTurn(liveCallSession?.pc?.geminiContext ? liveCallSession : null);
     }
 
     async function ensureUnifiedVoiceWire({ model = '', voice = '', micStream = null, liveSess = null, forceReopen = false } = {}) {
@@ -1707,17 +1707,13 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         // Include fast public STUN servers so real Chrome (including mDNS-masked pre-mic sessions
         // and home NAT routers) always gathers a routable `typ srflx` UDP candidate within ~150-350ms!
         const gemini = wantMic && window.evaVoiceChoice({model:wantModel}).gemini;
-        const pc = gemini ? window.evaLivePeer(ctx,evaClientId,reason=>{
-          if (sharedVoiceWire?.pc===pc && liveCallSession===liveSess) stopRealtimeLiveCall(reason);
-        }) : new RTCPeerConnection({
-          iceServers: [
-            { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }
-          ]
+        const pc = new RTCPeerConnection({
+          iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }]
         });
         const audioSender = wantMic
           ? pc.addTrack(micStream.getAudioTracks()[0], micStream)
           : pc.addTrack(silent.track, silent.stream);
-        const dc = gemini ? pc.channel : pc.createDataChannel('oai-events');
+        const dc = gemini ? window.evaGeminiChannel(pc,ctx) : pc.createDataChannel('oai-events');
 
         let resolveReady = null;
         let rejectReady = null;
@@ -1769,7 +1765,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           readyPromise
         };
         sharedVoiceWire = wire;
-        if (gemini) Object.assign(liveSess,{wire,pc,dc,onPcm16Chunk:pc.feed});
+        if (gemini) Object.assign(liveSess,{wire,pc,dc});
 
         pc.ontrack = ev => {
           if (sharedVoiceWire !== wire) return;
@@ -1795,14 +1791,17 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const handleWireDrop = (reason = 'webrtc_dropped') => {
           if (sharedVoiceWire !== wire) return;
           const activeSess = (wire.micActive && wire.liveSess && liveCallSession === wire.liveSess) ? wire.liveSess : null;
+          if (gemini) {
+            if (!wire.ready) rejectReady(new Error(reason));
+            closeUnifiedVoiceWire();
+            if (activeSess) stopRealtimeLiveCall('De verbinding met Gemini Live is gestopt.');
+            return;
+          }
           if (!wire.ready) {
-            sharedVoiceWireFailed = true;
-            sharedVoiceWireRetryAfter = Date.now() + 20000;
+            sharedVoiceWireFailed = true; sharedVoiceWireRetryAfter = Date.now() + 20000;
             rejectReady(new Error(reason));
             closeUnifiedVoiceWire();
-            if (activeSess && liveCallSession === activeSess) {
-              startHybridContinuousVoiceSession(activeSess, reason);
-            }
+            if (activeSess && liveCallSession === activeSess) startHybridContinuousVoiceSession(activeSess, reason);
             return;
           }
           closeUnifiedVoiceWire();
@@ -1817,6 +1816,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
         };
 
+        if (gemini) dc.onclose=()=>handleWireDrop('channel_closed');
         pc.onconnectionstatechange = () => {
           if (sharedVoiceWire !== wire) return;
           if (['failed', 'disconnected'].includes(pc.connectionState)) {
@@ -1833,7 +1833,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           }
         };
 
-        const neg = gemini ? await pc.connect(pc.signal) : await window.evaNegotiateWebrtcOffer(pc, {
+        const neg = await window.evaNegotiateWebrtcOffer(pc, {
           endpoint: '/internal/v1/appliance/living/realtime/core/webrtc',
           clientId: evaClientId,
           model: wantModel,
@@ -1898,7 +1898,8 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           const sess = (wire.micActive && wire.liveSess && liveCallSession === wire.liveSess) ? wire.liveSess : null;
 
           if (sess && gemini) window.evaWallSpeakerEvent?.(sess,ev);
-          if (sess && window.evaStaleReply?.(sess, ev)) return;
+          if (sess && window.evaStaleReply?.(sess, ev, gemini ? noteSpokenTurnActivity : null)) return;
+          if (t==='turn.interrupted') { wire.inFlightAssistantTurn=ttsSpeaking=false; return; }
           if (t === 'input_transcript.added' && !String(ev.transcript || ev.delta || ev.text || '').trim()) return;
           const speaking = t === 'input_audio_buffer.speech_started' || t === 'input_transcript.added' ||
             (t === 'turn.created' && ev.turn?.role === 'user');
@@ -2261,8 +2262,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         };
 
         if (wire.data?.media) window.evaBindCoreVoice(pc,dc,data,msg=>setBackgroundStatusBanner(msg));
-        if (gemini) pc.activate();
-        else await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
+        await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
         await readyPromise;
         if (!wire.micActive) touchSharedWireIdleTimer(wire);
         return wire;
@@ -3267,7 +3267,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 
       if (selModel.startsWith('gemini') && !rtCfg.has_gemini_key) {
         openDrawer('voice_engine');
-        $('eva-subtitle').textContent = 'Plak rechts eenmalig je Google Gemini API-sleutel in de Kluis om Gemini 3.8 Live te starten.';
+        $('eva-subtitle').textContent = 'Plak rechts eenmalig je Google Gemini API-sleutel in de Kluis om Gemini Live 1 te starten.';
         return;
       }
 
@@ -6546,7 +6546,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
           </div>
           <div class="field">
             <label id="rt-key-label">${isGemini
-              ? `Google Gemini API-sleutel ${rt.has_gemini_key ? '(opgeslagen in Kluis — leeg laten om te behouden)' : '(verplicht voor Gemini 3.8 Live)'}`
+              ? `Google Gemini API-sleutel ${rt.has_gemini_key ? '(opgeslagen in Kluis — leeg laten om te behouden)' : '(verplicht voor Gemini Live 1)'}`
               : `Optioneel: Eigen OpenAI API-sleutel ${rt.has_openai_key ? '(opgeslagen in Kluis)' : '(leeg laten gebruikt automatisch jouw ChatGPT-login)'}`}</label>
             <input id="rt-key-in" type="password" autocomplete="new-password" placeholder="${isGemini ? 'Plak Google AI Studio sleutel (AIza...)…' : 'Optioneel: sk-... voor directe OpenAI Realtime API'}" />
           </div>
@@ -6585,7 +6585,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const isGem = mSel.value.startsWith('gemini');
         if ($('rt-key-label')) {
           $('rt-key-label').textContent = isGem
-            ? `Google Gemini API-sleutel ${rt.has_gemini_key ? '(opgeslagen in Kluis — leeg laten om te behouden)' : '(verplicht voor Gemini 3.8 Live)'}`
+            ? `Google Gemini API-sleutel ${rt.has_gemini_key ? '(opgeslagen in Kluis — leeg laten om te behouden)' : '(verplicht voor Gemini Live 1)'}`
             : `Optioneel: Eigen OpenAI API-sleutel ${rt.has_openai_key ? '(opgeslagen in Kluis)' : '(leeg laten gebruikt automatisch jouw ChatGPT-login)'}`;
         }
         if ($('rt-key-in')) {

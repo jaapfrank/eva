@@ -1,9 +1,9 @@
-"""Full-duplex Realtime Voice Engine for Eva's 3D Stage (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, `gemini-3.8-live`, and Codex WebRTC).
+"""Full-duplex Realtime Voice Engine for Eva's 3D Stage (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, `gemini-live-1`, and Codex WebRTC).
 
 Supports:
 1. OpenAI Realtime WebRTC (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`) via vaulted OpenAI API key
    OR zero-extra-key ChatGPT/Codex OAuth WebRTC (`codex app-server` `thread/realtime/start`).
-2. Google Gemini 3.8 Live (`gemini-3.8-live`) full-duplex native audio WebSocket (`BidiGenerateContent`)
+2. Google Gemini Live 1 (`gemini-live-1`) via Live Interactions WebRTC
    via wall_gemini, with the same Core input lease and verified turn delivery.
 3. Warm Dutch neural TTS (`nl-NL-FennaNeural` via `edge_tts`) with bounded LRU cache so typed turns and
    wizard greetings never fall back to robotic OS SAPI5 speech.
@@ -90,10 +90,10 @@ REALTIME_MODEL_CATALOG: tuple[dict[str, Any], ...] = (
         "summary_nl": "Ultralage latentie met dezelfde uniforme stem voor live spraak én getypte antwoorden.",
     },
     {
-        "model_id": "gemini-3.8-live",
-        "label": "Google Gemini 3.8 Live (Native Audio)",
+        "model_id": "gemini-live-1",
+        "label": "Google Gemini Live 1 (Native Audio)",
         "provider": "gemini_live",
-        "transport": "gemini_ws",
+        "transport": "webrtc",
         "default_voice": "Aoede",
         "voices": ["Aoede", "Kore", "Leda", "Puck", "Charon"],
         "summary_nl": "Google's native full-duplex spraakmodel met expressieve Nederlandse stem en live onderbreking.",
@@ -1510,7 +1510,7 @@ class _LoopbackEvaVoiceBridge:
 
 
 class RealtimeVoiceHub:
-    """Negotiates WebRTC (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, Codex OAuth) & Gemini 3.8 Live WebSockets."""
+    """Negotiates WebRTC (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, Codex OAuth) & Gemini Live 1 WebSockets."""
 
     _STANDBY_POOL_TARGET = 0
     _ACTIVE_STANDBY_TARGET = 1

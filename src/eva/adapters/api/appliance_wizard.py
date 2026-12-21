@@ -11,7 +11,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any, Mapping
 
-from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -41,7 +41,7 @@ _CORTEX_STATIC_DIR = Path(__file__).resolve().parent / "cortex_static"
 _DASHBOARD_STATIC_DIR = Path(__file__).resolve().parent / "dashboard_static"
 _ALLOWED_DASHBOARD_STATIC = {
     "eva-voice.js", "eva-wall-live.js", "vad-worklet.js", "eva-wall-overlay.js", "eva-wall-view.js",
-    "eva-wake-local.js", "eva-wake-local.wasm", "eva-wake-local.bin",
+    "eva-wake-local.js", "eva-wake-local.wasm", "eva-wake-local.bin", "eva-webrtc-aec3.js", "eva-webrtc-aec3.wasm",
 }
 _STAGE_ASSETS: dict[str, str] = {
     "eva.glb": "model/gltf-binary",
@@ -1432,7 +1432,7 @@ def _wall_call_health(value: object) -> str:
         if type(value.get(key)) is bool:
             fields.append(f"{key}={int(value[key])}")
     for key in ("duration_ms", "received", "sent", "lost", "up_lost", "concealed", "jitter_ms", "core_ms", "queue_ms", "play_ms", "pcm_blocks", "playback_code", "handoffs", "no_final", "submitted", "core_replies", "played_replies",
-                "live_inputs", "live_starts", "live_finishes", "live_resets"):
+                "live_inputs", "live_starts", "live_finishes", "live_resets", "aec_frames"):
         if type(number := value.get(key)) is int and 0 <= number <= 120_000_000:
             fields.append(f"{key}={number}")
     return " ".join(fields)
@@ -2955,36 +2955,6 @@ def create_appliance_wizard_app(
                 "X-Content-Type-Options": "nosniff",
             },
         )
-
-    @app.websocket("/internal/v1/appliance/living/realtime/wall-live")
-    async def ws_live_voice(websocket: WebSocket) -> None:
-        from eva.operations.wall_gemini import wall_live
-        cookie = websocket.cookies.get(_SESSION_COOKIE)
-        host = websocket.headers.get("host")
-        client_id = websocket.query_params.get("client_id", "")
-        def permitted():
-            return service.is_paired_session(cookie)
-        local = (websocket.url.scheme == "ws" and websocket.client is not None
-                 and websocket.client.host in ("127.0.0.1", "::1")
-                 and websocket.url.hostname in ("localhost", "127.0.0.1", "::1"))
-        origin = f"http://{host}" if local else f"https://{host}"
-        if (not host or (not local and websocket.url.scheme != "wss") or websocket.headers.get("origin") != origin
-                or not service.client_permitted(websocket.client.host if websocket.client else None)
-                or not permitted() or not re.fullmatch(r"(?:display|pocket)_[a-zA-Z0-9_-]{1,56}", client_id)):
-            await websocket.close(code=1008)
-            return
-        await websocket.accept()
-        try:
-            await wall_live(service, websocket, client_id, permitted)
-        except WebSocketDisconnect:
-            return
-        except Exception as exc:
-            print("Eva wall Gemini stopped", type(exc).__name__, flush=True)
-        finally:
-            try:
-                await websocket.close()
-            except (RuntimeError, WebSocketDisconnect):
-                pass
 
     @app.get("/welkom/{token}", response_class=HTMLResponse)
     def get_member_welcome_page(request: Request, token: str) -> HTMLResponse:

@@ -96,7 +96,7 @@ test('the family calendar labels the last included date even through DST',()=>{
   assert.equal(window.evaCalendarSpan({date:'2027-03-26',end_exclusive:'2027-03-27'}),'2027-03-26');
 });
 
-test('capture-time echo stays silent through an opening backlog, then a follow-up is heard',()=>{
+test('native RTP keeps the microphone open through playback and the opening backlog',()=>{
   let listen;
   const sent=[], heard=[];
   const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener:(name,fn)=>{listen=fn;}};
@@ -105,8 +105,8 @@ test('capture-time echo stays silent through an opening backlog, then a follow-u
     currentTime=0;
     async resume(){} async close(){}
     createMediaStreamDestination(){return {stream:{getTracks:()=>[]}};}
-    createBuffer(_,len,rate){return {getChannelData:()=>new Float32Array(len),duration:len/rate};}
-    createBufferSource(){return {connect(){},start(){},stop(){},disconnect(){}};}
+    createBuffer(_,len,rate){const a=new Float32Array(len);return {getChannelData:()=>a,duration:len/rate};}
+    createBufferSource(){return {playbackRate:{},connect(){},start(){if(this.buffer.duration===.06)sent.push(Math.round(this.buffer.getChannelData()[0]*32768));},stop(){},disconnect(){}};}
   }
   let pending;
   const schedule=(fn,ms)=>{if(ms<4000)pending=fn;return 1;};
@@ -116,15 +116,45 @@ test('capture-time echo stays silent through an opening backlog, then a follow-u
   const push=n=>port.onmessage({data:':'+Buffer.from(new Int16Array(960).fill(n).buffer).toString('base64')});
   const mic=window.evaNativeMic.open(()=>assert.fail()), ctx=mic.ctx;
   for(let i=0;i<12;i++)push(100);
-  mic.start({feed:f=>heard.push(f[0])},f=>sent.push(f[0]));
+  mic.start({feed:f=>heard.push(f[0])});
   const player=window.evaBrowserPcm({context:ctx});
   player.append(new Uint8Array(3840));
   ctx.currentTime=.12;push(200);
   ctx.currentTime=.31;push(250);
   ctx.currentTime=.48;push(300);
   for(let i=0;i<20 && sent.length<15;i++){ctx.currentTime+=.06;pending();}
-  assert.deepEqual(sent,[...Array(12).fill(100),0,0,300]);
+  assert.deepEqual(sent,[...Array(12).fill(100),200,250,300]);
   assert.deepEqual(heard,sent.flatMap(x=>[x,x,x]));
   player.disconnect();
   window.evaNativeMic.finish();
+});
+
+test('WebRTC AEC3 suppresses a delayed speaker copy and keeps simultaneous near speech',async()=>{
+  const dir=path.dirname(require.resolve('../../../src/eva/adapters/api/dashboard_static/eva-voice.js'));
+  const api={},bytes=fs.readFileSync(path.join(dir,'eva-webrtc-aec3.wasm'));
+  const ready=new Promise(resolve=>{api.postMessage=resolve;});
+  vm.runInNewContext(fs.readFileSync(path.join(dir,'eva-webrtc-aec3.js'),'utf8'),{
+    self:api,fetch:async()=>({ok:true,arrayBuffer:async()=>bytes})
+  });
+  assert.equal(await ready,'ready');
+  const played=new Float32Array(16000*6), near=new Float32Array(played.length);
+  let seed=437;
+  function noise(){seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/2147483648-1;}
+  for(let i=1;i<played.length;i++) {
+    played[i]=played[i-1]*.83+noise()*.13;
+    if(i>64000) near[i]=near[i-1]*.8+noise()*.1;
+  }
+  let echoPower=0, residual=0, speech=0, received=0;
+  api.postMessage=()=>{};
+  for(let i=0;i<played.length;i+=960){
+    const pcm=Int16Array.from(near.subarray(i,i+960),(v,j)=>(v+.25*(played[i+j-1920]||0))*32768);
+    const power=()=>pcm.reduce((s,x)=>s+x*x,0);
+    if(i>=32000 && i<62000) echoPower+=power();
+    if(i>=72000) speech+=power();
+    api.onmessage({data:{pcm,reference:played.subarray(i,i+960)}});
+    if(i>=32000 && i<62000) residual+=power();
+    if(i>=72000) received+=power();
+  }
+  assert.ok(residual<echoPower*.05);
+  assert.ok(received>speech*.3);
 });

@@ -7734,7 +7734,7 @@ class ApplianceSetupService:
         return None
 
     # ------------------------------------------------------------------
-    # Full-Duplex Realtime Live Voice (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, `gemini-3.8-live`)
+    # Full-Duplex Realtime Live Voice (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, `gemini-live-1`)
     # ------------------------------------------------------------------
 
     def _find_realtime_api_key(self, kind: str) -> str | None:
@@ -7779,7 +7779,7 @@ class ApplianceSetupService:
         api_key = str(payload.get("api_key") or "").strip()
         if api_key:
             slot_id = "gemini_live" if spec["provider"] == "gemini_live" else "openai_realtime"
-            title = "Google Gemini 3.8 Live Sleutel" if slot_id == "gemini_live" else "OpenAI Realtime 2.1 Sleutel"
+            title = "Google Gemini Live 1 Sleutel" if slot_id == "gemini_live" else "OpenAI Realtime 2.1 Sleutel"
             base_url = "https://generativelanguage.googleapis.com" if slot_id == "gemini_live" else "https://api.openai.com"
             self._integration_hub().save_and_verify_service(
                 service_id=slot_id,
