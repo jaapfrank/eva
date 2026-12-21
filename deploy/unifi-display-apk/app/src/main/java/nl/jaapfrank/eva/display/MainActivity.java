@@ -62,7 +62,7 @@ import java.util.List;
  */
 public final class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.5.0";
+    private static final String APP_VERSION = "2.6.0";
     private static final String PREFS_NAME = "eva_unifi_display_prefs";
     private static final String KEY_STAGE_URL = "stage_https_url";
     private static final int REQ_RECORD_AUDIO = 1001;
@@ -71,6 +71,7 @@ public final class MainActivity extends Activity {
 
     private volatile WebView webView;
     private FrameLayout stageRoot;
+    private WallPlayer media;
     private volatile boolean destroying;
     private volatile boolean foreground;
     private volatile boolean trustedPage;
@@ -79,7 +80,7 @@ public final class MainActivity extends Activity {
     private final WallMicrophone wallMic = new WallMicrophone(this::canUseWallMic);
 
     private boolean canUseWallMic() {
-        return !destroying && foreground && trustedPage && webView != null && hasMicrophonePermission()
+        return !destroying && foreground && !media.active() && trustedPage && webView != null && hasMicrophonePermission()
                 && setupOverlay != null && setupOverlay.getVisibility() != View.VISIBLE
                 && DisplayOrigin.matches(getSavedStageUrl(), webView.getUrl())
                 && "/wand".equals(android.net.Uri.parse(webView.getUrl()).getPath());
@@ -133,6 +134,7 @@ public final class MainActivity extends Activity {
 
         FrameLayout root = new FrameLayout(this);
         stageRoot = root;
+        media = new WallPlayer(root);
         root.setBackgroundColor(Color.parseColor("#050914"));
         createStageWebView();
 
@@ -210,6 +212,8 @@ public final class MainActivity extends Activity {
     private void rendererGone(WebView view, boolean crashed) {
         // A callback queued for an already-replaced view must not touch the new one.
         if (view != webView) return;
+        trustedPage = false;
+        media.close();
         disposeStageWebView(view);
         if (destroying) return;
         Log.w("EvaDisplay", crashed ? "renderer_crash" : "renderer_system_exit");
@@ -259,9 +263,16 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onBackPressed() {
+        if (media.active()) media.close();
+        else super.onBackPressed();
+    }
+
+    @Override
     protected void onPause() {
         boolean nativeWall = canUseWallMic();
         foreground = false;
+        media.close();
         wallMic.close();
         if (webView != null && (nativeWall || microphoneGranted)) {
             if (trustedPage && DisplayOrigin.matches(getSavedStageUrl(), webView.getUrl())
@@ -279,6 +290,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroying = true;
+        media.close();
         unregisterVolumeSyncObserver();
         mainHandler.removeCallbacksAndMessages(null);
         if (discovery != null) discovery.cancel();
@@ -441,6 +453,7 @@ public final class MainActivity extends Activity {
                 if (view == webView) {
                     wallMic.close();
                     trustedPage = false;
+                    media.close();
                 }
             }
 
@@ -840,6 +853,35 @@ public final class MainActivity extends Activity {
      * and the upcoming Skylight/Burrow Wall Dashboard.
      */
     private final class EvaNativeBridge {
+        @JavascriptInterface
+        public void openMedia(String key, String clip, boolean muted) {
+            runOnUiThread(() -> {
+                if (destroying || !foreground || !trustedPage || webView == null || media.active()
+                        || key == null || !key.matches("ovl_[a-z0-9]{6,24}")
+                        || clip == null || !clip.matches("[A-Za-z0-9_-]{11}")
+                        || setupOverlay.getVisibility() == View.VISIBLE
+                        || !DisplayOrigin.matches(getSavedStageUrl(), webView.getUrl())
+                        || !"/wand".equals(android.net.Uri.parse(webView.getUrl()).getPath())) return;
+                WebView owner = webView;
+                // Disconnect only the physical capture. The current tool call still needs its receipt.
+                wallMic.close();
+                media.open(MainActivity.this, key, clip, muted, state -> {
+                    if (destroying || !trustedPage || webView != owner) return;
+                    owner.evaluateJavascript("window.__evaWallOverlay && window.__evaWallOverlay.mediaState('"
+                            + key + "','" + state + "')", null);
+                    if (!media.active() && canUseWallMic()) {
+                        wallMic.connect(owner);
+                        owner.evaluateJavascript("window.resumeEvaWallAudio && window.resumeEvaWallAudio()", null);
+                    }
+                });
+            });
+        }
+
+        @JavascriptInterface
+        public void closeMedia(String key) {
+            runOnUiThread(() -> { if (media.matches(key)) media.close(); });
+        }
+
         @JavascriptInterface
         public String getAppVersion() {
             return APP_VERSION;

@@ -21,7 +21,7 @@
   var reconnectTimer = null;
   var rootEl = null;
   var videoEl = null, stopLocal = null, watchImage = null;
-  var packaged = (document.currentScript?.src || '').includes('/wall-assets/');
+  var packaged = (document.currentScript && document.currentScript.src || '').includes('/wall-assets/');
   function report(event, id) {
     fetch('/internal/v1/appliance/wall-dashboard/display-status', {
       method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
@@ -39,7 +39,7 @@
       stopped = true;
       clearTimeout(timer);
       controller.abort();
-      if (frame != null) video.cancelVideoFrameCallback?.(frame);
+      if (frame != null && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frame);
       video.onplaying = video.ontimeupdate = video.onerror = video.onended = null;
       if (stream) stream.oninactive = null;
       if (track) {
@@ -72,7 +72,7 @@
       try {
         track = event.track;
         track.onended = track.onmute = fail;
-        stream = event.streams?.[0] ?? new MediaStream([track]);
+        stream = (event.streams && event.streams[0]) || new MediaStream([track]);
         stream.oninactive = video.onerror = video.onended = fail;
         video.srcObject = stream;
         if (video.requestVideoFrameCallback) frame = video.requestVideoFrameCallback(progress);
@@ -80,7 +80,7 @@
           video.onplaying = () => { if (video.videoWidth > 0 && video.videoHeight > 0) progress(); };
           video.ontimeupdate = () => { if (playing) progress(); };
         }
-        video.play()?.catch(fail);
+        var start = video.play(); if (start) start.catch(fail);
       } catch { fail(); }
     }
     async function connect() {
@@ -326,7 +326,7 @@
     if (activeOverlay && activeOverlay.overlay_id === ov.overlay_id) return;
 
     ensureDom();
-    teardownStream();
+    closeLocalOverlay();
     wakeScreensaverIfNeeded(ov);
 
     var rem = Math.max(1, Number(ov.remaining_seconds || ov.duration_seconds) || 45);
@@ -335,6 +335,19 @@
     titleEl.textContent = String(ov.title || 'Live weergave');
     subEl.textContent = String(ov.subtitle || '');
 
+    if (ov.kind === 'media') {
+      if (!window.EvaDisplayNative || !window.EvaDisplayNative.openMedia ||
+          !/^youtube:[a-zA-Z0-9_-]{11}$/.test(ov.media_ref)) {
+        report('media-error-0', ov.overlay_id);
+        closeLocalOverlay();
+        return;
+      }
+      var nativePlayer = window.EvaDisplayNative;
+      stopLocal = function () { nativePlayer.closeMedia(ov.overlay_id); };
+      nativePlayer.openMedia(ov.overlay_id, ov.media_ref.slice(8), ov.muted !== false);
+      countdownTimer = setInterval(updateCountdown, 500);
+      return;
+    }
     if (ov.kind === 'live_camera' && ov.camera_entity_id) {
       badgeEl.style.display = 'inline-flex';
       noticeEl.classList.remove('visible');
@@ -435,6 +448,16 @@
     }
   });
 
+  function registerPlayer() {
+    if (!document.hidden && window.EvaDisplayNative && window.EvaDisplayNative.openMedia) {
+      report('media-ready', '');
+    }
+  }
+  registerPlayer();
+  if (window.EvaDisplayNative && window.EvaDisplayNative.openMedia) {
+    setInterval(registerPlayer, 25000);
+    document.addEventListener('visibilitychange', registerPlayer);
+  }
   if (packaged) report('local-dashboard');
   window.addEventListener('pageshow', startPolling);
   window.addEventListener('pagehide', function () {
@@ -443,6 +466,11 @@
   });
 
   window.__evaWallOverlay = {
+    mediaState: function (id, state) {
+      if (!activeOverlay || activeOverlay.kind !== 'media' || id !== activeOverlay.overlay_id) return;
+      if (state === 'closed') dismissOverlay(true);
+      else report('media-' + state, id);
+    },
     applyOverlay: applyOverlay,
     dismissOverlay: dismissOverlay,
     getActive: function () { return activeOverlay; },

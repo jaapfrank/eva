@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 _CAMERA_ENTITY_RE = re.compile(r"^camera\.[a-z0-9_]{1,120}$")
 _SAFE_OVERLAY_ID_RE = re.compile(r"^ovl_[a-z0-9]{6,24}$")
-_VALID_KINDS = frozenset({"live_camera", "notice"})
+_VALID_KINDS = frozenset({"live_camera", "notice", "media"})
 _STATE_LOCK = threading.Lock()
 _ACTIVE_STREAMS_LOCK = threading.Lock()
 _ACTIVE_STREAMS = 0
@@ -119,6 +119,8 @@ def show_wall_overlay(
     title: str = "",
     subtitle: str = "",
     camera_entity_id: str = "",
+    media_ref: str = "",
+    muted: bool = True,
     duration_seconds: int = 45,
     source: str = "eva",
     wake_screensaver: bool = True,
@@ -129,6 +131,9 @@ def show_wall_overlay(
     if clean_kind not in _VALID_KINDS:
         raise ValueError(f"Ongeldig overlay-type `{clean_kind}`; kies `live_camera` of `notice`.")
 
+    if clean_kind == "media" and (not re.fullmatch(r"youtube:[a-zA-Z0-9_-]{11}", media_ref)
+                                   or not re.fullmatch(r"screen:[0-9a-f]{32}", source)):
+        raise ValueError("Ongeldige media of schermbestemming.")
     clean_cam = ""
     if clean_kind == "live_camera":
         clean_cam = validate_camera_entity_id(camera_entity_id)
@@ -137,7 +142,7 @@ def show_wall_overlay(
         dur = int(duration_seconds)
     except (TypeError, ValueError):
         dur = 45
-    dur = max(5, min(300, dur))
+    dur = max(5, min(14400 if clean_kind == "media" else 300, dur))
 
     clean_title = re.sub(r"\s+", " ", str(title or "")).strip()[:96]
     if not clean_title:
@@ -154,6 +159,7 @@ def show_wall_overlay(
         "title": clean_title,
         "subtitle": clean_sub,
         "camera_entity_id": clean_cam,
+        **({"media_ref": media_ref, "muted": muted} if clean_kind == "media" else {}),
         "duration_seconds": dur,
         "wake_screensaver": bool(wake_screensaver),
         "source": clean_src,
@@ -222,6 +228,7 @@ def get_active_wall_overlay(
         "title": str(doc.get("title") or ""),
         "subtitle": str(doc.get("subtitle") or ""),
         "camera_entity_id": cam,
+        **({"media_ref": doc.get("media_ref"), "muted": doc.get("muted") is not False} if kind == "media" else {}),
         "duration_seconds": int(doc.get("duration_seconds") or remaining),
         "remaining_seconds": remaining,
         "wake_screensaver": bool(doc.get("wake_screensaver", True)),

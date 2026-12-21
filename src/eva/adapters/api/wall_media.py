@@ -129,9 +129,11 @@ def submit_wall_turn(service, body, request, session):
     def current():
         session(request)
         return _screen(request)
+    from eva.operations.wall_playback import requested_screen
     token = destination.set(current)
     try:
-        return submit_voice_turn(service, body)
+        with requested_screen(service.runtime_root, current()):
+            return submit_voice_turn(service, body)
     finally:
         destination.reset(token)
 
@@ -246,7 +248,22 @@ def install_wall_media(app, service, session, origin, read_json, default_root):
         origin(request)
         body = await read_json(request, max_bytes=512)
         event = body.get("event")
-        if event == "local-dashboard":
+        if isinstance(event, str) and event.startswith("media-"):
+            from eva.operations import wall_playback
+            from eva.operations.wall_dashboard import wall_guest
+            if (not any(item.startswith("EvaUnifiDisplay/") for item in
+                        request.headers.get("user-agent", "").split())
+                    or await asyncio.to_thread(lambda: wall_guest(service, service._load_state()))):
+                raise HTTPException(403)
+            source = _screen(request)
+            if event == "media-ready":
+                await asyncio.to_thread(wall_playback.register, root, source)
+            elif not await asyncio.to_thread(wall_playback.record, root, source,
+                                             body.get("overlay_id"), event[6:]):
+                raise HTTPException(409)
+            elif event != "media-loading":
+                print("Eva wall player " + event, flush=True)
+        elif event == "local-dashboard":
             print("Eva wall local dashboard ready", flush=True)
         elif event in ("direct-video", "relay-image"):
             from eva.operations.wall_overlay import note_rendered

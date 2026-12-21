@@ -199,9 +199,11 @@ class FamilyAndMemoryMixin:
     def handle_wall_dashboard_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
         mapped = dict(args)
         actie = str(mapped.get("actie") or "").strip().lower()
+        if actie in ("play", "play_muted", "playback"):
+            from eva.operations.wall_playback import playback
+            return playback(self, actie, str(mapped.get("entity_id") or ""))
         if actie == "toon_live_camera":
             from eva.operations.wall_overlay import camera_result, show_wall_overlay
-
             try:
                 ov = show_wall_overlay(
                     self.runtime_root,

@@ -73,7 +73,9 @@ def verified_build(hub, cid, args, params, checks, previous, *, autonomous=True)
             or not (exact_checks(checks) if autonomous else _valid_cases(checks))):
         return {"ok": False, "status": "checks_required", "capability_id": cid, "message_nl":
                 "Gebruik zuivere code en minimaal twee verschillende fictieve invoerobjecten "
-                "in params_json._checks met elk een volledig _expect-object."}
+                "in params_json._checks met elk een volledig _expect-object. Geen velden met suffix _id. "
+                "Gebruik voor tekst uitsluitend abc, xyz of test, geen links of lege tekst. "
+                "Controleer echte invoer apart via de actuele parameters."}
     result = evaluate_skill(hub, cid=cid, hypothesis=str(args.get("description") or cid),
                             code=code, tests=json.dumps(checks), apply_live=True, autonomous=autonomous,
                             run_params=params, title=str(args.get("title") or cid))
