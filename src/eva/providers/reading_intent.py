@@ -78,3 +78,22 @@ def mentions_source(intent: str, label: str) -> bool:
 
     required = words(label) - {"de", "het", "een", "in", "van", "op", "bij"}
     return bool(required) and required <= words(intent)
+
+
+def localized_label(row: dict[str, object], label: str, words: set[str]) -> str | None:
+    """Only substitute a declared quantity suffix. Keep the complete device name."""
+    attrs = row.get("attributes")
+    kind = attrs.get("device_class") if isinstance(attrs, dict) else None
+    local = row.get("measurement_name")
+    if not isinstance(kind, str) or not isinstance(local, str) or not local.strip():
+        return None
+    for suffix in (kind.replace("_", " "), local):
+        if not label.lower().endswith(" " + suffix.lower()):
+            continue
+        device = label[:-len(suffix)].strip()
+        if "sensor" not in words:
+            device = re.sub(r"(?i)\s+sensor$", "", device)
+        projected = f"{device} {local}"
+        if device and set(re.findall(r"[^\W_]+", projected.lower())) == words:
+            return projected
+    return None

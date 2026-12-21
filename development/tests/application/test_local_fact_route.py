@@ -207,3 +207,50 @@ def test_first_measurement_uses_only_an_exact_live_source(local, monkeypatch, tm
         first = provider.explicit_action(request)
         assert first and first.arguments["operation"] == "read_local_fact"
         assert provider.explicit_command_result(request, provider.execute(request, first))
+
+
+def test_dynamic_source_labels_and_same_name_status_are_read_only(local, monkeypatch, tmp_path):
+    from dataclasses import replace
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    provider = local.provider
+    provider._ha = replace(provider._ha, api_enabled=True)
+    rows = [{"entity_id": "sensor.flux", "state": "52", "measurement_name": "Fluxwaarde",
+             "attributes": {"friendly_name": "Kas sensor Flux", "device_class": "flux", "unit_of_measurement": "u"}}]
+    provider._device_context = SimpleNamespace(catalog=lambda *_a, **_kw: rows)
+    user = turn(text="Wat is de fluxwaarde in de kas?", principal="tester")
+    call = provider.explicit_action(user)
+    assert call and call.arguments == {"target": "sensor.flux", "operation": "read_status"}
+    receipt = provider.execute(user, call)
+    answer = provider.explicit_command_result(user, receipt)
+    assert answer == "Kas Fluxwaarde is 52 u."
+    assert provider.reply_guard(user, (receipt,))(answer) == answer
+    assert not (tmp_path / "verified-controls-v1.json").exists()
+    rows.append({**rows[0], "entity_id": "sensor.other"})
+    assert provider.explicit_action(user) is None
+    assert provider.execute(user, call).output["action_admitted"] is False
+    rows.pop()
+    rows[0]["measurement_name"] = "Fluxgetal"
+    assert provider.explicit_action(user) is None
+    assert provider.explicit_action(replace(user, text="Wat was de fluxwaarde in de kas?")) is None
+
+    user = turn(text="Staat de werkbank aan?", principal="tester")
+    rows[:] = [{"entity_id": "switch.a", "state": "on", "attributes": {"friendly_name": "Werkbank"}}]
+    call = provider.explicit_action(user)
+    assert call and call.arguments["operation"] == "read_status"
+    single = provider.execute(user, call)
+    assert provider.explicit_command_result(user, single) == "Werkbank staat aan."
+    # A previous model-selected reading exists in the private binding store.
+    old = replace(single, call=replace(call, call_id="previous"))
+    provider.reply_guard(user, (old,))("ok")
+    assert (tmp_path / "verified-controls-v1.json").is_file()
+    rows.append({"entity_id": "light.b", "state": "unavailable", "attributes": {"friendly_name": "Werkbank"}})
+    assert provider.execute(user, call).output["action_admitted"] is False
+    pair = provider.explicit_action(user)
+    assert pair and pair.arguments["operation"] == "read_status"
+    receipt = provider.execute(user, pair)
+    assert receipt.output["status"] == "partial"
+    assert "Eén bron meldt aan, de andere is onbereikbaar" in provider.explicit_command_result(user, receipt)
+    rows[1]["state"] = "off"
+    assert "1 aan, 1 uit" in provider.explicit_command_result(user, provider.execute(user, pair))
+    rows[1]["attributes"]["entity_id"] = ["light.c"]
+    assert provider.explicit_action(user) is None and not local.reads

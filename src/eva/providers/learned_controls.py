@@ -17,7 +17,7 @@ from eva.operations.installer_identity_storage import atomic_write_private, read
 from eva.operations.installer_safety import owner_only_lock, require_owner_only_directory
 from eva.providers.control_intent import control_intent
 from eva.providers.house_lights import is_individual_light, light_request
-from eva.providers.reading_intent import mentions_source, reading_intent
+from eva.providers.reading_intent import localized_label, mentions_source, reading_intent
 
 _PREFIX = "eva_saved_"
 _LOG = logging.getLogger(__name__)
@@ -140,8 +140,17 @@ def _bound(turn, endpoint, name):
 
 
 def lookup(turn, endpoint, name):
+    from eva.application.voice_context import current_voice_context
     found = _bound(turn, endpoint, name)
-    return found[0] if found else None
+    if not found:
+        return None
+    call, item, _ = found
+    # Older bindings checked only one domain. Re-resolve the entire name
+    # against both domains instead of hiding a newly added namesake.
+    if (item["operation"] == "read_status" and item["target"].startswith(("light.", "switch."))
+            and current_voice_context() is None and not turn.conversation_id.startswith(("household:", "telegram:-"))):
+        return None
+    return call
 
 
 def first_source(turn, name: str, catalog) -> tuple[ConversationActionCall, list] | None:
@@ -160,9 +169,12 @@ def first_source(turn, name: str, catalog) -> tuple[ConversationActionCall, list
     if not intent or intent[0] != "read" or not callable(catalog):
         return None
     words = _sensor_terms(_subject(intent[1]))
-    if not words or not words - {"temperatuur", "sensor"} or words & {"aan", "uit"}:
+    binary = intent[1].startswith("staat ") and intent[1].endswith((" aan", " uit"))
+    if binary:
+        words = words - {"aan", "uit"}
+    if not words - {"temperatuur", "sensor"} or words & {"aan", "uit"}:
         return None
-    rows = catalog("sensor", timeout=0.15)
+    rows = catalog(("light", "switch") if binary else "sensor", timeout=0.15)
     if not isinstance(rows, list):
         return None
     matches = []
@@ -174,21 +186,46 @@ def first_source(turn, name: str, catalog) -> tuple[ConversationActionCall, list
         label = _measurement_label(label, attrs.get("device_class"), attrs.get("unit_of_measurement"))
         if _sensor_terms(set(re.findall(r"[^\W_]+", label.lower()))) == words:
             matches.append(row)
+        elif not binary and (localized := localized_label(row, label, words)):
+            matches.append({**row, "attributes": {**attrs, "friendly_name": localized}})
+    if binary and 2 <= len(matches) <= 12:
+        # Keep every namesake, including unavailable devices. Never prefer the
+        # first working device or turn a shared display name into a write target.
+        label = matches[0]["attributes"]["friendly_name"]
+        if not re.fullmatch(r"[\w -]{1,60}", label):
+            return None
+        for item in matches:
+            entity, data = item["entity_id"], item["attributes"]
+            if (not entity.startswith(("light.", "switch.")) or "entity_id" in data
+                    or entity.startswith("light.") and not is_individual_light(entity, data)
+                    or data["friendly_name"].lower() != label.lower()):
+                return None
+        args = {"operation": "read_status", "target": label}
+        key = _digest([turn.message_id, args, sorted(item["entity_id"] for item in matches)])
+        return ConversationActionCall("eva_source_live_multi_" + key[:32], name, args), matches
     if len(matches) != 1:
         return None
     row = matches[0]
     attrs = row["attributes"]
     unit = attrs.get("unit_of_measurement")
+    target = row.get("entity_id")
+    if binary:
+        args = _arguments(intent, target, "read_status")
+        if (not args or not target.startswith(("light.", "switch.")) or row["state"] not in ("on", "off")
+                or "entity_id" in attrs or target.startswith("light.") and not is_individual_light(target, attrs)):
+            return None
+        key = _digest([turn.message_id, args, attrs["friendly_name"]])
+        return ConversationActionCall("eva_source_live_" + key[:32], name, args), matches
     temperature = "temperatuur" in words
     if (not unit or not attrs.get("device_class") or row.get("state") in (None, "", "unknown", "unavailable")
             or temperature and (attrs.get("device_class") != "temperature" or str(unit).lower() != "°c")):
         return None
-    target = row.get("entity_id")
     args = _arguments(intent, target, "read_climate" if temperature else "read_status")
     if not args or not target.startswith("sensor."):
         return None
     key = _digest([turn.message_id, args, attrs["friendly_name"], unit, attrs["device_class"]])
-    return ConversationActionCall("eva_source_" + key[:32], name, args), matches
+    prefix = "eva_source_live_" if "measurement_name" in row and not temperature else "eva_source_"
+    return ConversationActionCall(prefix + key[:32], name, args), matches
 
 
 def _single(out):
@@ -377,13 +414,35 @@ def _verified_binding(turn, receipts, name):
 
 
 def first_read_result(turn, receipt, name, *, prior=()):
-    """Only a complete single reading can finish the initial model turn."""
+    """Return one verified reading or explicitly account for every namesake."""
+    if not prior and receipt.call.name == name and receipt.call.call_id.startswith("eva_source_live_multi_"):
+        data, label = receipt.output, receipt.call.arguments.get("target")
+        rows, unknown = data.get("entities", []), data.get("sources_unavailable", [])
+        states = [r.get("state") for r in rows]
+        if (not isinstance(label, str) or data.get("operation") != "read_status"
+                or data.get("status") not in {"verified", "partial"} or not rows
+                or not 2 <= len(rows) + len(unknown) == data.get("matched_count") <= 12
+                or len(unknown) != data.get("unknown_count")
+                or not all(str(r.get("name")).lower() == label.lower() for r in rows)
+                or not all(str(n).lower() == label.lower() for n in unknown)
+                or not all(state in ("on", "off") for state in states)):
+            return None
+        if len(unknown) == len(rows) == 1:
+            state = "aan" if states[0] == "on" else "uit"
+            return f"Ik zie {label} dubbel. Eén bron meldt {state}, de andere is onbereikbaar."
+        parts = [f"{states.count(k)} {v}" for k, v in (("on", "aan"), ("off", "uit")) if k in states]
+        if unknown:
+            parts.append(f"{len(unknown)} onbereikbaar")
+        return f"Ik zie {label} {len(rows) + len(unknown)} keer. " + ", ".join(parts) + "."
     if is_read(receipt.call) and (binding := _verified_binding(turn, (*prior, receipt), name)):
         return binding[2]
     return None
 
 
 def learn(turn, endpoint, receipts, name):
+    # A translated label or cross-domain name must be resolved afresh each turn.
+    if receipts and receipts[-1].call.call_id.startswith("eva_source_live_"):
+        return
     if binding := _verified_binding(turn, receipts, name):
         intent, item, _ = binding
         check_cancellation()

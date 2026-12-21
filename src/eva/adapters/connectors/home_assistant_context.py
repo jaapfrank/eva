@@ -26,6 +26,8 @@ class HomeAssistantDeviceContext:
         self._sender = None
         self._waiters = {}
         self._next_id = 20
+        self._labels_request: int | None = None
+        self._labels: dict[str, str] = {}
         self._initial = False
         self._subscriptions = set()
         self._pending = {}
@@ -41,6 +43,8 @@ class HomeAssistantDeviceContext:
             self._sender = None
             self._initial = False
             self._states = {}
+            self._labels_request = None
+            self._labels.clear()
             self._registries = {}
             self._binding = None
             self._connection_epoch = None
@@ -136,6 +140,18 @@ class HomeAssistantDeviceContext:
                 if waiter is not None:
                     waiter.set()
             elif kind == "result":
+                if self._labels_request is not None and number == self._labels_request:
+                    # Optional source vocabulary must never gate the live stream.
+                    self._labels_request = None
+                    result = frame.get("result")
+                    resources = result.get("resources") if isinstance(result, dict) else None
+                    if frame.get("success") is True and isinstance(resources, dict):
+                        prefix = "component.sensor.entity_component."
+                        self._labels = {k[len(prefix):-5]: v for k, v in resources.items()
+                            if isinstance(k, str) and k.startswith(prefix) and k.endswith(".name")
+                            and "." not in k[len(prefix):-5] and isinstance(v, str)
+                            and 0 < len(v) <= 48 and all(ch.isalpha() or ch in " -" for ch in v)}
+                    return
                 if frame.get("success") is not True:
                     raise RuntimeError("HA live context command was rejected")
                 if number in range(1, 7):
@@ -170,6 +186,8 @@ class HomeAssistantDeviceContext:
                                            "entity_registry_updated", "core_config_updated"), 3):
                 socket.send(json.dumps({"id": number, "type": "subscribe_events", "event_type": kind}))
             self._refresh()
+            self._labels_request = self._send("frontend/get_translations", language="nl",
+                                              category="entity_component", integration="sensor")
             number = self._send("ping")
             self._waiters[number] = None
         try:
@@ -265,5 +283,15 @@ class HomeAssistantDeviceContext:
         return self._read(self._inventory)
 
     def catalog(self, domain, *, timeout=2):
-        return self._read(lambda: deepcopy([row for row in self._states.values()
-            if row["entity_id"].startswith(domain + ".")]), timeout=timeout)
+        prefixes = tuple(d + "." for d in domain) if isinstance(domain, tuple) else (domain + ".",)
+
+        def project():
+            rows = deepcopy([row for row in self._states.values() if row["entity_id"].startswith(prefixes)])
+            if domain == "sensor" and self._labels:
+                for row in rows:
+                    kind = row.get("attributes", {}).get("device_class")
+                    if isinstance(kind, str) and kind in self._labels:
+                        row["measurement_name"] = self._labels[kind]
+            return rows
+
+        return self._read(project, timeout=timeout)
