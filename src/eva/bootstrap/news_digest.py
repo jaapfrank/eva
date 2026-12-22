@@ -35,15 +35,32 @@ def _scope(question, now, *, private_request=False):
     date = f"{now.day} {_MONTHS[now.month - 1]}"
     today = "vandaag" in words or date in words
     words = re.sub(rf"\b0?{date}(?: {now.year})?\b", "", words)
+    if private_request:
+        words = words.removeprefix("eva ")
     tokens = set(words.split())
     if private_request:
-        tokens.difference_update("eva kun kan wil zou je jij graag eens vertellen geven alsjeblieft aub".split())
+        tokens.difference_update("kun kan wil zou je jij graag eens vertellen geven alsjeblieft aub".split())
     if not tokens & _NEWS or tokens - (_NEWS | _HOME | _WORLD | _GENERAL):
         return (), False
     home, world = bool(tokens & _HOME), bool(tokens & _WORLD)
     if home != world:
         return ("binnenland" if home else "buitenland",), today
     return ("algemeen", "buitenland", "binnenland"), today
+
+
+def headline_question(text: str, occurred_at: str) -> str | None:
+    """Only unqualified headline requests. Project a fixed public scope, never user text."""
+    if not re.fullmatch(r"[\w\s?!.,-]{1,160}", text):
+        return None
+    words = set(re.findall(r"\w+", text.casefold()))
+    if not words & _NEWS or words & {"toon", "laat", "zien", "lees", "samenvatting", "aan", "staat", "als"}:
+        return None
+    now = datetime.fromisoformat(occurred_at).astimezone(ZoneInfo("Europe/Amsterdam"))
+    keys, today = _scope(text, now, private_request=True)
+    if not keys:
+        return None
+    area = "binnen- en buitenland" if len(keys) > 1 else keys[0]
+    return "Laatste nieuwskoppen uit " + area + (" van vandaag" if today else "")
 
 
 def _parse(raw):

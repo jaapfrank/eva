@@ -221,8 +221,7 @@ class SmartHomeFastActions:
         return (SMART_HOME_LIVE,)
 
     def __init__(self, ha_settings: HomeAssistantProviderSettings | None, *, device_context=None) -> None:
-        self._ha = ha_settings
-        self._device_context = device_context
+        self._ha, self._device_context = ha_settings, device_context
 
     def _principal_in_allowlist(self, turn: Any) -> bool:
         if self._ha is None:
@@ -398,7 +397,6 @@ class SmartHomeFastActions:
         return _guard
 
     def pending(self, turn: Any, *, step_index: int = 0) -> None:
-        _ = (turn, step_index)
         return None
 
     def _ha_request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
@@ -451,11 +449,11 @@ class SmartHomeFastActions:
             return None
 
     def execute(self, turn: Any, call: Any, *, step_index: int = 0) -> ConversationActionReceipt:
-        _ = step_index
         if call.name != SMART_HOME_LIVE.name or not self.available_for(turn):
             raise ConversationConflict("Smart-home live control is unavailable for this turn")
         args = call.arguments if isinstance(call.arguments, dict) else {}
-        if "operation" not in args or not set(args).issubset(SMART_HOME_LIVE.input_schema["properties"]):
+        properties = SMART_HOME_LIVE.input_schema["properties"]
+        if "operation" not in args or not isinstance(properties, dict) or not set(args).issubset(properties):
             raise ConversationActionInputRejected(("operation",))
 
         op = str(args.get("operation") or "")
@@ -720,9 +718,16 @@ class SmartHomeFastActions:
 
     def _dispatch(self, call: Any, args: dict[str, Any], *, op: str, current=None) -> ConversationActionReceipt:
         raw_needle, tokens = _normalize_tokens(args.get("target"))
+        exact = re.fullmatch(r"[a-z_]+\.[a-z0-9_]+", raw_needle)
+        if (current is None and exact and op in {"read_status", "read_climate"}
+                and raw_needle.partition(".")[0] in _READABLE_DOMAINS):
+            item = self._fetch_entity_state(raw_needle)
+            if (item and item.get("entity_id") == raw_needle and isinstance(item.get("state"), str)
+                    and isinstance(item.get("attributes"), dict)):
+                current = [item]
         states = self._fetch_states() if current is None else current
-        if op in {"read_status", "read_climate", "control_lights", "set_climate", "activate_scene",
-                  "control_media", "list_or_toggle_automation"} and re.fullmatch(r"[a-z_]+\.[a-z0-9_]+", raw_needle):
+        if exact and op in {"read_status", "read_climate", "control_lights", "set_climate", "activate_scene",
+                            "control_media", "list_or_toggle_automation"}:
             states = [r for r in states if r["entity_id"] == raw_needle]
 
         if op == "read_climate":
@@ -746,7 +751,7 @@ class SmartHomeFastActions:
                     else:
                         weather_items.append(_safe_summary(row))
                 elif dom == "sensor" and score > 0:
-                    attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                    attrs = row["attributes"] if isinstance(row.get("attributes"), dict) else {}
                     unit, dcls = str(attrs.get("unit_of_measurement") or ""), str(attrs.get("device_class") or "")
                     if (dcls in {"temperature", "humidity"} or "°c" in unit.casefold() or unit == "%") and "cpu" not in eid and "processor" not in eid and "battery" not in dcls:
                         if is_unavail:
@@ -839,20 +844,13 @@ class SmartHomeFastActions:
                     matched.append((score, row))
             known = [(score, row) for score, row in matched
                      if row.get("state") and row["state"] not in ("unknown", "unavailable")]
-            unavailable_rows = [
-                row for _, row in matched
-                if not row.get("state") or row["state"] in ("unknown", "unavailable")
-            ]
+            unavailable_rows = [row for _, row in matched if not row.get("state") or row["state"] in ("unknown", "unavailable")]
             unavailable_names = [_friendly_source_name(row) for row in unavailable_rows[:12]]
             selected = [(score, row) for score, row in known
                         if state_filter is None or row["state"] == state_filter]
             selected.sort(key=lambda item: (-item[0], item[1]["entity_id"]))
             completeness = "unavailable" if not matched or not known else ("partial" if unavailable_rows else "complete")
-            status = (
-                "target_not_found"
-                if not matched
-                else ("unavailable" if not known else ("partial" if unavailable_rows else "verified"))
-            )
+            status = "target_not_found" if not matched else ("verified" if completeness == "complete" else completeness)
             status_out: dict[str, Any] = {
                 "status": status,
                 "completeness": completeness,
@@ -921,7 +919,9 @@ class SmartHomeFastActions:
                 raise ConversationActionInputRejected(("target",))
             scenes = _rank_domain(states, "scene.", raw_needle, tokens)
             if not scenes:
-                return ConversationActionReceipt(call, {"status": "target_not_found", "available_scenes": [_safe_summary(r) for r in states if str(r["entity_id"]).startswith("scene.")][:12]})
+                options: dict[str, Any] = {"status": "target_not_found",
+                    "available_scenes": [_safe_summary(r) for r in states if str(r["entity_id"]).startswith("scene.")][:12]}
+                return ConversationActionReceipt(call, options)
             chosen = str(scenes[0]["entity_id"])
             return verify_changes(self, call, scenes[:1], [
                 ("/api/services/scene/turn_on", {"entity_id": chosen})], _safe_summary, "scene")

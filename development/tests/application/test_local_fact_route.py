@@ -254,3 +254,58 @@ def test_dynamic_source_labels_and_same_name_status_are_read_only(local, monkeyp
     assert "1 aan, 1 uit" in provider.explicit_command_result(user, provider.execute(user, pair))
     rows[1]["attributes"]["entity_id"] = ["light.c"]
     assert provider.explicit_action(user) is None and not local.reads
+
+
+def test_live_zone_requires_a_unique_current_measurement(local, monkeypatch, tmp_path):
+    from dataclasses import replace
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    provider = local.provider
+    provider._ha = replace(provider._ha, api_enabled=True)
+    attrs = {"friendly_name": "Atelier", "current_temperature": 18.5, "temperature_unit": "°C", "temperature": 23}
+    zone = {"entity_id": "climate.studio", "state": "off", "attributes": attrs}
+    sensors, zones = [], [zone]
+    provider._device_context = SimpleNamespace(catalog=lambda dom, **kw: zones if dom == "climate" else sensors)
+    user = turn(text="Hoe warm is het in het atelier?", principal="tester")
+    call = provider.explicit_action(user)
+    assert call and call.call_id.startswith("eva_source_live_")
+    attrs["current_temperature"] = 19.5
+    receipt = provider.execute(user, call)
+    answer = provider.explicit_command_result(user, receipt)
+    assert "19,5 graden" in answer and "23" not in answer and not local.reads
+    assert provider.reply_guard(user, (receipt,))(answer) == answer
+    assert not (tmp_path / "verified-controls-v1.json").exists()
+    for change in ({"current_temperature": None}, {"temperature_unit": "°F"}, {"friendly_name": "Atelier 2"}):
+        zones[:] = [{**zone, "attributes": {**attrs, **change}}]
+        assert provider.explicit_action(user) is None
+        assert provider.execute(user, call).output["action_admitted"] is False
+    zones[:] = [{**zone, "state": "unavailable"}]
+    assert provider.explicit_action(user) is None
+    zones.append({**zone, "entity_id": "climate.other"})
+    assert provider.explicit_action(user) is None
+    zones[:] = [zone]
+    assert provider.explicit_action(replace(user, conversation_id="telegram:-42")) is None
+    sensors.append({"entity_id": "sensor.room", "state": "16", "attributes": {
+        "friendly_name": "Atelier temperatuur", "device_class": "temperature", "unit_of_measurement": "°C"}})
+    assert provider.explicit_action(user).arguments["target"] == "sensor.room"
+    assert provider.execute(user, call).output["action_admitted"] is False
+
+
+def test_exact_read_checks_one_row_and_falls_back_on_mismatch(local, monkeypatch):
+    from dataclasses import replace
+    provider = local.provider
+    provider._ha = replace(provider._ha, api_enabled=True)
+    user = turn(text="Status?", principal="tester")
+    paths = []
+    row = {"entity_id": "light.fixture", "state": "on", "attributes": {"friendly_name": "De lamp"}}
+    def read(method, path):
+        assert method == "GET"
+        paths.append(path)
+        return row
+    monkeypatch.setattr(provider, "_ha_request", read)
+    call = ConversationActionCall("read", SMART_HOME_LIVE.name, {"target": "light.fixture", "operation": "read_status"})
+    assert provider.execute(user, call).output["entities"][0]["state"] == "on"
+    assert paths == ["/api/states/light.fixture"] and not local.reads
+    row["entity_id"] = "light.other"
+    assert not provider.execute(user, call).output["entities"]
+    assert local.reads == ["states"]
+    assert len(paths) == 2

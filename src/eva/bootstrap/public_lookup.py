@@ -87,6 +87,13 @@ class PublicLookupTool(NativeResearchTool):
     action_names = (PUBLIC_LOOKUP.name,)
     tool_name = "research.short_public_lookup"
 
+    def _check(self, request):
+        # Recovery has the admitted configuration, not the original routing hint.
+        # Reconstruct that profile before checking BOTH the envelope and the hash.
+        if isinstance(self.research, JournaledLookup):
+            self.research.restore_profile(request.tool_configuration_sha256)
+        super()._check(request)
+
     async def prepare(self, turn, call):
         if require_initiative_context(turn) is not None or call.name not in self.action_names:
             raise ConversationConflict("public lookup requires an ordinary authorized turn")
@@ -98,7 +105,17 @@ class JournaledLookup:
     """One recorded provider request, including failures with unknown usage."""
     def __init__(self, model, turn, journal, authorize, *, local_query: str = ""):
         self.local_query = local_query
-        self.model, self.turn, self.journal, self.authorize = model, turn, journal, authorize
+        from eva.adapters.model.public_lookup import PublicLookupModel
+        self.baseline = model
+        self.model = model.for_question(local_query) if isinstance(model, PublicLookupModel) else model
+        self.turn, self.journal, self.authorize = turn, journal, authorize
+
+    def restore_profile(self, digest: str) -> None:
+        from eva.adapters.model.public_lookup import PublicLookupModel
+        if not isinstance(self.baseline, PublicLookupModel) or self.research_configuration_sha256() == digest:
+            return
+        self.model = (self.baseline if self.baseline.research_configuration_sha256() == digest
+                      else self.baseline.for_question(self.turn.text))
 
     def native_research_timeout_seconds(self):
         return self.model.native_research_timeout_seconds()
@@ -215,6 +232,20 @@ class PublicLookupActions:
         adapter = PublicLookupTool(research, public_arguments)
         return PostgresExternalConversationTools(self.engine, adapter, adapter,
             authorize_turn=self._authorize)
+
+    def explicit_action(self, turn: ConversationTurn) -> ConversationActionCall | None:
+        if current_voice_context() is not None or turn.audience.kind != "private_person":
+            return None
+        from eva.bootstrap.news_digest import headline_question
+        from eva.contracts.canonical_json import canonical_sha256
+
+        question = headline_question(turn.text, turn.occurred_at)
+        if not question:
+            return None
+        args = {"question": question, "public_review": "public_unlinked", "answer_directly": True}
+        key = canonical_sha256([turn.message_id, args])[:32]
+        call = ConversationActionCall("eva_source_" + key, PUBLIC_LOOKUP.name, args)
+        return call if _standalone(turn, call) and self.available_for(turn) else None
 
     def active_context(self, turn):
         return ()

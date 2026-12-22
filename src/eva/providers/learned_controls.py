@@ -190,6 +190,26 @@ def first_source(turn, name: str, catalog) -> tuple[ConversationActionCall, list
             matches.append(row)
         elif not binary and (localized := localized_label(row, label, words)):
             matches.append({**row, "attributes": {**attrs, "friendly_name": localized}})
+    if not matches and not binary and "temperatuur" in words:
+        # A thermostat can report both a set point and a measurement. Only the
+        # current measurement of a uniquely named zone is evidence for this read.
+        zones = catalog("climate", timeout=0.15)
+        if not isinstance(zones, list):
+            return None
+        matches = [z for z in zones if isinstance(label := z["attributes"].get("friendly_name"), str)
+                   and set(re.findall(r"[^\W_]+", label.lower())) == words - {"temperatuur"}]
+        if len(matches) != 1:
+            return None
+        zone = matches[0]
+        attrs = zone["attributes"]
+        target = zone.get("entity_id")
+        args = _arguments(intent, target, "read_climate")
+        if (not args or not target.startswith("climate.") or attrs.get("temperature_unit") != "°C"
+                or zone.get("state") in (None, "", "unknown", "unavailable")
+                or not re.fullmatch(r"-?\d{1,2}(?:\.\d+)?", str(attrs.get("current_temperature")))):
+            return None
+        key = _digest([turn.message_id, args, attrs["friendly_name"], attrs["temperature_unit"]])
+        return ConversationActionCall("eva_source_live_" + key[:32], name, args), matches
     if binary and 2 <= len(matches) <= 12:
         # Keep every namesake, including unavailable devices. Never prefer the
         # first working device or turn a shared display name into a write target.

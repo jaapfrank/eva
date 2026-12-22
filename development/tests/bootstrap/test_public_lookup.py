@@ -88,7 +88,9 @@ def test_authority_checked_again_at_reply(scoped):
     guard = actions.reply_guard(turn(), [SimpleNamespace(call=SimpleNamespace(name="search_public_info"))])
     allowed[0] = False
     assert not actions.available_for(turn())
-    with pytest.raises(ConversationConflict): guard("No stale result")
+    assert guard is not None
+    with pytest.raises(ConversationConflict):
+        guard("No stale result")
 
 
 @pytest.mark.parametrize('variant', ['missing_optin', 'false_optin', 'failed', 'no_sources', 'altered_content', 'no_proof', 'too_long', 'multiple'])
@@ -189,3 +191,52 @@ def test_private_read_preserves_normal_model_path_when_not_complete(reason):
     if reason == "project":
         source = replace(source, project_id="other-project")
     assert provider.explicit_command_result(source, receipt) is None
+
+
+def test_simple_lookup_profile_is_private_to_one_request_and_recoverable(tmp_path):
+    from eva.bootstrap.public_lookup import PublicLookupTool
+    from eva.contracts.canonical_json import canonical_sha256
+    from tests.model.test_pydantic_conversation_model import _runtime_budget
+
+    t = turn(text="Wanneer gaat het museum open?")
+    base = PublicLookupModel(auth_file=tmp_path/"unused", model="gpt-6.3-astra", reasoning_effort="high",
+        resource_budget=_runtime_budget(), research_timeout_seconds=40, research_maximum_tool_calls=2)
+    assert base.for_question("Vergelijk twee musea") is base and base.for_question("") is base
+    brief = JournaledLookup(base, t, None, None, local_query=t.text)
+    args = public_arguments({"question": "Museum hours", "public_review": "public_unlinked"})
+    def payload(model):
+        return model.research_request_payload(question=args["question"], options=tuple(args["options"]), research_mode="topic")
+
+    body = payload(brief)
+    assert body["reasoning"] == {"effort": "medium"} and t.text not in str(body)
+    assert payload(base)["reasoning"]["effort"] == "high"
+    assert callable(brief.model._instructions)
+    restored = PublicLookupTool(JournaledLookup(base, t, None, None), public_arguments)
+    for model in (brief, base):
+        request = SimpleNamespace(tool_name=restored.tool_name, observation_tool_name=restored.tool_name,
+            arguments=args, observation_arguments=args, tool_configuration_sha256=model.research_configuration_sha256(),
+            expected_proof={"provider_envelope_sha256": canonical_sha256(payload(model))})
+        restored._check(request)
+        request.expected_proof = {}
+        with pytest.raises(ConversationConflict):
+            restored._check(request)
+    request.tool_configuration_sha256 = "b" * 64
+    request.expected_proof = {"provider_envelope_sha256": canonical_sha256(body)}
+    with pytest.raises(ConversationConflict):
+        restored._check(request)
+
+
+def test_current_headlines_use_the_existing_scope_and_authority():
+    from eva.application.voice_context import VoiceContext, voice_context
+    provider, _ = _private_read()
+    t = turn(text="Eva, wat zijn de laatste Nederlandse nieuwskoppen?")
+    call = provider.explicit_action(t)
+    assert call and call.arguments["question"] == "Laatste nieuwskoppen uit binnenland"
+    assert public_arguments(call.arguments)["public_review"] == "public_unlinked"
+    for text in ("Toon het nieuws", "Nieuws over sport", "Nieuws van gisteren", "Nieuws uit Duitsland",
+                 "Nieuws en zet de radio aan", "Nieuws in de agenda", "Nieuws van mijn bedrijf", "Staat Eva in het nieuws?", "Zet nieuws aan"):
+        assert provider.explicit_action(turn(text=text)) is None
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)):
+        assert provider.explicit_action(t) is None
+    provider.delegated_actions.available_action_names = lambda _: ()
+    assert provider.explicit_action(t) is None
