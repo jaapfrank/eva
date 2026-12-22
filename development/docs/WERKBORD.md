@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 22 december · #194, #73, #340, #365, #367. Kern en werker draaien d3e62571. Lokale herhaling van 188 stappen in 33 opdrachten gaf dezelfde toolresultaten aan het model. Voorbereiding van de 33 sets samen daalde van 598 naar 192 ms. In de proef voor een privéconcept gingen de werkinstructies van 3.100 naar 1.418 tokens. In een aparte database hervat met één uitvoering en één oplevering. Toets in dagelijks gebruik of Eva minder herhaald zoekt, eerder antwoordt en na onderbreking zelfstandig afmaakt met actuele broncontrole. Bewaak ook de eerdere elf afwijzingen en de fysieke proeven voor #72, #353, #100 en #131.
+Volgende stap: 22 december · #194, #73, #365. Kern en werker draaien ae035178. In de geïsoleerde privétekstproef met de eigen modelverbinding daalden drie openbare opdrachten samen van 9 naar 5 modelaanroepen en van 58,8 naar 31,3 s. Nieuws na installatie opnieuw 4,1 s met vier bronlinks. De voorbereiding uit d3e62571 blijft behouden. Volg in dagelijks gebruik of gecontroleerde antwoorden volledig blijven, ook bij vervolgwerk en onderbrekingen. Meet ook de wachttijd van online bronnen en de andere taaksoorten. Behoud de fysieke proeven voor #72, #353, #100 en #131.
 
 ## Voortgang
 
