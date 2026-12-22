@@ -298,15 +298,24 @@ test('a verified public fact keeps playing PCM across a guest switch',async t=>{
 });
 
 test('native interruption, privacy change or wrong turn cuts all queued speech',async()=>{
-  for (const kind of ['interrupt','guest','wrong']) {
+  for (const kind of ['interrupt','guest','stale','wrong']) {
     const w=wall('pcm');
     await tick();
     w.send(record({pcm24:'AQI='}).repeat(3));
     await tick();
-    if (kind==='interrupt') w.interrupt();
+    const timing=w.pc.evaTiming;
+    if (kind==='interrupt') {
+      Object.assign(timing,{first_onset_ms:1540,first_uplink_ms:285,play_ms:1420});
+      w.interrupt();
+      assert.equal(w.pc.evaTiming.first_onset_ms,1540);
+      assert.equal(w.pc.evaTiming.first_uplink_ms,285);
+      assert.equal(w.pc.evaTiming.play_ms,undefined);
+    }
+    if (kind==='stale') { w.pc.signalingState='closed'; await new Promise(resolve=>setTimeout(resolve,140)); }
     if (kind==='guest') { w.window.evaWallPrivate=true; await new Promise(resolve=>setTimeout(resolve,140)); }
     if (kind==='wrong') w.send(record({turn_id:'old',pcm24:'AQI='}));
     await tick();
+    if (kind!=='wrong') assert.equal(timing.playback_code,kind==='guest'?7:6);
     assert.equal(w.queued.length,3);
     assert.ok(w.queued.every(n=>n.stopped));
     assert.equal(w.pc.evaDelivery.played_replies,0);

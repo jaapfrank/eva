@@ -45,6 +45,28 @@
       worker.postMessage({pcm,reference},[pcm.buffer,reference.buffer]);
     }};
   }
+  // Catch up after dialing without further raising the pitch. Overlap
+  // similar waveforms only in the queued copy for RTP. The 22 ms fade
+  // covers the entire 16–22 ms shift, including any transient in between.
+  function overlapOpening(channel) {
+    if (channel.length!==960) return 0;
+    let skip=0, best=0.56;
+    for (let shift=256;shift<=352;shift+=2) {
+      let energy=0, error=0;
+      for (let i=128;i<480;i++) {
+        const a=channel[i], b=channel[i+shift];
+        energy+=a*a+b*b;
+        error+=(a-b)*(a-b);
+      }
+      if (energy>0.0004 && error<best*energy) { best=error/energy; skip=shift; }
+    }
+    if (skip) {
+      for (let i=128;i<480;i++) channel[i]+=(channel[i+skip]-channel[i])*(i-128)/352;
+      channel.copyWithin(480,480+skip);
+    }
+    return skip;
+  }
+
   // Only the Android app transfers this private MessagePort to the paired top-level page.
   // The WebView never opens the mic, processes idle PCM or starts a second recorder.
   if (window.EvaDisplayNative?.hasWallMicrophone?.() && window.top===window && location.pathname==='/wand') {
@@ -112,7 +134,7 @@
         const dest=ctx.createMediaStreamDestination();
         const queue=[];
         let live=false, monitor, timer, samples=0, next=0, ended=false, prev=0, hp=0;
-        let quietSamples=0, spoke=false, lastVoice;
+        let quietSamples=0, spoke=false, lastVoice, lag;
         // A single, continuous RTP sender. Queue only while negotiating, then
         // run down the pre-roll without replacing tracks or skipping syllables.
         function pump() {
@@ -133,10 +155,11 @@
               break;
             }
             quietSamples+=frame.length;
-          } while (samples>=3840 && (!spoke || quietSamples>12800) &&
+          } while (samples>=(spoke ? 960 : 3840) && (!spoke || quietSamples>12800) &&
                    queue.slice(0,3).every(f=>f.frame.every(x=>Math.abs(x)<=14)));
           const buf=ctx.createBuffer(1,frame.length,16000);
           const chan=buf.getChannelData(0);
+          let voiced=false;
           for (let i=0;i<frame.length;i+=320) {
             let square=0;
             for (let j=i;j<i+320;j++) {
@@ -144,18 +167,22 @@
               hp=0.957*(hp+s-prev); prev=s; square+=hp*hp;
             }
             const rms=Math.sqrt(square/320);
-            if (rms>0.004) lastVoice=captured+(i+320)/16;
+            if (rms>0.004) { lastVoice=captured+(i+320)/16; voiced=true; }
             monitor?.feed(frame.subarray(i,i+320),rms,0.004);
           }
           const node=ctx.createBufferSource();
           node.buffer=buf;
           node.connect(dest);
           node.onended=()=>node.disconnect();
-          const rate=samples>6400 ? 1.18 : samples>2400 ? 1.06 : 1;
+          const overlap=samples>6400 && !call.aec ? overlapOpening(chan) : 0;
+          const rate=samples>6400 && !overlap ? 1.18 : samples>0 ? 1.06 : 1;
+          const duration=buf.duration-overlap/16000;
           node.playbackRate.value=rate;
           next=Math.max(next,ctx.currentTime+0.012);
-          node.start(next);
-          next+=buf.duration/rate;
+          node.start(next,0,duration);
+          next+=duration/rate;
+          // Age of the last voiced packet on the outgoing audio clock.
+          if (voiced) lag=Math.max(0,Math.round(Date.now()-captured-frame.length/16+(next-ctx.currentTime)*1000));
           pump();
         }
         function deadline() {
@@ -163,7 +190,7 @@
           timeout=setTimeout(fail,4000);
         }
         call={
-          ctx, fail:onError, get lastVoice(){return lastVoice;},
+          ctx, fail:onError, get lastVoice(){return lastVoice;}, get lag(){return lag;},
           push(pcm) {
             deadline();
             if (call.aec) call.aec.push(pcm);
@@ -1593,6 +1620,7 @@
         clearTimeout(poll);
         const end=mic?.lastVoice;
         if (!timing || timing.onset_ms!==undefined || !end || !ctx.createAnalyser) return;
+        timing.uplink_ms=mic.lag;
         if (!meter) {
           meter=keep(ctx.createAnalyser());
           meter.fftSize=1024;
@@ -1603,7 +1631,11 @@
         function sample() {
           if (signal.aborted || Date.now()>until) return;
           meter.getFloatTimeDomainData(frame);
-          if (frame.some(x=>Math.abs(x)>0.004)) timing.onset_ms=Math.max(0,Math.round(Date.now()-end));
+          if (frame.some(x=>Math.abs(x)>0.004)) {
+            timing.onset_ms=Math.max(0,Math.round(Date.now()-end));
+            timing.first_onset_ms ??= timing.onset_ms;
+            timing.first_uplink_ms ??= timing.uplink_ms;
+          }
           else poll=setTimeout(sample,16);
         }
         poll=setTimeout(sample,16);
@@ -2732,9 +2764,14 @@
         const timeout=setTimeout(timedOut,70000);
         const cancelFile=()=>finish(false);
         const interrupt=fileStop=()=>{stage(6);cancelFile();};
+        function current() {
+          if (finished) return false;
+          if (!active()) interrupt();
+          else if (!allowed()) { stage(7); cancelFile(); }
+          return !finished;
+        }
         function checkPrivacy() {
-          if (finished) return;
-          if (!active() || !allowed()) { stage(7);cancelFile();return; }
+          if (!current()) return;
           privacy=setTimeout(checkPrivacy,100);
         }
         if (audio) {
@@ -2755,14 +2792,14 @@
               await waking;
               clearTimeout(idle);
             }
-            if (finished || !active() || !allowed()) return cancelFile();
+            if (!current()) return;
           }
           const res=await fetch('/internal/v1/appliance/living/realtime/turn',{
             method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
             signal:transfer.signal,body:JSON.stringify({session_id:data.session_id,turn_token:data.turn_token,
               speech_for:id,text,...(streamAudio ? {stream_audio:true} : {})})
           });
-          if (finished || !res.ok || !active()) return cancelFile();
+          if (!current() || !res.ok) return cancelFile();
           if (audio) detach=speak.readFile(audio);
           if (!streamAudio || !res.headers || (res.headers.get('content-type')||'').split(';')[0]!=='application/x-ndjson') {
             if (!audio) return cancelFile();
@@ -2796,21 +2833,21 @@
             buffer.onerror=cancelFile;
           }
           let rest='', size=0, count=0;
-          while (!finished && active()) {
+          while (current()) {
             const chunk=await stream.read();
-            if (finished || chunk.done || !active() || (size+=chunk.value.length)>(pcm ? 4100000 : 2300000)) return cancelFile();
+            if (!current() || chunk.done || (size+=chunk.value.length)>(pcm ? 4100000 : 2300000)) return cancelFile();
             const lines=(rest+decoder.decode(chunk.value,{stream:true})).split('\n');
             rest=lines.pop();
             if (rest.length>131072) return cancelFile();
             for (const line of lines) {
-              if (finished || !active() || !allowed()) return cancelFile();
+              if (!current()) return;
               const part=JSON.parse(line);
               if (part.turn_id!==id) return cancelFile();
               if (part.done===true && count && !part.mp3 && !part.pcm24) {
                 clearTimeout(idle);
                 complete=true;
                 stage(4);
-                if (pcm) finish(await pcm.drain() && active() && allowed());
+                if (pcm) finish(await pcm.drain() && current());
                 else media.endOfStream();
                 return;
               }
@@ -2841,6 +2878,10 @@
         load().catch(cancelFile);
       });
     }
+    function nextTiming() {
+      const {first_onset_ms,first_uplink_ms}=pc.evaTiming || {};
+      return pc.evaTiming=first_onset_ms===undefined ? {} : {first_onset_ms,first_uplink_ms};
+    }
     let busy=0;
     async function submit(id, transcript, script=false) {
       if (closed || !id || seen.has(id) || !clean(transcript)) return;
@@ -2850,7 +2891,7 @@
       // Only counters for the latest live response. Zero is receipt of
       // the final user transcript, NOT the acoustic end of speech.
       const start = Date.now(), elapsed = () => Math.max(0,Date.now()-start);
-      const timing = script ? null : (pc.evaTiming={});
+      const timing = script ? null : nextTiming();
       busy++;
       if (!script) event({type:'delegation.created'});
       let text='', played=false, approved=transcript, publicFact=false;
@@ -3293,7 +3334,7 @@
       if (direct) {
         question={id:inputId,visual:offload && wantsDocument(candidate.words)};
         if (pcmAudio) {
-          pc.evaTiming={};
+          nextTiming();
           speak.wake?.()?.catch(()=>{});
         }
         waitForFinal(question);

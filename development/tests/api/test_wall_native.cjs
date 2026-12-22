@@ -185,5 +185,48 @@ test('the opening catches up during queued silence without dropping soft speech 
   assert.ok(sent.indexOf(16)>=3 && sent.indexOf(16)<=4);
   assert.ok(sent.indexOf(33)-sent.indexOf(-18)>=14);
   assert.ok(values.length-sent.length>=24);
+  const old=sent.length;
+  for(let i=0;i<18;i++)port.onmessage({data:':'+Buffer.alloc(1920).toString('base64')});
+  for(let i=0;i<20;i++){ctx.currentTime+=.06;pending?.();}
+  assert.ok(sent.length-old<=16);
   window.evaNativeMic.finish();
+});
+
+test('only similar queued speech overlaps on the sender and the speaker check retains every sample',()=>{
+  let listen, pending;
+  const heard=[],sent=[];
+  const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener:(_,fn)=>{listen=fn;}};
+  window.top=window;
+  class AudioContext {
+    currentTime=0;
+    async resume(){} async close(){}
+    createMediaStreamDestination(){return {stream:{getTracks:()=>[]}};}
+    createBuffer(_,len,rate){const a=new Float32Array(len);return {getChannelData:()=>a,duration:len/rate};}
+    createBufferSource(){return {playbackRate:{},connect(){},disconnect(){},start(at,_,duration){
+      const samples=this.buffer.getChannelData();
+      sent.push({at,duration,rate:this.playbackRate.value,samples});
+    }};}
+  }
+  vm.runInNewContext(src,{window,location:{pathname:'/wand'},AudioContext,atob,btoa,AbortController,
+    setTimeout(fn,ms){if(ms<4000)pending=fn;return 1;},clearTimeout(){}});
+  const port={postMessage(){}};
+  listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
+  const native=window.evaNativeMic, mic=native.open(()=>assert.fail());
+  const vowel=Int16Array.from({length:960},(_,i)=>2000*Math.sin(i*Math.PI/40));
+  const click=new Int16Array(960);
+  click[421]=2500;
+  const input=[click,...Array(20).fill(vowel)];
+  for(const frame of input) port.onmessage({data:':'+Buffer.from(frame.buffer).toString('base64')});
+  mic.start({feed:f=>heard.push(...f)});
+  for(let i=0;i<50 && sent.length<input.length;i++){mic.ctx.currentTime+=.02;pending?.();}
+  assert.deepEqual(heard,input.flatMap(x=>Array.from(x)));
+  assert.equal(sent.length,input.length);
+  assert.equal(sent[0].duration,.06);
+  assert.equal(sent[0].samples[421]*32768,2500);
+  assert.ok(sent[1].duration<.045);
+  assert.deepEqual(Array.from(sent[1].samples.slice(0,640),x=>Math.round(x*32768)),Array.from(vowel.slice(0,640)));
+  assert.ok(Math.abs(sent[2].at-sent[1].at-sent[1].duration/sent[1].rate)<1e-6);
+  assert.equal(sent.at(-1).duration,.06);
+  assert.equal(sent.at(-1).rate,1);
+  native.finish();
 });
