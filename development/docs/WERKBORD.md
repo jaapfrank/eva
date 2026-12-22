@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 22 december · #194, #73, #340, #365, #367. Eén ondernemende huisgenoot die initiatief neemt, taken afmaakt en leert. Kern en werker draaien e98736f5 voor de vier gewijzigde bestanden. De kern slaat de ongebruikte geschiedenislezing over en stuurt drie ongevraagde projectlijsten niet meer mee. Elf eerdere afwijzingen krijgen bij herbeoordeling een gerichte diagnose. Minder modelrondes in dagelijks gebruik en snellere hoorbare antwoorden zijn nog onbewezen. Volg één taak via onderbreking en herstart tot broncontrole en eenmalige bezorging. Meet daarna hergebruik met minder rondes. Behoud de fysieke proeven voor #72, #353, #100 en #131.
+Volgende stap: 22 december · #194, #73, #340, #365, #367. Kern en werker draaien d3e62571. Lokale herhaling van 188 stappen in 33 opdrachten gaf dezelfde toolresultaten aan het model. Voorbereiding van de 33 sets samen daalde van 598 naar 192 ms. In de proef voor een privéconcept gingen de werkinstructies van 3.100 naar 1.418 tokens. In een aparte database hervat met één uitvoering en één oplevering. Toets in dagelijks gebruik of Eva minder herhaald zoekt, eerder antwoordt en na onderbreking zelfstandig afmaakt met actuele broncontrole. Bewaak ook de eerdere elf afwijzingen en de fysieke proeven voor #72, #353, #100 en #131.
 
 ## Voortgang
 
