@@ -133,6 +133,11 @@ class JournaledLookup:
             from eva.bootstrap.news_digest import news_digest
 
             artifact = news_digest(question, kwargs["title"], kwargs["researched_at"], local_query=self.local_query)
+            if artifact is None and self.local_query:
+                from eva.bootstrap.public_facts import fact_artifact, public_fact
+                fact = public_fact(self.local_query)
+                if fact and fact.question == question:
+                    artifact = fact_artifact(fact, kwargs["title"], kwargs["researched_at"])
             self.authorize(self.turn)
             if artifact is not None:
                 # The native tool persists the source receipt. No model was called.
@@ -241,8 +246,16 @@ class PublicLookupActions:
 
         question = headline_question(turn.text, turn.occurred_at)
         if not question:
-            return None
+            from eva.bootstrap.public_facts import public_fact
+            fact = public_fact(turn.text)
+            if not fact:
+                return None
+            question = fact.question
         args = {"question": question, "public_review": "public_unlinked", "answer_directly": True}
+        try:
+            public_arguments(args)
+        except ConversationActionInputRejected:
+            return None
         key = canonical_sha256([turn.message_id, args])[:32]
         call = ConversationActionCall("eva_source_" + key, PUBLIC_LOOKUP.name, args)
         return call if _standalone(turn, call) and self.available_for(turn) else None
