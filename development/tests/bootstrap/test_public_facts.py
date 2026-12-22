@@ -77,3 +77,83 @@ def test_uses_live_measurement_or_falls_back_to_original_search(provider, monkey
     value["unit"] = "unrecognized"
     lookup.research_current_options(**args)
     model.research_current_options.assert_called_once_with(**args)
+
+
+def test_spoken_question_and_room_metadata_stay_local(provider):
+    from dataclasses import replace
+    text = "Hé Eva, hoe hoog is de Proeftoren?"
+    speaker = "[Stemherkenning: geverifieerde spreker is Tester (93% stemmatch)] "
+    room = replace(turn(text=speaker + text), conversation_id="dashboard:fixture")
+    call = provider.explicit_action(room)
+    assert call and call.arguments["question"] == "Wat is de hoogte van de Proeftoren? Geef de bron."
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None, literal_speech=True)):
+        ordinary = replace(room, conversation_id="voice:fixture", text=text)
+        assert provider.explicit_action(ordinary).arguments == call.arguments
+        assert provider.explicit_action(replace(ordinary, text=text + " Laat ook een kaart zien.")) is None
+        assert provider.explicit_action(replace(ordinary, conversation_id="household:guest:fixture")) is None
+        assert provider.explicit_action(replace(turn(text=text, principal="guest-room-visitor"), conversation_id="voice:fixture")) is None
+
+
+def test_generic_field_learns_only_verified_route_then_reads_again(provider, tmp_path, monkeypatch):
+    from dataclasses import replace
+    import asyncio
+    import hashlib
+    import json
+    from eva.application.research import ResearchSource
+    from eva.providers import learned_controls
+
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    (tmp_path / "nlwiki-properties.tsv").write_text("\nvoorbeeldmaker\tP4242\n")
+    raw = "Wie is de voorbeeldmaker van de Proeftoren?"
+    t = replace(turn(text=raw), conversation_id="dashboard:fixture")
+    fact = facts.public_fact(raw)
+    assert fact and fact.prop == "P4242" and provider.explicit_action(t)
+    assert facts.public_fact("Wat is het privégeheim van de Proeftoren?") is None
+    data = {"reference": "Alpha", "article": "Alpha"}
+    seen = []
+
+    async def reference(f):
+        seen.append("reference")
+        await asyncio.sleep(.01)
+        return facts._named_answer(f, data["reference"]), [ResearchSource(f.name, "https://www.wikidata.org/wiki/Q42")]
+
+    async def article(f):
+        seen.append("article")
+        return facts._named_answer(f, data["article"]), [ResearchSource(f.name, "https://nl.wikipedia.org/wiki/Proeftoren")]
+
+    monkeypatch.setattr(facts, "_read", reference)
+    monkeypatch.setattr(facts, "_article", article)
+    now = [100]
+    monkeypatch.setattr(learned_controls, "time", lambda: now[0])
+    answer, links = asyncio.run(facts._ranked(fact, t))
+    assert set(seen) == set(data) and "nl.wikipedia.org" in links[0].url
+    receipt = SimpleNamespace(output={"result": {"provider": "wikidata+nlwiki", "question": fact.question,
+        "content_sha256": hashlib.sha256(answer.encode()).hexdigest()}})
+    facts.remember_source(t, raw, receipt, tuple(s.url for s in links))
+    path = tmp_path / "verified-controls-v1.json"
+    assert len(json.loads(path.read_text())) == 1
+    assert all(word not in path.read_text() for word in ("Alpha", "Proeftoren", "voorbeeldmaker", t.principal_id))
+    assert facts._binding(turn(text=raw, principal="other"), fact) is None
+    seen.clear()
+    assert asyncio.run(facts._ranked(fact, replace(t, conversation_id="voice:fixture")))[0] == answer
+    assert seen == ["article"]
+    now[0] += 3601
+    assert facts._binding(t, fact) is None
+    facts.remember_source(t, raw, receipt, tuple(s.url for s in links))
+    seen.clear()
+    data["article"] = "Beta"
+    with pytest.raises(ValueError):
+        asyncio.run(facts._ranked(fact, t))
+    assert seen == ["article", "reference"]
+    assert facts._binding(t, fact) is None
+    data["reference"] = "Beta"
+    assert "Beta" in asyncio.run(facts._ranked(fact, t))[0]
+
+
+def test_infobox_does_not_accept_ambiguous_values_or_page_prose():
+    row = "<tr><th>Label</th><td><a>Test</a></td></tr>"
+    frame = '<table class="infobox"><tbody>{}</tbody></table>'
+    assert facts._cell(frame.format(row), "label") == "Test"
+    for other in (frame.format(row * 2), row, frame.format(row.replace("Label", "Other"))):
+        with pytest.raises(ValueError):
+            facts._cell(other, "label")

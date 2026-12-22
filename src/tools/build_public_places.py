@@ -9,6 +9,7 @@ that file atomically in Eva's runtime data directory. No download on a user turn
 from __future__ import annotations
 
 import gzip
+import json
 from pathlib import Path
 import re
 import sys
@@ -45,5 +46,30 @@ def build(folder: Path) -> None:
             print(key, *entry, sep="\t")
 
 
+def properties(source: Path) -> None:
+    """Optional nlwiki-properties.tsv from a Wikidata SPARQL JSON export.
+
+    SELECT ?p ?label ?kind WHERE { ?p wikibase:propertyType ?kind; rdfs:label ?label .
+    FILTER(LANG(?label) = "nl") }
+    """
+    labels: dict[str, str | None] = {}
+    for row in json.loads(source.read_bytes())["results"]["bindings"]:
+        if row["kind"]["value"] != "http://wikiba.se/ontology#WikibaseItem":
+            continue
+        name = row["label"]["value"].casefold()
+        code = row["p"]["value"].rsplit("/", 1)[-1]
+        if re.fullmatch(r"[^\W\d_][\w -]{1,48}", name) and re.fullmatch(r"P[1-9]\d{0,6}", code):
+            labels[name] = code if name not in labels else None
+    if not labels:
+        raise ValueError("No public property labels")
+    print()
+    for name, code in sorted(labels.items()):
+        if code:
+            print(name, code, sep="\t")
+
+
 if __name__ == "__main__":
-    build(Path(sys.argv[1]))
+    if sys.argv[1] == "--properties":
+        properties(Path(sys.argv[2]))
+    else:
+        build(Path(sys.argv[1]))

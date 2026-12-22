@@ -57,7 +57,7 @@ def _intent(turn, *, fact=False):
 def _entry(turn, endpoint, intent, *, save=None, forget=None):
     kind, subject, _ = intent
     from eva.application.voice_origin import current_origin
-    origin = current_origin(turn)
+    origin = None if kind == "public" else current_origin(turn)
     if origin and not origin.room:
         return None
     station = (origin.device, origin.room) if origin else ()
@@ -65,6 +65,8 @@ def _entry(turn, endpoint, intent, *, save=None, forget=None):
                    turn.audience.kind, endpoint, kind, sorted(sensor_terms(reading_subject(subject))) if kind == "read" else subject])
     directory = core_model_provider_dir()
     path = directory / "verified-controls-v1.json"
+    if kind == "public":
+        key = "public:" + key
     try:
         if save is None and not path.is_file():
             return None
@@ -85,9 +87,13 @@ def _entry(turn, endpoint, intent, *, save=None, forget=None):
                 return None
             store.pop(key, None)
             if save:
-                store[key] = {**save, "until": now + 30 * 86400}
-            keep = sorted(((k, v) for k, v in store.items() if v["until"] > now),
-                          key=lambda pair: pair[1]["until"])[-128:]
+                # Recompare public sources hourly, even if the preferred one has not changed.
+                store[key] = {**save, "until": now + (3600 if kind == "public" else 30 * 86400)}
+            # Source hints must not evict any household control.
+            keep = []
+            for public in (False, True):
+                entries = ((k, v) for k, v in store.items() if v["until"] > now and k.startswith("public:") == public)
+                keep.extend(sorted(entries, key=lambda pair: pair[1]["until"])[-128:])
             atomic_write_private(path, json.dumps(dict(keep), sort_keys=True).encode())
     except (OSError, KeyError, ValueError, TypeError, RuntimeError):
         _LOG.warning("Verified control storage unavailable")
