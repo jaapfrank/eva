@@ -289,6 +289,21 @@ def test_repair_can_preserve_reorder_and_extend_original_suite(via_repair):
     assert completed_tool_evidence(receipts)
 
 
+@pytest.mark.parametrize("bad_input,bad_output,reason", [
+    (True, False, "fixture_input"), (False, True, "fixture_output"), (True, True, "fixture_both"),
+])
+def test_bad_fixtures_get_specific_guidance_without_copying_values(bad_input, bad_output, reason):
+    checks = [{**c, **({"source_id": "untrusted"} if bad_input else {}),
+               **({"_expect": {"rows": ["untrusted"]}} if bad_output else {})} for c in CHECKS]
+    rejected = invocation("first", create(_checks=checks), {**FAILED, "status": "checks_required"})
+    assert skill_gap([rejected]) == SkillGap(reason, True)
+    hint = recovery_guidance(reason)
+    assert "untrusted" not in hint and "source_id" not in hint and "afgekeurd" in hint
+    fixed = invocation("fixed", create(), BUILT)
+    assert skill_followup_allowed([rejected], fixed.call, recovering=True)
+    assert completed_tool_evidence([rejected, fixed])
+
+
 @pytest.mark.parametrize("checks", [[CHECKS[0]], [{"a": 9, "_expect_keys": ["answer"]}], "invalid"])
 def test_missing_or_invalid_checks_can_be_replaced_without_losing_a_prior_valid_suite(checks):
     rejected = invocation("invalid", create(_checks=checks), {**FAILED, "status": "checks_required"})

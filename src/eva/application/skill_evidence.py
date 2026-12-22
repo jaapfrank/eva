@@ -78,6 +78,20 @@ def _candidate_hashes(source):
         return set()
 
 
+def _check_reason(cases: object) -> str:
+    """Explain a pre-execution rejection without echoing any candidate data."""
+    from eva.operations.mcp_plugins.skill_contract import _synthetic
+
+    if (isinstance(cases, list) and 2 <= len(cases) <= 12
+            and all(isinstance(c, dict) and isinstance(c.get("_expect"), dict)
+                    and c["_expect"] and "_expect_keys" not in c for c in cases)):
+        inputs = any(not _synthetic({k: v for k, v in c.items() if k != "_expect"}) for c in cases)
+        outputs = any(not _synthetic(c["_expect"]) for c in cases)
+        if inputs or outputs:
+            return "fixture_both" if inputs and outputs else "fixture_input" if inputs else "fixture_output"
+    return "checks_required"
+
+
 def _evaluate(name, args, result, cid, previous):
     from eva.operations.mcp_plugins.skill_evaluation import _matches, exact_checks
 
@@ -97,7 +111,7 @@ def _evaluate(name, args, result, cid, previous):
     if result.get("ok") is False:
         if status == "checks_required":
             # The host rejected this attempt before running user code.
-            return _Pending(SkillGap("checks_required", True), target)
+            return _Pending(SkillGap(_check_reason(cases), True), target)
         if status in ("verification_failed", "pending_checks") and (
                 result.get("retry_safe") is True or (action == "create_or_update" and _pure_code(args.get("python_code")))):
             reason = "repair_required" if status == "pending_checks" or exact_checks(cases) else "checks_required"

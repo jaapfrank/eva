@@ -893,15 +893,15 @@ class PostgresHindsightMemoryRuntime:
                             turn.conversation_id, turn.message_id, answer, (), turn.occurred_at,
                             "core:public-computation",
                         ))
-                durable_recent = journal.recent(turn, exclude_message_id=turn.message_id)
-                recent = (voice.recent if voice is not None
-                          else tuple((*recent_messages, *durable_recent)[-12:]))
                 from eva.bootstrap.private_continuity import with_private_continuity
-                if (voice is None and recent_messages and turn.conversation_id.startswith("telegram:")
-                        and turn.audience.kind == "private_person"):
-                    # The in-process Telegram adapter may supply a confirmed local
-                    # answer that deliberately bypassed the ordinary journal.
-                    recent = tuple(sorted((*durable_recent, *recent_messages), key=lambda m: m.occurred_at)[-12:])
+                if voice is not None:
+                    recent = voice.recent
+                else:
+                    history = journal.recent(turn, exclude_message_id=turn.message_id)
+                    if recent_messages and turn.conversation_id.startswith("telegram:") and turn.audience.kind == "private_person":
+                        recent = tuple(sorted((*history, *recent_messages), key=lambda m: m.occurred_at)[-12:])
+                    else:
+                        recent = (*recent_messages, *history)[-12:]
                 recent = with_private_continuity(self, turn, recent)
                 from eva.bootstrap.family_life import with_family_context
                 recent = with_family_context(self, turn, recent)

@@ -473,7 +473,13 @@ def test_hermes_working_memory_person_isolation_and_on_demand_skills(
         text="Hoe warm is het vandaag buiten?",
         occurred_at=now_iso,
     )
+    (mp_dir / "autonomous-missions.json").write_text(
+        '{"missions":[{"titel":"demo_mission","status":"actief"}]}')
+    (mp_dir / "connection-goals.json").write_text('{"goals":{"a":{"goal_nl":"demo_goal"}}}')
+    (mp_dir / "engineering-workspace").mkdir(exist_ok=True)
+    (mp_dir / "engineering-workspace" / "demo_file.py").touch()
     unrelated_ctx = "\n".join(str(x) for x in actions.active_context(unrelated_turn))
+    assert not any(token in unrelated_ctx for token in ("demo_mission", "demo_goal", "demo_file"))
     assert "zigbee_deursensor_herkoppelen" in unrelated_ctx
     assert "dichtstbijzijnde router" not in unrelated_ctx  # No prompt bloat when unrelated!
 

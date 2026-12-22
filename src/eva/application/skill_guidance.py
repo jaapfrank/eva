@@ -112,7 +112,15 @@ def recovery_guidance(reason: str) -> str:
     if reason == "public_source_unverified":
         return ("Er is geen gecontroleerde actuele bronwaarde. Gebruik geen oude gegevens en meld geen "
                 "geslaagde uitvoering. Respecteer ingetrokken rechten.")
-    if reason == "checks_required":
+    rejected = {"fixture_input": "de proefinvoer", "fixture_output": "_expect",
+                "fixture_both": "zowel de proefinvoer als _expect"}.get(reason)
+    if rejected:
+        step = (f"De proeven zijn afgekeurd op veldnamen of waarden in {rejected}. "
+                "Herstel de bestaande proeven. Gebruik ook in geneste objecten neutrale sleutels "
+                "zoals item of result (geen id, name of mail), kleine getallen en voor tekst abc of xyz. "
+                "Houd minstens twee verschillende invoeren met volledige juiste _expect. "
+                "Pas de berekening zo nodig aan zonder de echte invoer of de gevraagde uitkomst te wijzigen.")
+    elif reason == "checks_required":
         step = ("Vul _checks aan met twee verschillende fictieve invoeren met elk een volledige "
                 "onafhankelijk berekende _expect. Alleen veldnamen zijn onvoldoende.")
     elif reason == "run_required":

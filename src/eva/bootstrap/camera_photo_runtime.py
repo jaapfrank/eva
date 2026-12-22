@@ -564,7 +564,7 @@ class CameraPhotoConversationActions:
         except Exception:
             pass
 
-        # 6. Eva's Published Creations (Atelier) & Active Autonomous Missions
+        # Project files, missions and connection goals have their own tools.
         try:
             cr_file = mp_dir / "creations-index.json"
             cr_raw = _read_json_mtime_cached(cr_file)
@@ -576,46 +576,6 @@ class CameraPhotoConversationActions:
                 ]
                 if cr_list:
                     lines.append("Jouw gepubliceerde creaties in het Atelier (`maak_en_publiceer_creatie`): " + " ; ".join(cr_list))
-
-            if is_owner_turn:
-                ms_file = mp_dir / "autonomous-missions.json"
-                ms_raw = _read_json_mtime_cached(ms_file)
-                if isinstance(ms_raw, dict):
-                    act_m = [
-                        f"{m.get('titel')} ({m.get('status')}): {str(m.get('volgende_stap_of_inzicht') or '')[:120]}"
-                        for m in (ms_raw.get("missions") or [])[:5]
-                        if isinstance(m, dict) and m.get("status") == "actief"
-                    ]
-                    if act_m:
-                        lines.append("Jouw lopende autonome missies (`beheer_autonome_missies`): " + " | ".join(act_m))
-
-                eng_dir = mp_dir / "engineering-workspace"
-                if eng_dir.is_dir():
-                    eng_files = [
-                        f"{p.name} ({p.stat().st_size}B)"
-                        for p in sorted(eng_dir.iterdir(), key=lambda x: -x.stat().st_mtime)[:10]
-                        if p.is_file() and not p.is_symlink()
-                    ]
-                    if eng_files:
-                        lines.append(
-                            "Aanwezige bestanden in je engineering-workspace: "
-                            + ", ".join(eng_files)
-                        )
-
-                cg_file = mp_dir / "connection-goals.json"
-                cg_raw = _read_json_mtime_cached(cg_file)
-                if isinstance(cg_raw, dict):
-                    cg_goals = cg_raw.get("goals")
-                    if isinstance(cg_goals, dict):
-                        cg_lines = []
-                        for gv in list(cg_goals.values())[:4]:
-                            if isinstance(gv, dict) and gv.get("goal_nl"):
-                                st_lbl = str(gv.get("status") or "open")
-                                cg_lines.append(
-                                    f"{gv.get('title') or gv.get('service_id')} ({gv.get('service_id')}, status={st_lbl}): {str(gv.get('goal_nl'))[:220]}"
-                                )
-                        if cg_lines:
-                            lines.append("Afgesproken koppel- & vervolgdoelen: " + " | ".join(cg_lines))
         except Exception:
             pass
 
