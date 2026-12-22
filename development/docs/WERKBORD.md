@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 22 december · #194, #73, #365. Kern en werker draaien ae035178. In de geïsoleerde privétekstproef met de eigen modelverbinding daalden drie openbare opdrachten samen van 9 naar 5 modelaanroepen en van 58,8 naar 31,3 s. Nieuws na installatie opnieuw 4,1 s met vier bronlinks. De voorbereiding uit d3e62571 blijft behouden. Volg in dagelijks gebruik of gecontroleerde antwoorden volledig blijven, ook bij vervolgwerk en onderbrekingen. Meet ook de wachttijd van online bronnen en de andere taaksoorten. Behoud de fysieke proeven voor #72, #353, #100 en #131.
+Volgende stap: 22 december · #194, #73, #365. Kern en werker draaien 6921f01a met gelijk werkprofiel. Geïsoleerde privétekst met echte bronnen, na installatie zonder modelronde voor de twee kamermetingen (0,625 en 0,049 s) en Nederlandse nieuwskoppen met vier links (0,238 s). De twee afzonderlijke webzoekacties kostten samen 14,116 s in plaats van 17,304 s. Volledige webvragen duren nog 11–12 s. Volg de spreiding en het resultaat bij specifieke onderwerpen, combinaties en hervatten na onderbreking in dagelijks gebruik. De bediening op het scherm en fysieke proeven voor #72, #353, #100 en #131 blijven afzonderlijk te verifiëren.
 
 ## Voortgang
 
