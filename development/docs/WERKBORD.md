@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 22 december · #73, #365. Kern en werker draaien ea7afa6f. Dezelfde vraag om een officiële hoogtemeting ging van 11,089 s naar 0,695 s en 0,782 s bij herhaling. Acht geïsoleerde privétekstbeurten op de geïnstalleerde code met echte bronnen, zeven onder één seconde, alle acht zonder modelaanroep en met bronlinks. Lokale index van 173.292 openbare namen en identificaties, geen antwoorden. Volg in dagelijks gebruik hoe vaak de gewone zoekroute nodig blijft bij ontbrekende gegevens, andere onderwerpen of meerdere opdrachten tegelijk. Spraak en fysieke proeven voor #72, #353, #100 en #131 blijven afzonderlijk te verifiëren.
+Volgende stap: 22 december · #73, #365. Kern en werker draaien 8a55e04c. Tekst en spraak gebruiken dezelfde bronkeuze. Bij vier metingen met echte openbare bronnen daalde de gemiddelde tijd in de kern van 755 naar 573 ms. Twee keer won Wikidata en twee keer de Nederlandstalige Wikipedia. Bij overeenstemming leest Eva voor dezelfde persoon en hetzelfde gegeven een uur lang de snelste bron opnieuw uit. Wijziging of uitval vraagt hercontrole. Nederlandse proefstem via Realtime, daarna geïsoleerde kernbeurten met dat transcript op de server. Spanje 650 en 483 ms, eenmalig uitspreken van de gecontroleerde zin met eerste audio 1.294 ms na aanlevering op de geopende verbinding. Hoogte met officiële bron 715 ms. Geen modelronde voor deze zoekacties. Controleer op het fysieke scherm herkenning, afspeelvertraging en terugval bij andere vraagvormen. #72, #353, #100 en #131 blijven afzonderlijk te verifiëren.
 
 ## Voortgang
 
