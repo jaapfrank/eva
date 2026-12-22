@@ -2610,6 +2610,7 @@
     function dropDraft() {
       if (!draft) return;
       clearTimeout(draft.hintTimer);
+      clearTimeout(draft.batch);
       draft.abort.abort();
       if (draft.audio) {
         reader?.then(r=>r?.close());
@@ -2624,7 +2625,12 @@
       if (d.id!==id || d.audio || d.count>=12 || d.words.length>240) return;
       d.begin=null;
       d.words+=delta.slice(0,241);
-      if (!d.pending) preview(d);
+      if (d.pending) return;
+      clearTimeout(d.batch);
+      // Combine bursts of partial words. Never delay a handoff or a final turn.
+      if (earlyWall && acknowledged!==id && !question?.visual) {
+        d.batch=setTimeout(()=>{if (!question?.output) preview(d);},400);
+      } else preview(d);
     }
     async function prepareMuted(d,text,current) {
       if (!current() || d.audio) return;
@@ -2669,13 +2675,16 @@
       const words=d.words;
       if (words.length>240 || !(earlyWall ? meaningful(words) : /\S\s+\S/u.test(words))) return;
       const current=()=>draft===d && inputId===d.id && !closed && !seen.has(d.id);
+      const handoff=earlyWall && (acknowledged===d.id || !!question?.visual);
+      // Leave one of the twelve previews available for a late handoff.
+      if (!current() || d.pending || d.count>=(earlyWall && !handoff ? 11 : 12)) return;
       d.pending=true;
       d.count++;
       try {
         const res=await fetch('/internal/v1/appliance/living/realtime/prepare',{
           method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'},
           signal:d.abort.signal, body:JSON.stringify({session_id:data.session_id,
-            turn_token:data.turn_token, turn_id:d.id, transcript:words,...(streamAudio ? {stream_audio:true} : {})})
+            turn_token:data.turn_token, turn_id:d.id, transcript:words,...(streamAudio ? {stream_audio:true,handoff} : {})})
         });
         if (!res.ok || !current()) return;
         const result=await res.json();
@@ -2697,7 +2706,8 @@
       } catch (_) { /* Optional preparation must never delay final submission. */ }
       finally {
         d.pending=false;
-        if (current() && !d.audio && d.words!==words && d.count<12) preview(d);
+        if (current() && !d.audio && (d.words!==words || (earlyWall && !handoff && acknowledged===d.id)))
+          anticipate(d.id,'');
       }
     }
     function cancel() {
@@ -3117,7 +3127,10 @@
           speak(false);
           if (!offload) warm();
         }
-        if (draft?.id===pendingId) draft.begin?.();
+        if (draft?.id===pendingId) {
+          if (earlyWall) anticipate(pendingId,'');
+          else draft.begin?.();
+        }
         dc.send(JSON.stringify({type:'session.context.append',channel:'speakable',
           content:[{type:'input_text',text:'.'}]}));
         if (direct && question?.id===pendingId) handoff(question);
@@ -3296,7 +3309,7 @@
         dropDraft();
         return;
       }
-      if (draft) { clearTimeout(draft.hintTimer); draft.abort.abort(); draft.words=''; draft.begin=null; }
+      if (draft) { clearTimeout(draft.hintTimer); clearTimeout(draft.batch); draft.abort.abort(); draft.words=''; draft.begin=null; }
       event(m);
       if (direct) {
         const q=question;

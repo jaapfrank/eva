@@ -177,7 +177,10 @@ def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     text = compute_public(words, zone=turns.zone)
     if turns.server_audio and payload.get("stream_audio") is True:
         from eva.operations.display_stream import prepare
-        prepare(service, call, turns, turn_id, speculative=True, preview=text)
+        # Ordinary Realtime dialogue needs no renderer. A handoff is a
+        # transport hint only, never permission to speak or run an action.
+        if text or payload.get("handoff") is True:
+            prepare(service, call, turns, turn_id, speculative=True, preview=text)
         text = None  # The display must never start a second reader.
     return {"turn_id": turn_id, "text": text}
 

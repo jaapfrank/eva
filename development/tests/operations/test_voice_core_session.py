@@ -153,6 +153,27 @@ def test_paired_screen_requires_a_current_microphone_and_one_use_turn(tmp_path, 
         client.close()
 
 
+def test_wall_previews_only_open_a_reader_for_a_handoff_or_public_computation(call, monkeypatch):
+    from eva.operations import display_stream
+    from eva.operations.voice_core_session import microphone, prepare_voice_turn
+
+    service, request, handler = call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = True
+    prepare = Mock()
+    monkeypatch.setattr(display_stream, "prepare", prepare)
+    fragment = dict(request, stream_audio=True, transcript="Vertel eens iets leuks")
+    for flag in (None, False, "true", 1):
+        assert prepare_voice_turn(service, dict(fragment, handoff=flag))["text"] is None
+    prepare.assert_not_called()
+    prepare_voice_turn(service, dict(fragment, handoff=True))
+    assert prepare.call_count == 1 and prepare.call_args.kwargs["preview"] is None
+    assert prepare_voice_turn(service, dict(fragment, transcript="Hoeveel is 18 plus 6?"))["text"] is None
+    assert prepare.call_count == 2 and prepare.call_args.kwargs["preview"] == "Dat is 24."
+    assert not turns.seen
+    handler.assert_not_called()
+
+
 def test_public_preview_is_inert_bounded_and_never_admits_a_turn(call):
     from eva.operations.voice_core_session import prepare_voice_turn
 

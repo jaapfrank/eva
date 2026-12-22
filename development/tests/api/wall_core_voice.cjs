@@ -67,7 +67,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
       if(path.endsWith('/prepare')){
         const msg=JSON.parse(opts.body);
         fragments.push(msg.transcript);
-        return {ok:true,json:async()=>({turn_id:msg.turn_id,text:preview(msg.transcript)})};
+        return {ok:true,json:async()=>({turn_id:msg.turn_id,text:preview(msg.transcript,msg.handoff)})};
       }
       const req=JSON.parse(opts.body);
       if (req.speech_for) {
@@ -868,7 +868,8 @@ test('early first word precedes the user turn and mirrored fragments are counted
     f.send({type:'turn.delta',turn_id:'u',delta:word});
     await tick();
   }
-  assert.equal(f.fragments.at(-1),'Hoe laat is het?');
+  await new Promise(resolve=>setTimeout(resolve,430));
+  assert.deepEqual(f.fragments,['Hoe laat is het?']);
   assert.equal(f.jobs.length,0);
   f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
   f.send({type:'turn.done',turn:{...turn,transcript:'Hoe laat is het nu?'}});
@@ -876,6 +877,25 @@ test('early first word precedes the user turn and mirrored fragments are counted
   assert.equal(f.jobs.length,1);
   assert.equal(f.jobs[0].transcript,'Hoe laat is het nu?');
   f.pc.evaCloseCore();
+});
+
+test('a handoff flushes the wall preview once and the final words alone reach Core',async t=>{
+  const hints=[];
+  const f=fixture('Klaar.',false,{direct:true,native:true,offload:true,early:true,
+    preview:(words,handoff)=>{hints.push([words,handoff]);return null;}});
+  t.after(()=>f.pc.evaCloseCore());
+  const turn={id:'u',role:'user',transcript:'Bekijk mijn'};
+  f.send({type:'turn.created',turn});
+  f.send({type:'turn.delta',turn_id:'u',delta:' planning'});
+  const request={type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}};
+  f.send(request); f.send(request);
+  await tick();
+  assert.deepEqual(hints,[['Bekijk mijn planning',true]]);
+  assert.equal(f.jobs.length,0);
+  f.send({type:'turn.done',turn:{...turn,transcript:'Bekijk mijn planning voor morgen.'}});
+  await new Promise(resolve=>setTimeout(resolve,430));
+  assert.equal(hints.length,1);
+  assert.deepEqual(f.jobs.map(x=>x.transcript),['Bekijk mijn planning voor morgen.']);
 });
 
 test('direct speech announced before final user text does not submit a second request',async()=>{
