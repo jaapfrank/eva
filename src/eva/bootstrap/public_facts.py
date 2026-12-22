@@ -19,6 +19,7 @@ from eva.application.research import ResearchArtifact, ResearchSource
 from eva.data_paths import runtime_data_dir
 
 _UA = "EvaHousehold/1.0 (https://github.com/jaapfrank/eva)"
+_WD = "https://www.wikidata.org/w/api.php"
 _DIMENSIONS = {"hoog": ("hoogte", "P2048"), "lang": ("lengte", "P2043"), "breed": ("breedte", "P2049")}
 _UNITS = {"Q11573": "meter", "Q828224": "kilometer"}
 _QUERY = re.compile(
@@ -98,11 +99,11 @@ async def _json(client: httpx.AsyncClient, url: str, params: dict) -> dict:
         return json.loads(data)
 
 
-async def _entity(client: httpx.AsyncClient, item: str, props: str = "labels|claims") -> dict:
+async def _entity(client: httpx.AsyncClient, item: str) -> dict:
     if not re.fullmatch(r"Q[1-9]\d{0,11}", item):
         raise ValueError
-    data = await _json(client, "https://www.wikidata.org/w/api.php",
-                       {"action": "wbgetentities", "ids": item, "languages": "nl", "props": props})
+    data = await _json(client, _WD,
+                       {"action": "wbgetentities", "ids": item, "languages": "nl", "props": "labels|claims"})
     entity = data["entities"][item]
     if entity["id"] != item:
         raise ValueError
@@ -178,26 +179,50 @@ async def _official(claims: dict, row: dict, amount: str, unit: str, qualifier: 
     return ResearchSource(host, url)
 
 
+def _check_subject(fact: PublicFact, entity: dict, types: list) -> None:
+    if (entity["labels"]["nl"]["value"].casefold() != fact.name.casefold() or not types
+            or any(r["mainsnak"]["datavalue"]["value"]["id"] in {"Q5", "Q4167410"} for r in types)):
+        raise ValueError
+
+
+async def _linked(client: httpx.AsyncClient, fact: PublicFact) -> str:
+    """Read only the requested field and type, then verify both labels together."""
+    async def claims(prop: str) -> list:
+        data = await _json(client, _WD, {"action": "wbgetclaims", "entity": fact.item, "property": prop})
+        rows = data["claims"][prop]
+        if any(not r["id"].upper().startswith(fact.item + "$") or r["mainsnak"]["property"] != prop for r in rows):
+            raise ValueError
+        return rows
+
+    fields = dict.fromkeys(("P31", fact.prop))
+    groups = await asyncio.gather(*(claims(k) for k in fields))
+    row = _statement(dict(zip(fields, groups)), fact.prop)
+    other = row["mainsnak"]["datavalue"]["value"]["id"]
+    if ("P518" in row.get("qualifiers", {}) or other == fact.item
+            or not re.fullmatch(r"Q[1-9]\d{0,11}", other)):
+        raise ValueError
+    data = await _json(client, _WD, {"action": "wbgetentities", "ids": fact.item + "|" + other,
+                                     "languages": "nl", "props": "labels"})
+    entities = data["entities"]
+    if any(entities[i]["id"] != i for i in (fact.item, other)):
+        raise ValueError
+    _check_subject(fact, entities[fact.item], groups[0])
+    label = entities[other]["labels"]["nl"]["value"]
+    if not re.fullmatch(r"[^\W\d_][\w -]{1,70}", label):
+        raise ValueError
+    return _named_answer(fact, label)
+
+
 async def _read(fact: PublicFact) -> tuple[str, list[ResearchSource]]:
     async with asyncio.timeout(1.8), httpx.AsyncClient(trust_env=False, follow_redirects=False, headers={
             "User-Agent": _UA}) as client:
+        sources = [ResearchSource(fact.name, "https://www.wikidata.org/wiki/" + fact.item)]
+        if fact.prop:
+            return await _linked(client, fact), sources
         entity = await _entity(client, fact.item)
         claims = entity["claims"]
-        if (entity["labels"]["nl"]["value"].casefold() != fact.name.casefold()
-                or any(r["mainsnak"]["datavalue"]["value"]["id"] in {"Q5", "Q4167410"}
-                       for r in claims["P31"])):
-            raise ValueError
-        sources = [ResearchSource(fact.name, "https://www.wikidata.org/wiki/" + fact.item)]
+        _check_subject(fact, entity, claims["P31"])
         subject = fact.article.capitalize() + fact.name
-        if fact.prop:
-            row = _statement(claims, fact.prop)
-            if "P518" in row.get("qualifiers", {}):
-                raise ValueError
-            other = row["mainsnak"]["datavalue"]["value"]["id"]
-            label = (await _entity(client, other, "labels"))["labels"]["nl"]["value"]
-            if other == fact.item or not re.fullmatch(r"[^\W\d_][\w -]{1,70}", label):
-                raise ValueError
-            return _named_answer(fact, label), sources
         adjective, prop = next((k, v[1]) for k, v in _DIMENSIONS.items() if v[0] == fact.field)
         row = _statement(claims, prop)
         value = row["mainsnak"]["datavalue"]["value"]

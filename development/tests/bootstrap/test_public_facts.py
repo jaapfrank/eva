@@ -157,3 +157,38 @@ def test_infobox_does_not_accept_ambiguous_values_or_page_prose():
     for other in (frame.format(row * 2), row, frame.format(row.replace("Label", "Other"))):
         with pytest.raises(ValueError):
             facts._cell(other, "label")
+
+
+def test_targeted_source_checks_identity_and_ignores_unrelated_fields(provider, monkeypatch):
+    import asyncio
+    fact = facts.public_fact("Wat is de hoofdstad van Oefenland?")
+    assert fact is not None
+    ids = {"P31": "Q98", "P36": "Q42"}
+    subject = ["q44"]
+    labels = {"Q44": "Oefenland", "Q42": "Oefenstad"}
+    calls = []
+
+    async def get(client, url, params):
+        calls.append(params)
+        if params["action"] == "wbgetclaims":
+            prop = params["property"]
+            row = {"id": subject[0] + "$x", "rank": "normal",
+                   "mainsnak": {"property": prop, "datavalue": {"value": {"id": ids[prop]}}}}
+            return {"claims": {prop: [row]}}
+        assert params["props"] == "labels" and params["ids"] == "Q44|Q42"
+        return {"entities": {key: {"id": key, "labels": {"nl": {"value": name}}} for key, name in labels.items()}}
+
+    monkeypatch.setattr(facts, "_json", get)
+    assert asyncio.run(facts._read(fact))[0] == "De hoofdstad van Oefenland is Oefenstad."
+    assert len(calls) == 3 and {p["property"] for p in calls[:2]} == {"P31", "P36"}
+    subject[0] = "Q440"
+    with pytest.raises(ValueError):
+        asyncio.run(facts._read(fact))
+    subject[0] = "Q44"
+    ids["P31"] = "Q5"
+    with pytest.raises(ValueError):
+        asyncio.run(facts._read(fact))
+    ids["P31"] = "Q98"
+    labels["Q44"] = "Anders"
+    with pytest.raises(ValueError):
+        asyncio.run(facts._read(fact))
