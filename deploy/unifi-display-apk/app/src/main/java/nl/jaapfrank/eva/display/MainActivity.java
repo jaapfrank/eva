@@ -62,7 +62,7 @@ import java.util.List;
  */
 public final class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.6.0";
+    private static final String APP_VERSION = "2.6.1";
     private static final String PREFS_NAME = "eva_unifi_display_prefs";
     private static final String KEY_STAGE_URL = "stage_https_url";
     private static final int REQ_RECORD_AUDIO = 1001;
@@ -430,6 +430,21 @@ public final class MainActivity extends Activity {
         });
 
         wv.setWebViewClient(new WebViewClient() {
+            // Android can report onPageFinished for its own network error page.
+            // Keep the retry armed until a new navigation actually succeeds.
+            private boolean failedLoad;
+
+            private void loadFailed(WebView view, WebResourceRequest request) {
+                if (destroying || view != webView || failedLoad || request == null) return;
+                if (!request.isForMainFrame() && !(
+                        "/internal/v1/appliance/static/eva-voice.js".equals(request.getUrl().getPath())
+                        && DisplayOrigin.matches(getSavedStageUrl(), request.getUrl().toString()))) return;
+                failedLoad = true;
+                trustedPage = false;
+                wallMic.close();
+                handleMainFrameLoadError();
+            }
+
             @Override
             public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 if (destroying || view != webView || !request.getUrl().toString().contains("/wall-assets/")) return null;
@@ -451,6 +466,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
                 if (view == webView) {
+                    failedLoad = false;
                     wallMic.close();
                     trustedPage = false;
                     media.close();
@@ -460,7 +476,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
-                if (destroying || view != webView) return;
+                if (destroying || view != webView || failedLoad) return;
                 trustedPage = DisplayOrigin.matches(getSavedStageUrl(), url);
                 wallMic.connect(view);
                 CookieManager.getInstance().flush();
@@ -479,9 +495,14 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (!destroying && view == webView && request != null && request.isForMainFrame()) {
-                    handleMainFrameLoadError();
-                }
+                loadFailed(view, request);
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            android.webkit.WebResourceResponse response) {
+                int status = response.getStatusCode();
+                if (status >= 500 || (status == 404 && !request.isForMainFrame())) loadFailed(view, request);
             }
 
             @Override

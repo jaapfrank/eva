@@ -49,6 +49,30 @@ public class LocalWallTest {
         }
     }
 
+    @Test
+    public void failedNavigationKeepsRetryUntilThePairedPageReturns() throws Exception {
+        Context context = instrumentation.getTargetContext();
+        MainActivity activity = (MainActivity) instrumentation.startActivitySync(
+                new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            Field field = MainActivity.class.getDeclaredField("webView");
+            field.setAccessible(true);
+            WebView view = (WebView) field.get(activity);
+            waitForTitle(view, "Eva fixture paired");
+            for (String url : new String[]{"https://10.0.2.2:8767/wand", ORIGIN + "/wand?fixture=unavailable",
+                    ORIGIN + "/wand?fixture=missing-script"}) {
+                instrumentation.runOnMainSync(() -> view.evaluateJavascript("document.title='Leaving'", null));
+                waitForTitle(view, "Leaving");
+                instrumentation.runOnMainSync(() -> view.loadUrl(url));
+                waitForTitle(view, "Eva fixture paired");
+                assertEquals(ORIGIN + "/?kiosk=1", context.getSharedPreferences(
+                        "eva_unifi_display_prefs", Context.MODE_PRIVATE).getString("stage_https_url", ""));
+            }
+        } finally {
+            instrumentation.runOnMainSync(activity::finish);
+        }
+    }
+
     private void waitForTitle(WebView view, String title) {
         long until = SystemClock.elapsedRealtime() + 20000;
         AtomicReference<String> current = new AtomicReference<>();

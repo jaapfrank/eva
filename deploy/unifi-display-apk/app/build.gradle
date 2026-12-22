@@ -48,8 +48,8 @@ android {
         // UC-Display / UC-Display21 runs Android 9.0 (API 28) on arm64-v8a
         minSdk 28
         targetSdk 33
-        versionCode 9
-        versionName "2.6.0"
+        versionCode 10
+        versionName "2.6.1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 

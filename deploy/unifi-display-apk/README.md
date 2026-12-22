@@ -10,9 +10,11 @@ De nieuwe versie van het gezinsbord en de server bevestigen beide `display_audio
 
 Test met meerdere vervolgvragen, een onderbreking en een nieuw gesprek. Vergelijk bij normale afsluiting de tellers `submitted`, `core_replies` en `played_replies`. Een geslaagde browsertest bewijst nog geen stabiliteit op het fysieke scherm.
 
-## Eva Spraak 2.5.0 voor UniFi Connect
+## Eva Spraak 2.6.1 voor UniFi Connect
 
-Werk **Eva Spraak** bij met dezelfde pakketnaam `nl.jaapfrank.eva.display.voice` en dezelfde ondertekeningssleutel. De versiecode gaat van 7 naar 8. Laat de app en de appgegevens staan om de bestaande koppeling te behouden. Eva Hoofdscherm heeft een andere pakketnaam.
+Werk **Eva Spraak** bij met dezelfde pakketnaam `nl.jaapfrank.eva.display.voice` en dezelfde ondertekeningssleutel. De versiecode gaat van 9 naar 10. Laat de app en de appgegevens staan om de bestaande koppeling te behouden. Eva Hoofdscherm heeft een andere pakketnaam.
+
+Bij tijdelijk verbindingsverlies, een serverfout of een ontbrekend spraakscript probeert de app de opgeslagen bestemming opnieuw. Een Android-foutpagina annuleert deze poging niet meer. Installeren via UniFi Connect blijft nodig voor dit herstel. De server bepaalt wanneer een extra voorlezer nodig is.
 
 Op de gekoppelde pagina `/wand` gebruikt Eva sinds versie 2.4.0 Android AudioRecord en een lokale Java-implementatie van de Rust-herkenner met dezelfde modelgewichten. Na de eerste ontvangen audio verschijnt **“Hé Eva” luistert via Android**. In rust verlaat geen audio de microfoondraad. Na activering levert Android de aanloop en de rest van de zin via één berichtpoort aan de gekoppelde pagina. Daar krijgt het gesprek één uitgaande audiotrack. De bestaande stemcontrole beoordeelt iedere uitspraak apart. Bij pauze, instellingen of navigatie sluit de app de microfoon.
 

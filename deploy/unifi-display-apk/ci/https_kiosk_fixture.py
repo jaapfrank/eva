@@ -18,6 +18,12 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         paired = "eva_fixture=paired" in self.headers.get("Cookie", "")
+        if paired and self.path == "/wand?fixture=unavailable":
+            self.send_error(503)
+            return
+        if paired and self.path == "/wand?fixture=missing-script":
+            self.resource("text/html", '<script src="/internal/v1/appliance/static/eva-voice.js?fail"></script>')
+            return
         # No network endpoint serves wall-assets. A matching APK must supply
         # them, while the stale digest must follow the server fallback.
         if paired and self.path in ("/wand?fixture=bundle", "/wand?fixture=stale"):
