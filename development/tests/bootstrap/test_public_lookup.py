@@ -139,3 +139,53 @@ def test_literal_speech_omits_urls_while_transcript_retains_verified_link(litera
     with voice_context(VoiceContext((), (), lambda _: None, lambda _: None, literal_speech=literal)):
         reply = provider.direct_voice_reply(turn(), (receipt,))
     assert reply == ("Het is droog." if literal else f"Het is droog. {url}")
+
+
+def _private_read(*, direct=True, words=40):
+    from hashlib import sha256
+    from eva.application.conversation import ConversationActionCall, ConversationActionReceipt
+    from eva.contracts.canonical_json import canonical_sha256
+
+    url = "https://example.org/hours"
+    text = f"Elke ochtend ([behalve zondag]({url})). ([example.org]({url}))\n\n## Bronnen\n\n- [Titel]({url})"
+    call = ConversationActionCall("read", "search_public_info", {
+        "question": "Openingstijden", "public_review": "public_unlinked", "answer_directly": direct})
+    result = {"title": "Public lookup", "question": "Openingstijden", "content": text,
+              "content_sha256": sha256(text.encode()).hexdigest(), "sources": [{"url": url}],
+              "verification_scope": "research_artifact_only", "source_coverage": "cited_topic_sources"}
+    receipt = ConversationActionReceipt(call, {"contract": "EvaConversationActionReceipt/v1",
+        "status": "verified", "durable": True, "result": result, "verification_scope": "research_artifact_only",
+        "proof": {"evidence": {"observation": result, "artifact_sha256": canonical_sha256(result)}}})
+    authority = SimpleNamespace(available_action_names=lambda _: ("start_background_research",))
+    return PublicLookupActions(None, None, authority, maximum_reply_words=words), receipt
+
+
+def test_private_reply_keeps_qualifiers_and_checked_links_only():
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    provider, receipt = _private_read()
+    result = provider.explicit_command_result(turn(), receipt)
+    assert result == "Elke ochtend (behalve zondag).\n\n[example.org](https://example.org/hours)"
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)):
+        assert provider.explicit_command_result(turn(), receipt) is None
+    provider.delegated_actions.available_action_names = lambda _: ()
+    with pytest.raises(ConversationConflict):
+        provider.explicit_command_result(turn(), receipt)
+
+
+@pytest.mark.parametrize("reason", ["missing", "changed", "failed", "followup", "long", "project"])
+def test_private_read_preserves_normal_model_path_when_not_complete(reason):
+    from dataclasses import replace
+    provider, receipt = _private_read(direct=reason != "followup", words=3 if reason == "long" else 40)
+    source = turn()
+    if reason == "missing":
+        receipt.output.pop("proof")
+    if reason == "changed":
+        result = receipt.output["result"]
+        assert isinstance(result, dict)
+        result["sources"] = [{"url": "https://example.org/unverified"}]
+    if reason == "failed":
+        receipt.output["status"] = "failed"
+    if reason == "project":
+        source = replace(source, project_id="other-project")
+    assert provider.explicit_command_result(source, receipt) is None

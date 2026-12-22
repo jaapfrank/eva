@@ -28,7 +28,7 @@ _WORLD = {"buitenland", "internationaal", "internationale", "wereld", "wereldwij
 _CACHE: dict[str, tuple[float, tuple]] = {}
 
 
-def _scope(question, now):
+def _scope(question, now, *, private_request=False):
     # Unknown words (including names of other countries or topics), dates and counts stay on search.
     words = " ".join(re.findall(r"\w+", question.casefold()))
     words = words.replace("binnen en buitenland", "binnenland en buitenland")
@@ -36,6 +36,8 @@ def _scope(question, now):
     today = "vandaag" in words or date in words
     words = re.sub(rf"\b0?{date}(?: {now.year})?\b", "", words)
     tokens = set(words.split())
+    if private_request:
+        tokens.difference_update("eva kun kan wil zou je jij graag eens vertellen geven alsjeblieft aub".split())
     if not tokens & _NEWS or tokens - (_NEWS | _HOME | _WORLD | _GENERAL):
         return (), False
     home, world = bool(tokens & _HOME), bool(tokens & _WORLD)
@@ -87,10 +89,13 @@ async def _read(keys):
         return await asyncio.gather(*(_feed(client, key) for key in keys))
 
 
-def news_digest(question: str, title: str, researched_at: str) -> ResearchArtifact | None:
+def news_digest(question: str, title: str, researched_at: str, *, local_query: str = "") -> ResearchArtifact | None:
     now = datetime.strptime(researched_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     now = now.astimezone(ZoneInfo("Europe/Amsterdam"))
-    keys, today = _scope(question, now)
+    # The model can add an unsolicited time window to a complete headline
+    # request. Only the local, closed vocabulary sees the original wording.
+    # No user text goes to the feeds, provider request or artifact here.
+    keys, today = _scope(local_query or question, now, private_request=bool(local_query))
     if not keys:
         return None
     cached = {k: rows for k, (expiry, rows) in _CACHE.copy().items() if k in keys and expiry > monotonic()}

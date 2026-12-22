@@ -42,3 +42,26 @@ def test_revoked_lookup_never_dispatches(timeline_engine):
         actions.execute(turn, ConversationActionCall("lookup", "search_public_info", {
             "question": "Public specification", "public_review": "public_unlinked"}))
     assert model.calls == 0
+
+
+def test_public_answer_uses_one_conversation_choice_and_one_lookup(timeline_engine):
+    from eva.adapters.postgres.conversation_actions import PostgresConversationActions, isolated_conversation_tools
+    from eva.application.conversation import LivingConversation
+    from tests.application.test_contact_model import IDENTITY, Model
+    from tests.application.test_conversation import _Memory
+    from tests.postgres.test_owner_research_continuation import URL
+
+    turn, _, _, _, _, _ = setup(timeline_engine, "standalone-lookup")
+    lookup = LookupResearch()
+    provider = PublicLookupActions(timeline_engine, lookup,
+        SimpleNamespace(available_action_names=lambda _: ("start_background_research",)))
+    actions = PostgresConversationActions(timeline_engine, external_tools=(provider,))
+    def choose(_, context):
+        assert context["completed_action"] is None, "A complete answer was sent for rewriting"
+        return ConversationActionCall("lookup", "search_public_info", {
+            "question": "Public specification", "public_review": "public_unlinked", "answer_directly": True})
+    model = Model(choose)
+    with isolated_conversation_tools("search_public_info"):
+        answer = LivingConversation(_Memory(), model, IDENTITY, actions).respond(turn)
+    assert len(model.calls) == lookup.calls == 1
+    assert "PRIMARY_SOURCE_FINDING" in answer.text and URL in answer.text

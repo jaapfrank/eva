@@ -95,3 +95,19 @@ def test_native_tool_receipt_and_model_fallback(monkeypatch):
     assert lookup.research_current_options(**prep.arguments, researched_at=AT) is client.research_current_options.return_value
     client.research_current_options.assert_called_once()
     journal.complete_model_request.assert_called_once()
+
+
+def test_original_scope_survives_unsolicited_time_and_specific_requests_use_search(monkeypatch):
+    async def read(keys):
+        assert tuple(keys) == ("binnenland",)
+        return [[(datetime.fromisoformat(AT), f"Voorbeeld {i}", f"https://nos.nl/l/{9000+i}") for i in range(4)]]
+
+    monkeypatch.setattr(news, "_read", read)
+    projected = "Nederlandse nieuwskoppen rond het middaguur"
+    digest = news.news_digest(projected, "Public lookup", AT, local_query="Wat zijn de laatste Nederlandse nieuwskoppen?")
+    assert digest and digest.question == projected and len(digest.sources) == 4
+    assert news.news_digest("Laatste nieuws", "Public lookup", AT,
+                            local_query="Kun je me het Nederlandse nieuws vertellen?") == news.news_digest(
+                                "Laatste nieuws", "Public lookup", AT, local_query="Nederlands nieuws")
+    for original in ("Nieuws over bomen", "Nieuws van gisteren", "Nieuws om drie uur", "Nieuws uit Groningen"):
+        assert news.news_digest("Laatste nieuws", "Public lookup", AT, local_query=original) is None

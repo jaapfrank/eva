@@ -168,9 +168,10 @@ def report_delivery(spec, corrections):
     return (guidance,), not _FIXED_FORMAT.search(task)
 
 
-def _verified_urls(receipt):
+def verified_artifact_urls(receipt, title):
+    """Check the stored artifact and its binding before presenting any citations."""
     data = receipt.output
-    if (receipt.call.name != "research_current_options" or data.get("status") != "verified"
+    if (data.get("status") != "verified"
             or data.get("verification_scope") != "research_artifact_only"):
         return
     artifact, proof = data.get("result"), data.get("proof")
@@ -180,7 +181,7 @@ def _verified_urls(receipt):
     if (not isinstance(evidence, dict) or not isinstance(content, str) or not isinstance(sources, list)
             or artifact.get("verification_scope") != "research_artifact_only"
             or artifact.get("question") != receipt.call.arguments.get("question")
-            or artifact.get("title") != receipt.call.arguments.get("title")):
+            or artifact.get("title") != title):
         return
     try:
         if (evidence.get("artifact_sha256") != canonical_sha256(artifact)
@@ -210,7 +211,9 @@ def retain_research_sources(text, receipts):
     space = 65_536 - len(text.encode())
     extra = []
     for receipt in receipts:
-        for url in _verified_urls(receipt):
+        if receipt.call.name != "research_current_options":
+            continue
+        for url in verified_artifact_urls(receipt, receipt.call.arguments.get("title")):
             if url in seen:
                 continue
             seen.add(url)

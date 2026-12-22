@@ -1337,7 +1337,7 @@ def create_runtime_app() -> FastAPI:
     learning_tools = (() if human_understanding_actions is None
                       else human_understanding_actions.conversation_tools())
     from eva.bootstrap.public_lookup import PUBLIC_LOOKUP, build_public_lookup, public_lookup_guidance
-    public_lookup = build_public_lookup(settings, engine, delegated_work_actions)
+    public_lookup = build_public_lookup(settings, engine, delegated_work_actions, maximum_reply_words=identity.maximum_reply_words)
     public_lookup_tools = () if public_lookup is None else (PUBLIC_LOOKUP,)
     from eva.bootstrap.recent_activity import RecentActivityActions, RECENT_ACTIVITY
     from eva.bootstrap.private_activity import PrivateActivityHistory
