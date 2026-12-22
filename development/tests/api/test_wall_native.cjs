@@ -79,6 +79,10 @@ test('native direct audio and the reader share one output, never the microphone'
     assert.equal(gains[0].gain.value,0);
     assert.equal(links.get(file),links.get(links.get(remote)));
     assert.equal(speakers.length,1);
+    const curve=speakers[0].curve;
+    assert.equal(curve[1536],0.5); // ordinary speech passes the peak limiter at unity
+    assert.ok(Math.abs(Math.max(...curve)-0.95)<1e-6);
+    assert.ok(Math.abs(Math.min(...curve)+0.95)<1e-6);
     assert.ok(![...links.values()].includes(mic.stream));
     detach();
     assert.ok(!links.has(file));

@@ -1606,7 +1606,7 @@
       compressor.ratio.value=5;
       compressor.attack.value=0.004;
       compressor.release.value=0.16;
-      limiter.curve=speechPeakCurve().map(value=>value*0.68);
+      limiter.curve=speechPeakCurve();
       attach(stream);
       direct.connect(level);
       level.connect(compressor);
