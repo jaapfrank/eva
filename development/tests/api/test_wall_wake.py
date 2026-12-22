@@ -137,6 +137,8 @@ def test_wall_local_handoff_status_only_accepts_boolean_flags():
 
     status = {"reason": "idle", "local_wake": True, "opening_sent": False}
     assert _wall_call_health(status) == "reason=idle local_wake=1 opening_sent=0"
+    assert _wall_call_health(dict(reason="manual", onset_ms=810)) == "reason=manual onset_ms=810"
+    assert _wall_call_health(dict(reason="manual", onset_ms="private")) == "reason=manual"
     assert _wall_call_health(dict(reason="idle", handoffs=2, no_final=1, submitted=1,
                                   core_replies=1, played_replies=0, transcript="private")) == (
         "reason=idle handoffs=2 no_final=1 submitted=1 core_replies=1 played_replies=0"

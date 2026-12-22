@@ -158,3 +158,32 @@ test('WebRTC AEC3 suppresses a delayed speaker copy and keeps simultaneous near 
   assert.ok(residual<echoPower*.05);
   assert.ok(received>speech*.3);
 });
+
+test('the opening catches up during queued silence without dropping soft speech or its lead-in',()=>{
+  let listen, pending;
+  const sent=[], heard=[];
+  const window={EvaDisplayNative:{hasWallMicrophone:()=>true},addEventListener:(name,fn)=>{listen=fn;}};
+  window.top=window;
+  class AudioContext {
+    currentTime=0;
+    async resume(){} async close(){}
+    createMediaStreamDestination(){return {stream:{getTracks:()=>[]}};}
+    createBuffer(_,len,rate){const a=new Float32Array(len);return {getChannelData:()=>a,duration:len/rate};}
+    createBufferSource(){return {playbackRate:{},connect(){},start(){sent.push(this.buffer.getChannelData()[0]*32768);},disconnect(){}};}
+  }
+  const schedule=(fn,ms)=>{if(ms<4000)pending=fn;return 1;};
+  vm.runInNewContext(src,{window,location:{pathname:'/wand'},AudioContext,atob,btoa,AbortController,setTimeout:schedule,clearTimeout(){}});
+  const port={postMessage(){}};
+  listen({source:null,ports:[port],data:'eva-wall-mic-v1'});
+  const mic=window.evaNativeMic.open(()=>assert.fail()), ctx=mic.ctx;
+  const values=[...Array(20).fill(0),16,280,-18,...Array(30).fill(0),33,312];
+  for (const v of values) port.onmessage({data:':'+Buffer.from(new Int16Array(960).fill(v).buffer).toString('base64')});
+  mic.start({feed:f=>heard.push(f[0])});
+  for(let i=0;i<values.length;i++){ctx.currentTime+=.06;pending?.();}
+  assert.deepEqual(sent.filter(Boolean),values.filter(Boolean));
+  assert.deepEqual(heard,sent.flatMap(x=>[x,x,x]));
+  assert.ok(sent.indexOf(16)>=3 && sent.indexOf(16)<=4);
+  assert.ok(sent.indexOf(33)-sent.indexOf(-18)>=14);
+  assert.ok(values.length-sent.length>=24);
+  window.evaNativeMic.finish();
+});

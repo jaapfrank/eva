@@ -17,6 +17,7 @@ def isolated_character(tmp_path, monkeypatch):
 
 def _codex_start(tmp_path, monkeypatch, snapshot):
     hub = voice.RealtimeVoiceHub(tmp_path)
+    monkeypatch.setattr(voice.Dial, "start_lookup", lambda self: None)
     monkeypatch.setattr(hub, "_read_codex_tokens", lambda *_: ("synthetic", "account"))
     monkeypatch.setattr(hub, "_negotiate_codex_oauth_webrtc", lambda **payload: payload)
     return hub.negotiate_openai_or_codex_webrtc(

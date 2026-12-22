@@ -977,3 +977,67 @@ test('both valid final transcripts survive overlapping empty starts',async t=>{
   assert.deepEqual(f.ui.filter(e=>e.type==='turn.done'&&e.turn.role==='user').map(e=>e.turn.id),['one','two']);
   assert.deepEqual(f.jobs.map(j=>j.transcript),['Vraag two']);
 });
+
+test('timed V3 speech opens the wall track before the late answer ID, never on a stale or delegated word',async t=>{
+  const word=(type,id,text,start_ms)=>({type:type+'.added',start_ms,end_ms:start_ms+200,item:{type,id,text}});
+  const f=fixture('unused',false,{direct:true,native:true,offload:true,early:true,preview:()=>null});
+  t.after(()=>f.pc.evaCloseCore());
+  const ask=(id,ms,text='Wat is de hoofdstad van Spanje?')=>{
+    f.send(word('input_transcript',id+'-input',text,ms));
+    f.send({type:'turn.created',turn:{role:'user',id}});
+  };
+  const out=(ms)=>word('output_transcript','item'+ms,'Madrid',ms);
+  ask('u',2400);
+  f.send(out(1800));
+  f.send({...out(2600),turn_id:'some-other-answer'});
+  f.send({type:'output_transcript.added',item:{text:'Losse tekst'}});
+  assert.equal(f.track.enabled,false);
+  f.send(out(2800));
+  assert.equal(f.track.enabled,true);
+  assert.equal(f.ui.filter(e=>e.type==='output_transcript.added').length,0);
+  f.send({type:'turn.done',turn:{id:'u',role:'user',transcript:'Wat is de hoofdstad van Spanje?'}});
+  f.send({type:'turn.created',turn:{id:'a',role:'assistant'}});
+  f.send({type:'turn.done',turn:{id:'a',role:'assistant',transcript:'Madrid.'}});
+  assert.equal(f.ui.filter(e=>e.type==='output_transcript.added').length,1);
+  ask('b',9000,'Lees mijn berichten');
+  f.send(out(2800));
+  assert.equal(f.track.enabled,false);
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'b'}});
+  f.send(out(9200));
+  assert.equal(f.track.enabled,false);
+  assert.equal(f.jobs.length,0);
+});
+
+test('no early voice after interruption or during a request to show a document',t=>{
+  for (const visual of [true,false]) {
+    const f=fixture('unused',false,{direct:true,native:true,offload:true,early:true,preview:()=>null});
+    t.after(()=>f.pc.evaCloseCore());
+    if (!visual) f.send({type:'turn.created',turn:{id:'a',role:'user',transcript:'Hallo'}});
+    f.send({type:'turn.created',turn:{id:'b',role:'user'}});
+    f.send({type:'input_transcript.added',start_ms:2000,end_ms:2200,
+      item:{id:'in',type:'input_transcript',text:visual?'Laat het op het scherm zien':'Wacht'}});
+    f.send({type:'output_transcript.added',start_ms:2200,end_ms:2400,
+      item:{id:'out',type:'output_transcript',text:'Voorbeeld'}});
+    assert.equal(f.track.enabled,false);
+  }
+});
+
+test('timed words across a 400 ms slot stop the duplicate handoff even if the answer ID is missing',t=>{
+  for (const finalFirst of [true,false]) {
+    const timers=new Map();
+    const schedule=(fn,ms)=>{const key=setTimeout(()=>{},60000);timers.set(ms,{fn,key});return key;};
+    const f=fixture('unused',false,{direct:true,native:true,offload:true,early:true,preview:()=>null,schedule});
+    t.after(()=>{ f.pc.evaCloseCore(); for (const v of timers.values()) clearTimeout(v.key); });
+    const turn={id:'u',role:'user',transcript:'Hoofdstad van Italië?'};
+    f.send({type:'turn.created',turn:{id:'u',role:'user'}});
+    f.send({type:'input_transcript.added',start_ms:2000,end_ms:2400,item:{id:'i',type:'input_transcript',text:turn.transcript}});
+    if (finalFirst) f.send({type:'turn.done',turn});
+    f.send({type:'output_transcript.added',start_ms:2000,end_ms:2400,item:{id:'a',type:'output_transcript',text:'Rome'}});
+    if (!finalFirst) f.send({type:'turn.done',turn});
+    assert.equal(f.track.enabled,true);
+    assert.ok(!timers.has(4500) || timers.get(4500).key._destroyed);
+    timers.get(12000).fn();
+    assert.equal(f.track.enabled,false);
+    assert.equal(f.jobs.length,0);
+  }
+});

@@ -196,3 +196,28 @@ def test_only_public_pcm_can_cross_calls_after_new_core_check(voice_call, monkey
     with pytest.raises(InactiveTurn):
         speak(service, dict(request, speech_for="d", text=words + "!", stream_audio=True))
     assert handler.call_count == 4
+
+
+def test_pcm_keeps_soft_onset_without_queueing_a_silent_first_packet(monkeypatch, capsys):
+    import base64
+    from array import array
+    from eva.voice_service import display_reader
+
+    def frame(value):
+        return SimpleNamespace(planes=[array("h", [value] * 480).tobytes()], samples=480)
+
+    async def stream():
+        active = asyncio.Event()
+        active.set()
+        parts = iter([0] * 4 + [3, 500] + [0] * 16)
+
+        async def receive():
+            return next(parts)
+
+        audio = SimpleNamespace(AudioResampler=lambda **_: SimpleNamespace(resample=lambda v: [frame(v)]))
+        monkeypatch.setattr(display_reader, "import_module", lambda _: audio)
+        await display_reader.stream_audio(SimpleNamespace(recv=receive), active, active, active, pcm=True)
+
+    asyncio.run(stream())
+    chunks = [base64.b64decode(b) for b in capsys.readouterr().out.splitlines()]
+    assert array("h", chunks[0])[:960] == array("h", [3] * 480 + [500] * 480)

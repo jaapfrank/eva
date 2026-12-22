@@ -103,7 +103,7 @@
         call?.close(); call=null;
         this.stop();
       },
-      speaker(stream,signal) { return wallSpeaker(call?.ctx,stream,signal,call?.aec?.tap); },
+      speaker(stream,signal) { return wallSpeaker(call?.ctx,stream,signal,call?.aec?.tap,call); },
       open(onError, wakeClient) {
         const identification=new AbortController();
         // One clock at device rate for playback and the RTP sender. The
@@ -112,6 +112,7 @@
         const dest=ctx.createMediaStreamDestination();
         const queue=[];
         let live=false, monitor, timer, samples=0, next=0, ended=false, prev=0, hp=0;
+        let quietSamples=0, spoke=false, lastVoice;
         // A single, continuous RTP sender. Queue only while negotiating, then
         // run down the pre-roll without replacing tracks or skipping syllables.
         function pump() {
@@ -121,8 +122,19 @@
             timer=setTimeout(()=>{timer=null;pump();},Math.ceil((delay-0.07)*1000));
             return;
           }
-          const frame=queue.shift();
-          samples-=frame.length;
+          let frame, captured;
+          // Drain only old, nearly silent packets from the native startup
+          // queue. Preserve the lead-in and a full pause between utterances.
+          do {
+            ({frame,captured}=queue.shift());
+            samples-=frame.length;
+            if (frame.some(x=>Math.abs(x)>14)) {
+              spoke=true; quietSamples=0;
+              break;
+            }
+            quietSamples+=frame.length;
+          } while (samples>=3840 && (!spoke || quietSamples>12800) &&
+                   queue.slice(0,3).every(f=>f.frame.every(x=>Math.abs(x)<=14)));
           const buf=ctx.createBuffer(1,frame.length,16000);
           const chan=buf.getChannelData(0);
           for (let i=0;i<frame.length;i+=320) {
@@ -131,7 +143,9 @@
               const s=chan[j]=frame[j]/32768;
               hp=0.957*(hp+s-prev); prev=s; square+=hp*hp;
             }
-            monitor?.feed(frame.subarray(i,i+320),Math.sqrt(square/320),0.004);
+            const rms=Math.sqrt(square/320);
+            if (rms>0.004) lastVoice=captured+(i+320)/16;
+            monitor?.feed(frame.subarray(i,i+320),rms,0.004);
           }
           const node=ctx.createBufferSource();
           node.buffer=buf;
@@ -149,7 +163,7 @@
           timeout=setTimeout(fail,4000);
         }
         call={
-          ctx, fail:onError,
+          ctx, fail:onError, get lastVoice(){return lastVoice;},
           push(pcm) {
             deadline();
             if (call.aec) call.aec.push(pcm);
@@ -165,7 +179,9 @@
             }
             samples+=pcm.length;
             if (samples>16000*16) return fail();
-            for (let i=0;i<pcm.length;i+=960) queue.push(pcm.subarray(i,i+960));
+            const start=Date.now()-pcm.length/16;
+            for (let i=0;i<pcm.length;i+=960)
+              queue.push({frame:pcm.subarray(i,i+960),captured:start+i/16});
             pump();
           },
           close() {
@@ -1540,7 +1556,7 @@
     };
   }
 
-  function wallSpeaker(ctx,stream,signal,tap) {
+  function wallSpeaker(ctx,stream,signal,tap,mic) {
     if (!ctx || ctx.state==='closed' || !ctx.createMediaElementSource) return null;
     const nodes=[];
     const keep=node=>{nodes.push(node);return node;};
@@ -1570,8 +1586,30 @@
       compressor.connect(limiter);
       limiter.connect(ctx.destination);
       if (tap) limiter.connect(tap);
-      let file;
+      let file, meter, poll;
+      // Measure the actual output bus against capture time, including the
+      // startup queue. Only the elapsed milliseconds leave this device.
+      function measure(timing) {
+        clearTimeout(poll);
+        const end=mic?.lastVoice;
+        if (!timing || timing.onset_ms!==undefined || !end || !ctx.createAnalyser) return;
+        if (!meter) {
+          meter=keep(ctx.createAnalyser());
+          meter.fftSize=1024;
+          limiter.connect(meter);
+        }
+        const frame=new Float32Array(meter.fftSize);
+        const until=Date.now()+3500;
+        function sample() {
+          if (signal.aborted || Date.now()>until) return;
+          meter.getFloatTimeDomainData(frame);
+          if (frame.some(x=>Math.abs(x)>0.004)) timing.onset_ms=Math.max(0,Math.round(Date.now()-end));
+          else poll=setTimeout(sample,16);
+        }
+        poll=setTimeout(sample,16);
+      }
       signal.addEventListener('abort',()=>{
+        clearTimeout(poll);
         direct.gain.value=0;
         file?.disconnect();
         file=null;
@@ -1583,12 +1621,15 @@
           if (!signal.aborted && (ctx.state==='suspended' || ctx.state==='interrupted'))
             return ctx.resume();
         },
-        gate(open) {
+        gate(open,timing) {
           if (open) this.wake()?.catch(()=>{});
+          if (open && !direct.gain.value) measure(timing);
+          if (!open) clearTimeout(poll);
           direct.gain.value=open && !file && !signal.aborted ? 1 : 0;
         },
-        pcm() {
+        pcm(timing) {
           if (signal.aborted || ctx.state!=='running') return null;
+          measure(timing);
           direct.gain.value=0;
           file?.disconnect();
           const player=wallPcm(ctx,level,()=>{ if (file===player) file=null; });
@@ -2363,7 +2404,7 @@
       if (element && element._evaVoiceTrack===remote.track) {
         // Keep Chromium consuming RTP without giving it a second speaker.
         element.muted=!!speaker || !open;
-        speaker?.gate(open);
+        speaker?.gate(open,pc.evaTiming);
         const graph=element._evaBoostGraph;
         if (graph?.track===remote.track && graph.gain) {
           outputGain ??= graph.gain.gain.value;
@@ -2394,7 +2435,7 @@
       speaker ||= window.evaNativeMic?.speaker?.(element?.srcObject,signal);
       return speaker?.wake?.();
     };
-    gate.readPcm=()=>speaker?.pcm?.() || (!window.evaNativeMic && pc.geminiContext
+    gate.readPcm=()=>speaker?.pcm?.(pc.evaTiming) || (!window.evaNativeMic && pc.geminiContext
       ? window.evaBrowserPcm(pc.geminiContext.destination) : null);
     gate.reader=output=>{
       gate(false);
@@ -2479,8 +2520,22 @@
       onFailure?.(notice);
       submit('notice_'+(++typed),notice,true);
     }
+    function observeOutput(q) {
+      // Voice fragments may lack a turn ID. They show activity but
+      // cannot supply a caption. Never start a second spoken answer.
+      q.output=true;
+      clearTimeout(q.timer);
+      q.timer=setTimeout(()=>{
+        if (closed || question!==q) return;
+        seen.add(q.id);
+        silence();
+        dropDraft();
+        event({type:'turn.done',turn:{role:'assistant',id:q.answer || q.earlyAnswer || 'core_'+q.id,transcript:''}});
+        onFailure?.('Het antwoord werd onderbroken. Ik luister weer.');
+      },12000);
+    }
     function waitForFinal(q) {
-      if (!q || q.words) return;
+      if (!q || q.words || q.output) return;
       clearTimeout(q.timer);
       // Reset on every fragment. This watches a stalled input, not the
       // length of the conversation or the time taken to finish a sentence.
@@ -2934,7 +2989,18 @@
       }
     }
     let typed=0, started=false, candidate=null, acknowledged='';
-    let leadWord, mirrored;
+    // V3 timestamps are on one media clock. Its first output word can
+    // precede the assistant turn ID by several hundred milliseconds.
+    let leadWord, mirrored, inputEnd=-1, outputEnd=-1;
+    function timedWord(m,kind) {
+      if (!offload || data.protocol!=='codex_v3' || m.item?.type!==kind ||
+          !m.item.id || typeof m.item.text!=='string' || !meaningful(m.item.text) ||
+          !Number.isSafeInteger(m.start_ms) || !Number.isSafeInteger(m.end_ms) ||
+          m.start_ms<0 || m.end_ms<=m.start_ms || m.start_ms<(kind==='input_transcript'?inputEnd:outputEnd)) return false;
+      if (kind==='input_transcript') inputEnd=m.end_ms;
+      else outputEnd=m.end_ms;
+      return true;
+    }
     const earlyWall=streamAudio && data.stream_preview;
     // The local stage may announce an existing result through the checked
     // reader. An incoming provider event can never request a reading.
@@ -3019,14 +3085,24 @@
       if (direct && (m.turn?.role==='assistant' || m.type==='output_transcript.added')) {
         const q=question;
         const rid=m.turn?.id || m.turn_id || m.item?.turn_id;
+        // Open only the existing remote track for a current, uninterrupted
+        // spoken turn. A fragment cannot submit a request or set the caption.
+        if (m.type==='output_transcript.added' && timedWord(m,'output_transcript') &&
+            q && !q.answer && !q.earlyAnswer && !q.output && !q.visual && !rid &&
+            !candidate && !busy && !interrupted && !fileStop && q.id!==acknowledged &&
+            q.inputEnd>0 && (m.start_ms>=q.inputEnd ||
+              (m.start_ms===q.inputStart && m.end_ms===q.inputEnd)) && m.start_ms<=q.inputEnd+1600 &&
+            !wantsDocument(q.words || draft?.words || '')) {
+          observeOutput(q);
+          pc.evaHoldSpeaker?.(q.id);
+          speak(true);
+        }
         // V3 sometimes reports the first assistant words and turn before
         // finalizing the user's words. Keep them on that question only.
         if (q && !q.words && q.id!==acknowledged && !candidate &&
             !(rid && pastAnswers.has(rid)) && q.id===inputId) {
           const pending=q.pending ||= [];
-          // A fresh assistant turn can start before user.done. Only that
-          // ID can open the speaker. Never open it on user audio or on a
-          // late turn from an interrupted or already delegated response.
+          // Older peers may send the assistant ID first.
           if (offload && !interrupted && !fileStop && !q.visual &&
               m.type==='turn.created' && rid && !q.earlyAnswer) {
             q.earlyAnswer=rid;
@@ -3050,20 +3126,7 @@
         if (!q.answer || (rid && rid!==q.answer)) return;
         if (m.type==='output_transcript.added') {
           const piece=m.item?.text || m.delta || m.transcript || m.text;
-          if (clean(piece)) {
-            // Voice fragments may lack a turn ID. They show activity but
-            // cannot supply a caption. Never start a second spoken answer.
-            q.output=true;
-            clearTimeout(q.timer);
-            q.timer=setTimeout(()=>{
-              if (closed || question!==q) return;
-              seen.add(q.id);
-              silence();
-              dropDraft();
-              event({type:'turn.done',turn:{role:'assistant',id:q.answer,transcript:''}});
-              onFailure?.('Het antwoord werd onderbroken. Ik luister weer.');
-            },12000);
-          }
+          if (clean(piece)) observeOutput(q);
           if (!offload) return event(m);
           // V3 can emit unlabelled fragments from an abandoned response.
           // Only the matching final transcript owns the display. Retain
@@ -3093,12 +3156,18 @@
         }
         return;
       }
+      if (offload && m.type==='input_audio_buffer.speech_stopped' && inputId &&
+          (m.item_id || m.turn_id)===inputId) {
+        pc.evaHoldSpeaker?.(inputId);
+        return;
+      }
       if (m.type==='input_transcript.added') {
         const fragmentId=m.turn_id || m.item?.turn_id;
         if (fragmentId && (candidate || inputId) && fragmentId!==(candidate?.start.turn.id || inputId)) return;
+        const stamped=timedWord(m,'input_transcript') && inputEnd>outputEnd;
         const fragment=m.item?.text || m.transcript || m.delta || m.text || '';
         if (earlyWall && typeof fragment==='string' && !candidate && !inputId && meaningful(fragment)) {
-          leadWord={id:m.turn_id || m.item?.turn_id, text:fragment.slice(0,240), time:Date.now()};
+          leadWord={id:m.turn_id || m.item?.turn_id, text:fragment.slice(0,240), start:m.start_ms, end:stamped ? inputEnd : 0, time:Date.now()};
           return;
         }
         if (earlyWall && (candidate || inputId)) mirrored={id:candidate?.start.turn.id || inputId, fragment};
@@ -3109,6 +3178,7 @@
           anticipate(inputId, m.item?.text || m.transcript || m.delta || m.text || '');
         }
         if (inputId && !candidate) {
+          if (stamped && question?.id===inputId) Object.assign(question,{inputStart:m.start_ms,inputEnd});
           waitForFinal(question);
           event(m);
         }
@@ -3116,14 +3186,22 @@
       }
       if (m.type==='turn.delta' && candidate && m.turn_id===candidate.start.turn.id && typeof m.delta==='string') {
         candidate.words+=m.delta;
-        if (meaningful(candidate.words)) confirm();
+        if (meaningful(candidate.words)) {
+          const words=candidate.words;
+          confirm();
+          if (earlyWall) event({type:'input_transcript.added',turn_id:m.turn_id,item:{text:words}});
+        }
         return;
       }
       if (m.type==='turn.delta' && m.turn_id===inputId) {
         waitForFinal(question);
         const duplicate=earlyWall && mirrored?.id===m.turn_id && mirrored.fragment===m.delta;
         mirrored=null;
-        if (!duplicate) anticipate(m.turn_id,m.delta);
+        if (!duplicate) {
+          anticipate(m.turn_id,m.delta);
+          if (earlyWall && typeof m.delta==='string')
+            event({type:'input_transcript.added',turn_id:m.turn_id,item:{text:m.delta}});
+        }
         return;
       }
       if (m.turn?.role!=='user' || !m.turn.id || seen.has(m.turn.id)) return;
@@ -3142,6 +3220,7 @@
           candidate.words=lead.text;
           mirrored={id:m.turn.id,fragment:lead.text};
           confirm();
+          if (question?.id===m.turn.id) Object.assign(question,{inputStart:lead.start,inputEnd:lead.end});
           event({type:'input_transcript.added',item:{text:lead.text}});
         } else if (meaningful(candidate.words)) confirm();
         return;
@@ -3185,7 +3264,8 @@
         q.words=words;
         if (acknowledged===q.id || (offload && wantsDocument(words))) handoff(q);
         else {
-          q.timer=setTimeout(()=>handoff(q),4500);
+          if (q.output) observeOutput(q);
+          else q.timer=setTimeout(()=>handoff(q),4500);
           const pending=q.pending || [];
           q.pending=null;
           const created=pending.find(e=>e.type==='turn.created');
@@ -3212,6 +3292,10 @@
       inputId=candidate.start.turn.id;
       if (direct) {
         question={id:inputId,visual:offload && wantsDocument(candidate.words)};
+        if (pcmAudio) {
+          pc.evaTiming={};
+          speak.wake?.()?.catch(()=>{});
+        }
         waitForFinal(question);
         // For a fresh exchange RTP can lead the first transcript event.
         // On interruption wait for a new answer ID before reopening.

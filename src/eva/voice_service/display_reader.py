@@ -102,6 +102,11 @@ async def stream_audio(track, submitted, matched, ended, *, pcm=False):
             elif ended.is_set():
                 tail += len(samples)
             if lead:
+                # The wall already schedules a jitter buffer. Keep soft onsets
+                # and one guard frame, without sending a packet of silence.
+                if pcm:
+                    while len(lead) > 1 and not any(bytes(lead[0].planes[0])[:2 * lead[0].samples]):
+                        lead.popleft()
                 pending.extend(lead)
                 lead.clear()
             pending.append(chunk)
