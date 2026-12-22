@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 22 december · #73, #365. Wandschermserver draait e38dff56 met dezelfde Juniper-stem en Eva-stijl. Bij drie gesproken proefvragen in Chromium met de Android-invoer nagebootst en echte ChatGPT Realtime kwam het eerste geluid na 1.851, 1.450 en 1.447 ms. Het oude startsignaal volgde 578 tot 743 ms later en kon het eerste woord kosten. Het doel van één seconde blijft open. De Android-microfoon meldde zich na de update. Controleer onset_ms na afsluiten van een echt schermgesprek en houd de tijd voor verbinding en overdracht aan de kern afzonderlijk bij. Geen geluidsfragment of gespreksinhoud in de nieuwe meting. #72, #353, #100 en #131 blijven afzonderlijk te verifiëren.
+Volgende stap: 22 december · #73, #365. De stille Android-proef met twee vaste vragen gaf in één Realtime-gesprek twee correcte antwoorden. Bij de start duurde het 3679 ms tot het eerste geluidsignaal, waarvan circa 2222 ms invoerachterstand. De vervolgvraag kostte 1668 ms, met circa 113 ms invoerachterstand. Bij drie gesimuleerde vragen met gelijke verbindingsduur liep de wachtrij 219–327 ms sneller leeg. Alleen Eva’s wanduitgang is daarna 3,35 dB versterkt, met behoud van de piekbegrenzing. De schermserver levert de nieuwe versie. Na de herstart om 22.48 uur is de app nog niet teruggemeld. Controleer herverbinding en hoorbaar volume bij echt gebruik. Het doel van één seconde blijft open. Vergelijk een snellere beurtwisseling zodra de abonnementsverbinding die ondersteunt. Behoud Juniper en de gedeelde persoonlijkheid.
 
 ## Voortgang
 
