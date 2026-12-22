@@ -68,6 +68,10 @@ def test_from_idle_decision_through_worker_and_exact_artifact(native_digital):
     class Model:
         def generate(self, turn, identity, memory, recent_messages, **kwargs):
             assert turn == source
+            guidance = " ".join(kwargs["self_context"])
+            assert "save_private_draft" in guidance and "save_work_progress" in guidance
+            assert "Claim geen externe actie" in guidance and "geen geheimen" in guidance
+            assert "build_and_run_capability" not in guidance and "prepare_own_component_release" not in guidance
             prior = kwargs.get("completed_action")
             if prior is None:
                 call = ConversationActionCall("save", "save_private_draft",

@@ -2354,6 +2354,26 @@ def test_repeated_internal_tool_rejection_never_marks_task_succeeded() -> None:
 
 
 
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("vault", [True, False])
+def test_worker_supplies_skill_and_connection_instructions_once(direct, vault):
+    from eva.application.skill_guidance import DEVELOPMENT_GUIDANCE, PUBLIC_CONNECTION_GUIDANCE, skill_instructions
+    from eva.bootstrap.delegated_digital_runner import _TaskModel
+
+    class Capture:
+        def generate(self, *args, self_context=(), **kwargs):
+            return "\n".join(self_context)
+
+    names = ("use_connector_tool", "manage_connected_services", "discover_connector_tools")
+    names += ("build_and_run_capability",) if direct else ()
+    names += ("use_vault_service",) if vault else ()
+    context = skill_instructions((PUBLIC_CONNECTION_GUIDANCE,) if vault else (), names, voice=False)
+    prompt = _TaskModel(Capture(), "Compare two tables.").generate(self_context=context, available_actions=names)
+    assert prompt.count(DEVELOPMENT_GUIDANCE) == prompt.count(PUBLIC_CONNECTION_GUIDANCE) == 1
+    if not vault:
+        assert all(term in prompt for term in ("tool_id", "arguments_json", "discover_connector_tools"))
+
+
 def test_diagnostic_worker_context_distinguishes_evidence_from_speedup() -> None:
     from eva.bootstrap.delegated_digital_runner import _TaskModel
 

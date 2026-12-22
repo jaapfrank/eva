@@ -956,6 +956,22 @@ class PydanticConversationModel:
         return receipt.call.arguments
 
     @staticmethod
+    def _referenced_calls(view: dict[str, Any]) -> set[str]:
+        protected: set[str] = set()
+        def protect(value: Any) -> None:
+            if isinstance(value, dict):
+                call_id = value.get("model_view_call_id")
+                if isinstance(call_id, str):
+                    protected.add(call_id)
+                for item in value.values():
+                    protect(item)
+            elif isinstance(value, list):
+                for item in value:
+                    protect(item)
+        protect(view)
+        return protected
+
+    @staticmethod
     def _receipt_model_views(
         receipts: tuple[ConversationActionReceipt, ...], *, _literal_slices: bool = True,
     ) -> tuple[dict[str, Any], ...]:
@@ -971,20 +987,10 @@ class PydanticConversationModel:
         # Preserve the current newest rendering and every literal it references.
         # The first pass uses only the existing exact-value deduplication.
         protected: set[str] = set()
-        if _literal_slices and receipts:
-            newest = PydanticConversationModel._receipt_model_views(
-                receipts, _literal_slices=False)[-1]
-            def protect(value: Any) -> None:
-                if isinstance(value, dict):
-                    call_id = value.get("model_view_call_id")
-                    if isinstance(call_id, str):
-                        protected.add(call_id)
-                    for item in value.values():
-                        protect(item)
-                elif isinstance(value, list):
-                    for item in value:
-                        protect(item)
-            protect(newest)
+        if _literal_slices and any(r.call.name == "use_connector_tool"
+                and "ancestor_model_projection" in (r.model_output or {}) for r in receipts[:-1]):
+            newest = PydanticConversationModel._receipt_model_views(receipts, _literal_slices=False)[-1]
+            protected = PydanticConversationModel._referenced_calls(newest)
         # Index only literal retained values in earlier verified outputs. References
         # may not point forward, into another person's history, or to another reference.
         literals: dict[str, tuple[bytes, dict[str, Any]]] = {}
@@ -1243,9 +1249,10 @@ class PydanticConversationModel:
             viewed = {key: compress(value, "/" + key.replace("~", "~0").replace("/", "~1"), anchors)
                       for key, value in local.items()}
             views.append(viewed)
-            retain(viewed, "", receipt.call.call_id, hashlib.sha256(
-                canonical_json_bytes(receipt.output)
-            ).hexdigest(), slice_source)
+            if receipt is not receipts[-1]:
+                retain(viewed, "", receipt.call.call_id, hashlib.sha256(
+                    canonical_json_bytes(receipt.output)
+                ).hexdigest(), slice_source)
         return tuple(views)
 
 
@@ -1559,22 +1566,13 @@ class PydanticConversationModel:
         archive_discovery_reads: bool = False,
     ) -> tuple[tuple[ConversationActionReceipt, ...], str]:
         """Select covered reads; input pressure may defer exact authorized local reads."""
-        if len(receipts) < 2:
+        # Only saved progress or a retained projection can change this selection.
+        if len(receipts) < 2 or not any(
+                r.model_output is not None or r.call.name == "save_work_progress" for r in receipts):
             return receipts, ""
         baseline_latest = PydanticConversationModel._receipt_model_views(
             receipts, _literal_slices=False)[-1]
-        protected: set[str] = set()
-        def protect(value: Any) -> None:
-            if isinstance(value, dict):
-                call_id = value.get("model_view_call_id")
-                if isinstance(call_id, str):
-                    protected.add(call_id)
-                for item in value.values():
-                    protect(item)
-            elif isinstance(value, list):
-                for item in value:
-                    protect(item)
-        protect(baseline_latest)
+        protected = PydanticConversationModel._referenced_calls(baseline_latest)
         # During input pressure, earlier local document pages use the same
         # exact scoped archive as other local reads. The write receipts and
         # latest result stay selected; restoring any pages still uses the full

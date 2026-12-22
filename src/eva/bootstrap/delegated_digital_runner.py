@@ -213,7 +213,8 @@ def _prior_model_timing_context(engine, source) -> tuple[str, ...]:
 
 
 class _TaskModel:
-    def __init__(self, model, task, browser_context=None, corrections=(), budget_context=None, attempt_work_id=None, prior_timing=(), repair_context=(), report_context=()):
+    def __init__(self, model, task, browser_context=None, corrections=(), budget_context=None, attempt_work_id=None, prior_timing=(), repair_context=(), report_context=(), draft_only: bool = False):
+        self.draft_only = draft_only
         self.repair_context, self.report_context = tuple(repair_context), tuple(report_context)
         self.model, self.task = model, task
         # Keep the last occurrence: A, B, A must still present B before A.
@@ -346,79 +347,9 @@ class _TaskModel:
             "nulmeting en hypothese vast of zeg precies welk bewijs ontbreekt. Herhaal een externe "
             "handeling niet voor diagnose, verruim geen rechten en start geen tool die ook kan herstellen "
             "of wijzigen wanneer alleen onderzoek is toegelaten. Is een bron-, toegangs- of configuratiegrens "
-            "de oorzaak, ga dan niet programmeren om die grens te omzeilen. Blijkt een codewijziging nodig "
-            "en laat de eigenaaropdracht dat toe, volg onderstaande kandidaatroute en vergelijk dezelfde "
-            "veilige gebruikersroute of fixtures vóór en na. Bewaar een concreet voorstel met exacte bestanden, "
-            "tests en gemeten verschil of het nog ontbrekende bewijs; meld niet dat een voorstel al draait. "
+            "de oorzaak, ga dan niet programmeren om die grens te omzeilen. "
             "Als nog geen verbetering aantoonbaar is, geef de bruikbare diagnose en vervolgactie.",
-            "Bij een aangetoonde voorbereiding van een verbetering van je eigen code: lees de echte component met "
-            "read_own_component_source, onderzoek de oorzaak en relevante bestaande oplossingen, "
-            "en maak alleen bij een concrete tekortkoming een wijziging.",
-            background_guidance(kwargs.get("available_actions") or ()),
-            "Controleer bij nieuwe huis-, scherm- of triggerwensen altijd eerst of de persistente extensielaag "
-            "(`beheer_eva_extensies`, `beheer_wandscherm(actie='toon_live_camera')`, `build_and_run_capability`) "
-            "het direct veilig kan bouwen, in dry-run testen en blijvend activeren zonder kernwijziging. "
-            "Alleen wanneer een bouwsteen echt in de kern ontbreekt, gebruik je "
-            "`aide2_zelfontwikkeling_en_herstel(actie='stel_kern_pr_voor')` voor een geïsoleerd getest PR-voorstel "
-            "ter goedkeuring door de eigenaar — overschrijf de live kern nooit blind. Voor een door de "
-            "vaste evaluator ondersteunde component gebruik je draft_own_component_improvement. "
-            "Voor andere programmeeropdrachten ontdek je list_programming_tools en gebruik je "
-            "use_programming_tool voor de blijvende /workspace. Gebruik write_programming_file "
-            "voor code/tekst en start_programming_process voor opdrachten: geef content/command "
-            "rechtstreeks, zonder extra JSON-verpakking. De overige programmeertools blijven "
-            "via ontdekking beschikbaar voor teruglezen, bewerken en procesuitvoer. Bestaande Eva-bron staat "
-            "alleen-lezen onder /opt/eva-source/eva; maak een werkkopie voor wijzigingen. "
-            "Voer het programma en gerichte controles daadwerkelijk uit en lees hun eindresultaat. "
-            "Een nog lopend proces is geen voltooiing: lees het terug tot afsluiting of stop het. "
-            "Deze programmeerwerkruimte geeft geen toegang tot onafhankelijke toetsgegevens "
-            "of installatie. Lever exacte gewijzigde bestanden en eigen meetresultaten op voor "
-            "afzonderlijke beoordeling en toepassing; noem ze niet zelfstandig geïnstalleerd. "
-            "Gebruik evaluate_own_component_improvement indien aangeboden voor die component, "
-            "met de draft_step uit het voorstel. Beoordeel aan de hand van het echte meetrapport "
-            "of dat de vooraf beschreven winst daadwerkelijk bewijst. Een gelijke uitkomst is geen winst. "
-            "Gebruik compare_own_component_improvements voor de vaste ontwikkelkeuze. "
-            "Bij baseline_retained: bewaar uitsluitend dat exacte vergelijkingsrapport met "
-            "save_workspace_document(component_step=selection_step, content=null), sluit je "
-            "uitvoerplan eerlijk af en meld het gelijkspel/verlies. Schrijf geen extra volle "
-            "voorstel- of meetrapportkopie uit; de eerdere componentreceipts blijven bewaard. "
-            "Gebruik prepare_own_component_release bij een geslaagde vergelijking om het exacte "
-            "voorstel met zijn rapport als installatiekandidaat te bewaren. Gebruik evaluation_step "
-            "uit het meetrapport. Bewaar vervolgens alleen het volledige eindpakket met "
-            "save_workspace_document(component_step uit het resultaat), zonder content opnieuw "
-            "uit te schrijven. Bij stoppen vóór voorbereiding bewaar je op dezelfde manier het "
-            "laatste voorstel of rapport. Tussenopslag is niet nodig; de stappen zijn al vastgelegd. "
-            "Dit pakket wacht nog op gemeten voordeel en beoordeling. "
-            "Voor een vooraf onafhankelijk goedgekeurde review mag je, indien aangeboden, "
-            "apply_reviewed_component_improvement gebruiken. Rond die aanvraagtaak daarna af: "
-            "de host past de wijziging pas na taakafronding toe. Aanvraag is geen installatiebewijs. "
-            "Wijzig of installeer geen draaiende component via andere tools. Beschrijf "
-            "verwachte winst als hypothese zolang er geen meting is; tekstcontroles bewijzen "
-            "geen algemene functionele kwaliteit. Geef de echte vindplaats en beperkingen terug.",
-            "Ontbreekt directe bediening, voer de gevraagde taak nu uit met de toegestane tools. "
-            "Als een alternatief aantoonbaar werkte en herbruikbaar is, leg de gecontroleerde "
-            "werkwijze binnen dezelfde opdracht vast met de bestaande proceduretools. Herhaal "
-            "geen effecten om te oefenen. Bewaar geen toegang of persoonlijke taakinhoud. "
-            "Bij een opdracht om een vaardigheid te leren: raadpleeg de relevante documentatie "
-            "met beschikbare tools en pas de aanpak toe binnen de opdracht en het bestaande "
-            "mandaat. Bewaar een bruikbare werkwijze met save_workspace_document en registreer "
-            "het zojuist opgeslagen document met designate_reusable_procedure als die tools "
-            "beschikbaar zijn. Vermeld wanneer de aanpak nuttig is, vereisten, concrete stappen, "
-            "controle van het resultaat en bekende beperkingen. Scheid daadwerkelijk uitgevoerde "
-            "stappen van onbeproefde suggesties; bewaar geen credentials of overbodige persoonsgegevens. "
-            "Kies een passende eindige bewaartermijn vanuit het bestaande mandaat. Een gewone "
-            "notitie is niet automatisch een werkwijze. Zoek bij een nieuwe opdracht eerst naar "
-            "een relevante bestaande aanpak met list_reusable_procedures(query=gerichte trefwoorden), "
-            "als die tool beschikbaar is en een aangeleerde aanpak nuttig kan zijn. Kies zo nodig "
-            "andere trefwoorden dan de vraag; beoordeel zelf of de gevonden aanpak werkelijk past. "
-            "Geen resultaat bewijst niet dat er geen werkwijze bestaat: bladeren blijft beschikbaar. "
-            "Bij hergebruik haal je de passende "
-            "verwijzing eerst op met resolve_reusable_procedure en voer je de nieuwe opdracht "
-            "uit met de aangeboden tools. Voor een zelfgemaakte Python-werkwijze kun je "
-            "run_reusable_procedure gebruiken: geverifieerd .py-document registreren, JSON via stdin, "
-            "resultaat via stdout. Geen netwerk of hostbestanden; controleer de uitvoer en bewaar "
-            "het resultaat via de documenttool. Een exitcode is geen inhoudelijk bewijs. "
-            "Meld alleen een bewaarde of toegepaste werkwijze "
-            "wanneer de bijbehorende toolresultaten dat bevestigen.",
+            *background_guidance(kwargs.get("available_actions") or (), self_context, draft_only=self.draft_only),
             *self.repair_context, *self.prior_timing, *availability, *blocker_check, *self.continuation_feedback, *budget), **kwargs)
 
 
@@ -1103,7 +1034,7 @@ class DelegatedDigitalRunner:
                                         "en test de wijziging in je programmeeromgeving. Draag haar met action=submit "
                                         "over en rond na accepted=true deze fase af. De herstelopdracht blijft dan "
                                         "doorlopen bij de onafhankelijke beoordelaar. Claim geen toegepast herstel.",)),
-                                    attempt_work_id=spec.work_id,
+                                    attempt_work_id=spec.work_id, draft_only=draft_only,
                                     budget_context=lambda: _remaining_budget_context(spec.grant, latest_usage,
                                         calls=actions.calls, dispatches=actions.dispatches, receipts=actions.receipts,
                                         response_output_tokens=(max(0, spec.grant.maximum_output_tokens - latest_usage.output_tokens)
