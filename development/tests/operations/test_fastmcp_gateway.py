@@ -160,6 +160,24 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path, monke
         assert "beheer_eva_extensies" in names
         assert len(names) == 20
 
+        async def listings():
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamable_http_client
+
+            url = f"http://127.0.0.1:{port}"
+            async with httpx2.AsyncClient(trust_env=False, headers={"Authorization": f"Bearer {token}"}) as client:
+                rest = (await client.get(url + "/tools")).json()["tools"]
+                rpc = (await client.post(url + "/rpc", json={
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/list"})).json()["result"]["tools"]
+                async with streamable_http_client(url + "/mcp", http_client=client) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        advertised = (await session.list_tools()).tools
+                        return rest, rpc, [t.model_dump(by_alias=True, exclude_none=True) for t in advertised]
+
+        rest, rpc, sdk = asyncio.run(listings())
+        _assert_annotations(rest, rpc, sdk)
+        assert len(asyncio.run(adapter.verify_catalog())) == len(names)
         assert "read_personal_source" in names
         _source(hub, "private_mail", "email")
         monkeypatch.setattr(hub, "_exec_email", lambda sid, cfg, op, params: {
@@ -189,3 +207,30 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path, monke
     finally:
         srv.server_close()
         t.join(timeout=2.0)
+
+
+def _assert_annotations(rest, rpc, sdk) -> None:
+    from eva.adapters.connectors.mcp_gateway import mcp_gateway_catalog_binding
+    from eva.contracts.canonical_json import canonical_sha256
+
+    reads = {"discover_tools", "read_personal_source", "lees_webpagina_diep"}
+    local = {"discover_tools", "toon_interactieve_kaart", "maak_en_publiceer_creatie",
+             "beheer_autonome_missies", "beheer_werkgeheugen_en_skills"}
+    catalog = build_appliance_gateway_catalog()
+    tools = {t["eva_name"]: t for t in catalog["tools"]}
+    for rows in (rest, rpc, sdk):
+        assert len(rows) == len(tools) == 20 and {r["name"] for r in rows} == set(tools)
+        for row in rows:
+            name = row["name"]
+            hints = row["annotations"]
+            assert all(type(value) is bool for value in hints.values())
+            assert hints == {"readOnlyHint": name in reads, "destructiveHint": name not in reads,
+                             "idempotentHint": name in reads, "openWorldHint": name not in local}
+    for row in rest:
+        tool = tools[row["name"]]
+        digest = tool["execute_catalog_sha256"]
+        assert digest == tool["observe_catalog_sha256"]
+        for key, value in row["annotations"].items():
+            changed = {**row, "annotations": {**row["annotations"], key: not value}}
+            assert canonical_sha256(mcp_gateway_catalog_binding(
+                changed, contract=catalog["contract"])) != digest

@@ -10,6 +10,8 @@ De [ingebouwde gateway](src/eva/bootstrap/appliance_mcp_gateway_cli.py) luistert
 
 Voor een opdracht via de [MCP-provider](src/eva/providers/mcp_gateway.py) moet de afzender op de toegestane lijst staan en in een eigen privégesprek zitten. De [adapter](src/eva/adapters/connectors/mcp_gateway.py) vergelijkt de hash van de toolbeschrijving met de vastgelegde waarde en controleert de invoer aan de hand van het schema.
 
+De netwerkpoort begrenst pieken per toegangssoort. Per seconde zijn maximaal 64 verzoeken met het gatewaytoken en 16 met het registratietoken toegestaan. Bij overschrijding geeft Eva HTTP 429 met een wachttijd van één seconde. Mislukte pogingen en gezondheidscontroles verbruiken geen ruimte voor geldige opdrachten.
+
 ## Wat de broncodescan vond
 
 [M8ven](https://m8ven.ai/mcp/jaapfrank/eva) bekeek op 6 december 2026 [commit `cb3dc1a`](https://github.com/jaapfrank/eva/commit/cb3dc1a1388ac1bbbddf2435d46ed01385c63a82). De scan omvat ook archiefcode en bewijsstukken. De [standaard Docker-build](Dockerfile) laat de map `development/` buiten de installatie.
