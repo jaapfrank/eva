@@ -760,6 +760,34 @@ test('handoff after assistant creation still submits once even when the provider
   }
 });
 
+test('a repeated interrupted user turn cannot replace the follow-up on the wall',async t=>{
+  const f=fixture('Morgen is het droog.',false,{direct:true,native:true,offload:true});
+  t.after(()=>f.pc.evaCloseCore());
+  const first={id:'u',role:'user',transcript:'Vertel verder.'};
+  const old={id:'a',role:'assistant',transcript:'Het verhaal ging verder.'};
+  const next={id:'v',role:'user',transcript:'En morgen?'};
+  const delegate=turn=>f.send({type:'delegation.created',item:{
+    type:'delegation',target:'client',handoff_id:'h'+turn.id,user_bidi_turn_id:turn.id}});
+  f.send({type:'turn.created',turn:first});
+  f.send({type:'turn.done',turn:first});
+  f.send({type:'turn.created',turn:old});
+  assert.equal(f.track.enabled,true);
+  f.send({type:'turn.created',turn:next});
+  assert.equal(f.track.enabled,false);
+  // A redelivery of the interrupted turn must not claim the new speaker's slot.
+  f.send({type:'turn.created',turn:first});
+  f.send({type:'turn.done',turn:first});
+  delegate(first);
+  f.send({type:'turn.done',turn:old});
+  f.send({type:'turn.done',turn:next});
+  delegate(next);
+  await tick();
+  assert.deepEqual(f.jobs.map(j=>j.transcript),[next.transcript]);
+  assert.deepEqual(f.ui.filter(e=>e.type==='turn.created' && e.turn.role==='user').map(e=>e.turn.id),['u','v']);
+  assert.equal(f.players.length,1);
+  assert.equal(f.pc.evaDelivery.played_replies,1);
+});
+
 test('an interruption closes the remote stream until a new assistant turn',async()=>{
   const f=fixture('unused',false,{direct:true});
   const first={id:'u',role:'user',transcript:'Geef een voorbeeld.'};

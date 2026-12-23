@@ -2725,6 +2725,8 @@
       }
     }
     function cancel() {
+      // Retire the interrupted input as well as its reply before a new turn takes over.
+      if (question) seen.add(question.id);
       displacedStart=null;
       silence();
       generation++;
