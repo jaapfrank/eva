@@ -6,12 +6,15 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 from uuid import NAMESPACE_URL, uuid5
 
+import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict,
     PostgresOperationalTimeline,
     TimelineEvent,
+    TimelineNotFound,
+    operational_checkpoints,
     TimelineScope,
 )
 from eva.application.telegram_ingress import (
@@ -37,15 +40,12 @@ class PostgresTelegramIngressStore:
             raise ValueError("Telegram ingress store scope is required")
         if not 10 <= delivery_lease_seconds <= 120:
             raise ValueError("Telegram delivery lease is outside 10..120 seconds")
-        self._timeline = PostgresOperationalTimeline(
-            engine,
-            TimelineScope(
-                tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-                installation_id=uuid5(
-                    NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"
-                ),
-            ),
+        self._engine = engine
+        self._scope = TimelineScope(
+            tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
+            installation_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"),
         )
+        self._timeline = PostgresOperationalTimeline(engine, self._scope)
         self._delivery_lease_seconds = delivery_lease_seconds
 
     @staticmethod
@@ -81,23 +81,47 @@ class PostgresTelegramIngressStore:
                if principal_id is not None and message.reply_context is not None else {}),
         }
 
+    def hold_offset(self, update_id: int, *, now: datetime) -> None:
+        """Remember a skipped position only, never its content or authority."""
+        thread = f"telegram-offset:{update_id}"
+        if self._timeline.existing_threads((thread,)):
+            return
+        try:
+            self._timeline.create_thread(
+                thread_id=thread, checkpoint_id=thread + ":seen", occurred_at=now,
+                data={"update_id": update_id}, event_type="TELEGRAM_OFFSET_OBSERVED",
+                phase="offset_observed", status="completed",
+            )
+        except CheckpointConflict:
+            if not self._timeline.existing_threads((thread,)):
+                raise
+
     def next_offset(self) -> int:
-        states = self._timeline.list_checkpoints(
-            thread_prefix="telegram-inbound:", limit=256
-        )
-        if not states:
-            return 0
-        decoded = tuple(
-            (int(state.thread_id.rsplit(":", 1)[1]), state) for state in states
-        )
-        unfinished = [
-            update_id
-            for update_id, state in decoded
-            if state.status not in {"completed", "needs_help"}
-        ]
-        if unfinished:
-            return min(unfinished)
-        return max(update_id for update_id, _state in decoded) + 1
+        # Never acknowledge a gap across a crash. Each observed position is
+        # superseded by its own durable ingress, even if later chats finish first.
+        c = operational_checkpoints.c
+        position = sa.cast(sa.func.split_part(c.thread_id, ":", 2), sa.BigInteger)
+        observed = sa.select(
+            position.label("position"),
+            sa.func.bool_or(sa.and_(c.thread_id.startswith("telegram-inbound:"),
+                                    c.status.in_(("completed", "needs_help")))).label("finished"),
+        ).where(
+            c.tenant_id == self._scope.tenant_id, c.installation_id == self._scope.installation_id,
+            sa.or_(c.thread_id.startswith("telegram-inbound:"), c.thread_id.startswith("telegram-offset:")),
+        ).group_by(position).subquery()
+        with self._engine.connect() as connection:
+            self._timeline.apply_scope(connection)
+            return int(connection.scalar(sa.select(sa.func.coalesce(
+                sa.func.min(observed.c.position).filter(~observed.c.finished),
+                sa.func.max(observed.c.position) + 1, 0,
+            ))))
+
+    def update_finished(self, message: TelegramInboundMessage) -> bool:
+        try:
+            state = self._timeline.load(self._thread_id(message.update_id))
+        except TimelineNotFound:
+            return False
+        return state.status in {"completed", "needs_help"}
 
     def callback_handled(self, message: TelegramInboundMessage) -> bool:
         # Never dispatch a button for an already recorded provider update.

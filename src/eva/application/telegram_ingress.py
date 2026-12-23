@@ -58,6 +58,10 @@ class TelegramProviderRateLimited(RuntimeError):
         super().__init__("Telegram provider rate limit reached")
 
 
+class _ReplyDeferred(TelegramProviderRateLimited):
+    """The saved reply must wait, but incoming updates can still be polled."""
+
+
 @dataclass(frozen=True, slots=True)
 class TelegramInboundMessage:
     update_id: int
@@ -404,6 +408,11 @@ class TelegramIngressWorker:
                         break
             try:
                 return future.result()
+            except _ReplyDeferred as error:
+                # The durable deadline gates this send across restarts. Poll
+                # for other recipients and STOP without spinning on the offset.
+                shutdown.wait(min(3, error.retry_after_seconds))
+                return "rate_limited"
             except TelegramProviderRateLimited as error:
                 # The outer loop reloads bindings and the durable offset. Never
                 # replay a send here or acknowledge an unread update.
@@ -456,7 +465,18 @@ class TelegramIngressWorker:
         updates = self._provider.poll(offset=self._store.next_offset())
         if not updates:
             return "idle"
+        deferred: dict[str, int] = {}
+        finished = getattr(self._store, "update_finished", None)
         for message in sorted(updates, key=lambda item: item.update_id):
+            if callable(finished) and finished(message) is True:
+                continue
+            if (message.chat_id in deferred and message.callback_query_id is None
+                    and (message.text or "").strip().lower() not in STOP_COMMANDS):
+                hold = getattr(self._store, "hold_offset", None)
+                if not callable(hold):
+                    break
+                hold(message.update_id, now=self._now())
+                continue
             if message.callback_query_id is not None:
                 # A pending earlier update can hold the poll offset back.
                 seen = getattr(self._store, "callback_handled", None)
@@ -583,34 +603,7 @@ class TelegramIngressWorker:
                 reply = self._local_reply(message, text)
             else:
                 audience = MemoryAudience.private_person(principal_id=principal_id)
-                match = _LINK_CONFIRM.fullmatch(command)
-                reply = (
-                    None
-                    if self._pairing is None or match is None
-                    else self._local_reply(
-                        message,
-                        self._pairing.confirm(
-                            code=match.group(1),
-                            sender_id=message.sender_id,
-                            chat_id=message.chat_id,
-                            now=self._now(),
-                        ),
-                    )
-                )
-                if (
-                    reply is None
-                    and self._person_directory is not None
-                    and raw_message.text is not None
-                    and raw_message.text.strip().startswith("/")
-                ):
-                    cmd_out = self._person_directory.handle_command(
-                        raw_message, now=self._now()
-                    )
-                    if cmd_out is not None:
-                        cmd_text, updated_bindings = cmd_out
-                        if updated_bindings is not None:
-                            self._bindings = updated_bindings
-                        reply = self._local_reply(message, cmd_text)
+                reply = None
             job = self._store.admit(message, principal_id=principal_id)
             if job is None:
                 continue
@@ -626,6 +619,8 @@ class TelegramIngressWorker:
                         audience = MemoryAudience.telegram_group(
                             principal_id=principal_id, group_chat_id=message.chat_id, consent_ref=consent_ref,
                         )
+                    if reply is None and audience.kind == "private_person":
+                        reply = self._private_command_reply(raw_message, message, command)
                     if message.print_photo is not None:
                         # Keep OCR out of commands, tools and memory until the person replies.
                         read = getattr(self._provider, "read_print", None)
@@ -717,7 +712,11 @@ class TelegramIngressWorker:
                 if live is None or job.reply is None or live.operation_id != job.reply.group_consent_operation:
                     self._store.reject_admitted(job, reason="group_consent_required", now=self._now())
                     continue
-            claimed = self._store.claim_delivery(job, now=self._now())
+            try:
+                claimed = self._store.claim_delivery(job, now=self._now())
+            except TelegramProviderRateLimited as error:
+                deferred[message.chat_id] = error.retry_after_seconds
+                continue
             if claimed is None:
                 continue
             deliver_text = (
@@ -741,7 +740,8 @@ class TelegramIngressWorker:
                         and on_delivered is None and claimed.reply is not None
                         and claimed.reply.text == deliver_text):
                     defer(claimed, error, now=self._now())
-                    raise
+                    deferred[message.chat_id] = error.retry_after_seconds
+                    continue
                 self._store.mark_delivery_ambiguous(claimed, error, now=self._now())
                 return "delivery_ambiguous"
             self._store.acknowledge_delivery(
@@ -760,7 +760,29 @@ class TelegramIngressWorker:
                     pass
             with self._active_lock:
                 self._observed_stops.discard(message.update_id)
+        if deferred:
+            raise _ReplyDeferred(min(deferred.values()))
         return "processed"
+
+    def _private_command_reply(
+        self, raw: TelegramInboundMessage, message: TelegramInboundMessage, command: str,
+    ) -> TelegramCoreReply | None:
+        # A previous update can hold the poll offset back. Execute commands
+        # only after admission, never when replaying a prepared reply.
+        match = _LINK_CONFIRM.fullmatch(command)
+        if self._pairing is not None and match is not None:
+            return self._local_reply(message, self._pairing.confirm(
+                code=match.group(1), sender_id=message.sender_id,
+                chat_id=message.chat_id, now=self._now(),
+            ))
+        if self._person_directory is not None and (raw.text or "").strip().startswith("/"):
+            result = self._person_directory.handle_command(raw, now=self._now())
+            if result is not None:
+                text, bindings = result
+                if bindings is not None:
+                    self._bindings = bindings
+                return self._local_reply(message, text)
+        return None
 
     def _group_reference(self, message: TelegramInboundMessage, principal_id: str):
         if self._group_consent is None:
