@@ -234,6 +234,7 @@ class TelegramCoreReply:
     # In-memory continuation only. Never serialize a callback into a prepared reply.
     on_delivered: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
     vault_request_id: str | None = field(default=None, repr=False, compare=False)
+    group_consent_operation: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -578,6 +579,7 @@ class TelegramIngressWorker:
                     self._store.reject(message, reason="sender_or_chat_not_authorized")
                     continue
                 principal_id = f"pairing:{message.sender_id}"
+                audience = MemoryAudience.private_person(principal_id=principal_id)
                 reply = self._local_reply(message, text)
             else:
                 audience = MemoryAudience.private_person(principal_id=principal_id)
@@ -616,6 +618,14 @@ class TelegramIngressWorker:
             on_delivered = None
             if job.reply is None:
                 try:
+                    if message.chat_id.startswith("-"):
+                        consent_ref = self._group_reference(message, principal_id)
+                        if consent_ref is None:
+                            self._store.reject_admitted(job, reason="group_consent_required", now=self._now())
+                            continue
+                        audience = MemoryAudience.telegram_group(
+                            principal_id=principal_id, group_chat_id=message.chat_id, consent_ref=consent_ref,
+                        )
                     if message.print_photo is not None:
                         # Keep OCR out of commands, tools and memory until the person replies.
                         read = getattr(self._provider, "read_print", None)
@@ -623,28 +633,6 @@ class TelegramIngressWorker:
                                                   "Plak de tekst van de foto hier, dan kijk ik mee.")
                     elif confirmation is not None:
                         reply = self._pocket_confirmation_reply(confirmation, principal_id)
-                    if reply is None and message.chat_id.startswith("-"):
-                        consent_ref = (
-                            None
-                            if self._group_consent is None
-                            else self._group_consent.active_reference(
-                                principal_id=principal_id,
-                                group_chat_id=message.chat_id,
-                                now=self._now(),
-                            )
-                        )
-                        if consent_ref is None:
-                            self._store.reject_admitted(
-                                job,
-                                reason="group_consent_required",
-                                now=self._now(),
-                            )
-                            continue
-                        audience = MemoryAudience.telegram_group(
-                            principal_id=principal_id,
-                            group_chat_id=message.chat_id,
-                            consent_ref=consent_ref,
-                        )
                     if reply is None and message.unresolved_stop_target:
                         reply = self._local_reply(message,
                             "Welke opdracht wil je stoppen? Ik kan dit bericht niet aan één taak koppelen.")
@@ -719,7 +707,16 @@ class TelegramIngressWorker:
                         hashlib.sha256(stored_text.encode("utf-8")).hexdigest(),
                     )
                 )
+                if audience.kind == "telegram_group" and audience.consent_ref is not None:
+                    stored_reply = replace(stored_reply, group_consent_operation=audience.consent_ref.operation_id)
                 job = self._store.prepare_reply(job, stored_reply, now=self._now())
+            # Recheck after slow work and after restart. A new grant cannot
+            # authorize an old reply. Never relabel a possibly sent message.
+            if message.chat_id.startswith("-") and job.phase != "delivery_claimed":
+                live = self._group_reference(message, principal_id)
+                if live is None or job.reply is None or live.operation_id != job.reply.group_consent_operation:
+                    self._store.reject_admitted(job, reason="group_consent_required", now=self._now())
+                    continue
             claimed = self._store.claim_delivery(job, now=self._now())
             if claimed is None:
                 continue
@@ -764,6 +761,13 @@ class TelegramIngressWorker:
             with self._active_lock:
                 self._observed_stops.discard(message.update_id)
         return "processed"
+
+    def _group_reference(self, message: TelegramInboundMessage, principal_id: str):
+        if self._group_consent is None:
+            return None
+        return self._group_consent.active_reference(
+            principal_id=principal_id, group_chat_id=message.chat_id, now=self._now(),
+        )
 
     def _pocket_confirmation_reply(
         self, message: TelegramInboundMessage, principal_id: str,

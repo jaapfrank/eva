@@ -216,7 +216,7 @@ class PostgresTelegramIngressStore:
         reason: str,
         now: datetime,
     ) -> str:
-        """Complete an admitted update that lost group consent before core work."""
+        """Retire a group update before any possible provider effect."""
 
         if reason != "group_consent_required":
             raise ValueError("Telegram admitted rejection reason is invalid")
@@ -240,8 +240,9 @@ class PostgresTelegramIngressStore:
             raise RuntimeError("Telegram admitted update is already completed")
         if current.status == "needs_help" or current.revision != job.revision:
             raise RuntimeError("Telegram admitted rejection revision differs")
-        if self._prepared_reply(thread_id) is not None:
-            raise RuntimeError("Telegram admitted update already has a reply")
+        if (not job.message.chat_id.startswith("-") or current.phase == "delivery_claimed"
+                or (current.phase != "reply_prepared" and self._prepared_reply(thread_id) is not None)):
+            raise RuntimeError("Telegram update cannot be rejected before delivery")
         try:
             self._timeline.transition(
                 thread_id=thread_id,
@@ -297,6 +298,8 @@ class PostgresTelegramIngressStore:
                 "message_id": reply.message_id,
                 "principal_id": job.principal_id,
                 "reply_text": reply.text,
+                **({"group_consent_operation": reply.group_consent_operation}
+                   if reply.group_consent_operation is not None else {}),
                 "reply_text_sha256": reply.text_sha256,
                 "update_id": job.message.update_id,
             },
@@ -466,7 +469,8 @@ class PostgresTelegramIngressStore:
                 data.get("reply_text_sha256"),
             )
             if all(isinstance(value, str) for value in values):
-                return TelegramCoreReply(*values)  # type: ignore[arg-type]
+                grant = data.get("group_consent_operation")
+                return TelegramCoreReply(*values, group_consent_operation=grant if isinstance(grant, str) else None)  # type: ignore[arg-type]
             break
         return None
 

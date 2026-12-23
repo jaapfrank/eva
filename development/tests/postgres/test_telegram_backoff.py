@@ -63,3 +63,58 @@ def test_failed_button_feedback_does_not_repeat_action(timeline_engine, failure,
         worker.run_once()
     assert worker.run_once() == "processed"
     act.assert_called_once_with("test", msg)
+
+
+@pytest.mark.parametrize("consent", ["same", "revoked", "renewed", "expired", "claimed"])
+def test_group_reply_requires_original_consent_at_delivery(timeline_engine, monkeypatch, consent):
+    from eva.application.telegram_group_consent import TelegramGroupConsent, TelegramGroupConsentResponder
+    from eva.adapters.postgres.telegram_group_consent import PostgresTelegramGroupConsentStore
+
+    scope = dict(tenant_id="test", installation_id=f"group-{consent}")
+    source = PostgresTelegramGroupConsentStore(timeline_engine, **scope)
+    grant = TelegramGroupConsent("-109", "person:test", NOW, NOW + timedelta(seconds=10))
+    source.grant(grant, operation_id="telegram-group-consent:1")
+    msg = TelegramInboundMessage(95, "-109", 41, 101, NOW, "Controleer dit")
+    api, core = Mock(), Mock()
+    api.poll.return_value = (msg,)
+    api.send_reply.return_value = "telegram:-109:501"
+    core.respond.return_value = TelegramCoreReply(
+        "telegram:-109", "telegram:-109:41", "Klaar", hashlib.sha256(b"Klaar").hexdigest())
+
+    def worker_at(seconds):
+        store = PostgresTelegramIngressStore(timeline_engine, **scope)
+        worker = TelegramIngressWorker(api, core, store, TelegramPrincipalBindings((
+            TelegramPrincipalBinding(101, "person:test", ("-109",)),)),
+            group_consent=TelegramGroupConsentResponder(source))
+        monkeypatch.setattr(worker, "_now", lambda: NOW + timedelta(seconds=seconds))
+        return worker, store
+
+    first, store = worker_at(0)
+    original = store.claim_delivery
+
+    def interrupt(job, *, now):
+        if consent == "claimed":
+            assert original(job, now=now) is not None
+        raise ConnectionError("interrupted")
+
+    monkeypatch.setattr(store, "claim_delivery", interrupt)
+    with pytest.raises(ConnectionError):
+        first.run_once()
+    if consent in {"revoked", "renewed", "claimed"}:
+        assert source.revoke(principal_id="person:test", group_chat_id="-109",
+                             operation_id="telegram-group-consent:2", now=NOW + timedelta(seconds=1))
+    if consent == "renewed":
+        source.grant(TelegramGroupConsent("-109", "person:test", NOW + timedelta(seconds=2),
+                                          NOW + timedelta(days=1)), operation_id="telegram-group-consent:3")
+
+    resumed, restarted = worker_at(40 if consent == "claimed" else 11 if consent == "expired" else 3)
+    assert resumed.run_once() == "processed"
+    assert restarted.next_offset() == 96
+    core.respond.assert_called_once()
+    if consent == "same":
+        api.send_reply.assert_called_once_with(msg, "Klaar")
+    else:
+        api.send_reply.assert_not_called()
+        last = restarted._timeline.events("telegram-inbound:95")[-1]
+        assert last.event_type == ("TELEGRAM_DELIVERY_AMBIGUOUS" if consent == "claimed"
+                                  else "TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION")
