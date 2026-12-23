@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from eva.operations.camera_frames import Frame, capture_person, choose
+from eva.operations.camera_frames import Frame, LocalObservation, capture_person, choose
 from eva.operations import doorbell_reflex as reflex
 
 
@@ -33,7 +33,8 @@ def test_second_shutter_does_not_wait_for_model():
         if raw == bytes([1]):
             overlap.append(second.wait(2))
             return [], []
-        return [face(sharpness=.95 if raw == bytes([3]) else .52)], []
+        item = face(sharpness=.95 if raw == bytes([3]) else .52, _embedding=[1., raw[0] / 5] + [0.] * 510)
+        return LocalObservation({"faces": [item]})
 
     best, named = capture_person(capture, analyze, (.01, .02), None)
     assert overlap == [True]

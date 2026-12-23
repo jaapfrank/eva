@@ -285,19 +285,16 @@ class CameraPhotoConversationActions:
             f_res = LocalFaceEnrollmentStore().analyze_image_bytes(snap_bytes)
             faces = list(f_res.get("faces") or [])
             faces_detected = len(faces)
-            seen_people: set[str] = set()
-            from eva.operations.camera_identity import clear_match
-            for f in faces:
-                if clear_match(f):
-                    plbl = str(f["person_label"])
-                    ppm = int(f.get("similarity_ppm") or 0)
-                    pct = max(0, min(100, round(ppm / 10_000)))
-                    face_matches.append({"person": plbl, "similarity_pct": pct, "similarity_ppm": ppm})
-                    if plbl not in seen_people:
-                        seen_people.add(plbl)
-                        recognized_people.append(plbl)
-                else:
-                    unknown_faces += 1
+            from eva.operations.camera_identity import confirmed
+            ready = all(f_res.get(key, True) is True for key in ("models_ready", "profiles_ready"))
+            match = confirmed(faces) if ready else None
+            if match is None:
+                unknown_faces = faces_detected
+            else:
+                label = match["person_label"]
+                ppm = match["similarity_ppm"]
+                face_matches.append({"person": label, "similarity_pct": round(ppm / 10_000), "similarity_ppm": ppm})
+                recognized_people.append(label)
         except Exception:
             recognized_people = []
             face_matches = []
