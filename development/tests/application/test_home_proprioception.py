@@ -137,7 +137,7 @@ def test_pre_llm_aes_256_gcm_credential_vault(tmp_path: Path) -> None:
     assert len(quarantined) == 1
 
 
-def test_lan_discovery_consent_spatial_presence_and_liquid_ode(tmp_path: Path) -> None:
+def test_lan_discovery_consent_spatial_presence_and_pulse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hp_dir = tmp_path / "hp"
     hp = HomeProprioceptionManager(hp_dir)
     t0 = datetime(2026, 11, 13, 18, 0, 0, tzinfo=UTC)
@@ -218,9 +218,12 @@ def test_lan_discovery_consent_spatial_presence_and_liquid_ode(tmp_path: Path) -
     assert wk["motion_energy"] < ripple["motion_energy"]
     assert wk["occupancy_probability"] < ripple["occupancy_probability"]
 
-    # Verify pulse coupling remains valid
-    ode_snap = LivingEntityPulseEngine.get().snapshot().liquid_ode
-    assert 0.0 <= ode_snap.state["home_proprioception"] <= 1.0
+    # The simplified heartbeat facade receives the measured motion signal.
+    pulse = LivingEntityPulseEngine()
+    monkeypatch.setattr(LivingEntityPulseEngine, "get", staticmethod(lambda: pulse))
+    before = pulse.snapshot().drives.anticipation
+    hp._sync_pulse_from_presence(now=t0 + timedelta(seconds=22))
+    assert before < pulse.snapshot().drives.anticipation <= 1.0
 
 
 def test_digital_organogenesis_ast_sandbox_and_capability_pinning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -328,7 +331,7 @@ def organ_probe(channel):
         server.server_close()
 
 
-def test_owner_commands_guest_isolation_and_api_endpoints(tmp_path: Path) -> None:
+def test_owner_commands_guest_isolation_and_api_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hh_dir = tmp_path / "hh-prop"
     hh = HouseholdHeadSettings(hh_dir)
     hp = HomeProprioceptionManager(hh_dir)
@@ -453,8 +456,14 @@ def test_owner_commands_guest_isolation_and_api_endpoints(tmp_path: Path) -> Non
     core_app = create_app(DummyRuntime())
     core_client = TestClient(core_app)
 
+    import hmac
+    token = tmp_path / "bridge-token"
+    token.write_bytes(os.urandom(24).hex().encode())
+    monkeypatch.setenv("EVA_TELEGRAM_BOT_TOKEN_FILE", str(token))
+    proof = hmac.new(token.read_bytes(), b"EvaTelegramVaultAuth/v1", "sha256").hexdigest()
+    client_headers = {"X-Eva-Telegram-Bridge-Proof": proof}
     forbidden_res = core_client.post(
-        "/internal/v1/telegram/vault/store",
+        "/internal/v1/telegram/vault/store", headers=client_headers,
         json={
             "telegram_user_id": DEFAULT_LOLA_TELEGRAM_ID,
             "chat_id": str(DEFAULT_LOLA_TELEGRAM_ID),
@@ -465,7 +474,7 @@ def test_owner_commands_guest_isolation_and_api_endpoints(tmp_path: Path) -> Non
     assert forbidden_res.status_code == 403
 
     ok_res = core_client.post(
-        "/internal/v1/telegram/vault/store",
+        "/internal/v1/telegram/vault/store", headers=client_headers,
         json={
             "telegram_user_id": DEFAULT_OWNER_TELEGRAM_ID,
             "chat_id": str(DEFAULT_OWNER_TELEGRAM_ID),

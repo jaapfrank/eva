@@ -28,6 +28,16 @@ def _public_review_status(page):
     return result
 
 
+def require_private_view():
+    from eva.bootstrap.private_followup import guest_present
+    try:
+        private = not guest_present()
+    except Exception:
+        private = False
+    if not private:
+        raise HTTPException(403, "private view unavailable", headers={"Cache-Control": "no-store"})
+
+
 def install_dashboard_initiatives(app, *, access, runtime):
     def invoke(name, *args):
         call = getattr(runtime, name, None)
@@ -41,15 +51,6 @@ def install_dashboard_initiatives(app, *, access, runtime):
             raise HTTPException(422, "invalid initiative request") from error
         except Exception as error:
             raise HTTPException(503, "owner initiatives unavailable") from error
-
-    def require_private_view():
-        from eva.bootstrap.private_followup import guest_present
-        try:
-            private = not guest_present()
-        except Exception:
-            private = False
-        if not private:
-            raise HTTPException(403, "private view unavailable", headers={"Cache-Control": "no-store"})
 
     @app.get("/internal/v1/dashboard/initiatives/state")
     def housemate_state(request: Request):
