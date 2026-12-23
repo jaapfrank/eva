@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · E4.16 en C3.5. Een gewone gesproken aanloop stuurde een meetvraag langs twee modelrondes. Controleer de bestaande herkenning voor openbare feiten, de echte uitlezing na toelating en de terugval bij twijfel. Bewaak ook de status van het afgebroken onderzoek en de overige praktijkcriteria.
+Volgende stap: 23 december · E4.16 en C3.5. De meetvraag met aanloop werkt zonder modelronde en de privéstatus onderscheidt de geweigerde tussenstap. De historische bewijsindex is hersteld. Controleer nog de eerste hoorbare reactie op de wand. Voor zelfstandig herstel eerst de afzonderlijke bevoegdheid binnen de bestaande keten toetsen. De werkende privéconcepten blijven geïsoleerd. De gewone profielvergelijking slaagt, --require-self-repair blokkeert op beide rollen. Bewaak ook de lopende gebruiksproef.
 
 ## Voortgang
 
