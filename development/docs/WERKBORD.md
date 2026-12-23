@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #367 en E4.16. Sluit de reeds toegelaten voorstellen aan op de bestaande onafhankelijke gedragsproef en afzonderlijke review. Koppel de beheerde WSL-uitrol aan de werkelijk actieve versies van kern en uitvoerder, met afwijzing bij gewijzigde bronnen of stop en automatisch herstel van beide rollen. Behoud apart bewijs voor nieuw gebruik en werk daarna door aan de resterende taken.
+Volgende stap: 23 december · #367 en E4.16. De WSL-timer, afzonderlijke gedragsproef en review, begrensde installatie en terugval zijn aangesloten. Volg een echte herhaling tot nieuw gebruik met dezelfde bronbinding. Alleen een afgebakende correctie voor ontbrekende invoer kan automatisch door. Houd een technische installatie en praktijkwinst gescheiden in #344. De bronwissel met behoud van een werkende berekening is gecontroleerd voor #365. Controleer na publicatie de nieuwe MCP-beoordeling via #372.
 
 ## Voortgang
 
