@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 24 december · #342 afzonderlijk bewezen wat bij negen uitvoersituaties is gestart en welke privéterugmelding is bevestigd. Hierna hervatting na een geverifieerde stap toetsen bij expliciete stop, nieuwe toestemming en intrekking.
+Volgende stap: 24 december · #342 hervatten na een gecontroleerde zoekstap getoetst met vijf intrekkingsmomenten. Hierna onafhankelijke resterende stappen bij blokkades, beperkte rechten en budget toetsen.
 
 ## Voortgang
 
