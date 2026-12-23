@@ -27,18 +27,17 @@ def program_descriptors():
     if client is None:
         return ()
     return (ConversationToolDescriptor(NAME,
-        "Voer één Pythonprogramma uit dat meerdere aangeboden connectortools combineert. "
+        "Combineer connectortools met beperkte Python-syntax voor JSON, rekenen, if, for en print. "
         "Gebruik eva_tools.call(toolnaam, **argumenten). input_data bevat input_json. "
-        "Gebruik voor een gevonden tool_id of opgeslagen lezer eva_tools.call('use_connector_tool', "
-        "tool_id=tool_id, arguments_json=json.dumps(argumenten)) met import json. "
-        "Gebruik binnen het programma uitsluitend toegelaten connectoracties. "
+        "Gebruik voor een gevonden tool_id of opgeslagen lezer eva_tools.call(tool_id, **argumenten). "
+        "Dit vereist de actie use_connector_tool. Per aanroep gelden actuele bevoegdheden en stopregels. "
+        "remaining.program_external_calls houdt rekening met de laatste lokale ronde. Kies bij te weinig ruimte een directe tool. "
         "Inspecteer benodigde schema's eerst via de gewone ontdektools. "
         "Tussenresultaten blijven buiten de modelcontext; print alleen je relevante einduitkomst. "
-        "remaining.program_external_calls houdt rekening met de laatste lokale ronde. Kies bij te weinig ruimte een directe tool. "
-        "De netwerkloze Pythoncode herloopt zuivere berekeningen na iedere subcall, "
+        "De geïsoleerde uitvoerder herhaalt berekeningen na iedere aanroep, "
         "met exacte opgeslagen antwoorden; maak de toolvolgorde deterministisch. "
-        "Geen lokale blijvende bijwerkingen of klok/toeval voor beslissende callargumenten. "
-        "Bron plus stub maximaal 16 KiB; input plus eerdere antwoorden maximaal 32 KiB, "
+        "Alleen eva_tools is importeerbaar. Houd broncode kort. "
+        "Maximaal 12.000 tekens code en 32 KiB voor code, invoer en eerdere antwoorden samen, "
         "dus selecteer kleine resultaten of gebruik de bestaande resultaatlezers. "
         f"Het volledige gecodeerde uitvoerframe past binnen {getattr(client, 'output_bytes', 1024)} bytes. "
         "Een lokale code-/uitvoerfout geeft niet-succesfeedback; een mislukt of onzeker "
@@ -220,7 +219,7 @@ class ToolProgramActions:
             input_data = json.loads(call.arguments["input_json"])
             source = build_program_source(call.arguments["source"],
                 max_frame_bytes=getattr(self.client, "output_bytes", 1024))
-            build_program_input(input_data, [])
+            build_program_input(input_data, [], program=call.arguments["source"])
         except (ValueError, TypeError, UnicodeError) as error:
             raise ConversationConflict("program source or input is invalid") from error
         thread = self._thread(step_index)
@@ -242,7 +241,7 @@ class ToolProgramActions:
         while True:
             self.authorize(turn)
             try:
-                payload = build_program_input(input_data, history)
+                payload = build_program_input(input_data, history, program=call.arguments["source"])
             except ToolProgramRejected as error:
                 if str(error) != "program input plus history exceeds 32768 bytes":
                     raise
@@ -262,7 +261,7 @@ class ToolProgramActions:
                         "receipt_sha256": canonical_sha256(entry["output"])} for i, entry in enumerate(history)],
                     "semantic_success_verified": False, "installed": False,
                     "guidance": "Het programma is niet afgerond. De volgende lokale invoeroverdracht "
-                        "is vóór uitvoering geweigerd: invoer plus eerdere antwoorden past niet "
+                        "is vóór uitvoering geweigerd: code met invoer en eerdere antwoorden past niet "
                         "binnen 32 KiB of is niet overdraagbaar als JSON. Eerdere subcalls en "
                         "ontvangsten blijven bewaard. Gebruik kleinere gerichte selecties en "
                         "de meegeleverde lokale resultaatlezers waar beschikbaar; die lezen bewaarde "

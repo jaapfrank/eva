@@ -1,23 +1,19 @@
 """Run the installed Hindsight provider offline; no auth cache or model access.
 
-The image has HTTPX but not Eva's Pydantic-AI dependencies. Load the exact three
-pure usage-attestation definitions from a hash-bound Eva source file, rather
-than copy a parser or fake Hindsight modules. Native provider imports stay real.
+The image has HTTPX but lacks Eva's Pydantic-AI dependencies. The fixed
+attestor fixture checks the supplied provider definitions without executing
+them. Native provider imports stay real.
 """
 import argparse
-import ast
 import asyncio
 import base64
-from dataclasses import dataclass
 import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import socket
-import sys
 import time
-import types
 import unittest
 from unittest.mock import patch
 
@@ -34,22 +30,10 @@ from pydantic import BaseModel
 from hindsight_api.engine.providers import codex_llm
 from cp001_accounting import ProviderSampleLedger, SampleStopped
 from cp001_http_accounting import ResponsesSampleTransport
+from p1_usage_attestor import load_attestor
 
 ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
 RESULTS = {}
-
-
-def load_attestor(source, expected):
-    raw = source.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == expected
-    names = {"CodexProviderError", "RawUsageAttestation", "_RawSseUsageAttestor"}
-    nodes = [n for n in ast.parse(raw).body if isinstance(n, ast.ClassDef) and n.name in names]
-    assert {n.name for n in nodes} == names
-    module = types.ModuleType("bound_eva_usage_attestor")
-    module.__dict__.update(dataclass=dataclass, json=json, FailureCategory=str)
-    sys.modules[module.__name__] = module
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), module.__dict__)
-    return module._RawSseUsageAttestor
 
 
 def book(sample):
@@ -322,7 +306,8 @@ def main():
             "Actual CodexLLM retry and decode, not complete retain/reflect lifecycle",
             "Only the explicitly bound client; no full-instance admission", "Comparison stop is assistance, not native cancellation"],
         "sources": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in
-                    [Path(__file__), Path(__file__).with_name('cp001_http_accounting.py'), Path(__file__).with_name('cp001_accounting.py')]}}
+                    [Path(__file__), Path(__file__).with_name('p1_usage_attestor.py'),
+                     Path(__file__).with_name('cp001_http_accounting.py'), Path(__file__).with_name('cp001_accounting.py')]}}
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({k: v for k, v in report.items() if k not in ["cases", "sources"]}))
     return 0 if result.wasSuccessful() else 1

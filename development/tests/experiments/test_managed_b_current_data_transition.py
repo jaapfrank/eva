@@ -14,7 +14,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[3]
-PROBE_PATH = ROOT / "experiments" / "managed-b-clean-graph-v1" / "probe.py"
+PROBE_PATH = ROOT / "development/archive/history/eva2/experiments" / "managed-b-clean-graph-v1" / "probe.py"
 SPEC = importlib.util.spec_from_file_location("managed_b_clean_graph_probe", PROBE_PATH)
 assert SPEC is not None and SPEC.loader is not None
 probe = importlib.util.module_from_spec(SPEC)
@@ -214,7 +214,7 @@ def test_current_route_clone_is_logical_read_only_and_disposable() -> None:
     assert 'CURRENT_ROUTE_PORT = "44711"' in source
     assert '"/var/lib/eva2/managed-b-slot4/secrets/home-assistant-token"' in source
     assert '"/var/lib/eva2/managed-b-slot4/secrets/dashboard-token"' in source
-    assert 'Path("/var/lib/eva2/managed-b-slot4/candidate.env")' in source
+    assert "EVA_PROBE_ROUTE_ENV_FILE" in source
     assert '"EVA_HOME_ASSISTANT_EFFECT_ALLOWLIST"' in source
     assert '"EVA_HOME_ASSISTANT_EFFECT_PRINCIPAL_SHA256_ALLOWLIST"' in source
     assert '"EvaTelegramPrincipalBindings/v2"' in source
@@ -305,3 +305,32 @@ def test_dashboard_readback_requires_bound_owner_and_rejects_anonymous(
         server.server_close()
         thread.join(timeout=5)
     assert not thread.is_alive()
+
+@pytest.mark.parametrize("location", [None, "", "candidate.env"])
+def test_probe_has_no_implicit_route_environment(monkeypatch, location):
+    monkeypatch.delenv("EVA_PROBE_ROUTE_ENV_FILE", raising=False)
+    if location is not None:
+        monkeypatch.setenv("EVA_PROBE_ROUTE_ENV_FILE", location)
+    monkeypatch.setattr(probe, "read_private_runtime_file_bytes", lambda *a, **k: pytest.fail("no file read"))
+    with pytest.raises(probe.ProbeError, match="EVA_PROBE_ROUTE_ENV_FILE"):
+        probe._current_environment_value("TEST")
+
+
+def test_probe_reads_only_explicit_private_route_environment(monkeypatch, tmp_path):
+    path = tmp_path / "fixture.env"
+    path.write_text("TEST=ok\n")
+    path.chmod(0o600)
+    monkeypatch.setenv("EVA_PROBE_ROUTE_ENV_FILE", str(path))
+
+    def read(raw_path, *, setting_name, effective_uid):
+        assert raw_path == str(path) and effective_uid == 0
+        return path.read_bytes()
+
+    monkeypatch.setattr(probe, "read_private_runtime_file_bytes", read)
+    assert probe._current_environment_value("TEST") == "ok"
+    path.write_text("TEST=one\nTEST=two\n")
+    with pytest.raises(probe.ProbeError):
+        probe._current_environment_value("TEST")
+    path.chmod(0o644)
+    with pytest.raises(probe.ProbeError, match="not private"):
+        probe._current_environment_value("TEST")

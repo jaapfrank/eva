@@ -136,6 +136,7 @@ def build_environment_provider(state: EnvironmentState) -> FastMCP:
     )
 
     @provider.tool(
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         description=(
             "Observe current conditions in a named space. Use an empty space to "
             "list known spaces. This only reads current provider state."
@@ -169,6 +170,7 @@ def build_environment_provider(state: EnvironmentState) -> FastMCP:
         }
 
     @provider.tool(
+        annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
         description=(
             "Make one exactly named space warmer or cooler using this provider's "
             "available comfort capability. Use only for a clear current request or "
@@ -204,6 +206,7 @@ def build_focus_provider(state: FocusState) -> FastMCP:
     )
 
     @provider.tool(
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         description=(
             "Find available focus windows for a day part and duration. This only "
             "reads availability and does not reserve anything."
@@ -227,6 +230,7 @@ def build_focus_provider(state: FocusState) -> FastMCP:
         }
 
     @provider.tool(
+        annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
         description=(
             "Reserve one previously offered focus window. This changes state; "
             "read the reservation separately afterwards before claiming success."
@@ -249,6 +253,7 @@ def build_focus_provider(state: FocusState) -> FastMCP:
         return {"accepted": True, "verification_required": True}
 
     @provider.tool(
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         description=(
             "Read the current focus reservation. This is the independent "
             "observation to use after a reservation change."

@@ -4,8 +4,6 @@ from pathlib import Path
 S=Path(__file__).parent
 NAME="eva2-owner-voice-media-1"
 IMAGE="sha256:daae43c50b211955aaf75a598be16246dca8bcf530f878991e572f8e1312a53d"
-ENV=Path("/var/lib/eva2/voice-session/runtime.env")
-CMD=["docker","compose","--project-name","eva2-owner-voice","--env-file",str(ENV),"-f","/var/lib/eva2/voice-session/compose.yaml"]
 def need(value,reason):
     if not value: raise RuntimeError(reason)
 def command(args,timeout=120):
@@ -46,10 +44,21 @@ def verify(before,image):
         value=inspect(name)
         need(value["Id"]==expected and value["State"]["Running"],"protected service changed: "+name)
     return after
+if __name__ != "__main__":
+    raise ImportError("Historical installer must be invoked explicitly")
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--execute",action="store_true")
+parser.add_argument("--media-env", required=True, type=Path, help="Reviewed private Compose environment file")
+args=parser.parse_args()
+ENV=args.media_env
+need(ENV.is_absolute() and ENV.resolve(strict=True) == ENV and ENV.is_file(), "absolute, regular environment file required")
+metadata=ENV.stat()
+need(metadata.st_uid == 0 and metadata.st_mode & 0o777 == 0o600 and metadata.st_size <= 65536,
+     "private media environment required")
+CMD=["docker","compose","--project-name","eva2-owner-voice","--env-file",str(ENV),"-f","/var/lib/eva2/voice-session/compose.yaml"]
 before=json.loads((S/"media.before.private.json").read_text())
 protected={x["Name"].lstrip("/"):x["Id"] for x in json.loads((S/"running.before.private.json").read_text())
     if x["Name"].lstrip("/") in {"eva2-managed-b-slot3-core","eva2-managed-b-slot3-delegated-work-worker-1","eva2-owner-voice-livekit-1","eva2-managed-b-slot3-postgres-1","eva2-document-workspace-au006","eva2-document-goal-worker-au006","eva2-mcp-gateway","eva2-household-speaker-1"}}
-parser=argparse.ArgumentParser();parser.add_argument("--execute",action="store_true");args=parser.parse_args()
 current=inspect(NAME)
 need(current["Id"]==before["Id"] and config(current)==config(before),"baseline changed")
 need(current["Image"]==before["Image"] and current["State"]["Running"],"baseline not running")
@@ -78,7 +87,7 @@ if not args.execute:
     print("media-only preflight passed; no runtime changes")
 else:
     review=json.loads((S/"review.json").read_text())
-    need(review.get("approved") is True and review.get("installer_sha256")==hashlib.sha256(Path(__file__).read_bytes()).hexdigest() and review.get("image")==IMAGE,"exact reviewed installer required")
+    need(review.get("approved") is True and review.get("installer_sha256")==hashlib.sha256(Path(__file__).read_bytes()).hexdigest() and review.get("image")==IMAGE and review.get("media_env")==str(ENV),"exact reviewed installer required")
     (S/"execution.lock").open("x").close()
     (S/"runtime.env.before.private").write_bytes(original)
     mutated=False

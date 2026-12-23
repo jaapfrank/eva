@@ -157,6 +157,11 @@ def test_role_scoped_comparison_executes_both_legs_only_in_bound_image(compariso
             binding = json.loads(mounts["/repair/binding.json"].read_bytes())
             assert "expected" not in binding and not any("oracle" in path for path in mounts)
             case = binding["case_id"]
+            assert "/repair/driver.py" not in mounts
+            assert binding["call"] == {
+                "module": "eva.application.new_component", "function": "product_behavior",
+                "args": [{"original": None, "normal": "  hello  ", "empty": ""}[case]], "kwargs": {},
+            }
             destination = "/opt/eva/src/eva/" + PATH
             proposed = destination in mounts
             calls.append((actual_image, proposed, case))
@@ -196,3 +201,21 @@ def test_role_scoped_original_failure_rejects_shared_frame_outside_selected_sour
     assert reproduces_original_failure(target, outcome)
     selected["source_sha256"] = "0" * 64
     assert not reproduces_original_failure(target, outcome)
+
+
+@pytest.mark.parametrize("driver", [
+    "from os import getcwd\ndef run(): return getcwd()",
+    "from eva.application.other import product_behavior\ndef run(): return product_behavior(1)",
+    "from eva.application.new_component import product_behavior\ndef run(): return product_behavior(open('x'))",
+    "from eva.application.new_component import product_behavior\ndef run(): return product_behavior(**{})",
+    "from eva.application.new_component import product_behavior\ndef run(): return product_behavior(1, x=1, x=2)",
+    "from eva.application.new_component import product_behavior\ndef run(): return product_behavior(1)\nprint(0)",
+    "from eva.application.new_component import product_behavior\n@other\ndef run(): return product_behavior(1)",
+])
+def test_repair_oracle_rejects_nonliteral_or_out_of_scope_drivers(comparison, driver):
+    from eva.operations.runtime_repair_evaluation import validate_repair_oracle
+    _, target, _ = comparison
+    oracle = oracle_cases(target["target_id"])
+    oracle["cases"][0]["driver_source"] = driver
+    with pytest.raises(ValueError, match="driver"):
+        validate_repair_oracle(target, oracle)

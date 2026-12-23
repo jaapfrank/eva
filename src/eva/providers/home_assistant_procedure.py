@@ -14,17 +14,18 @@ from eva.adapters.connectors.camera_observer import HomeAssistantCameraDiscovery
 from eva.adapters.connectors.procedure_execution import configured_procedure_executor
 from eva.adapters.postgres.memory_outbox import PostgresMemoryOutbox
 from eva.adapters.postgres.household_provisions import procedure_provision_id, household_trial_dispatchable
+from eva.application.restricted_steps import runner_source
 from eva.application.household_procedure import HouseholdProvisionInactive, HouseholdProcedureContext
 from eva.application.free_will import HouseholdProcedureLineage, ProactiveExpressionClaim
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
 # Trusted interface glue, not the authored application's decision logic.
-RUNNER = '''import json,sys
+RUNNER = runner_source() + '''
+import json,sys
 from datetime import datetime
 request=json.load(sys.stdin)
-namespace={"__name__":"eva_installed_extension"}
-exec(compile(request["source"],"installed_extension.py","exec"),namespace)
-result=namespace["propose"](request["event"],request["binding"],now=datetime.fromisoformat(request["now"]))
+result=run_steps(request["source"], entry="propose", arguments=(request["event"], request["binding"]),
+                 keywords={"now": datetime.fromisoformat(request["now"])})
 print(json.dumps(result,allow_nan=False))
 '''
 
