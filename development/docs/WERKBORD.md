@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · E4.16. De geïnstalleerde WSL-kern en uitvoerder hebben een aparte toelating voor foutgebonden onderzoek, geïsoleerd testen en een vastgelegd voorstel. #366 is afgerond. Het privéoverzicht toont één overdracht per voorstel, met de juiste opdrachtversie. #367 blijft open. Controleer bij de dagelijkse proef de actuele foutregistratie en AIDE²-uitkomsten. Voor de WSL-diensten ontbreekt de aansluiting van de onafhankelijke beoordeling en terugrol op de actieve versie. Voer geen oude opdrachten opnieuw uit. Controleer na toepassing een nieuw praktijkgeval en onderscheid dat van de geïsoleerde imageproef.
+Volgende stap: 23 december · #367 en E4.16. Sluit de reeds toegelaten voorstellen aan op de bestaande onafhankelijke gedragsproef en afzonderlijke review. Koppel de beheerde WSL-uitrol aan de werkelijk actieve versies van kern en uitvoerder, met afwijzing bij gewijzigde bronnen of stop en automatisch herstel van beide rollen. Behoud apart bewijs voor nieuw gebruik en werk daarna door aan de resterende taken.
 
 ## Voortgang
 
