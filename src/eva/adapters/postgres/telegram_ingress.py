@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import hashlib
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
@@ -127,22 +127,55 @@ class PostgresTelegramIngressStore:
         # Never dispatch a button for an already recorded provider update.
         return bool(self._timeline.events(self._thread_id(message.update_id)))
 
+    @staticmethod
+    def _valid_private_grant(grant: object) -> bool:
+        if grant in ("static:v1", "dynamic"):
+            return True
+        if not isinstance(grant, str) or not grant.startswith("static:"):
+            return False
+        try:
+            return grant == f"static:{UUID(grant.removeprefix('static:'))}"
+        except ValueError:
+            return False
+
     def _retire_if_rebound(
         self, events: tuple[TimelineEvent, ...], message: TelegramInboundMessage,
-        principal_id: str | None,
+        principal_id: str | None, private_grant: str | None = None,
     ) -> bool:
         if not events or events[0].event_type != "TELEGRAM_INGRESS_ADMITTED":
             return False
         original = events[0].payload.get("data")
-        owner = original.get("principal_id") if isinstance(original, dict) else None
-        if not isinstance(owner, str) or owner == principal_id:
-            return False
-        if original != self._message_data(message, principal_id=owner):
-            return False
+        if not isinstance(original, dict) or not isinstance(owner := original.get("principal_id"), str):
+            raise RuntimeError("Telegram update identity collision")
+        expected = self._message_data(message, principal_id=owner)
+        # Older records pinned the quote but did not yet classify feedback.
+        if "private_response" not in original:
+            expected.pop("private_response", None)
+        stored = original.get("private_grant")
+        if "private_grant" in original:
+            if not self._valid_private_grant(stored):
+                raise RuntimeError("Invalid stored Telegram private grant")
+            expected["private_grant"] = stored
+        if original != expected:
+            raise RuntimeError("Telegram update identity collision")
+        if owner == principal_id:
+            # Store inspections do not replace the authority recorded at admission.
+            if private_grant is None or stored == private_grant:
+                return False
+            if stored is None:
+                # Before admission pinned the grant, only a prepared v2 reply
+                # could prove it. Never re-run an older unbound request.
+                reply = self._prepared_reply(events[0].thread_id)
+                if (reply is not None and reply.private_binding_id is not None
+                        and private_grant == f"static:{reply.private_binding_id}"):
+                    return False
         last = events[-1]
-        if last.event_type == "TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION":
+        if last.event_type in {"TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION", "TELEGRAM_REPLY_DELIVERED",
+                               "TELEGRAM_EFFECT_UNCERTAIN", "TELEGRAM_DELIVERY_AMBIGUOUS", "RECOVERY_NEEDS_HELP"}:
             return True
-        if last.event_type in {"TELEGRAM_COMMAND_CLAIMED", "TELEGRAM_DELIVERY_CLAIMED"}:
+        # Failure accounting never resolves an outstanding command or delivery.
+        stage = next(event.event_type for event in reversed(events) if event.event_type != "RECOVERY_FAILED")
+        if stage in {"TELEGRAM_COMMAND_CLAIMED", "TELEGRAM_DELIVERY_CLAIMED"}:
             # There may already have been an effect. Never send the outcome
             # to a different person, or turn the missing proof into a rejection.
             self._timeline.transition(
@@ -154,9 +187,9 @@ class PostgresTelegramIngressStore:
                 retry_count=3, last_error_fingerprint=hashlib.sha256(b"recipient_changed").hexdigest(),
             )
             return True
-        if last.event_type not in {"TELEGRAM_DELIVERY_RATE_LIMITED", "TELEGRAM_REPLY_PREPARED",
-                                    "TELEGRAM_INGRESS_ADMITTED"}:
-            return False
+        if stage not in {"TELEGRAM_DELIVERY_RATE_LIMITED", "TELEGRAM_REPLY_PREPARED",
+                         "TELEGRAM_INGRESS_ADMITTED"}:
+            raise RuntimeError("Telegram recipient change cannot be resolved")
         self._timeline.transition(
             thread_id=last.thread_id, expected_revision=last.sequence,
             checkpoint_id=f"{last.thread_id}:recipient-changed:{last.sequence}",
@@ -207,10 +240,14 @@ class PostgresTelegramIngressStore:
             return "already_rejected"
 
     def admit(
-        self, message: TelegramInboundMessage, *, principal_id: str
+        self, message: TelegramInboundMessage, *, principal_id: str, private_grant: str | None = None
     ) -> TelegramIngressJob | None:
         thread_id = self._thread_id(message.update_id)
         data = self._message_data(message, principal_id=principal_id)
+        if private_grant is not None:
+            if message.chat_id != str(message.sender_id) or not self._valid_private_grant(private_grant):
+                raise ValueError("Invalid Telegram private grant")
+            data["private_grant"] = private_grant
         try:
             state = self._timeline.create_thread(
                 thread_id=thread_id,
@@ -224,17 +261,10 @@ class PostgresTelegramIngressStore:
             )
         except CheckpointConflict:
             events = self._timeline.events(thread_id)
-            if self._retire_if_rebound(events, message, principal_id):
-                return None
-            durable = events[0].payload.get("data") if events else None
-            if (
-                not events
-                or events[0].event_type != "TELEGRAM_INGRESS_ADMITTED"
-                # Older ingresses already bound the exact quotation, before
-                # classifying feedback. Never retroactively apply a preference.
-                or (durable != data and durable != {k: v for k, v in data.items() if k != "private_response"})
-            ):
+            if not events or events[0].event_type != "TELEGRAM_INGRESS_ADMITTED":
                 raise RuntimeError("Telegram update identity collision") from None
+            if self._retire_if_rebound(events, message, principal_id, private_grant):
+                return None
             state = self._timeline.load(thread_id)
         if state.status in {"completed", "needs_help"}:
             return None

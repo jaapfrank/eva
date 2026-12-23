@@ -1356,7 +1356,7 @@ def test_private_telegram_owner_starts_follows_and_stops_postgres_work(
         def reject(self, message, *, reason):  # type: ignore[no-untyped-def]
             raise AssertionError((message, reason))
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
             assert principal_id == str(owner)
             return TelegramIngressJob(message, principal_id, "ingress_admitted", 1)
 

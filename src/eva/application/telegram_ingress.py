@@ -210,6 +210,13 @@ class TelegramPrincipalBindings:
             return None
         return UUID(binding.principal_binding_id)
 
+    def private_grant(self, sender_id: int) -> str:
+        """Identify the route of an already authorized private sender."""
+        if self.resolve(sender_id, str(sender_id)) is None:
+            return "dynamic"
+        binding = self.resolve_binding_id(sender_id, str(sender_id))
+        return f"static:{binding}" if binding else "static:v1"
+
     def contains_binding(self, *, principal_id: str, principal_binding_id: UUID) -> bool:
         return any(
             binding.principal_id == principal_id
@@ -311,7 +318,7 @@ class TelegramIngressStorePort(Protocol):
     def reject(self, message: TelegramInboundMessage, *, reason: str) -> str: ...
 
     def admit(
-        self, message: TelegramInboundMessage, *, principal_id: str
+        self, message: TelegramInboundMessage, *, principal_id: str, private_grant: str | None = None
     ) -> TelegramIngressJob | None: ...
 
     def reject_admitted(
@@ -450,15 +457,19 @@ class TelegramIngressWorker:
                     or message.unresolved_stop_target
                     or message.text is None or message.text.strip().casefold() not in STOP_COMMANDS):
                 continue
-            resolved, conflict = self._resolve_principal(message)
-            if conflict or resolved != principal_id:
-                continue
             if audience.kind == "telegram_group":
+                live = self._bindings_reader() if self._bindings_reader is not None else self._bindings
+                resolved, conflict = self._resolve_principal(message, bindings=live)
+                if conflict or resolved != principal_id:
+                    continue
                 consent = (None if self._group_consent is None else self._group_consent.active_reference(
                     principal_id=principal_id, group_chat_id=message.chat_id, now=self._now(),
                 ))
                 if consent != audience.consent_ref:
                     continue
+            elif not self._private_recipient_current(message, principal_id, self._bindings):
+                # The control poll can outlive the private grant of the active turn.
+                continue
             # Prevent moving on to another ordinary message during this control
             # call. The current provider request itself may still finish.
             with self._active_lock:
@@ -618,7 +629,12 @@ class TelegramIngressWorker:
                 audience = MemoryAudience.private_person(principal_id=principal_id)
                 reply = None
             admitted_bindings = self._bindings
-            job = self._store.admit(message, principal_id=principal_id)
+            # Pin the authority before any work. A crash can precede the first
+            # prepared reply, and the same person can acquire a different grant.
+            private_grant = None
+            if message.chat_id == str(message.sender_id) and not pairing_started:
+                private_grant = admitted_bindings.private_grant(message.sender_id)
+            job = self._store.admit(message, principal_id=principal_id, private_grant=private_grant)
             if job is None:
                 continue
             outgoing_text: str | None = None

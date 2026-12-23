@@ -96,7 +96,7 @@ def test_worker_binds_each_sender_to_its_own_principal_and_rejects_unknown() -> 
             rejected.append((message.update_id, reason))
             return "rejected"
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
             return TelegramIngressJob(message, principal_id, "ingress_admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):  # type: ignore[no-untyped-def]
@@ -233,7 +233,8 @@ def test_dynamic_private_binding_reaches_normal_core_without_static_fallback() -
         def reject(self, message, *, reason):  # type: ignore[no-untyped-def]
             raise AssertionError((message, reason))
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
+            assert private_grant == "dynamic"
             assert principal_id == "person:jaap"
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
@@ -425,7 +426,7 @@ def test_dynamic_private_binding_does_not_inherit_static_group_consent_scope() -
         def reject(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):  # type: ignore[no-untyped-def]
@@ -519,7 +520,8 @@ def test_pairing_commands_bypass_core_but_use_the_normal_delivery_ledger() -> No
         def reject(self, message, *, reason):  # type: ignore[no-untyped-def]
             raise AssertionError((message, reason))
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
+            assert private_grant == (None if message.update_id == 11 else "static:v1")
             calls.append(("admit", message.update_id))
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
@@ -619,7 +621,8 @@ def test_group_message_requires_private_person_consent_before_core_or_memory() -
             calls.append((reason, message.update_id))
             return "rejected"
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
+            assert private_grant == (None if message == group else "static:v1")
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):  # type: ignore[no-untyped-def]
@@ -718,7 +721,8 @@ def test_group_message_without_consent_never_reaches_core() -> None:
         def reject(self, message, *, reason):  # type: ignore[no-untyped-def]
             raise AssertionError((message, reason))
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
+            assert private_grant is None
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def reject_admitted(self, job, *, reason, now):  # type: ignore[no-untyped-def]
@@ -815,7 +819,7 @@ def test_private_core_uses_ephemeral_drafts_but_keeps_one_final_delivery() -> No
         def reject(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):  # type: ignore[no-untyped-def]
@@ -940,7 +944,7 @@ def test_interruptible_poller_stops_exact_pending_turn_without_acknowledging_ahe
     class Store:
         def next_offset(self):
             return max(delivered, default=0) + 1
-        def admit(self, message, *, principal_id):
+        def admit(self, message, *, principal_id, private_grant: str | None = None):
             admitted.append(message.update_id)
             return TelegramIngressJob(message, principal_id, "admitted", 1)
         def prepare_reply(self, job, reply, *, now):
@@ -1154,3 +1158,69 @@ def test_private_stream_rechecks_recipient_before_sending_content(concurrent, ch
     provider.send_reply.assert_not_called()
     store.claim_delivery.assert_not_called()
     store.prepare_reply.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["revoked", "renewed", "reassigned", "dynamic", "unchanged"])
+def test_stop_during_private_turn_rechecks_the_admitted_binding_after_poll(change):
+    from unittest.mock import Mock
+    from eva.application.memory_audience import MemoryAudience
+
+    active, stop = _message(1, 101, "Werk"), _message(2, 101, "/stop")
+    original = TelegramPrincipalBindings((TelegramPrincipalBinding(
+        101, "owner", ("101",), "12345678-0000-4000-8000-000000000001",
+    ),))
+    live = original
+    provider, core, store, dynamic = Mock(), Mock(), Mock(), Mock()
+    dynamic.resolve.return_value = None
+    store.next_offset.return_value = 1
+
+    def poll(*, offset):
+        nonlocal live
+        if change in {"revoked", "dynamic"}:
+            live = TelegramPrincipalBindings((TelegramPrincipalBinding(202, "other", ("202",)),))
+            if change == "dynamic":
+                dynamic.resolve.return_value = "owner"
+        elif change in {"renewed", "reassigned"}:
+            live = TelegramPrincipalBindings((TelegramPrincipalBinding(
+                101, "owner" if change == "renewed" else "other", ("101",),
+                "12345678-0000-4000-8000-000000000002",
+            ),))
+        return (stop,)
+
+    provider.poll_control = Mock(side_effect=poll)
+    worker = TelegramIngressWorker(provider, core, store, original, dynamic_bindings=dynamic,
+                                   bindings_reader=lambda: live)
+    audience = MemoryAudience.private_person(principal_id="owner")
+    worker._active_reply = (active, "owner", audience)
+    worker._poll_pending_stop()
+    provider.poll_control.assert_called_once_with(offset=1)
+    if change == "unchanged":
+        core.stop_pending.assert_called_once_with(active, stop_message=stop, principal_id="owner", audience=audience)
+    else:
+        core.stop_pending.assert_not_called()
+    store.admit.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["chat_removed", "consent_replaced", "unchanged"])
+def test_stop_during_group_turn_needs_current_chat_access_and_original_consent(change):
+    from unittest.mock import Mock
+    from eva.application.memory_audience import MemoryAudience
+
+    active = TelegramInboundMessage(1, "-109", 41, 101, NOW, "Werk")
+    stop = TelegramInboundMessage(2, "-109", 42, 101, NOW, "/stop")
+    original = TelegramPrincipalBindings((TelegramPrincipalBinding(101, "owner", ("-109", "101")),))
+    private_only = TelegramPrincipalBindings((TelegramPrincipalBinding(101, "owner", ("101",)),))
+    consent = TelegramGroupConsentReference("owner", "-109", "telegram-group-consent:1")
+    audience = MemoryAudience.telegram_group(principal_id="owner", group_chat_id="-109", consent_ref=consent)
+    provider, core, group = Mock(), Mock(), Mock()
+    provider.poll_control = Mock(return_value=(stop,))
+    group.active_reference.return_value = (TelegramGroupConsentReference("owner", "-109", "telegram-group-consent:2")
+                                           if change == "consent_replaced" else consent)
+    worker = TelegramIngressWorker(provider, core, Mock(), original, group_consent=group,
+                                   bindings_reader=lambda: private_only if change == "chat_removed" else original)
+    worker._active_reply = (active, "owner", audience)
+    worker._poll_pending_stop()
+    if change == "unchanged":
+        core.stop_pending.assert_called_once_with(active, stop_message=stop, principal_id="owner", audience=audience)
+    else:
+        core.stop_pending.assert_not_called()
