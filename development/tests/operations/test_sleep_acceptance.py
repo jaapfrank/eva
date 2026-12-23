@@ -2,10 +2,11 @@
 
 from datetime import UTC, datetime, timedelta
 import json
+from pathlib import Path
 
 import pytest
 
-from eva.application.household_observation import HouseholdObservationLedger
+from eva.application.household_observation import HouseholdObservationLedger, observation_file
 from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
 
 NIGHT = datetime(2026, 10, 23, 2, 20, tzinfo=UTC)
@@ -94,3 +95,21 @@ def test_no_household_evidence_does_not_make_an_unused_night_green(tracker):
     assert snap["daily_log"][-1]["usage_observed"] is None
     assert snap["daily_log"][-1]["day_healthy"] is False
     assert not path.exists()
+
+def test_native_installation_records_the_day_where_nightly_reads_it(tmp_path: Path, monkeypatch):
+    from eva.bootstrap.eva_heartbeat_runtime import _resolve_runtime_root
+
+    monkeypatch.delenv("EVA_DATA_DIR", raising=False)
+    monkeypatch.delenv("EVA_HOUSEHOLD_OBSERVATION_FILE", raising=False)
+    monkeypatch.setenv("EVA_LOCAL_RUNTIME_ROOT", str(tmp_path))
+    path = observation_file(_resolve_runtime_root())
+    assert path == tmp_path / "work/household-observation/ledger-v1.json"
+    ledger = HouseholdObservationLedger(state_file=path, release_id=RELEASE, now=NIGHT - timedelta(days=2))
+    service = SleepTimeConsolidator(tmp_path)
+    monkeypatch.setattr(service, "_probe_live_rust_edge_active", lambda: False)
+    assert nightly(service, ledger, 0)["consecutive_healthy_days"] == 1
+    isolated = tmp_path / "isolated"
+    monkeypatch.setenv("EVA_DATA_DIR", str(isolated))
+    assert observation_file(tmp_path).is_relative_to(isolated)
+    monkeypatch.setenv("EVA_HOUSEHOLD_OBSERVATION_FILE", str(path))
+    assert observation_file(tmp_path) == path

@@ -1012,7 +1012,7 @@ def test_reserve_lifecycle_cannot_start_observation_or_autonomous_workers(enable
 
     cold_path, sensory = Mock(), Mock()
     runtime = PostgresHindsightMemoryRuntime(
-        None, None, None, cold_path, None, None, None,
+        Mock(), Mock(), Mock(), cold_path, Mock(),
         sensory_worker=sensory, background_work_enabled=enabled,
     )
     runtime.start_background_work()

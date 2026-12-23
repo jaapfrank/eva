@@ -1369,8 +1369,10 @@ def create_runtime_app() -> FastAPI:
     from eva.bootstrap.contact_catalog import discoverable_contact_actions
     discoverable_names = discoverable_contact_actions(settings.external_provider)
     proactive_delivery = _build_proactive_delivery(settings, engine)
-    from eva.bootstrap.eva_heartbeat_runtime import build_eva_heartbeat_bundle
+    from eva.bootstrap.eva_heartbeat_runtime import build_eva_heartbeat_bundle, _resolve_runtime_root
+    observation_root = _resolve_runtime_root()
     heartbeat_bundle = build_eva_heartbeat_bundle(
+        runtime_root=observation_root,
         engine=engine,
         maintenance_model=lambda: model, runtime_loader=lambda: runtime,
         tenant_id=settings.background_tenant_id,
@@ -1807,18 +1809,20 @@ def create_runtime_app() -> FastAPI:
     from eva.bootstrap.component_maintenance import compose_component_maintenance
     runtime._component_maintenance = compose_component_maintenance(
         runtime, attention_store=locals().get("context_review_store"))
-    from eva.adapters.postgres.household_observation_probe import PostgresHouseholdObservationProbe
-    from eva.application.household_observation import HouseholdObservationLedger
-    from eva.bootstrap.delegated_work_service import _provider_release
-    _rel_sel = _provider_release()
-    runtime._household_observation = HouseholdObservationLedger(
-        release_id=f"rel-{_rel_sel.worker_program_sha256[:16]}-{_rel_sel.engine_release_sha256[:16]}",
-        runtime_metrics_probe=PostgresHouseholdObservationProbe(
-            engine,
-            tenant_id=settings.dashboard_tenant_id,
-            installation_id=settings.dashboard_installation_id,
-        ),
-    )
+    if settings.background_work_enabled:
+        from eva.adapters.postgres.household_observation_probe import PostgresHouseholdObservationProbe
+        from eva.application.household_observation import HouseholdObservationLedger, observation_file
+        from eva.bootstrap.delegated_work_service import _provider_release
+        _rel_sel = _provider_release()
+        runtime._household_observation = HouseholdObservationLedger(
+            state_file=observation_file(observation_root),
+            release_id=f"rel-{_rel_sel.worker_program_sha256[:16]}-{_rel_sel.engine_release_sha256[:16]}",
+            runtime_metrics_probe=PostgresHouseholdObservationProbe(
+                engine,
+                tenant_id=settings.dashboard_tenant_id,
+                installation_id=settings.dashboard_installation_id,
+            ),
+        )
     _last_idle_obs_monotonic = [0.0]
 
     def _observe_zero_token_idle_tick() -> str:

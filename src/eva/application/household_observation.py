@@ -96,12 +96,14 @@ def _empty_day_bucket(day_key: str) -> dict[str, Any]:
     }
 
 
-def _default_state_file() -> Path:
+def observation_file(runtime_root: Path | None = None) -> Path:
     configured = os.environ.get("EVA_HOUSEHOLD_OBSERVATION_FILE", "").strip()
     if configured:
         return Path(configured)
     if (isolated := configured_data_dir()) is not None:
         return isolated / "work" / "household-observation" / "ledger-v1.json"
+    if runtime_root is not None:
+        return runtime_root / "work" / "household-observation" / "ledger-v1.json"
     for candidate in (
         Path("/var/lib/eva/work/household-observation/ledger-v1.json"),
         Path("/tmp/eva-household-observation/ledger-v1.json"),
@@ -126,7 +128,7 @@ class HouseholdObservationLedger:
         runtime_metrics_probe: Callable[[], dict[str, Any]] | None = None,
         now: datetime | None = None,
     ) -> None:
-        raw_target = state_file or _default_state_file()
+        raw_target = state_file or observation_file()
         if raw_target.is_symlink() or raw_target.parent.is_symlink():
             raise OSError("HouseholdObservationLedger refuses symlinked state path")
         self._state_file = raw_target.parent.resolve() / raw_target.name
@@ -139,7 +141,9 @@ class HouseholdObservationLedger:
         self._ensure_release_window(now=now)
 
     @contextmanager
-    def _locked_state(self, *, write: bool, now: datetime | None = None) -> Iterator[dict[str, Any]]:
+    def _locked_state(
+        self, *, write: bool, now: datetime | None = None, opening: bool = False
+    ) -> Iterator[dict[str, Any]]:
         current = _utc_now(now)
         if self._state_file.parent.is_symlink():
             raise OSError("HouseholdObservationLedger refuses symlinked state directory")
@@ -157,9 +161,13 @@ class HouseholdObservationLedger:
                 os.fchmod(fd, 0o600)
                 fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
                 state = self._read_or_default(current)
-                state_changed = self._reconcile_release_in_place(state, current)
+                # Only startup may rotate the window. An old process can still be draining.
+                if opening and write:
+                    self._reconcile_release_in_place(state, current)
+                elif state.get("current_release_id") != self._release_id:
+                    raise RuntimeError("Household observation release changed")
                 yield state
-                if write or state_changed:
+                if write:
                     self._write_atomic(state)
             finally:
                 try:
@@ -168,7 +176,7 @@ class HouseholdObservationLedger:
                     os.close(fd)
 
     def _ensure_release_window(self, *, now: datetime | None = None) -> None:
-        with self._locked_state(write=True, now=now):
+        with self._locked_state(write=True, now=now, opening=True):
             pass
 
     def _read_or_default(self, current: datetime) -> dict[str, Any]:
@@ -201,10 +209,10 @@ class HouseholdObservationLedger:
             "prior_release_windows": [],
         }
 
-    def _reconcile_release_in_place(self, state: dict[str, Any], current: datetime) -> bool:
+    def _reconcile_release_in_place(self, state: dict[str, Any], current: datetime) -> None:
         stored_release = str(state.get("current_release_id") or "")
         if stored_release == self._release_id:
-            return False
+            return
         started_raw = str(state.get("release_started_at") or _iso(current))
         try:
             started_dt = _parse_iso(started_raw)
@@ -222,6 +230,10 @@ class HouseholdObservationLedger:
                 "distinct_active_days": active_days,
             }
         )
+        # A UTC date alone cannot separate usage before and after a same-day upgrade.
+        last_day = state.get("daily_buckets", {}).pop(current.date().isoformat(), None)
+        if last_day is not None:
+            prior[-1]["last_day_bucket"] = last_day
         state["prior_release_windows"] = prior[-MAX_PRIOR_WINDOWS:]
         state["current_release_id"] = self._release_id
         state["release_started_at"] = _iso(current)
@@ -232,7 +244,6 @@ class HouseholdObservationLedger:
             "accepted_release_id": None,
             "note": None,
         }
-        return True
 
     def _write_atomic(self, state: dict[str, Any]) -> None:
         buckets = state.get("daily_buckets")
@@ -529,4 +540,4 @@ class HouseholdObservationLedger:
         }
 
 
-__all__ = ["HouseholdObservationLedger"]
+__all__ = ["HouseholdObservationLedger", "observation_file"]
