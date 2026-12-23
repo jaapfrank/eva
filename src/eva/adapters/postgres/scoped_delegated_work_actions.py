@@ -56,6 +56,9 @@ class ScopedDelegatedWorkActions:
                           require_open=True, now=server.authority.clock())
         return HouseholdWorkActions(server.store._engine, service)
 
+    def validate_private_lookup(self, turn):
+        self._select(turn).validate_private_lookup(turn)
+
     def available_for(self, turn):
         return bool(self.available_action_names(turn))
 
