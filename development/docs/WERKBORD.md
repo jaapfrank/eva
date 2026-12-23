@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 24 december · #184 de ontvangercontrole uit #383 en #416 is aangevuld en actief in Core en werker. 246 controles groen, geen echte berichten. Controleer hierna verbroken verbindingen en time-outs bij Telegram zonder verzending te herhalen.
+Volgende stap: 24 december · #184 Telegram hergebruikt de verbinding bij ophalen. 269 controles groen, langere meting loopt. Controleer hierna of een gedeeld scherm uitsluitend neutrale activiteit toont, ook bij hervatten en een nieuwe sessie.
 
 ## Voortgang
 

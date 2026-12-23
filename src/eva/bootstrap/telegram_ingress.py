@@ -18,6 +18,7 @@ import sqlalchemy as sa
 from eva.adapters.connectors.telegram import (
     LivingCoreTurnHttpAdapter,
     TelegramBotApiAdapter,
+    TelegramPollingSession,
 )
 from eva.adapters.credentials.runtime_files import (
     read_runtime_secret_file,
@@ -572,7 +573,9 @@ async def run_embedded_telegram_ingress(
         pairing_secret_file,
         setting_name="EVA_TELEGRAM_PAIRING_SECRET_FILE",
     ).encode("utf-8")
+    polling = TelegramPollingSession()
     provider = TelegramBotApiAdapter(
+        polling=polling,
         bot_token=bot_token,
         api_base_url=os.environ.get("EVA_TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
         timeout_seconds=5,
@@ -598,42 +601,45 @@ async def run_embedded_telegram_ingress(
     loaded_hh_mtime: int = person_directory.hh_state_mtime_ns()
     worker: TelegramIngressWorker | None = None
 
-    while not stop_event.is_set():
-        if pause_marker is not None and pause_marker.is_file():
-            await asyncio.sleep(1.0)
-            continue
-        try:
-            cur_hh_mtime = person_directory.hh_state_mtime_ns()
-            if cur_hh_mtime != loaded_hh_mtime:
-                await asyncio.to_thread(person_directory.sync_all)
-                loaded_hh_mtime = cur_hh_mtime
-            if not bindings_path.is_file():
+    try:
+        while not stop_event.is_set():
+            if pause_marker is not None and pause_marker.is_file():
                 await asyncio.sleep(1.0)
                 continue
-            cur_b_mtime = bindings_path.stat().st_mtime_ns
-            cur_pair = (cur_b_mtime, cur_hh_mtime)
-            if worker is None or cur_pair != loaded_mtime:
-                worker = _compose_worker(
-                    engine=engine,
-                    provider=provider,
-                    core=core,
-                    bindings_reader=lambda: load_principal_bindings(bindings_file),
-                    pairing_secret=pairing_secret,
-                    tenant_id=tenant_id,
-                    installation_id=installation_id,
-                    pocket_approval=pocket_approval,
-                    person_directory=person_directory,
-                )
-                loaded_mtime = cur_pair
-            await asyncio.to_thread(worker.run_once_interruptible, stop_event)
-        except asyncio.CancelledError:
-            stop_event.set()
-            raise
-        except Exception as error:
-            if stop_event.is_set():
-                break
-            _log_redacted_retry(error)
-            await asyncio.sleep(2.0)
+            try:
+                cur_hh_mtime = person_directory.hh_state_mtime_ns()
+                if cur_hh_mtime != loaded_hh_mtime:
+                    await asyncio.to_thread(person_directory.sync_all)
+                    loaded_hh_mtime = cur_hh_mtime
+                if not bindings_path.is_file():
+                    await asyncio.sleep(1.0)
+                    continue
+                cur_b_mtime = bindings_path.stat().st_mtime_ns
+                cur_pair = (cur_b_mtime, cur_hh_mtime)
+                if worker is None or cur_pair != loaded_mtime:
+                    worker = _compose_worker(
+                        engine=engine,
+                        provider=provider,
+                        core=core,
+                        bindings_reader=lambda: load_principal_bindings(bindings_file),
+                        pairing_secret=pairing_secret,
+                        tenant_id=tenant_id,
+                        installation_id=installation_id,
+                        pocket_approval=pocket_approval,
+                        person_directory=person_directory,
+                    )
+                    loaded_mtime = cur_pair
+                await asyncio.to_thread(worker.run_once_interruptible, stop_event)
+            except asyncio.CancelledError:
+                stop_event.set()
+                raise
+            except Exception as error:
+                if stop_event.is_set():
+                    break
+                _log_redacted_retry(error)
+                await asyncio.sleep(2.0)
+    finally:
+        await asyncio.to_thread(polling.close)
 
 
 def main() -> int:
@@ -660,7 +666,9 @@ def main() -> int:
             "options": "-c plan_cache_mode=force_custom_plan",
         },
     )
+    polling = TelegramPollingSession()
     provider = TelegramBotApiAdapter(
+        polling=polling,
         bot_token=token,
         api_base_url=os.environ.get(
             "EVA_TELEGRAM_API_BASE_URL", "https://api.telegram.org"
@@ -728,7 +736,10 @@ def main() -> int:
                 if stop.wait(2):
                     break
     finally:
-        engine.dispose()
+        try:
+            polling.close()
+        finally:
+            engine.dispose()
     return 0
 
 

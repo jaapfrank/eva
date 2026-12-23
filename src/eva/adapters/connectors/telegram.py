@@ -10,6 +10,8 @@ import ipaddress
 import json
 import re
 import socket
+import sys
+from threading import Lock
 from typing import Any, Callable, Coroutine, Sequence, TypeVar
 from urllib import error, request as urllib_request
 from urllib.parse import urlsplit
@@ -58,9 +60,11 @@ def _run_coro_sync(factory: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(factory())
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-aiogram-sync") as pool:
-        return pool.submit(lambda: asyncio.run(factory())).result()
+        pass
+    else:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-aiogram-sync") as pool:
+            return pool.submit(lambda: asyncio.run(factory())).result()
+    return asyncio.run(factory())
 
 
 class _EvaAiogramSession(AiohttpSession):
@@ -71,12 +75,12 @@ class _EvaAiogramSession(AiohttpSession):
             api=TelegramAPIServer.from_base(api_base_url.rstrip("/")),
             timeout=timeout_seconds,
         )
-        # WSL2 NAT drops idle keep-alive / IPv6 sockets after ~5 min; pin IPv4 + short keepalive (#184).
+        # Keep the existing IPv4 route and retire sockets after short idle periods.
         self._connector_init.update(
             {
                 "family": socket.AF_INET,
                 "keepalive_timeout": 15.0,
-                "enable_cleanup_closed": True,
+                **({"enable_cleanup_closed": True} if sys.version_info < (3, 12, 7) else {}),
             }
         )
 
@@ -152,9 +156,16 @@ class _EvaAiogramSession(AiohttpSession):
         raw = b""
         for attempt in range(attempts):
             try:
-                async with session.post(url, **post_kwargs) as resp:
+                async with session.post(url, allow_redirects=False, **post_kwargs) as resp:
                     status = resp.status
-                    raw = await resp.content.read(maximum_response_bytes + 1)
+                    if 300 <= status < 400:
+                        raise RuntimeError(f"Telegram {method_name} redirect refused")
+                    # read(n) may return just the first TCP segment. Stop at
+                    # the original bound even for a chunked, untrusted response.
+                    try:
+                        raw = await resp.content.readexactly(maximum_response_bytes + 1)
+                    except asyncio.IncompleteReadError as end:
+                        raw = end.partial
                 break
             except (TimeoutError, ClientError, ConnectionResetError, OSError) as exc:
                 if attempt + 1 < attempts:
@@ -595,6 +606,75 @@ def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyCo
         return None
 
 
+class TelegramPollingSession:
+    """One loop per ingress lifetime. Only getUpdates may share its connection."""
+
+    def __init__(self) -> None:
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-telegram-poll")
+        self._lock = Lock()
+        self._owner: TelegramBotApiAdapter | None = None
+        self._runner: asyncio.Runner | None = None
+        self._client: tuple[Bot, _EvaAiogramSession] | None = None
+        self._closed = False
+        self._active: asyncio.Task[Any] | None = None
+
+    def fetch(self, owner: TelegramBotApiAdapter, payload: dict[str, object], timeout: float) -> object:
+        with self._lock:
+            if self._closed or (self._owner is not None and self._owner is not owner):
+                raise RuntimeError("Telegram polling session unavailable")
+            self._owner = owner
+            request = self._pool.submit(self._fetch, owner, payload, timeout)
+        result = request.result()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Telegram polling session closed")
+        return result
+
+    def _fetch(self, owner: TelegramBotApiAdapter, payload: dict[str, object], timeout: float) -> object:
+        if self._runner is None:
+            self._runner = asyncio.Runner()
+        if self._client is None:
+            self._client = owner.create_bot(timeout_seconds=timeout)
+        return self._runner.run(self._updates(*self._client, payload, timeout))
+
+    async def _updates(self, bot: Bot, session: _EvaAiogramSession,
+                       payload: dict[str, object], timeout: float) -> object:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Telegram polling session closed")
+            self._active = asyncio.current_task()
+        try:
+            return await session.call_raw(bot, "getUpdates", payload, timeout_seconds=timeout)
+        except asyncio.CancelledError:
+            raise RuntimeError("Telegram polling session closed") from None
+        finally:
+            with self._lock:
+                self._active = None
+
+    def _finish(self) -> None:
+        if self._runner is not None:
+            try:
+                if self._client is not None:
+                    self._runner.run(self._client[1].close())
+            finally:
+                self._runner.close()
+                self._client = None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._active is not None:
+                self._active.get_loop().call_soon_threadsafe(self._active.cancel)
+        # The pending coroutine releases its task reference under the lock.
+        try:
+            self._pool.submit(self._finish).result()
+        finally:
+            self._pool.shutdown()
+            self._owner = None
+
+
 class TelegramBotApiAdapter:
     """``aiogram`` v3 Bot/Dispatcher adapter with bounded receipts and polling."""
 
@@ -607,6 +687,7 @@ class TelegramBotApiAdapter:
         timeout_seconds: int = 10,
         api_base_url: str = "https://api.telegram.org",
         allow_callbacks: bool = False,
+        polling: TelegramPollingSession | None = None,
     ) -> None:
         if ":" not in bot_token or any(character.isspace() for character in bot_token):
             raise ValueError("Telegram bot token is invalid")
@@ -619,6 +700,7 @@ class TelegramBotApiAdapter:
         self._base_url = f"{self._api_base_url}/bot{bot_token}"
         self._timeout = timeout_seconds
         self._allow_callbacks = bool(allow_callbacks)
+        self._polling = polling
         self._dispatcher = Dispatcher()
 
     @property
@@ -876,16 +958,14 @@ class TelegramBotApiAdapter:
         if offset < 0:
             raise ValueError("Telegram polling offset is invalid")
         allowed = ["message", "callback_query"] if self._allow_callbacks else ["message"]
-        result = self._call(
-            "getUpdates",
-            {
-                "allowed_updates": allowed,
-                "limit": 32,
-                "offset": offset,
-                "timeout": wait_seconds,
-            },
-            timeout_seconds=wait_seconds + 2,
-        )
+        payload: dict[str, object] = {
+            "allowed_updates": allowed, "limit": 32, "offset": offset, "timeout": wait_seconds,
+        }
+        # The long poll can spend all of wait_seconds on Telegram's side.
+        # Allow a connection margin without extending the stop control path.
+        timeout = wait_seconds + (2 if wait_seconds == 1 else 5)
+        result = (self._polling.fetch(self, payload, timeout) if self._polling is not None
+                  else self._call("getUpdates", payload, timeout_seconds=timeout))
         return self._parse_updates(result, bot_id=self.bot_id)
 
     @staticmethod
@@ -1290,6 +1370,7 @@ def _fit_telegram_text(text: str) -> str:
 
 
 __all__ = [
+    "TelegramPollingSession",
     "LivingCoreTurnHttpAdapter",
     "TelegramBotApiAdapter",
     "TelegramBotReadOnlyProbe",
