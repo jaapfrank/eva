@@ -274,6 +274,9 @@ def search_skills(directory, text, *, include_manual=False, require_proof=False,
         # Older imported catalogs carry verification metadata but no native record.
         proven = _proven(rec) or (not require_proof and "contract" not in rec
                                   and "regression_cases" not in rec and "autonomous_verified" not in rec)
+        if with_inputs and (not proven or rec.get("autonomous_verified") is not True
+                            or rec.get("contract") != "EvaCustomCapability/v1"):
+            continue
         if not proven and not include_manual:
             continue
         title = " ".join(str(rec.get("title") or "").split())[:100]
@@ -292,6 +295,4 @@ def search_skills(directory, text, *, include_manual=False, require_proof=False,
 
 
 def relevant_skills(directory, text):
-    return [f"{row['capability_id']} ({row['title'][:60]} · {row['description'][:140]})"
-            + ("" if row["verified"] else " (alleen handmatige proef, eerst testen vóór gebruik)")
-            for row in search_skills(directory, text, include_manual=True)]
+    return [row["capability_id"] for row in search_skills(directory, text, require_proof=True, with_inputs=True)]

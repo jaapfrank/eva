@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #344 beide overzichten meten signalen, blokkeren gastweergave en bevestigen geen vervallen bediening meer. Hierna #365 alleen gecontroleerde stappen zonder privéwaarden hergebruiken. Praktijkproeven blijven open.
+Volgende stap: 23 december · #365 automatische tips voor geverifieerde lokale berekeningen beperken tot geteste invoer en uitvoer. Hierna #367 een terugkerend defect via het geanonimiseerde bronbewijs opnieuw oproepen en onafhankelijk vergelijken. Praktijkproeven blijven open.
 
 ## Voortgang
 
