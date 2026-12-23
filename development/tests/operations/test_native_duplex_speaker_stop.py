@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 
 
-EXPERIMENT = Path(__file__).resolve().parents[3] / "experiments/native-duplex-v1"
+EXPERIMENT = Path(__file__).resolve().parents[3] / "development/archive/history/eva2/experiments/native-duplex-v1"
 
 
 def test_cpp_stop_barrier(tmp_path):

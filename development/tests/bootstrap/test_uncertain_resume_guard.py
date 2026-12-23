@@ -20,6 +20,7 @@ def turn():
 class FakeDigitalSpec:
     work_id="previous"
     generation=1
+    grant=SimpleNamespace(capability_ids=())
 
 class OtherSpec(FakeDigitalSpec):
     pass

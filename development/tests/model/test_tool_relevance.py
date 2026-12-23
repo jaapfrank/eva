@@ -163,6 +163,8 @@ def test_revoked_tool_does_not_return_via_verified_prior_receipt(tmp_path, monke
     ("Wat staat er op mijn boodschappenlijst?", {"beheer_gezinsbord"}),
     ("Wil je mijn laatst verstuurde e-mail helemaal lezen en beoordelen?", {"read_personal_source"}),
     ("Welke mailtjes zijn binnengekomen?", {"read_personal_source"}),
+    ("Bekijk mijn mail en zet de lichten aan", {"read_personal_source", "use_vault_service"}),
+    ("Bekijk mijn mail en agenda", {"read_personal_source"}),
     ("Zoek de handleiding in de kennisbank en kijk in mijn agenda",
      {"beheer_gezins_kennisbank", "read_personal_source"}),
     ("Tot hoe laat moet ik morgen werken?", set()),
@@ -174,3 +176,5 @@ def test_offered_gateway_uses_same_documented_purposes_as_search(text, expected)
     descriptors = {row["name"]: descriptor(row["name"], row["description"]) for row in BUILTIN_TOOL_DEFINITIONS}
     assert direct_candidates(text, descriptors, tuple(descriptors), None) == expected
     assert not direct_candidates(text, descriptors, (), None)
+    without_source = tuple(n for n in descriptors if n != "read_personal_source")
+    assert "read_personal_source" not in direct_candidates(text, descriptors, without_source, None)

@@ -18,12 +18,30 @@ def test_saved_document_preserves_utf8_bytes_and_never_retries(damage):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            body = self.rfile.read(int(self.headers['Content-Length']))
+            if self.headers.get('Transfer-Encoding') == 'chunked':
+                chunks = []
+                while size := int(self.rfile.readline().strip(), 16):
+                    chunks.append(self.rfile.read(size))
+                    assert self.rfile.read(2) == b'\r\n'
+                assert self.rfile.readline() == b'\r\n'
+                body = b''.join(chunks)
+            else:
+                body = self.rfile.read(int(self.headers['Content-Length']))
             if self.path.endswith('/sendDocument'):
                 parsed = BytesParser(policy=default).parsebytes(
                     ('Content-Type: ' + self.headers['Content-Type'] + '\r\nMIME-Version: 1.0\r\n\r\n').encode() + body)
                 parts = {p.get_param('name', header='Content-Disposition'): p for p in parsed.iter_parts()}
-                uploaded = parts['document'].get_payload(decode=True)
+                assert parts['chat_id'].get_payload(decode=True) == b'42'
+                document = parts['document']
+                if document.get_filename() is None:
+                    # aiogram uploads the bytes as a referenced multipart field.
+                    reference = document.get_payload(decode=True)
+                    assert isinstance(reference, bytes)
+                    attachment = reference.decode()
+                    assert attachment.startswith('attach://')
+                    document = parts[attachment.removeprefix('attach://')]
+                assert document.get_filename() == 'eva-volledig-resultaat.md'
+                uploaded = document.get_payload(decode=True)
                 sends.append(uploaded)
                 assert uploaded == content
                 assert json.loads(parts['reply_parameters'].get_payload(decode=True)) == {
@@ -57,6 +75,9 @@ def test_saved_document_preserves_utf8_bytes_and_never_retries(damage):
     try:
         delivery = TelegramProactiveDelivery(bot_token='123456:fixture', chat_id='42',
             api_base_url=f'http://127.0.0.1:{server.server_port}')
+        with pytest.raises(RuntimeError, match='destination differs'):
+            delivery.deliver_document(content.decode(), expected_chat_id='43', reply_to_message_id=123)
+        assert not sends
         if damage:
             with pytest.raises(RuntimeError):
                 delivery.deliver_document(content.decode(), expected_chat_id='42', reply_to_message_id=123)

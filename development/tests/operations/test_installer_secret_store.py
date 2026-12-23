@@ -151,6 +151,7 @@ def test_secret_store_rejects_unsafe_workspace_and_secret_file_mode(
 ) -> None:
     unsafe = private_tmp_path / "unsafe"
     unsafe.mkdir(mode=0o755)
+    unsafe.chmod(0o755)  # Make the negative case independent of the host umask.
     with pytest.raises(InstallerSecretStoreError, match="owner-only"):
         InstallerSecretStore(workspace=unsafe)
 

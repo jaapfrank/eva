@@ -49,17 +49,24 @@ def _rank(text, catalog):
     if not query:
         return []
     matches = {}
-    frequency = Counter()
+    primary: set[str] = set()
     for name, tool in catalog.items():
         title = query & _words(name)
         purpose = query.intersection(_PURPOSE_WORDS.get(name, ()))
         terms = title | purpose | (query & _words(tool.description))
         if terms:
             matches[name] = (title, terms, purpose)
-            frequency.update(terms)
+            primary.update(title | purpose)
+    # A passing mention in another description does not cover this purpose.
+    frequency = Counter()
+    for title, terms, purpose in matches.values():
+        terms.difference_update(primary - title - purpose)
+        frequency.update(terms)
     scores = {}
     for name, (title, terms, purpose) in matches.items():
         # A single common word should not cause an arbitrary alphabetical choice.
+        if not terms:
+            continue
         if len(terms) == 1 and not any(frequency[t] == 1 and (t in title or t in purpose or len(t) >= 5) for t in terms):
             continue
         scores[name] = (len(terms), len(title), -sum(frequency[t] for t in terms))
