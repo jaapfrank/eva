@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · 19 open taken. E4.16 en E4.15. Na afkeuring van de proefgegevens liet de vorige versie tien ongeldige vervolgen door. Bij herbeoordeling hield de geïnstalleerde versie alle tien tegen. Een gecorrigeerde proefvaardigheid werkte na heropenen. Controleer of Eva zelfstandig de geldige correctie kiest bij een volgende echte opdracht. Bewaak ook de nieuwe onderbrekingscontrole, lokale concepten, resterende geheugenverwerking, bevestigde Telegram-beurten en volgende nacht. Bewaar rechten en actieve bronnen. Geen sluiting op basis van een nagebootste eerste afwijzing of een technische proef.
+Volgende stap: 23 december · E4.16 en E4.11. Na de normale dagverwerking zijn de 272 geschikte bronnen verwerkt, maar de bewijsselectie verloor ook technische conflicten. Herstel het leren van verifieerbare stappen zonder verdwenen gesprekstekst terug te halen. Controleer daarnaast de gezinswaarneming, hervatten op het scherm en blijvende gezinsverantwoordelijkheden. Geen verruiming van rechten, geen gefingeerde acceptatie.
 
 ## Voortgang
 
