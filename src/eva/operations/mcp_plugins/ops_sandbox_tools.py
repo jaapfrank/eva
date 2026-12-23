@@ -50,6 +50,7 @@ class OpsSandboxMixin:
             {
                 "name": t["name"],
                 "operation_kind": t["operation_kind"],
+                "annotations": dict(t["annotations"]),
                 "description": t["description"],
                 "required_params": t["input_schema"]["required"],
                 "guide_nl": TOOL_GUIDES_NL.get(t["name"], t["completion_guidance"]),

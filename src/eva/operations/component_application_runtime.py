@@ -447,7 +447,7 @@ class ComponentApplicationRuntime:
 
     def __init__(self, config, *, run=subprocess.run):
         if (not isinstance(config, dict) or not {"core_container", "scope_sha256"} <= set(config)
-                or set(config) - {"core_container", "scope_sha256", "physical_usage_attestation", "behavior_verifiers", "runtime_repair_enabled", "component_maintenance_enabled"}
+                or set(config) - {"core_container", "scope_sha256", "physical_usage_attestation", "behavior_verifiers", "behavior_checks", "runtime_repair_enabled", "component_maintenance_enabled"}
                 or not isinstance(config["core_container"], str)
                 or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", config["core_container"])
                 or not isinstance(config["scope_sha256"], str)
@@ -455,15 +455,8 @@ class ComponentApplicationRuntime:
             raise ValueError("invalid trusted application runtime")
         if "physical_usage_attestation" in config:
             _load_physical_usage_attestation(config["physical_usage_attestation"])
-        probes = config.get("behavior_verifiers", {})
-        if not isinstance(probes, dict):
-            raise ValueError("runtime behavior bindings differ")
-        from eva.operations.reviewed_component_application import _verified_behavior_source
-        from eva.operations.component_release_import import ALLOWED_PATHS
-        for source_path, binding in probes.items():
-            if source_path not in ALLOWED_PATHS:
-                raise ValueError("runtime behavior source is outside the existing class")
-            _verified_behavior_source(binding)
+        from eva.operations.component_behavior_probe import configured_behavior_checks
+        self._behavior_checks = configured_behavior_checks(config)
         if type(config.get('runtime_repair_enabled', False)) is not bool or type(config.get('component_maintenance_enabled',False)) is not bool:
 
             raise ValueError('invalid runtime repair application switch')
@@ -725,13 +718,13 @@ class ComponentApplicationRuntime:
         if binding is None:
             return None
         from eva.operations.reviewed_component_application import _verified_behavior_source
-        path, raw = _verified_behavior_source(binding)
-        namespace = {"__file__": str(path), "__name__": "eva_host_behavior_verifier"}
-        exec(compile(raw, str(path), "exec"), namespace)
+        from eva.operations.component_behavior_probe import parse_behavior_probe
+        _, raw = _verified_behavior_source(binding)
+        probe = parse_behavior_probe(raw, allowed_command=self._behavior_checks.get(release["source_path"]))
         def verify(observation):
             expected = release["candidate_source_sha256"] if observation["target"] == "candidate" else release["baseline_source_sha256"]
             from eva.operations.runtime_image_update import _command
-            value = namespace["verify"](observation, source_sha256=expected, run=_command)
+            value = probe(observation, source_sha256=expected, run=_command)
             if not isinstance(value, dict):
                 raise ValueError("behavior verifier result differs")
             return {**value, "verifier_sha256": binding["sha256"]}

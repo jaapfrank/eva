@@ -11,16 +11,18 @@ one suspended request. See src/vendor/hermes-tool-program for full provenance.
 """
 from __future__ import annotations
 
-import base64
+import ast
 import hashlib
 import json
 import re
+
+from eva.application.restricted_steps import runner_source, validate_steps
 
 
 MAX_SOURCE_BYTES = 16384
 MAX_INPUT_BYTES = 32768
 MAX_FRAME_BYTES = 16384
-INPUT_CONTRACT = "EvaToolProgramInput/v1"
+INPUT_CONTRACT = "EvaToolProgramInput/v2"
 FRAME_CONTRACT = "EvaToolProgramFrame/v1"
 
 _MIT_NOTICE = """MIT License
@@ -81,27 +83,29 @@ def _name_arguments(name, arguments):
     _encoded(arguments)
 
 
-def build_program_input(input_data, history) -> dict:
+def build_program_input(input_data, history, *, program: str) -> dict:
     """Copy the original input and exact ordered host receipt outputs.
 
     A history entry is ``{name, arguments, output}``. The byte bound includes
     every earlier output; callers must reject oversize history without truncation.
     """
+    if not isinstance(program, str) or not program.strip() or len(program) > 12000:
+        raise ToolProgramRejected("invalid program text")
     if type(history) is not list:
         raise ToolProgramRejected("program history must be an ordered list")
     for item in history:
         if type(item) is not dict or set(item) != {"name", "arguments", "output"}:
             raise ToolProgramRejected("program history entry differs")
         _name_arguments(item["name"], item["arguments"])
-    raw = _encoded({"contract": INPUT_CONTRACT, "input_data": input_data, "history": history})
+    raw = _encoded({"contract": INPUT_CONTRACT, "input_data": input_data, "history": history, "program": program})
     if len(raw) > MAX_INPUT_BYTES:
         raise ToolProgramRejected("program input plus history exceeds 32768 bytes")
     return json.loads(raw)
 
 
 _BOOTSTRAP = r'''
-import base64 as _base64, contextlib as _contextlib, hashlib as _hashlib
-import io as _io, json as _json, re as _re, sys as _sys, threading as _threading, types as _types
+import hashlib as _hashlib
+import io as _io, json as _json, re as _re, sys as _sys
 
 def _encoded(value):
     def valid(item, depth=0):
@@ -120,43 +124,39 @@ def _encoded(value):
 class _Suspend(BaseException):pass
 class _Failure(BaseException):pass
 _request=_json.load(_sys.stdin)
-if set(_request)!={"contract","input_data","history"} or _request["contract"]!="EvaToolProgramInput/v1":
+if set(_request)!={"contract","input_data","history","program"} or _request["contract"]!="EvaToolProgramInput/v2":
     raise _Failure("program input differs")
+if _hashlib.sha256(_request["program"].encode()).hexdigest()!=_PROGRAM_HASH:
+    raise _Failure("program differs")
 _raw_input=_encoded(_request)
 if len(_raw_input)>32768:raise _Failure("program input exceeds bound")
 _history=_request["history"]
 if type(_history) is not list:raise _Failure("program history differs")
 _index=0;_pending=None;_fault=None
 # Adapted from Hermes' serialized _call: one request/response at a time.
-_call_lock=_threading.Lock()
 
 def _call(tool_name,args):
     global _index,_pending,_fault
-    with _call_lock:
-        if _pending is not None:raise _Suspend()
-        try:
-            if not isinstance(tool_name,str) or _re.fullmatch(r"[a-z][a-z0-9_]{0,119}",tool_name) is None or type(args) is not dict:
-                raise ValueError("invalid program call")
-            request={"name":tool_name,"arguments":args}
-            _encoded(request)
-            if _index<len(_history):
-                saved=_history[_index]
-                if type(saved) is not dict or set(saved)!={"name","arguments","output"} or _encoded(request)!=_encoded({"name":saved["name"],"arguments":saved["arguments"]}):
-                    raise ValueError("program replay prefix differs")
-                result=_json.loads(_encoded(saved["output"]))
-                _index+=1
-                return result
-            _pending={"kind":"call","index":_index,**request}
-        except (ValueError,TypeError,UnicodeError,OverflowError,RecursionError):
-            _fault="program call or replay prefix differs"
-            raise _Failure(_fault)
-        raise _Suspend()
+    if _pending is not None:raise _Suspend()
+    try:
+        if not isinstance(tool_name,str) or _re.fullmatch(r"[a-z][a-z0-9_]{0,119}",tool_name) is None or type(args) is not dict:
+            raise ValueError("invalid program call")
+        request={"name":tool_name,"arguments":args}
+        _encoded(request)
+        if _index<len(_history):
+            saved=_history[_index]
+            if type(saved) is not dict or set(saved)!={"name","arguments","output"} or _encoded(request)!=_encoded({"name":saved["name"],"arguments":saved["arguments"]}):
+                raise ValueError("program replay prefix differs")
+            result=_json.loads(_encoded(saved["output"]))
+            _index+=1
+            return result
+        _pending={"kind":"call","index":_index,**request}
+    except (ValueError,TypeError,UnicodeError,OverflowError,RecursionError):
+        _fault="program call or replay prefix differs"
+        raise _Failure(_fault)
+    raise _Suspend()
 
 def _call_named(name,**arguments):return _call(name,arguments)
-_tools=_types.ModuleType("eva_tools")
-_tools.call=_call_named;_tools.call_tool=_call;_tools.input_data=_request["input_data"]
-_sys.modules["eva_tools"]=_tools
-
 class _Output(_io.StringIO):
     def __init__(self):super().__init__();self.bytes=0
     def write(self,value):
@@ -168,14 +168,15 @@ class _Output(_io.StringIO):
         return super().write(value)
 
 _output=_Output();_program_error=None
-_globals={"__name__":"__main__","input_data":_request["input_data"],"eva_tools":_tools}
-with _contextlib.redirect_stdout(_output):
-    try:exec(compile(_base64.b64decode(_USER_SOURCE).decode("utf-8"),"<eva-tool-program>","exec"),_globals)
-    except _Suspend:pass
-    except _Failure:
-        if _fault!="program stdout exceeds bound":raise
-    except Exception as error:
-        _program_error={"code":"user_exception","hint":type(error).__name__+": "+str(error)[:512]}
+def _print(*args,sep=" ",end="\n"):print(*args,sep=sep,end=end,file=_output)
+try:
+    run_steps(_request["program"], values={"input_data":_request["input_data"]},
+        functions={"print":_print,"eva_tools.call":_call_named,"eva_tools.call_tool":_call})
+except _Suspend:pass
+except _Failure:
+    if _fault!="program stdout exceeds bound":raise
+except Exception as error:
+    _program_error={"code":"user_exception","hint":type(error).__name__+": "+str(error)[:512]}
 if _fault is not None and _fault!="program stdout exceeds bound":raise _Failure(_fault)
 if _index!=len(_history):raise _Failure("program did not consume the complete replay prefix")
 # Expected local failures are data, never result/effect evidence. Bind them to
@@ -197,18 +198,21 @@ _sys.stdout.buffer.write(_wire);_sys.stdout.buffer.flush()
 
 
 def build_program_source(user_source: str, *, max_frame_bytes: int = MAX_FRAME_BYTES) -> str:
-    """Wrap Python source without interpolating it as executable framework code."""
+    """Bind the fixed worker to validated program text supplied separately via stdin."""
     if type(max_frame_bytes) is not int or not 1024 <= max_frame_bytes <= MAX_FRAME_BYTES:
         raise ToolProgramRejected("program output bound is invalid")
     if not isinstance(user_source, str) or not user_source.strip():
         raise ToolProgramRejected("program source must be nonempty UTF-8 Python")
     try:
-        raw = user_source.encode("utf-8")
-        compile(user_source, "<eva-tool-program>", "exec")
+        if len(user_source) > 12000:
+            raise ValueError("program too large")
+        digest = hashlib.sha256(user_source.encode("utf-8")).hexdigest()
+        validate_steps(ast.parse(user_source, filename="<eva-tool-program>"))
     except (UnicodeError, ValueError, SyntaxError, RecursionError) as error:
         raise ToolProgramRejected("program source is invalid") from error
     notice = "".join("# " + line + "\n" for line in _MIT_NOTICE.splitlines())
-    source = notice + "_USER_SOURCE=" + repr(base64.b64encode(raw).decode("ascii")) + "\n_FRAME_LIMIT=" + str(max_frame_bytes) + "\n" + _BOOTSTRAP
+    source = (notice + runner_source(compact=True) + "\n_PROGRAM_HASH=" + repr(digest)
+              + "\n_FRAME_LIMIT=" + str(max_frame_bytes) + "\n" + _BOOTSTRAP)
     if len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
         raise ToolProgramRejected("program plus wrapper exceeds 16384 bytes")
     return source
@@ -233,10 +237,10 @@ def parse_program_report(report, *, source: str, input_data: dict, image_id: str
         source_bytes = source.encode("utf-8")
         if not 1 <= len(source_bytes) <= MAX_SOURCE_BYTES:
             raise ToolProgramRejected("program source binding exceeds bound")
-        if (not isinstance(input_data, dict) or set(input_data) != {"contract", "input_data", "history"}
+        if (not isinstance(input_data, dict) or set(input_data) != {"contract", "input_data", "history", "program"}
                 or input_data["contract"] != INPUT_CONTRACT
                 or _encoded(input_data) != _encoded(build_program_input(
-                    input_data["input_data"], input_data["history"]))):
+                    input_data["input_data"], input_data["history"], program=input_data["program"]))):
             raise ToolProgramRejected("program input binding differs")
         if not isinstance(image_id, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None:
             raise ToolProgramRejected("program image binding is invalid")

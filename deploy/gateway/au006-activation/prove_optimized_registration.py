@@ -13,6 +13,8 @@ import types
 import unittest
 from unittest.mock import patch
 
+from phase1_register_private import main as register_private
+
 
 class RegistrationChecks(unittest.TestCase):
     def scenario(self, *, bad_config=False, existing=False, revoked=False, uncertain=False):
@@ -57,11 +59,10 @@ class RegistrationChecks(unittest.TestCase):
             modules[name].__dict__.update(attributes)
         env = {k: 'fixture-only' for k in ['EVA_DATABASE_DSN_FILE', 'EVA_MCP_AUTONOMY_MANDATE_FILE',
                'EVA_MCP_GATEWAY_URL', 'EVA_MCP_REGISTRATION_TOKEN_FILE']}
-        source = Path(__file__).with_name('phase1_register_private.py').read_text()
         error = None
         with patch.dict(sys.modules, modules), patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
             try:
-                exec(compile(source, 'phase1_register_private.py', 'exec', optimize=2), {'__name__': '__main__'})
+                register_private()
             except RuntimeError as exc:
                 error = exc
         return calls, error

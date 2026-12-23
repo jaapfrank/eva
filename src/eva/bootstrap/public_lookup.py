@@ -74,6 +74,8 @@ class PublicLookupTool(NativeResearchTool):
     action_names = (PUBLIC_LOOKUP.name,)
     tool_name = "research.short_public_lookup"
 
+    annotations = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+
     async def prepare(self, turn, call):
         if require_initiative_context(turn) is not None or call.name not in self.action_names:
             raise ConversationConflict("public lookup requires an ordinary authorized turn")
