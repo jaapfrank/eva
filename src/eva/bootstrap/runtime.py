@@ -62,6 +62,7 @@ from eva.adapters.projection.hindsight import (
 )
 
 if TYPE_CHECKING:
+    from eva.application.household_observation import HouseholdObservationLedger
     from eva.adapters.model.pydantic_conversation import PydanticConversationModel
 from eva.application.cancellation import WorkInterrupted, check_cancellation
 from eva.application.conversation import (
@@ -127,6 +128,7 @@ from eva.bootstrap.runtime_settings import RuntimeSettings
 
 class PostgresHindsightMemoryRuntime:
     """Operational PostgreSQL readiness plus Hindsight as the only memory engine."""
+    _household_observation: HouseholdObservationLedger
     _voice_room: Callable[[str, str], str | None] | None = None
     def __init__(
         self,
@@ -1813,6 +1815,8 @@ def create_runtime_app() -> FastAPI:
         from eva.adapters.postgres.household_observation_probe import PostgresHouseholdObservationProbe
         from eva.application.household_observation import HouseholdObservationLedger, observation_file
         from eva.bootstrap.delegated_work_service import _provider_release
+        if settings.dashboard_tenant_id is None or settings.dashboard_installation_id is None:
+            raise ValueError("household observation requires dashboard scope")
         _rel_sel = _provider_release()
         runtime._household_observation = HouseholdObservationLedger(
             state_file=observation_file(observation_root),

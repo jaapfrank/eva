@@ -46,8 +46,10 @@ def test_failed_alternative_distinguishes_prior_findings_from_catalog_and_progre
     progress = Receipt(Call("plan", "save_work_progress", {}), {"status": "verified"})
     other = failed(Call("other", "use_connector_tool", {"tool_id": "alternative"}))
     path = [error, catalog, progress, other, progress]
-    assert "deelresultaten" not in failed_catalog_read_notice(path)
-    assert "deelresultaten zijn bewaard" in failed_catalog_read_notice([found, *path])
+    without_result = failed_catalog_read_notice(path)
+    with_result = failed_catalog_read_notice([found, *path])
+    assert without_result and "deelresultaten" not in without_result
+    assert with_result and "deelresultaten zijn bewaard" in with_result
     assert failed_catalog_read_notice([*path, found]) is None
     assert failed_catalog_read_notice([found, other]) is None
 

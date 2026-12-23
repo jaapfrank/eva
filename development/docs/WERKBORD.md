@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #209. Eén antwoord per vraag bij directe, vertraagde, ontbrekende of onbereikbare openbare bron en gezinsagenda. Een lege kalender blijft apart. Dertien databaseproeven en 81 aanverwante controles slagen. Meet de hoorbaarheid nog op het apparaat. Onderzoek de bestaande typefouten en modulegrens in #356, met behoud van het werk van de spraakuitvoerder.
+Volgende stap: 23 december · Core en worker gebruiken samen de gecontroleerde WSL-laag de5250ab. De gerichte typecontrole en modulegrens slagen lokaal. De laatste installatielaag doorstaat 205 controles. RAM blijft boven de grens en de WebRTC-proef bij #356 hoort bij de spraakuitvoerder. Voor #184 en #342 is lokaal een extra controle gebouwd voor privéberichten in Telegram. Controleer de koppeling vóór elk tekstfragment en de eindbezorging, ook na een herstart. Installatie en bewijs bij een echte onderbreking staan nog open. Houd gezinsacceptatie en echte meetgegevens apart.
 
 ## Voortgang
 

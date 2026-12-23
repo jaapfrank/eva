@@ -111,10 +111,10 @@ class PostgresTelegramIngressStore:
         ).group_by(position).subquery()
         with self._engine.connect() as connection:
             self._timeline.apply_scope(connection)
-            return int(connection.scalar(sa.select(sa.func.coalesce(
+            return int(connection.execute(sa.select(sa.func.coalesce(
                 sa.func.min(observed.c.position).filter(~observed.c.finished),
                 sa.func.max(observed.c.position) + 1, 0,
-            ))))
+            ))).scalar_one())
 
     def update_finished(self, message: TelegramInboundMessage) -> bool:
         try:
@@ -355,6 +355,8 @@ class PostgresTelegramIngressStore:
                 "reply_text": reply.text,
                 **({"group_consent_operation": reply.group_consent_operation}
                    if reply.group_consent_operation is not None else {}),
+                **({"private_binding_id": reply.private_binding_id}
+                   if reply.private_binding_id is not None else {}),
                 "reply_text_sha256": reply.text_sha256,
                 "update_id": job.message.update_id,
             },
@@ -525,7 +527,14 @@ class PostgresTelegramIngressStore:
             )
             if all(isinstance(value, str) for value in values):
                 grant = data.get("group_consent_operation")
-                return TelegramCoreReply(*values, group_consent_operation=grant if isinstance(grant, str) else None)  # type: ignore[arg-type]
+                binding = data.get("private_binding_id")
+                if binding is not None and not isinstance(binding, str):
+                    raise RuntimeError("Invalid prepared Telegram binding")
+                return TelegramCoreReply(
+                    *values,  # type: ignore[arg-type]
+                    group_consent_operation=grant if isinstance(grant, str) else None,
+                    private_binding_id=binding,
+                )
             break
         return None
 

@@ -87,6 +87,7 @@ def test_rejected_timer_reaches_owner_work_once_through_the_real_conversation(da
     from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 
     service, original, clock = configured(database, "timer-recovery")
+    assert isinstance(service.digital_profile, DelegatedDigitalProfile)
     service.digital_profile = replace(service.digital_profile, capability_ids=("use_connector_tool",))
     turn = replace(original, message_id="message:plan",
                    text="Bereken over een uur hoeveel stoelen nodig zijn voor vier tafels met zes gasten per tafel.")
@@ -126,7 +127,8 @@ def test_rejected_timer_reaches_owner_work_once_through_the_real_conversation(da
     assert len(rows) == 1 and rows[0]["state"] == "scheduled"
     assert timers.list_triggers() == []
     journal.commit_reply(turn, reply)
-    assert rows[0]["schedule_id"] == saved.output["operation_result"]["schedule_id"]
+    operation = saved.output["operation_result"]
+    assert isinstance(operation, dict) and rows[0]["schedule_id"] == operation["schedule_id"]
 
     assert rows[0]["run_at"] == due and rows[0]["task"] == turn.text
     clock[0] += timedelta(hours=1, seconds=-1)
@@ -194,7 +196,7 @@ def _run_once(database, service, clock, model, identity):
     class Calculator:
         action_names = ("use_connector_tool",)
 
-        async def prepare(self, source, call):
+        async def prepare(self, turn, call):
             return ConversationToolPreparation("fixture.multiply", call.arguments,
                 {"seats": 24}, {}, observation_output_key="calculation")
 
@@ -234,7 +236,7 @@ def _confirm_private_return(database, service, turn, clock, work_id, output):
     stored, = restarted.store.list_owned(**restarted._owner, limit=10)
     assert stored.spec.work_id == work_id and stored.state == "succeeded"
     saved = restarted.store.load(work_id, **restarted._owner).result
-    assert saved.output == output
+    assert saved is not None and saved.output == output
     stranger = ConversationTurn.private(turn.tenant_id, turn.installation_id, "principal:other",
         turn.conversation_id, "message:unrelated", "Is er al een resultaat?", turn.occurred_at)
     with pytest.raises(DelegatedWorkConflict, match="private owner scope"):

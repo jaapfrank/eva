@@ -2,6 +2,8 @@
 from datetime import timedelta
 import hashlib
 from unittest.mock import Mock
+from typing import TypedDict
+
 
 import pytest
 from tests.postgres.test_operational_timeline import NOW, timeline_engine as timeline_engine
@@ -12,6 +14,11 @@ from eva.application.telegram_ingress import (
     TelegramCoreReply, TelegramInboundMessage, TelegramIngressWorker,
     TelegramPrincipalBinding, TelegramPrincipalBindings, TelegramProviderRateLimited,
 )
+
+
+class _Scope(TypedDict):
+    tenant_id: str
+    installation_id: str
 
 
 @pytest.mark.parametrize("recipient", ["test", "other", None])
@@ -42,6 +49,98 @@ def test_refused_private_reply_survives_restart_without_rerunning_core(timeline_
     assert [call.args for call in api.send_reply.call_args_list] == [(msg, "Klaar")] * expected
 
 
+_PRIVATE_BINDING = "11111111-1111-4111-8111-111111111111"
+_RENEWED_BINDING = "22222222-2222-4222-8222-222222222222"
+
+
+def _private_bindings(binding_id: str | None = _PRIVATE_BINDING, *, principal: str = "first"):
+    return TelegramPrincipalBindings((TelegramPrincipalBinding(101, principal, ("101",), binding_id),))
+
+
+@pytest.mark.parametrize("change", ["revoked", "dynamic_only", "reassigned", "renewed", "unchanged"])
+def test_private_reply_rechecks_recipient_after_slow_core(timeline_engine, change):
+    msg = TelegramInboundMessage(93, "101", 41, 101, NOW, "Controleer dit")
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id="test", installation_id=f"slow-{change}")
+    api, core, observed = Mock(), Mock(), Mock()
+    api.poll.return_value = (msg,)  # Telegram may repeat a completed update.
+    api.send_reply.return_value = "telegram:101:501"
+    current = _private_bindings()
+    dynamic = Mock()
+    dynamic.resolve.return_value = "first" if change == "dynamic_only" else None
+
+    def respond(message, *, principal_id, audience):
+        nonlocal current
+        assert message == msg and principal_id == "first"
+        # Change the source during the call, independently of how often the worker reads it.
+        if change in {"revoked", "dynamic_only"}:
+            current = TelegramPrincipalBindings((TelegramPrincipalBinding(102, "other", ("102",)),))
+        elif change == "reassigned":
+            current = _private_bindings(_RENEWED_BINDING, principal="other")
+        elif change == "renewed":
+            current = _private_bindings(_RENEWED_BINDING)
+        else:
+            current = _private_bindings()
+        return TelegramCoreReply("telegram:101", "telegram:101:41", "Klaar", hashlib.sha256(b"Klaar").hexdigest())
+
+    core.respond.side_effect = respond
+    worker = TelegramIngressWorker(api, core, store, current, bindings_reader=lambda: current,
+                                   dynamic_bindings=dynamic, on_private_delivery=observed)
+    assert worker.run_once() == "processed"
+    assert store.next_offset() == msg.update_id + 1
+    current = _private_bindings()
+    assert worker.run_once() == "processed"
+    core.respond.assert_called_once()
+    if change == "unchanged":
+        api.send_reply.assert_called_once_with(msg, "Klaar")
+        observed.assert_called_once_with("first", "101")
+    else:
+        api.send_reply.assert_not_called()
+        observed.assert_not_called()
+        assert store._timeline.events("telegram-inbound:93")[-1].event_type == "TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION"
+
+
+@pytest.mark.parametrize(("original_id", "binding_id"), [
+    pytest.param(_PRIVATE_BINDING, _PRIVATE_BINDING, id="unchanged"),
+    pytest.param(_PRIVATE_BINDING, _RENEWED_BINDING, id="new-grant"),
+    pytest.param(_PRIVATE_BINDING, None, id="missing-id"),
+    pytest.param(None, _RENEWED_BINDING, id="legacy-to-v2"),
+])
+def test_429_restart_requires_original_private_binding_even_for_same_person(
+        timeline_engine, monkeypatch, original_id, binding_id):
+    scope = _Scope(tenant_id="test", installation_id=f"retry-binding-{original_id}-{binding_id}")
+    msg = TelegramInboundMessage(94, "101", 41, 101, NOW, "Controleer dit")
+    api, core, observed = Mock(), Mock(), Mock()
+    api.poll.side_effect = lambda offset: (msg,) if offset <= msg.update_id else ()
+    api.send_reply.side_effect = [TelegramProviderRateLimited(7), "telegram:101:501"]
+    core.respond.return_value = TelegramCoreReply(
+        "telegram:101", "telegram:101:41", "Klaar", hashlib.sha256(b"Klaar").hexdigest())
+
+    def poll(seconds, bindings):
+        store = PostgresTelegramIngressStore(timeline_engine, **scope)
+        worker = TelegramIngressWorker(api, core, store, bindings, bindings_reader=lambda: bindings,
+                                       on_private_delivery=observed)
+        monkeypatch.setattr(worker, "_now", lambda: NOW + timedelta(seconds=seconds))
+        return worker.run_once()
+
+    with pytest.raises(TelegramProviderRateLimited):
+        poll(0, _private_bindings(original_id))
+    restarted = PostgresTelegramIngressStore(timeline_engine, **scope)
+    saved = restarted.admit(msg, principal_id="first")
+    assert saved is not None and saved.reply is not None
+    assert saved.reply.private_binding_id == original_id
+    assert poll(7, _private_bindings(binding_id)) == "processed"
+    assert restarted.next_offset() == msg.update_id + 1
+    assert poll(8, _private_bindings(original_id)) == "idle"
+    core.respond.assert_called_once()
+    expected = 2 if binding_id == original_id else 1
+    assert [call.args for call in api.send_reply.call_args_list] == [(msg, "Klaar")] * expected
+    if binding_id == original_id:
+        observed.assert_called_once_with("first", "101")
+    else:
+        observed.assert_not_called()
+        assert restarted._timeline.events("telegram-inbound:94")[-1].event_type == "TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION"
+
+
 @pytest.mark.parametrize("failure", ["answerCallbackQuery", "editMessageReplyMarkup"])
 def test_failed_button_feedback_does_not_repeat_action(timeline_engine, failure, monkeypatch):
     msg = TelegramInboundMessage(92, "101", 42, 101, NOW, None, "test-click", "test-data")
@@ -70,7 +169,7 @@ def test_group_reply_requires_original_consent_at_delivery(timeline_engine, monk
     from eva.application.telegram_group_consent import TelegramGroupConsent, TelegramGroupConsentResponder
     from eva.adapters.postgres.telegram_group_consent import PostgresTelegramGroupConsentStore
 
-    scope = dict(tenant_id="test", installation_id=f"group-{consent}")
+    scope = _Scope(tenant_id="test", installation_id=f"group-{consent}")
     source = PostgresTelegramGroupConsentStore(timeline_engine, **scope)
     grant = TelegramGroupConsent("-109", "person:test", NOW, NOW + timedelta(seconds=10))
     source.grant(grant, operation_id="telegram-group-consent:1")
@@ -164,7 +263,7 @@ def test_refused_reply_does_not_block_another_person_or_replay_commands(timeline
 
 
 def test_deferred_chat_gap_survives_crash_after_earlier_ack(timeline_engine, monkeypatch):
-    scope = dict(tenant_id="test", installation_id="gap")
+    scope = _Scope(tenant_id="test", installation_id="gap")
     messages = (TelegramInboundMessage(201, "101", 41, 101, NOW, "Controleer dit"),
                 TelegramInboundMessage(202, "101", 42, 101, NOW, "Later"),
                 TelegramInboundMessage(203, "102", 43, 102, NOW, "Ook dit"))

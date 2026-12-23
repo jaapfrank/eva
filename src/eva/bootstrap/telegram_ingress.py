@@ -454,13 +454,14 @@ def _compose_worker(
     engine: sa.Engine,
     provider: TelegramBotApiAdapter,
     core: Any,
-    bindings: TelegramPrincipalBindings,
+    bindings_reader: Callable[[], TelegramPrincipalBindings],
     pairing_secret: bytes,
     tenant_id: str,
     installation_id: str,
     pocket_approval: PocketDeviceApproval | None = None,
     person_directory: PersonDirectoryTelegramBridge | None = None,
 ) -> TelegramIngressWorker:
+    bindings = bindings_reader()
     pairing_store = PostgresTelegramPairingStore(
         engine,
         tenant_id=tenant_id,
@@ -491,6 +492,7 @@ def _compose_worker(
                 engine, tenant_id=tenant_id, installation_id=installation_id
             )
         ),
+        bindings_reader=bindings_reader,
         dynamic_bindings=pairing_store,
         delegated_work_commands=delegated_commands,
         tenant_id=tenant_id,
@@ -611,12 +613,11 @@ async def run_embedded_telegram_ingress(
             cur_b_mtime = bindings_path.stat().st_mtime_ns
             cur_pair = (cur_b_mtime, cur_hh_mtime)
             if worker is None or cur_pair != loaded_mtime:
-                bindings = load_principal_bindings(bindings_file)
                 worker = _compose_worker(
                     engine=engine,
                     provider=provider,
                     core=core,
-                    bindings=bindings,
+                    bindings_reader=lambda: load_principal_bindings(bindings_file),
                     pairing_secret=pairing_secret,
                     tenant_id=tenant_id,
                     installation_id=installation_id,
@@ -681,12 +682,11 @@ def main() -> int:
         person_directory.bootstrap()
     except Exception:
         pass
-    bindings = load_principal_bindings(bindings_file_env)
     worker = _compose_worker(
         engine=engine,
         provider=provider,
         core=core,
-        bindings=bindings,
+        bindings_reader=lambda: load_principal_bindings(bindings_file_env),
         pairing_secret=pairing_secret,
         tenant_id=tenant_id,
         installation_id=installation_id,
@@ -711,12 +711,11 @@ def main() -> int:
                     loaded_hh_main = cur_hh_m
                 cur_b_m = bindings_path_main.stat().st_mtime_ns if bindings_path_main.is_file() else 0
                 if cur_b_m and cur_b_m != loaded_b_main:
-                    bindings = load_principal_bindings(bindings_file_env)
                     worker = _compose_worker(
                         engine=engine,
                         provider=provider,
                         core=core,
-                        bindings=bindings,
+                        bindings_reader=lambda: load_principal_bindings(bindings_file_env),
                         pairing_secret=pairing_secret,
                         tenant_id=tenant_id,
                         installation_id=installation_id,

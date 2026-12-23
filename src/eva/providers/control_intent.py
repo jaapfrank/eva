@@ -6,6 +6,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from eva.providers.reading_intent import measurement_label
+
 
 _ADDRESS = re.compile(r"^(?:(?:h[eé]|hey|hoi|hallo) )?eva(?:, *| )")
 _MODAL = re.compile(r"^(?:wil|wilt|kun|kunt|kan|zou) (?:je|jij|u) ")
@@ -93,3 +95,39 @@ def control_intent(text: str) -> tuple[str, str, int | None] | None:
     if brightness:
         return _result("dim", brightness[1], value) if value else None
     return _result("percent", target, value)
+
+
+def device_label(label, target):
+    if not label or label.casefold() == target.casefold():
+        label = target.partition(".")[2].replace("_", " ")
+    return " ".join(label.split())
+
+
+def verified_device_reply(args, row):
+    name = device_label(str(row.get("name") or ""), args["target"])
+    if not re.fullmatch(r"[\w .()-]{1,80}", name):
+        return None
+    if args["operation"] == "read_climate":
+        if args["target"].startswith("sensor.") and str(row.get("unit", "")).lower() != "°c":
+            return None
+        value = row.get("current_temperature_c") if args["target"].startswith("climate.") else row.get("state")
+        if re.fullmatch(r"-?\d{1,2}(?:\.\d+)?", str(value)):
+            name = measurement_label(name, row.get("device_class"), row.get("unit"))
+            name = re.sub(r"(?i)\s+(?:sensor )?temperatuur$", "", name)
+            return f"Bij {name} is het {str(value).replace('.', ',')} graden."
+        return None
+    if args["operation"] == "read_status" and args["target"].startswith("sensor."):
+        value, unit = str(row.get("state")), row.get("unit")
+        if (re.fullmatch(r"-?\d{1,12}(?:\.\d{1,8})?", value) and isinstance(unit, str)
+                and re.fullmatch(r"[\w°%µ²³/·€-]{1,16}", unit)):
+            return f"{name} is {value.replace('.', ',')} {unit}."
+        return None
+    if "temperature_c" in args:
+        return f"{name} staat op {args['temperature_c']} graden."
+    if args.get("media_action") == "pause":
+        return f"{name} staat op pauze."
+    for k in ("brightness_pct", "volume_pct"):
+        if k in args:
+            return f"{name} staat op {args[k]} procent."
+    state = {"off": "uit", "on": "aan"}.get(row.get("state"))
+    return f"{name} staat {state}." if state else None
