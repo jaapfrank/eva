@@ -313,6 +313,22 @@ class ComponentImprovementActions:
         data = _record(events[-1].payload["data"])
         return ConversationActionReceipt(ConversationActionCall(data["call_id"], data["name"], data["arguments"]), data["output"])
 
+    def _prior_proposal(self, step_index: int) -> dict | None:
+        from eva.operations.runtime_repair_target import submitted_local_proposal
+        # A resumed generation continues in the original execution's physical slots.
+        if step_index >= (self.spec.generation + 1) * self.spec.grant.maximum_tool_calls:
+            raise ConversationConflict("repair step outside retained execution")
+        threads = [self._thread(i) for i in range(step_index)]
+        for thread in self.timeline.existing_threads(threads):
+            events = self.timeline.events(thread)
+            if (events and events[0].event_type == "RUNTIME_REPAIR_REQUEST_ADMITTED"
+                    and _record(events[0].payload["data"]).get("source_ingress_sha256") == self.spec.source_ingress_sha256
+                    and events[-1].event_type == "COMPONENT_ACTION_RECORDED"):
+                saved = submitted_local_proposal(_record(events[-1].payload["data"]))
+                if saved is not None:
+                    return saved
+        return None
+
     def resolve_document_call(self, turn, call, step_index):
         """Materialize a previous same-task result before the existing write planner."""
         if call.name != "save_workspace_document":
@@ -421,8 +437,12 @@ class ComponentImprovementActions:
                     binding = current_repair_binding(guard.authority, incident_id, now=self.clock())
                     if binding["intent_id"] != self.spec.origin.intent_id or binding["scope_sha256"] != scope:
                         raise ConversationConflict("local repair binding differs")
-                    value, proposal = local_repair_proposal(binding, self.root, self.repair_workspace,
-                        action=request["action"], request_id=request_id, check=lambda: guard.check(turn))
+                    saved = self._prior_proposal(step_index)
+                    if saved is not None:
+                        value = {**saved, "previously_submitted": True}
+                    else:
+                        value, proposal = local_repair_proposal(binding, self.root, self.repair_workspace,
+                            action=request["action"], request_id=request_id, check=lambda: guard.check(turn))
                 else:
                     value = self._require_evaluator().runtime_repair(**request)
             except Exception as error:
@@ -646,6 +666,7 @@ class ComponentImprovementActions:
         if proposal is not None:
             # Preserve exact proposal bytes in the original private receipt only.
             record["repair_candidate"] = proposal
+            record["repair_spec_sha256"] = self.spec.sha256
         if call.name == REPAIR:
             self.timeline.transition(thread_id=self._thread(step_index), expected_revision=1,
                 checkpoint_id=self._thread(step_index) + ":saved", occurred_at=self.clock(),

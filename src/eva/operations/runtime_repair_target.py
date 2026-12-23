@@ -424,3 +424,21 @@ def local_repair_proposal(binding: dict, root: Path, workspace, *, action: str, 
     check()
     return {**result, "state": "awaiting_independent_review", "accepted": True,
             "candidate_sha256": canonical_sha256(candidate)}, candidate
+
+
+def submitted_local_proposal(record: dict) -> dict | None:
+    """Expose only the frozen receipt, never the source, diagnosis or candidate."""
+    if record.get("name") != "manage_own_runtime_repair" or record.get("arguments") != {"action": "submit"}:
+        return None
+    candidate, output = record.get("repair_candidate"), record.get("output")
+    if not isinstance(candidate, dict) or not isinstance(output, dict):
+        return None
+    value = output.get("operation_result")
+    if (output.get("status") != "verified" or output.get("scope") != "runtime_repair_handoff_not_installed"
+            or not isinstance(value, dict) or value.get("state") != "awaiting_independent_review"
+            or value.get("accepted") is not True or value.get("installed") is not False
+            or value.get("requires_independent_review") is not True
+            or value.get("target_id") != candidate.get("target_id")
+            or value.get("candidate_sha256") != canonical_sha256(candidate)):
+        raise ValueError("stored local proposal receipt differs")
+    return value

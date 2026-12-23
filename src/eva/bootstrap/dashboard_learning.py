@@ -51,25 +51,48 @@ def _reflections(conn, owner, hashes, principals):
 
 
 def _component_records(conn, owner, works, principals):
-    mapping={}
+    from eva.operations.runtime_repair_target import submitted_local_proposal
+    mapping = {}
+    retained = {}
+    now = datetime.now(UTC)
     for work in works[:64]:
         spec=work.spec;source=getattr(spec,"source",None)
         if source is None or not hasattr(spec,"execution_id") or source.principal_id not in principals:continue
         if (source.tenant_id,source.installation_id)!=(owner._tenant_id,owner._installation_id):continue
         if source.audience.kind!="private_person" or source.audience.principal_id!=source.principal_id:continue
+        if (getattr(getattr(spec, "origin", None), "kind", None) == "eva_initiative"
+                and work.retention_until > now and work.stop_requested_at is None
+                and "manage_own_runtime_repair" in spec.grant.capability_ids):
+            retained[spec.sha256] = spec.work_id
         for step in range(min(256,spec.grant.maximum_tool_calls+1)):
             thread="component-draft:"+canonical_sha256({"execution":spec.execution_id,"source":source.model_dump(mode="json"),"step":step})
             mapping[thread]=spec.work_id
     if not mapping:return [],False
-    e=events.c;rows=conn.execute(sa.select(events).where(e.tenant_id==owner._scope.tenant_id,
+    e = events.c
+    selected = e.thread_id.in_(mapping)
+    if retained:
+        # Physical slots can span multiple generations of the same execution.
+        selected = sa.or_(selected, e.payload["data"]["repair_spec_sha256"].astext.in_(retained))
+    rows=conn.execute(sa.select(events).where(e.tenant_id==owner._scope.tenant_id,
         e.installation_id==owner._scope.installation_id,e.event_type=="COMPONENT_ACTION_RECORDED",
-        e.thread_id.in_(mapping)).order_by(e.occurred_at.desc(),e.thread_id).limit(65)).all()
+        selected).order_by(e.occurred_at.desc(),e.thread_id).limit(65)).all()
     stages={"draft_own_component_improvement":"candidate","evaluate_own_component_improvement":"evaluation",
         "compare_own_component_improvements":"selection","prepare_own_component_release":"review",
         "apply_reviewed_component_improvement":"application_request","get_reviewed_component_application":"application_status"}
     result=[]
     for row in rows[:64]:
         d=_data(row);stage=stages.get(str(d.get("name")))
+        if d.get("name") == "manage_own_runtime_repair":
+            work_id = retained.get(d.get("repair_spec_sha256"))
+            if not work_id:
+                continue
+            receipt = submitted_local_proposal(d)
+            if receipt is not None:
+                result.append({"id": row.thread_id, "at": row.occurred_at.isoformat(),
+                    "work_id": work_id, "stage": "review", "state": "waiting", "path": "",
+                    "candidate_sha256": receipt["candidate_sha256"], "reference_retained": False,
+                    "applied": False, "meaning": "Herstelvoorstel bewaard. De huidige versie blijft actief."})
+            continue
         if stage is None:continue
         output=d.get("output",{});report=output.get("operation_result",{});
         if output.get("status")!="verified" or not isinstance(report,dict):raise RuntimeError("component receipt is invalid")

@@ -164,14 +164,34 @@ def test_local_builder_freezes_candidate_only_in_private_receipt(isolated, monke
         "diagnosis":"Fictional example", "files":[{"path":name, "baseline_sha256":digest(original),
         "candidate_sha256":digest(changed), "candidate_content":changed}]}
     files["/workspace/repair/candidate.json"] = json.dumps(candidate)
-    receipt = step(1, "submit")
+    slot = spec.grant.maximum_tool_calls + 1
+    receipt = step(slot, "submit")
     assert receipt["accepted"] and not receipt["installed"] and receipt["requires_independent_review"]
     assert changed not in str(receipt) and (tmp_path / name).read_text() == original
     files.clear()
-    assert step(1, "submit") == receipt
+    assert step(slot, "submit") == receipt
     assert _proposal_submitted(receipts)
-    record = worker.timeline.events(worker._thread(1))[-1].payload["data"]
+    assert step(slot+1, "status") == {**receipt, "previously_submitted": True}
+    assert step(slot+2, "submit") == {**receipt, "previously_submitted": True}
+    assert not files
+    from eva.bootstrap.dashboard_learning import _component_records
+    from datetime import UTC, datetime, timedelta
+    active = replace(work, retention_until=datetime.now(UTC)+timedelta(days=1))
+    with f.control._engine.begin() as conn:
+        f.auth.timeline.apply_scope(conn)
+        other = replace(active, spec=spec.model_copy(update={"work_id": "work:other"}))
+        def view(item, principal):
+            return _component_records(conn, f.control, [item, other], {principal})[0]
+        cards = view(active, source.principal_id)
+        assert len(cards) == 1 and not cards[0]["applied"] and cards[0]["stage"] == "review"
+        assert cards[0]["work_id"] == spec.work_id
+        assert cards[0]["candidate_sha256"] == receipt["candidate_sha256"]
+        assert "Fictional" not in str(cards) and "example" not in str(cards)
+        assert not view(active, "other")
+        assert not view(replace(active, stop_requested_at=NOW), source.principal_id)
+        assert not view(replace(active, retention_until=datetime.now(UTC)-timedelta(days=1)), source.principal_id)
+    record = worker.timeline.events(worker._thread(slot))[-1].payload["data"]
     assert isinstance(record, dict) and record["repair_candidate"] == candidate
     journal.request_turn_stop(turn)
     with pytest.raises(InitiativeMandateDenied):
-        step(2, "submit")
+        step(slot+3, "submit")
