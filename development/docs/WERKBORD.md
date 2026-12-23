@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #365 automatische tips voor geverifieerde lokale berekeningen beperken tot geteste invoer en uitvoer. Hierna #367 een terugkerend defect via het geanonimiseerde bronbewijs opnieuw oproepen en onafhankelijk vergelijken. Praktijkproeven blijven open.
+Volgende stap: 23 december · #367 herhaalde synthetische fout gekoppeld aan één bronversie en op twee images opnieuw uitgevoerd. Autonoom praktijkherstel blijft open. Hierna #364 een gedocumenteerde openbare API aanroepen en de uitkomst via Git controleren.
 
 ## Voortgang
 

@@ -27,17 +27,22 @@ def oracle_cases(identity):
 
 @pytest.fixture
 def comparison(tmp_path):
+    return comparison_for(tmp_path)
+
+
+def comparison_for(tmp_path, *, observed_target=None):
     def artifact(name,value):
         path=tmp_path/name;_save(path,value,initial=True)
         return {'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
-    identity='a'*64
+    identity = observed_target["target_id"] if observed_target else 'a'*64
+    event_sha = observed_target["failure"]["incident_event_sha256"] if observed_target else 'b'*64
     oracle_binding=artifact('oracle.json',oracle_cases(identity))
     oracle_hash=oracle_binding['sha256']
     independent=artifact('independent-work.json',{'contract':'EvaIndependentRepairWorkReceipt/v1',
         'target_id':identity,'role':'original_behavior_oracle','candidate_seen':False,
         'oracle_sha256':oracle_hash,'source_verified':True,'work_succeeded':True,'usage_measured':True})
     criteria=artifact('criteria.json',{'contract':'EvaIndependentRuntimeRepairCriteria/v1',
-        'target_id':identity,'original_failure_sha256':'b'*64,
+        'target_id':identity,'original_failure_sha256':event_sha,
         'oracle':oracle_binding,'independent_work':independent})
     image=os.environ.get('EVA_RUNTIME_REPAIR_TEST_IMAGE','sha256:'+'9'*64)
     source_sha=hashlib.sha256(BASELINE.encode()).hexdigest()
@@ -47,6 +52,11 @@ def comparison(tmp_path):
             'frames':[{'path':PATH,'function':'product_behavior:2','source_sha256':source_sha}]}},
         'installation':{role:{'image':image,'configuration_sha256':'c'*64}
             for role in ('core','delegated-work-worker')}}
+    if observed_target is not None:
+        assert observed_target["sources"] == target["sources"]
+        assert observed_target["failure"]["observation"] == target["failure"]["observation"]
+        target["failure"] = deepcopy(observed_target["failure"])
+
     class Targets:
         def current(self,offered):
             assert offered==identity
