@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #364 openbare API op beide rollen hersteld. Bestandsnaam, grootte en versie onafhankelijk met Git gecontroleerd. Intrekking blokkeert nieuw contact. Hierna #100 de unieke herstelproeven uit #175 en #317 beoordelen en ontbrekend bewijs voor koppeling en journaal leveren.
+Volgende stap: 23 december · #100 logisch herstel onder PostgreSQL 16.13 op twee tijdelijke servers bewezen voor koppeling, journaal en dubbele ontvangst. Windows en de volledige herstelkaart blijven apart. Hierna #341 een herinnering en uit te voeren werk bij dezelfde onderbreking vergelijken.
 
 ## Voortgang
 
