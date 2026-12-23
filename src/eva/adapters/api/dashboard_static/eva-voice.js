@@ -3110,7 +3110,13 @@
       if (closed) return;
       let m;
       try { m=directEvent(data,dc,JSON.parse(message.data)); } catch (_) { return; }
-      if (m.type==='error' || m.type==='session.closed') { silence(); return event(m); }
+      if (m.type==='error' || m.type==='session.closed') {
+        // A terminal session can precede transport closure. Stop the independent
+        // HTTP reader immediately and let the wall's channel close handler rearm.
+        if (offload && m.type==='session.closed') { dispose(); dc.close(); }
+        else silence();
+        return event(m);
+      }
       if (m.type==='session.started') {
         if (started) return;
         started=true;

@@ -94,7 +94,7 @@ function wall(mode, schedule=setTimeout, delayedTrack=false, turnReply={}) {
     for(let i=0;i<2;i++) deliver({type:'turn.done',turn:{...turn,transcript:''}});
   }
   deliver({type:'turn.done',turn});
-  return {pc, track, queued, window, element, deliver, calls, signals, errors, chunks, urls, audio, now,
+  return {pc, dc, track, queued, window, element, deliver, calls, signals, errors, chunks, urls, audio, now,
     interrupt:()=>deliver({type:'turn.created',turn:{...turn,id:'new'}}),
     headers:()=>releaseHeaders(), close:()=>controller.close(),
     send:s=>controller.enqueue(new TextEncoder().encode(s))};
@@ -296,6 +296,36 @@ test('a verified public fact keeps playing PCM across a guest switch',async t=>{
   assert.equal(w.calls.length,2);
   assert.deepEqual(w.errors,[]);
 });
+
+for (const queued of [false,true]) {
+  test('session.closed retires the wall before transport closure '+(queued?'during PCM':'during a request'),async t=>{
+    const w=wall('pcm',setTimeout,false,{public_fact:true});
+    t.after(()=>w.pc.evaCloseCore());
+    let closes=0;
+    w.dc.close=()=>{closes++; w.dc.readyState='closing';};
+    if (queued) {
+      await tick();
+      w.send(record({pcm24:'AQI='}).repeat(3));
+      await tick();
+      assert.equal(w.queued.length,3);
+    }
+    const before=w.calls.length;
+    w.deliver({type:'session.closed'});
+    await tick();
+    assert.equal(w.calls.length,before);
+    assert.ok(w.queued.every(n=>n.stopped));
+    assert.ok(w.signals.every(s=>s.aborted));
+    w.deliver({type:'session.closed'});
+    w.interrupt();
+    w.deliver({type:'turn.done',turn:{role:'user',id:'new',transcript:'Late vraag.'}});
+    w.deliver({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h2',user_bidi_turn_id:'new'}});
+    await tick();
+    assert.equal(closes,1);
+    assert.equal(w.calls.length,before);
+    assert.equal(w.pc.evaDelivery.played_replies,0);
+    assert.deepEqual(w.errors,[]);
+  });
+}
 
 test('native interruption, privacy change or wrong turn cuts all queued speech',async()=>{
   for (const kind of ['interrupt','guest','stale','wrong']) {
