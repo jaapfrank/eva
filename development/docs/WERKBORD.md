@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #184. Controleer of een reeks geweigerde privébestemmingen een geldig resultaat of geplande melding blijvend tegenhoudt. Bewijs voortgang zonder herverzending of verruiming van rechten. Houd de spraakroute en gezinsproef intact.
+Volgende stap: 23 december · #184. Op WSL zijn kern en worker samen bijgewerkt. Bij onderbreking houdt Eva de positie van overgeslagen berichten vast. Gewijzigde ontvangers en vervallen groepstoestemming houden privéantwoorden tegen. De controles met fictieve berichten bewijzen geen echte ontvangst. Volgende stap onder #342 is het herstel van de brede opslagproef voor onderbreking, stoppen en hervatten.
 
 ## Voortgang
 
