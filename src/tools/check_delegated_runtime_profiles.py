@@ -10,6 +10,24 @@ from pathlib import Path
 import json
 import subprocess
 
+# Run inside the installed environment. Never call policy() here, as it
+# can admit or revoke a mandate. Identical workers can BOTH be stale.
+INITIATIVE_CHECK = """
+import os
+from eva.adapters.credentials.runtime_files import read_runtime_secret_file
+path = os.environ.get("EVA_INITIATIVE_MANDATE_FILE")
+base = os.environ.get("EVA_MCP_AUTONOMY_MANDATE_FILE")
+if not path and base:
+    sibling = Path(base).with_name("initiative-mandate.json")
+    if sibling.exists() or sibling.is_symlink():
+        path = str(sibling)
+if path:
+    data = json.loads(read_runtime_secret_file(path, setting_name="EVA_INITIATIVE_MANDATE_FILE"))
+    if data["enabled"] and "digital_work" in data:
+        if data["digital_work"]["worker_profile_release_sha256"] != digital_release["worker_profile_release_sha256"]:
+            report["initiative_profile_mismatch"] = True
+"""
+
 PROBE = """
 from dataclasses import asdict
 from pathlib import Path
@@ -69,13 +87,13 @@ try:
     digital_release = asdict(build_digital_profile(runtime, bundle).release)
 finally:
     engine.dispose()
-print(json.dumps({
+report = {
     'digital_work': digital_release,
     'shared_provider': asdict(_provider_release()),
     'public_research': asdict(profile.release),
     'household_research': asdict(HouseholdResearchProfile(**asdict(profile)).release),
-}))
-"""
+}
+""" + INITIATIVE_CHECK + "\nprint(json.dumps(report))\n"
 
 
 def installed_profiles(container: str, role: str) -> dict:
@@ -93,8 +111,11 @@ def main() -> int:
     parser.add_argument("--write", type=Path)
     args = parser.parse_args()
     core, worker = installed_profiles(args.core, "core"), installed_profiles(args.worker, "worker")
+    stale = [value.pop("initiative_profile_mismatch", False) for value in (core, worker)]
     mismatches = [name for name in sorted(core.keys() | worker.keys())
                   if core.get(name) != worker.get(name)]
+    if any(stale):
+        mismatches.append("initiative_worker_profile")
     report = {"contract": "EvaInstalledResearchCompatibility/v1",
               "compatible": not mismatches, "mismatched_profiles": mismatches,
               "core": core, "worker": worker,
