@@ -1158,3 +1158,69 @@ def test_private_stream_rechecks_recipient_before_sending_content(concurrent, ch
     provider.send_reply.assert_not_called()
     store.claim_delivery.assert_not_called()
     store.prepare_reply.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["revoked", "renewed", "reassigned", "dynamic", "unchanged"])
+def test_stop_during_private_turn_rechecks_the_admitted_binding_after_poll(change):
+    from unittest.mock import Mock
+    from eva.application.memory_audience import MemoryAudience
+
+    active, stop = _message(1, 101, "Werk"), _message(2, 101, "/stop")
+    original = TelegramPrincipalBindings((TelegramPrincipalBinding(
+        101, "owner", ("101",), "12345678-0000-4000-8000-000000000001",
+    ),))
+    live = original
+    provider, core, store, dynamic = Mock(), Mock(), Mock(), Mock()
+    dynamic.resolve.return_value = None
+    store.next_offset.return_value = 1
+
+    def poll(*, offset):
+        nonlocal live
+        if change in {"revoked", "dynamic"}:
+            live = TelegramPrincipalBindings((TelegramPrincipalBinding(202, "other", ("202",)),))
+            if change == "dynamic":
+                dynamic.resolve.return_value = "owner"
+        elif change in {"renewed", "reassigned"}:
+            live = TelegramPrincipalBindings((TelegramPrincipalBinding(
+                101, "owner" if change == "renewed" else "other", ("101",),
+                "12345678-0000-4000-8000-000000000002",
+            ),))
+        return (stop,)
+
+    provider.poll_control = Mock(side_effect=poll)
+    worker = TelegramIngressWorker(provider, core, store, original, dynamic_bindings=dynamic,
+                                   bindings_reader=lambda: live)
+    audience = MemoryAudience.private_person(principal_id="owner")
+    worker._active_reply = (active, "owner", audience)
+    worker._poll_pending_stop()
+    provider.poll_control.assert_called_once_with(offset=1)
+    if change == "unchanged":
+        core.stop_pending.assert_called_once_with(active, stop_message=stop, principal_id="owner", audience=audience)
+    else:
+        core.stop_pending.assert_not_called()
+    store.admit.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["chat_removed", "consent_replaced", "unchanged"])
+def test_stop_during_group_turn_needs_current_chat_access_and_original_consent(change):
+    from unittest.mock import Mock
+    from eva.application.memory_audience import MemoryAudience
+
+    active = TelegramInboundMessage(1, "-109", 41, 101, NOW, "Werk")
+    stop = TelegramInboundMessage(2, "-109", 42, 101, NOW, "/stop")
+    original = TelegramPrincipalBindings((TelegramPrincipalBinding(101, "owner", ("-109", "101")),))
+    private_only = TelegramPrincipalBindings((TelegramPrincipalBinding(101, "owner", ("101",)),))
+    consent = TelegramGroupConsentReference("owner", "-109", "telegram-group-consent:1")
+    audience = MemoryAudience.telegram_group(principal_id="owner", group_chat_id="-109", consent_ref=consent)
+    provider, core, group = Mock(), Mock(), Mock()
+    provider.poll_control = Mock(return_value=(stop,))
+    group.active_reference.return_value = (TelegramGroupConsentReference("owner", "-109", "telegram-group-consent:2")
+                                           if change == "consent_replaced" else consent)
+    worker = TelegramIngressWorker(provider, core, Mock(), original, group_consent=group,
+                                   bindings_reader=lambda: private_only if change == "chat_removed" else original)
+    worker._active_reply = (active, "owner", audience)
+    worker._poll_pending_stop()
+    if change == "unchanged":
+        core.stop_pending.assert_called_once_with(active, stop_message=stop, principal_id="owner", audience=audience)
+    else:
+        core.stop_pending.assert_not_called()
