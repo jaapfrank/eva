@@ -248,6 +248,8 @@ class _ScheduledFailureRepair:
         # A current ingress may still authorize technical fault observation after
         # the predecessor's work retention expires. No task is resumed or retained.
         with retained_source_guard(self.service, work.spec) as turn:
+            if turn is None:
+                return
             self.service.validate_authority(turn)
             PostgresConversationJournal(store._engine, self.service.conversation_scope).ensure_running(turn)
         with store._engine.begin() as connection:

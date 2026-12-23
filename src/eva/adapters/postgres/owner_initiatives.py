@@ -15,6 +15,10 @@ from eva.adapters.postgres.operational_timeline import (
 )
 
 
+_COMPLETIONS = ("PERSONAL_PROTOTYPE_COMPLETED", "PERSONAL_INITIATIVE_COMPLETED")
+_MAINTENANCE = ("COMPONENT_MAINTENANCE_SUBMITTED", "COMPONENT_MAINTENANCE_WAITING", "COMPONENT_MAINTENANCE_INSTALLED")
+
+
 class PostgresOwnerInitiatives:
     def __init__(self, engine: sa.Engine, *, tenant_id: str, installation_id: str,
                  owner: UUID, binding: UUID, authority_scope: TimelineScope) -> None:
@@ -84,6 +88,10 @@ class PostgresOwnerInitiatives:
                               "unresolved_review": self._latest_review(conn, household=True, unresolved=True)},
             }
             cards = []
+            threads = [row.thread_id for row in rows[:limit]]
+            completed = self._latest_events(conn, threads, _COMPLETIONS)
+            feedback = self._latest_events(conn, threads, ("PERSONAL_INITIATIVE_FEEDBACK",))
+            updates = self._latest_events(conn, threads, _MAINTENANCE)
             for row in rows[:limit]:
                 data = row.adoption["data"]
                 phase = row.phase
@@ -104,21 +112,22 @@ class PostgresOwnerInitiatives:
                                if repair is not None else None)
                     if waiting is not None and waiting.event_type == 'SELF_REPAIR_REMAINS_OPEN':
                         status = 'attention'
-                maintenance=self._maintenance_outcome(conn,row)
+                maintenance = self._maintenance_outcome(row, updates.get(row.thread_id))
                 if maintenance is not None and status!='stopped':
                     if self._maintenance_stopped(conn,row):status='stopped'
                     else:
                         status={'COMPONENT_MAINTENANCE_SUBMITTED':'working',
                             'COMPONENT_MAINTENANCE_WAITING':'attention',
                             'COMPONENT_MAINTENANCE_INSTALLED':'done'}[maintenance.event_type]
-                artifact = self._artifact(conn, row.thread_id)
+                artifact = self._checked_artifact(completed.get(row.thread_id))
+                response = feedback.get(row.thread_id)
                 cards.append({"intent_id": data["intent_id"], "title": data["title"],
                     "motivation": data["motivation"], "question": data["next_exploration"],
                     "status": status, "phase": phase,
                     "updated_at": row.updated_at.isoformat(),
                     "can_stop": status not in ("stopped", "done"),
                     "has_artifact": artifact is not None,
-                    "feedback": self._feedback(conn, row.thread_id)})
+                    "feedback": response.payload["data"]["feedback"] if response is not None else None})
                 if include_result_preview and artifact is not None:
                     cards[-1]["result_preview"] = artifact["content"][:500]
                     cards[-1]["result_truncated"] = len(artifact["content"]) > 500
@@ -158,18 +167,24 @@ class PostgresOwnerInitiatives:
                 data, receipt, source = prepared.payload["data"], delivered.payload["data"], original.payload["data"]
                 from eva.application.sensory import SensoryEvent
                 from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
-                observation = SensoryEvent(source["source"], source["source_event_id"], source["event_type"],
-                    original.occurred_at, source["payload"])
+                if not isinstance(data, dict) or not isinstance(receipt, dict) or not isinstance(source, dict):
+                    raise RuntimeError("private contact evidence is malformed")
+                name, identifier, kind, payload = (source.get(k) for k in ("source", "source_event_id", "event_type", "payload"))
+                if (not isinstance(name, str) or not isinstance(identifier, str)
+                        or not isinstance(kind, str) or not isinstance(payload, dict)):
+                    raise RuntimeError("private contact source is malformed")
+                observation = SensoryEvent(name, identifier, kind, original.occurred_at, payload)
                 binding = data.get("private_contact", {})
                 text = data.get("expression")
-                if (binding.get("owner_principal_id") != str(self._owner)
+                message = receipt.get("provider_message_id")
+                if (not isinstance(binding, dict) or binding.get("owner_principal_id") != str(self._owner)
                         or not re.fullmatch(r"[0-9a-f]{64}", str(binding.get("mandate_sha256")))
                         or binding.get("source_sha256") != PostgresSensoryEventStore._private_expression_source_sha256(observation)
                         or source["event_type"] != "private_opportunity_review"
                         or receipt.get("source_event_id") != source["source_event_id"]
                         or data.get("source_event_id") != source["source_event_id"]
                         or receipt.get("channel") != "telegram"
-                        or not isinstance(receipt.get("provider_message_id"), str) or not receipt["provider_message_id"].strip()
+                        or not isinstance(message, str) or not message.strip()
                         or not isinstance(text, str) or not text.strip() or len(text) > 4000):
                     raise RuntimeError("private contact delivery binding differs")
                 contacts.append({"text": text, "delivered_at": delivered.occurred_at.isoformat(),
@@ -331,15 +346,30 @@ class PostgresOwnerInitiatives:
         return {"contract":"EvaPrivateReviewRecovery/v1", "disposition":"abandoned",
                 "usage":"unknown", "replayed":False}
 
-    def _artifact(self, conn, thread_id):
+    def _latest_events(self, conn, threads, kinds):
+        """One latest event per authorized thread, across all kinds in the family."""
+        if not threads:
+            return {}
         e = operational_events.c
-        payload = conn.execute(sa.select(e.payload).where(
+        query = sa.select(e.thread_id, e.event_type, e.payload, e.payload_sha256).where(
             e.tenant_id == self._scope.tenant_id, e.installation_id == self._scope.installation_id,
-            e.thread_id == thread_id, e.event_type.in_(("PERSONAL_PROTOTYPE_COMPLETED", "PERSONAL_INITIATIVE_COMPLETED"))
-        ).order_by(e.sequence.desc()).limit(1)).scalar_one_or_none()
-        if payload is None:
+            e.thread_id.in_(threads), e.event_type.in_(kinds)
+        ).distinct(e.thread_id).order_by(e.thread_id, e.sequence.desc())
+        result = {}
+        for event in conn.execute(query):
+            if canonical_sha256(event.payload) != bytes(event.payload_sha256).hex():
+                raise RuntimeError("initiative event hash differs")
+            result[event.thread_id] = event
+        return result
+
+    def _artifact(self, conn, thread_id):
+        return self._checked_artifact(self._latest_events(conn, [thread_id], _COMPLETIONS).get(thread_id))
+
+    @staticmethod
+    def _checked_artifact(event):
+        if event is None:
             return None
-        data = payload["data"]
+        data = event.payload["data"]
         content, filename = data["content"], data["filename"]
         if (not isinstance(content, str) or len(content.encode()) > 131_072
                 or not isinstance(filename, str) or len(filename) > 120
@@ -421,14 +451,6 @@ class PostgresOwnerInitiatives:
                 "status": status, "followup_stopped": followup_stopped,
                 "in_flight_effects_may_complete": status == "stopped"}
 
-    def _feedback(self, conn, thread_id):
-        e = operational_events.c
-        payload = conn.execute(sa.select(e.payload).where(
-            e.tenant_id == self._scope.tenant_id, e.installation_id == self._scope.installation_id,
-            e.thread_id == thread_id, e.event_type == "PERSONAL_INITIATIVE_FEEDBACK"
-        ).order_by(e.sequence.desc()).limit(1)).scalar_one_or_none()
-        return None if payload is None else payload["data"]["feedback"]
-
     def feedback(self, intent_id, feedback, *, now, request_key=None):
         intent_id = self._intent_id(intent_id)
         if not isinstance(feedback, str) or not 1 <= len(feedback.strip()) <= 800:
@@ -476,17 +498,11 @@ class PostgresOwnerInitiatives:
         return {"status": "recorded", "intent_id": intent_id,
                 "execution_stopped": execution_stopped}
 
-    def _maintenance_outcome(self,conn,row):
-        e=operational_events.c
-        value=conn.execute(sa.select(e.event_type,e.payload,e.payload_sha256).where(
-            e.tenant_id==self._scope.tenant_id,e.installation_id==self._scope.installation_id,
-            e.thread_id==row.thread_id,e.event_type.in_(("COMPONENT_MAINTENANCE_SUBMITTED",
-                "COMPONENT_MAINTENANCE_WAITING","COMPONENT_MAINTENANCE_INSTALLED")))
-            .order_by(e.sequence.desc()).limit(1)).one_or_none()
+    @staticmethod
+    def _maintenance_outcome(row, value):
         if value is not None:
             origin=value.payload['data']['origin']
-            if (canonical_sha256(value.payload)!=bytes(value.payload_sha256).hex()
-                    or origin.get('contract')!='EvaComponentMaintenanceOrigin/v1'
+            if (origin.get('contract')!='EvaComponentMaintenanceOrigin/v1'
                     or origin.get('original_intent_id')!=row.adoption['data']['intent_id']
                     or origin.get('adoption_sha256')!=canonical_sha256(row.adoption)):
                 raise RuntimeError('maintenance original intent/evidence differs')
@@ -543,8 +559,8 @@ class PostgresOwnerInitiatives:
         from eva.adapters.postgres.delegated_work import PostgresDelegatedWorkStore
         from eva.contracts.delegated_digital_work import DelegatedInitiativeDigitalWorkSpec
         e = operational_events.c
-        maintenance=self._maintenance_outcome(conn,row)
-        maintenance_pending=maintenance is not None and maintenance.event_type in {'COMPONENT_MAINTENANCE_SUBMITTED','COMPONENT_MAINTENANCE_WAITING'}
+        maintenance = self._maintenance_outcome(row, self._latest_events(
+            conn, [row.thread_id], _MAINTENANCE).get(row.thread_id))
         completion = conn.execute(sa.select(e.payload, e.payload_sha256).where(
             e.tenant_id == self._scope.tenant_id, e.installation_id == self._scope.installation_id,
             e.thread_id == row.thread_id, e.event_type == "PERSONAL_INITIATIVE_COMPLETED")
@@ -567,10 +583,12 @@ class PostgresOwnerInitiatives:
                 and spec.owner_principal_id == str(self._owner) and spec.principal_binding_id == str(self._binding)
                 and spec.origin.thread_id == row.thread_id and spec.sha256 == bound.get("spec_sha256")
                 and loaded.state in {"succeeded", "verified"} and loaded.result is not None
-                and canonical_sha256(loaded.result.to_payload()) == bound.get("result_sha256")
+                and bytes(stored["result_sha256"]).hex() == bound.get("result_sha256")
                 and loaded.retention_until > now
                 and ("apply_reviewed_component_improvement" in spec.grant.capability_ids
-                    or (maintenance_pending and "manage_own_component_update" in spec.grant.capability_ids
+                    or (maintenance is not None and maintenance.event_type in {
+                            "COMPONENT_MAINTENANCE_SUBMITTED", "COMPONENT_MAINTENANCE_WAITING"}
+                        and "manage_own_component_update" in spec.grant.capability_ids
                         and maintenance.payload['data']['origin']['original_work_id']==spec.work_id
                         and maintenance.payload['data']['origin']['original_spec_sha256']==spec.sha256
                         and maintenance.payload['data']['origin']['source_ingress_sha256']==spec.source_ingress_sha256)))
