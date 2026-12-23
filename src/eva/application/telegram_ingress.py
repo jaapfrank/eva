@@ -396,9 +396,18 @@ class TelegramIngressWorker:
                     self._poll_pending_stop()
                 except Exception as error:
                     logging.getLogger(__name__).warning("Telegram stop lookahead failed: %s", type(error).__name__)
-                    if shutdown.wait(1.0):
+                    delay = error.retry_after_seconds if isinstance(error, TelegramProviderRateLimited) else 1
+                    if shutdown.wait(delay):
                         break
-            return future.result()
+            try:
+                return future.result()
+            except TelegramProviderRateLimited as error:
+                # The outer loop reloads bindings and the durable offset. Never
+                # replay a send here or acknowledge an unread update.
+                logging.getLogger(__name__).warning(
+                    "Telegram polling paused for %ds", error.retry_after_seconds)
+                shutdown.wait(error.retry_after_seconds)
+                return "rate_limited"
 
     def _poll_pending_stop(self) -> None:
         with self._active_lock:
@@ -446,6 +455,10 @@ class TelegramIngressWorker:
             return "idle"
         for message in sorted(updates, key=lambda item: item.update_id):
             if message.callback_query_id is not None:
+                # A pending earlier update can hold the poll offset back.
+                seen = getattr(self._store, "callback_handled", None)
+                if callable(seen) and seen(message) is True:
+                    continue
                 principal_id, identity_conflict = self._resolve_principal(message)
                 answer_fn = getattr(self._provider, "answer_callback_query", None)
                 clear_fn = getattr(self._provider, "clear_inline_keyboard", None)
@@ -454,9 +467,9 @@ class TelegramIngressWorker:
                     or principal_id is None
                     or message.chat_id != str(message.sender_id)
                 ):
+                    self._store.reject(message, reason="callback_not_authorized")
                     if callable(answer_fn):
                         answer_fn(message.callback_query_id, "Niet toegestaan.")
-                    self._store.reject(message, reason="callback_not_authorized")
                     continue
                 ack = "Opgeslagen."
                 handled_ok = False
@@ -472,11 +485,13 @@ class TelegramIngressWorker:
                     except Exception:
                         ack = "Actie mislukt."
                         handled_ok = False
+                # The button action is complete even if Telegram rejects
+                # its transient confirmation or keyboard update.
+                self._store.reject(message, reason="callback_query_handled")
                 if callable(answer_fn):
                     answer_fn(message.callback_query_id, ack)
                 if callable(clear_fn) and handled_ok:
                     clear_fn(message.chat_id, message.message_id)
-                self._store.reject(message, reason="callback_query_handled")
                 continue
             if message.text is None:
                 self._store.reject(message, reason="unsupported_non_text_message")
@@ -516,6 +531,7 @@ class TelegramIngressWorker:
                 if scrubbed_in != message.text:
                     message = replace(message, text=scrubbed_in)
 
+            command = (message.text or "").strip()
             principal_id, identity_conflict = self._resolve_principal(message)
             if confirmation is not None and (
                 message.chat_id != str(message.sender_id)
@@ -547,7 +563,7 @@ class TelegramIngressWorker:
                         "Deze uitnodigingslink is ongeldig, verlopen of al gebruikt.",
                     )
             elif principal_id is None:
-                if self._pairing is None or message.text.strip() != "/link":
+                if self._pairing is None or command != "/link":
                     self._store.reject(message, reason="sender_or_chat_not_authorized")
                     continue
                 text = self._pairing.begin(
@@ -563,7 +579,7 @@ class TelegramIngressWorker:
                 reply = self._local_reply(message, text)
             else:
                 audience = MemoryAudience.private_person(principal_id=principal_id)
-                match = _LINK_CONFIRM.fullmatch(message.text.strip())
+                match = _LINK_CONFIRM.fullmatch(command)
                 reply = (
                     None
                     if self._pairing is None or match is None
@@ -715,6 +731,17 @@ class TelegramIngressWorker:
                     message, deliver_text
                 )
             except Exception as error:
+                # A confirmed refusal permits another attempt at just the
+                # saved private reply. Never retain one-time or group content.
+                defer = getattr(self._store, "defer_delivery", None)
+                if (isinstance(error, TelegramProviderRateLimited) and callable(defer)
+                        and message.chat_id == str(message.sender_id)
+                        and command and not command.startswith("/") and confirmation is None
+                        and not is_invite_text and message.print_photo is None
+                        and on_delivered is None and claimed.reply is not None
+                        and claimed.reply.text == deliver_text):
+                    defer(claimed, error, now=self._now())
+                    raise
                 self._store.mark_delivery_ambiguous(claimed, error, now=self._now())
                 return "delivery_ambiguous"
             self._store.acknowledge_delivery(

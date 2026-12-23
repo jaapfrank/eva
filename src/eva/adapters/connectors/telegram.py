@@ -180,7 +180,8 @@ class _EvaAiogramSession(AiohttpSession):
             parameters = decoded.get("parameters")
             retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
             if (
-                decoded.get("error_code") == 429
+                status == 429 and decoded.get("ok") is False and "result" not in decoded
+                and decoded.get("error_code") == 429
                 and type(retry_after) is int
                 and 1 <= retry_after <= 86_400
             ):
@@ -747,6 +748,10 @@ class TelegramBotApiAdapter:
                 timeout_seconds=timeout_seconds,
                 maximum_response_bytes=131_072,
             )
+        except TelegramProviderRateLimited:
+            if method in {"answerCallbackQuery", "editMessageReplyMarkup"}:
+                raise
+            return None
         except Exception:
             return None
         return {"ok": True, "result": res}
