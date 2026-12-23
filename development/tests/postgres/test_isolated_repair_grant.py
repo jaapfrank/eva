@@ -190,6 +190,40 @@ def test_local_builder_freezes_candidate_only_in_private_receipt(isolated, monke
         assert not view(active, "other")
         assert not view(replace(active, stop_requested_at=NOW), source.principal_id)
         assert not view(replace(active, retention_until=datetime.now(UTC)-timedelta(days=1)), source.principal_id)
+        from eva.adapters.postgres.operational_timeline import transition_timeline_thread
+        incident = guard._repair_incident_id
+        revision = repair.timeline.events(incident)[-1].sequence
+
+        def update(data, *, installed=False):
+            nonlocal revision
+            transition_timeline_thread(conn, f.control._scope, thread_id=incident, expected_revision=revision,
+                checkpoint_id=incident + ":test:" + str(revision), occurred_at=NOW + timedelta(seconds=revision),
+                phase="repair_repaired" if installed else "repair_investigating",
+                status="completed" if installed else "waiting_for_proof",
+                event_type="SELF_REPAIR_INSTALLED_BEHAVIOR_VERIFIED" if installed else "SELF_REPAIR_REMAINS_OPEN",
+                data=data)
+            revision += 1
+            return view(active, source.principal_id)[0]
+
+        recovery = {"reason_code": "recovered", "outcome": "baseline_retained", "handoff_sha256": "f"*64}
+        rolled_back = update(recovery)
+        assert rolled_back["state"] == "baseline_retained" and rolled_back["reference_retained"]
+        assert not rolled_back["applied"] and "teruggezet" in rolled_back["meaning"]
+        assert "teruggezet" not in update({**recovery, "reason_code": "rejected"})["meaning"]
+        proof = {key: "1"*64 for key in ("comparison_sha256", "independent_review_sha256",
+                                         "application_receipt_sha256", "installed_behavior_sha256")}
+        proof.update(target_id=receipt["target_id"], candidate_sha256=receipt["candidate_sha256"],
+                     review_task_id="work:eva-initiative:" + "2"*64)
+        event = {"proof": proof, "source_binding_sha256": "3"*64}
+        for field in ("candidate_sha256", "target_id"):
+            other_event = {**event, "proof": {**proof, field: "4"*64}}
+            assert not update(other_event, installed=True)["applied"]
+        applied = update(event, installed=True)
+        assert applied["stage"] == "application_status" and applied["state"] == "completed"
+        assert applied["applied"] and not applied["reference_retained"]
+        assert "praktijk" in applied["meaning"] and "review_task_id" not in str(applied)
+        assert not view(active, "other")
+        assert not view(replace(active, stop_requested_at=NOW), source.principal_id)
     record = worker.timeline.events(worker._thread(slot))[-1].payload["data"]
     assert isinstance(record, dict) and record["repair_candidate"] == candidate
     journal.request_turn_stop(turn)

@@ -218,6 +218,9 @@ class ComponentImprovementActions:
         self.spec, self.source = spec, source
         self.authorize, self.dispatch, self.clock = authorize, dispatch, clock
         self.root = Path(__file__).resolve().parents[2]
+        if self.local_proposals:
+            from eva.application.component_improvements import _INSTALLED_ROOT
+            self.root = _INSTALLED_ROOT
         self.source_resolver = source_resolver
         self.timeline = PostgresOperationalTimeline(engine, external_timeline_scope(
             source.tenant_id, source.installation_id, "component task scope required"))
@@ -290,6 +293,9 @@ class ComponentImprovementActions:
             unavailable.add(REPAIR)
         if self.repair_guard is None:
             unavailable.add(MAINTENANCE)
+        if self.local_proposals and getattr(self.repair_guard, "repair_role", None) is not None:
+            # Independent local jobs receive only their pinned files through describe.
+            unavailable.update((READ, DRAFT))
         return tuple(name for name in self.action_names if name not in unavailable)
 
     def active_context(self, turn):
@@ -427,7 +433,12 @@ class ComponentImprovementActions:
             self.authorize(turn)
             guard.check(turn)
             try:
-                if self.evaluator is None:
+                if self.local_proposals and guard.repair_role is not None:
+                    from eva.operations.local_repair_assessment import describe
+                    if self.repair_workspace is None:
+                        raise ConversationConflict("isolated assessment workspace required")
+                    value = describe(self, turn, request_id)
+                elif self.evaluator is None:
                     from eva.adapters.postgres.self_repair import current_repair_binding
                     from eva.operations.runtime_repair_target import local_repair_proposal
                     if (guard.repair_role is not None or self.repair_workspace is None

@@ -348,13 +348,10 @@ def _builder_contract(target):
         "installed":False, "is_execution_permission":False}
 
 
-def local_repair_proposal(binding: dict, root: Path, workspace, *, action: str, request_id: str,
-                          check) -> tuple[dict, dict | None]:
-    """Seed only observed bytes and freeze an untrusted proposal, never run it on the host."""
-    import json
+def local_repair_target(binding: dict, root: Path) -> tuple[dict, dict[str, str]]:
+    """One exact source selection for the local builder and its host-side assessment."""
     from eva.application.component_improvements import component_source
     from eva.operations.hermes_working_memory import _contains_raw_secret
-    from eva.operations.runtime_repair_evaluation import validate_repair_candidate
 
     failure = verified_failure_binding(binding)
     sources: dict[str, str] = {}
@@ -375,14 +372,29 @@ def local_repair_proposal(binding: dict, root: Path, workspace, *, action: str, 
         sources[name] = frame["source_sha256"]
         content[name] = raw.decode()
         remaining -= len(raw)
-    result: dict = {"installed": False, "accepted": False, "requires_independent_review": True}
-    if not sources:
-        return {**result, "state": "no_editable_observed_source"}, None
     identity: dict = {"failure": failure, "sources": sources}
-    target_id = canonical_sha256(identity)
-    target = {"target_id": target_id, "sources": sources}
+    return {"target_id": canonical_sha256(identity), **identity}, content
+
+
+def local_repair_proposal(binding: dict, root: Path, workspace, *, action: str, request_id: str,
+                          check) -> tuple[dict, dict | None]:
+    """Seed only observed bytes and freeze an untrusted proposal, never run it on the host."""
+    import json
+    from eva.operations.hermes_working_memory import _contains_raw_secret
+    from eva.operations.runtime_repair_evaluation import validate_repair_candidate
+
+    target, content = local_repair_target(binding, root)
+    result: dict = {"installed": False, "accepted": False, "requires_independent_review": True}
+    if not target["sources"]:
+        return {**result, "state": "no_editable_observed_source"}, None
+    target_id = target["target_id"]
     handoff = _builder_contract(target)
     handoff.pop("import_root")
+    handoff["automatic_installation_scope"] = (
+        "WSL permits a single missing-input guard in an existing module-level data function. "
+        "Examples of permitted changes: x.strip() to ('' if x is None else x).strip(), or d.get('field') to "
+        "None if d is None else d.get('field'). Protected modules and policy decisions are excluded. "
+        "Never force a guard when a different fix is needed. Broader proposals remain for local review.")
     handoff["handoff_steps"][0] = "Read the observed source. Work on a copy and test in this isolated workspace."
     result.update(target_id=target_id, state="proposal_only")
     if action == "status":
@@ -404,7 +416,7 @@ def local_repair_proposal(binding: dict, root: Path, workspace, *, action: str, 
             for offset in range(0, len(text), 12000):
                 transfer("write_file", path=file_path, content=text[offset:offset+12000],
                          mode="append" if offset else "rewrite", chunk_index=offset)
-        return {**result, "builder_handoff": handoff, "frames": failure["observation"]["frames"]}, None
+        return {**result, "builder_handoff": handoff, "frames": target["failure"]["observation"]["frames"]}, None
     if action != "submit" or not workspace.verify_idle():
         raise ValueError("idle repair workspace required")
     text = ""

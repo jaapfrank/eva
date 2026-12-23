@@ -1,6 +1,7 @@
 """Read the owner's real initiative, reflection and component-action history."""
 from datetime import UTC, datetime
 import hashlib
+import re
 import sqlalchemy as sa
 from eva.adapters.postgres.operational_timeline import operational_events as events, PostgresOperationalTimeline
 from eva.contracts.canonical_json import canonical_sha256
@@ -50,10 +51,69 @@ def _reflections(conn, owner, hashes, principals):
     return result,len(rows)>20
 
 
+def _repair_updates(conn, owner, proposals, now):
+    """Match retained submissions to their own admission and current host checkpoint."""
+    if not proposals:
+        return
+    from eva.adapters.postgres.operational_timeline import operational_checkpoints as checkpoints
+    e, c = events.c, checkpoints.c
+    scope = (e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id)
+    identity = canonical_sha256({"tenant_id": owner._tenant_id, "installation_id": owner._installation_id,
+                                 "principal_id": str(owner._owner)})
+    def digest(value):
+        return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+
+    incidents = {}
+    for row in conn.execute(sa.select(events).where(*scope, e.thread_id.in_(proposals),
+            e.sequence == 1, e.event_type == "RUNTIME_REPAIR_REQUEST_ADMITTED")):
+        card, submission, record, target_id = proposals[row.thread_id]
+        admission = _data(row)
+        request = admission.get("request")
+        if (not isinstance(request, dict) or admission.get("request_sha256") != canonical_sha256(request)
+                or admission.get("spec_sha256") != record["repair_spec_sha256"]
+                or admission.get("call_id") != record.get("call_id") or request.get("action") != "submit"
+                or request.get("task_id") != card["work_id"] or request.get("scope_sha256") != identity
+                or not re.fullmatch(r"self-repair:[0-9a-f]{64}", str(request.get("incident_id")))):
+            continue
+        incidents.setdefault(request["incident_id"], []).append((card, submission, target_id))
+    if not incidents:
+        return
+    query = sa.select(events, c.phase, c.status).join(checkpoints, sa.and_(
+        c.tenant_id == e.tenant_id, c.installation_id == e.installation_id,
+        c.thread_id == e.thread_id, c.revision == e.sequence)).where(
+        *scope, e.thread_id.in_(incidents), e.occurred_at <= now,
+        e.event_type.in_(("SELF_REPAIR_INSTALLED_BEHAVIOR_VERIFIED", "SELF_REPAIR_REMAINS_OPEN")))
+    for row in conn.execute(query):
+        data = _data(row)
+        for card, submission, target_id in incidents[row.thread_id]:
+            if row.occurred_at < submission:
+                continue
+            if row.event_type == "SELF_REPAIR_INSTALLED_BEHAVIOR_VERIFIED":
+                proof = data.get("proof")
+                if (row.phase != "repair_repaired" or row.status != "completed" or not isinstance(proof, dict)
+                        or proof.get("target_id") != target_id or proof.get("candidate_sha256") != card["candidate_sha256"]
+                        or not digest(data.get("source_binding_sha256")) or not proof.get("review_task_id")
+                        or not all(digest(proof.get(key)) for key in ("application_receipt_sha256",
+                            "installed_behavior_sha256", "independent_review_sha256", "comparison_sha256"))):
+                    continue
+                card.update(state="completed", applied=True,
+                    meaning="Geïnstalleerd en technisch gecontroleerd. Het effect in de praktijk is nog niet aangetoond.")
+            elif (row.phase == "repair_investigating" and row.status == "waiting_for_proof"
+                    and data.get("outcome") == "baseline_retained" and data.get("reason_code") == "recovered"
+                    # The rollback receipt identifies the incident, not the candidate.
+                    and digest(data.get("handoff_sha256")) and len(incidents[row.thread_id]) == 1):
+                card.update(state="baseline_retained", reference_retained=True,
+                    meaning="De vorige versie is teruggezet en gecontroleerd. De fout staat nog open.")
+            else:
+                continue
+            card.update(stage="application_status", at=row.occurred_at.isoformat())
+
+
 def _component_records(conn, owner, works, principals):
     from eva.operations.runtime_repair_target import submitted_local_proposal
     mapping = {}
     retained = {}
+    proposals = {}
     now = datetime.now(UTC)
     for work in works[:64]:
         spec=work.spec;source=getattr(spec,"source",None)
@@ -87,11 +147,12 @@ def _component_records(conn, owner, works, principals):
             if not work_id:
                 continue
             receipt = submitted_local_proposal(d)
-            if receipt is not None:
+            if receipt is not None and row.sequence == 2:
                 result.append({"id": row.thread_id, "at": row.occurred_at.isoformat(),
                     "work_id": work_id, "stage": "review", "state": "waiting", "path": "",
                     "candidate_sha256": receipt["candidate_sha256"], "reference_retained": False,
                     "applied": False, "meaning": "Herstelvoorstel bewaard. De huidige versie blijft actief."})
+                proposals[row.thread_id] = (result[-1], row.occurred_at, d, receipt["target_id"])
             continue
         if stage is None:continue
         output=d.get("output",{});report=output.get("operation_result",{});
@@ -104,6 +165,9 @@ def _component_records(conn, owner, works, principals):
             "candidate_sha256":package.get("candidate_sha256"),"reference_retained":state in {"reference_retained","tie_reference_retained","baseline_retained"},
             "applied":stage=="application_status" and report.get("state")=="completed" and report.get("installed") is True,
             "meaning":"Opgeslagen ontvangstbewijs op dit tijdstip; voorstel, beoordeling en installatie zijn afzonderlijke feiten."})
+    _repair_updates(conn, owner, proposals, now)
+    if proposals:
+        result.sort(key=lambda card: card["at"], reverse=True)
     return result,len(rows)>64 or len(works)>64
 
 

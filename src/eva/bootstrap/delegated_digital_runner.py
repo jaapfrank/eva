@@ -1014,9 +1014,13 @@ class DelegatedDigitalRunner:
                     raise ConversationConflict("private draft requires its admitted native guard")
                 draft = PrivateWorkDraft(self.store._engine, spec, source, authorize, dispatch_guard, self.clock)
                 participating_tools = (progress, draft)
-            local_builder = is_repair and getattr(improvements, "local_proposals", False)
-            if local_builder:
+            local_repair = is_repair and getattr(improvements, "local_proposals", False)
+            local_stage = native_guard.repair_role if local_repair else None
+            local_builder = local_repair and local_stage is None
+            if local_repair:
                 improvements.repair_workspace = programming
+            if local_stage:
+                from eva.operations.local_repair_assessment import has_stage_evidence, verify_output
             if is_repair:
                 # Repair deliberately excludes household/connector tools. Project
                 # its catalog from the original grant without changing that grant
@@ -1030,9 +1034,9 @@ class DelegatedDigitalRunner:
                 recorded_action_slots=(lambda: _recorded_action_slots(self.store._engine, spec, source))
                     if self.store._engine is not None else None,
                 activity_observer=ledger.heartbeat,
-                skill_hints=partial(self.skill_hints, spec) if self.skill_hints is not None else None)
+                skill_hints=partial(self.skill_hints, spec) if self.skill_hints is not None and not local_stage else None)
             from eva.adapters.postgres.work_corrections import work_corrections
-            corrections = tuple(work_corrections(self.store._engine, spec))
+            corrections = () if local_stage else tuple(work_corrections(self.store._engine, spec))
             report_context, include_sources = background_research.report_delivery(spec, corrections)
             stage_memory = self.memory
             if is_repair:
@@ -1051,7 +1055,9 @@ class DelegatedDigitalRunner:
             authorize(source)
             task_model = _TaskModel(scoped_model, spec.task, None if is_repair or draft_only or codex else self.browser_context,
                                     corrections=corrections, prior_timing=prior_timing, report_context=(*report_context, *website),
-                                    repair_context=(() if native_guard is None or native_guard._repair_incident_id is None else (
+                                    repair_context=(("Volg alleen de onafhankelijke faseopdracht. Gebruik uitsluitend "
+                                        "action=describe, schrijf het gevraagde beoordelingsbestand en lees het terug. "
+                                        "Geen indiening of installatie.",) if local_stage else () if not is_repair else (
                                         "Deze opdracht is één fase van automatisch herstel. Volg de specifieke "
                                         "faseopdracht boven de algemene componentinstructies. Een beoordelingsfase "
                                         "bewaart uitsluitend haar gevraagde oracle.json of review.json; geen eigen "
@@ -1160,7 +1166,8 @@ class DelegatedDigitalRunner:
                         # A catalog completes an inventory only. Let the model identify that goal,
                         # then render the verified names without forwarding any free-form claim.
                         discovered = discovery_only(actions.receipts)
-                        if not remaining and (_proposal_submitted(actions.receipts) if local_builder else
+                        if not remaining and (has_stage_evidence(actions.receipts, local_stage) if local_stage else
+                                              _proposal_submitted(actions.receipts) if local_builder else
                                               website or discovered or _has_completed_tool_evidence(actions.receipts)):
                             if not discovered:
                                 if INVENTORY_MARKER in reply.text:
@@ -1247,7 +1254,11 @@ class DelegatedDigitalRunner:
                             "Bij een echte blokkade: bewaar die met state blocked, de reden en een "
                             "bruikbare hervatnotitie; verzin geen succes en vergroot het mandaat niet."
                         ),)
-                        if local_builder and not remaining:
+                        if local_stage and not remaining:
+                            task_model.continuation_feedback = (
+                                "De afzonderlijke beoordeling is nog niet opgeslagen. Controleer de invoer via "
+                                "action=describe en bewaar het gevraagde bestand in je eigen werkruimte.",)
+                        elif local_builder and not remaining:
                             task_model.continuation_feedback = (
                                 "De overdracht ontbreekt. Controleer het voorstel en gebruik action=submit. "
                                 "Als de bron beschermd is, bewaar de blokkade en claim geen succes.",)
@@ -1303,6 +1314,13 @@ class DelegatedDigitalRunner:
                 if (actions.dispatches or actions.receipts
                         or website_context(spec, source, self.store._engine) != website):
                     raise _UnfinishedWorkPlan("protected website reading changed")
+            elif local_stage:
+                try:
+                    with cancellation_scope(signal):
+                        await asyncio.to_thread(verify_output, improvements, source, actions.receipts)
+                except (ValueError, OSError, SyntaxError) as error:
+                    raise _UnfinishedWorkPlan("independent repair assessment not verified") from error
+                authorize(source)
             elif local_builder:
                 if not _proposal_submitted(actions.receipts):
                     raise _UnfinishedWorkPlan("repair proposal not submitted")
