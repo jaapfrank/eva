@@ -82,19 +82,43 @@ class _PublicConnection(http.client.HTTPSConnection):
 
 
 def _object(pairs):
-    if len(dict(pairs)) != len(pairs) or any(_PRIVATE.search(k) for k, _ in pairs):
+    if len(dict(pairs)) != len(pairs):
         raise ValueError
     return dict(pairs)
+
+
+def _check_response_fields(value):
+    if isinstance(value, dict):
+        for name, child in value.items():
+            if _PRIVATE.search(name):
+                raise ValueError
+            _check_response_fields(child)
+    elif isinstance(value, list):
+        for child in value:
+            _check_response_fields(child)
+
+
+def _discard_link_metadata(data, expected):
+    # Drop only unrequested top-level HTTPS links. Never follow or return them.
+    for name in tuple(data):
+        prefix = name.removesuffix("_url")
+        if (name not in expected and (name == "url" or (name != prefix and not _PRIVATE.search(prefix)))
+                and isinstance(data[name], str) and data[name].startswith("https://")):
+            del data[name]
+
+
+class _PublicResponseDenied(PermissionError):
+    """Distinguish a remote HTTP refusal from a local filesystem or socket error."""
 
 
 def _read(host, path, query, expected):
     connection = _PublicConnection(host, 443, timeout=5)
     try:
         connection.request("GET", path + ("?" + urlencode(query) if query else ""),
-                           headers={"Accept": "application/json", "Connection": "close"})
+                           headers={"Accept": "application/json", "Connection": "close", "User-Agent": "Eva"})
         response = connection.getresponse()
         if response.status in (401, 403):
-            raise PermissionError
+            raise _PublicResponseDenied(response.status)
         media = (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
         if (response.status != 200 or not (media == "application/json" or media.endswith("+json"))
                 or response.getheader("Content-Encoding") not in (None, "identity")):
@@ -107,6 +131,8 @@ def _read(host, path, query, expected):
                 or data.get("ok", True) is not True or data.get("success", True) is not True
                 or str(data.get("status", "")).lower() in {"error", "failed", "failure", "unauthorized"}):
             raise ValueError
+        _discard_link_metadata(data, expected)
+        _check_response_fields(data)
         selected = {k: data[k] for k in expected if k in data}
         if len(json.dumps(selected, allow_nan=False)) > 24000:
             raise ValueError
@@ -264,7 +290,11 @@ def public_service(hub, sid, operation, params):
                     return failure
         return {"ok": True, "service_id": sid, "status": "verified", "http_status": 200,
                 "data": data, "public_query_keys": query_keys, "expect_keys": expected}
-    except PermissionError:
+    except _PublicResponseDenied as exc:
+        # A refusal can also mean a rate limit or a policy restriction.
+        if exc.args[0] == 403:
+            return {**failure, "status": "public_request_refused",
+                    "message_nl": "De dienst weigert de openbare aanvraag. Controleer de voorwaarden of aanvraaglimiet."}
         return {**failure, "status": "needs_credentials",
                 "message_nl": "Toegang geweigerd. Gebruik bij vereiste toegang het beveiligde koppelvak."}
     except (OSError, ValueError, TypeError, KeyError, RecursionError, http.client.HTTPException):

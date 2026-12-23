@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #367 herhaalde synthetische fout gekoppeld aan één bronversie en op twee images opnieuw uitgevoerd. Autonoom praktijkherstel blijft open. Hierna #364 een gedocumenteerde openbare API aanroepen en de uitkomst via Git controleren.
+Volgende stap: 23 december · #364 openbare API op beide rollen hersteld. Bestandsnaam, grootte en versie onafhankelijk met Git gecontroleerd. Intrekking blokkeert nieuw contact. Hierna #100 de unieke herstelproeven uit #175 en #317 beoordelen en ontbrekend bewijs voor koppeling en journaal leveren.
 
 ## Voortgang
 

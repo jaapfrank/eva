@@ -48,7 +48,9 @@ def test_host_get_uses_bound_fields_and_exact_query_without_any_registry_write(l
     state = hub.services_file.read_bytes(), hub.services_file.stat().st_mtime_ns
     assert reader(hub).read(ID, QUERY, binding) == {"price": "12.5"}
     assert wire.request.call_args.args == ("GET", "/v1/current?symbol=EUR")
-    assert set(wire.request.call_args.kwargs["headers"]) == {"Accept", "Connection"}
+    assert wire.request.call_args.kwargs["headers"] == {
+        "Accept": "application/json", "Connection": "close", "User-Agent": "Eva",
+    }
     response.read.return_value = b'{"price":0}'
     assert watch.read(ID, QUERY, binding) == {"price": 0}
     assert (hub.services_file.read_bytes(), hub.services_file.stat().st_mtime_ns) == state

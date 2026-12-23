@@ -52,7 +52,9 @@ def test_explicit_repair_requires_fresh_proof_and_reuses_only_field_name(local):
     assert result["service_id"] == ID and result["data"] == {"price": "125.875"}
     assert wire.request.call_count == 3
     assert wire.request.call_args.args == ("GET", "/v1/current?symbol=EUR")
-    assert set(wire.request.call_args.kwargs["headers"]) == {"Accept", "Connection"}
+    assert wire.request.call_args.kwargs["headers"] == {
+        "Accept": "application/json", "Connection": "close", "User-Agent": "Eva",
+    }
     saved = hub.services_file.read_text()
     assert "quote" in saved
     assert all(value not in saved for value in ("EUR", "125.875", "not-for-storage"))
