@@ -13,20 +13,13 @@ from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.bootstrap import calm_escalation_runtime, eva_heartbeat_runtime
 
 
-@pytest.mark.parametrize("response,expected", [
-    ("telegram:55003:12", "delivered"),
-    ("telegram:55004:12", "uncertain"),
-    (None, "uncertain"),
-    ("timeout", "uncertain"),
-    ("revoked", "suppressed"),
-])
-def test_timer_admission_recovery_and_exact_private_receipt(
-    postgres_engine, tmp_path, monkeypatch, response, expected,
-):
-    now = datetime(2026, 8, 24, 11, tzinfo=timezone.utc)
+def timer_case(postgres_engine, tmp_path, monkeypatch, response, now, tenant, installation):
     root = tmp_path / "runtime"
     settings = root / "work" / "model-providers"
+    monkeypatch.delenv("EVA_SCENE_CONFIRMATION_FILE", raising=False)
+    monkeypatch.delenv("EVA_FAMILY_LIFE_FILE", raising=False)
     monkeypatch.setenv("EVA_DATA_DIR", str(root))
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(settings))
     monkeypatch.setenv("EVA_TIMEZONE", "Europe/Amsterdam")
     monkeypatch.setattr(eva_heartbeat_runtime, "_load_agentmail_reader_and_owner", lambda: (None, None))
     monkeypatch.setattr(eva_heartbeat_runtime, "_build_calendar_reader", lambda *_: None)
@@ -37,7 +30,6 @@ def test_timer_admission_recovery_and_exact_private_receipt(
     family.update_member_or_invite(action="upsert_member", target="test-341", role="gezin",
         display_name="Test", telegram_user_id=55003)
     pid = next(m["principal_id"] for m in family.status()["members"] if m["telegram_user_id"] == 55003)
-    tenant, installation = str(uuid4()), str(uuid4())
     sent = []
 
     def send(chat_id, text, **kwargs):
@@ -64,6 +56,22 @@ def test_timer_admission_recovery_and_exact_private_receipt(
         return initial.tool_handler.execute(turn, ConversationActionCall(
             str(uuid4()), "cronjob_manage", {"action": "add", "name": "Thee", **args})).output
 
+    return initial, plan, boot, family, pid, sent
+
+
+@pytest.mark.parametrize("response,expected", [
+    ("telegram:55003:12", "delivered"),
+    ("telegram:55004:12", "uncertain"),
+    (None, "uncertain"),
+    ("timeout", "uncertain"),
+    ("revoked", "suppressed"),
+])
+def test_timer_admission_recovery_and_exact_private_receipt(
+    postgres_engine, tmp_path, monkeypatch, response, expected,
+):
+    now = datetime(2026, 8, 24, 11, tzinfo=timezone.utc)
+    initial, plan, boot, family, pid, sent = timer_case(
+        postgres_engine, tmp_path, monkeypatch, response, now, str(uuid4()), str(uuid4()))
     denied = plan(execution_mode="agent", prompt="Doe werk", fire_at=now.isoformat())
     assert denied["action_admitted"] is False and "schedule_digital_work" in str(denied["instruction"])
     quiet = plan(fire_at="2026-08-24T23:15:00", timezone_name="Europe/Amsterdam")
