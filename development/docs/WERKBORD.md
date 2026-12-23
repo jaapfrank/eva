@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #67 is geïnstalleerd en getoetst op gewone beweging en onbekend verbruik. Werkelijke bezorging en nut blijven open. Toets nu bij #339 de gekozen toon na opslaan en herladen.
+Volgende stap: 23 december · #339 beschermt privévoorkeuren bij de gastschakelaar. De geïnstalleerde overdracht is gecontroleerd. Beoordeel daarna #344 op zichtbare status, ontbrekende metingen en privégegevens.
 
 ## Voortgang
 
