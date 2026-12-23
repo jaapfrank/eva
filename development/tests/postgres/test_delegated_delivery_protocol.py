@@ -244,3 +244,28 @@ def test_worker_claims_success_only_on_matching_receipt(delegated_engine, monkey
         "delivery_ambiguous" if conflict == "expired" else "delivery_acknowledged")
     assert worker.run_once() == "idle"
     assert len(sent) == 1
+
+
+def test_rejected_page_cannot_permanently_hide_later_results(delegated_engine):
+    store, first, destination, _, _, _ = setup(delegated_engine, 'private-queue-pages')
+    blocked = True
+
+    class SelectiveAuthority:
+        def validate(self, route, *, now):
+            if blocked and route.telegram_message_id == 1:
+                raise ValueError('unavailable destination')
+
+    delivery = PostgresDelegatedWorkDeliveryStore(store, destination_authority=SelectiveAuthority())
+    for i in range(33):
+        spec = first.model_copy(update={'work_id': f'{first.work_id}:{i:02}'})
+        admit(store, spec, destination if i < 32 else replace(destination, origin_message_id='telegram:42:2'))
+        succeed(store, spec)
+    now = NOW + timedelta(seconds=4)
+    for _ in range(2):
+        assert delivery.claim_next(now=now) is None
+    claim = delivery.claim_next(now=now)
+    assert claim is not None and claim.work_id == spec.work_id
+    assert delivery.acknowledge(claim, 'telegram:42:3', now=now) == 'acknowledged'
+    blocked = False
+    recovered = delivery.claim_next(now=now)
+    assert recovered is not None and recovered.work_id == first.work_id + ':00'

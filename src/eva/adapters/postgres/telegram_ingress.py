@@ -6,12 +6,15 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 from uuid import NAMESPACE_URL, uuid5
 
+import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict,
     PostgresOperationalTimeline,
     TimelineEvent,
+    TimelineNotFound,
+    operational_checkpoints,
     TimelineScope,
 )
 from eva.application.telegram_ingress import (
@@ -37,15 +40,12 @@ class PostgresTelegramIngressStore:
             raise ValueError("Telegram ingress store scope is required")
         if not 10 <= delivery_lease_seconds <= 120:
             raise ValueError("Telegram delivery lease is outside 10..120 seconds")
-        self._timeline = PostgresOperationalTimeline(
-            engine,
-            TimelineScope(
-                tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-                installation_id=uuid5(
-                    NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"
-                ),
-            ),
+        self._engine = engine
+        self._scope = TimelineScope(
+            tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
+            installation_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"),
         )
+        self._timeline = PostgresOperationalTimeline(engine, self._scope)
         self._delivery_lease_seconds = delivery_lease_seconds
 
     @staticmethod
@@ -81,23 +81,47 @@ class PostgresTelegramIngressStore:
                if principal_id is not None and message.reply_context is not None else {}),
         }
 
+    def hold_offset(self, update_id: int, *, now: datetime) -> None:
+        """Remember a skipped position only, never its content or authority."""
+        thread = f"telegram-offset:{update_id}"
+        if self._timeline.existing_threads((thread,)):
+            return
+        try:
+            self._timeline.create_thread(
+                thread_id=thread, checkpoint_id=thread + ":seen", occurred_at=now,
+                data={"update_id": update_id}, event_type="TELEGRAM_OFFSET_OBSERVED",
+                phase="offset_observed", status="completed",
+            )
+        except CheckpointConflict:
+            if not self._timeline.existing_threads((thread,)):
+                raise
+
     def next_offset(self) -> int:
-        states = self._timeline.list_checkpoints(
-            thread_prefix="telegram-inbound:", limit=256
-        )
-        if not states:
-            return 0
-        decoded = tuple(
-            (int(state.thread_id.rsplit(":", 1)[1]), state) for state in states
-        )
-        unfinished = [
-            update_id
-            for update_id, state in decoded
-            if state.status not in {"completed", "needs_help"}
-        ]
-        if unfinished:
-            return min(unfinished)
-        return max(update_id for update_id, _state in decoded) + 1
+        # Never acknowledge a gap across a crash. Each observed position is
+        # superseded by its own durable ingress, even if later chats finish first.
+        c = operational_checkpoints.c
+        position = sa.cast(sa.func.split_part(c.thread_id, ":", 2), sa.BigInteger)
+        observed = sa.select(
+            position.label("position"),
+            sa.func.bool_or(sa.and_(c.thread_id.startswith("telegram-inbound:"),
+                                    c.status.in_(("completed", "needs_help")))).label("finished"),
+        ).where(
+            c.tenant_id == self._scope.tenant_id, c.installation_id == self._scope.installation_id,
+            sa.or_(c.thread_id.startswith("telegram-inbound:"), c.thread_id.startswith("telegram-offset:")),
+        ).group_by(position).subquery()
+        with self._engine.connect() as connection:
+            self._timeline.apply_scope(connection)
+            return int(connection.scalar(sa.select(sa.func.coalesce(
+                sa.func.min(observed.c.position).filter(~observed.c.finished),
+                sa.func.max(observed.c.position) + 1, 0,
+            ))))
+
+    def update_finished(self, message: TelegramInboundMessage) -> bool:
+        try:
+            state = self._timeline.load(self._thread_id(message.update_id))
+        except TimelineNotFound:
+            return False
+        return state.status in {"completed", "needs_help"}
 
     def callback_handled(self, message: TelegramInboundMessage) -> bool:
         # Never dispatch a button for an already recorded provider update.
@@ -118,7 +142,20 @@ class PostgresTelegramIngressStore:
         last = events[-1]
         if last.event_type == "TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION":
             return True
-        if last.event_type != "TELEGRAM_DELIVERY_RATE_LIMITED":
+        if last.event_type in {"TELEGRAM_COMMAND_CLAIMED", "TELEGRAM_DELIVERY_CLAIMED"}:
+            # There may already have been an effect. Never send the outcome
+            # to a different person, or turn the missing proof into a rejection.
+            self._timeline.transition(
+                thread_id=last.thread_id, expected_revision=last.sequence,
+                checkpoint_id=f"{last.thread_id}:uncertain:{last.sequence}",
+                operation_id=last.operation_id, occurred_at=datetime.now(UTC).replace(microsecond=0),
+                data={"reason": "recipient_changed"},
+                event_type="TELEGRAM_EFFECT_UNCERTAIN", phase="effect_uncertain", status="needs_help",
+                retry_count=3, last_error_fingerprint=hashlib.sha256(b"recipient_changed").hexdigest(),
+            )
+            return True
+        if last.event_type not in {"TELEGRAM_DELIVERY_RATE_LIMITED", "TELEGRAM_REPLY_PREPARED",
+                                    "TELEGRAM_INGRESS_ADMITTED"}:
             return False
         self._timeline.transition(
             thread_id=last.thread_id, expected_revision=last.sequence,
@@ -207,7 +244,25 @@ class PostgresTelegramIngressStore:
             state.phase,
             state.revision,
             self._prepared_reply(thread_id),
+            command_deadline=state.deadline if state.phase == "command_claimed" else None,
         )
+
+    def claim_command(self, job: TelegramIngressJob, *, now: datetime) -> TelegramIngressJob:
+        """Fence a local directory mutation before it can change external state."""
+        if job.reply is not None or job.message.chat_id != str(job.message.sender_id):
+            raise ValueError("Telegram command requires an unanswered private update")
+        thread = self._thread_id(job.message.update_id)
+        state = self._timeline.transition(
+            thread_id=thread, expected_revision=job.revision,
+            checkpoint_id=thread + ":command-claimed",
+            operation_id=f"telegram-update:{job.message.update_id}",
+            occurred_at=now, deadline=now + timedelta(seconds=120),
+            data={"update_id": job.message.update_id},
+            event_type="TELEGRAM_COMMAND_CLAIMED", phase="command_claimed",
+            status="waiting_for_proof",
+        )
+        return TelegramIngressJob(job.message, job.principal_id, state.phase, state.revision,
+                                  command_deadline=state.deadline)
 
     def reject_admitted(
         self,
@@ -216,7 +271,7 @@ class PostgresTelegramIngressStore:
         reason: str,
         now: datetime,
     ) -> str:
-        """Complete an admitted update that lost group consent before core work."""
+        """Retire a group update before any possible provider effect."""
 
         if reason != "group_consent_required":
             raise ValueError("Telegram admitted rejection reason is invalid")
@@ -240,8 +295,9 @@ class PostgresTelegramIngressStore:
             raise RuntimeError("Telegram admitted update is already completed")
         if current.status == "needs_help" or current.revision != job.revision:
             raise RuntimeError("Telegram admitted rejection revision differs")
-        if self._prepared_reply(thread_id) is not None:
-            raise RuntimeError("Telegram admitted update already has a reply")
+        if (not job.message.chat_id.startswith("-") or current.phase == "delivery_claimed"
+                or (current.phase != "reply_prepared" and self._prepared_reply(thread_id) is not None)):
+            raise RuntimeError("Telegram update cannot be rejected before delivery")
         try:
             self._timeline.transition(
                 thread_id=thread_id,
@@ -297,6 +353,8 @@ class PostgresTelegramIngressStore:
                 "message_id": reply.message_id,
                 "principal_id": job.principal_id,
                 "reply_text": reply.text,
+                **({"group_consent_operation": reply.group_consent_operation}
+                   if reply.group_consent_operation is not None else {}),
                 "reply_text_sha256": reply.text_sha256,
                 "update_id": job.message.update_id,
             },
@@ -466,7 +524,8 @@ class PostgresTelegramIngressStore:
                 data.get("reply_text_sha256"),
             )
             if all(isinstance(value, str) for value in values):
-                return TelegramCoreReply(*values)  # type: ignore[arg-type]
+                grant = data.get("group_consent_operation")
+                return TelegramCoreReply(*values, group_consent_operation=grant if isinstance(grant, str) else None)  # type: ignore[arg-type]
             break
         return None
 

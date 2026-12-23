@@ -169,7 +169,8 @@ class PostgresDelegatedWorkDeliveryStore:
         self._documents = PrivateCompletionSources(work_store, document_source)
         self._destination_authority = destination_authority
         self._clock = clock or (lambda: datetime.now(UTC).replace(microsecond=0))
-        self._metrics_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._summary_after: tuple[datetime, str] | None = None
         self._artifact_absent: set[str] = set()
         self._rejection_counts: dict[str, int] = {}
 
@@ -188,7 +189,7 @@ class PostgresDelegatedWorkDeliveryStore:
 
     def rejection_counts(self) -> dict[str, int]:
         """Bounded operational metrics keyed by '<stage>:<error_code>' with zero private data."""
-        with self._metrics_lock:
+        with self._state_lock:
             return dict(self._rejection_counts)
 
     def _record_rejection(self, stage: str, work_id: str, error: BaseException) -> str:
@@ -197,7 +198,7 @@ class PostgresDelegatedWorkDeliveryStore:
         # the fixed stage, bounded error code and exception type.
         code = self._classify_rejection_error(error)
         metric_key = f"{stage}:{code}"
-        with self._metrics_lock:
+        with self._state_lock:
             if metric_key in self._rejection_counts or len(self._rejection_counts) < 64:
                 self._rejection_counts[metric_key] = self._rejection_counts.get(metric_key, 0) + 1
         _LOGGER.warning(
@@ -531,7 +532,7 @@ class PostgresDelegatedWorkDeliveryStore:
             now=now, lease_seconds=lease_seconds, reauthorize=reauthorize,
         )
 
-    def _select_summary_candidate(self, connection, rejected: set[str], *, now: datetime):
+    def _select_summary_candidate(self, connection, after: tuple[datetime, str] | None, *, now: datetime):
         cutoff = failure_notice_cutoff(connection, self._work, now)
         destinations = _destination_candidates(self._work.scope, now)
         successor = delegated_work_runs.alias("superseding_work")
@@ -551,7 +552,7 @@ class PostgresDelegatedWorkDeliveryStore:
             delegated_work_runs.c.tenant_id == self._work.scope.tenant_id,
             delegated_work_runs.c.installation_id == self._work.scope.installation_id,
             delegated_work_runs.c.work_id.in_(sa.select(destinations.c.work_id)),
-            delegated_work_runs.c.work_id.not_in(rejected),
+            sa.true() if after is None else sa.tuple_(delegated_work_runs.c.created_at, delegated_work_runs.c.work_id) > after,
             ~sa.exists(sa.select(1).where(
                 successor.c.tenant_id == delegated_work_runs.c.tenant_id,
                 successor.c.installation_id == delegated_work_runs.c.installation_id,
@@ -591,7 +592,7 @@ class PostgresDelegatedWorkDeliveryStore:
             state.c.tenant_id == artifact.c.tenant_id, state.c.installation_id == artifact.c.installation_id,
             state.c.thread_id == artifact.c.thread_id,
         ))
-        with self._metrics_lock:
+        with self._state_lock:
             absent_snapshot = frozenset(self._artifact_absent)
         with self._work.delivery_transaction() as connection:
             return connection.execute(sa.select(runs).select_from(join).where(
@@ -621,38 +622,40 @@ class PostgresDelegatedWorkDeliveryStore:
                 raise ValueError('saved document request requires one work identity')
             return self._claim_artifact_next(now=now, lease_seconds=lease_seconds,
                                              requested_work_id=saved_document_work_id)
-        rejected: set[str] = set()
+        # A scan hint only. PostgreSQL still locks and reauthorizes each send.
+        # Resume after a full rejected page, then revisit old routes on wrap.
+        with self._state_lock:
+            after, self._summary_after = self._summary_after, None
         for _ in range(16):
             work_id = None
-            summary_exhausted = False
             try:
                 with self._work.delivery_transaction() as connection:
-                    row = self._select_summary_candidate(connection, rejected, now=now)
+                    row = self._select_summary_candidate(connection, after, now=now)
                     if row is None:
-                        summary_exhausted = True
-                    else:
-                        work_id = row['work_id']
-                        owner, binding = row['owner_principal_id'], row['principal_binding_id']
-                        def reauthorize(conn, wid=work_id, own=owner, bnd=binding):
-                            return self._authorize_work_in_transaction(
-                                conn, wid, owner=own, binding=bnd, now=now
-                            )
-                        claim = self._claim_candidate_in_transaction(
-                            connection, owner=owner, binding=binding,
-                            now=now, lease_seconds=lease_seconds,
-                            reauthorize=reauthorize, require_authorized=True,
+                        break
+                    work_id = row['work_id']
+                    after = (row['created_at'], work_id)
+                    owner, binding = row['owner_principal_id'], row['principal_binding_id']
+
+                    def reauthorize(conn, wid=work_id, own=owner, bnd=binding):
+                        return self._authorize_work_in_transaction(
+                            conn, wid, owner=own, binding=bnd, now=now
                         )
-                        if claim is not None:
-                            return claim
-                        rejected.add(work_id)
-                if summary_exhausted:
-                    return self._claim_document_next(now=now, lease_seconds=lease_seconds)
+                    claim = self._claim_candidate_in_transaction(
+                        connection, owner=owner, binding=binding,
+                        now=now, lease_seconds=lease_seconds,
+                        reauthorize=reauthorize, require_authorized=True,
+                    )
+                    if claim is not None:
+                        return claim
             except (ValueError, RuntimeError, OSError) as error:
                 if work_id is None:
                     raise
                 self._record_rejection("summary_claim", work_id, error)
-                rejected.add(work_id)
-        return None
+        else:
+            with self._state_lock:
+                self._summary_after = after
+        return self._claim_document_next(now=now, lease_seconds=lease_seconds)
 
     def _claim_artifact_next(self, *, now, lease_seconds, requested_work_id):
         """Supplement an acknowledged summary without reopening its receipt."""
@@ -669,7 +672,7 @@ class PostgresDelegatedWorkDeliveryStore:
                 from eva.adapters.postgres.saved_work_artifacts import saved_work_artifacts
                 saved = saved_work_artifacts(self._work, work)
                 if saved is None:
-                    with self._metrics_lock:
+                    with self._state_lock:
                         if len(self._artifact_absent) < 512:
                             self._artifact_absent.add(work_id)
                     continue

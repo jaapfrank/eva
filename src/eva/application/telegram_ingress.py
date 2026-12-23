@@ -45,6 +45,10 @@ _LINK_CONFIRM = re.compile(r"^/link\s+(EVA-[A-Z2-9]{12})$")
 _DRAFT_CHUNK_CHARACTERS = 256
 _DRAFT_MINIMUM_INTERVAL_SECONDS = 1.0
 TELEGRAM_MAXIMUM_TEXT_CHARACTERS = 4096
+_DIRECTORY_MUTATIONS = frozenset({
+    "/uitnodigen", "/intrekken", "/heractiveren", "/rol", "/woonplaats", "/eva",
+    "/koppel", "/negeer", "/kamer", "/huisveld", "/kluis", "/wachtwoord",
+})
 STOP_COMMANDS = frozenset({"/stop", "stop deze opdracht", "stop deze opdracht."})
 
 
@@ -56,6 +60,10 @@ class TelegramProviderRateLimited(RuntimeError):
             raise ValueError("Telegram retry-after value is invalid")
         self.retry_after_seconds = retry_after_seconds
         super().__init__("Telegram provider rate limit reached")
+
+
+class _ReplyDeferred(TelegramProviderRateLimited):
+    """The saved reply must wait, but incoming updates can still be polled."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +242,7 @@ class TelegramCoreReply:
     # In-memory continuation only. Never serialize a callback into a prepared reply.
     on_delivered: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
     vault_request_id: str | None = field(default=None, repr=False, compare=False)
+    group_consent_operation: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,6 +252,7 @@ class TelegramIngressJob:
     phase: str
     revision: int
     reply: TelegramCoreReply | None = None
+    command_deadline: datetime | None = None
 
 
 class TelegramProviderPort(Protocol):
@@ -403,6 +413,11 @@ class TelegramIngressWorker:
                         break
             try:
                 return future.result()
+            except _ReplyDeferred as error:
+                # The durable deadline gates this send across restarts. Poll
+                # for other recipients and STOP without spinning on the offset.
+                shutdown.wait(min(3, error.retry_after_seconds))
+                return "rate_limited"
             except TelegramProviderRateLimited as error:
                 # The outer loop reloads bindings and the durable offset. Never
                 # replay a send here or acknowledge an unread update.
@@ -455,7 +470,18 @@ class TelegramIngressWorker:
         updates = self._provider.poll(offset=self._store.next_offset())
         if not updates:
             return "idle"
+        deferred: dict[str, int] = {}
+        finished = getattr(self._store, "update_finished", None)
         for message in sorted(updates, key=lambda item: item.update_id):
+            if callable(finished) and finished(message) is True:
+                continue
+            if (message.chat_id in deferred and message.callback_query_id is None
+                    and (message.text or "").strip().lower() not in STOP_COMMANDS):
+                hold = getattr(self._store, "hold_offset", None)
+                if not callable(hold):
+                    break
+                hold(message.update_id, now=self._now())
+                continue
             if message.callback_query_id is not None:
                 # A pending earlier update can hold the poll offset back.
                 seen = getattr(self._store, "callback_handled", None)
@@ -578,44 +604,42 @@ class TelegramIngressWorker:
                     self._store.reject(message, reason="sender_or_chat_not_authorized")
                     continue
                 principal_id = f"pairing:{message.sender_id}"
+                audience = MemoryAudience.private_person(principal_id=principal_id)
                 reply = self._local_reply(message, text)
             else:
                 audience = MemoryAudience.private_person(principal_id=principal_id)
-                match = _LINK_CONFIRM.fullmatch(command)
-                reply = (
-                    None
-                    if self._pairing is None or match is None
-                    else self._local_reply(
-                        message,
-                        self._pairing.confirm(
-                            code=match.group(1),
-                            sender_id=message.sender_id,
-                            chat_id=message.chat_id,
-                            now=self._now(),
-                        ),
-                    )
-                )
-                if (
-                    reply is None
-                    and self._person_directory is not None
-                    and raw_message.text is not None
-                    and raw_message.text.strip().startswith("/")
-                ):
-                    cmd_out = self._person_directory.handle_command(
-                        raw_message, now=self._now()
-                    )
-                    if cmd_out is not None:
-                        cmd_text, updated_bindings = cmd_out
-                        if updated_bindings is not None:
-                            self._bindings = updated_bindings
-                        reply = self._local_reply(message, cmd_text)
+                reply = None
             job = self._store.admit(message, principal_id=principal_id)
             if job is None:
                 continue
             outgoing_text: str | None = None
             on_delivered = None
             if job.reply is None:
+                if job.phase == "command_claimed":
+                    if job.command_deadline is not None and job.command_deadline > self._now():
+                        deferred[message.chat_id] = 3
+                        continue
+                    reply = self._local_reply(
+                        message, "Ik kan niet controleren of de wijziging is gelukt. "
+                        "Ik voer de opdracht niet opnieuw uit. Controleer de huidige instelling.",
+                    )
+                elif (reply is None and self._person_directory is not None
+                      and message.chat_id == str(message.sender_id) and command
+                      and command.split(maxsplit=1)[0].split("@", 1)[0].lower() in _DIRECTORY_MUTATIONS):
+                    claim_command = getattr(self._store, "claim_command", None)
+                    if callable(claim_command):
+                        job = claim_command(job, now=self._now())
                 try:
+                    if message.chat_id.startswith("-"):
+                        consent_ref = self._group_reference(message, principal_id)
+                        if consent_ref is None:
+                            self._store.reject_admitted(job, reason="group_consent_required", now=self._now())
+                            continue
+                        audience = MemoryAudience.telegram_group(
+                            principal_id=principal_id, group_chat_id=message.chat_id, consent_ref=consent_ref,
+                        )
+                    if reply is None and audience.kind == "private_person":
+                        reply = self._private_command_reply(raw_message, message, command)
                     if message.print_photo is not None:
                         # Keep OCR out of commands, tools and memory until the person replies.
                         read = getattr(self._provider, "read_print", None)
@@ -623,28 +647,6 @@ class TelegramIngressWorker:
                                                   "Plak de tekst van de foto hier, dan kijk ik mee.")
                     elif confirmation is not None:
                         reply = self._pocket_confirmation_reply(confirmation, principal_id)
-                    if reply is None and message.chat_id.startswith("-"):
-                        consent_ref = (
-                            None
-                            if self._group_consent is None
-                            else self._group_consent.active_reference(
-                                principal_id=principal_id,
-                                group_chat_id=message.chat_id,
-                                now=self._now(),
-                            )
-                        )
-                        if consent_ref is None:
-                            self._store.reject_admitted(
-                                job,
-                                reason="group_consent_required",
-                                now=self._now(),
-                            )
-                            continue
-                        audience = MemoryAudience.telegram_group(
-                            principal_id=principal_id,
-                            group_chat_id=message.chat_id,
-                            consent_ref=consent_ref,
-                        )
                     if reply is None and message.unresolved_stop_target:
                         reply = self._local_reply(message,
                             "Welke opdracht wil je stoppen? Ik kan dit bericht niet aan één taak koppelen.")
@@ -682,6 +684,11 @@ class TelegramIngressWorker:
                         )
                     )
                 except Exception as error:
+                    if job.phase == "command_claimed":
+                        # Preserve the durable fence, including when a local
+                        # command raised after applying its change.
+                        deferred[message.chat_id] = 3
+                        continue
                     self._store.fail_processing(job, error, now=self._now())
                     return "processing_failed"
                 outgoing_text = reply.text
@@ -719,8 +726,21 @@ class TelegramIngressWorker:
                         hashlib.sha256(stored_text.encode("utf-8")).hexdigest(),
                     )
                 )
+                if audience.kind == "telegram_group" and audience.consent_ref is not None:
+                    stored_reply = replace(stored_reply, group_consent_operation=audience.consent_ref.operation_id)
                 job = self._store.prepare_reply(job, stored_reply, now=self._now())
-            claimed = self._store.claim_delivery(job, now=self._now())
+            # Recheck after slow work and after restart. A new grant cannot
+            # authorize an old reply. Never relabel a possibly sent message.
+            if message.chat_id.startswith("-") and job.phase != "delivery_claimed":
+                live = self._group_reference(message, principal_id)
+                if live is None or job.reply is None or live.operation_id != job.reply.group_consent_operation:
+                    self._store.reject_admitted(job, reason="group_consent_required", now=self._now())
+                    continue
+            try:
+                claimed = self._store.claim_delivery(job, now=self._now())
+            except TelegramProviderRateLimited as error:
+                deferred[message.chat_id] = error.retry_after_seconds
+                continue
             if claimed is None:
                 continue
             deliver_text = (
@@ -744,7 +764,8 @@ class TelegramIngressWorker:
                         and on_delivered is None and claimed.reply is not None
                         and claimed.reply.text == deliver_text):
                     defer(claimed, error, now=self._now())
-                    raise
+                    deferred[message.chat_id] = error.retry_after_seconds
+                    continue
                 self._store.mark_delivery_ambiguous(claimed, error, now=self._now())
                 return "delivery_ambiguous"
             self._store.acknowledge_delivery(
@@ -763,7 +784,36 @@ class TelegramIngressWorker:
                     pass
             with self._active_lock:
                 self._observed_stops.discard(message.update_id)
+        if deferred:
+            raise _ReplyDeferred(min(deferred.values()))
         return "processed"
+
+    def _private_command_reply(
+        self, raw: TelegramInboundMessage, message: TelegramInboundMessage, command: str,
+    ) -> TelegramCoreReply | None:
+        # A previous update can hold the poll offset back. Execute commands
+        # only after admission, never when replaying a prepared reply.
+        match = _LINK_CONFIRM.fullmatch(command)
+        if self._pairing is not None and match is not None:
+            return self._local_reply(message, self._pairing.confirm(
+                code=match.group(1), sender_id=message.sender_id,
+                chat_id=message.chat_id, now=self._now(),
+            ))
+        if self._person_directory is not None and (raw.text or "").strip().startswith("/"):
+            result = self._person_directory.handle_command(raw, now=self._now())
+            if result is not None:
+                text, bindings = result
+                if bindings is not None:
+                    self._bindings = bindings
+                return self._local_reply(message, text)
+        return None
+
+    def _group_reference(self, message: TelegramInboundMessage, principal_id: str):
+        if self._group_consent is None:
+            return None
+        return self._group_consent.active_reference(
+            principal_id=principal_id, group_chat_id=message.chat_id, now=self._now(),
+        )
 
     def _pocket_confirmation_reply(
         self, message: TelegramInboundMessage, principal_id: str,
