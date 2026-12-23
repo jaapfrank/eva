@@ -353,8 +353,11 @@ def interrupted_program_notice(receipts):
             continue
         result = receipt.output.get("program_result", {})
         if (result.get("state") == "execution_failed" and result.get("subcalls") == 0
-                and result.get("error", {}).get("code") == "unusable_local_report"
+                and result.get("error", {}).get("code") in {"unusable_local_report", "tool_not_admitted"}
                 and not completed_tool_evidence(receipts)):
+            if result["error"]["code"] == "tool_not_admitted":
+                return ("De gekozen route stopte vóór de eerste aanroep van een dienst. "
+                        "Ik heb nog geen gecontroleerd eindresultaat voor je.")
             return ("Mijn lokale hulpmiddel viel uit vóór het een dienst aanriep. "
                     "Ik heb nog geen gecontroleerd eindresultaat voor je.")
         break

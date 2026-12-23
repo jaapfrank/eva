@@ -82,8 +82,8 @@ def test_program_routes_opaque_catalog_and_result_ids_through_normal_authorizati
     f = fixture
     plan = call(f"print(eva_tools.call({tool!r}, query='café', options={{'count':2}})['value'])")
     adapter = f.build()
-    with pytest.raises(ConversationConflict, match="unadmitted subcall"):
-        adapter.execute(f.source, plan, step_index=1)
+    refused = adapter.execute(f.source, plan, step_index=1)
+    assert refused.output["program_result"]["error"]["code"] == "tool_not_admitted"
     assert not f.actions.effects
 
     # Only the ordinary connector route can service the alias. No dynamic
@@ -184,7 +184,8 @@ def test_bad_frame_never_frees_a_program_after_a_dispatched_write(fixture, pendi
 
 @pytest.mark.usefixtures("controlled_persistence")
 @pytest.mark.parametrize("recover", [True, False])
-def test_worker_switches_to_a_direct_tool_in_the_original_run(tmp_path, monkeypatch, recover):
+@pytest.mark.parametrize("wrong_route", [True, False])
+def test_worker_switches_to_a_direct_tool_in_the_original_run(tmp_path, monkeypatch, recover, wrong_route):
     import asyncio
 
     import eva.bootstrap.delegated_digital_runner as runner_module
@@ -204,7 +205,8 @@ def test_worker_switches_to_a_direct_tool_in_the_original_run(tmp_path, monkeypa
         report["result"].update(stdout="invalid", stderr="private diagnostic")
         return report
 
-    monkeypatch.setattr(local, "execute", invalid)
+    if not wrong_route:
+        monkeypatch.setattr(local, "execute", invalid)
     timeline = Timeline()
     monkeypatch.setattr(runner_module, "ToolProgramActions", lambda *a, **kw:
                         ToolProgramActions(*a, **kw, client=local, timeline=timeline))
@@ -216,7 +218,7 @@ def test_worker_switches_to_a_direct_tool_in_the_original_run(tmp_path, monkeypa
             self.turns += 1
             step = None
             if self.turns == 1:
-                step = call("print('local')")
+                step = call("eva_tools.call('direct_only')" if wrong_route else "print('local')")
             if self.turns == 2:
                 proof = kwargs["completed_action"].output["program_result"]
                 assert proof["state"] == "execution_failed" and not proof["subcalls"]
@@ -287,9 +289,27 @@ def test_uncertain_effect_is_not_bypassed_after_resume(fixture):
 
 def test_unknown_action_does_not_dispatch(fixture):
     f=fixture
-    with pytest.raises(ConversationConflict,match="unadmitted"):
-        f.build().execute(f.source,call("eva_tools.call('install_whatever')"))
-    assert not f.actions.effects
+    adapter = f.build()
+    names = (NAME, "direct_only", "first_service")
+    guidance, = adapter.conversation_instructions(f.source, names)
+    assert "first_service" in guidance and "direct_only" not in guidance and "second_service" not in guidance
+    assert not adapter.conversation_instructions(f.source, names[1:])
+    plan = call("eva_tools.call('install_whatever')")
+    receipt = adapter.execute(f.source, plan)
+    assert receipt.output["program_result"]["subcalls"] == 0
+    assert receipt.output["program_result"]["error"]["code"] == "tool_not_admitted"
+    f.actions.receipts.append(receipt)
+    assert not adapter.available_action_names(f.source)
+    assert f.build().execute(f.source, plan) == receipt
+    assert not f.actions.effects and f.client.rounds == 1
+
+def test_invalid_tool_after_write_does_not_release_retry(fixture):
+    f = fixture
+    plan = call(PROGRAM.replace("second_service", "unknown"))
+    for _ in range(2):
+        with pytest.raises(ConversationConflict, match="unadmitted"):
+            f.build().execute(f.source, plan)
+    assert len(f.actions.effects) == 1
 
 def test_program_stdout_does_not_prove_service_completion(fixture):
     from eva.adapters.connectors.delegated_completion import completed_tool_evidence

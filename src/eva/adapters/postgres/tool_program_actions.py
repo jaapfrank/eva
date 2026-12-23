@@ -31,7 +31,7 @@ def program_descriptors():
         "Gebruik eva_tools.call(toolnaam, **argumenten). input_data bevat input_json. "
         "Gebruik voor een gevonden tool_id of opgeslagen lezer eva_tools.call('use_connector_tool', "
         "tool_id=tool_id, arguments_json=json.dumps(argumenten)) met import json. "
-        "Dezelfde aangeboden tools, actuele bevoegdheden en stopregels gelden per subcall. "
+        "Gebruik binnen het programma uitsluitend toegelaten connectoracties. "
         "Inspecteer benodigde schema's eerst via de gewone ontdektools. "
         "Tussenresultaten blijven buiten de modelcontext; print alleen je relevante einduitkomst. "
         "remaining.program_external_calls houdt rekening met de laatste lokale ronde. Kies bij te weinig ruimte een directe tool. "
@@ -96,9 +96,16 @@ class ToolProgramActions:
             return ()
         for receipt in reversed(self.actions().receipts):
             if receipt.call.name == NAME and receipt.output.get("program_result", {}).get(
-                    "error", {}).get("code") == "unusable_local_report":
+                    "error", {}).get("code") in {"unusable_local_report", "tool_not_admitted"}:
                 return ()
         return self.action_names
+
+    def conversation_instructions(self, turn, available_names):
+        if NAME not in available_names or turn != self.source:
+            return ()
+        nested = sorted(self.allowed.intersection(available_names))
+        return ("Binnen run_tool_program mag eva_tools.call alleen deze acties gebruiken: "
+                + (", ".join(nested) or "geen") + ". Roep andere aangeboden acties rechtstreeks aan.",)
 
     def active_context(self, turn):
         self.authorize(turn)
@@ -196,7 +203,7 @@ class ToolProgramActions:
                 "name": entry["name"], "arguments_sha256": canonical_sha256(entry["arguments"]),
                 "receipt_sha256": canonical_sha256(entry["output"])} for i, entry in enumerate(history)],
             "semantic_success_verified": False, "installed": False,
-            "guidance": frame["hint"] if frame["code"] == "step_limit" else "Het programma is niet afgerond. Dit is een lokale code-/uitvoerfout, "
+            "guidance": frame["hint"] if frame["code"] in {"step_limit", "tool_not_admitted"} else "Het programma is niet afgerond. Dit is een lokale code-/uitvoerfout, "
                 "geen bewijs dat eerdere handelingen zijn teruggedraaid. Bekijk de bewaarde "
                 "ontvangsten en resultaatlezers en herstel de lokale berekening of selectie. "
                 "Print alleen een korte relevante uitkomst. Herhaal geen schrijfactie."}}
@@ -318,7 +325,16 @@ class ToolProgramActions:
                 return ConversationActionReceipt(call, output)
             index = len(history)
             if frame["index"] != index or frame["name"] not in self.allowed:
-                raise ConversationConflict("program requested an unadmitted subcall")
+                # A refusal before the first admission cannot have dispatched an effect.
+                # Never turn a changed replay or an outstanding write into a fresh attempt.
+                if frame["index"] != index or history or requested is not None:
+                    raise ConversationConflict("program requested an unadmitted subcall")
+                return self._failure(thread, call, step_index, history, rounds, {
+                    "code": "tool_not_admitted",
+                    "hint": "Deze actie is niet beschikbaar binnen het programma. Er is hier geen "
+                            "dienst aangeroepen. Kies rechtstreeks een aangeboden hulpmiddel voor "
+                            "de ontbrekende stap. Herhaal eerdere handelingen niet.",
+                })
             action_call = ConversationActionCall("program:" + canonical_sha256(
                 {"thread": thread, "index": index}), frame["name"], frame["arguments"])
             data = {"index": index, "call_id": action_call.call_id,
