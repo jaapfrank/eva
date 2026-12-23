@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from eva.adapters.connectors.delegated_completion import completed_tool_evidence
+from eva.adapters.connectors.delegated_completion import completed_tool_evidence, failed_catalog_read_notice
 from eva.application.conversation import (
     ConversationActionCall as Call, ConversationReadAlreadyFailed,
     ConversationActionReceipt as Receipt, ConversationModelResult, ConversationModelUsage,
@@ -37,6 +37,19 @@ def test_catalog_is_still_valid_for_inventory_but_not_for_failed_reads(name, arg
     assert not completed_tool_evidence([error, catalog])
     assert not completed_tool_evidence([other, error, progress, catalog, progress])
     assert completed_tool_evidence([error, catalog, other])
+
+
+def test_failed_alternative_distinguishes_prior_findings_from_catalog_and_progress():
+    found = Receipt(Call("first", "use_connector_tool", {"tool_id": "original"}), {"status": "verified"})
+    error = failed(Call("failed", "use_connector_tool", {"tool_id": "next"}))
+    catalog = Receipt(Call("list", "discover_connector_tools", {"connector_id": "docs"}), {"status": "verified"})
+    progress = Receipt(Call("plan", "save_work_progress", {}), {"status": "verified"})
+    other = failed(Call("other", "use_connector_tool", {"tool_id": "alternative"}))
+    path = [error, catalog, progress, other, progress]
+    assert "deelresultaten" not in failed_catalog_read_notice(path)
+    assert "deelresultaten zijn bewaard" in failed_catalog_read_notice([found, *path])
+    assert failed_catalog_read_notice([*path, found]) is None
+    assert failed_catalog_read_notice([found, other]) is None
 
 
 @pytest.mark.parametrize("alternative", ["available", "absent", "catalog_again", "second_read_failed", "exhausted"])

@@ -138,6 +138,21 @@ def catalog_after_failed_read(receipts, *, include_failed_alternatives=False):
     return False
 
 
+def failed_catalog_read_notice(receipts):
+    """Report a failed search for an alternative without repeating unverified model text."""
+    if not catalog_after_failed_read(receipts, include_failed_alternatives=True):
+        return None
+    if any(receipt.output.get("status") == "verified"
+           and not catalog_receipt(receipt, receipts[:index])
+           and not archive_receipt(receipt)
+           and completed_tool_evidence([receipt])
+           for index, receipt in enumerate(receipts)):
+        return ("Ik kon de gevraagde informatie niet uitlezen. "
+                "De eerder gecontroleerde deelresultaten zijn bewaard.")
+    return ("Ik kon de gevraagde informatie niet uitlezen. Ik heb de beschikbare "
+            "hulpmiddelen bekeken, maar het antwoord nog niet kunnen controleren.")
+
+
 def unresolved_state_read(receipts):
     """A fresh result must contain the specific state, not just an accepted inventory request."""
     missing = set()
