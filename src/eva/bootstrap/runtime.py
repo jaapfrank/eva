@@ -1819,6 +1819,10 @@ def create_runtime_app() -> FastAPI:
             release_id=f"rel-{_rel_sel.worker_program_sha256[:16]}-{_rel_sel.engine_release_sha256[:16]}",
             runtime_metrics_probe=PostgresHouseholdObservationProbe(
                 engine,
+                conversation_scope=external_timeline_scope(
+                    settings.background_tenant_id, settings.background_installation_id,
+                    "conversation journal scope is required",
+                ) if settings.background_tenant_id and settings.background_installation_id else None,
                 tenant_id=settings.dashboard_tenant_id,
                 installation_id=settings.dashboard_installation_id,
             ),

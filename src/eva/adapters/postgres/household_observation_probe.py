@@ -14,6 +14,8 @@ from uuid import UUID
 
 import sqlalchemy as sa
 
+from eva.adapters.postgres.operational_timeline import TimelineScope
+
 
 class PostgresHouseholdObservationProbe:
     """Bounded read-only operational ledger counter for 24h and 7d household observation."""
@@ -24,11 +26,13 @@ class PostgresHouseholdObservationProbe:
         *,
         tenant_id: str | UUID,
         installation_id: str | UUID,
+        conversation_scope: TimelineScope | None = None,
         ttl_seconds: float = 15.0,
     ) -> None:
         self._engine = engine
         self._tenant_id = str(UUID(str(tenant_id)))
         self._installation_id = str(UUID(str(installation_id)))
+        self._conversation_scope = conversation_scope
         self._ttl_seconds = max(1.0, float(ttl_seconds))
         self._lock = Lock()
         self._expires_at = 0.0
@@ -48,6 +52,12 @@ class PostgresHouseholdObservationProbe:
         params = {
             "tenant_id": self._tenant_id,
             "installation_id": self._installation_id,
+        }
+        # Journal IDs are derived from the runtime namespace. Delegated work
+        # uses the dashboard UUIDs. Bind each query to its own RLS context.
+        scope = self._conversation_scope
+        journal = params if scope is None else {
+            "tenant_id": str(scope.tenant_id), "installation_id": str(scope.installation_id),
         }
         sql = sa.text(
             """
@@ -90,8 +100,9 @@ class PostgresHouseholdObservationProbe:
             """
         )
         with self._engine.begin() as conn:
+            conn.execute(scope_sql, journal)
+            ev_row = conn.execute(sql, journal).mappings().one()
             conn.execute(scope_sql, params)
-            ev_row = conn.execute(sql, params).mappings().one()
             wk_row = conn.execute(work_sql, params).mappings().one()
         return {
             "state": "ready",
