@@ -56,6 +56,7 @@ def _repair_updates(conn, owner, proposals, now):
     if not proposals:
         return
     from eva.adapters.postgres.operational_timeline import operational_checkpoints as checkpoints
+    from eva.adapters.postgres.self_repair import latest_repair_sequence
     e, c = events.c, checkpoints.c
     scope = (e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id)
     identity = canonical_sha256({"tenant_id": owner._tenant_id, "installation_id": owner._installation_id,
@@ -78,9 +79,9 @@ def _repair_updates(conn, owner, proposals, now):
         incidents.setdefault(request["incident_id"], []).append((card, submission, target_id))
     if not incidents:
         return
-    query = sa.select(events, c.phase, c.status).join(checkpoints, sa.and_(
+    query = sa.select(events, c.phase, c.status).join_from(events, checkpoints, sa.and_(
         c.tenant_id == e.tenant_id, c.installation_id == e.installation_id,
-        c.thread_id == e.thread_id, c.revision == e.sequence)).where(
+        c.thread_id == e.thread_id, e.sequence == latest_repair_sequence(c))).where(
         *scope, e.thread_id.in_(incidents), e.occurred_at <= now,
         e.event_type.in_(("SELF_REPAIR_INSTALLED_BEHAVIOR_VERIFIED", "SELF_REPAIR_REMAINS_OPEN")))
     for row in conn.execute(query):
@@ -99,11 +100,23 @@ def _repair_updates(conn, owner, proposals, now):
                 card.update(state="completed", applied=True,
                     meaning="Geïnstalleerd en technisch gecontroleerd. Het effect in de praktijk is nog niet aangetoond.")
             elif (row.phase == "repair_investigating" and row.status == "waiting_for_proof"
-                    and data.get("outcome") == "baseline_retained" and data.get("reason_code") == "recovered"
-                    # The rollback receipt identifies the incident, not the candidate.
+                    # Open decisions identify the incident, not a particular candidate.
                     and digest(data.get("handoff_sha256")) and len(incidents[row.thread_id]) == 1):
-                card.update(state="baseline_retained", reference_retained=True,
-                    meaning="De vorige versie is teruggezet en gecontroleerd. De fout staat nog open.")
+                state, reason = data.get("outcome"), data.get("reason_code")
+                if state == "baseline_retained":
+                    message = ("De vorige versie is teruggezet en gecontroleerd." if reason == "recovered"
+                               else "De bestaande versie is behouden.")
+                elif state == "cancelled":
+                    message = "Het herstel is gestopt."
+                elif state == "rejected":
+                    message = "Het herstelvoorstel is afgewezen."
+                elif state == "blocked":
+                    message = ("Deze wijziging valt buiten de toestemming voor automatische installatie."
+                               if reason == "outside_automatic_installation_scope" else "Het herstel is geblokkeerd.")
+                else:
+                    continue
+                card.update(state=state, reference_retained=state == "baseline_retained",
+                            meaning=message + " De fout staat nog open.")
             else:
                 continue
             card.update(stage="application_status", at=row.occurred_at.isoformat())
@@ -151,7 +164,7 @@ def _component_records(conn, owner, works, principals):
                 result.append({"id": row.thread_id, "at": row.occurred_at.isoformat(),
                     "work_id": work_id, "stage": "review", "state": "waiting", "path": "",
                     "candidate_sha256": receipt["candidate_sha256"], "reference_retained": False,
-                    "applied": False, "meaning": "Herstelvoorstel bewaard. De huidige versie blijft actief."})
+                    "applied": False, "meaning": "Herstelvoorstel bewaard. Er is nog geen bevestigde installatie."})
                 proposals[row.thread_id] = (result[-1], row.occurred_at, d, receipt["target_id"])
             continue
         if stage is None:continue

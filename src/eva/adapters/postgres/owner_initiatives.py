@@ -98,13 +98,12 @@ class PostgresOwnerInitiatives:
                 elif (status == "done" and data.get("repair_incident_id") is not None
                         and self._has_deferred_native_application(conn, row, now)):
                     status = "working"  # Programming is done; repair proof/application is pending.
-                    c,e=operational_checkpoints.c,operational_events.c
-                    waiting=conn.execute(sa.select(e.event_type).join(operational_checkpoints,
-                        sa.and_(e.tenant_id==c.tenant_id,e.installation_id==c.installation_id,
-                            e.thread_id==c.thread_id,e.sequence==c.revision)).where(
-                        c.tenant_id==self._scope.tenant_id,c.installation_id==self._scope.installation_id,
-                        c.thread_id==data['repair_incident_id'])).scalar_one_or_none()
-                    if waiting=='SELF_REPAIR_REMAINS_OPEN':status='attention' 
+                    from eva.adapters.postgres.self_repair import repair_decision
+
+                    waiting = (repair_decision(conn, self._scope, data['repair_incident_id'], repair.revision)
+                               if repair is not None else None)
+                    if waiting is not None and waiting.event_type == 'SELF_REPAIR_REMAINS_OPEN':
+                        status = 'attention'
                 maintenance=self._maintenance_outcome(conn,row)
                 if maintenance is not None and status!='stopped':
                     if self._maintenance_stopped(conn,row):status='stopped'

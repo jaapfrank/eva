@@ -194,13 +194,13 @@ def test_local_builder_freezes_candidate_only_in_private_receipt(isolated, monke
         incident = guard._repair_incident_id
         revision = repair.timeline.events(incident)[-1].sequence
 
-        def update(data, *, installed=False):
+        def update(data, *, installed=False, kind=None):
             nonlocal revision
             transition_timeline_thread(conn, f.control._scope, thread_id=incident, expected_revision=revision,
                 checkpoint_id=incident + ":test:" + str(revision), occurred_at=NOW + timedelta(seconds=revision),
                 phase="repair_repaired" if installed else "repair_investigating",
                 status="completed" if installed else "waiting_for_proof",
-                event_type="SELF_REPAIR_INSTALLED_BEHAVIOR_VERIFIED" if installed else "SELF_REPAIR_REMAINS_OPEN",
+                event_type=kind or ("SELF_REPAIR_INSTALLED_BEHAVIOR_VERIFIED" if installed else "SELF_REPAIR_REMAINS_OPEN"),
                 data=data)
             revision += 1
             return view(active, source.principal_id)[0]
@@ -209,7 +209,30 @@ def test_local_builder_freezes_candidate_only_in_private_receipt(isolated, monke
         rolled_back = update(recovery)
         assert rolled_back["state"] == "baseline_retained" and rolled_back["reference_retained"]
         assert not rolled_back["applied"] and "teruggezet" in rolled_back["meaning"]
+
+        def evidence(*, installed=False):
+            return update({"source_sha256": digest(str(revision))}, installed=installed,
+                          kind="SELF_REPAIR_EVIDENCE_ADDED")
+
+        for _ in range(2):
+            assert evidence() == rolled_back
         assert "teruggezet" not in update({**recovery, "reason_code": "rejected"})["meaning"]
+        for outcome, reason, label in [
+            ("baseline_retained", "baseline_retained", "behouden"),
+            ("rejected", "rejected", "afgewezen"),
+            ("cancelled", "cancelled", "gestopt"),
+            ("blocked", "outside_automatic_installation_scope", "automatische installatie"),
+            ("blocked", "host_source_or_stage_could_not_be_verified", "geblokkeerd"),
+        ]:
+            current = update({**recovery, "outcome": outcome, "reason_code": reason})
+            assert current["state"] == outcome and not current["applied"]
+            assert current["reference_retained"] == (outcome == "baseline_retained")
+            assert label in current["meaning"] and "teruggezet" not in current["meaning"]
+            assert evidence() == current
+        assert update({**recovery, "handoff_sha256": "invalid"})["state"] == "waiting"
+        assert evidence()["state"] == "waiting"
+        update(recovery)
+        assert update({}, kind="SELF_REPAIR_INITIATIVE_ADMITTED")["state"] == "waiting"
         proof = {key: "1"*64 for key in ("comparison_sha256", "independent_review_sha256",
                                          "application_receipt_sha256", "installed_behavior_sha256")}
         proof.update(target_id=receipt["target_id"], candidate_sha256=receipt["candidate_sha256"],
@@ -221,6 +244,7 @@ def test_local_builder_freezes_candidate_only_in_private_receipt(isolated, monke
         applied = update(event, installed=True)
         assert applied["stage"] == "application_status" and applied["state"] == "completed"
         assert applied["applied"] and not applied["reference_retained"]
+        assert evidence(installed=True) == applied
         assert "praktijk" in applied["meaning"] and "review_task_id" not in str(applied)
         assert not view(active, "other")
         assert not view(replace(active, stop_requested_at=NOW), source.principal_id)

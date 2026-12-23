@@ -212,6 +212,9 @@ class _ScheduledFailureRepair:
                 source_connection, observation, source
             )
 
+    def repeated_status(self, incident_id: str) -> str | None:
+        return self.repair.repeated_status(incident_id)
+
     def _observe_one(self):
         from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
         from eva.adapters.postgres.operational_timeline import operational_checkpoints
@@ -274,10 +277,20 @@ class _ScheduledFailureRepair:
         return state
 
 
+_REPEAT_NOTICE = {
+    'queued': 'Ik liep weer vast. Het herstel staat nog in de wachtrij.',
+    'investigating': 'Ik liep tegen dezelfde fout aan. Die staat nog open.',
+    'retained': 'Het probleem speelt nog. De vorige herstelpoging leverde geen betere versie op.',
+    'recovered': 'Ik liep weer vast. Na de vorige herstelpoging ben ik terug op de oude versie.',
+    'blocked': 'Ik liep weer vast. Het herstel is geblokkeerd.',
+    'cancelled': 'Ik liep weer vast. Het eerdere herstel is gestopt.',
+}
+
+
 def repair_failed_turn(runtime, turn, error):
     repair = getattr(runtime, '_self_repair', None)
     from eva.adapters.projection.hindsight import HindsightProjectionUnavailable
-    from eva.application.cancellation import WorkInterrupted
+    from eva.application.cancellation import WorkInterrupted, check_cancellation
     if repair is None or isinstance(error, (ConversationStopped, WorkInterrupted, HindsightProjectionUnavailable)):
         return None
     try:
@@ -285,28 +298,40 @@ def repair_failed_turn(runtime, turn, error):
             source_root=Path(__file__).resolve().parents[1])
         journal = runtime._journal(turn)
         with journal.execution(turn):
-            # A concurrent saved answer remains authoritative. No original
-            # request or uncertain external effect is dispatched again.
+            def checkpoint() -> None:
+                check_cancellation()
+                journal.ensure_running(turn)
+                runtime.admit_turn_audience(turn)
+
+            checkpoint()
             committed = journal.committed_reply(turn)
             if committed is not None:
+                # The same message ID alone is insufficient proof of a replay.
+                journal.admit(turn)
+                checkpoint()
                 return committed
             result = repair.observe(turn, observation)
-            if result is None or not result['created']:
+            if result is None:
                 return None
-            obs_ledger = getattr(runtime, '_household_observation', None)
-            if obs_ledger is not None:
-                try:
-                    obs_ledger.record_runtime_fault(critical=True, repaired=False)
-                except Exception:
-                    pass
-            text = ('Ik ben tegen een probleempje aangelopen. Ik ga uitzoeken wat er misgaat '
-                    'en het bij mezelf herstellen.' if result['admitted'] else
-                    'Ik ben tegen een probleempje aangelopen. Ik heb het vastgelegd en pak '
-                    'het herstel op zodra mijn lopende werk klaar is.')
+            if result['created']:
+                provider = 'runtime:self-repair-admitted'
+                text = ('Ik liep vast bij je vraag. Ik heb een herstelonderzoek gestart.' if result['admitted']
+                        else 'Ik liep vast bij je vraag. Het herstel staat in de wachtrij.')
+                obs_ledger = getattr(runtime, '_household_observation', None)
+                if obs_ledger is not None:
+                    try:
+                        obs_ledger.record_runtime_fault(critical=True, repaired=False)
+                    except Exception:
+                        pass
+            else:
+                provider = 'runtime:self-repair-repeat'
+                state = repair.repeated_status(result['incident_id'])
+                text = _REPEAT_NOTICE.get(state, 'Ik liep vast bij je vraag. Er is geen nieuw herstel gestart.')
+            checkpoint()
             return journal.commit_reply(turn, GroundedReply(
                 conversation_id=turn.conversation_id, message_id=turn.message_id,
                 text=text, evidence_memory_ids=(), generated_at=turn.occurred_at,
-                provider='runtime:self-repair-admitted', model_usage=journal.model_usage(turn)))
+                provider=provider, model_usage=journal.model_usage(turn)))
     except Exception:
         # Preserve the original failure when incident persistence/authority is
         # unavailable. Never recursively repair the intake itself or promise work.

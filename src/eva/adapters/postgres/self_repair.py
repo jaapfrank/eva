@@ -6,6 +6,7 @@ import os
 import re
 
 import sqlalchemy as sa
+from sqlalchemy.exc import NoResultFound
 
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.adapters.postgres.initiative_adoption import adopt_private_initiative
@@ -136,6 +137,25 @@ def _incident_source_current(connection, owner, data):
     return repair_source_current(connection, owner._scope, source)
 
 
+def latest_repair_sequence(c):
+    """Repeated source evidence does not replace the most recent host decision."""
+    e = operational_events.alias("repair_decisions").c
+    return sa.select(sa.func.max(e.sequence)).where(
+        e.tenant_id == c.tenant_id, e.installation_id == c.installation_id,
+        e.thread_id == c.thread_id, e.sequence <= c.revision,
+        e.event_type != "SELF_REPAIR_EVIDENCE_ADDED").correlate(operational_checkpoints).scalar_subquery()
+
+
+def repair_decision(connection, scope, incident_id, revision):
+    c, e = operational_checkpoints.c, operational_events.c
+    row = connection.execute(sa.select(e.event_type, e.payload, e.payload_sha256).join_from(
+        operational_events, operational_checkpoints, sa.and_(e.tenant_id == c.tenant_id, e.installation_id == c.installation_id,
+            e.thread_id == c.thread_id, e.sequence == latest_repair_sequence(c))).where(
+        c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
+        c.thread_id == incident_id, c.revision == revision)).one_or_none()
+    return row if row and canonical_sha256(row.payload) == bytes(row.payload_sha256).hex() else None
+
+
 def current_repair_binding(authority, incident_id, *, now, _connection=None):
     """Host-only incident evidence for assessment/application, even after work ends.
 
@@ -143,7 +163,10 @@ def current_repair_binding(authority, incident_id, *, now, _connection=None):
     owner, mandate, source, erasure and personal stop remain authoritative.
     This returns metadata only; no exception message or private turn is copied.
     """
-    import re
+    return _checked_repair(authority, incident_id, now=now, _connection=_connection, status_only=False)
+
+
+def _checked_repair(authority, incident_id, *, now, _connection, status_only):
     if not isinstance(incident_id, str) or not re.fullmatch(r'self-repair:[0-9a-f]{64}', incident_id):
         raise ValueError('invalid repair incident identity')
     owner = authority.owner
@@ -162,7 +185,8 @@ def current_repair_binding(authority, incident_id, *, now, _connection=None):
                         e.thread_id == c.thread_id, e.event_type == 'SELF_REPAIR_OBSERVED')).where(
             c.tenant_id == owner._scope.tenant_id, c.installation_id == owner._scope.installation_id,
             c.thread_id == incident_id)).one_or_none()
-        if (row is None or row.phase != 'repair_investigating' or row.status != 'waiting_for_proof'
+        queued = status_only and row is not None and (row.phase, row.status) == ('repair_queued', 'active')
+        if (row is None or (not queued and (row.phase, row.status) != ('repair_investigating', 'waiting_for_proof'))
                 or canonical_sha256(row.original) != bytes(row.original_sha).hex()):
             raise ValueError('repair incident is not current')
         data = row.original['data']
@@ -173,7 +197,7 @@ def current_repair_binding(authority, incident_id, *, now, _connection=None):
         parent = connection.execute(owner._query().where(
             c.thread_id == 'intent:' + data['intent_id']).with_for_update(of=operational_checkpoints)
         ).one_or_none()
-        if parent is None or parent.phase == 'personal_stopped' or parent.status == 'stopped':
+        if not queued and (parent is None or parent.phase == 'personal_stopped' or parent.status == 'stopped'):
             raise ValueError('repair initiative was stopped')
         current_policy = authority._read()
         if (mandate.phase == 'initiative_mandate_revoked'
@@ -182,6 +206,13 @@ def current_repair_binding(authority, incident_id, *, now, _connection=None):
                 or authority._admitted_digest(connection) != digest or data['mandate_sha256'] != digest
                 or not _incident_source_current(connection, owner, data)):
             raise ValueError('repair source or mandate changed')
+        if status_only:
+            source = data['source']
+            if (data['incident_id'] != incident_id or data['owner_principal_id'] != str(owner._owner)
+                    or not _current_privacy_principal(owner, source.get('privacy_source', source))):
+                return None
+            if queued:
+                return 'queued' if parent is None else None
         original = parent.adoption['data']
         if (original.get('repair_incident_id') != incident_id
                 or original.get('repair_source') != data['source']
@@ -203,6 +234,20 @@ def current_repair_binding(authority, incident_id, *, now, _connection=None):
             (f['path'], f['function'], f['source_sha256']) for f in raw['frames']))
         if observation.fingerprint != data['fingerprint']:
             raise ValueError('repair observation differs')
+        if status_only:
+            decision = repair_decision(connection, owner._scope, incident_id, row.revision)
+            if decision is None:
+                return None
+            if decision.event_type == 'SELF_REPAIR_REMAINS_OPEN':
+                result = decision.payload['data']
+                if result.get('outcome') == 'cancelled':
+                    return 'cancelled'
+                if result.get('outcome') == 'baseline_retained' and result.get('reason_code') == 'recovered':
+                    return 'recovered'
+                return 'retained' if result.get('outcome') in ('baseline_retained', 'rejected') else 'blocked'
+            if decision.event_type == 'SELF_REPAIR_INITIATIVE_ADMITTED':
+                return 'blocked' if parent.phase == 'initiative_blocked' else 'investigating'
+            return None
         identity = {'tenant_id': owner._tenant_id, 'installation_id': owner._installation_id,
                     'principal_id': str(owner._owner)}
         return {'contract': 'EvaCurrentRepairBinding/v1', 'incident_id': incident_id,
@@ -361,14 +406,31 @@ class PostgresSelfRepair:
             return None
         return self._record_observation(connection, observation, identity, source_ref, source, digest, now)
 
+    def repeated_status(self, incident_id: str) -> str | None:
+        """Read only the state of a still-authorized incident, without admitting a mandate."""
+        with self.owner._engine.begin() as connection:
+            return self._repeat(connection, incident_id, self.clock())
+
+    def _repeat(self, connection, incident_id, now) -> str | None:
+        try:
+            status = _checked_repair(self.authority, incident_id, now=now,
+                                     _connection=connection, status_only=True)
+            return status if isinstance(status, str) else None
+        except (ValueError, RuntimeError, NoResultFound):
+            return None
+
     def _record_observation(self, connection, observation, identity, source_ref, source, digest, now):
         thread = 'self-repair:' + identity
-        row = connection.execute(sa.select(operational_checkpoints).where(
-            operational_checkpoints.c.tenant_id == self.owner._scope.tenant_id,
-            operational_checkpoints.c.installation_id == self.owner._scope.installation_id,
-            operational_checkpoints.c.thread_id == thread).with_for_update()).one_or_none()
-        if row is not None:
-            if source_ref.get('contract') == HOST_SCHEDULED_FAILURE_SOURCE:
+        c = operational_checkpoints.c
+        query = sa.select(operational_checkpoints).where(c.tenant_id == self.owner._scope.tenant_id,
+            c.installation_id == self.owner._scope.installation_id, c.thread_id == thread)
+        if connection.scalar(query) is not None:
+            # Lock mandate and parent before incident, matching host assessment. Preserve terminal proof.
+            if (source_ref.get('contract') == HOST_SCHEDULED_FAILURE_SOURCE or
+                    self._repeat(connection, thread, now) is None):
+                return {'incident_id': thread, 'created': False, 'admitted': False}
+            row = connection.execute(query.with_for_update()).one()
+            if row.phase not in ('repair_queued', 'repair_investigating'):
                 return {'incident_id': thread, 'created': False, 'admitted': False}
             # Repeated sources are evidence, not another task or notification.
             evidence = connection.execute(sa.select(operational_events.c.payload).where(
@@ -533,13 +595,12 @@ class PostgresSelfRepair:
             if (current.revision != inv.revision or current.phase != 'repair_investigating'
                     or current.status != 'waiting_for_proof'):
                 continue
-            latest_event = connection.execute(sa.select(e.event_type).where(
-                e.tenant_id == self.owner._scope.tenant_id,
-                e.installation_id == self.owner._scope.installation_id,
-                e.thread_id == inv.thread_id, e.sequence == current.revision)).scalar_one_or_none()
+            decision = repair_decision(connection, self.owner._scope, inv.thread_id, current.revision)
+            if decision is None:
+                continue
             # ComponentImprovementActions commits RUNTIME_REPAIR_REQUEST_ADMITTED in owner._scope.
             handoff_pending = (parent.phase in {'release_ready', 'initiative_completed'}
-                and latest_event != 'SELF_REPAIR_REMAINS_OPEN'
+                and decision.event_type != 'SELF_REPAIR_REMAINS_OPEN'
                 and (len(intents) > 1 or connection.scalar(sa.select(sa.literal(True)).where(
                     e.tenant_id == self.owner._scope.tenant_id,
                     e.installation_id == self.owner._scope.installation_id,
