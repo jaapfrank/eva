@@ -41,14 +41,18 @@ class LocalObservation:
         faces = list(result.get("faces") or [])
         raw = faces[0].get("_embedding") if len(faces) == 1 else None
         candidates = split_unknown_embeddings(faces)  # removes _embedding from every face
+        if any(result.get(key, True) is not True for key in ("models_ready", "profiles_ready")):
+            self.faces = [{"status": "unknown"} for _ in faces]
+            self.unknown, self.vector = [], None
+            return
         self.faces = faces
-        self.unknown = candidates if result.get("profiles_ready", True) else []
+        self.unknown = candidates
         self.vector = _unit(raw) if isinstance(raw, (tuple, list)) else None
         if raw is not None and self.vector is None:
             self.faces = []
 
 
-def choose(frames, *, vectors=None, burst=False, legacy_retry=False):
+def choose(frames, *, vectors=None, burst=False):
     """Select the best *supporting* photo. A name never migrates to another face."""
     if not frames:
         return None, None
@@ -61,14 +65,7 @@ def choose(frames, *, vectors=None, burst=False, legacy_retry=False):
 
     vectors = vectors or {}
     usable = [frame for frame in ranked if frame.quality()]
-    # Preserve the old single delayed-retry API for a legacy bridge without
-    # quality fields. It is not a series and never contributes a supporting vote.
     if not usable:
-        legacy = [f for f in ranked if f.faces and isinstance(f.faces[0], dict) and not any(
-            key in f.faces[0] for key in ("bbox", "sharpness", "frontal_pose", "det_score"))]
-        if (legacy_retry and len(ranked) > 1 and len(legacy) == 1 and confirmed(legacy[0].faces)
-                and legacy[0].faces[0]["similarity_ppm"] >= 600_000):
-            return legacy[0], legacy[0].faces[0]
         return replace(best, unknown=[]), None
 
     measured = [vectors[f.data] for f in usable if f.data in vectors]
@@ -86,9 +83,7 @@ def choose(frames, *, vectors=None, burst=False, legacy_retry=False):
         if frame.data == other.data:
             continue
         a, b = vectors.get(frame.data), vectors.get(other.data)
-        if (a is None) != (b is None):
-            continue
-        if a is not None and b is not None and _cosine(a, b) >= _DUPLICATE_COSINE:
+        if a is None or b is None or _cosine(a, b) >= _DUPLICATE_COSINE:
             continue
         if confirmed(frame.faces, other.faces):
             selected = frame if clear_match(frame.faces[0]) else other
@@ -158,8 +153,7 @@ def capture_person(capture, analyze, offsets, stop):
         if stopped() or None in outcomes:
             return None, None
         return choose([f for f, _ in outcomes],
-                      vectors={f.data: v for f, v in outcomes if v is not None}, burst=True,
-                      legacy_retry=len(offsets) == 1 and offsets[0] > 0)
+                      vectors={f.data: v for f, v in outcomes if v is not None}, burst=True)
 
     if not offsets:
         return collect(None)

@@ -369,7 +369,7 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     )
 
     # 1. Resident arriving home (`person` trigger) -> warm welcome on doorbell speaker & /wand!
-    next_face_detections[:] = [{"bbox": [10, 10, 120, 140], "oppervlak": 14300, "det_score": 0.96, "embedding": list(_unit_vec512(2))}]
+    next_face_detections[:] = [{"bbox": [10, 10, 120, 140], "oppervlak": 14300, "det_score": 0.96, "sharpness": .8, "frontal_pose": .9, "embedding": list(_unit_vec512(2))}]
     r1 = ctrl.handle_trigger("person", entity_id="binary_sensor.g4_doorbell_pro_poe_person_detected")
     assert r1["status"] == "resident_welcomed"
     assert "Welkom thuis, Lola" in r1["spoken"]

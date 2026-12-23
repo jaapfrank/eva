@@ -12,8 +12,8 @@ def _area(box):
     return w*h if min(w, h) > 0 and max(w, h) <= 2 * min(w, h) else 0
 
 
-def _metrics(face, default):
-    detection, sharp, pose = (face.get(k, default) for k in ("det_score", "sharpness", "frontal_pose"))
+def _metrics(face):
+    detection, sharp, pose = (face.get(k) for k in ("det_score", "sharpness", "frontal_pose"))
     if (type(detection) not in (int, float) or type(sharp) not in (int, float)
             or type(pose) not in (int, float)
             or not (.60 <= detection <= 1 and .42 <= sharp <= 1 and .45 <= pose <= 1)):
@@ -26,7 +26,7 @@ def quality(face):
     if not isinstance(face, dict):
         return 0.0
     area = _area(face.get("bbox"))
-    metrics = _metrics(face, 0)
+    metrics = _metrics(face)
     if area < 1400 or not metrics:
         return 0.0
     detection, sharp, pose = metrics
@@ -39,19 +39,18 @@ def quality(face):
 def plausible(face):
     if not isinstance(face, dict):
         return False
-    score, margin = face.get("similarity_ppm"), face.get("margin_ppm", 1_000_000)
+    score, margin = face.get("similarity_ppm"), face.get("margin_ppm")
     return (face.get("status") == "known_candidate"
             and isinstance(face.get("person_label"), str) and bool(face["person_label"].strip())
-            and ("bbox" not in face or _area(face["bbox"]) >= 1400)
+            and quality(face) > 0
             and type(score) is int and 340_000 <= score <= 1_000_000
-            and type(margin) is int and margin >= 65_000
-            and _metrics(face, 1) is not None)
+            and type(margin) is int and 65_000 <= margin <= 2_000_000)
 
 
 def clear_match(face):
     # Same single-frame similarity and separation required by presence fusion.
     return (plausible(face) and face["similarity_ppm"] >= 460_000
-            and face.get("margin_ppm", 1_000_000) >= 90_000)
+            and face["margin_ppm"] >= 90_000)
 
 
 def confirmed(faces, previous=()):
@@ -64,14 +63,11 @@ def confirmed(faces, previous=()):
     if current.get("role") not in ("gezin", "gezinshoofd", "familie_extern", "bekende"):
         return None
     visitor = current["role"] not in ("gezin", "gezinshoofd")
-    if visitor and (not quality(current) or "margin_ppm" not in current):
-        return None
     if previous:
         if len(previous) != 1 or not plausible(previous[0]):
             return None
         prior = previous[0]
-        if (not all(current.get(key) == prior.get(key) for key in ("member_id", "person_label", "role"))
-                or not all(quality(face) and "margin_ppm" in face for face in (current, prior))):
+        if not all(current.get(key) == prior.get(key) for key in ("member_id", "person_label", "role")):
             return None
         if visitor:
             return current if clear_match(current) and clear_match(prior) else None

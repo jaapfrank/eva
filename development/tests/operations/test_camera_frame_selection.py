@@ -191,3 +191,65 @@ def test_an_event_series_never_accepts_one_candidate_without_any_quality_measure
                  "role": "gezin", "similarity_ppm": 800000}
     _, name = _trial([], [candidate], [])
     assert name is None
+
+
+@pytest.mark.parametrize("missing", ["bbox", "det_score", "sharpness", "frontal_pose", "margin_ppm"])
+def test_a_resident_also_needs_complete_measurements_on_a_single_frame(missing):
+    candidate = _face(similarity=810000, role="gezin")
+    del candidate[missing]
+    _, named = _trial([candidate])
+    assert named is None
+
+
+def test_a_burst_requires_two_independently_comparable_faces():
+    candidates = [_face(angle, role="gezin", similarity=810000) for angle in (.1, .6)]
+    for face in candidates:
+        del face["_embedding"]
+    _, named = _trial([candidates[0]], [candidates[1]])
+    assert named is None
+
+
+@pytest.mark.parametrize("flag", ["models_ready", "profiles_ready"])
+def test_unavailable_local_matcher_cannot_supply_a_name_or_an_enrolment(flag):
+    for profile in ("a", None):
+        observation = LocalObservation({flag: False, "faces": [_face(profile=profile, similarity=810000)]})
+        assert not confirmed(observation.faces) and not observation.unknown
+
+
+def test_delayed_retry_never_substitutes_a_label_for_missing_evidence():
+    frames = iter([(b"first", 1, "X"), (b"next", 2, "X")])
+    candidate = {"status": "known_candidate", "member_id": "a", "person_label": "a",
+                 "role": "gezin", "similarity_ppm": 800000}
+    _, named = capture_person(frames.__next__, lambda raw: (
+        [candidate] if raw == b"next" else [], []), (.001,), None)
+    assert named is None
+
+
+@pytest.mark.parametrize("changes", [
+    {"sharpness": None}, {"margin_ppm": None}, {"member_id": ""}, {"role": "gast"},
+    {"role": "bekende", "similarity_ppm": 550000}, {"group": True}, {"unavailable": True},
+])
+def test_requested_photo_with_weak_evidence_keeps_names_out_of_saved_and_returned_text(monkeypatch, changes):
+    from datetime import UTC, datetime
+    from eva.bootstrap.camera_photo_runtime import CameraPhotoConversationActions
+    from eva.operations import local_face_enrollment
+
+    camera = CameraPhotoConversationActions(lambda: None)
+    snap = SimpleNamespace(data=b"synthetic-camera", entity_id="camera.example", content_type="image/jpeg")
+    monkeypatch.setattr(camera, "_upgrade_snapshot_highres", lambda *_a, **_kw: (snap, "Test", False))
+    face = _face(profile="FictieveNaam", similarity=810000, role="gezin")
+    face.update({k: v for k, v in changes.items() if k not in ("group", "unavailable")})
+    del face["_embedding"]
+    store = Mock()
+    faces = [face, {"status": "unknown"}] if changes.get("group") else [face]
+    store.analyze_image_bytes.return_value = {"models_ready": not changes.get("unavailable"), "faces": faces}
+    monkeypatch.setattr(local_face_enrollment, "LocalFaceEnrollmentStore", lambda: store)
+    vision, buf = Mock(), Mock()
+    vision.analyze_frame.return_value.summary_nl = "Er staat iemand voor de deur."
+    buf.record_snapshot.return_value = {"captured_at": "2026-08-31T12:00:00Z"}
+    result = camera._inspect_snapshot_with_face_and_vision(
+        snap, "Test", vision=vision, buf=buf, prompt_q=None, now=datetime.now(UTC))
+    assert result["unknown_faces"] == result["faces_detected"] == len(faces)
+    assert "recognized_people" not in result and "face_matches" not in result
+    assert "FictieveNaam" not in json.dumps(result)
+    assert "FictieveNaam" not in buf.record_snapshot.call_args.kwargs["scene_description"]

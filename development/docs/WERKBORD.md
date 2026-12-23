@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #342 toetst één gebundelde uitkomst op het privédashboard bij bronuitval en onafhankelijk werk. 48 controles op de geïnstalleerde code. Eerdere overdrachten en afzonderlijke taken behouden hun eigen ontvangst. Telegram en dagelijks gebruik blijven apart. Volgende stap bij #358 is de beeldkwaliteit bij een onvolledige meting en ontbrekend vergelijkingsbewijs.
+Volgende stap: 23 december · #358 laat een naam bij ontbrekend bewijs of een groep weg. 193 controles in de werkboom, 192 op de installatie. De bestaande sprekertest voor geregistreerde profielen faalt ook op de vorige laag. De spraakuitvoerder beheert die installatie. Volgende stap bij #106 is SKILL.md apart toetsen en het terugzoeken van gesprekken koud en warm meten.
 
 ## Voortgang
 

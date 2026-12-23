@@ -306,7 +306,7 @@ def test_doorbell_reflex_extends_to_all_camera_person_sensors(
         ha_url="http://ha.local:8123",
         ha_token="tok",
         mp_dir=tmp_path / "mp",
-        face_store=_FakeFaceStore([{"status": "known_candidate", "person_label": "Alex", "role": "gezinshoofd", "member_id": "owner-alex", "similarity_ppm": 760000}]),  # type: ignore[arg-type]
+        face_store=_FakeFaceStore([{"status": "known_candidate", "person_label": "Alex", "role": "gezinshoofd", "member_id": "owner-alex", "similarity_ppm": 760000, "margin_ppm": 200000, "bbox": [20, 20, 120, 140], "det_score": .9, "sharpness": .8, "frontal_pose": .8}]),  # type: ignore[arg-type]
         biometrics=bio,  # type: ignore[arg-type]
         highres_capturer=lambda *, camera_hint, camera_entity_id, runtime_root=None: (
             captured_cams.append((camera_hint, camera_entity_id)) or (high_jpg, "image/jpeg", camera_hint)
@@ -457,7 +457,8 @@ def test_inspect_camera_and_all_cameras_upgrade_highres_run_arcface_and_guard_vi
                             "person_label": "Alex",
                             "similarity_ppm": 514000,
                             "margin_ppm": 1000000,
-                            "bbox": [100, 100, 260, 300],
+                            "bbox": [100, 100, 260, 300], "role": "gezin", "member_id": "owner-alex",
+                            "det_score": .9, "sharpness": .8, "frontal_pose": .8,
                         }
                     ],
                 }
@@ -621,21 +622,15 @@ def test_camera_person_reflex_followup_retry_recognizes_resident_and_doorbell_up
         return (high_jpg_1 if grab_n["n"] == 1 else high_jpg_2), "image/jpeg", "Yard Cam"
 
     class _SecondFrameFaceStore:
-        def analyze_image_bytes(self, raw: bytes) -> dict[str, Any]:
-            if raw == high_jpg_2:
-                return {
-                    "models_ready": True,
-                    "faces": [
-                        {
-                            "status": "known_candidate",
-                            "person_label": "Alex",
-                            "role": "gezinshoofd",
-                            "member_id": "owner-alex",
-                            "similarity_ppm": 620000,
-                        }
-                    ],
-                }
-            return {"models_ready": True, "faces": [{"status": "unknown", "bbox": [10, 10, 80, 80]}]}
+        def analyze_image_bytes_with_embeddings(self, raw: bytes) -> dict[str, Any]:
+            second = raw == high_jpg_2
+            return {"models_ready": True, "faces": [{
+                "status": "known_candidate", "person_label": "Alex", "role": "gezinshoofd",
+                "member_id": "owner-alex", "similarity_ppm": 620000 if second else 380000,
+                "bbox": [20, 20, 120, 140], "det_score": .9, "margin_ppm": 150000,
+                "sharpness": .85 if second else .55, "frontal_pose": .8,
+                "_embedding": [1., .5 if second else .1] + [0.] * 510,
+            }]}
 
     class _NoopBio:
         def observe_camera_frame(self, **kw: Any) -> None:
@@ -675,7 +670,8 @@ def test_camera_person_reflex_followup_retry_recognizes_resident_and_doorbell_up
                         "person_label": "Alex",
                         "role": "gezinshoofd",
                         "member_id": "owner-alex",
-                        "similarity_ppm": 710000,
+                        "similarity_ppm": 710000, "margin_ppm": 160000,
+                        "bbox": [20, 20, 120, 140], "det_score": .9, "sharpness": .8, "frontal_pose": .8,
                     }
                 ],
             }
