@@ -37,7 +37,7 @@ def test_private_print_and_follow_up():
     provider.poll.return_value = messages
     provider.read_print.return_value = "Ik lees op je foto dat je toets over optica gaat."
     provider.send_reply.return_value = "telegram:101:12"
-    store.admit.side_effect = lambda msg, principal_id: (
+    store.admit.side_effect = lambda msg, *, principal_id, private_grant=None: (
         TelegramIngressJob(msg, principal_id, "ingress_admitted", 1) if msg.sender_id == 101 else None)
     store.prepare_reply.side_effect = lambda job, reply, now: TelegramIngressJob(
         job.message, job.principal_id, "reply_prepared", 2, reply)

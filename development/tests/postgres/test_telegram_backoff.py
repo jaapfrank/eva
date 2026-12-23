@@ -361,3 +361,150 @@ def test_changed_recipient_retires_interrupted_command_without_resending(
     api.send_reply.assert_not_called()
     directory.handle_command.assert_not_called()
     core.respond.assert_not_called()
+
+
+@pytest.mark.parametrize(("interruption", "change"), [
+    ("core", "renewed"),
+    ("core", "reassigned"),
+    ("core", "revoked"),
+    ("core", "unchanged"),
+    ("rate_limit", "static_to_dynamic"),
+    ("claimed", "renewed"),
+])
+def test_private_restart_keeps_original_grant_before_retrying_core_or_delivery(
+        timeline_engine, monkeypatch, interruption, change):
+    scope = _Scope(tenant_id="test", installation_id=f"restart-{interruption}-{change}")
+    old = TelegramInboundMessage(501, "101", 41, 101, NOW, "Controleer dit")
+    following = TelegramInboundMessage(502, "102", 42, 102, NOW, "Volgende vraag")
+    api, core, observed, dynamic = Mock(), Mock(), Mock(), Mock()
+    api.poll.return_value = (old,)
+    dynamic.resolve.return_value = None
+
+    def respond(message, **kwargs):
+        if interruption == "core" and core.respond.call_count == 1:
+            raise ConnectionError("core unavailable")
+        return TelegramCoreReply(f"telegram:{message.chat_id}", f"telegram:{message.chat_id}:{message.message_id}",
+                                 "Klaar", hashlib.sha256(b"Klaar").hexdigest())
+
+    def send(message, text):
+        if interruption == "rate_limit" and api.send_reply.call_count == 1:
+            raise TelegramProviderRateLimited(7)
+        return f"telegram:{message.chat_id}:501"
+
+    core.respond.side_effect = respond
+    api.send_reply.side_effect = send
+
+    def poll(seconds, grant):
+        store = PostgresTelegramIngressStore(timeline_engine, **scope)
+        bindings = TelegramPrincipalBindings((*grant, TelegramPrincipalBinding(102, "next", ("102",))))
+        worker = TelegramIngressWorker(api, core, store, bindings, bindings_reader=lambda: bindings,
+                                       dynamic_bindings=dynamic, on_private_delivery=observed)
+        monkeypatch.setattr(worker, "_now", lambda: NOW + timedelta(seconds=seconds))
+        if interruption == "claimed" and seconds == 0:
+            claim = store.claim_delivery
+
+            def interrupt(job, *, now):
+                assert claim(job, now=now) is not None
+                raise ConnectionError("lost after delivery claim")
+
+            monkeypatch.setattr(store, "claim_delivery", interrupt)
+        return worker.run_once()
+
+    original = _private_bindings(None if interruption == "rate_limit" else _PRIVATE_BINDING).bindings
+    if interruption == "core":
+        assert poll(0, original) == "processing_failed"
+    elif interruption == "rate_limit":
+        with pytest.raises(TelegramProviderRateLimited):
+            poll(0, original)
+    else:
+        with pytest.raises(ConnectionError, match="lost after delivery claim"):
+            poll(0, original)
+    store = PostgresTelegramIngressStore(timeline_engine, **scope)
+    assert store.next_offset() == old.update_id
+    thread = "telegram-inbound:501"
+    assert store._timeline.events(thread)[-1].event_type == {
+        "core": "RECOVERY_FAILED", "rate_limit": "TELEGRAM_DELIVERY_RATE_LIMITED",
+        "claimed": "TELEGRAM_DELIVERY_CLAIMED",
+    }[interruption]
+
+    current = original
+    if change == "renewed":
+        current = _private_bindings(_RENEWED_BINDING).bindings
+    elif change == "reassigned":
+        current = _private_bindings(_RENEWED_BINDING, principal="other").bindings
+    elif change in {"revoked", "static_to_dynamic"}:
+        current = ()
+        if change == "static_to_dynamic":
+            dynamic.resolve.side_effect = lambda **kwargs: "first" if kwargs["telegram_user_id"] == 101 else None
+    # The next update arrives after restart, behind the unfinished one.
+    api.poll.side_effect = lambda offset: tuple(m for m in (old, following) if m.update_id >= offset)
+    assert poll(40, current) == "processed"
+    assert store.next_offset() == following.update_id + 1
+    assert poll(41, original) == "idle"
+    # Even a duplicate from Telegram after the original grant returns stays terminal.
+    api.poll.side_effect = None
+    assert poll(42, original) == "processed"
+    retries = int(change == "unchanged")
+    assert [(c.args[0], c.kwargs["principal_id"]) for c in core.respond.call_args_list] == (
+        [(old, "first")] * (1 + retries) + [(following, "next")])
+    assert [c.args for c in api.send_reply.call_args_list] == (
+        [(old, "Klaar")] * (retries + int(interruption == "rate_limit")) + [(following, "Klaar")])
+    assert [c.args for c in observed.call_args_list] == [("first", "101")] * retries + [("next", "102")]
+    if interruption == "claimed":
+        assert store._timeline.load(thread).status == "needs_help"
+    elif change != "unchanged":
+        assert store._timeline.events(thread)[-1].event_type == "TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION"
+        assert store._timeline.load(thread).status == "completed"
+
+
+@pytest.mark.parametrize("legacy", ["failed", "matching_reply", "renewed_reply", "failed_after_claim"])
+def test_private_restart_after_upgrade_requires_proof_for_older_admissions(timeline_engine, monkeypatch, legacy):
+    scope = _Scope(tenant_id="test", installation_id=f"upgrade-{legacy}")
+    old = TelegramInboundMessage(601, "101", 41, 101, NOW, "Controleer dit")
+    store = PostgresTelegramIngressStore(timeline_engine, **scope)
+    # Before the upgrade, only a prepared v2 reply could prove the original binding.
+    job = store.admit(old, principal_id="first")
+    assert job is not None
+    thread = "telegram-inbound:601"
+    original = store._timeline.events(thread)[0].payload["data"]
+    assert isinstance(original, dict) and "private_grant" not in original
+    if legacy != "failed":
+        job = store.prepare_reply(job, TelegramCoreReply(
+            "telegram:101", "telegram:101:41", "Klaar", hashlib.sha256(b"Klaar").hexdigest(),
+            private_binding_id=_PRIVATE_BINDING), now=NOW)
+    if legacy == "failed_after_claim":
+        job = store.claim_delivery(job, now=NOW)
+        assert job is not None
+    if legacy in {"failed", "failed_after_claim"}:
+        store.fail_processing(job, ConnectionError("interrupted"), now=NOW)
+        assert store._timeline.events(thread)[-1].event_type == "RECOVERY_FAILED"
+
+    api, core = Mock(), Mock()
+    api.poll.side_effect = lambda offset: (old,) if offset <= old.update_id else ()
+    api.send_reply.return_value = "telegram:101:502"
+    current = _private_bindings(_PRIVATE_BINDING if legacy == "matching_reply" else _RENEWED_BINDING)
+    restarted = PostgresTelegramIngressStore(timeline_engine, **scope)
+    worker = TelegramIngressWorker(api, core, restarted, current, bindings_reader=lambda: current)
+    monkeypatch.setattr(worker, "_now", lambda: NOW + timedelta(seconds=40))
+    assert worker.run_once() == "processed"
+    assert restarted.next_offset() == old.update_id + 1
+    assert worker.run_once() == "idle"
+    core.respond.assert_not_called()
+    if legacy == "matching_reply":
+        api.send_reply.assert_called_once_with(old, "Klaar")
+    else:
+        api.send_reply.assert_not_called()
+    assert restarted._timeline.load(thread).status == ("needs_help" if legacy == "failed_after_claim" else "completed")
+
+
+def test_changed_message_cannot_retire_original_update_on_rebinding(timeline_engine):
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id="test", installation_id="collision")
+    original = TelegramInboundMessage(701, "101", 41, 101, NOW, "Controleer dit")
+    changed = TelegramInboundMessage(701, "101", 41, 101, NOW, "Ander bericht")
+    grant = f"static:{_PRIVATE_BINDING}"
+    job = store.admit(original, principal_id="first", private_grant=grant)
+    assert job is not None
+    with pytest.raises(RuntimeError, match="identity collision"):
+        store.admit(changed, principal_id="other", private_grant=f"static:{_RENEWED_BINDING}")
+    assert store.admit(original, principal_id="first", private_grant=grant) == job
+    assert len(store._timeline.events("telegram-inbound:701")) == 1

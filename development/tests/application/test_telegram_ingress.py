@@ -96,7 +96,7 @@ def test_worker_binds_each_sender_to_its_own_principal_and_rejects_unknown() -> 
             rejected.append((message.update_id, reason))
             return "rejected"
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
             return TelegramIngressJob(message, principal_id, "ingress_admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):  # type: ignore[no-untyped-def]
@@ -233,7 +233,8 @@ def test_dynamic_private_binding_reaches_normal_core_without_static_fallback() -
         def reject(self, message, *, reason):  # type: ignore[no-untyped-def]
             raise AssertionError((message, reason))
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
+            assert private_grant == "dynamic"
             assert principal_id == "person:jaap"
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
@@ -425,7 +426,7 @@ def test_dynamic_private_binding_does_not_inherit_static_group_consent_scope() -
         def reject(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):  # type: ignore[no-untyped-def]
@@ -519,7 +520,8 @@ def test_pairing_commands_bypass_core_but_use_the_normal_delivery_ledger() -> No
         def reject(self, message, *, reason):  # type: ignore[no-untyped-def]
             raise AssertionError((message, reason))
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
+            assert private_grant == (None if message.update_id == 11 else "static:v1")
             calls.append(("admit", message.update_id))
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
@@ -619,7 +621,8 @@ def test_group_message_requires_private_person_consent_before_core_or_memory() -
             calls.append((reason, message.update_id))
             return "rejected"
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
+            assert private_grant == (None if message == group else "static:v1")
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):  # type: ignore[no-untyped-def]
@@ -718,7 +721,8 @@ def test_group_message_without_consent_never_reaches_core() -> None:
         def reject(self, message, *, reason):  # type: ignore[no-untyped-def]
             raise AssertionError((message, reason))
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
+            assert private_grant is None
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def reject_admitted(self, job, *, reason, now):  # type: ignore[no-untyped-def]
@@ -815,7 +819,7 @@ def test_private_core_uses_ephemeral_drafts_but_keeps_one_final_delivery() -> No
         def reject(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
 
-        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id, private_grant: str | None = None):  # type: ignore[no-untyped-def]
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):  # type: ignore[no-untyped-def]
@@ -940,7 +944,7 @@ def test_interruptible_poller_stops_exact_pending_turn_without_acknowledging_ahe
     class Store:
         def next_offset(self):
             return max(delivered, default=0) + 1
-        def admit(self, message, *, principal_id):
+        def admit(self, message, *, principal_id, private_grant: str | None = None):
             admitted.append(message.update_id)
             return TelegramIngressJob(message, principal_id, "admitted", 1)
         def prepare_reply(self, job, reply, *, now):

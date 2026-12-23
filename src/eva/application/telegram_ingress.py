@@ -210,6 +210,13 @@ class TelegramPrincipalBindings:
             return None
         return UUID(binding.principal_binding_id)
 
+    def private_grant(self, sender_id: int) -> str:
+        """Identify the route of an already authorized private sender."""
+        if self.resolve(sender_id, str(sender_id)) is None:
+            return "dynamic"
+        binding = self.resolve_binding_id(sender_id, str(sender_id))
+        return f"static:{binding}" if binding else "static:v1"
+
     def contains_binding(self, *, principal_id: str, principal_binding_id: UUID) -> bool:
         return any(
             binding.principal_id == principal_id
@@ -311,7 +318,7 @@ class TelegramIngressStorePort(Protocol):
     def reject(self, message: TelegramInboundMessage, *, reason: str) -> str: ...
 
     def admit(
-        self, message: TelegramInboundMessage, *, principal_id: str
+        self, message: TelegramInboundMessage, *, principal_id: str, private_grant: str | None = None
     ) -> TelegramIngressJob | None: ...
 
     def reject_admitted(
@@ -618,7 +625,12 @@ class TelegramIngressWorker:
                 audience = MemoryAudience.private_person(principal_id=principal_id)
                 reply = None
             admitted_bindings = self._bindings
-            job = self._store.admit(message, principal_id=principal_id)
+            # Pin the authority before any work. A crash can precede the first
+            # prepared reply, and the same person can acquire a different grant.
+            private_grant = None
+            if message.chat_id == str(message.sender_id) and not pairing_started:
+                private_grant = admitted_bindings.private_grant(message.sender_id)
+            job = self._store.admit(message, principal_id=principal_id, private_grant=private_grant)
             if job is None:
                 continue
             outgoing_text: str | None = None

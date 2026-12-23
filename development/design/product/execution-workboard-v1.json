@@ -11307,6 +11307,14 @@
               }
             }
           }
+        },
+        "telegramPrivateRecovery184": {
+          "status": "tested_locally",
+          "scope": "#184 en #342 · Privéberichten na een onderbreking in Telegram",
+          "result": "Eva legt de koppeling bij ontvangst vast. Na een wijziging vervalt een onbevestigde opdracht, blijft een onzeker effect zichtbaar voor controle en kan het volgende bericht verder. Alle 39 PostgreSQL-tests voor Telegram slagen.",
+          "evidence": "development/tests/postgres/test_telegram_backoff.py",
+          "remaining": "De actieve WSL-installatie is ongewijzigd. Controle van de actieve werkclaims en installatie van kern en worker staan nog open. Bij oudere en dynamische koppelingen ontbreekt een unieke sleutel per toekenning.",
+          "checkedAt": "2026-12-23T23:39:13+00:00"
         }
       }
     },
@@ -18739,6 +18747,14 @@
             }
           }
         }
+      },
+      "telegramPrivateRecovery184": {
+        "status": "tested_locally",
+        "scope": "#184 en #342 · Privéberichten na een onderbreking in Telegram",
+        "result": "Eva legt de koppeling bij ontvangst vast. Na een wijziging vervalt een onbevestigde opdracht, blijft een onzeker effect zichtbaar voor controle en kan het volgende bericht verder. Alle 39 PostgreSQL-tests voor Telegram slagen.",
+        "evidence": "development/tests/postgres/test_telegram_backoff.py",
+        "remaining": "De actieve WSL-installatie is ongewijzigd. Controle van de actieve werkclaims en installatie van kern en worker staan nog open. Bij oudere en dynamische koppelingen ontbreekt een unieke sleutel per toekenning.",
+        "checkedAt": "2026-12-23T23:39:13+00:00"
       }
     },
     "goalRevision": {
