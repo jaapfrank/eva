@@ -78,3 +78,12 @@ def test_unquoted_projection_is_chronological_bounded_and_revocation_removes_pre
     assert with_private_continuity(runtime, turn, result) == result
     monkeypatch.setattr(PostgresDelegatedWorkDeliveryStore, "acknowledged_work", lambda *a, **k: ())
     assert with_private_continuity(runtime, turn, result) == pair
+
+
+def test_quote_with_prior_private_context_does_not_choose_for_the_owner():
+    earlier = (Message("Eerder privégesprek", "Twee opties.", NOW),)
+    quoted = replace(_message(), reply_context=ConversationReplyContext("telegram:42:4", "Die map", NOW))
+    hint = reference_focus(quoted, earlier)
+    assert "aangehaalde bericht" in hint and "één onderscheidend kenmerk" in hint
+    assert "geen titels, namen of opties" in hint
+    assert "één onderscheidend kenmerk" not in reference_focus(quoted, ())
