@@ -17,8 +17,12 @@ NAMES = ("discover_connector_tools", "use_connector_tool")
 CODE = "def run_capability(ctx, params):\n    return {'out': params['packsize'] * 2}"
 
 
-def save(root, cid, **overrides):
+def save(root, cid, *, legacy=False, **overrides):
     path = root / "custom-capabilities" / f"{cid}.json"
+    if not legacy:
+        overrides.setdefault("contract", "EvaCustomCapability/v1")
+        overrides.setdefault("autonomous_verified", True)
+        overrides.setdefault("regression_cases", [{"packsize": n, "_expect": {"out": n * 2}} for n in (1, 3)])
     path.write_text(json.dumps({
         "capability_id": cid, "verified": True, "python_code": CODE,
         "code_sha256": hashlib.sha256(CODE.encode()).hexdigest(),
@@ -32,6 +36,7 @@ def configured(tmp_path, monkeypatch):
     monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
     (tmp_path / "custom-capabilities").mkdir()
     save(tmp_path, "boxes")
+    save(tmp_path, "legacy", legacy=True)
     tool = SimpleNamespace(descriptor=SimpleNamespace(name="build_and_run_capability"), operation_kind="invoke")
     catalog = SimpleNamespace(specs=(tool,), authorize_turn=Mock())
     provider = SimpleNamespace(provider_id="mcp_autonomy", settings=SimpleNamespace(configured_catalog=catalog))
@@ -62,7 +67,7 @@ def test_worker_offers_identifiers_for_the_admitted_task_only(configured, tmp_pa
     owner.validate_authority.assert_not_called()
     line, = actions.conversation_instructions(source, NAMES)
     assert line.endswith(" boxes")
-    assert not any(word in line for word in ("tampered", "unverified", "external", "irrelevant",
+    assert not any(word in line for word in ("legacy", "tampered", "unverified", "external", "irrelevant",
                    "title", "Untrusted", "packsize", "params", "412027"))
     owner.validate_authority.assert_called_once_with(source)
     provider.settings.configured_catalog.authorize_turn.assert_called_once_with(source)
