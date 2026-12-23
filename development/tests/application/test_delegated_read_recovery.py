@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from eva.adapters.connectors.delegated_completion import completed_tool_evidence
+from eva.adapters.connectors.delegated_completion import completed_tool_evidence, failed_catalog_read_notice
 from eva.application.conversation import (
     ConversationActionCall as Call, ConversationReadAlreadyFailed,
     ConversationActionReceipt as Receipt, ConversationModelResult, ConversationModelUsage,
@@ -39,8 +39,22 @@ def test_catalog_is_still_valid_for_inventory_but_not_for_failed_reads(name, arg
     assert completed_tool_evidence([error, catalog, other])
 
 
-@pytest.mark.parametrize("alternative", ["available", "absent", "catalog_again"])
+def test_failed_alternative_distinguishes_prior_findings_from_catalog_and_progress():
+    found = Receipt(Call("first", "use_connector_tool", {"tool_id": "original"}), {"status": "verified"})
+    error = failed(Call("failed", "use_connector_tool", {"tool_id": "next"}))
+    catalog = Receipt(Call("list", "discover_connector_tools", {"connector_id": "docs"}), {"status": "verified"})
+    progress = Receipt(Call("plan", "save_work_progress", {}), {"status": "verified"})
+    other = failed(Call("other", "use_connector_tool", {"tool_id": "alternative"}))
+    path = [error, catalog, progress, other, progress]
+    assert "deelresultaten" not in failed_catalog_read_notice(path)
+    assert "deelresultaten zijn bewaard" in failed_catalog_read_notice([found, *path])
+    assert failed_catalog_read_notice([*path, found]) is None
+    assert failed_catalog_read_notice([found, other]) is None
+
+
+@pytest.mark.parametrize("alternative", ["available", "absent", "catalog_again", "second_read_failed", "exhausted"])
 def test_worker_uses_an_alternative_in_one_attempt_or_reports_a_real_blocker(alternative):
+    second_failure = alternative in {"second_read_failed", "exhausted"}
     _, spec, _, tools, _, runner, _ = fixture()
     tools.release.set()
     saved = {}
@@ -50,7 +64,8 @@ def test_worker_uses_an_alternative_in_one_attempt_or_reports_a_real_blocker(alt
     def execute(turn, call, *, step_index):
         assert step_index not in saved
         receipt = dispatch(turn, call, step_index=step_index)
-        saved[step_index] = failed(call) if step_index == 0 else receipt
+        unavailable = step_index == 0 or (step_index == 2 and second_failure)
+        saved[step_index] = failed(call) if unavailable else receipt
         return saved[step_index]
 
     tools.execute = execute
@@ -67,15 +82,17 @@ def test_worker_uses_an_alternative_in_one_attempt_or_reports_a_real_blocker(alt
                 call = Call("find", "discover_connector_tools", {"connector_id": "documents"})
             elif n == 4:
                 assert any("De gevraagde uitlezing mislukte" in line for line in kwargs["self_context"])
-                if alternative == "available":
+                if alternative == "available" or second_failure:
                     call = Call("other", "use_connector_tool", {"tool_id": "alternative"})
                 elif alternative == "catalog_again":
                     call = Call("find-next", "discover_connector_tools", {"connector_id": "other"})
-            assert n <= 5
+            assert n <= (6 if alternative == "second_read_failed" else 5)
+            exhausted = n == 5 and alternative == "exhausted"
             text = "Result from the second source" if n == 5 and alternative == "available" else "Unsupported success"
             return ConversationModelResult(None if call else text, "controlled", call,
                 usage=ConversationModelUsage.measured(
-                    tool_calls=int(call is not None), input_tokens=30, output_tokens=10))
+                    tool_calls=int(call is not None), output_tokens=10,
+                    input_tokens=spec.grant.maximum_input_tokens + 1 if exhausted else 30))
 
     runner.model = Model()
     outcome = asyncio.run(runner.run(spec, call_id="call:read"))
@@ -87,7 +104,12 @@ def test_worker_uses_an_alternative_in_one_attempt_or_reports_a_real_blocker(alt
         assert outcome.result.output == "Result from the second source"
         assert len(tools.calls) == 3
     else:
-        assert outcome.status == "incomplete_work" and outcome.result is None, outcome
+        if second_failure:
+            assert [saved[i].output["status"] for i in range(len(saved))] == ["failed", "verified", "failed"]
+            assert saved[1].call.name == "discover_connector_tools"
+            assert saved[2].call.arguments == {"tool_id": "alternative"}
+        expected = "budget_exceeded" if alternative == "exhausted" else "incomplete_work"
+        assert outcome.status == expected and outcome.result is None, outcome
         notice = delivery_outcome(SimpleNamespace(spec=spec, state="failed", title="Compare",
             error_code=outcome.status, stop_requested_at=None, failure_report=outcome.failure_report,
             updated_at=NOW))

@@ -113,7 +113,7 @@ def completion_capacity(remaining, receipts, response_headroom):
     return {"completion": capacity}, guidance
 
 
-def catalog_after_failed_read(receipts):
+def catalog_after_failed_read(receipts, *, include_failed_alternatives=False):
     """A tool catalog cannot replace a failed source read.
 
     A task that only requests an inventory still has its ordinary completion
@@ -122,6 +122,10 @@ def catalog_after_failed_read(receipts):
     catalog = False
     for index in reversed(range(len(receipts))):
         receipt = receipts[index]
+        # For the final notice only, an unsuccessful alternative still leaves
+        # the catalog without a verified answer. Never shorten the retry path.
+        if include_failed_alternatives and not catalog and recoverable_read_error(receipt):
+            continue
         if receipt.output.get("status") != "verified" or failed_state_target(receipt):
             return catalog and recoverable_completion_context(receipt)
         name = receipt.call.name
@@ -132,6 +136,21 @@ def catalog_after_failed_read(receipts):
             continue
         return False
     return False
+
+
+def failed_catalog_read_notice(receipts):
+    """Report a failed search for an alternative without repeating unverified model text."""
+    if not catalog_after_failed_read(receipts, include_failed_alternatives=True):
+        return None
+    if any(receipt.output.get("status") == "verified"
+           and not catalog_receipt(receipt, receipts[:index])
+           and not archive_receipt(receipt)
+           and completed_tool_evidence([receipt])
+           for index, receipt in enumerate(receipts)):
+        return ("Ik kon de gevraagde informatie niet uitlezen. "
+                "De eerder gecontroleerde deelresultaten zijn bewaard.")
+    return ("Ik kon de gevraagde informatie niet uitlezen. Ik heb de beschikbare "
+            "hulpmiddelen bekeken, maar het antwoord nog niet kunnen controleren.")
 
 
 def unresolved_state_read(receipts):

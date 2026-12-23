@@ -21,7 +21,7 @@ from typing import Any, Callable, Iterable
 from eva.data_paths import runtime_data_dir
 from eva.adapters.connectors.delegated_completion import (
     catalog_after_failed_read, completed_tool_evidence, interrupted_program_notice, recoverable_completion_context, recoverable_read_error,
-    unresolved_state_read,
+    failed_catalog_read_notice, unresolved_state_read,
 )
 from eva.adapters.connectors.mcp_gateway import McpGatewayToolUnreachable, McpGatewayUnavailable
 from eva.adapters.model.contracts import (ConversationModelDeadlineExceeded, ConversationModelRateLimited,
@@ -1390,11 +1390,8 @@ class DelegatedDigitalRunner:
                 # A worker explanation without evidence stays failure data.
                 report = ("Niet afgerond; geen gecontroleerd taakresultaat. "
                           "Onbevestigde verklaring van de uitvoerder: " + reply.text)[:4_096]
-            if (status == "incomplete_work" and actions is not None
-                    and catalog_after_failed_read(actions.receipts)):
-                # Do not forward an unsupported model success or connector diagnostics.
-                report = ("Ik kon de gevraagde informatie niet uitlezen. Ik heb de beschikbare "
-                          "hulpmiddelen bekeken, maar het antwoord nog niet kunnen controleren.")
+            if status in {"incomplete_work", "budget_exceeded"} and actions is not None:
+                report = failed_catalog_read_notice(actions.receipts) or report
             if status == "incomplete_work" and actions is not None and unresolved_state_read(actions.receipts):
                 report = "Ik kon de actuele stand van het gevraagde apparaat niet vaststellen."
             if status in {"incomplete_work", "budget_exceeded"} and actions is not None and discovery_only(actions.receipts):

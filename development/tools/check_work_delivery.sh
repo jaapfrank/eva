@@ -15,7 +15,7 @@ for attempt in {1..30}; do
 done
 dsn="postgresql+psycopg://postgres:$POSTGRES_PASSWORD@127.0.0.1:$port"
 unset POSTGRES_PASSWORD
-for suite in delegated_work_store delegated_work_owner_service delegated_delivery_protocol telegram_backoff telegram_verified_reply home_effect_reply; do
+for suite in delegated_work_store delegated_work_owner_service delegated_delivery_protocol telegram_backoff telegram_verified_reply home_effect_reply work_read_fallback; do
   database="eva2_4b_disposable_$suite"
   if [[ "$suite" == telegram_* || "$suite" == home_effect_reply ]]; then database="eva2_living_disposable_$suite"; fi
   docker exec "$container" createdb -U postgres "$database"

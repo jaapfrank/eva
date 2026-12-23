@@ -19,7 +19,7 @@ from eva.adapters.postgres.delegated_work import _validate_usage
 from eva.bootstrap.delegated_digital_profile import DelegatedDigitalProfile
 from eva.bootstrap.delegated_digital_runner import DelegatedDigitalRunner
 from eva.contracts.canonical_json import canonical_sha256
-from test_conversation import _Memory
+from tests.application.test_conversation import _Memory
 
 NOW = datetime(2026, 9, 23, 12, tzinfo=UTC)
 
