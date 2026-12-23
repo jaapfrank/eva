@@ -18,8 +18,8 @@ from tests.postgres.test_scheduled_failure_return import database
 NOW = datetime(2026, 8, 26, 12, 10, tzinfo=UTC)
 
 
-def test_reply_only_match_respects_exact_binding_erasure_retention_and_private_scope(database):
-    label = "private-history-reply"
+def _history(database, label="private-history-reply"):
+
     scope, _, binding = _seed_authority(database, label)
     owner = _id(label, "principal")
     tenant, installation = "tenant:" + label, "installation:" + label
@@ -34,11 +34,11 @@ def test_reply_only_match_respects_exact_binding_erasure_retention_and_private_s
 
     def exchange(name, *, principal=None, conversation=None, reply_changes=None,
                  erased_source=False, erased_reply=False, expired=False, future=False,
-                 age=timedelta(minutes=5)):
+                 age=timedelta(minutes=5), text="Which option would you recommend?", answer="Consider a warmtepomp."):
         principal = principal or str(owner)
         at = NOW - age
         turn = ConversationTurn.private(tenant, installation, principal, conversation or dashboard,
-            "history-source:" + name, "Which option would you recommend?", at.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            "history-source:" + name, text, at.strftime("%Y-%m-%dT%H:%M:%SZ"))
         doc = ConversationMemoryDocument(tenant_id=tenant, installation_id=installation,
             principal_id=principal, conversation_id=turn.conversation_id, document_id="history-doc:" + name,
             content=turn.text, occurred_at=turn.occurred_at, source_ref=turn.message_id,
@@ -51,7 +51,7 @@ def test_reply_only_match_respects_exact_binding_erasure_retention_and_private_s
             changes["audience"] = MemoryAudience.private_person(principal_id=changes["principal_id"])
         reply_turn = replace(turn, **changes)
         reply = GroundedReply(reply_turn.conversation_id, reply_turn.message_id,
-            "Consider a warmtepomp.", (),
+            answer, (),
             (NOW + timedelta(seconds=1) if future else at + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"), "fixture")
         journal.admit(reply_turn)
         journal.commit_reply(reply_turn, reply)
@@ -64,6 +64,12 @@ def test_reply_only_match_respects_exact_binding_erasure_retention_and_private_s
                 document_id=doc.document_id, operation_sha256="b" * 64, erased_at=NOW)
         return doc
 
+    return exchange, caller, reader, journal, outbox
+
+
+def test_reply_only_match_respects_exact_binding_erasure_retention_and_private_scope(database):
+    exchange, caller, reader, journal, outbox = _history(database)
+    owner = caller.principal_id
     matching = exchange("valid", principal="telegram:101", conversation="telegram:101",
         age=timedelta(days=8))
     exchange("wrong-person", reply_changes={"principal_id": "other-person"})
@@ -96,3 +102,43 @@ def test_reply_only_match_respects_exact_binding_erasure_retention_and_private_s
     telegram = replace(caller, principal_id="telegram:101", conversation_id="telegram:101",
         audience=MemoryAudience.private_person(principal_id="telegram:101"))
     assert reader.search_private_history(telegram, "warmtepomp", now=NOW)[0][0].document_id == matching.document_id
+
+
+def test_private_search_latency_and_accuracy_on_100_exchanges(database, monkeypatch):
+    """Report timings without making CI depend on shared runner speed."""
+    import statistics
+    from time import perf_counter_ns
+    from eva.bootstrap import private_continuity
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(private_continuity, "datetime", Clock)
+    exchange, caller, reader, journal, _ = _history(database, "private-search-timing")
+    runtime = SimpleNamespace(private_person_memory_sources=lambda _: reader, _journal=lambda _: journal)
+    for n in range(100):
+        owner = {} if n % 2 == 0 else {"principal": "telegram:101", "conversation": "telegram:101"}
+        if n >= 90:
+            owner = {"principal": "other-person", "conversation": "telegram:909"}
+        label = "steigerhout" if n in (1, 12, 73, 91) else "kurk"
+        exchange(str(n), principal=owner.get("principal"), conversation=owner.get("conversation"),
+                 age=timedelta(minutes=101 - n),
+                 text=f"Welke bouwstof past bij plan {n}?", answer=f"Advies {n} is {label}.")
+
+    # NullPool opens fresh connections. Only the client compilation cache is cold.
+    database.clear_compiled_cache()
+    samples = []
+    for _i in range(21):
+        start = perf_counter_ns()
+        results = private_continuity.search_private_history(runtime, caller, "bouwstof steigerhout")
+        samples.append((perf_counter_ns() - start) / 1e6)
+        assert len(results) == 3
+        for result, n in zip(results, (73, 12, 1)):
+            assert f"plan {n}?" in result.text and f"Advies {n} is steigerhout." in result.text
+    warm = sorted(samples[1:])
+    print(f"history_ms n=100 cold={samples[0]:.2f} warm_n=20 median={statistics.median(warm):.2f} "
+          f"p95={warm[18]:.2f} max={warm[-1]:.2f}")
+    assert reader.search_private_history(caller, "kameelhoofdstel", now=NOW) == ()
+    assert not private_continuity.search_private_history(runtime, caller, "kameelhoofdstel")

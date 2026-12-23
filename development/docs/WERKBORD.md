@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #358 laat een naam bij ontbrekend bewijs of een groep weg. 193 controles in de werkboom, 192 op de installatie. De bestaande sprekertest voor geregistreerde profielen faalt ook op de vorige laag. De spraakuitvoerder beheert die installatie. Volgende stap bij #106 is SKILL.md apart toetsen en het terugzoeken van gesprekken koud en warm meten.
+Volgende stap: 23 december · #106 toetst 100 pakketgevallen apart van de zoeksnelheid. De geïnstalleerde route vindt drie juiste resultaten uit 100 fictieve uitwisselingen. Eerste zoekactie 64,90 ms en p95 bij herhaling 63,73 ms. Echte mailontvangst blijft open. Volgende stap bij #105 is de algemene schermindeling toetsen zonder fabrikantkoppeling.
 
 ## Voortgang
 
