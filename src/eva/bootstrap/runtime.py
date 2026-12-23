@@ -1374,8 +1374,8 @@ def create_runtime_app() -> FastAPI:
     from eva.bootstrap.eva_heartbeat_runtime import build_eva_heartbeat_bundle, _resolve_runtime_root
     observation_root = _resolve_runtime_root()
     heartbeat_bundle = build_eva_heartbeat_bundle(
-        runtime_root=observation_root,
-        engine=engine,
+        condition_source=getattr(provider_bundle, "event_source", None),
+        runtime_root=observation_root, engine=engine,
         maintenance_model=lambda: model, runtime_loader=lambda: runtime,
         tenant_id=settings.background_tenant_id,
         installation_id=settings.background_installation_id,
