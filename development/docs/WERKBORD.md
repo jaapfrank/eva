@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #342. De WSL-kern en worker gebruiken 09a88038 boven de Telegram-reparatie. Na twee mislukte bronnen verdwijnt onbewezen succes uit de melding en blijven eerdere gecontroleerde stappen herkenbaar. 261 gerichte controles, 85 databasegevallen en 55 controles tegen de installatielaag slagen. RAM blijft boven de grens. Controleer bij #340 de twee opeenvolgende verwijzingen in beide richtingen tussen bevestigde privékanalen.
+Volgende stap: 23 december · #340. Twee aanwijzingen en twee vervolgvragen houden hun volgorde tussen bevestigd Telegram en het privédashboard, in beide richtingen. Vijf proeven op de WSL-laag en 28 verwante controles slagen. Zelfstandig begrip, de echte kanaalwissel en gebruik door het gezin blijven open. Volg #209 voor bronkeuze en #184 voor echte ontvangst. Het RAM-verbruik blijft boven de grens.
 
 ## Voortgang
 
