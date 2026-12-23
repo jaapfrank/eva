@@ -12,6 +12,14 @@ Voor een opdracht via de [MCP-provider](src/eva/providers/mcp_gateway.py) moet d
 
 De netwerkpoort begrenst pieken per toegangssoort. Per seconde zijn maximaal 64 verzoeken met het gatewaytoken en 16 met het registratietoken toegestaan. Bij overschrijding geeft Eva HTTP 429 met een wachttijd van één seconde. Mislukte pogingen en gezondheidscontroles verbruiken geen ruimte voor geldige opdrachten.
 
+## Welke tools zijn beschikbaar?
+
+De [catalogus](src/eva/operations/mcp_plugins/catalog.py) van de ingebouwde gateway bevat 20 tools. De [gateway](src/eva/operations/appliance_mcp_gateway.py) levert voor elk daarvan vier booleaanse [MCP-kenmerken](https://modelcontextprotocol.io/specification/2025-11-25/schema#toolannotations). Een tool met meerdere acties krijgt de kenmerken van de ruimste mogelijkheid. Die aanwijzingen verlenen geen toegang.
+
+De [koppelingstest](development/tests/operations/test_fastmcp_gateway.py) bevat de lijst van 20 namen met de bijbehorende functies. Ze vergelijkt de resultaten van een MCP-client, `/tools` en `/rpc`. Een afzonderlijke proef controleert de routering met vervangende functies zonder echte neveneffecten. Deze proef beoordeelt de interne werking van die functies niet.
+
+De 26 namen uit het oude rapport omvatten ook vijf functies van een [archiefexperiment](development/archive/history/eva2/experiments/pydantic-mcp-discovery-v1/candidate.py) en drie interne functies voor onderzoek, opzoeken en spraak. De scan telde toen 18 namen uit de ingebouwde catalogus. Gebruik bij een geïnstalleerde versie het antwoord op `tools/list` om te zien wat die gateway aanbiedt.
+
 ## Wat de broncodescan vond
 
 [M8ven](https://m8ven.ai/mcp/jaapfrank/eva) bekeek op 6 december 2026 [commit `cb3dc1a`](https://github.com/jaapfrank/eva/commit/cb3dc1a1388ac1bbbddf2435d46ed01385c63a82). De scan omvat ook archiefcode en bewijsstukken. De [standaard Docker-build](Dockerfile) laat de map `development/` buiten de installatie.

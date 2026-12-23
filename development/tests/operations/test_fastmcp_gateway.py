@@ -234,3 +234,41 @@ def _assert_annotations(rest, rpc, sdk) -> None:
             changed = {**row, "annotations": {**row["annotations"], key: not value}}
             assert canonical_sha256(mcp_gateway_catalog_binding(
                 changed, contract=catalog["contract"])) != digest
+
+def test_all_published_names_route_to_the_declared_handler(monkeypatch):
+    """Use real dispatch with inert method boundaries. Never invoke a connector."""
+    from unittest.mock import create_autospec
+    from eva.operations import appliance_mcp_gateway as gateway
+
+    handlers = {
+        "discover_tools": "discover_tools_catalog",
+        "discover_network_and_vault": "discover_overview",
+        "request_owner_connection": "record_connection_request",
+        "read_personal_source": "read_personal_source",
+        "use_vault_service": "execute_service",
+        "build_and_run_capability": "handle_capability_tool",
+        "beheer_gezins_kennisbank": "handle_knowledge_bank_tool",
+        "toon_interactieve_kaart": "handle_spatial_card_tool",
+        "beheer_gezinsbord": "handle_family_board_tool",
+        "lees_webpagina_diep": "handle_deep_web_read_tool",
+        "bestuur_echte_browser": "handle_browser_tool",
+        "maak_en_publiceer_creatie": "handle_creation_tool",
+        "beheer_autonome_missies": "handle_missions_tool",
+        "beheer_dagelijkse_automatiseringen": "handle_scheduled_automations_tool",
+        "aide2_zelfontwikkeling_en_herstel": "handle_aide2_tool",
+        "voer_systeem_en_engineering_uit": "handle_engineering_tool",
+        "beheer_github_issues": "handle_github_issues_tool",
+        "beheer_wandscherm": "handle_wall_dashboard_tool",
+        "beheer_eva_extensies": "handle_eva_extensions_tool",
+        "beheer_werkgeheugen_en_skills": "handle_hermes_memory_and_skills_tool",
+    }
+    assert set(handlers) == {s["name"] for s in BUILTIN_TOOL_DEFINITIONS}
+    hub = create_autospec(UniversalIntegrationHub, instance=True)
+    hub.begin_task_step.return_value = ("", "")
+    personal = create_autospec(gateway.read_personal_source)
+    monkeypatch.setattr(gateway, "read_personal_source", personal)
+    for name, handler in handlers.items():
+        hook = personal if handler == "read_personal_source" else getattr(hub, handler)
+        hook.return_value = {"handler": handler}
+        assert dispatch_hub_tool(hub, name, {}) == {"handler": handler}
+        hook.assert_called_once()
