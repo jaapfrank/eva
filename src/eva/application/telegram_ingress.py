@@ -457,15 +457,19 @@ class TelegramIngressWorker:
                     or message.unresolved_stop_target
                     or message.text is None or message.text.strip().casefold() not in STOP_COMMANDS):
                 continue
-            resolved, conflict = self._resolve_principal(message)
-            if conflict or resolved != principal_id:
-                continue
             if audience.kind == "telegram_group":
+                live = self._bindings_reader() if self._bindings_reader is not None else self._bindings
+                resolved, conflict = self._resolve_principal(message, bindings=live)
+                if conflict or resolved != principal_id:
+                    continue
                 consent = (None if self._group_consent is None else self._group_consent.active_reference(
                     principal_id=principal_id, group_chat_id=message.chat_id, now=self._now(),
                 ))
                 if consent != audience.consent_ref:
                     continue
+            elif not self._private_recipient_current(message, principal_id, self._bindings):
+                # The control poll can outlive the private grant of the active turn.
+                continue
             # Prevent moving on to another ordinary message during this control
             # call. The current provider request itself may still finish.
             with self._active_lock:
