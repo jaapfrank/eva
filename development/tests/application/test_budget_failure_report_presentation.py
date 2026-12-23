@@ -144,3 +144,22 @@ def test_private_status_explains_blocked_program_step_without_changing_delivery(
     assert checked_explanation(work) is None
     work.execution_check = "Andere controle"
     assert checked_explanation(work) == "Andere controle"
+
+
+def test_deadline_before_dispatch_preserves_existing_receipt_and_requires_proof():
+    from eva.application.work_failure_notice import PRE_CALL_DEADLINE
+    from eva.contracts.canonical_json import canonical_sha256
+
+    work = SimpleNamespace(state="needs_help", error_code="deadline_expired", title="Taak",
+        call_id=None, error_fingerprint=canonical_sha256({"error": "deadline_expired"}),
+        stop_requested_at=None, updated_at=datetime(2026, 12, 17, tzinfo=UTC),
+        spec=SimpleNamespace(work_id="work:private", sha256="d"*64))
+    original = delivery_outcome(work)
+    assert isinstance(original, WorkFailureNotice)
+    assert original.output == ("Over Taak: Het duurde te lang en de uitvoering is gestopt. "
+                               "Een begonnen handeling kan al uitgevoerd zijn.")
+    work.error_fingerprint = PRE_CALL_DEADLINE
+    current = delivery_outcome(work)
+    assert isinstance(current, WorkFailureNotice) and "niet gestart" in current.output
+    work.call_id = "already-started"
+    assert delivery_outcome(work) == original

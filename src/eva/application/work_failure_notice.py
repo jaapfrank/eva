@@ -4,6 +4,9 @@ from hashlib import sha256
 import re
 
 
+# Existing receipts bind the previous wording. Only new pre-call failures
+# carry this marker, set by the queue while it still owns an admitted row.
+PRE_CALL_DEADLINE = sha256(b"deadline_expired:before_call:v1").hexdigest()
 FAILURE_STATES = frozenset({"failed", "needs_help", "ambiguous"})
 DELIVERY_STATES = frozenset({"succeeded", "verified"}) | FAILURE_STATES
 _INTERNAL_WORK_ID_RE = re.compile(r"\bwork:[A-Za-z0-9:_-]+\b")
@@ -70,6 +73,10 @@ def checked_explanation(work) -> str | None:
 
 def _notice_explanation(work) -> str | None:
     """Only share the bounded journal explanation for the matching failure state."""
+    if (work.state == "needs_help" and getattr(work, "error_code", None) == "deadline_expired"
+            and getattr(work, "error_fingerprint", None) == PRE_CALL_DEADLINE
+            and getattr(work, "call_id", True) is None):
+        return "De tijdslimiet was al verstreken. Ik ben deze poging niet gestart."
     if (work.state == "failed" and getattr(work, "error_code", None) == "budget_exceeded"
             and getattr(work, "error_fingerprint", None) == sha256(
                 b"_StepNotStarted:step limit before dispatch").hexdigest()):
@@ -129,6 +136,9 @@ def delivery_outcome(work, *, include_execution_check: bool = True):
                 "De eerdere stappen zijn bewaard; de opdracht is nog niet af.")
     elif error_code == "provider_unavailable":
         text = "De dienst die ik nodig had was niet bereikbaar."
+    elif work.state == "needs_help" and (reason := _notice_explanation(work)):
+        context = _INTERNAL_WORK_ID_RE.sub("", context).strip()
+        text = reason
     elif error_code in {"timed_out", "deadline_expired"}:
         text = ("Het duurde te lang en de uitvoering is gestopt. "
                 "Een begonnen handeling kan al uitgevoerd zijn.")
