@@ -199,3 +199,66 @@ def test_deferred_chat_gap_survives_crash_after_earlier_ack(timeline_engine, mon
     assert poll(6) == "processed"
     assert poll(7) == "idle"
     assert [c.args[0].update_id for c in api.send_reply.call_args_list] == [201, 203, 201, 202]
+
+
+def test_command_interruption_before_reply_cannot_repeat_a_mutation(timeline_engine, monkeypatch):
+    msg = TelegramInboundMessage(301, "101", 41, 101, NOW, "/eva regel - 1")
+    api, core, directory = Mock(), Mock(), Mock()
+    api.poll.side_effect = lambda offset: (msg,) if offset <= 301 else ()
+    api.send_reply.return_value = "telegram:101:42"
+    rules = ["a", "b", "c"]
+
+    def delete(*args, **kwargs):
+        rules.pop(0)
+        return ("Verwijderd", None)
+
+    directory.handle_command.side_effect = delete
+
+    def poll(seconds):
+        store = PostgresTelegramIngressStore(timeline_engine, tenant_id="test", installation_id="command")
+        if not seconds:
+            monkeypatch.setattr(store, "prepare_reply", Mock(side_effect=ConnectionError("before commit")))
+        worker = TelegramIngressWorker(api, core, store, TelegramPrincipalBindings((
+            TelegramPrincipalBinding(101, "first", ("101",)),)), person_directory=directory)
+        monkeypatch.setattr(worker, "_now", lambda: NOW + timedelta(seconds=seconds))
+        return worker.run_once()
+
+    with pytest.raises(ConnectionError):
+        poll(0)
+    assert rules == ["b", "c"]
+    assert poll(121) == "processed"
+    assert rules == ["b", "c"]
+    assert poll(122) == "idle"
+    core.respond.assert_not_called()
+    directory.handle_command.assert_called_once()
+    api.send_reply.assert_called_once()
+    assert "niet opnieuw" in api.send_reply.call_args.args[1]
+
+
+@pytest.mark.parametrize("recipient", ["other", None])
+@pytest.mark.parametrize("stage", ["command", "prepared", "sending"])
+def test_changed_recipient_retires_interrupted_command_without_resending(
+        timeline_engine, recipient, stage):
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id="test",
+                                         installation_id=f"rebound-{recipient}-{stage}")
+    msg = TelegramInboundMessage(401, "101", 41, 101, NOW, "/eva regel - 1")
+    job = store.admit(msg, principal_id="first")
+    assert job is not None
+    job = store.claim_command(job, now=NOW)
+    if stage != "command":
+        job = store.prepare_reply(job, TelegramCoreReply(
+            "telegram:101", "telegram:101:41", "Klaar", hashlib.sha256(b"Klaar").hexdigest()), now=NOW)
+    if stage == "sending":
+        assert store.claim_delivery(job, now=NOW) is not None
+    api, core, directory = Mock(), Mock(), Mock()
+    api.poll.return_value = (msg,)
+    worker = TelegramIngressWorker(api, core, store, TelegramPrincipalBindings((
+        TelegramPrincipalBinding(101, recipient, ("101",)) if recipient
+        else TelegramPrincipalBinding(102, "other", ("102",)),)), person_directory=directory)
+    assert worker.run_once() == worker.run_once() == "processed"
+    assert store.next_offset() == 402
+    assert store._timeline.load("telegram-inbound:401").status == (
+        "completed" if stage == "prepared" else "needs_help")
+    api.send_reply.assert_not_called()
+    directory.handle_command.assert_not_called()
+    core.respond.assert_not_called()

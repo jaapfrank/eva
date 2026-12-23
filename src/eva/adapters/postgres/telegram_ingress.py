@@ -142,7 +142,20 @@ class PostgresTelegramIngressStore:
         last = events[-1]
         if last.event_type == "TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION":
             return True
-        if last.event_type != "TELEGRAM_DELIVERY_RATE_LIMITED":
+        if last.event_type in {"TELEGRAM_COMMAND_CLAIMED", "TELEGRAM_DELIVERY_CLAIMED"}:
+            # There may already have been an effect. Never send the outcome
+            # to a different person, or turn the missing proof into a rejection.
+            self._timeline.transition(
+                thread_id=last.thread_id, expected_revision=last.sequence,
+                checkpoint_id=f"{last.thread_id}:uncertain:{last.sequence}",
+                operation_id=last.operation_id, occurred_at=datetime.now(UTC).replace(microsecond=0),
+                data={"reason": "recipient_changed"},
+                event_type="TELEGRAM_EFFECT_UNCERTAIN", phase="effect_uncertain", status="needs_help",
+                retry_count=3, last_error_fingerprint=hashlib.sha256(b"recipient_changed").hexdigest(),
+            )
+            return True
+        if last.event_type not in {"TELEGRAM_DELIVERY_RATE_LIMITED", "TELEGRAM_REPLY_PREPARED",
+                                    "TELEGRAM_INGRESS_ADMITTED"}:
             return False
         self._timeline.transition(
             thread_id=last.thread_id, expected_revision=last.sequence,
@@ -231,7 +244,25 @@ class PostgresTelegramIngressStore:
             state.phase,
             state.revision,
             self._prepared_reply(thread_id),
+            command_deadline=state.deadline if state.phase == "command_claimed" else None,
         )
+
+    def claim_command(self, job: TelegramIngressJob, *, now: datetime) -> TelegramIngressJob:
+        """Fence a local directory mutation before it can change external state."""
+        if job.reply is not None or job.message.chat_id != str(job.message.sender_id):
+            raise ValueError("Telegram command requires an unanswered private update")
+        thread = self._thread_id(job.message.update_id)
+        state = self._timeline.transition(
+            thread_id=thread, expected_revision=job.revision,
+            checkpoint_id=thread + ":command-claimed",
+            operation_id=f"telegram-update:{job.message.update_id}",
+            occurred_at=now, deadline=now + timedelta(seconds=120),
+            data={"update_id": job.message.update_id},
+            event_type="TELEGRAM_COMMAND_CLAIMED", phase="command_claimed",
+            status="waiting_for_proof",
+        )
+        return TelegramIngressJob(job.message, job.principal_id, state.phase, state.revision,
+                                  command_deadline=state.deadline)
 
     def reject_admitted(
         self,

@@ -45,6 +45,10 @@ _LINK_CONFIRM = re.compile(r"^/link\s+(EVA-[A-Z2-9]{12})$")
 _DRAFT_CHUNK_CHARACTERS = 256
 _DRAFT_MINIMUM_INTERVAL_SECONDS = 1.0
 TELEGRAM_MAXIMUM_TEXT_CHARACTERS = 4096
+_DIRECTORY_MUTATIONS = frozenset({
+    "/uitnodigen", "/intrekken", "/heractiveren", "/rol", "/woonplaats", "/eva",
+    "/koppel", "/negeer", "/kamer", "/huisveld", "/kluis", "/wachtwoord",
+})
 STOP_COMMANDS = frozenset({"/stop", "stop deze opdracht", "stop deze opdracht."})
 
 
@@ -248,6 +252,7 @@ class TelegramIngressJob:
     phase: str
     revision: int
     reply: TelegramCoreReply | None = None
+    command_deadline: datetime | None = None
 
 
 class TelegramProviderPort(Protocol):
@@ -610,6 +615,20 @@ class TelegramIngressWorker:
             outgoing_text: str | None = None
             on_delivered = None
             if job.reply is None:
+                if job.phase == "command_claimed":
+                    if job.command_deadline is not None and job.command_deadline > self._now():
+                        deferred[message.chat_id] = 3
+                        continue
+                    reply = self._local_reply(
+                        message, "Ik kan niet controleren of de wijziging is gelukt. "
+                        "Ik voer de opdracht niet opnieuw uit. Controleer de huidige instelling.",
+                    )
+                elif (reply is None and self._person_directory is not None
+                      and message.chat_id == str(message.sender_id) and command
+                      and command.split(maxsplit=1)[0].split("@", 1)[0].lower() in _DIRECTORY_MUTATIONS):
+                    claim_command = getattr(self._store, "claim_command", None)
+                    if callable(claim_command):
+                        job = claim_command(job, now=self._now())
                 try:
                     if message.chat_id.startswith("-"):
                         consent_ref = self._group_reference(message, principal_id)
@@ -665,6 +684,11 @@ class TelegramIngressWorker:
                         )
                     )
                 except Exception as error:
+                    if job.phase == "command_claimed":
+                        # Preserve the durable fence, including when a local
+                        # command raised after applying its change.
+                        deferred[message.chat_id] = 3
+                        continue
                     self._store.fail_processing(job, error, now=self._now())
                     return "processing_failed"
                 outgoing_text = reply.text
