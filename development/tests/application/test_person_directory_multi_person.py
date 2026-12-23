@@ -81,7 +81,9 @@ class _FakeIngressStore:
         self.rejected.append((message.update_id, reason))
         return reason
 
-    def admit(self, message: TelegramInboundMessage, *, principal_id: str) -> TelegramIngressJob | None:
+    def admit(
+        self, message: TelegramInboundMessage, *, principal_id: str, private_grant: str | None = None,
+    ) -> TelegramIngressJob | None:
         self.offset = max(self.offset, message.update_id + 1)
         self.admitted_texts.append((principal_id, message.text))
         return TelegramIngressJob(message=message, principal_id=principal_id, phase="admitted", revision=1)

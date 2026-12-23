@@ -271,7 +271,7 @@ def test_embedded_worker_does_not_wait_for_a_long_stop_poll_after_delivery(monke
         def next_offset(self):
             return 7002 if delivered.is_set() else 7001
 
-        def admit(self, message, *, principal_id):
+        def admit(self, message, *, principal_id, private_grant: str | None = None):
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):
