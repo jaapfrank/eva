@@ -113,3 +113,29 @@ def test_native_installation_records_the_day_where_nightly_reads_it(tmp_path: Pa
     assert observation_file(tmp_path).is_relative_to(isolated)
     monkeypatch.setenv("EVA_HOUSEHOLD_OBSERVATION_FILE", str(path))
     assert observation_file(tmp_path) == path
+
+
+def test_nightly_hook_waits_out_recent_turn_then_runs_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from eva.bootstrap.eva_heartbeat_runtime import _build_house_hooks
+    from types import SimpleNamespace
+    from eva.operations import appliance_mcp_gateway
+
+    monkeypatch.setenv("EVA_TIMEZONE", "UTC")
+    hub = SimpleNamespace(run_due_scheduled_automations=lambda **_kw: None)
+    monkeypatch.setattr(appliance_mcp_gateway, "UniversalIntegrationHub", lambda _path: hub)
+    service = SleepTimeConsolidator(tmp_path)
+    start = NIGHT.replace(hour=3, minute=0)
+    (service.mp_dir / "stage-last-active.txt").write_text((start - timedelta(minutes=5)).isoformat())
+    runs: list[datetime] = []
+
+    def record(_service: object, *, now: datetime, manual: bool) -> dict[str, bool]:
+        assert not manual
+        runs.append(now)
+        return {"ran": True}
+
+    monkeypatch.setattr(SleepTimeConsolidator, "run_consolidation", record)
+    tick = _build_house_hooks(tmp_path)
+    assert tick is not None
+    for minutes in (0, 24, 25, 30, 90, 120):
+        tick(start + timedelta(minutes=minutes))
+    assert runs == [start + timedelta(minutes=25)]

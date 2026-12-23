@@ -217,8 +217,10 @@ def _build_house_hooks(runtime_root: Path | None) -> Callable[[datetime], None] 
             try:
                 from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
 
-                SleepTimeConsolidator(runtime_root).maybe_run_nightly(now=now)
-                state["last_sleep_day"] = day_key
+                result = SleepTimeConsolidator(runtime_root, time_zone=tz_name).maybe_run_nightly(now=now)
+                # A late conversation may still end well inside the quiet window.
+                if result.get("reason") != "conversation_recently_active":
+                    state["last_sleep_day"] = day_key
             except Exception:
                 pass
 
