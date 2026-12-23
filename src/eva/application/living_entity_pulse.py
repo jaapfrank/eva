@@ -292,18 +292,6 @@ class LivingEntityPulseEngine:
             )
             return self._last_analysis
 
-    def record_routine_observation(self, *_: Any, **__: Any) -> None:
-        with self._lock:
-            self._updates_count += 1
-
-    def record_source_watch_event(self, *_: Any, **__: Any) -> None:
-        with self._lock:
-            self._updates_count += 1
-
-    def manage_household_responsibility(self, *_: Any, **__: Any) -> None:
-        with self._lock:
-            self._updates_count += 1
-
     def snapshot(self, *, now: datetime | None = None) -> EntityPulseSnapshot:
         ts = (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._lock:

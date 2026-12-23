@@ -11,70 +11,34 @@ from eva.application.living_entity_pulse import (
 )
 
 
-def test_circadian_and_homeostatic_drive_evolution_is_bounded() -> None:
-    drives = HomeostaticDrives(
-        energy=0.50,
-        social_warmth=0.50,
-        curiosity=0.40,
-        household_harmony=0.90,
-        anticipation=0.25,
-    )
-    evolved = drives.evolve(
-        elapsed_seconds=7200,
-        hour_of_day=14.0,
-        household_quiet=True,
-        unresolved_tensions=0,
-    )
-    assert evolved.energy > drives.energy
-    assert evolved.curiosity > drives.curiosity
-    assert 0.0 <= evolved.household_harmony <= 1.0
+def test_only_measured_input_changes_the_facade_and_outputs_stay_bounded() -> None:
+    engine = LivingEntityPulseEngine(initial_drives=HomeostaticDrives(anticipation=0.25))
+    before = engine.snapshot()
+    engine.evolve(now=datetime.now(UTC) + timedelta(days=1))
+    assert engine.snapshot().drives == before.drives
+    for level, expected in ((10.0, 1.0), (-10.0, 0.0)):
+        engine.evolve(sensory_input={"arousal": level})
+        assert engine.snapshot().drives.anticipation == expected
 
 
-def test_sensory_stimulus_shifts_mood_and_triggers_cortex_threshold() -> None:
-    t0 = datetime(2026, 11, 13, 17, 30, tzinfo=UTC)
-    engine = LivingEntityPulseEngine(activation_threshold=0.68, now=t0)
-    engine.upsert_resident(
-        ResidentMindState(
-            principal_id="owner-1",
-            display_name="Jaap",
-            perceived_mood="gefocust",
-            perceived_energy=0.80,
-            social_receptivity=0.85,
-            current_context_hypothesis="Rondt werkdag af",
-            open_care_threads=("Gezinsdashboard vernieuwen",),
-            updated_at=t0,
-        )
-    )
-    snap = engine.apply_sensory_stimulus(
-        kind="resident_arrived",
-        intensity=0.9,
-        now=t0 + timedelta(minutes=5),
-    )
-    assert snap.mood == "warm_engaged"
-    assert snap.should_wake_cortex is True
-    payload = snap.to_payload()
-    assert payload["contract"] == "EvaLivingEntityPulse/v1"
-    assert len(payload["residents"]) == 1
+def test_stimulus_alone_does_not_invent_people_or_start_an_analysis() -> None:
+    engine = LivingEntityPulseEngine()
+    initial = engine.snapshot()
+    engine.apply_sensory_stimulus(kind="conversation_turn", intensity=0.85)
+    after = engine.snapshot()
+    assert after.drives.anticipation > initial.drives.anticipation
+    assert after.synaptic_memory.updates_count == 1
+    assert not after.residents and not after.jarvis_staged_actions
+    assert after.causal_graph is None and after.last_analysis is None
 
 
-def test_active_inference_prediction_error_updates_resident_receptivity() -> None:
-    t0 = datetime(2026, 11, 13, 12, 0, tzinfo=UTC)
-    resident = ResidentMindState(
-        principal_id="owner-1",
-        display_name="Jaap",
-        social_receptivity=0.90,
-        prediction_confidence=0.85,
-        updated_at=t0,
-    )
-    updated = resident.record_prediction_error(
-        actual_receptivity=0.20,
-        observed_mood="druk_bezet",
-        now=t0 + timedelta(minutes=10),
-    )
-    assert updated.social_receptivity < resident.social_receptivity
-    assert updated.perceived_mood == "druk_bezet"
-    assert updated.prediction_confidence < resident.prediction_confidence
-    assert updated.last_prediction_error > 0.5
+def test_resident_feedback_updates_only_the_matching_person() -> None:
+    engine = LivingEntityPulseEngine()
+    first = engine.upsert_resident(ResidentMindState("resident:first", "First"))
+    engine.record_resident_signal(principal_id="resident:second", actual_receptivity=0.2, observed_mood="druk")
+    one, two = engine.snapshot().residents
+    assert one == first and two.social_receptivity == 0.2 and two.perceived_mood == "druk"
+    assert engine.record_resident_signal(principal_id=two.principal_id, actual_receptivity=1.5).social_receptivity == 1
 
 
 def test_native_fastpath_and_pydantic_v2_cortex_routes(tmp_path, monkeypatch) -> None:
@@ -149,7 +113,8 @@ def test_native_fastpath_and_pydantic_v2_cortex_routes(tmp_path, monkeypatch) ->
         },
     )
     assert res_stim.status_code == 200
-    assert any(r["perceived_mood"] == "druk" for r in res_stim.json()["pulse"]["residents"])
+    assert "residents" not in res_stim.json()["pulse"]
+    assert "druk" not in str(res_stim.json()["pulse"])
 
 
 def test_real_neural_provider_two_phase_hindsight_recall_and_no_scripted_fallback(tmp_path) -> None:
@@ -306,44 +271,37 @@ def test_real_neural_provider_two_phase_hindsight_recall_and_no_scripted_fallbac
     assert phase1.provider == "openai_compatible:qwen2.5:14b"
 
 
-def test_e17_routine_counter_evidence_e18_foresight_e110_curiosity_and_e114_persistence(tmp_path) -> None:
-    persist_file = tmp_path / "living-cortex-state.json"
-    engine1 = LivingEntityPulseEngine(persist_path=persist_file)
-    updated_routine = engine1.record_routine_observation(
-        "routine-healthy-mon-tue",
-        is_exception=True,
-        detail_nl="Vandaag eten we laat wegens een drukke middag.",
-    )
-    assert updated_routine.exceptions_count == 1
-    assert updated_routine.norm_preserved is True
-    assert "Uitzondering vandaag verwerkt" in updated_routine.adjusted_behavior_nl
-    assert persist_file.is_file()
-
-    # E1.14: New engine instance reloads persisted state across restart
-    engine2 = LivingEntityPulseEngine(persist_path=persist_file)
-    snap2 = engine2.snapshot()
-    assert snap2.routines[0].exceptions_count == 1
-    assert snap2.routines[0].norm_preserved is True
-    assert len(snap2.foresight) >= 2
-    assert len(snap2.curiosity_projects) >= 2
-
-
-def test_expected_free_energy_actr_salience_e16_source_watches_and_e111_e112_responsibilities(tmp_path) -> None:
-    import json
-    from dataclasses import replace
+def test_retired_controls_never_report_success_or_increment_any_counter(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-
     from eva.adapters.api.dashboard_access import DashboardAccess
     from eva.adapters.api.dashboard_cortex import install_dashboard_cortex
-    from eva.adapters.model.pydantic_conversation import PydanticConversationModel
+
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    engine = LivingEntityPulseEngine()
+    runtime = SimpleNamespace(_living_pulse_engine=engine)
+    app = FastAPI()
+    install_dashboard_cortex(app, access=DashboardAccess(), runtime=runtime)
+    base = "/internal/v1/dashboard/cortex/"
+    with TestClient(app) as client:
+        for route, payload in (("routine", {"is_exception": True}),
+                               ("source-watch", {"watch_id": "test", "access_available": False}),
+                               *(("responsibility", {"action": action})
+                                 for action in ("adopt", "pause", "resume", "rollback", "take_over", "retire"))):
+            response = client.post(base + route, json=payload)
+            assert response.status_code == 410 and "niets gewijzigd" in response.json()["detail"]
+            assert client.post(base + route, json={"unexpected": True}).status_code == 422
+        assert engine.snapshot().synaptic_memory.updates_count == 0
+        assert engine.snapshot().jarvis_staged_actions == ()
+        assert len(client.get(base + "state").json()["cloud_providers"]["presets"]) >= 14
+
+
+def test_expected_free_energy_and_cognitive_salience() -> None:
     from eva.application.native_fastpath import (
         compute_cognitive_salience_fast,
         compute_expected_free_energy_fast,
     )
-    from eva.bootstrap.optional_model_providers import OptionalConversationModel, OptionalModelProviders
-    from tests.model.test_pydantic_conversation_model import _identity, _memory, _turn
-
     # 1. Karl Friston Expected Free Energy G(π) & Boltzmann posterior P(π)
     winner_id, policies = compute_expected_free_energy_fast(
         0.78, 0.72, 0.65, 0.88, 0.45,
@@ -370,98 +328,6 @@ def test_expected_free_energy_actr_salience_e16_source_watches_and_e111_e112_res
     )
     assert s_high > s_low
     assert 0.0 <= s_high <= 1.0
-
-    # 3. E1.6 Source-Change Watches: callback deduplication & missing-access diagnosis
-    persist_file = tmp_path / "living-cortex-sota.json"
-    engine = LivingEntityPulseEngine(persist_path=persist_file)
-    w1 = engine.record_source_watch_event(
-        "watch-calendar-transition",
-        event_payload_sha256="cb-dentist-1645-sha",
-        summary_nl="Tandartsafspraak verplaatst naar 16:45",
-    )
-    assert w1.deduplicated_callbacks_count == 2  # baseline had 2
-
-    # Duplicate reconnect callback with identical SHA-256 is deduplicated!
-    w2 = engine.record_source_watch_event(
-        "watch-calendar-transition",
-        event_payload_sha256="cb-dentist-1645-sha",
-        summary_nl="Tandartsafspraak verplaatst naar 16:45",
-    )
-    assert w2.deduplicated_callbacks_count == 3
-
-    # Missing access is reported concretely without widening permissions
-    w_missing = engine.record_source_watch_event(
-        "watch-home-energy-sensor",
-        event_payload_sha256="cb-missing-001",
-        summary_nl="Geen geldige sessie",
-        access_available=False,
-    )
-    assert w_missing.access_status == "missing_access"
-    assert w_missing.missing_access_explanation_nl is not None
-    assert "verbreed nooit zelfstandig rechten" in w_missing.missing_access_explanation_nl.lower()
-
-    # 4. E1.11 & E1.12 Household Responsibilities & Provisions: adopt, pause, take_over, rollback
-    r_adopted = engine.manage_household_responsibility(
-        "household-provision:weekday-evening-calm",
-        action="adopt",
-    )
-    assert r_adopted.lifecycle_state == "active"
-    assert r_adopted.adoption_state == "explicitly_adopted"
-
-    r_paused = engine.manage_household_responsibility(
-        "household-provision:weekday-evening-calm",
-        action="pause",
-    )
-    assert r_paused.lifecycle_state == "paused"
-    assert r_paused.adoption_state == "paused_by_owner"
-
-    r_rolled_back = engine.manage_household_responsibility(
-        "household-provision:weekday-evening-calm",
-        action="rollback",
-    )
-    assert r_rolled_back.adoption_state == "rolled_back"
-    assert r_rolled_back.version == 1
-
-    r_taken_over = engine.manage_household_responsibility(
-        "household-provision:zero-token-night-guard",
-        action="take_over",
-    )
-    assert r_taken_over.lifecycle_state == "paused"
-    assert r_taken_over.adoption_state == "paused_by_owner"
-
-    # 5. FastAPI Endpoints & Conversational integration
-    class DummyRuntime:
-        _living_pulse_engine = engine
-
-    app = FastAPI()
-    install_dashboard_cortex(app, access=DashboardAccess(None), runtime=DummyRuntime())
-    client = TestClient(app)
-
-    res_sw = client.post(
-        "/internal/v1/dashboard/cortex/source-watch",
-        json={
-            "watch_id": "watch-calendar-transition",
-            "event_payload_sha256": "cb-dentist-1645-sha",
-            "summary_nl": "Tandartsafspraak verplaatst naar 16:45",
-            "access_available": True,
-        },
-    )
-    assert res_sw.status_code == 200
-    sw_items = res_sw.json()["pulse"]["source_watches"]
-    assert sw_items[0]["deduplicated_callbacks_count"] == 4
-
-    res_rp = client.post(
-        "/internal/v1/dashboard/cortex/responsibility",
-        json={
-            "artifact_id": "household-provision:weekday-evening-calm",
-            "action": "adopt",
-        },
-    )
-    assert res_rp.status_code == 200
-    rp_json = res_rp.json()
-    rp_items = rp_json["pulse"]["responsibilities"]
-    assert rp_items[0]["adoption_state"] == "explicitly_adopted"
-    assert len(rp_json["cloud_providers"]["presets"]) >= 14
 
 
 def test_jepa_world_model_titans_synaptic_memory_sleep_consolidation_and_multi_brain_cloud_failover(
@@ -526,16 +392,11 @@ def test_jepa_world_model_titans_synaptic_memory_sleep_consolidation_and_multi_b
     engine = LivingEntityPulseEngine(persist_path=persist_file)
     engine.record_turn(principal_id="person:jaap", user_text="Hoe is het?")
     sleep_summary = engine.run_sleep_consolidation()
-    assert sleep_summary.cycles_completed >= 2
-    assert "Droomcyclus" in sleep_summary.dream_insight_nl
-
-    staged = engine.decide_jarvis_staged_action("jarvis-stage-mon-tue-menu", decision="confirm")
-    assert staged.status == "confirmed"
-
+    assert sleep_summary.cycles_completed == 1
+    assert sleep_summary.causal_edges_discovered == 0
+    assert engine.decide_jarvis_staged_action("jarvis-stage-mon-tue-menu") is None
     reloaded = LivingEntityPulseEngine(persist_path=persist_file).snapshot()
-    assert reloaded.last_sleep_consolidation.cycles_completed == sleep_summary.cycles_completed
-    assert reloaded.synaptic_memory.updates_count >= 2
-    assert any(a.action_id == "jarvis-stage-mon-tue-menu" and a.status == "confirmed" for a in reloaded.jarvis_staged_actions)
+    assert reloaded.last_analysis is None and reloaded.jarvis_staged_actions == ()
 
     # 5. Cortex Cockpit UI & Endpoints (no fake "1-Klik Zonder API-Key" text, real Cloud Configurator)
     mp_dir = tmp_path / "mp-cortex"
@@ -552,8 +413,7 @@ def test_jepa_world_model_titans_synaptic_memory_sleep_consolidation_and_multi_b
     html = client.get("/internal/v1/dashboard/cortex").text
     assert "Van context naar actie." in html
     assert "Multi-Brein Cloud &amp; Optioneel Lokaal LLM Beheer" in html or "Multi-Brein Cloud & Optioneel Lokaal LLM Beheer" in html
-    assert "JEPA Causaal Wereldmodel" in html
-    assert "Titans O(1) Synaptisch Geheugen" in html
+    assert "Onderzochte signalen" in html and "Geobserveerde stemming" not in html
     assert "1-Klik Zonder API-Key" not in html
     assert "1-Klik Abonnements-LLM Kiezer" not in html
 
@@ -588,13 +448,13 @@ def test_jepa_world_model_titans_synaptic_memory_sleep_consolidation_and_multi_b
 
     res_sleep = client.post("/internal/v1/dashboard/cortex/sleep-consolidate", json={})
     assert res_sleep.status_code == 200
-    assert res_sleep.json()["pulse"]["last_sleep_consolidation"]["cycles_completed"] >= 3
+    assert res_sleep.json()["pulse"]["last_sleep_consolidation"]["cycles_completed"] == 2
 
     res_jarvis = client.post(
         "/internal/v1/dashboard/cortex/jarvis-action",
         json={"action_id": "jarvis-stage-cloud-failover-guard", "decision": "confirm"},
     )
-    assert res_jarvis.status_code == 200
+    assert res_jarvis.status_code == 409
 
     # 6. Multi-Brain Cloud Failover: when primary OpenAI Codex hits 429, fail over to verified Gemini Cloud!
     gemini_calls = []
@@ -678,24 +538,14 @@ def test_jepa_world_model_titans_synaptic_memory_sleep_consolidation_and_multi_b
     assert chk_status["connections"][0]["check_state"] == "ready"
 
     # Simulate primary OpenAI Codex being selected as default (`selected_id == None`) and hitting HTTP 429:
-    orig_baseline_gen = baseline.generate
-
-    def codex_429_If_no_custom_backend(self_or_turn, *a, **kw):
-        raise ConversationModelError("HTTP 429 usage_limit_reached on primary codex")
-
-    # Note: OptionalConversationModel._run_configured_connection copies baseline and sets _model_backend;
-    # so only fail when baseline itself (without OptionalBackend) is called!
-    def smart_gen(turn_arg, *a, **kw):
-        raise ConversationModelError("HTTP 429 usage_limit_reached")
-
-    # Monkeypatch baseline.credential_status to report ready=True so baseline is tried first, then fails with 429!
+    from eva.adapters.model.contracts import ConversationModelRateLimited
     from types import SimpleNamespace
     monkeypatch.setattr(baseline, "credential_status", lambda: SimpleNamespace(ready=True, state="ready"))
     orig_cls_gen = PydanticConversationModel.generate
 
     def conditional_gen(self_model, turn_arg, *a, **kw):
         if self_model is baseline:
-            raise ConversationModelError("HTTP 429 usage_limit_reached")
+            raise ConversationModelRateLimited("HTTP 429 usage_limit_reached")
         return orig_cls_gen(self_model, turn_arg, *a, **kw)
 
     monkeypatch.setattr(PydanticConversationModel, "generate", conditional_gen)
@@ -753,15 +603,15 @@ def test_fase1_liquid_ode_rk4_and_household_head_regie_end_to_end(tmp_path) -> N
         )
     )
 
-    # Pulse engine persists liquid_ode state across restarts
+    # The independent numerical routine does not run inside the compatibility facade.
     persist_file = tmp_path / "living-ode.json"
     engine1 = LivingEntityPulseEngine(persist_path=persist_file)
     engine1.apply_sensory_stimulus(kind="conversation_turn", intensity=0.85)
     snap1 = engine1.snapshot().to_payload()
     assert "liquid_ode" in snap1
-    assert snap1["engine_runtime"]["liquid_ode_rk4_c"] is True
+    assert snap1["liquid_ode"]["native_c_active"] is False
     engine2 = LivingEntityPulseEngine(persist_path=persist_file)
-    assert engine2.snapshot().liquid_ode.state["arousal"] > 0.0
+    assert engine2.snapshot().synaptic_memory.updates_count == 0
 
     # 2. Unprovisioned read-only invariant (must NOT create storage directory!)
     unprov_dir = tmp_path / "unprovisioned-hh"
@@ -905,8 +755,7 @@ def test_fase1_liquid_ode_rk4_and_household_head_regie_end_to_end(tmp_path) -> N
     assert st_res.status_code == 200
     st_json = st_res.json()
     assert st_json["household_head"]["contract"] == "EvaHouseholdHeadView/v1"
-    assert isinstance(st_json["pulse"]["liquid_ode"]["native_c_active"], bool)
-    assert "arousal" in st_json["pulse"]["liquid_ode"]["state"]
+    assert "liquid_ode" not in st_json["pulse"] and "inner_monologue_nl" not in st_json["pulse"]
 
     upd_res = client.post(
         "/internal/v1/dashboard/cortex/household-head",

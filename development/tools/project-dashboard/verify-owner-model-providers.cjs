@@ -12,6 +12,8 @@ const status = { contract: 'EvaModelProviders/v1', scope: 'private_text_conversa
     { kind: 'openai_compatible', label: 'OpenAI-compatible API', installed: true }],
   meaning: 'Alleen jouw gekozen privétekstmodel; bewaren is geen geslaagde verbindingstest.' };
 const mutationLog = [];
+let analyzed = null, privateView = true;
+const stamp = '2026-12-23T12:15:00Z';
 let denied = false, corrupt = false, genericFails = true, reads = 0;
 (async () => {
   let server, origin = process.env.EVA_DASHBOARD_ORIGIN;
@@ -27,6 +29,10 @@ let denied = false, corrupt = false, genericFails = true, reads = 0;
         res.setHeader('content-type', file.endsWith('.js') ? 'text/javascript' : 'text/css'); res.end(fs.readFileSync(file)); return;
       }
       res.setHeader('content-type', 'application/json');
+      if (url.pathname === base + '/cortex/analysis') {
+        if (!privateView) res.writeHead(403);
+        res.end(JSON.stringify({ analyzed_signals: analyzed, analyzed_at: analyzed === null ? null : stamp })); return;
+      }
       if (url.pathname.startsWith(routeBase)) {
         if (denied) { res.writeHead(503); res.end('{}'); return; }
         if (req.method === 'POST') {
@@ -89,6 +95,17 @@ let denied = false, corrupt = false, genericFails = true, reads = 0;
     await panel.getByRole('heading', { name: 'Optionele modelverbindingen', exact: true }).waitFor();
     await panel.getByLabel('Gekozen tekstmodel', { exact: true }).waitFor();
     if (server) {
+      const analysis = page.getByRole('region', { name: 'Signalen uit de gesprekskern' });
+      await analysis.getByText(/nog geen analyse/).waitFor();
+      for (analyzed of [0, 7]) {
+        await analysis.getByRole('button', { name: 'Meting vernieuwen' }).click();
+        await analysis.getByText('Onderzochte signalen uit de gesprekskern · ' + analyzed).waitFor();
+      }
+      privateView = false;
+      await analysis.getByRole('button', { name: 'Meting vernieuwen' }).click();
+      await analysis.getByText('Geen actuele meting beschikbaar.').waitFor();
+      assert.equal(await analysis.getByText(/· 7 ·/).count(), 0);
+      privateView = true;
       assert.equal(mutationLog.length, 0);
       const form = panel.getByRole('form', { name: 'Modelverbinding toevoegen' });
       await form.getByLabel('Naam voor deze verbinding', { exact: true }).fill('Synthetic Claude');

@@ -3,15 +3,13 @@
 Exposes:
 - GET  /internal/v1/dashboard/cortex                     -> 3D Eva Split-Shell Dashboard ("Van context naar actie.")
 - GET  /internal/v1/dashboard/cortex/assets/{asset_name} -> Self-hosted eva.glb & Three.js ES modules
-- GET  /internal/v1/dashboard/cortex/state               -> Real-time Pulse, World Model, Titans, Jarvis & Cloud LLM JSON
+- GET  /internal/v1/dashboard/cortex/state               -> Measured signal analysis and owner settings
 - POST /internal/v1/dashboard/cortex/cloud-provider      -> Real Cloud / Optional Local LLM configure, verify & activate
-- POST /internal/v1/dashboard/cortex/sleep-consolidate   -> Trigger nocturnal episodic sleep consolidation ("dromen")
+- POST /internal/v1/dashboard/cortex/sleep-consolidate   -> Analyze recorded signals on request
 - POST /internal/v1/dashboard/cortex/jarvis-action       -> 1-click Confirm / Dismiss Jarvis staged actions
 - POST /internal/v1/dashboard/cortex/subscription        -> Provider preference & auto-failover toggle
 - POST /internal/v1/dashboard/cortex/stimulus            -> Sensory / Active Inference stimulus
-- POST /internal/v1/dashboard/cortex/routine             -> E1.7 conditional routine counter-evidence
-- POST /internal/v1/dashboard/cortex/source-watch        -> E1.6 source-watch callback deduplication
-- POST /internal/v1/dashboard/cortex/responsibility      -> E1.11/E1.12 household responsibility lifecycle & rollback
+- Retired write routes return 410 after authentication and request validation.
 """
 
 from __future__ import annotations
@@ -27,8 +25,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from eva.data_paths import configured_data_dir, core_model_provider_dir
+from eva.adapters.api.dashboard_initiatives import require_private_view
 from eva.adapters.api.installer_request_json import read_small_json_request
-from eva.application.holostage import HoloStageManager
 from eva.application.home_proprioception import HomeProprioceptionManager
 from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.application.living_entity_pulse import (
@@ -169,7 +167,7 @@ def _build_cloud_providers_summary(runtime: Any, sub_state: dict[str, Any]) -> d
         mp_state = {"selected_id": None, "connections": {}}
 
     codex_ready = False
-    codex_state_text = "ChatGPT/Codex OAuth-sessie staat tijdelijk op rate-limit of mist bundel — Multi-Brein Cloud Failover vangt gesprekken direct op."
+    codex_state_text = "Beschikbaarheid van de ChatGPT-verbinding is niet bevestigd."
     conv_model = getattr(runtime, "_conversation_model", None)
     if conv_model is None and getattr(runtime, "_conversation", None) is not None:
         conv_model = getattr(runtime._conversation, "_model", None)
@@ -288,37 +286,37 @@ def _build_subscription_providers(
 def build_cortex_state_payload(runtime: Any) -> dict[str, Any]:
     engine = _ensure_pulse_engine(runtime)
     now = datetime.now(UTC)
-    pulse = engine.snapshot(now=now).to_payload()
+    snapshot = engine.snapshot(now=now)
+    pulse = {
+        "observed_at": snapshot.observed_at,
+        "analyzed_signals": snapshot.causal_graph.total_events_recorded if snapshot.causal_graph else None,
+        "last_sleep_consolidation": snapshot.last_analysis.model_dump(mode="json") if snapshot.last_analysis else None,
+        "jarvis_staged_actions": [card.model_dump(mode="json") for card in snapshot.jarvis_staged_actions],
+    }
     sub_state = _load_subscription_state()
     cloud_summary = _build_cloud_providers_summary(runtime, sub_state)
     providers = _build_subscription_providers(runtime, sub_state, cloud_summary)
-    household_head = _resolve_household_head_settings(runtime).status(now=now)
+    household = _resolve_household_head_settings(runtime)
+    household_head = household.status(now=now)
+    if not household.state_file.is_file():
+        household_head.update(members=[], updated_at=None)
     home_proprioception = _resolve_home_proprioception(runtime).status(now=now)
-    _, mp_settings = _resolve_model_provider_settings(runtime)
-    holostage_summary = HoloStageManager(mp_settings.directory).build_stage_state(
-        viewer_kind="owner",
-        viewer_label="Gezinshoofd Cockpit",
-        form_factor="cockpit",
-        now=now,
-    )
-
     try:
         health = runtime.health()
         db_state = health.database
         mem_state = health.memory_projection
         ready = health.ready
     except Exception:
-        db_state = "ready"
-        mem_state = "ready"
-        ready = True
+        db_state = mem_state = "unknown"
+        ready = None
 
+    require_private_view()
     return {
         "contract": "EvaLivingCortexState/v1",
         "observed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "pulse": pulse,
         "household_head": household_head,
         "home_proprioception": home_proprioception,
-        "holostage": holostage_summary,
         "cloud_providers": cloud_summary,
         "subscriptions": {
             "selected_provider": sub_state["selected_provider"],
@@ -365,6 +363,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
     @app.get("/internal/v1/dashboard/cortex", response_class=HTMLResponse)
     def cortex_page(request: Request) -> HTMLResponse:
         access.require(request)
+        require_private_view()
         return HTMLResponse(
             CORTEX_HTML,
             headers={
@@ -384,6 +383,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
     @app.get("/internal/v1/dashboard/cortex/assets/{asset_name}")
     def cortex_static_asset(request: Request, asset_name: str) -> FileResponse:
         access.require(request)
+        require_private_view()
         media_type = _CORTEX_STATIC_ASSETS.get(asset_name)
         if media_type is None:
             raise HTTPException(status_code=404, detail="cortex asset not found")
@@ -399,9 +399,20 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
             },
         )
 
+    @app.get("/internal/v1/dashboard/cortex/analysis")
+    def analysis(request: Request) -> JSONResponse:
+        access.require(request)
+        require_private_view()
+        snapshot = _ensure_pulse_engine(runtime).snapshot()
+        result = {"analyzed_signals": snapshot.causal_graph.total_events_recorded if snapshot.causal_graph else None,
+                  "analyzed_at": snapshot.last_analysis.last_consolidated_at if snapshot.last_analysis else None}
+        require_private_view()
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
     @app.get("/internal/v1/dashboard/cortex/state")
     def cortex_state(request: Request) -> JSONResponse:
         access.require(request)
+        require_private_view()
         return JSONResponse(
             build_cortex_state_payload(runtime),
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
@@ -410,6 +421,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
     @app.post("/internal/v1/dashboard/cortex/subscription")
     def select_subscription(request: Request, payload: dict[str, Any]) -> JSONResponse:
         access.require(request)
+        require_private_view()
         try:
             parsed = SubscriptionSelectionRequest.model_validate(payload)
         except Exception as exc:
@@ -427,6 +439,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
     @app.post("/internal/v1/dashboard/cortex/cloud-provider")
     def configure_cloud_provider(request: Request, payload: dict[str, Any]) -> JSONResponse:
         access.require(request)
+        require_private_view()
         try:
             parsed = CloudProviderConfigureRequest.model_validate(payload)
         except Exception as exc:
@@ -438,6 +451,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
             "openai_compatible": "openai_codex",
         }
         control, settings = _resolve_model_provider_settings(runtime)
+        conn_id = None
         keep_fallback = _load_subscription_state().get("auto_fallback") is True
         try:
             if parsed.action == "use_default_codex":
@@ -472,15 +486,18 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        _ensure_pulse_engine(runtime).apply_sensory_stimulus(kind="provider_recovered", intensity=0.7)
+        result = build_cortex_state_payload(runtime)
+        if conn_id is not None:
+            result["configured_connection_id"] = conn_id
         return JSONResponse(
-            build_cortex_state_payload(runtime),
+            result,
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
 
     @app.post("/internal/v1/dashboard/cortex/sleep-consolidate")
     def trigger_sleep_consolidation(request: Request) -> JSONResponse:
         access.require(request)
+        require_private_view()
         _ensure_pulse_engine(runtime).run_sleep_consolidation()
         return JSONResponse(
             build_cortex_state_payload(runtime),
@@ -490,6 +507,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
     @app.post("/internal/v1/dashboard/cortex/jarvis-action")
     def decide_jarvis_action(request: Request, payload: dict[str, Any]) -> JSONResponse:
         access.require(request)
+        require_private_view()
         try:
             parsed = JarvisActionDecisionRequest.model_validate(payload)
         except Exception as exc:
@@ -511,6 +529,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
     @app.post("/internal/v1/dashboard/cortex/stimulus")
     def apply_stimulus(request: Request, payload: dict[str, Any]) -> JSONResponse:
         access.require(request)
+        require_private_view()
         try:
             parsed = CortexStimulusRequest.model_validate(payload)
         except Exception as exc:
@@ -539,61 +558,37 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
     @app.post("/internal/v1/dashboard/cortex/routine")
     def record_routine_observation(request: Request, payload: dict[str, Any]) -> JSONResponse:
         access.require(request)
+        require_private_view()
         try:
-            parsed = RoutineObservationRequest.model_validate(payload)
+            RoutineObservationRequest.model_validate(payload)
         except Exception as exc:
             raise HTTPException(status_code=422, detail="invalid routine observation") from exc
-        engine = _ensure_pulse_engine(runtime)
-        engine.record_routine_observation(
-            parsed.routine_id,
-            is_exception=parsed.is_exception,
-            detail_nl=parsed.detail_nl,
-        )
-        return JSONResponse(
-            build_cortex_state_payload(runtime),
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        raise HTTPException(410, "Deze oude bediening is vervallen. Er is niets gewijzigd.")
 
     @app.post("/internal/v1/dashboard/cortex/source-watch")
     def record_source_watch(request: Request, payload: dict[str, Any]) -> JSONResponse:
         access.require(request)
+        require_private_view()
         try:
-            parsed = SourceWatchEventRequest.model_validate(payload)
+            SourceWatchEventRequest.model_validate(payload)
         except Exception as exc:
             raise HTTPException(status_code=422, detail="invalid source watch event") from exc
-        engine = _ensure_pulse_engine(runtime)
-        engine.record_source_watch_event(
-            parsed.watch_id,
-            event_payload_sha256=parsed.event_payload_sha256,
-            summary_nl=parsed.summary_nl,
-            access_available=parsed.access_available,
-        )
-        return JSONResponse(
-            build_cortex_state_payload(runtime),
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        raise HTTPException(410, "Deze oude bediening is vervallen. Er is niets gewijzigd.")
 
     @app.post("/internal/v1/dashboard/cortex/responsibility")
     def manage_responsibility(request: Request, payload: dict[str, Any]) -> JSONResponse:
         access.require(request)
+        require_private_view()
         try:
-            parsed = ResponsibilityActionRequest.model_validate(payload)
+            ResponsibilityActionRequest.model_validate(payload)
         except Exception as exc:
             raise HTTPException(status_code=422, detail="invalid responsibility action") from exc
-        engine = _ensure_pulse_engine(runtime)
-        engine.manage_household_responsibility(
-            parsed.artifact_id,
-            action=parsed.action,
-            note_nl=parsed.note_nl,
-        )
-        return JSONResponse(
-            build_cortex_state_payload(runtime),
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        raise HTTPException(410, "Deze oude bediening is vervallen. Er is niets gewijzigd.")
 
     @app.post("/internal/v1/dashboard/cortex/household-head")
     def manage_household_head(request: Request, payload: dict[str, Any]) -> JSONResponse:
         access.require(request)
+        require_private_view()
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Ongeldig verzoek")
         action = str(payload.get("action") or "").strip()
@@ -671,6 +666,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
     @app.post("/internal/v1/dashboard/cortex/proprioception")
     async def manage_home_proprioception(request: Request) -> JSONResponse:
         access.require(request)
+        require_private_view()
         if access.token is None and not (
             getattr(runtime, "_dashboard_owner_principal_id", None)
             or getattr(runtime, "_optional_model_providers", None)
