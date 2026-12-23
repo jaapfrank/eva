@@ -39,11 +39,18 @@ else:
     result = portal.call(**request)
 print(json.dumps(result))
 """
-_IDLE = """
+_DATABASE = """
 import json, os, psycopg
 from pathlib import Path
 dsn = Path(os.environ["EVA_DATABASE_DSN_FILE"]).read_text().strip().replace("postgresql+psycopg://","postgresql://")
 with psycopg.connect(dsn,options="-c default_transaction_read_only=on -c row_security=off -c statement_timeout=3000",connect_timeout=3) as db:
+"""
+_PENDING = _DATABASE + """
+    print(json.dumps(db.execute("SELECT EXISTS (SELECT 1 FROM eva_core.operational_checkpoints "
+                                "WHERE phase='repair_investigating' AND status='waiting_for_proof')"
+                                ).fetchone()[0]))
+"""
+_IDLE = _DATABASE + """
     counts=db.execute('''select
  (select count(*) from eva_core.attention_items where lease_expires_at>now()),
  (select count(*) from eva_core.delegated_work_runs where lease_expires_at>now() or (deadline>now() and completed_at is null) or state not in ('needs_help','succeeded','verified','stopped','failed','ambiguous')),
@@ -412,7 +419,9 @@ def main():
         job = load_object(path)
         if job["state"] == "wsl_switching":
             host.rollback(job, lambda updated: _save(path, updated))
-    ready = host.child(_RPC)
+    # A cheap read-only hint avoids constructing a model/worker runtime on
+    # every quiet tick. Only collect() can authorize a new proposal.
+    ready = host.child(_RPC) if host.child(_PENDING) else []
     scopes = {item["binding"]["scope_sha256"] for item in ready}
     scopes.update(p.name for p in roots.glob("*") if p.is_dir())
     if not scopes:

@@ -120,3 +120,19 @@ def test_restart_and_replay(flow, tmp_path, monkeypatch, fault):
         assert state == "blocked" and not log
     else:
         assert state == "completed" and log == ["switch", "ack"] + (["ack"] if fault == "receipt" else [])
+
+
+def test_quiet_timer_checks_only_pending_work(monkeypatch, tmp_path):
+    from eva.operations import wsl_repair_host as host
+    calls = []
+    monkeypatch.setattr(host, "_BASE", tmp_path)
+
+    def poll(self, program):
+        calls.append(program)
+        return len(calls) > 1 if program == host._PENDING else []
+
+    monkeypatch.setattr(host.WslHost, "child", poll)
+    host.main()
+    assert calls == [host._PENDING]
+    host.main()
+    assert calls == [host._PENDING, host._PENDING, host._RPC]
