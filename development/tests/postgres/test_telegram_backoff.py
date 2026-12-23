@@ -457,7 +457,7 @@ def test_private_restart_keeps_original_grant_before_retrying_core_or_delivery(
         assert store._timeline.load(thread).status == "completed"
 
 
-@pytest.mark.parametrize("legacy", ["failed", "matching_reply", "renewed_reply", "failed_after_claim"])
+@pytest.mark.parametrize("legacy", ["failed", "matching_reply", "renewed_reply", "failed_after_claim", "same_after_claim"])
 def test_private_restart_after_upgrade_requires_proof_for_older_admissions(timeline_engine, monkeypatch, legacy):
     scope = _Scope(tenant_id="test", installation_id=f"upgrade-{legacy}")
     old = TelegramInboundMessage(601, "101", 41, 101, NOW, "Controleer dit")
@@ -472,17 +472,17 @@ def test_private_restart_after_upgrade_requires_proof_for_older_admissions(timel
         job = store.prepare_reply(job, TelegramCoreReply(
             "telegram:101", "telegram:101:41", "Klaar", hashlib.sha256(b"Klaar").hexdigest(),
             private_binding_id=_PRIVATE_BINDING), now=NOW)
-    if legacy == "failed_after_claim":
+    if legacy in {"failed_after_claim", "same_after_claim"}:
         job = store.claim_delivery(job, now=NOW)
         assert job is not None
-    if legacy in {"failed", "failed_after_claim"}:
+    if legacy in {"failed", "failed_after_claim", "same_after_claim"}:
         store.fail_processing(job, ConnectionError("interrupted"), now=NOW)
         assert store._timeline.events(thread)[-1].event_type == "RECOVERY_FAILED"
 
     api, core = Mock(), Mock()
     api.poll.side_effect = lambda offset: (old,) if offset <= old.update_id else ()
     api.send_reply.return_value = "telegram:101:502"
-    current = _private_bindings(_PRIVATE_BINDING if legacy == "matching_reply" else _RENEWED_BINDING)
+    current = _private_bindings(_PRIVATE_BINDING if legacy in {"matching_reply", "same_after_claim"} else _RENEWED_BINDING)
     restarted = PostgresTelegramIngressStore(timeline_engine, **scope)
     worker = TelegramIngressWorker(api, core, restarted, current, bindings_reader=lambda: current)
     monkeypatch.setattr(worker, "_now", lambda: NOW + timedelta(seconds=40))
@@ -494,7 +494,7 @@ def test_private_restart_after_upgrade_requires_proof_for_older_admissions(timel
         api.send_reply.assert_called_once_with(old, "Klaar")
     else:
         api.send_reply.assert_not_called()
-    assert restarted._timeline.load(thread).status == ("needs_help" if legacy == "failed_after_claim" else "completed")
+    assert restarted._timeline.load(thread).status == ("needs_help" if legacy in {"failed_after_claim", "same_after_claim"} else "completed")
 
 
 def test_changed_message_cannot_retire_original_update_on_rebinding(timeline_engine):
@@ -508,3 +508,117 @@ def test_changed_message_cannot_retire_original_update_on_rebinding(timeline_eng
         store.admit(changed, principal_id="other", private_grant=f"static:{_RENEWED_BINDING}")
     assert store.admit(original, principal_id="first", private_grant=grant) == job
     assert len(store._timeline.events("telegram-inbound:701")) == 1
+
+
+@pytest.mark.parametrize("change", ["legacy_to_dynamic", "before_prepare", "during_claim", "read_failure"])
+def test_private_grant_survives_interruption_and_is_checked_at_send(timeline_engine, monkeypatch, change):
+    scope = _Scope(tenant_id="test", installation_id=f"grant-{change}")
+    msg = TelegramInboundMessage(95, "101", 41, 101, NOW, "Controleer dit")
+    api, core, dynamic = Mock(), Mock(), Mock()
+    api.poll.side_effect = lambda offset: (msg,) if offset <= msg.update_id else ()
+    api.send_reply.return_value = "telegram:101:501"
+    core.respond.return_value = TelegramCoreReply(
+        "telegram:101", "telegram:101:41", "Klaar", hashlib.sha256(b"Klaar").hexdigest())
+    live = _private_bindings(None if change == "legacy_to_dynamic" else _PRIVATE_BINDING)
+    dynamic.resolve.return_value = None
+    store = PostgresTelegramIngressStore(timeline_engine, **scope)
+
+    def read():
+        if live is None:
+            raise OSError("unavailable")
+        return live
+
+    def poll(store, seconds=0):
+        worker = TelegramIngressWorker(api, core, store, read(), bindings_reader=read, dynamic_bindings=dynamic)
+        monkeypatch.setattr(worker, "_now", lambda: NOW + timedelta(seconds=seconds))
+        return worker.run_once()
+
+    class Interrupted(BaseException):
+        pass
+
+    if change == "before_prepare":
+        admit = store.admit
+
+        def interrupt(*args, **kwargs):
+            assert admit(*args, **kwargs) is not None
+            raise Interrupted
+
+        monkeypatch.setattr(store, "admit", interrupt)
+        with pytest.raises(Interrupted):
+            poll(store)
+        live = _private_bindings(_RENEWED_BINDING)
+    elif change == "legacy_to_dynamic":
+        api.send_reply.side_effect = [TelegramProviderRateLimited(7), "telegram:101:501"]
+        with pytest.raises(TelegramProviderRateLimited):
+            poll(store)
+        api.send_reply.reset_mock()
+        live = TelegramPrincipalBindings((TelegramPrincipalBinding(202, "other", ("202",)),))
+        dynamic.resolve.return_value = "first"
+    else:
+        original = store.claim_delivery
+
+        def switch(*args, **kwargs):
+            nonlocal live
+            job = original(*args, **kwargs)
+            live = None if change == "read_failure" else _private_bindings(_RENEWED_BINDING)
+            return job
+
+        monkeypatch.setattr(store, "claim_delivery", switch)
+        if change == "read_failure":
+            with pytest.raises(OSError):
+                poll(store)
+            api.send_reply.assert_not_called()
+            live = _private_bindings()
+        else:
+            assert poll(store) == "processed"
+    restarted = PostgresTelegramIngressStore(timeline_engine, **scope)
+    poll(restarted, 10)
+    if change == "read_failure":
+        api.send_reply.assert_called_once_with(msg, "Klaar")
+    else:
+        api.send_reply.assert_not_called()
+    if change == "before_prepare":
+        core.respond.assert_not_called()
+    else:
+        core.respond.assert_called_once()
+    assert restarted.next_offset() == msg.update_id + 1
+    assert poll(restarted, 11) == "idle"
+
+
+@pytest.mark.parametrize("revert", [False, True])
+def test_pair_confirmation_cannot_use_an_old_owner_after_poll(timeline_engine, monkeypatch, revert):
+    from eva.application.telegram_pairing import TelegramPairingChallenge, derive_pairing_code, pairing_expiry
+    from eva.bootstrap.telegram_ingress import _compose_worker
+    from eva.adapters.postgres.telegram_pairing import PostgresTelegramPairingStore
+
+    for key in ("EVA_DELEGATED_WORK_OWNER_PRINCIPAL_ID", "EVA_DELEGATED_WORK_OWNER_BINDING_ID"):
+        monkeypatch.delenv(key, raising=False)
+    scope = _Scope(tenant_id="test", installation_id=f"pair-live-{revert}")
+    api, core = Mock(), Mock()
+    secret = b"p" * 32
+    live = _private_bindings()
+    store = PostgresTelegramPairingStore(timeline_engine, trusted_bindings=live, **scope)
+    challenge = TelegramPairingChallenge(
+        derive_pairing_code(secret, telegram_user_id=404, update_id=81001), 404, "404", pairing_expiry(NOW))
+    store.start(challenge, update_id=81001, now=NOW)
+    worker = _compose_worker(engine=timeline_engine, provider=api, core=core,
+        bindings_reader=lambda: live, pairing_secret=secret, **scope)
+    monkeypatch.setattr(worker, "_now", lambda: NOW)
+    live = _private_bindings(_RENEWED_BINDING, principal="second")
+    if revert:
+        ingress = worker._store
+        admit = ingress.admit
+
+        def switch(*args, **kwargs):
+            nonlocal live
+            job = admit(*args, **kwargs)
+            live = _private_bindings()
+            return job
+
+        monkeypatch.setattr(ingress, "admit", switch)
+    msg = TelegramInboundMessage(96, "101", 41, 101, NOW, "/link " + challenge.code)
+    api.poll.return_value = (msg,)
+    api.send_reply.return_value = "telegram:101:501"
+    assert worker.run_once() == "processed"
+    assert store.resolve(telegram_user_id=404, chat_id="404") is None
+    core.respond.assert_not_called()

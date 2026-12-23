@@ -187,7 +187,7 @@ class PostgresTelegramIngressStore:
                 retry_count=3, last_error_fingerprint=hashlib.sha256(b"recipient_changed").hexdigest(),
             )
             return True
-        if stage not in {"TELEGRAM_DELIVERY_RATE_LIMITED", "TELEGRAM_REPLY_PREPARED",
+        if stage not in {"TELEGRAM_RECIPIENT_CHECK_DEFERRED", "TELEGRAM_DELIVERY_RATE_LIMITED", "TELEGRAM_REPLY_PREPARED",
                          "TELEGRAM_INGRESS_ADMITTED"}:
             raise RuntimeError("Telegram recipient change cannot be resolved")
         self._timeline.transition(
@@ -429,7 +429,9 @@ class PostgresTelegramIngressStore:
         if current.status in {"completed", "needs_help"}:
             return None
         if current.phase == "delivery_claimed":
-            if current.deadline is not None and current.deadline <= now:
+            # A recovery event may preserve the phase but clear the lease.
+            # Missing proof cannot authorize replay or hold the offset forever.
+            if current.deadline is None or current.deadline <= now:
                 fingerprint = hashlib.sha256(
                     b"Telegram delivery acceptance is ambiguous after restart"
                 ).hexdigest()
@@ -473,6 +475,22 @@ class PostgresTelegramIngressStore:
             claimed.phase,
             claimed.revision,
             job.reply,
+        )
+
+    def finish_unsent(self, job: TelegramIngressJob, *, retry: bool, now: datetime) -> None:
+        """Release only a fresh claim stopped before the first provider call."""
+        if job.phase != "delivery_claimed" or job.reply is None or job.message.chat_id != str(job.message.sender_id):
+            raise ValueError("Telegram reply has no private delivery claim")
+        thread = self._thread_id(job.message.update_id)
+        self._timeline.transition(
+            thread_id=thread, expected_revision=job.revision,
+            checkpoint_id=f"{thread}:unsent:{job.revision}",
+            operation_id=f"telegram-update:{job.message.update_id}", occurred_at=now,
+            data={"reason": "recipient_unavailable" if retry else "recipient_changed"},
+            event_type=("TELEGRAM_RECIPIENT_CHECK_DEFERRED" if retry
+                        else "TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION"),
+            phase="reply_prepared" if retry else "ingress_rejected",
+            status="active" if retry else "completed",
         )
 
     def defer_delivery(

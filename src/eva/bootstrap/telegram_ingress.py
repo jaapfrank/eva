@@ -466,7 +466,7 @@ def _compose_worker(
         engine,
         tenant_id=tenant_id,
         installation_id=installation_id,
-        trusted_bindings=bindings,
+        trusted_bindings=bindings, bindings_reader=bindings_reader,
     )
     delegated_commands = _delegated_commands(
         engine,

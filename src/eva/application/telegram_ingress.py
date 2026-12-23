@@ -380,6 +380,7 @@ class TelegramIngressWorker:
         self._core = core
         self._store = store
         self._bindings: TelegramPrincipalBindings = bindings
+        self._pairing_bindings = bindings
         self._bindings_reader = bindings_reader
         self._pairing = pairing
         self._group_consent = group_consent
@@ -663,7 +664,7 @@ class TelegramIngressWorker:
                             principal_id=principal_id, group_chat_id=message.chat_id, consent_ref=consent_ref,
                         )
                     if reply is None and audience.kind == "private_person":
-                        reply = self._private_command_reply(raw_message, message, command)
+                        reply = self._private_command_reply(raw_message, message, command, admitted_bindings)
                     if message.print_photo is not None:
                         # Keep OCR out of commands, tools and memory until the person replies.
                         read = getattr(self._provider, "read_print", None)
@@ -756,22 +757,8 @@ class TelegramIngressWorker:
                     binding_id = admitted_bindings.resolve_binding_id(message.sender_id, message.chat_id)
                     stored_reply = replace(stored_reply, private_binding_id=str(binding_id) if binding_id else None)
                 job = self._store.prepare_reply(job, stored_reply, now=self._now())
-            # Recheck after slow work and after restart. A new grant cannot
-            # authorize an old reply. Never relabel a possibly sent message.
-            if message.chat_id.startswith("-") and job.phase != "delivery_claimed":
-                live = self._group_reference(message, principal_id)
-                if live is None or job.reply is None or live.operation_id != job.reply.group_consent_operation:
-                    self._store.reject_admitted(job, reason="group_consent_required", now=self._now())
-                    continue
-            if (message.chat_id == str(message.sender_id) and not pairing_started
-                    and job.phase != "delivery_claimed"):
-                if job.reply is None or not self._private_recipient_current(
-                    message, job.principal_id, admitted_bindings, prepared=job.reply,
-                ):
-                    self._store.reject(message, reason="sender_or_chat_not_authorized")
-                    continue
             try:
-                claimed = self._store.claim_delivery(job, now=self._now())
+                claimed = self._claim_current_reply(job, message, admitted_bindings, pairing_started)
             except TelegramProviderRateLimited as error:
                 deferred[message.chat_id] = error.retry_after_seconds
                 continue
@@ -822,13 +809,60 @@ class TelegramIngressWorker:
             raise _ReplyDeferred(min(deferred.values()))
         return "processed"
 
+    def _claim_current_reply(
+        self, job: TelegramIngressJob, message: TelegramInboundMessage,
+        admitted_bindings: TelegramPrincipalBindings, pairing_started: bool,
+    ) -> TelegramIngressJob | None:
+        # Recheck after slow work and after restart. A new grant cannot
+        # authorize an old reply. Never relabel a possibly sent message.
+        if message.chat_id.startswith("-") and job.phase != "delivery_claimed":
+            live = self._group_reference(message, job.principal_id)
+            if live is None or job.reply is None or live.operation_id != job.reply.group_consent_operation:
+                self._store.reject_admitted(job, reason="group_consent_required", now=self._now())
+                return None
+        if (message.chat_id == str(message.sender_id) and not pairing_started
+                and job.phase != "delivery_claimed"):
+            if job.reply is None or not self._private_recipient_current(
+                message, job.principal_id, admitted_bindings, prepared=job.reply,
+            ):
+                self._store.reject(message, reason="sender_or_chat_not_authorized")
+                return None
+        claimed = self._store.claim_delivery(job, now=self._now())
+        if claimed is None:
+            return None
+        if message.chat_id == str(message.sender_id) and not pairing_started:
+            # A database wait may outlive the authorization checked before the claim.
+            # This path owns a fresh claim and has not entered the provider yet.
+            try:
+                current = self._private_recipient_current(
+                    message, claimed.principal_id, admitted_bindings, prepared=claimed.reply)
+            except Exception:
+                release = getattr(self._store, "finish_unsent", None)
+                if callable(release):
+                    release(claimed, retry=True, now=self._now())
+                raise
+            if not current:
+                finish = getattr(self._store, "finish_unsent", None)
+                if not callable(finish):
+                    raise PermissionError("Telegram recipient changed before sending")
+                finish(claimed, retry=False, now=self._now())
+                return None
+        return claimed
+
     def _private_command_reply(
         self, raw: TelegramInboundMessage, message: TelegramInboundMessage, command: str,
+        admitted: TelegramPrincipalBindings,
     ) -> TelegramCoreReply | None:
         # A previous update can hold the poll offset back. Execute commands
         # only after admission, never when replaying a prepared reply.
         match = _LINK_CONFIRM.fullmatch(command)
         if self._pairing is not None and match is not None:
+            # The pairing store was constructed from the startup grant. Match
+            # admission too, even if the file changed twice during a single poll.
+            sender, chat = message.sender_id, message.chat_id
+            if (admitted.resolve(sender, chat) != self._pairing_bindings.resolve(sender, chat)
+                    or admitted.private_grant(sender) != self._pairing_bindings.private_grant(sender)):
+                return self._local_reply(message, "Je koppeling is gewijzigd. Vraag een nieuwe code aan.")
             return self._local_reply(message, self._pairing.confirm(
                 code=match.group(1), sender_id=message.sender_id,
                 chat_id=message.chat_id, now=self._now(),
