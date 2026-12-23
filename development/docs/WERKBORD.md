@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · E4.16 en E4.11. Na de normale dagverwerking zijn de 272 geschikte bronnen verwerkt, maar de bewijsselectie verloor ook technische conflicten. Herstel het leren van verifieerbare stappen zonder verdwenen gesprekstekst terug te halen. Controleer daarnaast de gezinswaarneming, hervatten op het scherm en blijvende gezinsverantwoordelijkheden. Geen verruiming van rechten, geen gefingeerde acceptatie.
+Volgende stap: 23 december · E4.16 en E4.11. Geïnstalleerd en teruggelezen. AIDE² kan technische conflicten na de dagverwerking opnieuw beoordelen zolang de exacte privébron geldig is. Een geweigerde eerste programma-aanroep kan binnen dezelfde opdracht over naar een rechtstreeks aangeboden hulpmiddel. Geen herhaling bij onzeker effect. Ook de weektelling, het terugdraaien van een voorziening en het sluiten van het geluid op het scherm zijn hersteld. Controleer het volgende echte herstel en het resultaat voor de gebruiker. Behoud de volledige gezinsproef en fysieke schermcontrole als open voorwaarden.
 
 ## Voortgang
 
