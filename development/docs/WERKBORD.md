@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · Alle 19 resterende taken nalopen. De praktijkproef van E4.16 blokkeert geen ander werk. Controleer geheugenbeheer op de huidige installatie, eerdere aannames en correcties, doorlopende verantwoordelijkheden, bronwaarneming en onderhoud. Sluit alleen wat aan de oorspronkelijke criteria voldoet. Behoud de spraakroute en scheid technische controle van werkelijk gebruik.
+Volgende stap: 23 december · Brede controle vóór verdere wijzigingen. Gecontroleerd en geïnstalleerd zijn de afhandeling van laat geheugenbewijs, correcties op verwachtingen, pauze en herstel van voorzieningen, controle van draaiende updates en de keuze van meerdere hulpmiddelen. Na een aanvullende correctie blijft ook websiteplanning vindbaar. Controleer bij de volgende ronde eerst de volledige relevante CI-selectie, inclusief gecombineerde doelen en ingetrokken toegang. Open technische aandachtspunten zijn de overdraagbare export, afwijkende proefbestanden en oudere controles buiten CI. Behoud de spraakroute. Toets E4.11 en E4.16 op later zelfstandig gebruik en houd de praktijkproef apart van technische controles.
 
 ## Voortgang
 
