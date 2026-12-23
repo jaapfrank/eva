@@ -796,3 +796,37 @@ def test_event_stream_auth_rejection_reloads_updated_token_or_backs_off_900s(mon
     assert waits == [900.0, 2.0]
     assert sent_tokens == ["stale-token", "stale-token", "fresh-token"]
 
+
+
+def test_bad_event_time_does_not_disconnect_or_hide_next_state_change(monkeypatch):
+    from threading import Event
+    from unittest.mock import MagicMock
+    from eva.adapters.connectors import home_assistant_events
+
+    def frame(stamp, old="off", new="on"):
+        return json.dumps({"id": 1, "type": "event", "event": {
+            "time_fired": stamp, "data": {"entity_id": "light.desk",
+                "old_state": {"state": old}, "new_state": {"state": new}}}})
+
+    valid = "2026-08-26T14:02:00.500000+02:00"
+    connector = HomeAssistantEventStream(base_url="http://ha.test", token="synthetic")
+    socket = MagicMock()
+    socket.recv.side_effect = [
+        '{"type":"auth_required"}', '{"type":"auth_ok"}', '{"id":1,"type":"result","success":true}',
+        frame("bad-clock"), frame("2026-08-26T12:02:00"), frame("0001-01-01T00:00:00+12:00"),
+        frame("2026-08-26T14:02:00+00:60"), frame(valid, "on", "on"), frame(valid),
+    ]
+    connect = MagicMock()
+    connect.return_value.__enter__.return_value = socket
+    monkeypatch.setattr(home_assistant_events, "connect", connect)
+    stop, seen = Event(), []
+
+    def retain(event):
+        seen.append(event)
+        if event.payload["time_fired"] == valid:
+            stop.set()
+
+    connector._listen_once(stop, retain)
+    connect.assert_called_once()
+    assert [event.payload["time_fired"] for event in seen] == [valid]
+    assert seen[0].occurred_at.isoformat() == "2026-08-26T12:02:00+00:00"
