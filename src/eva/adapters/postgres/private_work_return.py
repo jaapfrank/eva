@@ -121,10 +121,11 @@ class PrivateWorkReturnStore:
             if operation == 'poll':
                 # Query the origin episode directly; the owner's twenty-card UI is
                 # not the queue and cannot starve an older, followed completion.
-                claimed = sa.exists(sa.select(checkpoints.c.thread_id).where(
+                transfer = sa.select(checkpoints.c.thread_id).where(
                     checkpoints.c.tenant_id == runs.c.tenant_id,
                     checkpoints.c.installation_id == runs.c.installation_id,
-                    checkpoints.c.thread_id == delivery_prefix + runs.c.work_id,
+                    checkpoints.c.thread_id == delivery_prefix + runs.c.work_id)
+                claimed = sa.exists(transfer.where(
                     # A second poll waits for the route lock, then sees the first
                     # poll's claim. Only expired text transfers may be reclaimed.
                     sa.true() if voice else sa.or_(
@@ -141,6 +142,9 @@ class PrivateWorkReturnStore:
                     deliverable_states(runs, cutoff),
                     runs.c.stop_requested_at.is_(None),
                     runs.c.retention_until > now, ~claimed)
+                if turn.conversation_id.startswith("dashboard:"):
+                    from eva.adapters.postgres.scheduled_join import bundled_input
+                    query = query.where(sa.or_(sa.exists(transfer), ~bundled_input(runs, now)))
                 if voice:
                     query = query.where(runs.c.created_at >= datetime.fromisoformat(opened['opened_at']))
                 row = connection.execute(query.order_by(runs.c.created_at, runs.c.work_id)

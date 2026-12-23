@@ -208,8 +208,8 @@ class ScheduledOwnerWork:
                 retained = self._request(conn, thread_id)
                 compared = data if "return_binding" in retained else {k: v for k, v in data.items() if k != "return_binding"}
                 # The verified source binding is server-owned, never user input.
-                if ({k: v for k, v in retained.items() if k not in {"watch_pin", "login", "website"}}
-                        != {k: v for k, v in compared.items() if k not in {"watch_pin", "login", "website"}}):
+                if ({k: v for k, v in retained.items() if k not in {"watch_pin", "login", "website", "single_dashboard_summary"}}
+                        != {k: v for k, v in compared.items() if k not in {"watch_pin", "login", "website", "single_dashboard_summary"}}):
                     if "after_login" in data or "website_url" in data:
                         raise login.UnverifiedLogin("This login already has a continuation")
                     raise ValueError("scheduled work changed during replay")
@@ -239,6 +239,8 @@ class ScheduledOwnerWork:
                 dependency = self._dependency(conn, data)
                 if dependency["state"] == "blocked":
                     raise ValueError("the selected predecessor cannot supply a successful result")
+                if not explicit and joins.single_dashboard_summary(self, conn, data):
+                    data["single_dashboard_summary"] = True
             if data["operation"] == "resume":
                 previous = self._load_work(data["work_id"], data)
                 if (previous.state not in {"failed", "ambiguous", "needs_help", "stopped"}

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #340 toetst de modelinvoer bij een onduidelijke verwijzing, twee gekoppelde gebruikers, een gedeeld scherm, een gast en een gewiste bron. 48 controles slagen ook op de geïnstalleerde code. Echt doorvragen blijft een praktijkproef. Nu bij #342 de tweede leesroute combineren met onafhankelijk werk en één gebundeld resultaat.
+Volgende stap: 23 december · #342 toetst één gebundelde uitkomst op het privédashboard bij bronuitval en onafhankelijk werk. 48 controles op de geïnstalleerde code. Eerdere overdrachten en afzonderlijke taken behouden hun eigen ontvangst. Telegram en dagelijks gebruik blijven apart. Volgende stap bij #358 is de beeldkwaliteit bij een onvolledige meting en ontbrekend vergelijkingsbewijs.
 
 ## Voortgang
 

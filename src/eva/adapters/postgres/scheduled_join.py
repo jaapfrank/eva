@@ -232,3 +232,52 @@ def recover(scheduler, conn, row, request, reserved):
     if canonical_sha256(task.strip()) != reserved["joined_task_sha256"]:
         raise JoinUnavailable("De deelresultaten zijn gewijzigd sinds het klaarzetten van de gezamenlijke opdracht.")
     return task
+
+
+def single_dashboard_summary(scheduler, conn, data):
+    """Only the model's one-outcome route uses immediate inputs from one turn."""
+    refs = data.get("after_schedule_id")
+    binding = data.get("return_binding")
+    if (not isinstance(refs, list) or not binding or binding["channel"] != "private_session"
+            or not binding["conversation_id"].startswith("dashboard:")):
+        return False
+    for identifier in refs:
+        source = scheduler._request(conn, identifier)
+        if source.get("immediate") is not True or source.get("return_binding") != binding:
+            return False
+    return True
+
+
+def bundled_input(runs, now):
+    """Exclude automatic interim text only for one same-turn private combination.
+
+    Existing jobs, future follow-ups and scalar dependencies still have their
+    own return. A cancelled or blocked join releases the successful inputs.
+    """
+    from eva.adapters.postgres.operational_timeline import operational_events
+
+    part, group = (operational_checkpoints.alias(name) for name in ("input_schedule", "combined_schedule"))
+    plan = operational_events.alias("combined_request")
+    child = runs.alias("combined_result")
+    request = plan.c.payload["data"]
+    refs = request["after_schedule_id"]
+
+    def same_scope(table):
+        return sa.and_(table.c.tenant_id == runs.c.tenant_id,
+                       table.c.installation_id == runs.c.installation_id)
+
+    active_or_done = sa.exists(sa.select(1).select_from(child).where(
+        same_scope(child), child.c.work_id == group.c.operation_id,
+        child.c.owner_principal_id == runs.c.owner_principal_id,
+        child.c.principal_binding_id == runs.c.principal_binding_id,
+        child.c.state.not_in(("failed", "ambiguous", "needs_help", "stopped")),
+        child.c.retention_until > now, child.c.stop_requested_at.is_(None)
+    ).correlate(runs, group))
+    return sa.and_(runs.c.state.in_(("succeeded", "verified")), sa.exists(sa.select(1).where(
+        same_scope(part), part.c.operation_id == runs.c.work_id, part.c.phase == "dispatched",
+        same_scope(plan), plan.c.event_type == "WORK_START_SCHEDULED", plan.c.sequence == 1,
+        request["single_dashboard_summary"].astext == "true", refs.has_key(part.c.thread_id),
+        same_scope(group), group.c.thread_id == plan.c.thread_id,
+        sa.or_(group.c.phase.in_(("scheduled", "launching")),
+               sa.and_(group.c.phase == "dispatched", active_or_done))
+    ).correlate(runs)))
