@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #344 toont afwijzingen en schermt interne redenen en gastgegevens af. Controleer in #73 de persoonlijke stijl bij een expliciet gekozen of ingetrokken modelroute.
+Volgende stap: 23 december · #73 en #344 zijn gecontroleerd op modelwissel, persoonlijke stijl en achterhaalde voorstellen. Controleer nu de toelating en bezorging van timers en modelopdrachten in #341.
 
 ## Voortgang
 

@@ -4,10 +4,12 @@ from dataclasses import replace
 from pathlib import Path
 
 from eva.data_paths import core_model_provider_dir
+from eva.contracts.living_cortex import subscription_fallback_allowed
 from eva.domain.lean_policy_gate import CloudFailoverRequest, decide_cloud_failover
 from time import monotonic
 import asyncio
 import importlib.util
+import json
 import os
 import threading
 
@@ -361,8 +363,6 @@ class OptionalConversationModel:
             raise _FailoverEligibleAttemptError(exc) from None
 
     def generate(self, turn, *args, **kwargs):
-        import json
-
         if (
             turn.audience.kind not in ("private_person", "household")
             or not turn.conversation_id.startswith(self._INTERACTIVE_CONVERSATION_PREFIXES)
@@ -384,7 +384,7 @@ class OptionalConversationModel:
         if sub_candidate.exists():
             try:
                 sub_data = json.loads(sub_candidate.read_text(encoding="utf-8"))
-                auto_fallback = bool(sub_data.get("auto_fallback", False))
+                auto_fallback = subscription_fallback_allowed(sub_data)
             except Exception:
                 auto_fallback = False
 
@@ -478,26 +478,24 @@ class OptionalConversationModel:
             raise ConversationModelError("all configured model providers failed") from None
 
     def _generate_with_subscription_state(self, sub_file: Path, turn, *args, state: dict | None = None, **kwargs):
-        import json
-
         try:
             sub_state = json.loads(sub_file.read_text(encoding="utf-8"))
-        except Exception:
-            return self.baseline.generate(turn, *args, **kwargs)
-        selected_provider = sub_state.get("selected_provider", "openai_codex")
-        auto_fallback = bool(sub_state.get("auto_fallback", False))
+        except (OSError, ValueError):
+            raise ConversationModelUnavailable("subscription selection unreadable") from None
+        selected_provider = sub_state.get("selected_provider") if isinstance(sub_state, dict) else None
+        if selected_provider not in ("openai_codex", "gemini_argon", "claude_subscription"):
+            raise ConversationModelUnavailable("subscription selection invalid")
+        auto_fallback = subscription_fallback_allowed(sub_state)
         settings_state = state if state is not None else self.control.settings.read()
 
-        preferred_kind = (
-            "gemini"
-            if selected_provider == "gemini_argon"
-            else ("anthropic" if selected_provider == "claude_subscription" else None)
-        )
+        preferred_kind = {"gemini_argon": "gemini", "claude_subscription": "anthropic"}.get(selected_provider)
         last_error: BaseException | None = None
         attempted_ids: set[str] = set()
 
         if preferred_kind is not None:
             for conn_id in self._ready_cloud_failover_ids(settings_state, preferred_kind=preferred_kind):
+                if settings_state["connections"][conn_id]["kind"] != preferred_kind and not auto_fallback:
+                    continue
                 attempted_ids.add(conn_id)
                 try:
                     res = self._invoke_with_failover_fence(
@@ -528,7 +526,8 @@ class OptionalConversationModel:
                             raise exc
                         raise ConversationModelError("preferred cloud provider failed") from None
                     continue
-
+            if not auto_fallback:
+                raise ConversationModelUnavailable("selected provider unavailable")
         if (
             decide_cloud_failover(
                 CloudFailoverRequest(
