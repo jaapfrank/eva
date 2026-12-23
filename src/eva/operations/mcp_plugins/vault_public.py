@@ -1,6 +1,4 @@
 """Owner-authorized public JSON reads with a fixed, credential-free endpoint."""
-from __future__ import annotations
-
 import hashlib
 import http.client
 import ipaddress

@@ -210,7 +210,8 @@ class VaultProtocolsMixin:
                 result["matches_truncated"] = len(uids) > limit
             return result
 
-    def _exec_rest_api(self, sid: str, cfg: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    def _exec_rest_api(self, sid: str, cfg: dict[str, Any], params: dict[str, Any], *,
+                       credentials: tuple[str, str] | None = None) -> dict[str, Any]:
         base_url, auth_mode, vtls = str(cfg["base_url"]).rstrip("/"), str(cfg.get("auth_mode") or "api_key"), bool(cfg.get("verify_tls", False))
         method, path = str(params.get("method") or "GET").upper(), str(params.get("path") or "/")
         # A login card names the complete protected GET, including its path.
@@ -225,8 +226,8 @@ class VaultProtocolsMixin:
                 or ".." in unquote(requested.path).split("/") or "\\" in unquote(requested.path)):
             raise PermissionError("Pad buiten goedgekeurd basisadres")
         hdrs: dict[str, str] = {"Accept": "application/json"}
-        if sid in self.vault.list_metadata():
-            u, s = self._get_credentials(sid)
+        if credentials is not None or sid in self.vault.list_metadata():
+            u, s = credentials if credentials is not None else self._get_credentials(sid)
             ch = str(cfg.get("header_name") or "").strip()
             hdrs[ch or ("X-API-Key" if auth_mode == "api_key" else "Authorization")] = s if (ch or auth_mode == "api_key") else (f"Basic {base64.b64encode(f'{u}:{s}'.encode()).decode('ascii')}" if auth_mode == "basic_auth" and u else f"Bearer {s}")
         b_raw = json.dumps(params["body"]).encode("utf-8") if params.get("body") is not None else None
