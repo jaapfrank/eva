@@ -325,12 +325,19 @@ under a private `model-providers` directory. Credentials use InstallerSecretStor
 GET responses never return them. Reading status or saving configuration makes no
 provider call. Checks may incur provider usage and are never automatically retried.
 
-Selection applies to private website/Telegram model generations through the same
-conversation, memory, journal and action contracts. Durable background work, native
-research and initiative retain their configured Astra subscription route. Voice
-uses the existing connection unchanged. A failed selected provider does not resend
-family context to a fallback provider. Disable blocks the next admission; already
-dispatched work may finish. Remote endpoints require HTTPS.
+An installed zero external spend cap blocks remote connection checks, selection,
+interactive dispatch and backup use. Existing subscriptions and local compatible
+endpoints remain available. A positive cap is not a running euro ledger. Set a
+hard billing limit with the provider. Local proxies can have their own upstream costs.
+
+Selection covers interactive model turns on the dashboard, private Telegram and
+WhatsApp, voice through the conversation core and shared household conversations.
+The separate realtime voice connection and Telegram groups retain their own routes.
+Durable digital work uses the worker model sealed in the task profile. Native
+research, initiative and memory extraction have separate configurations. The
+optional conversation selector does not authorize sending those jobs to a new
+provider. Automatic failover requires explicit opt-in. Disable blocks the next
+admission. Already dispatched work may finish. Remote endpoints require HTTPS.
 
 For packaged installs use the `optional-models` project extra. Reproducible Docker
 builds accept `--build-arg INSTALL_OPTIONAL_MODELS=1` with the two extra wheels from

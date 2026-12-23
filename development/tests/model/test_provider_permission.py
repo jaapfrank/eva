@@ -105,3 +105,21 @@ def test_explicit_failover_keeps_preference_but_revocation_during_cooldown_stops
     with pytest.raises(ConversationModelError):
         model.generate(turn, _identity(), _memory(), ())
     assert calls == ["test-model", "backup", "test-model"]
+
+
+def test_zero_budget_excludes_remote_backup_even_with_explicit_fallback(tmp_path):
+    from tests.model.test_pydantic_conversation_model import _runtime_budget
+
+    calls = []
+    baseline, control, key = configured(tmp_path, "openai_compatible", lambda request: calls.append(request))
+    baseline._resource_budget = _runtime_budget()
+    control.settings.record_check(key, ready=True, usage=None)
+    state = control.settings.directory / "subscription-llm-state.json"
+    state.write_text(json.dumps({"selected_provider": "openai_codex", "auto_fallback": True}), encoding="utf-8")
+
+    control.mark_cooldown("__baseline_codex__", seconds=60)
+    model = OptionalConversationModel(baseline, control)
+    with pytest.raises(ConversationModelError):
+        model.generate(replace(_turn(), conversation_id="telegram:test"), _identity(), _memory(), ())
+    assert calls == []
+    assert control.status()["connections"][0]["budget_blocked"] is True
