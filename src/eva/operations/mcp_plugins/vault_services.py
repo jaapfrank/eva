@@ -16,6 +16,7 @@ from eva.operations.mcp_plugins.common import (
     SERVICE_ID_RE, detect_local_unifi_console, read_private_json, slugify_id, utc_now_iso, write_private_json,
 )
 from eva.operations.mcp_plugins.vault_public import public_service
+from eva.operations.mcp_plugins.vault_rest import rest_request
 
 
 class VaultServicesMixin:
@@ -263,10 +264,15 @@ class VaultServicesMixin:
             has_cred = sid in self.vault.list_metadata()
             return {"ok": has_cred, "service_id": sid, "service_kind": "vault_only", "summary_nl": f"Kluisgeheim '{sid}' is veilig versleuteld beschikbaar voor Python-vaardigheden (`service_id='{sid}'`)."}
         try:
+            if kind in {"rest_api", "openai_realtime", "gemini_live"}:
+                return rest_request(self, sid, cfg, params)
             dispatch = {"unifi_network": self._exec_unifi_network, "unifi_protect": self._exec_unifi_protect, "calendar": self._exec_calendar, "email": self._exec_email, "smb": self._exec_smb_service, "samba": self._exec_smb_service, "ssh": self._exec_ssh_service, "sftp": self._exec_ssh_service}
-            res = dispatch[kind](sid, cfg, operation, params) if kind in dispatch else self._exec_rest_api(sid, cfg, params)
-        except Exception as exc:
-            return {"ok": False, "status": "error", "service_id": sid, "message_nl": f"Actie '{operation}' op '{sid}' mislukt: {exc}"}
+            if kind not in dispatch:
+                return {"ok": False, "status": "unsupported_service", "service_id": sid}
+            res = dispatch[kind](sid, cfg, operation, params)
+        except Exception:
+            return {"ok": False, "status": "error", "service_id": sid,
+                    "message_nl": "De dienst kon de aanvraag niet verwerken."}
         if isinstance(res, dict) and res.get("ok") is True:
             with connection.registry(self) as svcs:
                 if svcs.get(sid) == cfg:

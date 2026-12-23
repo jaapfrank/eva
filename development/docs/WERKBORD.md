@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #209 dezelfde vraag in één gesprek en als apart onderzoek vergeleken. Toegang na intrekking ook voor korte opzoekacties hersteld. Hierna #364 controleren wanneer de kluis om toegang vraagt en hoe een time-out en intrekking doorwerken.
+Volgende stap: 23 december · #364 afgeschermde REST-koppeling na gewijzigde of ingetrokken toegang gecontroleerd. Hierna #342 herhaling na een verloren schakelantwoord, een tweede onderbreking en het intrekken van toegang toetsen.
 
 ## Voortgang
 
