@@ -1348,7 +1348,7 @@ class ApplianceSetupService:
                         "tier": tier.tier,
                         "label": tier.label,
                         "summary": tier.summary,
-                        "postgres_shared_buffers_mb": tier.postgres_shared_buffers_mb,
+                        "postgres_shared_buffers_mb": self._postgres_cache_mb(tier.postgres_shared_buffers_mb),
                         "hindsight_threads": tier.hindsight_threads,
                     }
                     for tier in HARDWARE_TIERS.values()
@@ -2497,9 +2497,9 @@ class ApplianceSetupService:
     def _fetch_telegram_bot_username(token: str) -> str:
         return probe_telegram_bot_username(token, timeout_seconds=5.0)
 
-    # ------------------------------------------------------------------
-    # Step 5: Apply installation / reconfigure & portable export
-    # ------------------------------------------------------------------
+    def _postgres_cache_mb(self, default_mb: int) -> int:
+        flag = self.runtime_root / "postgres-cache-64mb"
+        return min(64, default_mb) if flag.is_file() and not flag.is_symlink() else default_mb
 
     def _compose_yaml(self, state: Mapping[str, Any], arch: str) -> str:
         tier_profile = HARDWARE_TIERS[state["hardware"]["tier"]]
@@ -2511,7 +2511,7 @@ class ApplianceSetupService:
                 f"    image: {POSTGRES_IMAGE}",
                 "    container_name: eva2-local-postgres",
                 "    restart: unless-stopped",
-                f'    command: ["postgres", "-c", "shared_buffers={tier_profile.postgres_shared_buffers_mb}MB", "-c", "plan_cache_mode=force_custom_plan"]',
+                f'    command: ["postgres", "-c", "shared_buffers={self._postgres_cache_mb(tier_profile.postgres_shared_buffers_mb)}MB", "-c", "plan_cache_mode=force_custom_plan"]',
                 "    ports:",
                 '      - "127.0.0.1:5432:5432"',
                 "    environment:",
