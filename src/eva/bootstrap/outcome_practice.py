@@ -80,7 +80,7 @@ def _steps(conn, owner, now, log):
     private = log.actor.table
     eligible = sa.select(a.c.thread_id, log.thread_id.label("source"), log.actor, log.channel, log.reply_at, log.finished,
                          log.occurred_at.label("started")).select_from(a.join(private, sa.and_(
-        log.question, log.actor == admission["principal_id"].astext,
+        log.question | log.archived_step, log.actor == admission["principal_id"].astext,
         log.thread_id == sa.literal("conversation:") + admission["source_message_id"].astext,
         log.channel == admission["conversation_id"].astext, log.occurred_at == a.c.occurred_at
     ))).where(a.c.tenant_id == owner._scope.tenant_id, a.c.installation_id == owner._scope.installation_id,

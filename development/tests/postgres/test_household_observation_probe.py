@@ -1,5 +1,5 @@
 """Disposable scope check with synthetic aggregate events only."""
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from sqlalchemy.engine import Engine
@@ -31,3 +31,23 @@ def test_runtime_journal_is_distinct_from_dashboard_and_other_installations(time
     assert result["verified_tool_effects_7d"] == 2
     assert result["delegated_work_completed_7d"] == 0
     assert result == probe()
+
+
+def test_activity_counts_only_seven_utc_dates_and_ignores_future_events(timeline_engine: Engine):
+    scope = TimelineScope(uuid4(), uuid4())
+    journal = PostgresOperationalTimeline(timeline_engine, scope)
+    now = datetime.now(UTC).replace(microsecond=0)
+    for days in range(7):
+        key = f"synthetic-day-{days}"
+        journal.create_thread(thread_id=key, checkpoint_id=key, event_type="INGRESS_COMMITTED",
+                              occurred_at=now.replace(hour=0, minute=0, second=0) - timedelta(days=days), data={})
+    journal.create_thread(thread_id="edge", checkpoint_id="edge", event_type="INGRESS_COMMITTED",
+                          occurred_at=now.replace(hour=23, minute=59, second=59) - timedelta(days=7), data={})
+    for event in ("INGRESS_COMMITTED", "STATE_VERIFIED"):
+        journal.create_thread(thread_id=event, checkpoint_id=event, event_type=event,
+                              occurred_at=now + timedelta(hours=1), data={})
+    result = PostgresHouseholdObservationProbe(
+        timeline_engine, tenant_id=scope.tenant_id, installation_id=scope.installation_id)()
+    assert result["active_ingress_days_7d"] == 7
+    assert result["ingress_turns_24h"] == 1
+    assert result["verified_tool_effects_7d"] == 0

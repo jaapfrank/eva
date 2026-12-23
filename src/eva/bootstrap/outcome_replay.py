@@ -4,6 +4,7 @@ from datetime import datetime, UTC, timedelta
 import logging
 import threading
 import time
+from types import SimpleNamespace
 
 import sqlalchemy as sa
 
@@ -54,7 +55,70 @@ def _private_source(data, private):
                      data["message_id"].astext).in_(private)
 
 
-def _observations(conn, owner, principals, now, private):
+def _compacted_tool_events(conn, owner, private, now) -> set[bytes]:
+    """Authorize only the technical replay of a still-bound, compacted exchange."""
+    from eva.adapters.postgres.operational_timeline import operational_checkpoints
+    from eva.application.memory_source_lifecycle import compacted_private_memory_source_from_data
+    from eva.adapters.postgres.memory_outbox import PostgresMemoryOutbox
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+    from eva.application.conversation import ConversationConflict
+    from eva.contracts.timestamps import format_required_utc_timestamp
+
+    approved: set[bytes] = set()
+    if not private:
+        return approved
+    m, q, r = (operational_events.alias(k) for k in ("source", "question", "answer"))
+    doc, question, reply = (x.c.payload["data"] for x in (m, q, r))
+    c = operational_checkpoints.alias("completed_source")
+    a = operational_events.alias("tool").c
+    admitted = sa.select(a.payload["data"]["source_message_id"].astext).where(
+        a.tenant_id == owner._scope.tenant_id, a.installation_id == owner._scope.installation_id,
+        a.event_type == "TOOL_REQUEST_ADMITTED", a.occurred_at.between(now - timedelta(days=14), now))
+    proof = doc["content_compaction"]
+    stmt = sa.select(m.c.payload, m.c.payload_sha256, m.c.thread_id, q.c.occurred_at,
+        q.c.payload, q.c.payload_sha256, r.c.payload, r.c.payload_sha256).select_from(
+        m.join(c, sa.and_(m.c.tenant_id == c.c.tenant_id, m.c.installation_id == c.c.installation_id,
+                          m.c.thread_id == c.c.thread_id))
+        .join(q, sa.and_(q.c.tenant_id == m.c.tenant_id, q.c.installation_id == m.c.installation_id,
+            q.c.thread_id == sa.literal("conversation:") + doc["source_ref"].astext))
+        .join(r, sa.and_(r.c.tenant_id == q.c.tenant_id, r.c.installation_id == q.c.installation_id,
+                         r.c.thread_id == q.c.thread_id))).where(
+        m.c.tenant_id == owner._scope.tenant_id, m.c.installation_id == owner._scope.installation_id,
+        m.c.event_type == "MEMORY_RETAIN_QUEUED", m.c.sequence == 1, m.c.occurred_at == q.c.occurred_at,
+        q.c.occurred_at.between(now - timedelta(days=14), now), r.c.occurred_at.between(q.c.occurred_at, now),
+        c.c.phase.in_(("memory_retained", "memory_not_selected")), c.c.status == "completed",
+        sa.or_(doc["retention_until"].astext.is_(None),
+               doc["retention_until"].astext > now.strftime("%Y-%m-%dT%H:%M:%SZ")),
+        doc["source_ref"].astext.in_(admitted),
+        doc.has_key("content_compaction"), ~doc.has_key("content"), ~doc.has_key("content_erasure"),
+        _private_source(question, private), q.c.event_type == "INGRESS_COMMITTED", q.c.sequence == 1,
+        r.c.event_type == "REPLY_COMMITTED", r.c.sequence > 1, q.c.checkpoint_id == q.c.thread_id + ":ingress",
+        r.c.checkpoint_id == r.c.thread_id + ":reply", question["kind"].astext == "conversation_ingress",
+        reply["kind"].astext == "conversation_reply", sa.func.coalesce(reply["response_mode"].astext, "reply") == "reply",
+        *(question[k].astext.is_(None) for k in ("origin", "observation_binding", "reply_context_sha256", "media_context_sha256")),
+        *(sa.and_(~d.has_key("text"), ~d.has_key("content_erasure"), d["project_id"].astext.is_(None),
+            d["content_compaction"] == proof, d["message_id"].astext == doc["source_ref"].astext,
+            d["conversation_id"].astext == doc["conversation_id"].astext,
+            d["principal_id"].astext == doc["principal_id"].astext) for d in (question, reply)))
+    for row in conn.execute(stmt):
+        try:
+            source = compacted_private_memory_source_from_data(_data(row))
+            if (source.tenant_id != owner._tenant_id or source.installation_id != owner._installation_id
+                    or source.privacy_class != "internal" or source.evidence_ref != "conversation-reply:" + source.source_ref
+                    or source.occurred_at != format_required_utc_timestamp(row.occurred_at)
+                    or source.content_compaction.compacted_at > now.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    or row.thread_id != PostgresMemoryOutbox._thread_id(source.document_id)):
+                continue
+            for payload, digest in ((row[4], row[5]), (row[6], row[7])):
+                data = _data(SimpleNamespace(payload=payload, payload_sha256=digest))
+                PostgresConversationJournal._require_compacted_content(data)
+            approved.update((bytes(row[5]), bytes(row[7])))
+        except (ConversationConflict, ValueError, RuntimeError):
+            continue
+    return approved
+
+
+def _observations(conn, owner, principals, now, private, compacted=()):
     # Join retained owner ingress to the exact admitted step. Never read conversation text.
     a, b, i = (operational_events.alias(k) for k in ("admission", "verification", "ingress"))
     admitted, ingress = a.c.payload["data"], i.c.payload["data"]
@@ -73,7 +137,7 @@ def _observations(conn, owner, principals, now, private):
         i.c.event_type == "INGRESS_COMMITTED", _private_source(ingress, private), ingress["kind"].astext == "conversation_ingress",
         ingress["project_id"].astext.is_(None), ingress["observation_binding"].astext.is_(None),
         ingress["origin"].astext.is_(None), sa.not_(ingress.has_key("content_erasure")),
-        sa.not_(ingress.has_key("content_compaction")), admitted["principal_id"].astext.in_(principals),
+        sa.or_(~ingress.has_key("content_compaction"), i.c.payload_sha256.in_(compacted)), admitted["principal_id"].astext.in_(principals),
         b.c.occurred_at <= now, a.c.occurred_at >= now - timedelta(days=14),
         b.c.payload["data"]["proof"]["evidence"]["source"].astext.in_(
             ("home_assistant_api_response", "mcp_gateway_invocation_response", "mcp_gateway_read"))
@@ -89,7 +153,7 @@ def _observations(conn, owner, principals, now, private):
     return cases
 
 
-def _clarifications(conn, owner, principals, now, private, practice=None):
+def _clarifications(conn, owner, principals, now, private, practice=None, compacted=None):
     """Classify only consecutive private question, reply and correction events.
 
     Keep invalid rows in the window as gaps. Filtering first would attach a
@@ -151,11 +215,18 @@ def _clarifications(conn, owner, principals, now, private, practice=None):
     # threads cannot be ordered by a random identifier.
     stamp = (actor, channel, e.occurred_at)
     certain = sa.func.min(e.thread_id).over(partition_by=stamp) == sa.func.max(e.thread_id).over(partition_by=stamp)
+    # Never infer a correction from compacted text. Only a technical step
+    # and its completion time may use independently verified metadata.
+    if compacted is None:
+        compacted = _compacted_tool_events(conn, owner, private, now) if practice is not None else ()
+    archived = e.payload_sha256.in_(compacted)
+    step_reply = sa.or_(reply, archived & (e.event_type == "REPLY_COMMITTED"))
     log = sa.select(actor.label("actor"), channel.label("channel"), e.occurred_at, e.thread_id, e.sequence, e.payload_sha256,
+        (archived & (e.event_type == "INGRESS_COMMITTED")).label("archived_step"),
         certain.label("certain"), question.label("question"), reply.label("reply"),
-        sa.func.max(sa.case((reply, data["action_timing"]["completed_at"].astext))).over(
+        sa.func.max(sa.case((step_reply, data["action_timing"]["completed_at"].astext))).over(
             partition_by=(actor, channel, e.thread_id)).label("finished"),
-        sa.func.max(sa.case((reply, e.occurred_at))).over(
+        sa.func.max(sa.case((step_reply, e.occurred_at))).over(
             partition_by=(actor, channel, e.thread_id)).label("reply_at"),
         sa.case((e.event_type == "INGRESS_COMMITTED", signal)).label("signal")).where(
         e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id,
@@ -200,8 +271,9 @@ def collect(runtime, now, *, practice=None):
     with owner._engine.begin() as conn:
         owner._authorize(conn, now)
         private = _private_sources(conn, owner, principals, now)
-        cases = _observations(conn, owner, principals, now, private)
-        cases.extend(_clarifications(conn, owner, principals, now, private, practice))
+        compacted = _compacted_tool_events(conn, owner, private, now)
+        cases = _observations(conn, owner, principals, now, private, compacted)
+        cases.extend(_clarifications(conn, owner, principals, now, private, practice, compacted))
     retained = service.store.list_owned(**service._owner, limit=65)
     from eva.adapters.postgres.work_corrections import _thread
     threads = set()

@@ -19,7 +19,7 @@ from tests.postgres.test_people_memory_overview import (
 from tests.postgres.test_preference_sources import _seed, _stamp
 
 
-def _replay(c, alias=False):
+def _replay(c, alias=False, *, now=NOW):
     owner = PostgresOwnerInitiatives(c.engine, tenant_id=c.query.tenant_id,
         installation_id=c.query.installation_id, owner=c.owner, binding=c.binding,
         authority_scope=c.authority)
@@ -28,9 +28,9 @@ def _replay(c, alias=False):
         principals.add("telegram:101")
     rows = []
     with c.engine.begin() as conn:
-        owner._authorize(conn, NOW)
-        private = _private_sources(conn, owner, principals, NOW)
-        _clarifications(conn, owner, principals, NOW, private, practice=rows)
+        owner._authorize(conn, now)
+        private = _private_sources(conn, owner, principals, now)
+        _clarifications(conn, owner, principals, now, private, practice=rows)
     return rows
 
 
@@ -324,3 +324,33 @@ def test_selected_skill_recovers_one_group_without_second_dispatch(selected_priv
     assert summary["advised"] == 1
     assert summary["verified" if later == "off" else "unresolved"] == 1
     assert "atelier" not in repr(_replay(c))
+
+
+def test_verified_tool_incident_survives_day_text_but_not_erasure(selected_private_case):
+    from dataclasses import replace
+    from eva.application.memory_audience import MemoryAudience
+    from tests.postgres.test_people_memory_overview import _document
+    from tests.postgres.test_memory_source_lifecycle import complete_dream_exchange
+
+    c = selected_private_case
+    conv, message = f"dashboard:{c.binding}", "synthetic-step"
+    doc = replace(_document(message), tenant_id=c.query.tenant_id,
+        installation_id=c.query.installation_id, principal_id=str(c.owner),
+        conversation_id=conv, source_ref=message, evidence_ref="conversation-reply:" + message,
+        document_id=f"{conv}:exchange:{message}", content="Gebruiker (directe bron): synthetic direct source",
+        occurred_at=_stamp(90000), retention_until=_stamp(-1), audience=MemoryAudience.private_person(principal_id=str(c.owner)),
+        project_id=None, retention_mode="dream", privacy_class="internal")
+    f = complete_dream_exchange(c.engine, doc, now=NOW)
+    _step(c, doc, conflict=True)
+    before = _replay(c)
+    assert [row["signal"] for row in before] == ["conflict"]
+    assert len(f.outbox.compact_day_sources(now=NOW)) == 1
+    assert _replay(c) == before
+    assert "synthetic" not in repr(before)
+    # A different retained document with the same message cannot extend the direct source.
+    from datetime import timedelta
+    f.outbox.enqueue(replace(doc, document_id="synthetic-alternate", retention_until=None, retention_mode="immediate", trust="model_inference_unconfirmed"))
+    assert not _replay(c, now=NOW + timedelta(seconds=1))
+    f.outbox.erase_content(principal_sha256=hashlib.sha256(doc.principal_id.encode()).hexdigest(),
+                           document_id=doc.document_id, operation_sha256="b4" * 32, erased_at=NOW)
+    assert not _replay(c)

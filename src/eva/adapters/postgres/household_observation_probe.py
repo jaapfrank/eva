@@ -68,20 +68,18 @@ class PostgresHouseholdObservationProbe:
                 ) AS ingress_24h,
                 COUNT(*) FILTER (
                     WHERE event_type = 'INGRESS_COMMITTED'
-                      AND occurred_at >= (NOW() - INTERVAL '7 days')
                 ) AS ingress_7d,
                 COUNT(DISTINCT DATE_TRUNC('day', occurred_at AT TIME ZONE 'UTC')) FILTER (
                     WHERE event_type = 'INGRESS_COMMITTED'
-                      AND occurred_at >= (NOW() - INTERVAL '7 days')
+                      AND (occurred_at AT TIME ZONE 'UTC')::date >= (NOW() AT TIME ZONE 'UTC')::date - 6
                 ) AS active_ingress_days_7d,
                 COUNT(*) FILTER (
                     WHERE event_type = 'STATE_VERIFIED'
-                      AND occurred_at >= (NOW() - INTERVAL '7 days')
                 ) AS verified_tool_effects_7d
             FROM eva_core.operational_events
             WHERE tenant_id = CAST(:tenant_id AS uuid)
               AND installation_id = CAST(:installation_id AS uuid)
-              AND occurred_at >= (NOW() - INTERVAL '7 days')
+              AND occurred_at BETWEEN NOW() - INTERVAL '168 hours' AND NOW()
             """
         )
         scope_sql = sa.text(
@@ -96,7 +94,7 @@ class PostgresHouseholdObservationProbe:
             FROM eva_core.delegated_work_runs
             WHERE tenant_id = CAST(:tenant_id AS uuid)
               AND installation_id = CAST(:installation_id AS uuid)
-              AND created_at >= (NOW() - INTERVAL '7 days')
+              AND created_at BETWEEN NOW() - INTERVAL '168 hours' AND NOW()
             """
         )
         with self._engine.begin() as conn:
