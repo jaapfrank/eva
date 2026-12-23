@@ -6,6 +6,7 @@ from uuid import UUID
 import re
 import hashlib
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import distinct_on
 
 from eva.contracts.canonical_json import canonical_sha256
 from eva.adapters.postgres.current_catalog import metadata
@@ -354,7 +355,7 @@ class PostgresOwnerInitiatives:
         query = sa.select(e.thread_id, e.event_type, e.payload, e.payload_sha256).where(
             e.tenant_id == self._scope.tenant_id, e.installation_id == self._scope.installation_id,
             e.thread_id.in_(threads), e.event_type.in_(kinds)
-        ).distinct(e.thread_id).order_by(e.thread_id, e.sequence.desc())
+        ).ext(distinct_on(e.thread_id)).order_by(e.thread_id, e.sequence.desc())
         result = {}
         for event in conn.execute(query):
             if canonical_sha256(event.payload) != bytes(event.payload_sha256).hex():
