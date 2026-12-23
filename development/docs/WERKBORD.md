@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 24 december · #342 hervatten na een gecontroleerde zoekstap getoetst met vijf intrekkingsmomenten. Hierna onafhankelijke resterende stappen bij blokkades, beperkte rechten en budget toetsen.
+Volgende stap: 24 december · #342 twee onafhankelijke controles na een blokkade en privéterugmelding getoetst. Lokale analyse kan weer één stap bijwerken met behoud van de blokkade. Hierna #73 nagaan welke metingen per fase beschikbaar zijn voor begroeting, leesvraag en handeling.
 
 ## Voortgang
 
