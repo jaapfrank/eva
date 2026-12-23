@@ -76,3 +76,182 @@ def test_correct_only_before_dispatch_and_reconcile_a_lost_reply(timeline_engine
         assert final.output["status"] == "effect_unconfirmed"
         assert final.output["external_state_verified"] is False
         assert "niet bevestigd" in reply.text and "staat aan" not in reply.text
+
+
+@pytest.mark.parametrize("outcome", ["on", "other", "revoked", "stop", "changed"])
+def test_restart_after_light_write_rechecks_without_writing_again(timeline_engine, home, monkeypatch, outcome):
+    from unittest.mock import Mock
+    from eva.application.cancellation import CancellationSignal, WorkInterrupted, cancellation_scope
+    from eva.application.conversation import ConversationConflict
+    from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
+    from eva.providers.smart_home_fast_actions import SmartHomeFastActions
+    from eva.providers.home_assistant import HomeAssistantProviderFactory
+
+    class ProcessLost(BaseException):
+        pass
+
+    from datetime import UTC, datetime, timedelta
+    import hashlib
+    from eva.application.telegram_ingress import (
+        TelegramCoreReply, TelegramInboundMessage, TelegramIngressWorker,
+        TelegramPrincipalBinding, TelegramPrincipalBindings,
+    )
+    from eva.adapters.postgres.telegram_ingress import PostgresTelegramIngressStore
+
+    index = ["on", "other", "revoked", "stop", "changed"].index(outcome)
+    now = datetime(2026, 11, 15, 0, 30, tzinfo=UTC)
+    incoming = TelegramInboundMessage(101 + index, "101", 41 + index, 101, now, "Schakel de bureaulamp in.")
+    turn = replace(_private_turn("Schakel de bureaulamp in.", conv_id=f"telegram:101:{incoming.message_id}"),
+                   conversation_id="telegram:101", installation_id="install-" + outcome)
+    api = Mock()
+    api.poll.return_value = (incoming,)
+    api.send_reply.return_value = f"telegram:101:{501 + index}"
+    bindings = TelegramPrincipalBindings((TelegramPrincipalBinding(101, turn.principal_id, ("101",)),))
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id=turn.tenant_id,
+        installation_id=turn.installation_id)
+    name = SMART_HOME_LIVE.name
+    call = ConversationActionCall("switch", name, {
+        "operation": "control_lights", "target": "light.study", "state": "on"})
+    requests = []
+    state = {"light.study": "off", "light.other": "on"}
+
+    def request(method, path, body=None):
+        requests.append(method)
+        if method == "POST":
+            assert path == "/api/services/light/turn_on"
+            assert body == {"entity_id": ["light.study"]}
+            state["light.study"] = "on"
+            raise ProcessLost()
+        assert path == "/api/states"
+        if len(requests) == 3:
+            raise ProcessLost()
+        return [_row(key, value) for key, value in state.items()]
+
+    def restart(settings):
+        contribution = HomeAssistantProviderFactory.build(settings, timeline_engine)
+        provider, = [item for item in contribution.external_tools if isinstance(item, SmartHomeFastActions)]
+        monkeypatch.setattr(provider, "_ha_request", request)
+        actions = PostgresConversationActions(timeline_engine, external_tools=(provider,))
+        def choose(_, context):
+            if context["completed_action"] is None:
+                return call
+            assert name not in context["available_actions"]
+            return "Alles staat aan."
+        model = Model(choose)
+        runtime = PostgresHindsightMemoryRuntime(timeline_engine, Mock(),
+            LivingConversation(_Memory(), model, IDENTITY, actions), Mock(), actions, background_work_enabled=False)
+        return provider, runtime, model
+
+    def poll(core, seconds):
+        def answer(message, *, principal_id, audience):
+            assert message == incoming and principal_id == turn.principal_id and audience == turn.audience
+            reply = core._respond_admitted(turn)
+            return TelegramCoreReply(reply.conversation_id, reply.message_id, reply.text,
+                hashlib.sha256(reply.text.encode()).hexdigest())
+
+        class Core:
+            respond = staticmethod(answer)
+
+            def stop_pending(self, message, *, stop_message, principal_id, audience):
+                raise AssertionError("Unexpected cancellation")
+
+        worker = TelegramIngressWorker(api, Core(), store, bindings)
+        monkeypatch.setattr(worker, "_now", lambda: now + timedelta(seconds=seconds))
+        return worker.run_once()
+
+    _, first, _ = restart(home._ha)
+    with pytest.raises(ProcessLost):
+        poll(first, 0)
+    assert api.send_reply.call_count == 0
+    assert requests == ["GET", "POST"]
+    assert first._journal(turn).committed_reply(turn) is None
+    if outcome == "stop":
+        signal = CancellationSignal()
+        signal.cancel()
+        with cancellation_scope(signal), pytest.raises(WorkInterrupted):
+            restart(home._ha)[1]._respond_admitted(turn)
+        assert first.request_turn_stop(turn) == turn.message_id
+        stopped = restart(home._ha)[1]._respond_admitted(turn)
+        assert stopped.provider == "runtime:conversation-stop"
+        assert restart(home._ha)[1]._respond_admitted(turn) == stopped
+        assert requests == ["GET", "POST"]
+        return
+    if outcome in ("revoked", "changed"):
+        changed = replace(home._ha, effects_enabled=False) if outcome == "revoked" else replace(
+            home._ha, endpoint_url="https://different.example")
+        with pytest.raises(ConversationConflict):
+            restart(changed)[1]._respond_admitted(turn)
+        assert requests == ["GET", "POST"]
+        return
+    with pytest.raises(ProcessLost):
+        poll(restart(home._ha)[1], 120)
+    assert api.send_reply.call_count == 0
+    assert requests == ["GET", "POST", "GET"]
+    if outcome == "other":
+        del state["light.study"]
+    _, current, _ = restart(home._ha)
+    assert poll(current, 240) == "processed"
+    result = current._journal(turn).committed_reply(turn)
+    assert result is not None
+    assert poll(restart(home._ha)[1], 360) == "processed"
+    api.send_reply.assert_called_once_with(incoming, result.text)
+    events = store._timeline.events(f"telegram-inbound:{incoming.update_id}")
+    delivered, = [e for e in events if e.event_type == "TELEGRAM_REPLY_DELIVERED"]
+    assert delivered.payload["data"] == {
+        "provider_message_id": api.send_reply.return_value, "update_id": incoming.update_id}
+    assert ("niet bevestigd" in result.text) == (outcome == "other")
+    assert result.text != "Alles staat aan."
+    assert requests == ["GET", "POST", "GET", "GET"]
+    assert restart(home._ha)[1]._respond_admitted(turn) == result
+    assert current._respond_admitted(turn) == result
+    assert requests == ["GET", "POST", "GET", "GET"]
+
+
+@pytest.mark.parametrize("first", ["read", "write"])
+def test_check_all_light_steps_after_an_ephemeral_read_or_completed_write(timeline_engine, home, monkeypatch, first):
+    from eva.application.conversation import ConversationConflict
+    from eva.providers.smart_home_fast_actions import SmartHomeFastActions
+
+    turn = _private_turn("Controleer de studeerkamer en schakel de hal.",
+                         conv_id="multi:" + first)
+    states = {"light.study": "off", "light.hall": "off"}
+    posts = []
+
+    def request(method, path, body=None):
+        if method == "POST":
+            assert body is not None
+            entity, = body["entity_id"]
+            posts.append(entity)
+            states[entity] = "on"
+            return []
+        if path == "/api/states":
+            return [_row(k, v) for k, v in states.items()]
+        key = path.split("/")[-1]
+        return _row(key, states[key])
+
+    def restart():
+        provider = SmartHomeFastActions(home._ha, effect_engine=timeline_engine)
+        monkeypatch.setattr(provider, "_ha_request", request)
+        return provider
+
+    provider = restart()
+    name = SMART_HOME_LIVE.name
+    from eva.contracts.base import JsonValue
+    args: dict[str, JsonValue] = {"operation": "read_status", "target": "light.study"} if first == "read" else {
+        "operation": "control_lights", "target": "light.study", "state": "on"}
+    provider.execute(turn, ConversationActionCall("initial", name, args))
+    toggle = ConversationActionCall("toggle", name, {
+        "operation": "control_lights", "target": "light.hall", "state": "toggle"})
+    assert provider.execute(turn, toggle, step_index=1).output["status"] == "verified"
+    before = posts.copy()
+    recovered = restart()
+    receipt = recovered.pending(turn)
+    assert receipt is not None and receipt.output["external_state_verified"] is True
+    states["light.hall"] = "off"
+    receipt = restart().pending(turn)
+    assert receipt is not None and receipt.output["external_state_verified"] is False
+    with pytest.raises(ConversationConflict):
+        recovered.execute(turn, toggle)
+    with pytest.raises(ConversationConflict):
+        recovered.execute(turn, toggle, step_index=1)
+    assert posts == before and posts.count("light.hall") == 1
