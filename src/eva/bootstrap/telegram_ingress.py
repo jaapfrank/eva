@@ -77,6 +77,24 @@ class InProcessLivingCoreTurnAdapter:
         self._photo_sender = photo_sender
         self._local_context = LocalTelegramContext()
 
+    def observe_private_delivery(self, principal_id: str, chat_id: str) -> None:
+        """A delivered reply proves one turn, never a particular model call."""
+        from eva.application.household_head_settings import HouseholdHeadSettings
+
+        ledger = getattr(self._runtime, "_household_observation", None)
+        if ledger is None or not chat_id.isdigit():
+            return
+        context = HouseholdHeadSettings().build_turn_context(
+            principal_id=principal_id, conversation_id=f"telegram:{chat_id}")
+        if (context.get("allowed") is not True or context.get("person_principal_id") != principal_id
+                or context.get("speaker_role") not in {"gezinshoofd", "gezin"}):
+            return
+        owner = str(getattr(self._runtime, "_dashboard_owner_principal_id", ""))
+        # A display name is not a stable identity. Attribute other verified
+        # family turns to the household without guessing an individual.
+        member = "owner" if principal_id == owner else "household-shared"
+        ledger.record_turn(principal_id=member, channel="telegram", used_model=False)
+
     def _build_turn(
         self,
         message: TelegramInboundMessage,
@@ -479,6 +497,7 @@ def _compose_worker(
         installation_id=installation_id,
         reply_drafts=provider,
         streaming_core=core,
+        on_private_delivery=getattr(core, "observe_private_delivery", None),
         pocket_confirmation=(
             None if pocket_approval is None else _pocket_confirmation_handler(
                 pocket_approval, tenant_id=tenant_id, installation_id=installation_id,

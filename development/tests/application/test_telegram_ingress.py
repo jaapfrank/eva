@@ -118,6 +118,12 @@ def test_worker_binds_each_sender_to_its_own_principal_and_rejects_unknown() -> 
         def mark_delivery_ambiguous(self, job, error, *, now):  # type: ignore[no-untyped-def]
             raise AssertionError((job, error, now))
 
+    observed: list[tuple[str, str]] = []
+
+    def observe(person: str, chat: str) -> None:
+        observed.append((person, chat))
+        raise OSError("offline ledger")
+
     class Commands:
         def handle(  # type: ignore[no-untyped-def]
             self, turn, *, principal_binding_id
@@ -154,11 +160,13 @@ def test_worker_binds_each_sender_to_its_own_principal_and_rejects_unknown() -> 
         Store(),
         bindings,
         delegated_work_commands=Commands(),
+        on_private_delivery=observe,
         tenant_id="11111111-1111-1111-1111-111111111111",
         installation_id="22222222-2222-2222-2222-222222222222",
     )
 
     assert worker.run_once() == "processed"
+    assert observed == [("person:jaap", "101"), ("person:frank", "202")]
     assert calls == [(2, "person:frank")]
     assert delivered == [(1, "Onderzoek gestart"), (2, "Dag person:frank")]
     assert rejected == [(3, "sender_or_chat_not_authorized")]

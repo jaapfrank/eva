@@ -351,6 +351,7 @@ class TelegramIngressWorker:
         pending_vault_marker_reader: Callable[[], str] | None = None,
         pending_vault_link_provider: Callable[[str, str], str | None] | None = None,
         callback_handler: Callable[[str, TelegramInboundMessage], str | None] | None = None,
+        on_private_delivery: Callable[[str, str], None] | None = None,
     ) -> None:
         if delegated_work_commands is not None and (
             tenant_id is None or installation_id is None
@@ -366,6 +367,7 @@ class TelegramIngressWorker:
         self._delegated_work_commands = delegated_work_commands
         self._tenant_id = tenant_id
         self._installation_id = installation_id
+        self._on_private_delivery = on_private_delivery
         self._reply_drafts = reply_drafts
         self._streaming_core = streaming_core
         self._draft_clock = draft_clock
@@ -726,6 +728,9 @@ class TelegramIngressWorker:
                 if outgoing_text is not None
                 else (claimed.reply.text if claimed.reply is not None else "")
             )
+            private_text = (message.chat_id == str(message.sender_id) and bool(command)
+                            and not command.startswith("/") and confirmation is None
+                            and not is_invite_text and message.print_photo is None)
             try:
                 provider_message_id = self._provider.send_reply(
                     message, deliver_text
@@ -735,9 +740,7 @@ class TelegramIngressWorker:
                 # saved private reply. Never retain one-time or group content.
                 defer = getattr(self._store, "defer_delivery", None)
                 if (isinstance(error, TelegramProviderRateLimited) and callable(defer)
-                        and message.chat_id == str(message.sender_id)
-                        and command and not command.startswith("/") and confirmation is None
-                        and not is_invite_text and message.print_photo is None
+                        and private_text
                         and on_delivered is None and claimed.reply is not None
                         and claimed.reply.text == deliver_text):
                     defer(claimed, error, now=self._now())
@@ -747,6 +750,11 @@ class TelegramIngressWorker:
             self._store.acknowledge_delivery(
                 claimed, provider_message_id, now=self._now()
             )
+            if private_text and self._on_private_delivery is not None:
+                try:
+                    self._on_private_delivery(claimed.principal_id, claimed.message.chat_id)
+                except Exception as error:
+                    logging.getLogger(__name__).warning("Turn observation failed: %s", type(error).__name__)
             if on_delivered is not None:
                 try:
                     on_delivered(provider_message_id)
