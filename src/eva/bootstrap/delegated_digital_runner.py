@@ -1390,8 +1390,8 @@ class DelegatedDigitalRunner:
                 # A worker explanation without evidence stays failure data.
                 report = ("Niet afgerond; geen gecontroleerd taakresultaat. "
                           "Onbevestigde verklaring van de uitvoerder: " + reply.text)[:4_096]
-            if (status == "incomplete_work" and actions is not None
-                    and catalog_after_failed_read(actions.receipts)):
+            if (status in {"incomplete_work", "budget_exceeded"} and actions is not None
+                    and catalog_after_failed_read(actions.receipts, include_failed_alternatives=True)):
                 # Do not forward an unsupported model success or connector diagnostics.
                 report = ("Ik kon de gevraagde informatie niet uitlezen. Ik heb de beschikbare "
                           "hulpmiddelen bekeken, maar het antwoord nog niet kunnen controleren.")
