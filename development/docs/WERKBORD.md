@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #341 en #342. Na een verkeerde timerkeuze en een gesimuleerde onderbreking is één opdracht geboekt, één berekening uitgevoerd en één privéresultaat bevestigd. Alle 93 plannerproeven slagen. #73 volgt met antwoordherstel uit opgeslagen bewijs na uitval van de vervolgfase.
+Volgende stap: 23 december · #73 en #342. Tien lokale wijzigingen en tien bevestigde testantwoorden na uitval, lege uitvoer, vertraging en dubbele ontvangst. Bij een verloren schakelantwoord is één keer geschreven en via een andere route gecontroleerd. De praktijkproef blijft open. Toets nu bij #342 het opgeslagen bewijs van een toegestane tweede leesroute voor hetzelfde doel.
 
 ## Voortgang
 
