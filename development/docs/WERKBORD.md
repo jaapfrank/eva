@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #367, #342 en #344. Bij een herhaling slaat Eva nu geen antwoord op en kan de kaart een eerdere terugval vergeten. Koppel de nieuwe vraag aan de actuele status van hetzelfde hersteldoel. Behoud bevestigde uitkomsten, STOP en privacy en herhaal geen effecten. Controleer het resultaat via de geïnstalleerde route en een losse database.
+Volgende stap: 23 december · #367, #342 en #344. Herhaalde fouten leveren op WSL één status per nieuwe vraag op. De eerste nieuwe praktijkherhaling ontbreekt. Verminder nu de losse databasevragen per kaart bij het ophalen van eigenaarswerk. Behoud identieke inhoud en broncontrole, vergelijk de geïnstalleerde route en wijzig geen opdrachten.
 
 ## Voortgang
 
