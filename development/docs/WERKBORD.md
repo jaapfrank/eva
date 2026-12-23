@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #367, #342 en #344. Op WSL krijgen nieuwe privévragen bij dezelfde geldige kernfout elk één vastgelegde status zonder extra hersteldoel. Een herhaling wist de laatste beslissing niet. Het eigenaarsbord haalt werkresultaat, feedback en onderhoud gebundeld op. Bij de eerstvolgende geschikte praktijkherhaling de originele bronversie, onafhankelijke vergelijking en uitkomst bij later gebruik toetsen. Controleer de oorspronkelijke opdracht en bezorging apart. Geen oude opdracht opnieuw uitvoeren.
+Volgende stap: 23 december · Alle 19 resterende taken nalopen. De praktijkproef van E4.16 blokkeert geen ander werk. Controleer geheugenbeheer op de huidige installatie, eerdere aannames en correcties, doorlopende verantwoordelijkheden, bronwaarneming en onderhoud. Sluit alleen wat aan de oorspronkelijke criteria voldoet. Behoud de spraakroute en scheid technische controle van werkelijk gebruik.
 
 ## Voortgang
 
