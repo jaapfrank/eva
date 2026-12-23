@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #106 toetst 100 pakketgevallen apart van de zoeksnelheid. De geïnstalleerde route vindt drie juiste resultaten uit 100 fictieve uitwisselingen. Eerste zoekactie 64,90 ms en p95 bij herhaling 63,73 ms. Echte mailontvangst blijft open. Volgende stap bij #105 is de algemene schermindeling toetsen zonder fabrikantkoppeling.
+Volgende stap: 23 december · #105 toetst de algemene wandweergave op 13 formaten in Chromium en WebKit met drie indelingen. 78 browsercombinaties en 46 regressies slagen. Pakket en Android-webbestanden gecontroleerd, geen fysieke installatie. Volgende stap is de modelkeuze voor gesprekken en achtergrondwerk met lokale testaanbieders.
 
 ## Voortgang
 

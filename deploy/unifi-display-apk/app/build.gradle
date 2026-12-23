@@ -26,7 +26,7 @@ def generateWall = tasks.register('generateWall', Exec) {
         inputs.file(rootProject.file(wallTemplate))
         environment 'EVA_WALL_HTML_FILE', rootProject.file(wallTemplate).absolutePath
     } else {
-        inputs.files(['wall_dashboard_html.py', 'wall_light_rooms.py', 'wall_family_board.js'].collect { new File(wallSource, it) })
+        inputs.files(['wall_dashboard_html.py', 'wall_light_rooms.py', 'wall_family_board.js', 'wall_layout.css'].collect { new File(wallSource, it) })
     }
     outputs.dir(target)
     commandLine 'python3', '-IB', generator.absolutePath, target.absolutePath
