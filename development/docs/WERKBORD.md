@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #342 dubbele privéschakeling na twee onderbrekingen voorkomen. Eén uitlezing per hervatting en één privéontvangst gecontroleerd. Hierna #341 nagaan of ontbrekende waarnemingen of een storing een uitgestelde huismelding onterecht laten doorgaan.
+Volgende stap: 23 december · #341 een uitgestelde melding vereist dezelfde toegestane bron, ononderbroken duur en een actuele privéroute. Na gemiste of onzekere waarneming blijft Eva stil. Hierna #342 de afhandeling en de terugmelding van onvolledige opdrachten afzonderlijk toetsen.
 
 ## Voortgang
 

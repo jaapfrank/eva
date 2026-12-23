@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import hashlib
 import json
 import threading
+from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
 
 from websockets.sync.client import connect
@@ -56,11 +57,41 @@ class HomeAssistantEventStream:
         self._device_context = device_context
         self._domains = frozenset(domains)
         self._states = HomeAssistantToolAdapter(HomeAssistantConfig(base_url, token))
+        self._conditions = HomeAssistantToolAdapter(HomeAssistantConfig(base_url, token, request_timeout_seconds=1))
 
     def satellite_room(self, satellite: str, device: str) -> str | None:
         if self._device_context is None:
             return None
         return self._device_context.satellite_room(satellite, device)
+
+    def condition_binding(self, entity_id: str) -> str:
+        """A delayed condition may recheck only its own admitted stream."""
+        from eva.contracts.canonical_json import canonical_sha256
+        if not isinstance(entity_id, str) or len(entity_id) > 255 or entity_id.count(".") != 1:
+            raise ValueError("Invalid condition entity")
+        domain, name = entity_id.split(".")
+        if domain not in self._domains or not name or not name.replace("_", "a").isalnum():
+            raise ValueError("Condition entity outside stream coverage")
+        return canonical_sha256([self._url, self._token, entity_id])
+
+    def condition_state(self, entity_id: str, binding: str) -> tuple[str, datetime]:
+        reader = self._conditions
+        if self.condition_binding(entity_id) != binding or reader._config.token != self._token:
+            raise ValueError("Condition authority changed")
+        try:
+            row = reader.read_entity_state(entity_id=entity_id)
+        except HTTPError as exc:
+            if exc.code in (401, 403, 404):
+                raise PermissionError("Condition source no longer available") from None
+            raise
+        state, stamp = row.get("state"), row.get("last_changed")
+        if (row.get("entity_id") != entity_id or not isinstance(state, str)
+                or state.strip().lower() in ("", "unknown", "unavailable") or not isinstance(stamp, str)):
+            raise ValueError("Condition observation unavailable")
+        changed = source_event_time(stamp)
+        if changed is None or self.condition_binding(entity_id) != binding:
+            raise ValueError("Condition observation changed")
+        return state.strip().lower(), changed
 
     def attention_source(self, event: SensoryEvent) -> SensoryAttentionSource:
         """Describe only coverage already delivered by this configured stream."""
@@ -127,6 +158,7 @@ class HomeAssistantEventStream:
             return False
         if not fresh or fresh == self._token:
             return False
+        self._conditions = HomeAssistantToolAdapter(HomeAssistantConfig(self._base_url, fresh, request_timeout_seconds=1))
         self._token = fresh
         self._states = HomeAssistantToolAdapter(HomeAssistantConfig(self._base_url, fresh))
         return True

@@ -756,8 +756,12 @@ def start_doorbell_reflex_daemon_from_env(stop_event: threading.Event) -> thread
                         try:
                             from eva.application.eva_heartbeat import dispatch_ha_state_to_heartbeat
 
+                            from eva.contracts.canonical_json import canonical_sha256
+
                             dispatch_ha_state_to_heartbeat(
-                                entity_id=eid, old_state=old_s, new_state=new_s, attributes=attrs
+                                entity_id=eid, old_state=old_s, new_state=new_s, attributes=attrs,
+                                binding=canonical_sha256([ws_url, ha_tok, eid]),
+                                changed=new_state_obj.get("last_changed"),
                             )
                         except Exception:
                             pass

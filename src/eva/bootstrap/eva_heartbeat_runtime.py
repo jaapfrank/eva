@@ -247,6 +247,7 @@ def build_eva_heartbeat_bundle(
     runtime_root: Path | None = None,
     maintenance_model: Callable[[], Any] | None = None,
     runtime_loader: Callable[[], Any] | None = None,
+    condition_source: Any = None,
     agent_fn: Callable[[HouseholdTrigger, str, int, dict[str, Any]], str] | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> EvaHeartbeatBundle:
@@ -299,7 +300,9 @@ def build_eva_heartbeat_bundle(
             req_tier = 2
         topic_key = str(payload.get("topic_key") or f"trigger:{trigger.trigger_kind}:{trigger.name}").strip()[:120]
         device_class = str(context.get("device_class") or payload.get("device_class") or "").strip() or None
-        private = trigger.trigger_kind in ("one_shot", "cron", "calendar")
+        personal_condition = trigger.trigger_kind in ("ha_state", "arrival") and (
+            trigger.match_config.get("_condition", {}).get("status") == "confirmed")
+        private = personal_condition or trigger.trigger_kind in ("one_shot", "cron", "calendar")
         fires = trigger.match_config.get("_fires", [])
         req = EscalationRequest(
             requested_by_recipient=(trigger.trigger_kind == "one_shot" and trigger.execution_mode == "deterministic"
@@ -363,6 +366,7 @@ def build_eva_heartbeat_bundle(
         agentmail_owner_principal_id=mail_owner_pid,
         calendar_reader=_build_calendar_reader(rt_root, s_dir),
         house_hooks=_on_house_tick,
+        condition_source=condition_source,
     )
     hb.private_feedback = getattr(getattr(dispatcher, "router", None), "store", None)
     register_active_heartbeat(hb)

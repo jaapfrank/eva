@@ -217,9 +217,13 @@ def test_optional_ha_state_hysteresis_and_arrival_prospective_memory():
     now = [datetime(2026, 5, 10, 15, 0, tzinfo=timezone.utc)]
     delivered: list[tuple[str, str]] = []
 
+    from types import SimpleNamespace
+    source = SimpleNamespace(condition_binding=lambda entity: entity,
+        condition_state=lambda entity, binding: ("on", now[0] - timedelta(seconds=125)))
     engine = EvaHeartbeatEngine(
         store,
         clock=lambda: now[0],
+        condition_source=source,
         deliver_fn=lambda tr, txt, ctx: delivered.append((tr.principal_id, txt)) or True,
     )
     register_active_heartbeat(engine)
@@ -244,17 +248,20 @@ def test_optional_ha_state_hysteresis_and_arrival_prospective_memory():
         )
 
         # Transient open -> close after 30s must NOT fire
-        dispatch_ha_state_to_heartbeat(entity_id="binary_sensor.raam_zolder", old_state="off", new_state="on")
+        dispatch_ha_state_to_heartbeat(binding="binary_sensor.raam_zolder", changed=now[0].isoformat(),
+                                       entity_id="binary_sensor.raam_zolder", old_state="off", new_state="on")
         win_row = store.get_trigger(t_win.trigger_id)
         assert win_row is not None and win_row.pending_since is not None
         now[0] += timedelta(seconds=30)
         assert engine.tick().fired == ()
-        dispatch_ha_state_to_heartbeat(entity_id="binary_sensor.raam_zolder", old_state="on", new_state="off")
+        dispatch_ha_state_to_heartbeat(binding="binary_sensor.raam_zolder", changed=now[0].isoformat(),
+                                       entity_id="binary_sensor.raam_zolder", old_state="on", new_state="off")
         win_row2 = store.get_trigger(t_win.trigger_id)
         assert win_row2 is not None and win_row2.pending_since is None
 
         # Sustained open for 125s DOES fire once
-        dispatch_ha_state_to_heartbeat(entity_id="binary_sensor.raam_zolder", old_state="off", new_state="on")
+        dispatch_ha_state_to_heartbeat(binding="binary_sensor.raam_zolder", changed=now[0].isoformat(),
+                                       entity_id="binary_sensor.raam_zolder", old_state="off", new_state="on")
         now[0] += timedelta(seconds=125)
         rep = engine.tick()
         assert len(rep.fired) == 1
@@ -390,3 +397,87 @@ def test_runtime_contact_model_shares_heartbeat_tools_with_primary_model() -> No
     assert len(model_tool_exprs) == 2
     assert model_tool_exprs[0] == model_tool_exprs[1] == "conversation_tools"
     assert "+ heartbeat_tools" in runtime_src.read_text(encoding="utf-8")
+
+
+def test_arrival_requires_exact_person_and_known_transition():
+    from eva.application.eva_heartbeat import _arrival_matches
+    event = {"entity_id": "person.joann", "old_state": "not_home", "new_state": "home"}
+    assert not _arrival_matches({"person_name": "ann"}, event)
+    assert _arrival_matches({"person_name": "joann"}, event)
+    assert not _arrival_matches({"person_name": "joann", "member_id": "a"}, dict(event, member_id="b"))
+    for prior in ("unknown", "unavailable", ""):
+        assert not _arrival_matches({"person_name": "joann"}, dict(event, old_state=prior))
+
+
+def test_push_replay_and_new_edge_after_missed_change(monkeypatch):
+    from eva.adapters.connectors.home_assistant_events import HomeAssistantEventStream
+    from eva.contracts.canonical_json import canonical_sha256
+
+    store = InMemoryHouseholdTriggerStore()
+    source = HomeAssistantEventStream(base_url="https://controller.example", token="fixture",
+                                      admitted_domains=("binary_sensor",))
+    start = datetime(2026, 8, 24, 11, tzinfo=timezone.utc)
+    now = [start]
+    reads = []
+    entity = "binary_sensor.test"
+    item = store.add_trigger(principal_id=str(uuid4()), name="Test", trigger_kind="ha_state",
+        match_config={"entity_id": entity, "from_state": "on", "to_state": "off",
+                      "for_seconds": 120}, now=start)
+    second = start + timedelta(seconds=60)
+
+    def state(**kw):
+        reads.append(kw["entity_id"])
+        return {"entity_id": entity, "state": "off", "last_changed": second.isoformat()}
+
+    def push(at, token="fixture"):
+        dispatch_ha_state_to_heartbeat(entity_id=entity, old_state="on", new_state="off",
+            binding=canonical_sha256(["wss://controller.example/api/websocket", token, entity]),
+            changed=at.isoformat())
+
+    monkeypatch.setattr(source._conditions, "read_entity_state", state)
+    engine = EvaHeartbeatEngine(store, clock=lambda: now[0], condition_source=source)
+    monkeypatch.setattr("eva.application.eva_heartbeat._ACTIVE_HEARTBEAT", engine)
+    push(start, "another")
+    assert store.get_trigger(item.trigger_id).pending_since is None
+    push(start)
+    assert store.get_trigger(item.trigger_id).pending_since == start
+    store.set_status(item.trigger_id, "paused", now=start + timedelta(seconds=10))
+    store.set_status(item.trigger_id, "active", now=start + timedelta(seconds=20))
+    now[0] = start + timedelta(seconds=30)
+    push(start + timedelta(seconds=15))
+    assert store.get_trigger(item.trigger_id).pending_since is None
+    push(now[0])
+    now[0] = second
+    push(second)
+    push(start)
+    assert store.get_trigger(item.trigger_id).pending_since == second
+    assert not engine.tick(start + timedelta(seconds=120)).fired and not reads
+    now[0] = second + timedelta(seconds=120)
+    assert len(engine.tick().fired) == 1
+    push(second)
+    assert store.get_trigger(item.trigger_id).pending_since is None
+    assert not engine.tick(now[0] + timedelta(seconds=120)).fired and reads == [entity]
+
+
+def test_bounded_reads_when_multiple_sensors_fail():
+    from types import SimpleNamespace
+    store = InMemoryHouseholdTriggerStore()
+    start = datetime(2026, 8, 24, 11, tzinfo=timezone.utc)
+    reads = []
+
+    def offline(entity, binding):
+        reads.append(entity)
+        raise TimeoutError
+
+    source = SimpleNamespace(condition_binding=lambda entity: entity, condition_state=offline)
+    engine = EvaHeartbeatEngine(store, condition_source=source)
+    for n in range(12):
+        entity = f"sensor.test{n // 3}"
+        store.add_trigger(principal_id=str(uuid4()), name="Test", trigger_kind="ha_state",
+            match_config={"entity_id": entity, "to_state": "off", "for_seconds": 5}, now=start)
+        engine.ingest_event("ha_state", {"entity_id": entity, "new_state": "off", "old_state": "on"},
+                            now=start, binding=entity, changed=start)
+    assert not engine.tick(start + timedelta(seconds=6)).fired
+    assert reads == ["sensor.test0", "sensor.test1"]
+    assert not engine.tick(start + timedelta(seconds=7)).fired
+    assert reads == [f"sensor.test{n}" for n in range(4)]

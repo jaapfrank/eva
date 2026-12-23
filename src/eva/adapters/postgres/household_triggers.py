@@ -122,11 +122,13 @@ class HouseholdTriggerStore(Protocol):
     ) -> list[HouseholdTrigger]: ...
 
     def record_event_fire(
-        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False
+        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False,
+        expected: HouseholdTrigger | None = None
     ) -> HouseholdTrigger | None: ...
 
     def update_pending_since(
-        self, trigger_id: str, *, pending_since: datetime | None, now: datetime
+        self, trigger_id: str, *, pending_since: datetime | None, now: datetime,
+        expected: HouseholdTrigger, observation: dict[str, Any]
     ) -> HouseholdTrigger | None: ...
 
 
@@ -197,6 +199,16 @@ def _row_to_trigger(row: Any) -> HouseholdTrigger:
         last_event_fingerprint=row["last_event_fingerprint"], last_fired_at=row["last_fired_at"],
         fire_count=int(row["fire_count"] or 0), created_at=row["created_at"], updated_at=row["updated_at"],
     )
+
+
+def _reset_condition(config: dict[str, Any], status: str, now: datetime) -> dict[str, Any]:
+    if status == "active" and config.get("for_seconds"):
+        config = {**config, "_condition_after": now.isoformat()}
+    if status == "paused":
+        config = cancel_pending(config)
+    if config.get("_condition", {}).get("status") in ("waiting", "uncertain"):
+        return {**config, "_condition": {"status": "cancelled", "checked_at": now.isoformat()}}
+    return config
 
 
 class PostgresHouseholdTriggerStore:
@@ -289,8 +301,7 @@ class PostgresHouseholdTriggerStore:
                 return None
             if status == "active" and spent_once(_row_to_trigger(row)):
                 return None
-            if status == "paused":
-                vals["match_config"] = cancel_pending(row["match_config"])
+            vals["match_config"] = _reset_condition(row["match_config"], status, vals["updated_at"])
             res = conn.execute(_triggers.update().where(*clauses).values(**vals).returning(_triggers)).mappings().one_or_none()
             return None if res is None else _row_to_trigger(res)
 
@@ -348,7 +359,8 @@ class PostgresHouseholdTriggerStore:
         return claimed
 
     def record_event_fire(
-        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False
+        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False,
+        expected: HouseholdTrigger | None = None
     ) -> HouseholdTrigger | None:
         tid = _parse_uuid(trigger_id)
         if tid is None:
@@ -364,9 +376,13 @@ class PostgresHouseholdTriggerStore:
             if row is None:
                 return None
             trig = _row_to_trigger(row)
+            if expected is not None and trig != expected:
+                return None
             if fp in _seen_ring(trig.match_config, trig.last_event_fingerprint):
                 return None
             new_cfg = reserve(_append_seen(trig.match_config, fp), complete)
+            if expected is not None:
+                new_cfg["_condition"] = {"status": "confirmed", "checked_at": now.isoformat()}
             updated = conn.execute(
                 _triggers.update()
                 .where(self._where, _triggers.c.trigger_id == tid, _triggers.c.status == "active")
@@ -380,7 +396,8 @@ class PostgresHouseholdTriggerStore:
             return None if updated is None else _row_to_trigger(updated)
 
     def update_pending_since(
-        self, trigger_id: str, *, pending_since: datetime | None, now: datetime
+        self, trigger_id: str, *, pending_since: datetime | None, now: datetime,
+        expected: HouseholdTrigger, observation: dict[str, Any]
     ) -> HouseholdTrigger | None:
         tid = _parse_uuid(trigger_id)
         if tid is None:
@@ -390,7 +407,11 @@ class PostgresHouseholdTriggerStore:
             row = conn.execute(
                 _triggers.update()
                 .where(self._where, _triggers.c.trigger_id == tid, _triggers.c.status == "active")
-                .values(pending_since=pending_since, updated_at=now)
+                .where(_triggers.c.match_config == expected.match_config,
+                       _triggers.c.pending_since.is_not_distinct_from(expected.pending_since),
+                       _triggers.c.updated_at == expected.updated_at)
+                .values(pending_since=pending_since, updated_at=now,
+                        match_config={**expected.match_config, "_condition": observation})
                 .returning(_triggers)
             ).mappings().one_or_none()
             return None if row is None else _row_to_trigger(row)
@@ -476,11 +497,12 @@ class InMemoryHouseholdTriggerStore:
             return None
         if status == "active" and spent_once(item):
             return None
+        at = now or datetime.now(timezone.utc)
         updated = replace(
             item, status=status, pending_since=None,
-            match_config=cancel_pending(item.match_config) if status == "paused" else item.match_config,
+            match_config=_reset_condition(item.match_config, status, at),
             fire_at=fire_at if update_fire_at else item.fire_at,
-            updated_at=now or datetime.now(timezone.utc),
+            updated_at=at,
         )
         self._rows[trigger_id] = updated
         return updated
@@ -520,15 +542,21 @@ class InMemoryHouseholdTriggerStore:
 
     @_locked
     def record_event_fire(
-        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False
+        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False,
+        expected: HouseholdTrigger | None = None
     ) -> HouseholdTrigger | None:
         item = self._rows.get(trigger_id)
         fp = fingerprint.strip()[:128]
         if item is None or item.status != "active" or fp in _seen_ring(item.match_config, item.last_event_fingerprint):
             return None
+        if expected is not None and item != expected:
+            return None
+        new_cfg = reserve(_append_seen(item.match_config, fp), complete)
+        if expected is not None:
+            new_cfg["_condition"] = {"status": "confirmed", "checked_at": now.isoformat()}
         updated = replace(
             item, status="paused" if complete else "active", pending_since=None,
-            match_config=reserve(_append_seen(item.match_config, fp), complete), last_event_fingerprint=fp,
+            match_config=new_cfg, last_event_fingerprint=fp,
             last_fired_at=now, fire_count=item.fire_count + 1, updated_at=now,
         )
         self._rows[trigger_id] = updated
@@ -536,12 +564,16 @@ class InMemoryHouseholdTriggerStore:
 
     @_locked
     def update_pending_since(
-        self, trigger_id: str, *, pending_since: datetime | None, now: datetime
+        self, trigger_id: str, *, pending_since: datetime | None, now: datetime,
+        expected: HouseholdTrigger, observation: dict[str, Any]
     ) -> HouseholdTrigger | None:
         item = self._rows.get(trigger_id)
         if item is None or item.status != "active":
             return None
-        updated = replace(item, pending_since=pending_since, updated_at=now)
+        if item != expected:
+            return None
+        updated = replace(item, pending_since=pending_since, updated_at=now,
+                          match_config={**item.match_config, "_condition": observation})
         self._rows[trigger_id] = updated
         return updated
 

@@ -795,6 +795,8 @@ def test_event_stream_auth_rejection_reloads_updated_token_or_backs_off_900s(mon
     stream.listen(stop, lambda _ev: None)
     assert waits == [900.0, 2.0]
     assert sent_tokens == ["stale-token", "stale-token", "fresh-token"]
+    assert stream._conditions._config.token == "fresh-token"
+    assert stream._conditions._config.request_timeout_seconds == 1
 
 
 

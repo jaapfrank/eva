@@ -114,6 +114,8 @@ def _serialize_trigger(trig: HouseholdTrigger, now: datetime) -> dict[str, Any]:
         "fire_at": None if trig.fire_at is None else trig.fire_at.isoformat(),
         "fire_count": trig.fire_count,
         "last_outcome": latest_outcome(trig, now),
+        **({"last_condition": {key: trig.match_config["_condition"][key] for key in ("status", "checked_at")}}
+           if "_condition" in trig.match_config else {}),
         "last_fired_at": None if trig.last_fired_at is None else trig.last_fired_at.isoformat(),
     }
 
