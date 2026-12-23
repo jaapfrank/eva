@@ -35,6 +35,8 @@ def test_replay_needs_every_case_and_actual_source_execution(comparison, monkeyp
         script = command[-1]
         assert "expected" not in script.split("import contextlib")[0]
         assert "import sqlalchemy" not in script
+        assert "driver.py" not in script and "def run(" not in script
+        assert '"call":{' in script and '"function":"product_behavior"' in script
         assert candidate["files"][0]["candidate_sha256"] in script
         case = ("original", "normal", "empty")[len(calls) % 3]
         calls.append(case)

@@ -11,9 +11,56 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 
+# Static fixture from speaker-auth.patch. Compare the prepared AST before
+# running the fixture, without importing ESPHome or evaluating component code.
+cv = SimpleNamespace(Invalid=ValueError)
+CONF_URL = "url"
+CONF_AUTO_PROVISION = "auto_provision"
+CONF_EVA_PCM_PROTOCOL = "eva_pcm_protocol"
+CONF_EVA_CREDENTIAL = "eva_credential"
+CONF_EVA_SERVER_CA = "eva_server_ca"
+
+
+def validate_eva_transport(config):
+    if not config[CONF_EVA_PCM_PROTOCOL]:
+        if CONF_EVA_CREDENTIAL in config or CONF_EVA_SERVER_CA in config:
+            raise cv.Invalid("Eva credentials require eva_pcm_protocol")
+        return config
+    endpoint = urlsplit(config[CONF_URL])
+    if (endpoint.scheme != "wss" or not endpoint.hostname or endpoint.username or endpoint.password
+            or endpoint.path != "/eva-speaker/v1" or endpoint.query or endpoint.fragment
+            or config[CONF_AUTO_PROVISION]):
+        raise cv.Invalid("Eva requires a fixed wss endpoint at /eva-speaker/v1 and auto_provision: false")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", config.get(CONF_EVA_CREDENTIAL, "")):
+        raise cv.Invalid("Eva requires a provisioned 32-byte base64url credential")
+    certificate = config.get(CONF_EVA_SERVER_CA, "")
+    if (not certificate.startswith("-----BEGIN CERTIFICATE-----") or
+            "-----END CERTIFICATE-----" not in certificate or len(certificate) > 8192):
+        raise cv.Invalid("Eva requires a PEM server CA certificate")
+    return config
+
+
+def verify_validator(source):
+    tree = ast.parse(source)
+    fixture = ast.parse(Path(__file__).read_bytes())
+    def validators(module):
+        return [ast.dump(node) for node in module.body if isinstance(node, ast.FunctionDef)
+                and node.name == "validate_eva_transport"]
+    if validators(tree) != validators(fixture):
+        raise ValueError("Unexpected prepared transport validator")
+    for key in ("CONF_AUTO_PROVISION", "CONF_EVA_PCM_PROTOCOL", "CONF_EVA_CREDENTIAL", "CONF_EVA_SERVER_CA"):
+        values = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                  and any(isinstance(target, ast.Name) and target.id == key for target in node.targets)]
+        if len(values) != 1 or not isinstance(values[0], ast.Constant) or values[0].value != globals()[key]:
+            raise ValueError("Unexpected prepared transport constant")
+
+
 def verify(component: Path):
     transport = component / "esp_websocket_client"
     source = (transport / "esp_websocket_client.c").read_text()
+    # Only the reviewed transport may supply the compiled C regression fixture.
+    if hashlib.sha256(source.encode()).hexdigest() != "675e180c0bbde99159bb24efda4129081cdafd9d93095ea24b2bd12e1fe3942a":
+        raise ValueError("Unexpected prepared websocket transport")
     begin = source.index("            else if (WS_HTTP_REDIRECT(result)) {")
     end = source.index("\n#endif", begin)
     branch = source[begin:end].replace("else if", "if", 1)
@@ -62,19 +109,8 @@ int main(void) {
         subprocess.run(["gcc", "-fsanitize=undefined", str(p / "redirect.c"), "-o", str(p / "redirect")],
                        check=True, capture_output=True, text=True)
         subprocess.run([str(p / "redirect")], check=True, capture_output=True, text=True)
-    tree = ast.parse((component / "__init__.py").read_text())
-    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                and node.name == "validate_eva_transport"]
-    assert len(selected) == 1
-    context = {"cv": SimpleNamespace(Invalid=ValueError), "re": re, "urlsplit": urlsplit,
-               "CONF_URL": "url"}  # imported ESPHome constant
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets)==1 and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
-            if name.startswith("CONF_") and isinstance(node.value, ast.Constant):
-                context[name] = node.value.value
-    exec(compile(ast.Module(body=selected, type_ignores=[]), "prepared-validation", "exec"), context)
-    validate = context["validate_eva_transport"]
+    verify_validator((component / "__init__.py").read_bytes())
+    validate = validate_eva_transport
     valid = {"eva_pcm_protocol": True, "url": "wss://configured.invalid/eva-speaker/v1",
              "auto_provision": False, "eva_credential": "A"*43,
              "eva_server_ca": "-----BEGIN CERTIFICATE-----\ncompile-only\n-----END CERTIFICATE-----"}
@@ -99,7 +135,7 @@ int main(void) {
     return {"status": "passed", "redirectCodesRejectedBeforeUriChange": [301,302,303,307,308],
             "legacyRedirectBehaviorRetained": True, "unsafeConfigurationsRejected": rejected,
             "transportSourceSha256": hashlib.sha256(source.encode()).hexdigest(),
-            "scope": "Actual prepared C redirect branch under host transport stubs/UBSan; actual Python validation function. Not a physical TLS handshake."}
+            "scope": "Actual prepared C redirect branch under host transport stubs/UBSan; static validator verified against prepared Python AST. Not a physical TLS handshake."}
 
 
 if __name__ == "__main__":

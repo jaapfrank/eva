@@ -256,6 +256,15 @@ class EvaStream(llm.LLMStream):
                 )])))
             return
 
+def _tool_metadata(*, annotations):
+    # LiveKit copies attributes from the function when binding a tool to an
+    # agent. Keep host metadata off its model-facing argument schema.
+    def annotate(fn):
+        fn.annotations = annotations
+        return fn
+    return annotate
+
+
 class EvaAgent(Agent):
     def __init__(self, state: BridgeState):
         super().__init__(instructions="Eva's bestaande kern levert ieder inhoudelijk antwoord.", llm=EvaLLM(state))
@@ -442,6 +451,9 @@ class EvaAgent(Agent):
         self.state.replay_priority = new_message.id
 
     @function_tool
+    @_tool_metadata(annotations={
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True,
+    })
     async def eva_turn(self, ctx: RunContext, message_id: str, text: str) -> str:
         """Route one final transcript to Eva's authenticated core."""
         state = self.state

@@ -28,9 +28,10 @@ def behavior(prepared, tmp_path):
     return prepared, release, binding
 
 
-def runtime(binding, **kwargs):
+def runtime(binding, *, command=None, **kwargs):
     return ComponentApplicationRuntime({"core_container": "synthetic-core", "scope_sha256": "a" * 64,
-        "behavior_verifiers": {"contracts/timestamps.py": binding}}, **kwargs)
+        "behavior_verifiers": {"contracts/timestamps.py": binding},
+        "behavior_checks": {"contracts/timestamps.py": command} if command else {}}, **kwargs)
 
 
 def receipt(release, *, baseline=False):
@@ -284,8 +285,30 @@ def test_fixed_probe_receives_bounded_stdout_runner_not_subprocess_contract(tmp_
     monkeypatch.setattr(updater, "_command", bounded)
     checked = {"source_path": "contracts/timestamps.py", "behavior_verifier": binding,
         "baseline_source_sha256": "a" * 64, "candidate_source_sha256": "b" * 64}
-    host = runtime(binding, run=lambda *a, **k: pytest.fail("subprocess-shaped run is not the bounded probe runner"))
+    host = runtime(binding, command="synthetic-boundary-check",
+                   run=lambda *a, **k: pytest.fail("subprocess-shaped run is not the bounded probe runner"))
     result = host._behavior_verifier(checked)({"target": target})
     assert result["verified"] is True
     assert result["source_sha256"] == checked[target + "_source_sha256"]
     assert calls == [(["synthetic-boundary-check"], 7, 1234)]
+
+
+@pytest.mark.parametrize("body", [
+    "import os\n    return {'verified': True}",
+    "output = run(['sh', '-c', 'echo yes'])\n    return {'verified': output == 'yes'}",
+    "output = run([observation['target']])\n    return {'verified': output == 'yes'}",
+    "output = run(['unapproved'])\n    return {'verified': output == 'yes'}",
+    "output = run(['check'], deadline=0)\n    return {'verified': True}",
+    "output = run(['check'])\n    return {'verified': bool(output)}",
+    "return {'verified': observation.__class__}",
+])
+def test_host_probe_rejects_unsupported_steps_before_command(tmp_path, monkeypatch, body):
+    from eva.operations import runtime_image_update
+    monkeypatch.setattr(runtime_image_update, "_command", lambda *a, **k: pytest.fail("unexpected dispatch"))
+    path = tmp_path / "probe.py"
+    path.write_text("def verify(observation, *, source_sha256, run):\n    " + body + "\n")
+    binding = {"path": str(path), "sha256": __import__('hashlib').sha256(path.read_bytes()).hexdigest()}
+    with pytest.raises(ValueError):
+        runtime(binding, command="check")._behavior_verifier({
+            "source_path": "contracts/timestamps.py", "behavior_verifier": binding,
+        })

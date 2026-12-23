@@ -106,6 +106,8 @@ class PublicLookupTool(NativeResearchTool):
     action_names = (PUBLIC_LOOKUP.name,)
     tool_name = "research.short_public_lookup"
 
+    annotations = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+
     def _check(self, request):
         # Recovery has the admitted configuration, not the original routing hint.
         # Reconstruct that profile before checking BOTH the envelope and the hash.

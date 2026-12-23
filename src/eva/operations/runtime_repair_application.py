@@ -10,7 +10,7 @@ from eva.operations.reviewed_component_application import _artifact, _identifier
 from eva.operations.image_update import image_update_services
 from eva.operations.runtime_repair_target import repair_services, verified_failure_binding
 from eva.operations.runtime_repair_evaluation import (
-    _RUNNER, _case_result, _matches, reproduces_original_failure,
+    _RUNNER, _case_result, _matches, _repair_call, reproduces_original_failure,
     validate_repair_candidate, validate_repair_oracle,
 )
 
@@ -267,13 +267,13 @@ def verify_installed_repair(observation,*,release,config,run,executor=None):
                 key=(image,case['id'])
                 if key not in cache:
                     binding={'target_id':target['target_id'],'sources':sources,
+                        'call':_repair_call(case['driver_source'], sources),
                         'criteria_sha256':target['criteria']['sha256'],'case_id':case['id']}
                     file_id=hashlib.sha256((image+':'+case['id']).encode()).hexdigest()
                     bindfile=directory/('binding-'+file_id+'.json');bindfile.write_bytes(canonical_json_bytes(binding));bindfile.chmod(0o444)
-                    driver=directory/('driver-'+file_id+'.py');driver.write_text(case['driver_source']);driver.chmod(0o444)
                     output=executor(replace(config,image=image))._container(image,
                         ('/usr/local/bin/python','/repair/runner.py'),extra_mounts=(
-                        (runner,'/repair/runner.py'),(bindfile,'/repair/binding.json'),(driver,'/repair/driver.py')))
+                        (runner,'/repair/runner.py'),(bindfile,'/repair/binding.json')))
                     cache[key]=_case_result(output,target=target,criteria_sha256=target['criteria']['sha256'],case_id=case['id'])
                 result=cache[key];outcome=result['outcome'];executed.update(result['executed_sources'])
                 if candidate_leg or case['id']!=oracle['original_case_id']:

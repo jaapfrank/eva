@@ -57,8 +57,8 @@ def flow(tmp_path,request):
         'files':[{'path':PATH,'baseline_sha256':source_sha,'candidate_sha256':hashlib.sha256(CANDIDATE.encode()).hexdigest(),
             'candidate_content':CANDIDATE}]}
     oracle={'contract':'EvaIndependentRuntimeRepairCases/v1','target_id':identity,'original_case_id':'original',
-        'cases':[{'id':'original','driver_source':'def run():\n    return None\n','expected':{'kind':'value','value':''}},
-                 {'id':'normal','driver_source':'def run():\n    return 1\n','expected':{'kind':'value','value':1}}]}
+        'cases':[{'id':'original','driver_source':'from eva.application.example import example\ndef run(): return example(None)\n','expected':{'kind':'value','value':''}},
+                 {'id':'normal','driver_source':'from eva.application.example import example\ndef run(): return example(" x ")\n','expected':{'kind':'value','value':'x'}}]}
     review={'contract':'EvaIndependentRuntimeRepairReview/v1','target_id':identity,
         'candidate_sha256':canonical_sha256(candidate),'comparison_sha256':None,
         'decision':'reject','behavioral_reason':'The synthetic fixture does not prove original behavior.','findings':[]}

@@ -3,16 +3,17 @@
 Authentication context is a fixture; upstream invocation is replaced by a counter.
 This is not an HTTP/JWT authentication or document-effect test.
 """
-import ast
+import hashlib
+from importlib import import_module
+from importlib.util import find_spec
 import asyncio
 import json
-import logging
 from pathlib import Path
 import types
+from unittest.mock import patch
 
 import sqlalchemy as sa
 from mcpgateway import bootstrap_db
-from mcpgateway.auth_context import get_rpc_filter_context, get_user_email
 from mcpgateway.db import EmailUser
 from mcpgateway.services.tool_service import ToolNotFoundError, ToolService
 from starlette.requests import Request
@@ -22,22 +23,23 @@ class RpcFailure(Exception):
     pass
 
 
-def handler(source, service, cancellation):
-    tree = ast.parse(source)
-    function = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
-                    and n.name == '_execute_rpc_tools_call')
-    text = 'from __future__ import annotations\n' + ast.get_source_segment(source, function)
-    namespace = {'asyncio': asyncio, 'settings': types.SimpleNamespace(mcpgateway_tool_cancellation_enabled=True),
-                 'get_rpc_filter_context': get_rpc_filter_context,
-                 'get_user_email': get_user_email, 'tool_service': service,
-                 'cancellation_service': cancellation,
-                 'ToolNotFoundError': ToolNotFoundError, 'JSONRPCError': RpcFailure,
-                 'logger': logging.getLogger('fixture-rpc')}
-    exec(compile(text, 'actual_rpc_handler', 'exec'), namespace)
-    return namespace['_execute_rpc_tools_call']
+def pinned_gateway():
+    """Run this check once in each pinned isolated gateway image."""
+    pins = json.loads(Path(__file__).with_name('preserve-rpc-owner-context.pin.json').read_bytes())
+    spec = find_spec('mcpgateway.main')
+    if spec is None or not spec.origin:
+        raise RuntimeError('Pinned gateway required')
+    source_hash = hashlib.sha256(Path(spec.origin).read_bytes()).hexdigest()
+    versions = {pins['main_original_sha256']: 'original', pins['main_candidate_sha256']: 'guarded'}
+    if source_hash not in versions:
+        raise RuntimeError('Unrecognized gateway source')
+    gateway = import_module("mcpgateway.main")
+    return versions[source_hash], gateway
 
 
 async def main():
+    version, gateway = pinned_gateway()
+    get_rpc_filter_context = import_module("mcpgateway.auth_context").get_rpc_filter_context
     await bootstrap_db.main()
     engine = sa.create_engine('sqlite:////tmp/rpc-owner.db')
     owner = 'fixture-admin@example.invalid'
@@ -81,8 +83,10 @@ async def main():
         ('stale_session_admin', owner, None, True, 'private', owner, None, False),
     ]
     results = {}
-    for version in ['original', 'guarded']:
-        call = handler(Path('/review/main.' + version + '.py').read_text(), boundary, cancellation)
+    with patch.multiple(gateway, tool_service=boundary, cancellation_service=cancellation,
+                        settings=types.SimpleNamespace(mcpgateway_tool_cancellation_enabled=True),
+                        JSONRPCError=RpcFailure):
+        call = gateway._execute_rpc_tools_call
         outcomes = {}
         with sa.orm.Session(engine) as db:
             for name, email, teams, admin, visibility, tool_owner, team_id, expected in cases:
@@ -128,4 +132,5 @@ async def main():
                       'actual_rpc_handler_and_live_service_access_policy': True}))
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

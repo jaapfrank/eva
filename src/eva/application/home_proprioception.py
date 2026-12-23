@@ -26,6 +26,7 @@ import math
 import os
 from pathlib import Path
 
+from eva.application import restricted_steps
 from eva.data_paths import core_model_provider_dir
 import re
 import secrets
@@ -503,6 +504,7 @@ def validate_custom_organ_ast(source_code: str) -> ast.Module:
                 raise ValueError("Decorators zijn niet toegestaan in digitale organen")
             if node.name == "organ_probe":
                 has_probe = True
+    restricted_steps.validate_steps(tree, "organ_probe")
     if not has_probe:
         raise ValueError("Digitaal orgaan moet een functie `organ_probe(channel)` definiëren")
     return tree
@@ -1025,89 +1027,6 @@ class LanProprioceptionScanner:
             )
 
         return found
-
-
-_ISOLATED_ORGAN_RUNNER_SCRIPT = """
-import base64
-import datetime
-import hashlib
-import hmac
-import json
-import math
-import re
-import resource
-import sys
-import types
-
-try:
-    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_AS, (268435456, 268435456))
-except Exception:
-    pass
-
-_stdin = sys.stdin
-_stdout = sys.stdout
-_init_line = _stdin.readline(65536)
-_payload = json.loads(_init_line)
-_source = _payload["source_code"]
-
-_SAFE_MODULES = {
-    "json": types.SimpleNamespace(loads=json.loads, dumps=json.dumps),
-    "math": types.SimpleNamespace(
-        sqrt=math.sqrt, fabs=math.fabs, floor=math.floor, ceil=math.ceil,
-        log=math.log, exp=math.exp, sin=math.sin, cos=math.cos, isfinite=math.isfinite,
-    ),
-    "re": types.SimpleNamespace(search=re.search, match=re.match, sub=re.sub, findall=re.findall),
-    "base64": types.SimpleNamespace(b64encode=base64.b64encode, b64decode=base64.b64decode),
-    "hashlib": types.SimpleNamespace(sha256=hashlib.sha256),
-    "hmac": types.SimpleNamespace(compare_digest=hmac.compare_digest, new=hmac.new),
-    "datetime": types.SimpleNamespace(datetime=datetime.datetime, timedelta=datetime.timedelta, timezone=datetime.timezone),
-}
-
-def _safe_import(name, globals_=None, locals_=None, fromlist=(), level=0):
-    if level != 0 or name not in _SAFE_MODULES:
-        raise ImportError(f"Blocked import: {name}")
-    return _SAFE_MODULES[name]
-
-class _RpcChannel:
-    def __init__(self):
-        self._calls = 0
-
-    def request_json(self, method, path, body=None):
-        self._calls += 1
-        if self._calls > 4:
-            raise RuntimeError("Maximaal 4 kanaalverzoeken per orgaan-puls toegestaan")
-        _stdout.write(json.dumps({"rpc": "request_json", "method": str(method), "path": str(path), "body": body}) + "\\n")
-        _stdout.flush()
-        resp_line = _stdin.readline(262144)
-        if not resp_line:
-            raise RuntimeError("Kanaalverbinding gesloten")
-        msg = json.loads(resp_line)
-        if "error" in msg:
-            raise RuntimeError(str(msg["error"]))
-        return msg.get("data")
-
-_safe_builtins = {
-    "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
-    "enumerate": enumerate, "Exception": Exception, "float": float,
-    "int": int, "isinstance": isinstance, "len": len, "list": list,
-    "max": max, "min": min, "range": range, "round": round,
-    "RuntimeError": RuntimeError, "set": set, "sorted": sorted,
-    "str": str, "sum": sum, "tuple": tuple, "ValueError": ValueError,
-    "__import__": _safe_import,
-}
-_ns = {"__builtins__": _safe_builtins}
-exec(compile(_source, "<digital_organ>", "exec"), _ns, _ns)
-_fn = _ns.get("organ_probe")
-if not callable(_fn):
-    raise RuntimeError("`organ_probe` is niet aanroepbaar")
-_res = _fn(_RpcChannel())
-if not isinstance(_res, dict):
-    raise ValueError("`organ_probe(channel)` moet een dict teruggeven")
-_stdout.write(json.dumps({"rpc": "result", "data": _res}, allow_nan=False) + "\\n")
-_stdout.flush()
-"""
 
 
 def _finite_float(val: Any, default: float = 0.0, *, lo: float = -1e6, hi: float = 1e6) -> float:
@@ -1836,7 +1755,7 @@ class HomeProprioceptionManager:
         channel = self._build_pinned_channel_for_device(dev)
 
         proc = subprocess.Popen(  # noqa: S603 - isolated python3 -I subprocess with empty env & rlimits
-            [sys.executable, "-I", "-c", _ISOLATED_ORGAN_RUNNER_SCRIPT],
+            [sys.executable, "-I", restricted_steps.__file__, "organ_probe"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1871,6 +1790,8 @@ class HomeProprioceptionManager:
                 if not isinstance(msg, dict):
                     raise ValueError("Ongeldig RPC-antwoord uit digitaal orgaan")
                 rpc_kind = msg.get("rpc")
+                if rpc_kind == "step_limit":
+                    raise TimeoutError("Digitaal orgaan overschreed het maximale aantal stappen")
                 if rpc_kind == "request_json":
                     rpc_calls += 1
                     if rpc_calls > 4:

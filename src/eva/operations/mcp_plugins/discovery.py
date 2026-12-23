@@ -87,6 +87,7 @@ def search_tools(query):
                 guide = f"{purpose} {guide}"
             matches.append((score, {
                 "name": name, "operation_kind": tool["operation_kind"], "description": tool["description"],
+                "annotations": dict(tool["annotations"]),
                 "required_params": schema["required"], "guide_nl": guide,
             }))
     # Keep ties, not pages of weaker matches for generic terms in a specific request.
