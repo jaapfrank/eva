@@ -9,7 +9,7 @@ from typing import AsyncIterator, Callable
 from uuid import UUID, uuid4, uuid5
 
 import httpx
-from livekit.agents import Agent, RunContext, function_tool, llm
+from livekit.agents import Agent, RunContext, llm  # pyright: ignore[reportMissingImports]  # Voice image only.
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
 from eva.application.conversation_receipt import RECEIVED_INPUT_TEXT
 from eva.application.work_result_presentation import readable_work_result
@@ -256,13 +256,15 @@ class EvaStream(llm.LLMStream):
                 )])))
             return
 
-def _tool_metadata(*, annotations):
-    # LiveKit copies attributes from the function when binding a tool to an
-    # agent. Keep host metadata off its model-facing argument schema.
-    def annotate(fn):
-        fn.annotations = annotations
-        return fn
-    return annotate
+
+def function_tool(*, annotations: dict[str, bool]):
+    """Register a LiveKit tool with its host hints on the same declaration."""
+    def register(fn):
+        # LiveKit copies function attributes when binding the tool to an agent.
+        # The hints are metadata, never model-facing arguments.
+        fn.annotations = dict(annotations)
+        return llm.function_tool(fn)
+    return register
 
 
 class EvaAgent(Agent):
@@ -450,8 +452,7 @@ class EvaAgent(Agent):
         # Unheard older replies wait until this newer question has an answer.
         self.state.replay_priority = new_message.id
 
-    @function_tool
-    @_tool_metadata(annotations={
+    @function_tool(annotations={
         "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True,
     })
     async def eva_turn(self, ctx: RunContext, message_id: str, text: str) -> str:

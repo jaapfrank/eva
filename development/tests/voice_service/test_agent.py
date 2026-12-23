@@ -452,7 +452,17 @@ async def test_ephemeral_call_ids_and_active_turn_suppression_prevent_livekit_co
 
 
 def test_turn_metadata_survives_livekit_binding():
+    import ast
+    import inspect
+    import textwrap
+
     turn = EvaAgent(BridgeState(Backend())).eva_turn
-    assert getattr(turn, "annotations", None) == {
+    tree = ast.parse(textwrap.dedent(inspect.getsource(EvaAgent)))
+    method, = (node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "eva_turn")
+    registration, = method.decorator_list
+    assert isinstance(registration, ast.Call) and ast.unparse(registration.func) == "function_tool"
+    hints, = (ast.literal_eval(kw.value) for kw in registration.keywords if kw.arg == "annotations")
+    assert all(type(value) is bool for value in hints.values())
+    assert getattr(turn, "annotations", None) == hints == {
         "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True,
     }
