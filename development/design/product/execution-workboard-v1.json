@@ -847,7 +847,7 @@
     "title": "Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen",
     "status": "in_progress",
     "doneWhen": "Een echte interne fout wordt zonder nieuwe eigenaaropdracht idempotent aan een blijvend hersteldoel gekoppeld, met oorspronkelijke bron, huidige release, privacy en status. Na daadwerkelijke registratie/uitvoering volgt één korte passende melding; herhaling bundelt bewijs in hetzelfde doel. Eva onderzoekt de oorzaak en maakt via de bestaande ontwikkeluitvoerder een kandidaat voor het werkelijk getroffen onderdeel, ook als dat nog geen historische componentproef was. Een gescheiden actuele beoordeling controleert oorspronkelijke fout en regressies; alleen bewezen verbetering gaat via de bestaande beheerde installatie met controle van huidig werk/configuratie, STOP, gegevensbehoud en herstelmogelijkheid. Pas controle van het oorspronkelijke gedrag op de werkelijk geïnstalleerde versie sluit het hersteldoel. Onzekere huis- of andere externe effecten worden niet herhaald; ontbrekende toegang, onzekere toepassing en mislukte reparaties blijven zichtbaar en krijgen passend begrensd vervolg. Een latere onafhankelijke fout of concrete verbeterkans gebruikt dezelfde route zonder handmatige Codex-kandidaat of nieuwe hostoverdracht per fout. Oorspronkelijke criteria en eerdere afrondingen blijven intact; volledige betrouwbaarheid of gezinsacceptatie wordt niet uit een beperkte proef afgeleid.",
-    "nextAction": "23 december · #342 volgorde binnen dezelfde seconde op beide rollen hersteld. Bij twijfel geen verzonnen wijziging. 98 controles op geïnstalleerde code. Hierna #343 een eerder gesprek, één onderbouwd vervolg en afsluiting in een afgeschermde proef volgen.",
+    "nextAction": "23 december · #343 zes afgeschermde situaties doorlopen met eerder gesprek, bordtaak, uitstel en afwijzing. Nut en zelfstandige keuze in de praktijk blijven open. Hierna #344 laten zien wanneer de privéroute controleerde, niets vond, wachtte of vastliep.",
     "ownerActionRequired": false,
     "startedAt": "2026-11-06T14:59:35.338758+00:00",
     "executionStep": "Provide complete proven original import closure for the same independent assessment",
@@ -3676,7 +3676,7 @@
           "taskId": "E4.16",
           "title": "E4.16 · Dezelfde achtergrondfout autonoom herstellen",
           "summary": "Een taak na een blokkade voortzetten en het resultaat controleren.",
-          "detail": "23 december · #342 volgorde binnen dezelfde seconde op beide rollen hersteld. Bij twijfel geen verzonnen wijziging. 98 controles op geïnstalleerde code. Hierna #343 een eerder gesprek, één onderbouwd vervolg en afsluiting in een afgeschermde proef volgen.",
+          "detail": "23 december · #343 zes afgeschermde situaties doorlopen met eerder gesprek, bordtaak, uitstel en afwijzing. Nut en zelfstandige keuze in de praktijk blijven open. Hierna #344 laten zien wanneer de privéroute controleerde, niets vond, wachtte of vastliep.",
           "doneWhen": "Een echte interne fout wordt zonder nieuwe eigenaaropdracht idempotent aan een blijvend hersteldoel gekoppeld, met oorspronkelijke bron, huidige release, privacy en status. Na daadwerkelijke registratie/uitvoering volgt één korte passende melding; herhaling bundelt bewijs in hetzelfde doel. Eva onderzoekt de oorzaak en maakt via de bestaande ontwikkeluitvoerder een kandidaat voor het werkelijk getroffen onderdeel, ook als dat nog geen historische componentproef was. Een gescheiden actuele beoordeling controleert oorspronkelijke fout en regressies; alleen bewezen verbetering gaat via de bestaande beheerde installatie met controle van huidig werk/configuratie, STOP, gegevensbehoud en herstelmogelijkheid. Pas controle van het oorspronkelijke gedrag op de werkelijk geïnstalleerde versie sluit het hersteldoel. Onzekere huis- of andere externe effecten worden niet herhaald; ontbrekende toegang, onzekere toepassing en mislukte reparaties blijven zichtbaar en krijgen passend begrensd vervolg. Een latere onafhankelijke fout of concrete verbeterkans gebruikt dezelfde route zonder handmatige Codex-kandidaat of nieuwe hostoverdracht per fout. Oorspronkelijke criteria en eerdere afrondingen blijven intact; volledige betrouwbaarheid of gezinsacceptatie wordt niet uit een beperkte proef afgeleid.",
           "state": "Bezig · HoloStage :44711, 3-paden spraak, MCP-gateway & E4.11 geheugenoverzicht live hersteld; F2.1 actief",
           "checkedAt": "2026-11-15T15:45:00+00:00",
@@ -10550,7 +10550,7 @@
           }
         ],
         "status": "in_progress",
-        "nextAction": "23 december · #342 volgorde binnen dezelfde seconde op beide rollen hersteld. Bij twijfel geen verzonnen wijziging. 98 controles op geïnstalleerde code. Hierna #343 een eerder gesprek, één onderbouwd vervolg en afsluiting in een afgeschermde proef volgen.",
+        "nextAction": "23 december · #343 zes afgeschermde situaties doorlopen met eerder gesprek, bordtaak, uitstel en afwijzing. Nut en zelfstandige keuze in de praktijk blijven open. Hierna #344 laten zien wanneer de privéroute controleerde, niets vond, wachtte of vastliep.",
         "finishOrder": [
           "Fase 1 · Continue Liquid-Tijdskern (dx/dt), 15+ LLM-catalogus als verwisselbaar taalorgaan & strikt privé Telegram (default-deny, 0 antwoorden aan vreemden, uitsluitend eenmalige 256-bit eigenaar-uitnodigingslink zonder agent/principal-gedoe) (M3.3, E1.10, E1.13, E2.1, E2.2, E2.5, O1.1).",
           "Fase 2 · Fysieke Huis-Proprioceptie (Spatial Presence Field incl. Hue/Zigbee & Wi-Fi bewegingsveld), actieve LAN-ontdekking (óók zonder Home Assistant, zoals Lidl/Tuya-, ONVIF- of RTSP-camera's), pre-LLM wachtwoordkluis & Digitale Organogenese (éénmalige LLM-synthese naar 2ms deterministische micro-drivers zonder LLM-tokens) (E1.6, E1.12, E2.8, E4.15).",
@@ -17982,7 +17982,7 @@
         }
       ],
       "status": "in_progress",
-      "nextAction": "23 december · #342 volgorde binnen dezelfde seconde op beide rollen hersteld. Bij twijfel geen verzonnen wijziging. 98 controles op geïnstalleerde code. Hierna #343 een eerder gesprek, één onderbouwd vervolg en afsluiting in een afgeschermde proef volgen.",
+      "nextAction": "23 december · #343 zes afgeschermde situaties doorlopen met eerder gesprek, bordtaak, uitstel en afwijzing. Nut en zelfstandige keuze in de praktijk blijven open. Hierna #344 laten zien wanneer de privéroute controleerde, niets vond, wachtte of vastliep.",
       "finishOrder": [
         "Fase 1 · Continue Liquid-Tijdskern (dx/dt), 15+ LLM-catalogus als verwisselbaar taalorgaan & strikt privé Telegram (default-deny, 0 antwoorden aan vreemden, uitsluitend eenmalige 256-bit eigenaar-uitnodigingslink zonder agent/principal-gedoe) (M3.3, E1.10, E1.13, E2.1, E2.2, E2.5, O1.1).",
         "Fase 2 · Fysieke Huis-Proprioceptie (Spatial Presence Field incl. Hue/Zigbee & Wi-Fi bewegingsveld), actieve LAN-ontdekking (óók zonder Home Assistant, zoals Lidl/Tuya-, ONVIF- of RTSP-camera's), pre-LLM wachtwoordkluis & Digitale Organogenese (éénmalige LLM-synthese naar 2ms deterministische micro-drivers zonder LLM-tokens) (E1.6, E1.12, E2.8, E4.15).",

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #342 volgorde binnen dezelfde seconde op beide rollen hersteld. Bij twijfel geen verzonnen wijziging. 98 controles op geïnstalleerde code. Hierna #343 een eerder gesprek, één onderbouwd vervolg en afsluiting in een afgeschermde proef volgen.
+Volgende stap: 23 december · #343 zes afgeschermde situaties doorlopen met eerder gesprek, bordtaak, uitstel en afwijzing. Nut en zelfstandige keuze in de praktijk blijven open. Hierna #344 laten zien wanneer de privéroute controleerde, niets vond, wachtte of vastliep.
 
 ## Voortgang
 
