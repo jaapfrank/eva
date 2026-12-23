@@ -1,0 +1,33 @@
+# Uitvoering en bezorging afzonderlijk controleren
+
+Gebruik [work_outcomes.sql](../tools/work_outcomes.sql) op één installatie met bevoegde leestoegang. Voer het bestand uit in psql met de werkmap op de projectwortel. Het tijdstip bevat een expliciete tijdzone. Het venster is halfopen en omvat 168 uur. Controleer vooraf of de retentie en het leesbereik beide volledige tijdvakken dekken. Een leeg resultaat bewijst geen afwezigheid van werk.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '5s';
+SET LOCAL eva.audit_start = '2026-12-05 23:00Z';
+\i development/tools/work_outcomes.sql
+ROLLBACK;
+```
+
+Herhaal met een ander begintijdstip. Elke rij telt pogingen per categorie. Eén opdracht kan meerdere generaties hebben. `resumed` telt generaties boven één. Een gebruiksregistratie kan onbekend verbruik bevatten. Een gereserveerde overdracht is nog geen ontvangst. Een bestandsoverdracht telt niet als terugmelding van de samenvatting. Een bevestiging buiten het venster telt ook niet bij een volgende week. Het overzicht gebruikt geregistreerde gebeurtenissen en is geen integriteitscontrole van individuele berichten.
+
+## Eerste meting voor #342
+
+Twee volledige weken van elk 168 uur, 6 t/m 12 en 17 t/m 23 december 2026 in Nederland. Het eerste tijdvak reproduceert de gepubliceerde nulmeting exact qua aantallen. De oorspronkelijke tijdgrenzen zijn niet vermeld. Geaggregeerd uit de bestaande installatie, zonder berichten, identificatoren of namen.
+
+|Laatste aantoonbare stap van digitale pogingen|Eerste week|Daarvan met ontvangstbewijs|Tweede week|Daarvan met ontvangstbewijs|
+|---|---:|---:|---:|---:|
+|Resultaat opgeslagen|5|2|4|3|
+|Onvolledig, deelrapport opgeslagen|6|3|1|1|
+|Deadline verstreken vóór start|2|1|0|0|
+|Interne fout na start, uitkomst onzeker|1|0|3|2|
+|Bewust gestopt|2|0|0|0|
+
+Zonder stops steeg het aandeel met resultaat van 5/14 naar 4/8 en met een ontvangstbewijs voor enige uitkomst van 6/14 naar 6/8. Voor een opgeslagen resultaat én een ontvangstbewijs samen was het 2/14 en 3/8. De tweede week bevat daarnaast tien geslaagde initiatieven zonder aangetoond ontvangstbewijs in deze routes. Die vallen buiten beide noemers. Het aantal interne fouten steeg van één naar drie. De gegevens bewijzen geen oorzakelijk verband, menselijk lezen of succesvolle uitvoering buiten de werkopslag.
+
+Core koppelt opdracht en brongesprek. De echte werker laadt dat gesprek opnieuw uit een afzonderlijk opslagbereik. Bij een nagebootste interne modelfout levert `DelegatedDigitalRunner` de fout terug en schrijft `DelegatedWorkWorker` een onzekere uitkomst met gebruiksregistratie zonder resultaat. Bij onvolledig werk is het deelrapport aan oproep, opdracht en foutcode gebonden. Bij een verlopen deadline ontbreekt een gestarte oproep. Het dashboardaanbod en een transportbewijs tellen apart. Een onzekere of verlopen overdracht geldt nooit als ontvangst.
+
+De telling betreft pogingen, inclusief hervattingen. Alleen overdrachten in dezelfde meetweek tellen mee. De oorspronkelijke poging en een reddende alternatieve route zijn niet voor alle historische gegevens herleidbaar. Het bredere vergelijkingspunt blijft daarom open.
+
+De regressieproef staat in [test_work_outcome_audit.py](../tests/postgres/test_work_outcome_audit.py). De afzonderlijke [uitkomstproef](../tests/postgres/test_work_outcome_return.py) controleert de gevallen met tijdslimieten, deelrapporten, stoppen en concurrerende lezers op een lege testdatabase.

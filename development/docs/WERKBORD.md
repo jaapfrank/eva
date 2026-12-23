@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 24 december · #73 drie tekstbeurten gemeten met het ingestelde model en een proeflamp. Nul gecachete tokens gemeld. Controleer vervolgens onder #342 de laatste bewezen stap per foutcategorie tussen Core, werker en retourroute.
+Volgende stap: 24 december · #342 twee weken vergeleken per foutsoort en terugmelding. In de tweede week drie onzekere interne fouten. Controleer hierna #184 en de samenhang met de gewijzigde ontvangercontrole uit #383.
 
 ## Voortgang
 
