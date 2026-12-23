@@ -8,7 +8,7 @@ from eva.application.component_development import (
     WORK_STRATEGY_EVALUATION_PATH, compare_development_evaluations,
     make_scoped_component_evaluation_binding,
 )
-from eva.application.component_improvements import read_component, draft_component, prepare_component_release, bind_selected_release, read_component_content, draft_component_content
+from eva.application.component_improvements import UnsupportedComponentSource, read_component, draft_component, prepare_component_release, bind_selected_release, read_component_content, draft_component_content
 from eva.application.conversation import ConversationActionCall, ConversationActionReceipt, ConversationActionInputRejected, ConversationConflict, ConversationToolDescriptor
 from eva.application.schema_validation import validate_schema_value
 from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, external_timeline_scope
@@ -172,6 +172,19 @@ def component_descriptors():
     )
 
 
+def _record(value: object) -> dict:
+    if not isinstance(value, dict):
+        raise ConversationConflict("component action record must be an object")
+    return value
+
+
+def _draft_step(evaluation: ConversationActionReceipt, before: int) -> int:
+    step = evaluation.call.arguments.get("draft_step")
+    if type(step) is not int or not 0 <= step < before:
+        raise ConversationConflict("component evaluation requires an earlier draft")
+    return step
+
+
 class ComponentImprovementActions:
     action_names = (READ, DRAFT)
     supports_indexed_steps = True
@@ -195,6 +208,11 @@ class ComponentImprovementActions:
         self.timeline = PostgresOperationalTimeline(engine, external_timeline_scope(
             source.tenant_id, source.installation_id, "component task scope required"))
 
+    def _require_evaluator(self):
+        if self.evaluator is None:
+            raise ConversationConflict("component evaluator unavailable")
+        return self.evaluator
+
     def _source(self, path, *, start_line=1, resource_path=None):
         """Installed sources and fresh saved references share one action route."""
         import re
@@ -209,10 +227,10 @@ class ComponentImprovementActions:
                     "No source was read or changed; correct this tool call.")
             try:
                 return read_component(self.root, path, start_line), None
-            except FileNotFoundError as error:
+            except (FileNotFoundError, NotADirectoryError, UnsupportedComponentSource) as error:
                 raise ConversationActionInputRejected(("path",), prompt=
-                    "This path is absent from this installed runtime. Read path='' to list "
-                    "available source directories, then use a returned package-relative path. "
+                    "This reader accepts installed directories and Python files up to 1 MiB. "
+                    "Read path='' to list sources, then use a returned package-relative path. "
                     "No source was read or changed.") from error
         if self.source_resolver is None:
             raise ConversationConflict("saved improvement source route unavailable")
@@ -234,7 +252,7 @@ class ComponentImprovementActions:
                 or (resolved is not None and resolved["baseline_content"] != draft.get("baseline_content"))):
             raise ConversationConflict("component source binding changed")
         if resource_path is not None:
-            if not isinstance(resolved.get("baseline_package_content"), str):
+            if resolved is None or not isinstance(resolved.get("baseline_package_content"), str):
                 raise ConversationConflict("current complete package context unavailable")
             # This copy is host-only: never placed in model-visible drafts/receipts.
             current["_baseline_package_content"] = resolved["baseline_package_content"]
@@ -269,7 +287,7 @@ class ComponentImprovementActions:
         events = self.timeline.events(self._thread(step_index))
         if not events:
             return None
-        admission = events[0].payload["data"]
+        admission = _record(events[0].payload["data"])
         if events[0].event_type == "RUNTIME_REPAIR_REQUEST_ADMITTED":
             if (admission["execution_id"] != self.spec.execution_id
                     or admission["source_ingress_sha256"] != self.spec.source_ingress_sha256):
@@ -278,7 +296,7 @@ class ComponentImprovementActions:
                 # Admission is a one-way dispatch fence, never an effect receipt.
                 # A lost response/crash requires inspection, not another POST.
                 raise ConversationConflict("runtime repair request requires reconciliation")
-        data = events[-1].payload["data"]
+        data = _record(events[-1].payload["data"])
         return ConversationActionReceipt(ConversationActionCall(data["call_id"], data["name"], data["arguments"]), data["output"])
 
     def resolve_document_call(self, turn, call, step_index):
@@ -325,7 +343,7 @@ class ComponentImprovementActions:
         if call.name in {APPLY, APPLICATION_STATUS}:
             scope = canonical_sha256({key: getattr(turn, key) for key in
                                       ("tenant_id", "installation_id", "principal_id")})
-            if (dict(self.evaluator.reviewed_releases).get(call.arguments["review_id"]) != scope
+            if (dict(self._require_evaluator().reviewed_releases).get(call.arguments["review_id"]) != scope
                     and scope not in getattr(self.evaluator, 'owned_package_scopes', ())
                     and not (call.name == APPLICATION_STATUS and scope in dict(
                         getattr(self.evaluator, "final_assessment_scopes", ())).values())):
@@ -347,7 +365,7 @@ class ComponentImprovementActions:
                 raise ConversationConflict('independent maintenance stage may only describe its input')
             request_id=canonical_sha256({'execution':self.spec.execution_id,'source':self.spec.source.model_dump(mode='json'),'step':step_index,'action':call.arguments['action']})
             scope=canonical_sha256({key:getattr(turn,key) for key in ('tenant_id','installation_id','principal_id')})
-            value=self.evaluator.maintenance(call.arguments['action'],task_id=self.spec.work_id,request_id=request_id,scope_sha256=scope)
+            value=self._require_evaluator().maintenance(call.arguments['action'],task_id=self.spec.work_id,request_id=request_id,scope_sha256=scope)
             scope='component_maintenance_handoff_not_installed'
         elif call.name == REPAIR:
             guard = self.repair_guard
@@ -378,7 +396,7 @@ class ComponentImprovementActions:
             self.authorize(turn)
             guard.check(turn)
             try:
-                value = self.evaluator.runtime_repair(**request)
+                value = self._require_evaluator().runtime_repair(**request)
             except Exception as error:
                 # Error bodies/URLs/messages may contain private inputs. Keep
                 # only safe diagnostic evidence; even HTTP400 cannot authorize
@@ -404,7 +422,7 @@ class ComponentImprovementActions:
                 "source": self.spec.source.model_dump(mode="json"), "step": step_index,
                 "review_id": call.arguments["review_id"]})
             operation = "request" if call.name == APPLY else "status"
-            value = self.evaluator.application(operation, review_id=call.arguments["review_id"],
+            value = self._require_evaluator().application(operation, review_id=call.arguments["review_id"],
                 request_id=request_id, task_id=self.spec.work_id,
                 scope_sha256=scope)
             if (call.name == APPLY and value.get('state') == 'candidate_invalid'
@@ -430,12 +448,12 @@ class ComponentImprovementActions:
                 receipt = self.pending(turn, step_index=selected)
                 if receipt is None or receipt.call.name != EVALUATE or receipt.output.get("status") != "verified":
                     raise ConversationConflict("comparison evaluation does not exist in this task")
-                draft_step = receipt.call.arguments["draft_step"]
+                draft_step = _draft_step(receipt, selected)
                 draft = self.pending(turn, step_index=draft_step)
                 if draft is None or draft.call.name != DRAFT or draft.output.get("status") != "verified":
                     raise ConversationConflict("comparison draft does not exist in this task")
-                body = draft.output["operation_result"]
-                report = receipt.output["operation_result"]
+                body = _record(draft.output["operation_result"])
+                report = _record(receipt.output["operation_result"])
                 if (report.get("candidate_sha256") != body["candidate_sha256"]
                         or report.get("baseline_sha256") != body["source_sha256"]
                         or report.get("relative_path") != body["path"]
@@ -455,13 +473,13 @@ class ComponentImprovementActions:
             evaluation = self.pending(turn, step_index=evaluation_step)
             if evaluation is None or evaluation.call.name != EVALUATE or evaluation.output.get("status") != "verified":
                 raise ConversationConflict("component evaluation does not exist in this task")
-            draft_receipt = self.pending(turn, step_index=evaluation.call.arguments["draft_step"])
+            draft_receipt = self.pending(turn, step_index=_draft_step(evaluation, evaluation_step))
             if draft_receipt is None or draft_receipt.call.name != DRAFT or draft_receipt.output.get("status") != "verified":
                 raise ConversationConflict("evaluated component draft is unavailable")
-            draft = draft_receipt.output["operation_result"]
+            draft = _record(draft_receipt.output["operation_result"])
             if self._revalidate(draft)["source_sha256"] != draft["source_sha256"]:
                 raise ConversationConflict("installed component changed after evaluation")
-            value = prepare_component_release(draft, evaluation.output["operation_result"])
+            value = prepare_component_release(draft, _record(evaluation.output["operation_result"]))
             selection_step = call.arguments.get("selection_step")
             if selection_step is not None:
                 if type(selection_step) is not int or not 0 <= selection_step < step_index:
@@ -470,7 +488,7 @@ class ComponentImprovementActions:
                 if chosen is None or chosen.call.name != COMPARE or chosen.output.get("status") != "verified":
                     raise ConversationConflict("release choice does not exist in this task")
                 try:
-                    value = bind_selected_release(value, chosen.output["operation_result"])
+                    value = bind_selected_release(value, _record(chosen.output["operation_result"]))
                 except (ValueError, KeyError, TypeError) as error:
                     raise ConversationConflict(str(error)) from error
                 if draft_receipt.call.arguments.get("path") in dict(getattr(self.evaluator, "final_assessment_scopes", ())):
@@ -479,7 +497,7 @@ class ComponentImprovementActions:
                     request_id = canonical_sha256({"execution": self.spec.execution_id,
                         "source": self.spec.source.model_dump(mode="json"), "step": step_index,
                         "package": value["candidate_package_sha256"]})
-                    handoff = self.evaluator.assess(value, request_id=request_id,
+                    handoff = self._require_evaluator().assess(value, request_id=request_id,
                         task_id=self.spec.work_id, scope_sha256=identity)
                     value["final_assessment_handoff"] = handoff
                     # The queued package stays byte-exact; the acknowledgement is outside it.
@@ -487,6 +505,7 @@ class ComponentImprovementActions:
                              "final_assessment_handoff": handoff, "installed": False}
             scope = "installation_candidate_pending_review"
         elif call.name == EVALUATE:
+            evaluator = self._require_evaluator()
             draft_step = call.arguments["draft_step"]
             if draft_step >= step_index:
                 raise ConversationConflict("evaluation requires an earlier recorded draft")
@@ -494,13 +513,13 @@ class ComponentImprovementActions:
             if (draft_receipt is None or draft_receipt.call.name != DRAFT
                     or draft_receipt.output.get("status") != "verified"):
                 raise ConversationConflict("component draft does not exist in this task")
-            draft = draft_receipt.output["operation_result"]
+            draft = _record(draft_receipt.output["operation_result"])
             # Revalidate the live source binding; a stale candidate is not rebased silently.
             current = self._revalidate(draft)
             if current["source_sha256"] != draft["source_sha256"]:
                 raise ConversationConflict("installed component changed after draft")
             if (draft["path"] == WORK_STRATEGY_EVALUATION_PATH
-                    and draft["path"] in getattr(self.evaluator, "work_execution_paths", ())):
+                    and draft["path"] in getattr(evaluator, "work_execution_paths", ())):
                 thread_id = self._thread(draft_step)
                 events = self.timeline.events(thread_id)
                 expected = {"call_id": draft_receipt.call.call_id, "name": DRAFT,
@@ -520,7 +539,7 @@ class ComponentImprovementActions:
                     draft_thread_id=thread_id, draft_event_payload_sha256=events[0].payload_sha256,
                     path=draft["path"], baseline_sha256=draft["source_sha256"],
                     candidate_sha256=draft["candidate_sha256"],
-                    suite_sha256=dict(self.evaluator.suite_bindings).get(draft["path"], self.evaluator.suite_sha256))
+                    suite_sha256=dict(evaluator.suite_bindings).get(draft["path"], evaluator.suite_sha256))
                 now = self.clock()
                 if isinstance(now, str):
                     now = parse_utc_timestamp(now)
@@ -529,12 +548,12 @@ class ComponentImprovementActions:
                     self.spec.grant.timeout_seconds)
                 if remaining <= 0:
                     raise ConversationConflict("original component work deadline expired")
-                value = self.evaluator.evaluate(draft, execution_binding=binding,
+                value = evaluator.evaluate(draft, execution_binding=binding,
                     remaining_seconds=remaining)
             else:
                 context = current.get("_baseline_package_content")
-                value = (self.evaluator.evaluate(draft) if context is None else
-                         self.evaluator.evaluate(draft, baseline_package_content=context))
+                value = (evaluator.evaluate(draft) if context is None else
+                         evaluator.evaluate(draft, baseline_package_content=context))
             value["evaluation_step"] = step_index
             scope = "isolated_measurement"
         else:
@@ -547,7 +566,7 @@ class ComponentImprovementActions:
                 if (receipt is None or receipt.call.name != DRAFT
                         or receipt.output.get("status") != "verified"):
                     raise ConversationConflict("parent draft does not exist in this task")
-                parent = receipt.output["operation_result"]
+                parent = _record(receipt.output["operation_result"])
             selection_step = call.arguments.get("selection_step")
             if call.name == DRAFT and selection_step is not None:
                 if type(selection_step) is not int or not 0 <= selection_step < step_index or parent is None:
@@ -555,7 +574,7 @@ class ComponentImprovementActions:
                 choice = self.pending(turn, step_index=selection_step)
                 if choice is None or choice.call.name != COMPARE or choice.output.get("status") != "verified":
                     raise ConversationConflict("development choice does not exist in this task")
-                selected = choice.output["operation_result"]
+                selected = _record(choice.output["operation_result"])
                 if (selected.get("state") != "candidate_selected"
                         or selected.get("selected_draft_step") != parent_step
                         or selected.get("selected_candidate_sha256") != parent["candidate_sha256"]
