@@ -13,6 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -45,8 +46,11 @@ from eva.adapters.subagents.tool_free_child import (
     ToolFreeChildOutcome,
     ToolFreeChildProfile,
 )
-from eva.application.conversation import ConversationTurn
+from eva.adapters.postgres.delegated_work_actions import PostgresDelegatedWorkActions
+from eva.application.conversation import ConversationActionCall, ConversationTurn
+from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
 from eva.application.telegram_ingress import (
+    TelegramCoreReply,
     TelegramInboundMessage,
     TelegramIngressJob,
     TelegramIngressWorker,
@@ -1112,6 +1116,42 @@ def test_owner_stop_and_terminal_commit_share_one_lock_order(
     assert loaded.state in {"stopped", expected_terminal}
 
 
+def _stop_action(service: DelegatedWorkOwnerService, turn: ConversationTurn, work_id: str):
+    """Stop only the selected work through the current durable action port."""
+    actions = PostgresDelegatedWorkActions(service.store.engine, service)
+    receipt = actions.execute(turn, ConversationActionCall(
+        "controlled-stop", "stop_delegated_work", {"work_id": work_id}))
+    assert receipt.output["status"] == "verified"
+    operation = receipt.output["operation_result"]
+    assert isinstance(operation, dict)
+    work = operation["work"]
+    assert isinstance(work, dict) and work["work_id"] == work_id
+    return work
+
+
+class _StopCore:
+    """Script the selection only. The real action and store must confirm the stop."""
+
+    def __init__(self, service: DelegatedWorkOwnerService, label: str):
+        self.service = service
+        self.label = label
+
+    def respond(self, message, *, principal_id, audience):
+        assert message.text == "Stop mijn onderzoek"
+        assert audience.kind == "private_person" and audience.principal_id == principal_id
+        turn = ConversationTurn.private(
+            "tenant:" + self.label, "installation:" + self.label, principal_id,
+            f"telegram:{message.chat_id}", f"telegram:{message.chat_id}:{message.message_id}",
+            message.text, message.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        only_job, = self.service.list_research(turn)
+        work = _stop_action(self.service, turn, only_job["work_id"])
+        assert work["state"] == "stopped" and work["call_id"] is None
+        text = "Gestopt"
+        return TelegramCoreReply(turn.conversation_id, turn.message_id, text,
+                                 hashlib.sha256(text.encode()).hexdigest())
+
+
 def test_owner_chat_spawns_reports_and_stops_durable_postgres_work(
     delegated_engine: Engine,
 ) -> None:
@@ -1119,17 +1159,19 @@ def test_owner_chat_spawns_reports_and_stops_durable_postgres_work(
     scope, episode, binding = _seed_authority(delegated_engine, label)
     owner = _id(label, "principal")
     store = _store(delegated_engine, scope)
-    commands = DelegatedWorkConversationCommands(
+    service = DelegatedWorkOwnerService(
         store,
         owner_principal_id=owner,
         principal_binding_id=binding,
         clock=lambda: datetime(2026, 8, 26, 12, 0, 1, tzinfo=UTC),
     )
 
+    commands = DelegatedWorkConversationCommands(service=service)
+
     def turn(message_id: str, text: str) -> ConversationTurn:
         return ConversationTurn.private(
-            tenant_id=str(scope.tenant_id),
-            installation_id=str(scope.installation_id),
+            tenant_id="tenant:" + label,
+            installation_id="installation:" + label,
             principal_id=str(owner),
             conversation_id="telegram:owner-chat-control",
             message_id=message_id,
@@ -1166,19 +1208,13 @@ def test_owner_chat_spawns_reports_and_stops_durable_postgres_work(
         principal_binding_id=binding,
     )
     assert status is not None
-    assert "1 wachtend" in status.text
+    assert "ingepland" in status.text and work_id in status.text
 
-    stopped = commands.handle(
-        turn("telegram:owner-chat-control:3", "Stop mijn onderzoek"),
-        principal_binding_id=binding,
-    )
-    assert stopped is not None
-    assert "Gestopt voordat" in stopped.text
-    stopped_replay = commands.handle(
-        turn("telegram:owner-chat-control:3", "Stop mijn onderzoek"),
-        principal_binding_id=binding,
-    )
-    assert stopped_replay == stopped
+    stop = turn("telegram:owner-chat-control:3", "Stop mijn onderzoek")
+    assert commands.handle(stop, principal_binding_id=binding) is None
+    stopped = _stop_action(service, stop, work_id)
+    assert stopped["state"] == "stopped" and stopped["call_id"] is None
+    assert _stop_action(service, stop, work_id) == stopped
     assert store.load(
         work_id,
         owner_principal_id=owner,
@@ -1198,15 +1234,18 @@ def test_eva1_private_bridge_binds_owner_work_without_changing_chat_identity(
     scope, _episode, binding = _seed_authority(delegated_engine, label)
     owner = _id(label, "principal")
     store = _store(delegated_engine, scope)
-    commands = DelegatedWorkConversationCommands(
-        store,
-        owner_principal_id=owner,
-        principal_binding_id=binding,
-        clock=lambda: datetime(2026, 8, 26, 12, 0, 1, tzinfo=UTC),
-    )
     bindings = TelegramPrincipalBindings(
         (TelegramPrincipalBinding(101, str(owner), ("101",), str(binding)),)
     )
+    service = DelegatedWorkOwnerService(
+        store,
+        owner_principal_id=owner,
+        principal_binding_id=binding,
+        private_bridge_principal_loader=lambda: bindings.private_bridge_principal(
+            principal_id=str(owner), principal_binding_id=binding),
+        clock=lambda: datetime(2026, 8, 26, 12, 0, 1, tzinfo=UTC),
+    )
+    commands = DelegatedWorkConversationCommands(service=service)
     runtime = PostgresHindsightMemoryRuntime(
         delegated_engine,
         object(),  # type: ignore[arg-type]
@@ -1215,8 +1254,8 @@ def test_eva1_private_bridge_binds_owner_work_without_changing_chat_identity(
         None,  # type: ignore[arg-type]
         None,  # type: ignore[arg-type]
         None,  # type: ignore[arg-type]
-        runtime_tenant_id=str(scope.tenant_id),
-        runtime_installation_id=str(scope.installation_id),
+        runtime_tenant_id="tenant:" + label,
+        runtime_installation_id="installation:" + label,
         delegated_work_store=store,
         telegram_principal_bindings=bindings,
         delegated_work_commands=commands,
@@ -1226,8 +1265,8 @@ def test_eva1_private_bridge_binds_owner_work_without_changing_chat_identity(
 
     def turn(message_id: int, text: str) -> ConversationTurn:
         return ConversationTurn.private(
-            str(scope.tenant_id),
-            str(scope.installation_id),
+            "tenant:" + label,
+            "installation:" + label,
             "telegram:101",
             "telegram:101",
             f"telegram:101:{message_id}",
@@ -1248,17 +1287,20 @@ def test_eva1_private_bridge_binds_owner_work_without_changing_chat_identity(
     assert runtime.respond_telegram_delegated_work(
         turn(2, "Gewoon gezellig praten"), telegram_user_id=101, chat_id="101"
     ) is None
+    status = turn(3, "Hoe staat mijn onderzoek?")
     assert runtime.respond_telegram_delegated_work(
-        turn(3, "Stop mijn onderzoek"), telegram_user_id=999, chat_id="999"
+        status, telegram_user_id=999, chat_id="999"
     ) is None
-    stopped = runtime.respond_telegram_delegated_work(
-        turn(4, "Stop mijn onderzoek"), telegram_user_id=101, chat_id="101"
-    )
-    assert stopped is not None and "Gestopt voordat" in stopped.text
-    work_id = store.latest_stoppable_work_id(
-        owner_principal_id=owner, principal_binding_id=binding
-    )
-    assert work_id is not None
+    own = runtime.respond_telegram_delegated_work(status, telegram_user_id=101, chat_id="101")
+    assert own is not None and "ingepland" in own.text
+    assert runtime.respond_telegram_delegated_work(
+        status, telegram_user_id=999, chat_id="999"
+    ) is None
+    stop = turn(4, "Stop mijn onderzoek")
+    assert runtime.respond_telegram_delegated_work(stop, telegram_user_id=101, chat_id="101") is None
+    work_id = service.research_id(stop)
+    assert work_id is not None and work_id in own.text
+    assert _stop_action(service, stop, work_id)["state"] == "stopped"
     assert store.load(
         work_id,
         owner_principal_id=owner,
@@ -1274,12 +1316,13 @@ def test_private_telegram_owner_starts_follows_and_stops_postgres_work(
     owner = _id(label, "principal")
     store = _store(delegated_engine, scope)
     now = datetime(2026, 8, 26, 12, 0, tzinfo=UTC)
-    commands = DelegatedWorkConversationCommands(
+    service = DelegatedWorkOwnerService(
         store,
         owner_principal_id=owner,
         principal_binding_id=binding,
         clock=lambda: now,
     )
+    commands = DelegatedWorkConversationCommands(service=service)
     messages = (
         TelegramInboundMessage(
             1,
@@ -1302,10 +1345,6 @@ def test_private_telegram_owner_starts_follows_and_stops_postgres_work(
         def send_reply(self, message, text):  # type: ignore[no-untyped-def]
             delivered.append(text)
             return f"telegram:{message.chat_id}:receipt:{message.update_id}"
-
-    class Core:
-        def respond(self, message, *, principal_id, audience):  # type: ignore[no-untyped-def]
-            raise AssertionError((message, principal_id, audience))
 
     class IngressStore:
         def next_offset(self):  # type: ignore[no-untyped-def]
@@ -1347,7 +1386,7 @@ def test_private_telegram_owner_starts_follows_and_stops_postgres_work(
 
     worker = TelegramIngressWorker(  # type: ignore[arg-type]
         Provider(),
-        Core(),
+        _StopCore(service, label),
         IngressStore(),
         TelegramPrincipalBindings(
             (
@@ -1360,20 +1399,20 @@ def test_private_telegram_owner_starts_follows_and_stops_postgres_work(
             )
         ),
         delegated_work_commands=commands,
-        tenant_id=str(scope.tenant_id),
-        installation_id=str(scope.installation_id),
+        tenant_id="tenant:" + label,
+        installation_id="installation:" + label,
     )
 
     assert worker.run_once() == "processed"
     assert len(delivered) == 3
     assert "ingepland" in delivered[0]
-    assert "1 wachtend" in delivered[1]
-    assert "Gestopt voordat" in delivered[2]
+    assert "ingepland" in delivered[1]
+    assert "Gestopt" in delivered[2]
     work_id = store.latest_stoppable_work_id(
         owner_principal_id=owner,
         principal_binding_id=binding,
     )
-    assert work_id is not None
+    assert work_id is not None and work_id in delivered[1]
     assert store.load(
         work_id,
         owner_principal_id=owner,
@@ -1396,12 +1435,13 @@ def test_bot_api_and_ingress_ledger_replay_owner_delegation_exactly_once(
     owner = _id(label, "principal")
     delegated_store = _store(delegated_engine, scope)
     now = datetime(2026, 8, 26, 12, 0, tzinfo=UTC)
-    commands = DelegatedWorkConversationCommands(
+    service = DelegatedWorkOwnerService(
         delegated_store,
         owner_principal_id=owner,
         principal_binding_id=binding,
         clock=lambda: now,
     )
+    commands = DelegatedWorkConversationCommands(service=service)
     commands_text = (
         "Laat een onderzoeker de onderhoudsstatus samenvatten",
         "Hoe staat mijn onderzoek?",
@@ -1438,7 +1478,12 @@ def test_bot_api_and_ingress_ledger_replay_owner_delegation_exactly_once(
                 sent.append(payload)
                 response = {
                     "ok": True,
-                    "result": {"message_id": 9000 + len(sent)},
+                    "result": {
+                        "message_id": 9000 + len(sent),
+                        "chat": {"id": 101, "type": "private"},
+                        "text": payload["text"],
+                        "reply_to_message": {"message_id": payload["reply_parameters"]["message_id"]},
+                    },
                 }
             else:
                 response = {"ok": False}
@@ -1452,18 +1497,14 @@ def test_bot_api_and_ingress_ledger_replay_owner_delegation_exactly_once(
         def log_message(self, _format: str, *_args: object) -> None:
             return
 
-    class Core:
-        def respond(self, message, *, principal_id, audience):  # type: ignore[no-untyped-def]
-            raise AssertionError((message, principal_id, audience))
-
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         ingress_store = PostgresTelegramIngressStore(
             delegated_engine,
-            tenant_id=str(scope.tenant_id),
-            installation_id=str(scope.installation_id),
+            tenant_id="tenant:" + label,
+            installation_id="installation:" + label,
         )
         worker = TelegramIngressWorker(  # type: ignore[arg-type]
             TelegramBotApiAdapter(
@@ -1471,7 +1512,7 @@ def test_bot_api_and_ingress_ledger_replay_owner_delegation_exactly_once(
                 api_base_url=f"http://127.0.0.1:{server.server_port}",
                 timeout_seconds=2,
             ),
-            Core(),
+            _StopCore(service, label),
             ingress_store,
             TelegramPrincipalBindings(
                 (
@@ -1484,16 +1525,16 @@ def test_bot_api_and_ingress_ledger_replay_owner_delegation_exactly_once(
                 )
             ),
             delegated_work_commands=commands,
-            tenant_id=str(scope.tenant_id),
-            installation_id=str(scope.installation_id),
+            tenant_id="tenant:" + label,
+            installation_id="installation:" + label,
         )
 
         assert worker.run_once() == "processed"
         assert ingress_store.next_offset() == 4
         assert len(sent) == 3
         assert "ingepland" in str(sent[0]["text"])
-        assert "1 wachtend" in str(sent[1]["text"])
-        assert "Gestopt voordat" in str(sent[2]["text"])
+        assert "ingepland" in str(sent[1]["text"])
+        assert "Gestopt" in str(sent[2]["text"])
         assert worker.run_once() == "idle"
         assert len(sent) == 3
         assert [
@@ -1510,7 +1551,7 @@ def test_bot_api_and_ingress_ledger_replay_owner_delegation_exactly_once(
         owner_principal_id=owner,
         principal_binding_id=binding,
     )
-    assert work_id is not None
+    assert work_id is not None and work_id in str(sent[1]["text"])
     assert delegated_store.load(
         work_id,
         owner_principal_id=owner,
@@ -2011,10 +2052,21 @@ def _dsn_secret(engine: Engine, path: Path) -> Path:
     return path
 
 
-def _closed_process(process: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
+def _closed_process(process: subprocess.Popen[bytes], *, transport: bool = False) -> tuple[bytes, bytes]:
     stdout, stderr = process.communicate(timeout=20)
     assert process.returncode == 0, stderr.decode(errors="replace")
-    assert stdout == b""
+    if transport:
+        line, = stdout.splitlines()
+        event = json.loads(line)
+        assert event.pop("event") == "eva_model_transport"
+        assert set(event) == {
+            "network_started_ms", "headers_received_ms", "response_status",
+            "received_bytes", "received_chunks", "cached_input_tokens",
+            "sse_events", "text_deltas", "tool_argument_deltas", "reasoning_deltas", "completed_events",
+        }
+        assert all(value is None or type(value) in (int, float) for value in event.values())
+    else:
+        assert stdout == b""
     assert stderr == b""
     return stdout, stderr
 
@@ -2099,7 +2151,7 @@ def test_separate_process_executes_official_sdk_from_postgres_to_result(
         assert process.pid != os.getpid()
         assert all(spec.task not in argument for argument in process.args)
         assert all(token not in argument for argument in process.args)
-        _closed_process(process)
+        _closed_process(process, transport=True)
         assert received.is_set()
 
     assert len(captured) == 1
@@ -2148,7 +2200,7 @@ def test_sigterm_during_official_sdk_call_is_ambiguous_and_never_replayed(
         process = _start_process(environment)
         assert received.wait(timeout=10)
         process.terminate()
-        _closed_process(process)
+        _closed_process(process, transport=True)
         loaded = store.load(
             spec.work_id,
             owner_principal_id=_id(label, "principal"),
@@ -2179,7 +2231,7 @@ def test_owner_chat_stop_cancels_official_sdk_call_and_never_replays(
     )
     lease_file.chmod(0o600)
     now = datetime(2026, 8, 26, 12, 2, tzinfo=UTC)
-    commands = DelegatedWorkConversationCommands(
+    service = DelegatedWorkOwnerService(
         store,
         owner_principal_id=owner,
         principal_binding_id=binding,
@@ -2197,24 +2249,15 @@ def test_owner_chat_stop_cancels_official_sdk_call_and_never_replays(
         )
         process = _start_process(environment)
         assert received.wait(timeout=10)
-        reply = commands.handle(
-            ConversationTurn.private(
-                tenant_id=str(scope.tenant_id),
-                installation_id=str(scope.installation_id),
-                principal_id=str(owner),
-                conversation_id="telegram:owner-stop",
-                message_id="telegram:owner-stop:1",
-                text="Stop mijn onderzoek",
-                occurred_at="2026-08-26T12:02:00Z",
-            ),
-            principal_binding_id=binding,
+        stop = ConversationTurn.private(
+            "tenant:" + label, "installation:" + label, str(owner),
+            "telegram:owner-stop", "telegram:owner-stop:1",
+            "Stop mijn onderzoek", "2026-08-26T12:02:00Z",
         )
-        assert reply is not None
-        assert reply.text == (
-            "De stopopdracht is bewaard. Het resultaat van deze actieve modelcall "
-            "wordt niet aan Eva geleverd en Eva start hem niet opnieuw."
-        )
-        _closed_process(process)
+        reply = _stop_action(service, stop, spec.work_id)
+        assert reply["state"] == "call_started" and reply["stop_requested"] is True
+        assert reply["result_available"] is False
+        _closed_process(process, transport=True)
 
         loaded = store.load(
             spec.work_id,
@@ -2229,20 +2272,8 @@ def test_owner_chat_stop_cancels_official_sdk_call_and_never_replays(
         assert loaded.error_code is None
         assert token not in repr(loaded)
 
-        replay = commands.handle(
-            ConversationTurn.private(
-                tenant_id=str(scope.tenant_id),
-                installation_id=str(scope.installation_id),
-                principal_id=str(owner),
-                conversation_id="telegram:owner-stop",
-                message_id="telegram:owner-stop:1",
-                text="Stop mijn onderzoek",
-                occurred_at="2026-08-26T12:02:01Z",
-            ),
-            principal_binding_id=binding,
-        )
-        assert replay is not None
-        assert replay == reply
+        replay = replace(stop, occurred_at="2026-08-26T12:02:01Z")
+        assert _stop_action(service, replay, spec.work_id) == reply
 
         restarted = _start_process(environment)
         _closed_process(restarted)
