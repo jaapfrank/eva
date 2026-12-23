@@ -74,7 +74,10 @@ def test_check_selection_restart_and_disable_use_real_sdk(tmp_path, kind):
 
 
 @pytest.mark.parametrize('kind',['anthropic','openai_compatible'])
-def test_conversation_defers_action_and_consumes_same_receipt(tmp_path,kind):
+def test_conversation_defers_action_and_consumes_same_receipt(tmp_path,kind,monkeypatch):
+    note = "Beantwoord mijn vragen kort en zakelijk."
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    (tmp_path / "eva-character-live.json").write_text(json.dumps({"persona_note": note}), encoding="utf-8")
     seen=[]
     def handler(request):
         body=json.loads(request.content);seen.append(body)
@@ -100,6 +103,7 @@ def test_conversation_defers_action_and_consumes_same_receipt(tmp_path,kind):
     assert final.text=='Het resultaat is gecontroleerd.' and final.action_call is None
     assert final.usage.input_tokens==31 and final.usage.output_tokens==12
     assert len(seen)==2
+    assert all(note in json.dumps(body) for body in seen)
 
 
 def test_rejected_connection_is_not_retried_and_never_echoes_secret(tmp_path):

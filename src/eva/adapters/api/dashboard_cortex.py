@@ -112,7 +112,7 @@ def _load_subscription_state() -> dict[str, Any]:
 def _save_subscription_state(selected_provider: SubscriptionProviderId, auto_fallback: bool) -> dict[str, Any]:
     state = {
         "selected_provider": selected_provider,
-        "auto_fallback": bool(auto_fallback),
+        "auto_fallback": auto_fallback is True,
         "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     path = _subscription_state_file()
@@ -201,7 +201,7 @@ def _build_cloud_providers_summary(runtime: Any, sub_state: dict[str, Any]) -> d
 
     return {
         "selected_id": selected_id,
-        "auto_failover": bool(sub_state.get("auto_fallback", False)),
+        "auto_failover": sub_state.get("auto_fallback") is True,
         "local_gpu_required": False,
         "default_codex": {
             "id": "openai_codex_oauth",
@@ -324,7 +324,7 @@ def build_cortex_state_payload(runtime: Any) -> dict[str, Any]:
         "cloud_providers": cloud_summary,
         "subscriptions": {
             "selected_provider": sub_state["selected_provider"],
-            "auto_fallback": bool(sub_state.get("auto_fallback", False)),
+            "auto_fallback": sub_state.get("auto_fallback") is True,
             "updated_at": str(sub_state.get("updated_at") or ""),
             "api_keys_required": False,
             "providers": providers,
@@ -438,7 +438,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
             "openai_compatible": "openai_codex",
         }
         control, settings = _resolve_model_provider_settings(runtime)
-        keep_fallback = bool(_load_subscription_state().get("auto_fallback", False))
+        keep_fallback = _load_subscription_state().get("auto_fallback") is True
         try:
             if parsed.action == "use_default_codex":
                 settings.select(None)

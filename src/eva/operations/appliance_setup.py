@@ -1983,6 +1983,7 @@ class ApplianceSetupService:
 
         # 2. Sync `subscription-llm-state.json` so Cortex, Core & background memory read one file
         try:
+            from eva.contracts.living_cortex import subscription_fallback_allowed
             sub_path = mp_dir / "subscription-llm-state.json"
             existing = _read_json_if_present(sub_path) or {}
             selected_provider = str(existing.get("selected_provider") or "openai_codex")
@@ -1990,9 +1991,8 @@ class ApplianceSetupService:
                 selected_provider = "openai_codex"
             if mode == "codex":
                 selected_provider = "openai_codex"
-            sub_payload = {
-                "selected_provider": selected_provider,
-                "auto_fallback": bool(existing.get("auto_fallback", False)),
+            sub_payload = {"selected_provider": selected_provider,
+                "auto_fallback": subscription_fallback_allowed(existing),
                 "appliance_model_mode": mode,
                 "updated_at": _utc_now_iso(),
             }
