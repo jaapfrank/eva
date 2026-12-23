@@ -366,7 +366,8 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                     c.thread_id == e.thread_id, e.sequence == 1))).where(
                 c.tenant_id == self._scope_value.tenant_id,
                 c.installation_id == self._scope_value.installation_id,
-                c.thread_id.startswith("memory-dream:"), c.status == "needs_help",
+                c.thread_id.startswith("memory-dream:"), sa.or_(c.status == "needs_help",
+                    c.phase.in_(("memory_dream_dispatched", "memory_dream_receipts_bound"))),
             )).all()
             for thread_id, payload in blocked:
                 held.update(self._thread_id(member["document_id"])
@@ -515,7 +516,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             raise RuntimeError("closed dream batch cannot dispatch")
         self._timeline.transition(thread_id=current.thread_id, expected_revision=current.revision,
             checkpoint_id=current.thread_id+":dispatch-bound", operation_id=current.operation_id,
-            occurred_at=now, event_type="MEMORY_DREAM_DISPATCH_BOUND",
+            occurred_at=max(current.updated_at, now), event_type="MEMORY_DREAM_DISPATCH_BOUND",
             phase="memory_dream_dispatched", status="waiting_for_proof", data=data)
 
     def block_dream_batch(self, thread_id: str, error: Exception, *, now: datetime):
@@ -525,9 +526,26 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         fingerprint = hashlib.sha256(f"{type(error).__name__}:{error}".encode()).hexdigest()
         return self._timeline.transition(thread_id=current.thread_id, expected_revision=current.revision,
             checkpoint_id=current.thread_id+":needs-help", operation_id=current.operation_id,
-            occurred_at=now, event_type="MEMORY_DREAM_BATCH_NEEDS_HELP",
+            occurred_at=max(current.updated_at, now), event_type="MEMORY_DREAM_BATCH_NEEDS_HELP",
             phase="memory_dream_needs_help", status="needs_help",
             last_error_fingerprint=fingerprint, data={"error_fingerprint": fingerprint})
+
+    def matches_dream_dispatch(self, batch: DurableDreamMemoryBatch, binding: dict[str, str]) -> bool:
+        return [event.payload.get("data") for event in self._timeline.events(batch.state.thread_id)
+                if event.event_type == "MEMORY_DREAM_DISPATCH_BOUND"] == [binding]
+
+    def next_blocked_dream(self, after: str) -> str | None:
+        """Rotate through already dispatched batches. Never create a new operation."""
+        c, e = operational_checkpoints.c, operational_events.c
+        bound = sa.exists(sa.select(1).where(
+            e.tenant_id == c.tenant_id, e.installation_id == c.installation_id,
+            e.thread_id == c.thread_id, e.event_type == "MEMORY_DREAM_DISPATCH_BOUND"))
+        with self._engine.begin() as conn:
+            self._scope(conn)
+            return conn.scalar(sa.select(c.thread_id).where(
+                c.tenant_id == self._scope_value.tenant_id, c.installation_id == self._scope_value.installation_id,
+                c.phase == "memory_dream_needs_help", c.status == "needs_help", bound,
+            ).order_by(c.thread_id <= after, c.thread_id).limit(1))
 
     def dream_batches_for_erasure(self, document_id: str):
         batches = []
@@ -680,7 +698,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         state = self._timeline.transition(thread_id=job.state.thread_id,
             expected_revision=job.state.revision,
             checkpoint_id=job.state.thread_id+":dream-reconciled",
-            operation_id=job.state.operation_id, occurred_at=now,
+            operation_id=job.state.operation_id, occurred_at=max(job.state.updated_at, now),
             event_type="MEMORY_DREAM_SOURCE_RECONCILED", phase="memory_retaining",
             status="waiting_for_proof", retry_count=job.state.retry_count,
             last_error_fingerprint=job.state.last_error_fingerprint, data=data)
@@ -723,7 +741,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             return self._timeline.load(current.state.thread_id)
         return self._timeline.transition(thread_id=current.state.thread_id,
             expected_revision=current.state.revision, checkpoint_id=current.state.thread_id+":receipts",
-            operation_id=current.state.operation_id, occurred_at=now,
+            operation_id=current.state.operation_id, occurred_at=max(current.state.updated_at, now),
             event_type="MEMORY_DREAM_RECEIPTS_BOUND",
             phase="memory_dream_completed" if current.state.status == "completed" else "memory_dream_receipts_bound",
             status="completed" if current.state.status == "completed" else "active", data=data)
@@ -876,7 +894,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             return current.state
         return self._timeline.transition(thread_id=current.state.thread_id,
             expected_revision=current.state.revision, checkpoint_id=current.state.thread_id+':completed',
-            operation_id=current.state.operation_id, occurred_at=now,
+            operation_id=current.state.operation_id, occurred_at=max(current.state.updated_at, now),
             event_type='MEMORY_DREAM_BATCH_COMPLETED', phase='memory_dream_completed', status='completed',
             data={'member_count': len(current.jobs), 'source_manifest_sha256': current.state.thread_id.removeprefix('memory-dream:')})
 
@@ -991,7 +1009,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                     checkpoint_id=row["thread_id"] + ":reflection-claimed",
                     operation_id=row["operation_id"], phase="memory_retained",
                     status="completed", retry_count=row["retry_count"],
-                    occurred_at=now, event_type="MEMORY_REFLECTION_CLAIMED",
+                    occurred_at=max(row["updated_at"], now), event_type="MEMORY_REFLECTION_CLAIMED",
                     data={"principal_sha256": hashlib.sha256(principal_id.encode()).hexdigest(),
                           "document_sha256": hashlib.sha256(document.document_id.encode()).hexdigest(),
                           "meaning": "dispatch claimed; completion and outcome recorded separately"})
@@ -1007,7 +1025,8 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             return None
         if current.status in {"completed", "needs_help"}:
             return None
-        occurred_at = now or self._now()
+        # The worker clock can precede the already committed source by a few seconds.
+        occurred_at = max(current.updated_at, now or self._now())
         if current.retry_count >= 3:
             self._timeline.transition(
                 thread_id=current.thread_id,
@@ -1098,7 +1117,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             expected_revision=current.revision,
             checkpoint_id=f"{current.thread_id}:" + ("not-selected" if not_selected else "retained"),
             operation_id=current.operation_id,
-            occurred_at=now or self._now(),
+            occurred_at=max(current.updated_at, now or self._now()),
             data=data,
             event_type=event_type,
             phase="memory_not_selected" if not_selected else "memory_retained",
@@ -1321,7 +1340,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                 else f"{current.thread_id}:retry:{current.retry_count}"
             ),
             operation_id=current.operation_id,
-            occurred_at=now or self._now(),
+            occurred_at=max(current.updated_at, now or self._now()),
             data={
                 "document_id": job.document.document_id,
                 "error_fingerprint": fingerprint,

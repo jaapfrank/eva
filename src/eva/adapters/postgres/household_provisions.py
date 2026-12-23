@@ -66,12 +66,14 @@ class PostgresHouseholdProvisions:
         if verify_version is not None and not callable(verify_version):
             raise ValueError("provision version resolver is invalid")
         self.verify_version = verify_version
-        for name, callback in (('verify_empty_current', verify_empty_current),
-                ('verify_trial_realization', verify_trial_realization), ('current_guard', current_guard),
-                ('effect_status_for_admission', effect_status_for_admission)):
+        for callback in (verify_empty_current, verify_trial_realization, current_guard,
+                         effect_status_for_admission):
             if callback is not None and not callable(callback):
                 raise ValueError('trusted provision trial callback is invalid')
-            setattr(self, name, callback)
+        self.verify_empty_current = verify_empty_current
+        self.verify_trial_realization = verify_trial_realization
+        self.current_guard = current_guard
+        self.effect_status_for_admission = effect_status_for_admission
 
     def _thread(self, provision_id):
         return "provision:" + canonical_sha256(_identifier(provision_id))
@@ -193,13 +195,12 @@ class PostgresHouseholdProvisions:
 
     def _effect(self, conn, state, *, admission_claim=None):
         value = self._source_effect(conn, state, admission_claim=admission_claim)
-        if value == 'stopped' or state['stopped']:
-            return 'stopped'
+        # STOP blocks new dispatch; it cannot cancel an already admitted effect.
         if value == 'unknown' or 'unknown' in state['pending_effects'].values():
             return 'unknown'
         if value == 'in_flight' or state['pending_effects']:
             return 'in_flight'
-        return value
+        return 'stopped' if state['stopped'] else value
 
     def command(self, provision_id, action, *, expected_revision, binding_sha256,
                 request_id, now):
@@ -236,6 +237,8 @@ class PostgresHouseholdProvisions:
                     raise CheckpointConflict("provision is stopped")
                 if effect != 'clear':
                     raise CheckpointConflict("provision effect is not confirmed clear")
+                if action == 'adopt' and state['adoption'] is not None:
+                    raise CheckpointConflict("provision is already adopted")
                 if action == 'resume' and (state['status'] != 'paused' or not state['adoption']):
                     raise CheckpointConflict("only an adopted paused provision can resume")
                 self.verify_current(conn, state['evidence'])
@@ -672,6 +675,8 @@ class PostgresHouseholdProvisions:
                     or notice['owner_principal_id'] != self.owner
                     or notice['version_id'] != state['current_version']):
                 raise ValueError('trial notice acknowledgment does not match the server notice')
+            if self.verify_trial_realization is None:
+                raise CheckpointConflict('trusted exact trial realization verifier is unavailable')
             proof = self.verify_trial_realization(connection, state['evidence'], deepcopy(trial))
             if proof is None or self._effect(connection, state) != 'clear':
                 raise CheckpointConflict('exact completed trial working proof is unavailable')

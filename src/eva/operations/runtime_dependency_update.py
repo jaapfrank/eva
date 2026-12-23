@@ -131,6 +131,13 @@ class InstalledDependencyTarget:
         return current_repair_installation(self.publisher,self.root)[0]
 
     def inventory(self):
+        inventory = self._image_packages()
+        if self.runtime is not None:
+            # Cached describe/status and target checks must also verify active roles.
+            self._inspect_images(inventory)
+        return inventory
+
+    def _image_packages(self):
         installed=self.installation();result={}
         for role in sorted(ROLES):
             image=installed['services'][role]['image'];_identifier(image.removeprefix('sha256:'))
@@ -142,31 +149,42 @@ class InstalledDependencyTarget:
             result[role]={'image':image,**value}
         return result
 
-    def used_software(self):
-        """Inspect only current declared services; labels remain unverified labels."""
-        installed=self.installation();images={}
+    def _inspect_images(self, services, *, inventory=None):
+        """Bind measured packages to current running images, never to version labels."""
+        images={}
         prefix=['docker','compose','--project-name',self.publisher.config['project'],'--file',self.publisher.config['installed']['path'],'--profile','*']
-        for role,service in installed['services'].items():
+        for role,service in services.items():
             if 'image' not in service:continue
             ids=self.command([*prefix,'ps','--all','-q',role]).split()
             if len(ids)!=1:
                 images[role]={'actual_image':None,'configured_image':service['image'],'state':'not_one_current_container'};continue
             row=json.loads(self.command(['docker','inspect',ids[0]]))[0]
+            if role in ROLES and (row['State'].get('Running') is not True
+                    or row['State'].get('Status') != 'running'
+                    or row['Image'] != service['image']
+                    or (inventory is not None and row['Image'] != inventory[role]['image'])):
+                raise ValueError('active maintenance image changed or not running')
             images[role]={'actual_image':row['Image'],'running':row['State']['Running'],
                 'declared_version':row['Config'].get('Labels',{}).get('org.opencontainers.image.version'),
                 'version_verified':False}
+        if any(images.get(role, {}).get('actual_image') is None for role in ROLES):
+            raise ValueError('one active maintenance image required per role')
+        return images
+
+    def used_software(self, inventory=None):
+        images = self._inspect_images(self.installation()['services'], inventory=inventory)
         runtime=self.runtime.maintenance_call('inventory')
         return {'images':images,'runtime':runtime,'other_runtime_versions':'unknown unless independently observed; inherited image labels do not prove a library release'}
 
     def observe(self):
-        inventory=self.inventory(); releases={}
+        inventory=self._image_packages(); releases={}
         for name in PAIR:
             raw=official_bytes('https://pypi.org/pypi/'+name+'/'+VERSION+'/json',maximum=4*1024*1024)
             value=json.loads(raw)
             if value['info']['version']!=VERSION:
                 raise ValueError('official release version changed')
             releases[name]={'sha256':hashlib.sha256(raw).hexdigest(),'metadata':value}
-        observation={'contract':'EvaInstalledMaintenanceObservation/v1','inventory':inventory,'official_releases':releases,'used_software':self.used_software() if self.runtime is not None else {'classification':'developer_pair_only_preflight'}}
+        observation={'contract':'EvaInstalledMaintenanceObservation/v1','inventory':inventory,'official_releases':releases,'used_software':self.used_software(inventory) if self.runtime is not None else {'classification':'developer_pair_only_preflight'}}
         observation['source_sha256']=canonical_sha256(observation)
         _put(self.root/('observation-'+observation['source_sha256']+'.json'),observation)
         return observation

@@ -191,6 +191,28 @@ def validate_human_understanding_context(context: object, *, source_ref: str,
     return context
 
 
+def _learning_heads(memory):
+    """Resolve overlaps before ranking, including corrections outside the display budget."""
+    heads, replaced = {}, set()
+    for index, fact in enumerate(memory.confirmed_facts):
+        value = fact.value
+        if not isinstance(value, dict) or value.get("learning_context") is None:
+            continue
+        provenance = value.get("reference_provenance", {})
+        if not isinstance(provenance, dict):
+            continue
+        try:
+            records = validate_human_understanding_context(value["learning_context"],
+                source_ref=provenance.get("source_ref", fact.source_ref),
+                evidence_ref=provenance.get("evidence_ref", fact.evidence_ref))["records"]
+        except (ValueError, TypeError, KeyError):
+            continue
+        head = records[0]
+        heads[index] = (fact.subject, head["source_ref"], head["evidence_ref"])
+        replaced.update((fact.subject, r["source_ref"], r["evidence_ref"]) for r in records[1:])
+    return heads, replaced
+
+
 def current_person_context(memory, *, maximum_bytes: int = 8192) -> dict[str, Any]:
     """Project current, already source-checked memory; never infer another profile.
 
@@ -208,23 +230,19 @@ def current_person_context(memory, *, maximum_bytes: int = 8192) -> dict[str, An
         "omitted_by_limit": 0,
     }
     seen = set()
-    for fact in memory.confirmed_facts:
+    heads, replaced = _learning_heads(memory)
+    for index, fact in enumerate(memory.confirmed_facts):
         value = fact.value
         if not isinstance(value, dict):
             continue
         learning = value.get("learning_context")
         entry = None
         if learning is not None:
-            provenance = value.get("reference_provenance", {})
-            try:
-                context = validate_human_understanding_context(learning,
-                    source_ref=provenance.get("source_ref", fact.source_ref),
-                    evidence_ref=provenance.get("evidence_ref", fact.evidence_ref))
-            except (ValueError, TypeError, KeyError):
+            key = heads.get(index)
+            if key is None or key in replaced:
                 continue
-            head = context["records"][0]
+            head = learning["records"][0]
             record = head["record"]
-            key = (fact.subject, head["source_ref"], head["evidence_ref"])
             entry = {
                 "fact_id": fact.fact_id, "kind": record["kind"],
                 "text": record["interpretation"], "recorded_at": record["recorded_at"],
@@ -288,18 +306,12 @@ def current_person_context(memory, *, maximum_bytes: int = 8192) -> dict[str, An
 
 
 def person_context_fact_ids(memory, context: dict[str, Any]) -> set[str]:
-    """Remove all representations of a projected head, even with distinct IDs."""
+    """Keep projected heads and their superseded versions out of fallback recall."""
     ids = {entry["fact_id"] for entry in context["entries"]}
-    heads = {(ref["principal_id"], ref["source_ref"], ref["evidence_ref"])
-        for entry in context["entries"] if entry["kind"] in ("person_hypothesis", "expectation", "personality_delta")
-        for ref in entry["source_refs"]}
-    for fact in memory.confirmed_facts:
-        learning = fact.value.get("learning_context") if isinstance(fact.value, dict) else None
-        if isinstance(learning, dict) and isinstance(learning.get("records"), list) and learning["records"]:
-            head = learning["records"][0]
-            if isinstance(head, dict) and (fact.subject, head.get("source_ref"), head.get("evidence_ref")) in heads:
-                ids.add(fact.fact_id)
-    return ids
+    heads, replaced = _learning_heads(memory)
+    projected = {key for i, key in heads.items() if memory.confirmed_facts[i].fact_id in ids}
+    return ids | {memory.confirmed_facts[i].fact_id for i, key in heads.items()
+                  if key in replaced or key in projected}
 
 
 def current_learning_chain(reference, source):
