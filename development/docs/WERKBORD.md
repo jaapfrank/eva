@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · E4.16 en #367. Eigenaar geeft Eva bevoegdheid voor zelfstandig herstel. Houd het privéconceptmandaat geïsoleerd en bind elke herstelstap aan de werkelijk geregistreerde fout, actieve bron en bestaande controles. Controleer op de WSL-installatie welke bouw-, beoordelings- en uitrolmogelijkheden aantoonbaar beschikbaar zijn en houd het verschil tussen voorstel en bewezen herstel zichtbaar.
+Volgende stap: 23 december · E4.16. De geïnstalleerde WSL-kern en uitvoerder hebben een aparte toelating voor foutgebonden onderzoek, geïsoleerd testen en een vastgelegd voorstel. #366 is afgerond. Het privéoverzicht toont één overdracht per voorstel, met de juiste opdrachtversie. #367 blijft open. Controleer bij de dagelijkse proef de actuele foutregistratie en AIDE²-uitkomsten. Voor de WSL-diensten ontbreekt de aansluiting van de onafhankelijke beoordeling en terugrol op de actieve versie. Voer geen oude opdrachten opnieuw uit. Controleer na toepassing een nieuw praktijkgeval en onderscheid dat van de geïsoleerde imageproef.
 
 ## Voortgang
 
