@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #342. De brede opslagproef slaagt met alle 32 gevallen, inclusief de twaalf eerder falende controles. De acht eigenaarproeven en beide bezorgreeksen van negentien slagen in afzonderlijke databases. #184 draait op WSL. Controleer nu voor #341 de overdracht van een verkeerd gekozen herinnering naar uitvoering en eenmalige privéontvangst na herstart.
+Volgende stap: 23 december · #341 en #342. Na een verkeerde timerkeuze en een gesimuleerde onderbreking is één opdracht geboekt, één berekening uitgevoerd en één privéresultaat bevestigd. Alle 93 plannerproeven slagen. #73 volgt met antwoordherstel uit opgeslagen bewijs na uitval van de vervolgfase.
 
 ## Voortgang
 
