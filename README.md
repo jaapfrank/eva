@@ -145,6 +145,7 @@ schema-upgrade, back-up of Windows/WSL-terugval.
 </details>
 
 ## Verder kijken
+[![M8ven Verified](https://m8ven.ai/badge/mcp/jaapfrank-eva-7kywzd?variant=verified&v=f47750b2345b5fe6cffe394fbb038250)](https://m8ven.ai/mcp/jaapfrank-eva-7kywzd?s=readme)
 
 - [Technische architectuur](development/docs/ARCHITECTUUR.md) en [installatiebeheer](deploy/appliance/README.md)
 - [Geheugentests](development/tests/projection/test_hindsight.py), [CI-configuratie](.github/workflows/ci.yml) en [meetprogramma voor het wekwoord](src/tools/measure_wake_resources.py)
