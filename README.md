@@ -2,7 +2,7 @@
 
 **Eva kan een gesprek onthouden, een opdracht uitvoeren en later met het resultaat terugkomen.** Je praat met haar via de browser, een wandscherm of Telegram. Dezelfde installatie kan een privégesprek voeren en een gedeeld gezinsbord tonen. Wie er meedoet bepaalt welke informatie Eva mag gebruiken.
 
-[Installeren](#installeren) · [Architectuur](#architectuur) · [Zelfverbetering](#hoe-eva-verbeteringen-test) · [Ontwikkelplan](https://github.com/jaapfrank/eva/issues/194) · [Tests en builds](https://github.com/jaapfrank/eva/actions/workflows/ci.yml)
+[Installeren](#installeren) · [Privacy](PRIVACY.md) · [Architectuur](#architectuur) · [Zelfverbetering](#hoe-eva-verbeteringen-test) · [Ontwikkelplan](https://github.com/jaapfrank/eva/issues/194) · [Tests en builds](https://github.com/jaapfrank/eva/actions/workflows/ci.yml)
 
 ## Wat gebeurt er na ‘Eva, doe de lampen in de woonkamer uit’?
 
@@ -188,9 +188,15 @@ schema-upgrade, back-up of Windows/WSL-terugval.
 
 </details>
 
+## Privacy en beveiliging
+
+Ook als Eva thuis draait, kan een extern taalmodel je vraag, relevante herinneringen en resultaten van tools ontvangen. In de [privacygids](PRIVACY.md) lees je welke gegevens tools kunnen inzien, welke bewaartermijnen gelden en hoe je toegang intrekt of een gespreksbeurt wist.
+
+**De drie historische `.env`-meldingen van M8ven** gaan over scripts in `development/`. Twee installatiescripts lazen `runtime.env` om de versie van de spraakcontainer te wijzigen of te herstellen. Eén gearchiveerde proef las instellingen uit `candidate.env`. De [standaard Docker-build](Dockerfile) neemt deze scripts niet mee. [SECURITY.md](SECURITY.md#wat-de-broncodescan-vond) vermeldt de gescande versie en de drie bronbestanden.
+
 ## Verder kijken
 
 - [Technische architectuur](development/docs/ARCHITECTUUR.md) en [installatiebeheer](deploy/appliance/README.md)
 - [Geheugentests](development/tests/projection/test_hindsight.py), [CI-configuratie](.github/workflows/ci.yml) en [meetprogramma voor het wekwoord](src/tools/measure_wake_resources.py)
-- [Een kwetsbaarheid privé melden](SECURITY.md). Daar lees je ook wie de lokale MCP-gateway kan gebruiken, hoe Eva tools controleert en waar de bestandspaden uit de M8ven-scan vandaan komen.
+- [Een kwetsbaarheid privé melden](SECURITY.md). Daar lees je ook wie de lokale MCP-gateway kan gebruiken en hoe Eva tools controleert.
 - [Bijdragen](.github/CONTRIBUTING.md) en [een bug melden](https://github.com/jaapfrank/eva/issues/new/choose). Gebruik fictieve voorbeelden en laat persoonsgegevens, gespreksinhoud en toegangssleutels weg.
