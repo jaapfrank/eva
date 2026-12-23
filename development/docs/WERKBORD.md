@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · E4.16 en C3.5. De meetvraag met aanloop werkt zonder modelronde en de privéstatus onderscheidt de geweigerde tussenstap. De historische bewijsindex is hersteld. Controleer nog de eerste hoorbare reactie op de wand. Voor zelfstandig herstel eerst de afzonderlijke bevoegdheid binnen de bestaande keten toetsen. De werkende privéconcepten blijven geïsoleerd. De gewone profielvergelijking slaagt, --require-self-repair blokkeert op beide rollen. Bewaak ook de lopende gebruiksproef.
+Volgende stap: 23 december · E4.16 en #367. Eigenaar geeft Eva bevoegdheid voor zelfstandig herstel. Houd het privéconceptmandaat geïsoleerd en bind elke herstelstap aan de werkelijk geregistreerde fout, actieve bron en bestaande controles. Controleer op de WSL-installatie welke bouw-, beoordelings- en uitrolmogelijkheden aantoonbaar beschikbaar zijn en houd het verschil tussen voorstel en bewezen herstel zichtbaar.
 
 ## Voortgang
 
