@@ -380,16 +380,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     grid-template-columns: 1fr;
     overflow-y: auto;
   }
-  @media (max-width: 980px) {
-    .board-main[data-layout="agenda-focus"],
-    .board-main[data-layout="burrow-grid"] {
-      grid-template-columns: 1fr;
-      overflow-y: auto;
-    }
-    .topbar { grid-template-columns: 1fr; }
-    .brand-clock { justify-content: space-between; }
-  }
-
   .column-stack {
     display: flex;
     flex-direction: column;
@@ -711,6 +701,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   @keyframes eqb { 0% { height: 3px; } 100% { height: 14px; } }
   .eva-orb-btn.grooving { box-shadow: 0 0 22px rgba(244,114,182,0.65), 0 0 12px rgba(56,189,248,0.5); animation: orbGroove 1.05s ease-in-out infinite alternate; }
   @keyframes orbGroove { 0% { transform: scale(1); } 100% { transform: scale(1.07); } }
+/* EVA_WALL_LAYOUT */
 </style>
 </head>
 <body data-theme="midnight-glass">
@@ -2910,4 +2901,6 @@ WALL_DASHBOARD_HTML = """<!doctype html>
 </script>
 </body>
 </html>
-""".replace("/* EVA_WALL_LIGHT_ROOMS */", WALL_LIGHT_ROOMS_JS).replace("/* EVA_WALL_FAMILY_BOARD */", Path(__file__).with_name("wall_family_board.js").read_text(encoding="utf-8"))
+""".replace("/* EVA_WALL_LIGHT_ROOMS */", WALL_LIGHT_ROOMS_JS).replace(
+    "/* EVA_WALL_FAMILY_BOARD */", Path(__file__).with_name("wall_family_board.js").read_text(encoding="utf-8")
+).replace("/* EVA_WALL_LAYOUT */", Path(__file__).with_name("wall_layout.css").read_text(encoding="utf-8"))
