@@ -195,7 +195,7 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     turns.admit(turn_id)
     if turns.server_audio and payload.get("stream_audio") is True:
         from eva.operations.display_stream import prepare
-        prepare(service, call, turns, turn_id)
+        prepare(service, call, turns, turn_id, words=words)
     if turns.bind_speaker_turn:
         from dataclasses import replace
         status = payload.get("speaker_check")

@@ -198,6 +198,43 @@ def test_only_public_pcm_can_cross_calls_after_new_core_check(voice_call, monkey
     assert handler.call_count == 4
 
 
+@pytest.mark.parametrize("preview", [False, True])
+def test_cached_public_audio_needs_no_reader_even_during_handoff(voice_call, monkeypatch, preview):
+    from eva.operations.appliance_core_reply import PublicFact
+    from eva.operations.voice_core_session import prepare_voice_turn
+
+    service, request, handler = voice_call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = True
+    turns.render_scope = ("model", "voice", "nl", "display")
+    monkeypatch.setattr(ds, "_FACTS", {})
+    handler.return_value = PublicFact("Dat is 24.")
+    ds._fact_audio(turns.render_scope, ds._digest(handler.return_value), ("bXAz",))
+    body = dict(request, transcript="Hoeveel is 18 plus 6?", stream_audio=True)
+    with monkeypatch.context() as blocked:
+        blocked.setattr(ds, "_reserve", lambda *_a, **_kw: pytest.fail("unnecessary reader"))
+        if preview:
+            assert prepare_voice_turn(service, dict(body, handoff=True))["text"] is None
+            handler.assert_not_called()
+        result = submit_voice_turn(service, body)
+        assert result["public_fact"]
+        handler.assert_called_once_with(body["transcript"])
+        read = dict(body, speech_for=body["turn_id"], text=result["text"])
+        with pytest.raises(InactiveTurn):
+            speak(service, dict(read, text="Dat is 25."))
+        async def consume(stream):
+            return [json.loads(chunk) async for chunk in stream.body_iterator]
+
+        assert asyncio.run(consume(speak(service, read))) == [
+            {"turn_id": body["turn_id"], "pcm24": "bXAz"}, {"turn_id": body["turn_id"], "done": True}]
+    # A cache miss or corrected final answer still has to get its own reader.
+    handler.return_value = PublicFact("Dat is 25.")
+    monkeypatch.setattr(ds._Output, "run", lambda *_: ds._CAPACITY.release())
+    submit_voice_turn(service, dict(body, turn_id="next"))
+    assert isinstance(speak(service, dict(read, speech_for="next", text="Dat is 25.")), StreamingResponse)
+    assert turns.reader.text == "Dat is 25."
+
+
 def test_pcm_keeps_soft_onset_without_queueing_a_silent_first_packet(monkeypatch, capsys):
     import base64
     from array import array

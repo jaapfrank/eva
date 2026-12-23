@@ -178,7 +178,11 @@ def _reserve(service, call, turns, wait=0.0):
     return output
 
 
-def prepare(service, call, turns, tid, *, speculative=False, preview=None):
+def _fact_scope(turns) -> tuple[str, ...]:
+    return turns.render_scope if turns.server_pcm and not turns.gemini_language else ()
+
+
+def prepare(service, call, turns, tid, *, speculative=False, preview=None, words: str = ""):
     """Warm the transport. Only the existing public computation may run ahead."""
     with turns.lock:
         if not turns.server_audio:
@@ -188,6 +192,13 @@ def prepare(service, call, turns, tid, *, speculative=False, preview=None):
                 return
         elif tid != turns.current:
             return
+        # An exact local prediction may skip a connection, never authorize
+        # playback. Core still answers and response() rechecks the final text.
+        if (scope := _fact_scope(turns)) and _FACTS:
+            from eva.operations.public_computation import compute_public
+            hint = preview or (compute_public(words, zone=turns.zone) if words else None)
+            if hint and _fact_audio(scope, _digest(hint)):
+                return
         output = _reserve(service, call, turns)
         if output and preview and len(preview) <= 240 and not output.key:
             output.tid = tid
@@ -207,7 +218,7 @@ def response(service, call, turns, tid, text, check, permitted):
         if turns.current != tid:
             raise InactiveTurn()
         public = turns.public_fact
-        scope = turns.render_scope if public and turns.server_pcm and not turns.gemini_language else ()
+        scope = _fact_scope(turns) if public else ()
         cached = _fact_audio(scope, key) if scope else ()
         current = turns.reader
         clip, turns.last_clip = turns.last_clip, None

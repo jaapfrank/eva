@@ -342,8 +342,8 @@ def _render_neural_dutch_audio(
                     for piece in chunks_txt:
                         comm = edge_tts.Communicate(piece, voice=v_name, rate="+4%")
                         async for chunk in comm.stream():
-                            if chunk.get("type") == "audio" and chunk.get("data"):
-                                parts.append(chunk["data"])
+                            if chunk.get("type") == "audio" and (data := chunk.get("data")):
+                                parts.append(data)
                     return b"".join(parts)
 
                 audio_bytes = asyncio.run(_synth_bytes())
@@ -1179,7 +1179,7 @@ class _WarmCodexWorker:
             and bool(self.thread_id)
             and self.proc.poll() is None
             and self.token_sha == expected_token_sha
-            and (time.monotonic() - self.created_at) < 180.0
+            and (time.monotonic() - self.created_at) < RealtimeVoiceHub._STANDBY_MAX_IDLE_SECONDS
         )
 
     def close(self) -> None:
@@ -1717,7 +1717,8 @@ class RealtimeVoiceHub:
                 raw = json.loads(candidate.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
                     continue
-                tok_obj = raw.get("tokens") if isinstance(raw.get("tokens"), dict) else raw
+                nested = raw.get("tokens")
+                tok_obj = nested if isinstance(nested, dict) else raw
                 acc_tok = str(tok_obj.get("access_token") or raw.get("access_token") or "").strip()
                 acc_id = str(tok_obj.get("account_id") or raw.get("account_id") or "").strip()
                 if acc_tok and acc_id:
@@ -1870,7 +1871,7 @@ class RealtimeVoiceHub:
         *,
         target_count: int | None = None,
     ) -> None:
-        """Warm at most `target_count` on-demand `codex app-server` workers (0 at cold boot; 1 during active voice, auto-reaped after 180s)."""
+        """Warm at most `target_count` on-demand `codex app-server` workers (0 at cold boot; 1 after dial, reaped when idle)."""
         goal = max(0, min(2, int(target_count if target_count is not None else self._STANDBY_POOL_TARGET)))
         if goal <= 0:
             return
@@ -2139,7 +2140,9 @@ class RealtimeVoiceHub:
         worker: _WarmCodexWorker | None = None
         stale_workers: list[_WarmCodexWorker] = []
         with self._warm_cond:
-            wait_deadline = t_start + 0.35
+            # A local wake starts the same worker just before the offer.
+            # Allow one normal startup, still inside the original dial budget.
+            wait_deadline = min(dial.deadline, t_start + 0.9)
             while True:
                 while self._standby_pool:
                     cand = self._standby_pool.pop(0)

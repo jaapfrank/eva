@@ -128,6 +128,36 @@ def test_stalled_resolver_cannot_outlive_call_or_start_later(call, monkeypatch):
         release.set()
 
 
+def test_standby_lifetime_matches_cleanup_and_requires_the_same_account(monkeypatch):
+    worker = object.__new__(voice._WarmCodexWorker)
+    worker.thread_id, worker.token_sha = "unused", "current"
+    worker.created_at, worker._closed = 0., False
+    monkeypatch.setattr(worker, "proc", Worker.proc, raising=False)
+    limit = voice.RealtimeVoiceHub._STANDBY_MAX_IDLE_SECONDS
+    monkeypatch.setattr(time, "monotonic", lambda: limit - 1)
+    assert worker.is_usable("current")
+    assert not worker.is_usable("changed")
+    monkeypatch.setattr(time, "monotonic", lambda: limit)
+    assert not worker.is_usable("current")
+
+
+def test_local_wake_can_finish_starting_before_a_second_worker_is_spawned(call, monkeypatch):
+    hub, worker, start = call
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **k: [True])
+    monkeypatch.setattr(worker, "is_usable", lambda _: True, raising=False)
+    monkeypatch.setattr(hub, "_spawn_warm_codex_worker", lambda **_: pytest.fail("duplicate worker"))
+    hub._warming_count = 1
+
+    def complete(timeout):
+        assert .6 <= timeout <= 1
+        hub._standby_pool.append(worker)
+        hub._warming_count = 0
+
+    monkeypatch.setattr(hub._warm_cond, "wait", complete)
+    assert start()["answer_sdp"] == "v=0"
+    assert not hub._standby_pool
+
+
 def test_rejected_late_admission_cleans_up_just_this_session(call, monkeypatch):
     hub, worker, start = call
     monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **k: [True])
