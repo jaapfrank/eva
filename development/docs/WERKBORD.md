@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #184. Op WSL zijn kern en worker samen bijgewerkt. Bij onderbreking houdt Eva de positie van overgeslagen berichten vast. Gewijzigde ontvangers en vervallen groepstoestemming houden privéantwoorden tegen. De controles met fictieve berichten bewijzen geen echte ontvangst. Volgende stap onder #342 is het herstel van de brede opslagproef voor onderbreking, stoppen en hervatten.
+Volgende stap: 23 december · #342. De brede opslagproef slaagt met alle 32 gevallen, inclusief de twaalf eerder falende controles. De acht eigenaarproeven en beide bezorgreeksen van negentien slagen in afzonderlijke databases. #184 draait op WSL. Controleer nu voor #341 de overdracht van een verkeerd gekozen herinnering naar uitvoering en eenmalige privéontvangst na herstart.
 
 ## Voortgang
 
