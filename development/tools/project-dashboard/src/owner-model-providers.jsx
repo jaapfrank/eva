@@ -21,6 +21,7 @@ function validStatus(value) {
   if (!value.connections.every(connection => text(connection.id, 160) && connection.id.length > 0
     && text(connection.label, 200) && Object.hasOwn(kinds, connection.kind) && text(connection.model, 200)
     && text(connection.endpoint, 1024) && typeof connection.enabled === 'boolean'
+    && (connection.budget_blocked === undefined || typeof connection.budget_blocked === 'boolean')
     && (connection.checked_at === null || (text(connection.checked_at, 80) && Number.isFinite(Date.parse(connection.checked_at))))
     && Object.hasOwn(checkLabels, connection.check_state) && typeof connection.selected === 'boolean'
     && connection.selected === (connection.id === value.selected_id))) return false;
@@ -53,7 +54,7 @@ export default function OwnerModelProviders() {
       setPage(value);
       if (operation) setNotice(({ configure: 'Verbinding privé bewaard. Er is nog geen modelcontrole of selectie uitgevoerd.',
         check: 'Controle afgerond. Bekijk de opgeslagen uitkomst bij de verbinding.',
-        select: 'De keuze voor privétekstgesprekken is opgeslagen.', disable: 'Verbinding uitgeschakeld. Bekijk hierboven welke route nu gekozen is.' })[operation]);
+        select: 'Het gespreksmodel is opgeslagen.', disable: 'Verbinding uitgeschakeld. Bekijk hierboven welke route nu gekozen is.' })[operation]);
     } catch {
       if (mounted.current && !controller.signal.aborted && current === sequence.current) {
         clearKey(); setForm(initialForm); setPage(null);
@@ -87,30 +88,31 @@ export default function OwnerModelProviders() {
   }
   return <section className="owner-panel" aria-label="Optionele modelverbindingen">
     <h2>Optionele modelverbindingen</h2>
-    <p>Deze keuze geldt voor privétekstgesprekken op deze website en Telegram. Het blijft dezelfde Eva, met hetzelfde geheugen en dezelfde opdrachten.</p>
-    <p>Inhoudelijk achtergrondwerk en eigen initiatief behouden de bestaande Astra-route. Spraak heeft haar eigen bestaande verbinding.</p>
+    <p>De gekozen aanbieder kan berichten en gesprekscontext ontvangen via het dashboard, privéchats op Telegram en WhatsApp, spraak via de gesprekskern en gedeelde huisgesprekken. Dit kan kosten veroorzaken. Stel een positief uitgavenplafond ook bij de aanbieder in. Eva houdt geen saldo in euro’s bij.</p>
+    <p>Achtergrondopdrachten, onderzoek en eigen initiatief houden hun ingestelde model. Deze keuze wijzigt ook de geheugenverwerking en de aparte verbinding voor live spraak niet.</p>
     <button type="button" disabled={busy} onClick={() => send()}>Modelstatus vernieuwen</button>
     {busy && <p role="status">Modelverbindingen ophalen…</p>}
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
     {page && <>
       <div aria-label="Gekozen tekstmodel">
-        <h3>Gekozen voor privétekstgesprekken</h3>
+        <h3>Modelkeuze in dit scherm</h3>
         <p><strong>{page.selected_id === null ? page.default.label : page.connections.find(connection => connection.id === page.selected_id)?.label}</strong></p>
         <p>Bestaande route: {page.default.label} · {page.default.ready ? 'toegang beschikbaar' : 'toegang nu niet beschikbaar'} ({page.default.state}). Dit is geen nieuwe modelcontrole.</p>
-        <button type="button" disabled={busy || page.selected_id === null} onClick={() => send('select', { id: null })}>Gebruik bestaande modelroute</button>
+        <button type="button" disabled={busy} onClick={() => send('select', { id: null })}>Gebruik alleen ChatGPT zonder automatische uitwijk</button>
       </div>
       <p>{page.meaning}</p>
       <ul>{page.adapters.map(adapter => <li key={adapter.kind}>{adapter.label}: {adapter.installed ? 'adapter geïnstalleerd' : 'adapter ontbreekt; aansluiten nog niet beschikbaar'}</li>)}</ul>
       {!page.connections.length && <p>Nog geen optionele modelverbinding bewaard. De bestaande route blijft gekozen.</p>}
       <div className="board">{page.connections.map(connection => <article className="card" aria-label={'Modelverbinding: ' + connection.label} key={connection.id} style={{ overflowWrap: 'anywhere' }}>
         <h3>{connection.label}</h3><p>{kinds[connection.kind]} · {connection.model}</p><p>{connection.endpoint}</p>
-        <p><strong>{connection.selected ? 'Gekozen' : connection.enabled ? 'Beschikbaar om te kiezen' : 'Uitgeschakeld'}</strong> · {checkLabels[connection.check_state]}</p>
+        <p><strong>{!connection.enabled ? 'Uitgeschakeld' : connection.budget_blocked ? 'Geblokkeerd door het maandplafond van €0' : connection.selected ? 'Gekozen' : 'Beschikbaar om te kiezen'}</strong> · {checkLabels[connection.check_state]}</p>
         {connection.checked_at && <p>Laatste controle: {new Date(connection.checked_at).toLocaleString('nl-NL')}. Dit is een opgeslagen meting.</p>}
+        {connection.budget_blocked && connection.enabled && <p>Kies de bestaande abonnementsroute of een lokale verbinding om met dit budget te praten.</p>}
         <p>Controleren stuurt één klein modelverzoek, inclusief gereedschapscontrole. Dit kan providerverbruik en kosten veroorzaken. Er worden hierbij geen persoonlijke gesprekken of hulpmiddelen uitgevoerd.</p>
         <div className="memory-actions">
-          <button type="button" disabled={busy || !connection.enabled || !page.adapters.some(adapter => adapter.kind === connection.kind && adapter.installed)} onClick={() => send('check', { id: connection.id, allow_provider_request: true })}>Controleer met één modelantwoord</button>
-          <button type="button" disabled={busy || connection.selected || !connection.enabled || connection.check_state !== 'ready' || !page.adapters.some(adapter => adapter.kind === connection.kind && adapter.installed)} onClick={() => send('select', { id: connection.id })}>Kies voor privétekstgesprekken</button>
+          <button type="button" disabled={busy || !connection.enabled || connection.budget_blocked || !page.adapters.some(adapter => adapter.kind === connection.kind && adapter.installed)} onClick={() => send('check', { id: connection.id, allow_provider_request: true })}>Controleer met één modelantwoord</button>
+          <button type="button" disabled={busy || connection.selected || !connection.enabled || connection.budget_blocked || connection.check_state !== 'ready' || !page.adapters.some(adapter => adapter.kind === connection.kind && adapter.installed)} onClick={() => send('select', { id: connection.id })}>Kies voor gesprekken</button>
           <button type="button" disabled={busy || !connection.enabled} onClick={() => send('disable', { id: connection.id })}>Verbinding uitschakelen</button>
         </div>
       </article>)}</div>

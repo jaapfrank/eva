@@ -109,13 +109,13 @@ def _load_subscription_state() -> dict[str, Any]:
     }
 
 
-def _save_subscription_state(selected_provider: SubscriptionProviderId, auto_fallback: bool) -> dict[str, Any]:
+def _save_subscription_state(selected_provider: SubscriptionProviderId, auto_fallback: bool, *, path: Path | None = None) -> dict[str, Any]:
     state = {
         "selected_provider": selected_provider,
         "auto_fallback": auto_fallback is True,
         "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    path = _subscription_state_file()
+    path = path or _subscription_state_file()
     isolated = configured_data_dir() is not None
     raw = (json.dumps(state, indent=2) + "\n").encode("utf-8")
     try:
@@ -185,20 +185,18 @@ def _build_cloud_providers_summary(runtime: Any, sub_state: dict[str, Any]) -> d
     selected_id = mp_state.get("selected_id")
     connections_out: list[dict[str, Any]] = []
     for cid, row in (mp_state.get("connections") or {}).items():
-        connections_out.append(
-            {
+        blocked = control is not None and getattr(control, "external_spend_disabled", False) and control.budget_blocked(row)
+        connections_out.append({
                 "id": cid,
                 "kind": row.get("kind", ""),
                 "label": row.get("label", ""),
                 "model": row.get("model", ""),
                 "endpoint": row.get("endpoint", ""),
                 "enabled": bool(row.get("enabled", False)),
-                "check_state": row.get("check_state", "unchecked"),
+                "check_state": "budget_blocked" if blocked else row.get("check_state", "unchecked"),
                 "checked_at": row.get("checked_at"),
                 "selected": cid == selected_id,
-            }
-        )
-
+            })
     return {
         "selected_id": selected_id,
         "auto_failover": sub_state.get("auto_fallback") is True,
@@ -416,9 +414,11 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
             parsed = SubscriptionSelectionRequest.model_validate(payload)
         except Exception as exc:
             raise HTTPException(status_code=422, detail="invalid subscription selection") from exc
+        control, _ = _resolve_model_provider_settings(runtime)
+        if parsed.provider_id != "openai_codex" and control is not None and getattr(control, "external_spend_disabled", False):
+            raise HTTPException(422, "external model spend is disabled")
         _save_subscription_state(parsed.provider_id, parsed.auto_fallback)
-        engine = _ensure_pulse_engine(runtime)
-        engine.apply_sensory_stimulus(kind="provider_recovered", intensity=0.7)
+        _ensure_pulse_engine(runtime).apply_sensory_stimulus(kind="provider_recovered", intensity=0.7)
         return JSONResponse(
             build_cortex_state_payload(runtime),
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
@@ -462,17 +462,17 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
                 if control is not None:
                     control.check(parsed.connection_id)
             elif parsed.action == "select" and parsed.connection_id:
+                if control is not None and getattr(control, "external_spend_disabled", False):
+                    control.require_budget(parsed.connection_id)
                 settings.select(parsed.connection_id)
-                sel_row = (settings.read().get("connections") or {}).get(parsed.connection_id) or {}
-                sel_kind = str(sel_row.get("kind") or "")
+                sel_kind = settings.read()["connections"][parsed.connection_id]["kind"]
                 _save_subscription_state(sub_map.get(sel_kind, "openai_codex"), keep_fallback)
             elif parsed.action == "disable" and parsed.connection_id:
                 settings.disable(parsed.connection_id)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        engine = _ensure_pulse_engine(runtime)
-        engine.apply_sensory_stimulus(kind="provider_recovered", intensity=0.7)
+        _ensure_pulse_engine(runtime).apply_sensory_stimulus(kind="provider_recovered", intensity=0.7)
         return JSONResponse(
             build_cortex_state_payload(runtime),
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},

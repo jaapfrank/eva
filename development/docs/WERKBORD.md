@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #105 toetst de algemene wandweergave op 13 formaten in Chromium en WebKit met drie indelingen. 78 browsercombinaties en 46 regressies slagen. Pakket en Android-webbestanden gecontroleerd, geen fysieke installatie. Volgende stap is de modelkeuze voor gesprekken en achtergrondwerk met lokale testaanbieders.
+Volgende stap: 23 december · #105 nulbudget bij controle, keuze, uitwijk en terugkeer getoetst met lokale modelroutes en echte werkclaim. Hierna #344 verouderde Cortex-acties en metingen controleren. Praktijkproeven blijven open.
 
 ## Voortgang
 

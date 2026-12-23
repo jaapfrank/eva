@@ -57,3 +57,28 @@ def test_body_wait_and_probe_admission_recheck_authority(tmp_path,monkeypatch):
     def revoked(): raise RuntimeError('revoked before dispatch')
     with pytest.raises(RuntimeError):control.check(identifier,admission_check=revoked)
     assert not seen and control.status()['connections'][0]['check_state']=='unchecked'
+
+
+def test_cortex_respects_zero_budget_for_saved_connections_and_subscriptions(tmp_path, monkeypatch):
+    from eva.adapters.api import dashboard_cortex
+    from tests.model.test_pydantic_conversation_model import _runtime_budget
+
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path / "connections"))
+    baseline, control, key = configured(tmp_path, "anthropic", pytest.fail)
+    baseline._resource_budget = _runtime_budget()
+    control.settings.record_check(key, ready=True, usage=None)
+    runtime = SimpleNamespace(_model_provider_control=control)
+    summary = dashboard_cortex._build_cloud_providers_summary(runtime, {})
+    assert summary["connections"][0]["check_state"] == "budget_blocked"
+    providers = dashboard_cortex._build_subscription_providers(runtime, {}, summary)
+    assert not next(p for p in providers if p["id"] == "claude_subscription")["session_ready"]
+    app = FastAPI()
+    dashboard_cortex.install_dashboard_cortex(app, access=DashboardAccess(), runtime=runtime)
+    base = "/internal/v1/dashboard/cortex/"
+    with TestClient(app) as client:
+        for action in ("check", "select"):
+            assert client.post(base + "cloud-provider", json={"action": action, "connection_id": key}).status_code == 422
+        for provider in ("gemini_argon", "claude_subscription"):
+            assert client.post(base + "subscription", json={"provider_id": provider}).status_code == 422
+        assert control.settings.read()["selected_id"] is None
+        assert not (control.settings.directory / "subscription-llm-state.json").exists()

@@ -1,7 +1,8 @@
-"""Optional private-text model selection; reuse Eva's context and durable actions."""
+"""Optional interactive model selection; reuse Eva's context and durable actions."""
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from eva.data_paths import core_model_provider_dir
 from eva.contracts.living_cortex import subscription_fallback_allowed
@@ -13,7 +14,7 @@ import json
 import os
 import threading
 
-from eva.operations.model_provider_settings import MODEL_PROVIDER_PRESETS, ModelProviderSettings
+from eva.operations.model_provider_settings import LOCAL_MODEL_HOSTS, MODEL_PROVIDER_PRESETS, ModelProviderSettings
 from eva.adapters.model.contracts import (
     ConversationCredentialStatus,
     ConversationModelDeadlineExceeded,
@@ -214,6 +215,8 @@ class OptionalConversationModel:
 
         check_cancellation()
         row, _ = self.control.settings.connection(identifier, selected=selected)
+        if self.control.budget_blocked(row):
+            raise ConversationModelError("external model spend is disabled")
         configured_model = copy(self.baseline)
         configured_model._model = row["model"]
         configured_model._model_backend = OptionalBackend(
@@ -242,7 +245,7 @@ class OptionalConversationModel:
         others_ready: list[str] = []
         cooling_down_fallback: list[tuple[float, str]] = []
         for conn_id, row in (state.get("connections") or {}).items():
-            if conn_id == exclude_id:
+            if conn_id == exclude_id or self.control.budget_blocked(row):
                 continue
             if not row.get("enabled") or row.get("check_state") != "ready":
                 continue
@@ -637,6 +640,21 @@ class OptionalModelProviders:
                 return 0.0
             return round(rem, 2)
 
+    @property
+    def external_spend_disabled(self) -> bool:
+        budget = getattr(self.baseline, "_resource_budget", None)
+        return budget is not None and budget.external_monthly_spend_cap_eur_cents == 0
+
+    def budget_blocked(self, row) -> bool:
+        if not self.external_spend_disabled:
+            return False
+        return not (row["kind"] == "openai_compatible" and urlsplit(row["endpoint"]).hostname in LOCAL_MODEL_HOSTS)
+
+    def require_budget(self, identifier):
+        row = self.settings.read()["connections"].get(identifier)
+        if row is None or self.budget_blocked(row):
+            raise ValueError("model connection outside budget")
+
     def selected_private_text_credentials(self) -> ConversationCredentialStatus | None:
         """Check the selected route's saved credentials without a provider request."""
         from eva.operations.installer_secret_store import InstallerSecretStoreError
@@ -648,7 +666,7 @@ class OptionalModelProviders:
             if not isinstance(identifier, str):
                 return ConversationCredentialStatus(False, "invalid")
             row, _ = self.settings.connection(identifier, selected=True)
-            if row["check_state"] != "ready":
+            if row["check_state"] != "ready" or self.budget_blocked(row):
                 return ConversationCredentialStatus(False, "invalid")
         except (InstallerSecretStoreError, KeyError, OSError, RuntimeError, ValueError):
             return ConversationCredentialStatus(False, "unavailable")
@@ -671,6 +689,7 @@ class OptionalModelProviders:
             "connections": [
                 {k: v for k, v in row.items() if k != "workspace_id"}
                 | {
+                    "budget_blocked": self.budget_blocked(row),
                     "selected": identifier == state["selected_id"],
                     "cooldown_remaining_seconds": self.cooldown_remaining(identifier),
                 }
@@ -701,6 +720,8 @@ class OptionalModelProviders:
         from pydantic import BaseModel
         from pydantic_ai import Agent, ToolOutput
         from eva.adapters.model.optional_backends import OptionalBackend
+
+        self.require_budget(identifier)
 
         class Confirmation(BaseModel):
             echoed: Literal["eva-provider-check"]
