@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #73 en #342. Tien lokale wijzigingen en tien bevestigde testantwoorden na uitval, lege uitvoer, vertraging en dubbele ontvangst. Bij een verloren schakelantwoord is één keer geschreven en via een andere route gecontroleerd. De praktijkproef blijft open. Toets nu bij #342 het opgeslagen bewijs van een toegestane tweede leesroute voor hetzelfde doel.
+Volgende stap: 23 december · #342. De WSL-kern en worker gebruiken 09a88038 boven de Telegram-reparatie. Na twee mislukte bronnen verdwijnt onbewezen succes uit de melding en blijven eerdere gecontroleerde stappen herkenbaar. 261 gerichte controles, 85 databasegevallen en 55 controles tegen de installatielaag slagen. RAM blijft boven de grens. Controleer bij #340 de twee opeenvolgende verwijzingen in beide richtingen tussen bevestigde privékanalen.
 
 ## Voortgang
 
