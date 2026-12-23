@@ -189,3 +189,24 @@ def test_renamed_source_keeps_working_skill_and_refreshes_after_restart(tmp_path
     assert updated["data"] == {"units": 31} and result["output"] == {"boxes": 11}
     assert result["code_sha256"] == original and wire.request.call_count == 4
     assert "ABC" not in third.hub.services_file.read_text()
+
+    # A new algorithm passes its own examples but rounds a previous case down.
+    # After the source changes back, only the previous verified version may run.
+    response.read.side_effect = [b'{"units":16}', b'{"quantity":14}']
+    candidate = GOOD.replace("return ", "if params['units'] == 7: return {'boxes': 2}\n    return ")
+    extra = [{"units": n, "size": 3, "_expect": {"boxes": 4}} for n in (10, 11)]
+    fourth = LocalSkills(tmp_path)
+    dialogue(tmp_path, fourth, replace(source, message_id="return"),
+             remote("restored", "request", {"query": QUERY}),
+             call("alternative", "create_or_update", {"units": 16, "size": 3, "_checks": extra}, candidate),
+             ScriptedPhase.text("Zes dozen."))
+    live, retained = [r.output["result"] for r in fourth.receipts]
+    assert live["data"] == {"units": 16} and retained["status"] == "reused_existing"
+    assert retained["code_sha256"] == original and retained["output"] == {"boxes": 6}
+    fifth = LocalSkills(tmp_path)
+    dialogue(tmp_path, fifth, replace(source, message_id="subsequent"),
+             remote("again", "request", {"query": QUERY}),
+             call("verified", "run", {"units": 14, "size": 3}), ScriptedPhase.text("Vijf dozen."))
+    latest = fifth.receipts[-1].output["result"]
+    assert latest["code_sha256"] == original and latest["output"] == {"boxes": 5}
+    assert wire.request.call_count == 6
