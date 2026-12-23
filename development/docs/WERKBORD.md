@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · E4.16 en E4.11. Geïnstalleerd en geverifieerd. De bronlezer, voorstellen en foutregistratie gebruiken de actieve AIDE²-bronnen. Een ongeschikte bestandskeuze kan binnen dezelfde stap worden hersteld. Technische conflicten blijven na dagverwerking bruikbaar tot de exacte privébron vervalt. Een geweigerde eerste deelactie kan in dezelfde taak rechtstreeks verder, zonder onzekere effecten opnieuw uit te voeren. Controleer bij de volgende echte opdracht het herstel en de aflevering. Volledige gezinsproef, fysieke schermcontrole en eigen acceptatie blijven open.
+Volgende stap: 23 december · E4.16 en C3.5. Een gewone gesproken aanloop stuurde een meetvraag langs twee modelrondes. Controleer de bestaande herkenning voor openbare feiten, de echte uitlezing na toelating en de terugval bij twijfel. Bewaak ook de status van het afgebroken onderzoek en de overige praktijkcriteria.
 
 ## Voortgang
 
