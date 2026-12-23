@@ -14,6 +14,8 @@ import subprocess
 # can admit or revoke a mandate. Identical workers can BOTH be stale.
 INITIATIVE_CHECK = """
 import os
+import sys
+data = {}
 from eva.adapters.credentials.runtime_files import read_runtime_secret_file
 path = os.environ.get("EVA_INITIATIVE_MANDATE_FILE")
 base = os.environ.get("EVA_MCP_AUTONOMY_MANDATE_FILE")
@@ -26,6 +28,23 @@ if path:
     if data["enabled"] and "digital_work" in data:
         if data["digital_work"]["worker_profile_release_sha256"] != digital_release["worker_profile_release_sha256"]:
             report["initiative_profile_mismatch"] = True
+if "--require-self-repair" in sys.argv:
+    # Necessary configuration only. No policy() call, incident or grant change.
+    allowed = data.get("digital_work", {}).get("capability_ids", [])
+    required = {"manage_own_runtime_repair", "write_programming_file"}
+    repair = data.get("self_repair", {})
+    if data.get("enabled") is not True:
+        reason = "disabled"
+    elif "save_private_draft" in allowed:
+        reason = "isolated_drafts"
+    elif (repair.get("enabled") is not True or not isinstance(repair.get("authorization_source"), str)
+          or not repair["authorization_source"].strip()):
+        reason = "no_repair_authorization"
+    elif not required.issubset(allowed) or not required.issubset(digital_profile.grant().capability_ids):
+        reason = "missing_tools"
+    else:
+        reason = "configured"
+    report["repair_config"] = reason
 """
 
 PROBE = """
@@ -84,7 +103,8 @@ try:
                                               if _digital_provider(p)))
     bundle = with_completed_contributions(runtime, engine,
         build_external_provider_bundle(providers, engine))
-    digital_release = asdict(build_digital_profile(runtime, bundle).release)
+    digital_profile = build_digital_profile(runtime, bundle)
+    digital_release = asdict(digital_profile.release)
 finally:
     engine.dispose()
 report = {
@@ -96,9 +116,9 @@ report = {
 """ + INITIATIVE_CHECK + "\nprint(json.dumps(report))\n"
 
 
-def installed_profiles(container: str, role: str) -> dict:
+def installed_profiles(container: str, role: str, *flags: str) -> dict:
     result = subprocess.run(
-        ["docker", "exec", "-i", container, "python", "-", role],
+        ["docker", "exec", "-i", container, "python", "-", role, *flags],
         input=PROBE, text=True, capture_output=True, check=True, timeout=30,
     )
     return json.loads(result.stdout)
@@ -109,13 +129,23 @@ def main() -> int:
     parser.add_argument("--core", default="eva2-managed-b-slot3-core")
     parser.add_argument("--worker", default="eva2-managed-b-slot3-delegated-work-worker-1")
     parser.add_argument("--write", type=Path)
+    parser.add_argument("--require-self-repair", action="store_true",
+                        help="Require repair configuration on both roles. Does not authorize or execute work.")
     args = parser.parse_args()
-    core, worker = installed_profiles(args.core, "core"), installed_profiles(args.worker, "worker")
+    flags = ["--require-self-repair"] if args.require_self_repair else []
+    core, worker = installed_profiles(args.core, "core", *flags), installed_profiles(args.worker, "worker", *flags)
     stale = [value.pop("initiative_profile_mismatch", False) for value in (core, worker)]
     mismatches = [name for name in sorted(core.keys() | worker.keys())
                   if core.get(name) != worker.get(name)]
     if any(stale):
         mismatches.append("initiative_worker_profile")
+    if args.require_self_repair:
+        for role, value in (("core", core), ("worker", worker)):
+            reason = value.get("repair_config")
+            if reason != "configured":
+                if reason not in ("disabled", "isolated_drafts", "no_repair_authorization", "missing_tools"):
+                    reason = "unknown"
+                mismatches.append(f"{role}_repair_{reason}")
     report = {"contract": "EvaInstalledResearchCompatibility/v1",
               "compatible": not mismatches, "mismatched_profiles": mismatches,
               "core": core, "worker": worker,
