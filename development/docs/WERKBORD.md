@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #340. Twee aanwijzingen en twee vervolgvragen houden hun volgorde tussen bevestigd Telegram en het privédashboard, in beide richtingen. Vijf proeven op de WSL-laag en 28 verwante controles slagen. Zelfstandig begrip, de echte kanaalwissel en gebruik door het gezin blijven open. Volg #209 voor bronkeuze en #184 voor echte ontvangst. Het RAM-verbruik blijft boven de grens.
+Volgende stap: 23 december · #209. Eén antwoord per vraag bij directe, vertraagde, ontbrekende of onbereikbare openbare bron en gezinsagenda. Een lege kalender blijft apart. Dertien databaseproeven en 81 aanverwante controles slagen. Meet de hoorbaarheid nog op het apparaat. Onderzoek de bestaande typefouten en modulegrens in #356, met behoud van het werk van de spraakuitvoerder.
 
 ## Voortgang
 
