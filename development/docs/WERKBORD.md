@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 24 december · #342 twee weken vergeleken per foutsoort en terugmelding. In de tweede week drie onzekere interne fouten. Controleer hierna #184 en de samenhang met de gewijzigde ontvangercontrole uit #383.
+Volgende stap: 24 december · #184 controleer de ontvanger van gereedstaande privéantwoorden ook na een herstart. Breng #383 samen met de latere wijzigingen, test beide rollen en controleer de huidige koppeling zonder echte verzending.
 
 ## Voortgang
 
