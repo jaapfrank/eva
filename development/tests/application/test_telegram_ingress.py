@@ -1091,3 +1091,66 @@ def test_draft_worker_failure_still_answers_once(monkeypatch):
         audience=MemoryAudience.private_person(principal_id="person:p")) is core.respond.return_value
     core.respond.assert_called_once()
     core.respond_stream.assert_not_called()
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+@pytest.mark.parametrize("change", ["revoked", "replaced", "unreadable", "dynamic_conflict"])
+def test_private_stream_rechecks_recipient_before_sending_content(concurrent, change):
+    from threading import Event
+    from unittest.mock import Mock
+
+    principal = "person:first"
+    original = TelegramPrincipalBindings((TelegramPrincipalBinding(
+        101, principal, ("101",), "12345678-0000-4000-8000-000000000001",
+    ),))
+    live = original
+    dynamic = Mock()
+    dynamic.resolve.return_value = None
+    opened = Event()
+    tick = [0.0]
+    message = _message(2, 101)
+    provider, core, store = Mock(concurrent_reply_drafts=concurrent), Mock(), Mock()
+    provider.poll.return_value = (message,)
+    provider.send_reply_draft.side_effect = lambda *args: opened.set()
+    store.admit.return_value = TelegramIngressJob(message, principal, "admitted", 1)
+    store.prepare_reply.side_effect = lambda job, reply, **kw: TelegramIngressJob(
+        message, principal, "reply_prepared", 2, reply)
+
+    def read():
+        if live is None:
+            raise OSError("private file temporarily unavailable")
+        return live
+
+    def stream(message, *, principal_id, audience, on_delta):
+        nonlocal live
+        assert opened.wait(2)
+        if change == "revoked":
+            live = TelegramPrincipalBindings((TelegramPrincipalBinding(202, "person:other", ("202",)),))
+        elif change == "replaced":
+            live = TelegramPrincipalBindings((TelegramPrincipalBinding(
+                101, principal, ("101",), "12345678-0000-4000-8000-000000000002",
+            ),))
+        elif change == "dynamic_conflict":
+            dynamic.resolve.return_value = "person:other"
+        else:
+            live = None
+        tick[0] += 2
+        on_delta("private result")
+        return TelegramIngressWorker._local_reply(message, "private result")
+
+    core.respond_stream.side_effect = stream
+    worker = TelegramIngressWorker(
+        provider, core, store, original, reply_drafts=provider, streaming_core=core,
+        draft_clock=lambda: tick[0], dynamic_bindings=dynamic, bindings_reader=read,
+    )
+    if change == "unreadable":
+        with pytest.raises(OSError):
+            worker.run_once()
+        store.reject.assert_not_called()
+    else:
+        assert worker.run_once() == "processed"
+        store.reject.assert_called_once_with(message, reason="sender_or_chat_not_authorized")
+    provider.send_reply_draft.assert_called_once_with(message, "")
+    provider.send_reply.assert_not_called()
+    store.claim_delivery.assert_not_called()
+    store.prepare_reply.assert_called_once()
