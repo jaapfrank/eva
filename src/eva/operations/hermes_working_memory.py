@@ -328,15 +328,14 @@ def resolve_principal_person_key(principal_id: str, mp_dir: Path) -> str | None:
 
 
 def is_guest_mode_active_in_mp_dir(mp_dir: Path) -> bool:
-    hh = read_json_mtime_cached(mp_dir / "household-head-state.json")
-    if not isinstance(hh, dict):
-        return False
-    if bool(hh.get("guest_mode_active", False)):
-        return True
+    from eva.operations.personal_calendar_routes import _is_guest_mode
+
+    hh = read_json_mtime_cached(mp_dir / "household-head-state.json") or {}
     gs = hh.get("guest_shield")
-    if isinstance(gs, dict) and bool(gs.get("manual_enabled", False)):
+    if hh.get("guest_mode_active") or (isinstance(gs, dict) and gs.get("manual_enabled")):
         return True
-    return False
+    # The wizard persists its switch in appliance-state, independently of the household profile.
+    return mp_dir.parts[-2:] == ("work", "model-providers") and _is_guest_mode(mp_dir.parent.parent)
 
 
 class HermesWorkingMemoryStore:
