@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #131, #353, #73. De eigenaar bevestigt APK 2.6.1. Na herstel van de lokale ruststand vroeg het scherm na precies 15 minuten de animatie op. Na installatie van fc12bf9a ziet de schermserver opnieuw Android-invoer en het lokale dashboard. Eén proces bij overlappende voorbereiding in de proef, hergebruik na 220 seconden en één voorlezer voor twee apart gecontroleerde gelijke rekenuitkomsten. De directe browserproef met echte Realtime gaf geluid na 1,44 en 1,67 s. Meet op het fysieke scherm de eerste en volgende vraag apart, verkort het wachten op de eerste nieuwe gesproken uitkomst en controleer koppelbehoud bij een beheerde update. Installatie blijft onderscheiden van hoorbare gezinsacceptatie.
+Volgende stap: 23 december · #73 en #353. cea34701 draait op de schermserver. Bij dezelfde woordtijden startte de voorbereiding na 0,54 in plaats van 1,33 s. Eén vergelijking met twee echte voorleessessies gaf het eerste geluidspakket na 3,33 in plaats van 4,40 s. Bij de eerstvolgende gewone schermoproep de wachttijd van de eerste vraag en de vervolgvraag vergelijken. De eerdere meting met 2,22 s vertraging bij aanvoer dateert van vóór deze update. Eén seconde en gezinsacceptatie blijven open. #184. e4c8cf3c draait op kern en worker. Herstart na expliciete Telegram-weigering en één uitvoering bij herhaalde knopontvangst zijn apart beproefd. Werkelijke aflevering na een nieuwe begrenzing nog controleren.
 
 ## Voortgang
 
