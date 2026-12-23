@@ -247,6 +247,5 @@ def _read(conn, work, scope):
         return _step_limit(conn, work, scope, rows, thread, ids.index(thread))
     if len(rows) != 3:
         return None
-    return ("Mijn lokale controle liep vast bij het verwerken van het antwoord. "
-            "Vanuit die controle is geen externe actie gestart. "
-            "Eerdere handelingen staan daar los van.")
+    from eva.application.work_failure_notice import BLOCKED_BEFORE_DISPATCH
+    return BLOCKED_BEFORE_DISPATCH

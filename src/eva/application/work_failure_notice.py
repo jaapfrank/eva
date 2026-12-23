@@ -53,7 +53,22 @@ def step_limit_notice(count: int) -> str:
             "De opdracht is nog niet af.")
 
 
+BLOCKED_BEFORE_DISPATCH = ("Mijn lokale controle liep vast bij het verwerken van het antwoord. "
+            "Vanuit die controle is geen externe actie gestart. "
+            "Eerdere handelingen staan daar los van.")
+
+
 def checked_explanation(work) -> str | None:
+    """Refine the private status only when the journal confirms no dispatch."""
+    reason = _notice_explanation(work)
+    if (reason == BLOCKED_BEFORE_DISPATCH and getattr(work, "error_fingerprint", None) == sha256(
+            b"ConversationConflict:program requested an unadmitted subcall").hexdigest()):
+        return ("Ik probeerde een hulpmiddel via de verkeerde route te gebruiken. "
+                "Die stap is niet gestart. De opdracht is nog niet af.")
+    return reason
+
+
+def _notice_explanation(work) -> str | None:
     """Only share the bounded journal explanation for the matching failure state."""
     if (work.state == "failed" and getattr(work, "error_code", None) == "budget_exceeded"
             and getattr(work, "error_fingerprint", None) == sha256(
@@ -86,7 +101,8 @@ def delivery_outcome(work, *, include_execution_check: bool = True):
     repair_notice = getattr(work, "repair_notice", None)
     if work.state == "ambiguous":
         context = _INTERNAL_WORK_ID_RE.sub("", context).strip()
-        explanation = checked_explanation(work) if include_execution_check else None
+        # Prior delivery acknowledgements bind these exact bytes.
+        explanation = _notice_explanation(work) if include_execution_check else None
         text = explanation or {
             "timed_out": "De tijdslimiet verstreek voordat ik het resultaat kon controleren.",
             "cancelled": "De uitvoering werd onderbroken voordat ik het resultaat kon controleren.",

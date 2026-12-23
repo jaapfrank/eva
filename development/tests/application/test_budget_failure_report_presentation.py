@@ -121,3 +121,26 @@ def test_short_report_gives_next_step_without_identifiers_or_claiming_success():
     assert notice.state == "failed" and work.result is None
     assert "adres" in notice.output and "Nog open." in notice.output
     assert "internal-id" not in notice.output
+
+
+def test_private_status_explains_blocked_program_step_without_changing_delivery():
+    from hashlib import sha256
+    from eva.application.work_failure_notice import checked_explanation
+
+    original = ("Mijn lokale controle liep vast bij het verwerken van het antwoord. "
+                "Vanuit die controle is geen externe actie gestart. "
+                "Eerdere handelingen staan daar los van.")
+    work = SimpleNamespace(state="ambiguous", error_code="internal_error", title="Controle",
+        error_fingerprint=None, execution_check=original, stop_requested_at=None,
+        updated_at=datetime(2026, 12, 17, tzinfo=UTC),
+        spec=SimpleNamespace(work_id="work:private", sha256="d"*64))
+    prior = delivery_outcome(work)
+    assert isinstance(prior, WorkFailureNotice) and original in prior.output
+    assert checked_explanation(work) == original
+    work.error_fingerprint = sha256(b"ConversationConflict:program requested an unadmitted subcall").hexdigest()
+    assert "hulpmiddel" in (checked_explanation(work) or "")
+    assert delivery_outcome(work) == prior
+    work.execution_check = None
+    assert checked_explanation(work) is None
+    work.execution_check = "Andere controle"
+    assert checked_explanation(work) == "Andere controle"
