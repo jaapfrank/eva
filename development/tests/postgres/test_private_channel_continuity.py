@@ -91,3 +91,91 @@ def test_delayed_turn_limits_to_exchanges_at_or_before_its_own_time(session):
     result = continuity.with_private_continuity(runtime, delayed, ())
     assert [item.occurred_at for item in result] == [_time(45), _time(30)]
     assert "Dan pastel." in result[1].text and "Pas later" not in result[1].text
+
+
+@pytest.mark.parametrize("from_telegram", [True, False])
+def test_two_hints_then_two_implicit_references_cross_the_same_owner_bridge(session, monkeypatch, from_telegram):
+    from unittest.mock import Mock
+    from eva.application.conversation import LivingConversation
+    from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
+    from tests.application.test_contact_model import IDENTITY, Model
+    from tests.application.test_conversation import _Memory
+    from tests.postgres.test_people_memory_overview import _document
+
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
+    case, _, dashboard, _ = session
+    telegram = ConversationTurn.private(dashboard.tenant_id, dashboard.installation_id,
+        "telegram:101", "telegram:101", "telegram:101:1", "Test", _time(0))
+    origin, destination = (telegram, dashboard) if from_telegram else (dashboard, telegram)
+    hints = ("De blauwe map heet Nachttrein.", "De groene map heet Zeebries.")
+    questions = ("Hoe heet de eerste ook alweer?", "En de tweede?")
+    answers = ("Die heet Nachttrein.", "Die heet Zeebries.")
+
+    def choose(turn, context):
+        if turn.text in hints:
+            return ("Blauw genoteerd.", "Groen genoteerd.")[hints.index(turn.text)]
+        # Derive the answer only from the actual context passed to the model.
+        messages = model.calls[-1][0][3]
+        paired = [item for item in messages if item.role == "Eerder privégesprek"]
+        selected = paired[questions.index(turn.text)]
+        title = selected.text.split(" map heet ", 1)[1].split(".", 1)[0]
+        return f"Die heet {title}."
+
+    model = Model(choose)
+    memory = _Memory()
+    runtime = PostgresHindsightMemoryRuntime(case.engine, memory,
+        LivingConversation(memory, model, IDENTITY), Mock(), None,
+        runtime_tenant_id=dashboard.tenant_id, runtime_installation_id=dashboard.installation_id,
+        background_work_enabled=False)
+    monkeypatch.setattr(runtime, "private_person_memory_sources", lambda principal: case.reader)
+    # Older retained context may be requested explicitly but must not expand the two-source window.
+    seed(case, "older", seconds=90, principal=origin.principal_id, conversation=origin.conversation_id,
+         content="De gele map heet Zomerzon.", ingress_changes={"text": "De gele map heet Zomerzon."})
+    docs = []
+    for i, hint in enumerate(hints):
+        source = replace(origin, message_id=f"{origin.conversation_id}:hint:{i}",
+                         occurred_at=_time(60 - i * 10), text=hint)
+        runtime._respond_admitted(source)
+        doc = replace(_document(f"hint-{i}"), tenant_id=source.tenant_id, installation_id=source.installation_id,
+            principal_id=source.principal_id, audience=source.audience, conversation_id=source.conversation_id,
+            source_ref=source.message_id, evidence_ref="conversation-reply:" + source.message_id,
+            document_id=f"{source.conversation_id}:exchange:{source.message_id}",
+            occurred_at=source.occurred_at, retention_mode="dream", content=source.text)
+        case.outbox.enqueue(doc)
+        docs.append(doc)
+
+    for i, question in enumerate(questions):
+        turn = replace(destination, message_id=f"{destination.conversation_id}:question:{i}",
+                       occurred_at=_time(20 - i * 10), text=question)
+        reply = runtime._respond_admitted(turn)
+        recent = model.calls[-1][0][3]
+        assert [m.occurred_at for m in recent] == [_time(60), _time(50)] + [_time(20)] * (2 * i)
+        assert [m.role for m in recent[:2]] == ["Eerder privégesprek"] * 2
+        assert hints[0] in recent[0].text and "Blauw genoteerd." in recent[0].text
+        assert hints[1] in recent[1].text and "Groen genoteerd." in recent[1].text
+        assert all("Zomerzon" not in m.text for m in recent)
+        if i:
+            assert [m.text for m in recent[2:]] == [questions[0], answers[0]]
+        assert reply.text == answers[i]
+        assert runtime._respond_admitted(turn) == reply and len(model.calls) == 3 + i
+
+    for principal, channel in (("telegram:202", "telegram:202"),
+                               ("guest-room-visitor", "household:guest:screen"),
+                               ("other", dashboard.conversation_id)):
+        other = ConversationTurn.private(turn.tenant_id, turn.installation_id,
+            principal, channel, "new", "En die?", _time(0))
+        assert continuity.with_private_continuity(runtime, other, recent[:2]) == ()
+        assert continuity.search_private_history(runtime, other, "Zomerzon") == ()
+    with monkeypatch.context() as revoked:
+        revoked.setattr(case.reader, "_bindings", None)
+        assert continuity.with_private_continuity(runtime, turn, recent[:2]) == ()
+        assert continuity.search_private_history(runtime, turn, "Zomerzon") == ()
+
+    matches = continuity.search_private_history(runtime, turn, "Zomerzon")
+    assert len(matches) == 1 and "gele map" in matches[0].text
+    case.outbox.erase_content(principal_sha256=hashlib.sha256(origin.principal_id.encode()).hexdigest(),
+        document_id=docs[0].document_id, operation_sha256="b4" * 32, erased_at=NOW)
+    rechecked = continuity.with_private_continuity(runtime, turn, recent)
+    assert all(hints[0] not in m.text for m in rechecked)
+    assert any(hints[1] in m.text for m in rechecked)
+    assert continuity.search_private_history(runtime, turn, "blauwe map") == ()
