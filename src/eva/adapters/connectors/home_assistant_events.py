@@ -15,6 +15,7 @@ from eva.application.sensory import (
     SensoryAttentionSource,
     SensoryEvent,
     SensoryObservationCurrentlyUnavailable,
+    source_event_time,
 )
 from eva.adapters.connectors.home_assistant import HomeAssistantConfig, HomeAssistantToolAdapter
 from eva.contracts.canonical_json import canonical_json_bytes
@@ -223,10 +224,10 @@ class HomeAssistantEventStream:
         attributes = new_state.get("attributes")
         context = new_state.get("context")
         time_fired = envelope.get("time_fired")
-        if not isinstance(time_fired, str):
+        stamp = source_event_time(time_fired)
+        if stamp is None:
             return None
-        occurred = datetime.fromisoformat(time_fired.replace("Z", "+00:00"))
-        occurred = occurred.astimezone(UTC).replace(microsecond=0)
+        occurred = stamp.replace(microsecond=0)
         payload = {
             "context_id": (
                 context.get("id")

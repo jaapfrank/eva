@@ -163,3 +163,65 @@ def test_full_existing_context_retains_usable_coverage_without_exceeding_byte_bu
     assert len(canonical_json_bytes(context))<=8192
     assert any(o.get("source_attention",{}).get("available") is True for o in context["observations"])
     assert context["coverage"]["observations_truncated"] is True
+
+
+def _frame_change(stream, value, *, fraction):
+    import json
+    at = (NOW + timedelta(minutes=2, microseconds=fraction)).isoformat()
+    raw = json.dumps({"id": 1, "type": "event", "event": {"time_fired": at, "data": {
+        "entity_id": "sensor.alpha", "old_state": {"state": str(value)},
+        "new_state": {"state": str(value + 1)},
+    }}})
+    event = stream._event_from_frame(raw)
+    assert event is not None
+    return event
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_one_exact_latest_push_even_if_callbacks_arrive_backwards_in_one_second(sources, reverse):
+    _, _, _, originals, streams, _, factory, _ = sources
+    choose(sources)
+    early = _frame_change(streams[0], 4, fraction=400000)
+    late = _frame_change(streams[0], 5, fraction=500000)
+    assert early.occurred_at == late.occurred_at
+    for event in ([late, early] if reverse else [early, late]):
+        assert originals.retain(event) == "retained"
+        assert originals.retain(event) == "already_retained"
+    at = NOW + timedelta(minutes=5)
+    assert factory().schedule_context_review(now=at) == "scheduled"
+    claim = factory().claim_next(now=at)
+    assert claim is not None
+    change = claim.event.payload["attention_source_change"]
+    assert change["source_event_id"] == late.source_event_id
+    assert change["observation"]["new_state"] == "6"
+    observed = claim.event.payload["life_context"]["observations"]
+    assert [o["source_event_id"] for o in observed if o.get("entity_id") == "sensor.alpha"] == [late.source_event_id]
+    assert change["is_current_proof"] is False
+    assert factory().schedule_context_review(now=at) == "idle"
+
+
+@pytest.mark.parametrize("problem", ["equal", "missing", "inconsistent", "overflow"])
+def test_ambiguous_push_order_keeps_scheduled_read_instead_of_guessing(sources, problem):
+    _, _, _, originals, streams, _, factory, _ = sources
+    choose(sources)
+    first = _frame_change(streams[0], 4, fraction=400000)
+    other = _frame_change(streams[0], 5, fraction=400000)
+    if problem == "missing":
+        other = signal("legacy", first.occurred_at)
+    if problem == "inconsistent":
+        other = replace(other, payload={**other.payload, "time_fired": NOW.isoformat()})
+    originals.retain(first)
+    originals.retain(other)
+    if problem == "overflow":
+        for i in range(15):
+            originals.retain(_frame_change(streams[0], 6 + i, fraction=500000 + i))
+    assert factory().schedule_context_review(now=NOW + timedelta(minutes=5)) == "idle"
+    at = NOW + timedelta(hours=1)
+    # A fresh ambiguous burst during the final minute cannot substitute for a read.
+    for value in (8, 9):
+        originals.retain(signal(f"at-deadline-{value}", at - timedelta(seconds=5), new=str(value)))
+    assert factory().schedule_context_review(now=at) == "scheduled"
+    claim = factory().claim_next(now=at)
+    assert claim is not None and "attention_source_change" not in claim.event.payload
+    assert claim.event.payload["attention_source"]["available"] is True
+    assert all(o.get("entity_id") != "sensor.alpha" for o in claim.event.payload["life_context"]["observations"])

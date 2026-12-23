@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #341 één onderbreking met twee verlopen claims, nachtrust, intrekking en hervatting gecontroleerd. Bronuitval blijft open. Hierna #342 de volgorde, herhaling en ontbrekende wijzigingen bij een gekozen gebeurtenisbron controleren.
+Volgende stap: 23 december · #342 volgorde binnen dezelfde seconde op beide rollen hersteld. Bij twijfel geen verzonnen wijziging. 98 controles op geïnstalleerde code. Hierna #343 een eerder gesprek, één onderbouwd vervolg en afsluiting in een afgeschermde proef volgen.
 
 ## Voortgang
 
