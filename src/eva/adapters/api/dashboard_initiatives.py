@@ -4,6 +4,30 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 
+def _public_review_status(page):
+    """Keep operator evidence in the journal. Both dashboard endpoints expose only status."""
+    def review(value):
+        if value is None:
+            return None
+        blocker = value.get("blocker")
+        if blocker not in (None, "background_budget", "model_admission", "initiative_mandate_unavailable",
+                           "review_preparation_failed", "review_needs_help"):
+            blocker = "unavailable"
+        fields = ("state", "phase", "updated_at", "intent_id", "thread_id", "revision",
+                  "source_payload_sha256", "payload_sha256")
+        return {**{key: value[key] for key in fields if key in value}, "reason": None, "blocker": blocker}
+
+    result = dict(page)
+    if "latest_review" in page:
+        result["latest_review"] = review(page["latest_review"])
+    if "review_lanes" in page:
+        result["review_lanes"] = {
+            name: {key: review(lane[key]) for key in ("latest_review", "unresolved_review") if key in lane}
+            for name, lane in page["review_lanes"].items() if name in ("private", "household")
+        }
+    return result
+
+
 def install_dashboard_initiatives(app, *, access, runtime):
     def invoke(name, *args):
         call = getattr(runtime, name, None)
@@ -35,7 +59,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         access.require(request)
         if request.query_params:raise HTTPException(422,"initiative history scope is server-bound")
         from eva.bootstrap.dashboard_learning import initiative_history
-        try:result=initiative_history(runtime)
+        try:result=_public_review_status(initiative_history(runtime))
         except Exception:raise HTTPException(503,"initiative history unavailable") from None
         return JSONResponse(result,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
 
@@ -44,7 +68,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         access.require(request)
         if request.query_params:
             raise HTTPException(422, "initiative scope is server-bound")
-        return JSONResponse(invoke("dashboard_initiatives"), headers={"Cache-Control": "no-store"})
+        return JSONResponse(_public_review_status(invoke("dashboard_initiatives")), headers={"Cache-Control": "no-store"})
 
     @app.get("/internal/v1/dashboard/household-provisions")
     def household_provisions(request: Request):

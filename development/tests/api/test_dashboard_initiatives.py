@@ -212,3 +212,38 @@ def test_household_trial_routes_accept_only_typed_owner_choices_and_exact_notice
         result = client.post(url + action, headers=auth, json=body)
         assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
         assert calls[-1] == (action, "fixture", *extra.values(), 9, "a" * 64, "owner-trial")
+
+
+def test_review_status_keeps_both_routes_without_private_explanations(monkeypatch):
+    from eva.bootstrap import dashboard_learning
+
+    rejected = {"state": "rejected", "phase": "will_decision_rejected", "reason": "PrivateMarker",
+                "blocker": None, "updated_at": "2026-12-23T12:00:00Z", "intent_id": None}
+    attention = {**rejected, "state": "attention", "blocker": "PrivateMarker", "notes": "PrivateMarker"}
+    page = {"cards": [], "latest_review": rejected, "review_lanes": {
+        "private": {"latest_review": rejected, "unresolved_review": None},
+        "household": {"latest_review": {**attention, "blocker": "background_budget"},
+                      "unresolved_review": attention},
+    }}
+
+    class Runtime:
+        def dashboard_initiatives(self):
+            return page
+
+    monkeypatch.setattr(dashboard_learning, "initiative_history", lambda runtime: page)
+    app = FastAPI()
+    install_dashboard_initiatives(app, access=DashboardAccess("t"*32), runtime=Runtime())
+    client = TestClient(app)
+    for suffix in ("", "/history"):
+        url = "/internal/v1/dashboard/initiatives" + suffix
+        assert client.get(url).status_code == 401
+        response = client.get(url, headers={"authorization": "Bearer " + "t"*32})
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert "PrivateMarker" not in response.text
+        result = response.json()
+        assert result["latest_review"] == {**rejected, "reason": None}
+        assert result["review_lanes"]["private"]["latest_review"] == result["latest_review"]
+        shared = result["review_lanes"]["household"]
+        assert shared["latest_review"]["blocker"] == "background_budget"
+        assert shared["unresolved_review"]["blocker"] == "unavailable"
+        assert rejected["reason"] == attention["blocker"] == "PrivateMarker"
