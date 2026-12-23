@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · 19 open taken. Werk vanuit E4.16 aan terugkerende fouten en onnodige herbeoordeling. Op de server zijn 257 gevallen beoordeeld, 256 juist vóór en na. De geïsoleerde bevoegdheid voor privéconcepten sluit automatisch codeherstel uit. Behoud die grens. Controleer daarnaast spraakherstel en gezinswaarneming. Houd technische resultaten, dagelijks gebruik en eigenaaracceptatie gescheiden.
+Volgende stap: 23 december · 19 open taken. Geïnstalleerd op de server. C4.1 late herhaling na onderbreking genegeerd. E1.6 privéconcepten en voortgang opnieuw toegelaten binnen dezelfde grenzen. E4.11 eerste groep vanzelf verwerkt, gezinsbronnen beschermd. F2.1 gebruikt één waarnemingsbestand, telt bevestigde Telegram-antwoorden en wacht na een laat gesprek op rust. Volg dagelijks de achterstand, de volgende nacht, beide speakers en werkelijk vervolgwerk. E4.16 behoudt bij gelijke kwaliteit zonder gemeten winst de referentie. Geen automatische verruiming van de rechten voor privéconcepten. Houd daadwerkelijk gebruik en het eindoordeel van de eigenaar apart.
 
 ## Voortgang
 
