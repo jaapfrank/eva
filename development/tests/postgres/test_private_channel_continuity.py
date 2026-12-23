@@ -123,8 +123,8 @@ def test_two_hints_then_two_implicit_references_cross_the_same_owner_bridge(sess
 
     model = Model(choose)
     memory = _Memory()
-    runtime = PostgresHindsightMemoryRuntime(case.engine, memory,
-        LivingConversation(memory, model, IDENTITY), Mock(), None,
+    runtime = PostgresHindsightMemoryRuntime(case.engine, Mock(),
+        LivingConversation(memory, model, IDENTITY), Mock(), Mock(),
         runtime_tenant_id=dashboard.tenant_id, runtime_installation_id=dashboard.installation_id,
         background_work_enabled=False)
     monkeypatch.setattr(runtime, "private_person_memory_sources", lambda principal: case.reader)

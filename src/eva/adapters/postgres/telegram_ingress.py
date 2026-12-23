@@ -111,10 +111,10 @@ class PostgresTelegramIngressStore:
         ).group_by(position).subquery()
         with self._engine.connect() as connection:
             self._timeline.apply_scope(connection)
-            return int(connection.scalar(sa.select(sa.func.coalesce(
+            return int(connection.execute(sa.select(sa.func.coalesce(
                 sa.func.min(observed.c.position).filter(~observed.c.finished),
                 sa.func.max(observed.c.position) + 1, 0,
-            ))))
+            ))).scalar_one())
 
     def update_finished(self, message: TelegramInboundMessage) -> bool:
         try:

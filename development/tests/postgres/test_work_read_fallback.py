@@ -28,6 +28,9 @@ from tests.postgres.test_scheduled_tool_nullability import configured
 @pytest.mark.parametrize("source", ["exact", "other", "unavailable"])
 def test_worker_records_alternative_for_original_target_before_private_delivery(delegated_engine, monkeypatch, source):
     service, original, clock = configured(delegated_engine, "alternative-" + source)
+    from eva.bootstrap.delegated_digital_profile import DelegatedDigitalProfile
+    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
+    assert isinstance(service.digital_profile, DelegatedDigitalProfile)
     profile = replace(service.digital_profile, capability_ids=(API, INVENTORY))
     service.digital_profile = profile
     turn = replace(original, message_id="message:check", text="Controleer of de bureaulamp aan staat.")
@@ -57,7 +60,16 @@ def test_worker_records_alternative_for_original_target_before_private_delivery(
 
     api = HomeAssistantApiTool(base_url="http://127.0.0.1:1", token="fixture")
     monkeypatch.setattr(api, "_request", unavailable)
-    other = HomeAssistantHouseholdTool(SimpleNamespace(household_page=inventory))
+    monkeypatch.setattr(api.admin, "household_page", inventory)
+
+    class Inventory(HomeAssistantHouseholdTool):
+        async def execute(self, request):
+            return await super().execute(request)
+
+        async def observe(self, request, dispatch):
+            return await super().observe(request, dispatch)
+
+    other = Inventory(api.admin)
     tools = tuple(PostgresExternalConversationTools(delegated_engine, tool, tool,
         authorize_turn=service.validate_authority) for tool in (api, other))
     answer = "De bureaulamp staat aan."
@@ -82,6 +94,7 @@ def test_worker_records_alternative_for_original_target_before_private_delivery(
     assert asyncio.run(worker.run_once()) == "idle"
     assert len(model.calls) == 2 and journal.committed_reply(turn) == contact
     row = service.store.load(work_id, **service._owner)
+    assert isinstance(row.spec, DelegatedDigitalWorkSpec)
     scope = BackgroundExecutionScope(turn, row.spec.execution_id)
     timeline = PostgresOperationalTimeline(delegated_engine, service.conversation_scope)
     receipts = []
@@ -90,6 +103,7 @@ def test_worker_records_alternative_for_original_target_before_private_delivery(
         operation = tool._historical_operation_id(turn, name, {"execution_namespace": scope.namespace}, index)
         events = timeline.events("tool:" + operation)
         admitted = events[0].payload["data"]
+        assert isinstance(admitted, dict)
         assert admitted["source_message_id"] == turn.message_id and admitted["action_name"] == name
         assert admitted["execution_namespace"] == scope.namespace
         receipts.append(tool._receipt(turn, events, index, project=False))
@@ -97,11 +111,11 @@ def test_worker_records_alternative_for_original_target_before_private_delivery(
     assert first.output["result"]["http_status"] == 503
     assert second.call.call_id.startswith("eva_alt_") and second.call.arguments["query"] == "entity_id=" + ENTITY
     assert model.calls[-1][1]["completed_action"] == second
-    assert row.usage.tool_calls == 2
+    assert row.usage is not None and row.usage.tool_calls == 2
     clock[0] += timedelta(seconds=4)
     if source == "exact":
         assert second.output["inventory"]["items"] == [{"entity_id": ENTITY, "state": "on"}]
-        assert disposition == "succeeded" and row.result.output == answer
+        assert disposition == "succeeded" and row.result is not None and row.result.output == answer
         result = service.private_return(turn, "poll")["result"]
         assert result["work_id"] == work_id and result["output"] == answer
         identity = {key: result[key] for key in ("work_id", "operation_id")}

@@ -628,7 +628,10 @@ class TelegramIngressWorker:
                       and command.split(maxsplit=1)[0].split("@", 1)[0].lower() in _DIRECTORY_MUTATIONS):
                     claim_command = getattr(self._store, "claim_command", None)
                     if callable(claim_command):
-                        job = claim_command(job, now=self._now())
+                        claimed_command = claim_command(job, now=self._now())
+                        if not isinstance(claimed_command, TelegramIngressJob):
+                            raise RuntimeError("Telegram command admission is unavailable")
+                        job = claimed_command
                 try:
                     if message.chat_id.startswith("-"):
                         consent_ref = self._group_reference(message, principal_id)

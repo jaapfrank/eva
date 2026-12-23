@@ -29,7 +29,7 @@ def test_correct_only_before_dispatch_and_reconcile_a_lost_reply(timeline_engine
         requests.append((method, path))
         if method == "POST":
             assert path == "/api/services/light/turn_on"
-            assert body["entity_id"] in ("light.study", ["light.study"])
+            assert body is not None and body["entity_id"] in ("light.study", ["light.study"])
             states["light.study"] = "on"
             raise TimeoutError("write accepted, response lost")
         if path == "/api/states/light.study":

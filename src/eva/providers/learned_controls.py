@@ -15,7 +15,7 @@ from eva.application.direct_contact import current_utterance
 from eva.data_paths import core_model_provider_dir
 from eva.operations.installer_identity_storage import atomic_write_private, read_private_artifact
 from eva.operations.installer_safety import owner_only_lock, require_owner_only_directory
-from eva.providers.control_intent import control_intent
+from eva.providers.control_intent import control_intent, device_label, verified_device_reply
 from eva.providers.house_lights import is_individual_light, light_request
 from eva.providers.reading_intent import (
     localized_label, measurement_label, mentions_source, reading_intent, reading_subject, sensor_terms,
@@ -264,42 +264,6 @@ def _single(out):
     return rows[0] if len(rows) == 1 and isinstance(rows[0], dict) else None
 
 
-def _label(label, target):
-    if not label or label.casefold() == target.casefold():
-        label = target.partition(".")[2].replace("_", " ")
-    return " ".join(label.split())
-
-
-def _reply(args, row):
-    name = _label(str(row.get("name") or ""), args["target"])
-    if not re.fullmatch(r"[\w .()-]{1,80}", name):
-        return None
-    if args["operation"] == "read_climate":
-        if args["target"].startswith("sensor.") and str(row.get("unit", "")).lower() != "°c":
-            return None
-        value = row.get("current_temperature_c") if args["target"].startswith("climate.") else row.get("state")
-        if re.fullmatch(r"-?\d{1,2}(?:\.\d+)?", str(value)):
-            name = measurement_label(name, row.get("device_class"), row.get("unit"))
-            name = re.sub(r"(?i)\s+(?:sensor )?temperatuur$", "", name)
-            return f"Bij {name} is het {str(value).replace('.', ',')} graden."
-        return None
-    if args["operation"] == "read_status" and args["target"].startswith("sensor."):
-        value, unit = str(row.get("state")), row.get("unit")
-        if (re.fullmatch(r"-?\d{1,12}(?:\.\d{1,8})?", value) and isinstance(unit, str)
-                and re.fullmatch(r"[\w°%µ²³/·€-]{1,16}", unit)):
-            return f"{name} is {value.replace('.', ',')} {unit}."
-        return None
-    if "temperature_c" in args:
-        return f"{name} staat op {args['temperature_c']} graden."
-    if args.get("media_action") == "pause":
-        return f"{name} staat op pauze."
-    for k in ("brightness_pct", "volume_pct"):
-        if k in args:
-            return f"{name} staat op {args[k]} procent."
-    state = {"off": "uit", "on": "aan"}.get(row.get("state"))
-    return f"{name} staat {state}." if state else None
-
-
 def _complete(out):
     return (out.get("status") == "verified" and out.get("completeness") == "complete"
             and not any(out.get(k) for k in ("sources_unavailable", "unavailable_count",
@@ -380,7 +344,7 @@ def _verified_binding(turn, receipts, name):
     if not isinstance(target, str) or not expected or not args.get("target"):
         return
     raw = str(row.get("name") or target)
-    label = _label(raw, target)
+    label = device_label(raw, target)
     kind, subject, _ = intent
     if kind == "read":
         label = measurement_label(label, row.get("device_class"), row.get("unit"))
@@ -412,7 +376,7 @@ def _verified_binding(turn, receipts, name):
         if "temperature_c" in args and str(args["temperature_c"]) == str(expected.get("temperature_c")):
             args["temperature_c"] = expected["temperature_c"]
     args["target"] = target
-    if expected != args or not (answer := _reply(expected, row)):
+    if expected != args or not (answer := verified_device_reply(expected, row)):
         return
     item = {"operation": op, "target": target, "label": _identity(raw, target, row.get("unit"), row.get("device_class"))}
     return intent, item, answer
@@ -476,7 +440,7 @@ def resolve_rows(turn, endpoint, call, rows):
               or (intent[0] == "percent" and eid.startswith(("light.", "media_player.")))
               or (eid.startswith(("light.", "switch.")) and (intent[0] in {"on", "off"}
                   or (intent[0] == "read" and target.startswith(("light.", "switch.")))))):
-            label = _label(raw, eid)
+            label = device_label(raw, eid)
             label = measurement_label(label, attrs.get("device_class"), attrs.get("unit_of_measurement"))
             duplicate = (eid.startswith("sensor.") and "temperatuur" in reading_subject(intent[1])
                          and sensor_terms(set(re.findall(r"[^\W_]+", label.lower()))) == sensor_terms(reading_subject(intent[1])))
@@ -517,7 +481,7 @@ def result(receipt):
     if receipt.output.get("status") == "verified":
         row = _single(receipt.output)
         if isinstance(row, dict) and row.get("entity_id") == receipt.call.arguments.get("target"):
-            return _reply(receipt.call.arguments, row)
+            return verified_device_reply(receipt.call.arguments, row)
     if receipt.output.get("status") == "effect_unconfirmed":
         return "Ik heb de nieuwe stand nog niet kunnen bevestigen."
     return None

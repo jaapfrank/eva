@@ -37,6 +37,7 @@ def test_ten_private_writes_with_failed_empty_and_delayed_followups(timeline_eng
 def _one_turn(timeline_engine, monkeypatch, destination, api, index, item, writes):
     now = NOW + timedelta(minutes=index)
     message = TelegramInboundMessage(95 + index, "101", 45 + index, 101, now, f"Voeg {item} toe aan mijn lijst.")
+    assert message.text is not None
     turn = ConversationTurn.private("tenant", "recovery", "person:test", "telegram:101",
         f"telegram:101:{message.message_id}", message.text, now.strftime("%Y-%m-%dT%H:%M:%SZ"))
     api.poll.side_effect = lambda offset: (message,) if offset <= message.update_id else ()
@@ -44,11 +45,13 @@ def _one_turn(timeline_engine, monkeypatch, destination, api, index, item, write
     bindings = TelegramPrincipalBindings((TelegramPrincipalBinding(101, turn.principal_id, ("101",)),))
     waiting, release = Event(), Event()
 
+    expected_turn = turn
+
     class ListTool:
         action_names = ("append_item",)
 
-        async def prepare(self, source, call):
-            assert source == turn
+        async def prepare(self, turn, call):
+            assert turn == expected_turn
             return ConversationToolPreparation("fixture.append", call.arguments,
                 {"item": item}, {}, observation_output_key="saved")
 
@@ -72,7 +75,7 @@ def _one_turn(timeline_engine, monkeypatch, destination, api, index, item, write
             self.model = Model(choose)
             memory = _Memory()
             conversation = LivingConversation(memory, self.model, IDENTITY, actions)
-            super().__init__(timeline_engine, memory, conversation, Mock(), actions,
+            super().__init__(timeline_engine, Mock(), conversation, Mock(), actions,
                 runtime_tenant_id=turn.tenant_id, runtime_installation_id=turn.installation_id,
                 background_work_enabled=False)
 
@@ -116,7 +119,7 @@ def _one_turn(timeline_engine, monkeypatch, destination, api, index, item, write
         assert len(core.model.calls) == 2 and len(writes) == index + 1
         assert api.send_reply.call_count == index
         original = core.external.pending(turn)
-        assert original.output["status"] == "verified"
+        assert original is not None and original.output["status"] == "verified"
         assert core.model.calls[-1][1]["completed_action"] == original
         assert core._journal(turn).committed_reply(turn) is None
 
@@ -153,7 +156,7 @@ def _one_turn(timeline_engine, monkeypatch, destination, api, index, item, write
         "provider_message_id": api.send_reply.return_value, "update_id": message.update_id,
     }
     committed = core._journal(turn).committed_reply(turn)
-    assert committed.text == f"Ik heb {item} op je lijst gezet."
+    assert committed is not None and committed.text == f"Ik heb {item} op je lijst gezet."
     assert core._respond_admitted(turn) == committed
     assert len(core.model.calls) == (1 if index < 2 else 2)
     assert api.send_reply.call_count == index + 1

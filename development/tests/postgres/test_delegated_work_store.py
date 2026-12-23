@@ -1136,6 +1136,9 @@ class _StopCore:
         self.service = service
         self.label = label
 
+    def stop_pending(self, message, *, stop_message, principal_id, audience):
+        raise AssertionError("This fixture stops stored work through the owner action")
+
     def respond(self, message, *, principal_id, audience):
         assert message.text == "Stop mijn onderzoek"
         assert audience.kind == "private_person" and audience.principal_id == principal_id

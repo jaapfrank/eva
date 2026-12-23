@@ -653,10 +653,16 @@ class PostgresInitiativeAuthority:
         policy, digest = self.policy()
         with self.owner._engine.begin() as conn:
             work, turn = self._completed_work(conn, work_id, now=now)
+        from eva.contracts.delegated_digital_work import DelegatedInitiativeDigitalWorkSpec
         spec = work.spec
+        if not isinstance(spec, DelegatedInitiativeDigitalWorkSpec):
+            raise InitiativeMandateDenied("review requires completed initiative work")
         adopted = next((event for event in self.timeline.events(spec.origin.thread_id)
             if event.event_type == 'PERSONAL_INTENT_ADOPTED'), None)
-        incident = None if adopted is None else adopted.payload['data'].get('repair_incident_id')
+        data = {} if adopted is None else adopted.payload["data"]
+        if not isinstance(data, dict):
+            raise InitiativeMandateDenied("invalid adoption receipt")
+        incident = data.get("repair_incident_id")
         digital = _work_profile(policy, repair=incident is not None)
         if (digest != self._work_mandate(spec) or digital is None
                 or digital["worker_profile_release_sha256"] != spec.worker_profile_release_sha256
@@ -671,7 +677,7 @@ class PostgresInitiativeAuthority:
                 current_repair_binding(self, incident, now=now)
             except ValueError as error:
                 raise InitiativeMandateDenied('completed repair original source is no longer current') from error
-        maintenance=None if adopted is None else adopted.payload['data'].get('maintenance_origin')
+        maintenance = data.get("maintenance_origin")
         if maintenance is not None:
             from eva.bootstrap.component_maintenance import current_maintenance_origin
             current_maintenance_origin(self,maintenance)

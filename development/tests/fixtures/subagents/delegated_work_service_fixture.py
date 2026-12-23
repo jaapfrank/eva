@@ -9,6 +9,7 @@ import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 import sqlalchemy as sa
 import eva.bootstrap  # noqa: F401  # Load root before its model submodule.
@@ -29,7 +30,7 @@ from eva.bootstrap.delegated_work_service import (
     serve_delegated_work_service,
 )
 from eva.adapters.credentials.runtime_files import read_runtime_secret_file
-from eva.operations.delegated_work_worker import DelegatedWorkWorker
+from eva.operations.delegated_work_worker import ChildRunner, DelegatedWorkWorker
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -134,7 +135,7 @@ def _run_paused_after_claim(
         )
         worker = DelegatedWorkWorker(
             store,  # type: ignore[arg-type]
-            runner,
+            cast(ChildRunner, runner),  # The worker always passes an asyncio.Event.
             worker_id=settings.worker_id,
             release=release,
             clock=_clock,
@@ -181,7 +182,7 @@ async def _run_official_sdk() -> None:
             model_access_lease_file=lease, clock=_clock
         ) as runner:
             await serve_delegated_work_service(
-                runner, release=_provider_release(),
+                cast(ChildRunner, runner), release=_provider_release(),
                 settings=DelegatedWorkServiceSettings.from_environment(),
                 once=True, clock=_clock,
             )
@@ -234,7 +235,7 @@ def main() -> int:
         _run_paused_after_claim(runner, release)
     else:
         run_delegated_work_service(
-            runner, release=release, once=True, clock=_clock
+            cast(ChildRunner, runner), release=release, once=True, clock=_clock
         )
     return 0
 

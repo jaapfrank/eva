@@ -168,7 +168,7 @@ def test_one_answer_from_the_requested_source_in_the_original_turn(
         return events[0]["summary"] if events else "De gezinsagenda is leeg."
 
     memory, model = _Memory(), Model(choose)
-    runtime = PostgresHindsightMemoryRuntime(timeline_engine, memory,
+    runtime = PostgresHindsightMemoryRuntime(timeline_engine, Mock(),
         LivingConversation(memory, model, IDENTITY, actions), Mock(), actions, background_work_enabled=False)
     journal = runtime._journal(turn)
     if mode == "delayed":

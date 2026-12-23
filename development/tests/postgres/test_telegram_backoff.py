@@ -2,6 +2,8 @@
 from datetime import timedelta
 import hashlib
 from unittest.mock import Mock
+from typing import TypedDict
+
 
 import pytest
 from tests.postgres.test_operational_timeline import NOW, timeline_engine as timeline_engine
@@ -12,6 +14,11 @@ from eva.application.telegram_ingress import (
     TelegramCoreReply, TelegramInboundMessage, TelegramIngressWorker,
     TelegramPrincipalBinding, TelegramPrincipalBindings, TelegramProviderRateLimited,
 )
+
+
+class _Scope(TypedDict):
+    tenant_id: str
+    installation_id: str
 
 
 @pytest.mark.parametrize("recipient", ["test", "other", None])
@@ -70,7 +77,7 @@ def test_group_reply_requires_original_consent_at_delivery(timeline_engine, monk
     from eva.application.telegram_group_consent import TelegramGroupConsent, TelegramGroupConsentResponder
     from eva.adapters.postgres.telegram_group_consent import PostgresTelegramGroupConsentStore
 
-    scope = dict(tenant_id="test", installation_id=f"group-{consent}")
+    scope = _Scope(tenant_id="test", installation_id=f"group-{consent}")
     source = PostgresTelegramGroupConsentStore(timeline_engine, **scope)
     grant = TelegramGroupConsent("-109", "person:test", NOW, NOW + timedelta(seconds=10))
     source.grant(grant, operation_id="telegram-group-consent:1")
@@ -164,7 +171,7 @@ def test_refused_reply_does_not_block_another_person_or_replay_commands(timeline
 
 
 def test_deferred_chat_gap_survives_crash_after_earlier_ack(timeline_engine, monkeypatch):
-    scope = dict(tenant_id="test", installation_id="gap")
+    scope = _Scope(tenant_id="test", installation_id="gap")
     messages = (TelegramInboundMessage(201, "101", 41, 101, NOW, "Controleer dit"),
                 TelegramInboundMessage(202, "101", 42, 101, NOW, "Later"),
                 TelegramInboundMessage(203, "102", 43, 102, NOW, "Ook dit"))
