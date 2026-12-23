@@ -877,7 +877,10 @@ class McpGatewayToolAdapter:
                     await session.initialize()
                     res = await session.list_tools()
                     return [
-                        {"name": t.name, "description": t.description or "", "inputSchema": t.input_schema}
+                        {
+                            "name": t.name, "description": t.description or "", "inputSchema": t.input_schema,
+                            "annotations": t.annotations.model_dump(by_alias=True, exclude_none=True) if t.annotations else {},
+                        }
                         for t in res.tools
                     ]
 

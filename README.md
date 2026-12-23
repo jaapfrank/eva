@@ -2,7 +2,7 @@
 
 **Eva kan een gesprek onthouden, een opdracht uitvoeren en later met het resultaat terugkomen.** Je praat met haar via de browser, een wandscherm of Telegram. Dezelfde installatie kan een privégesprek voeren en een gedeeld gezinsbord tonen. Wie er meedoet bepaalt welke informatie Eva mag gebruiken.
 
-[Installeren](#installeren) · [Architectuur](#architectuur) · [Zelfverbetering](#hoe-eva-verbeteringen-test) · [Ontwikkelplan](https://github.com/jaapfrank/eva/issues/194) · [Tests en builds](https://github.com/jaapfrank/eva/actions/workflows/ci.yml)
+[Installeren](#installeren) · [Privacybeleid](PRIVACY.md) · [Licentie](LICENSE) · [Architectuur](#architectuur) · [Zelfverbetering](#hoe-eva-verbeteringen-test) · [Ontwikkelplan](https://github.com/jaapfrank/eva/issues/194) · [Tests en builds](https://github.com/jaapfrank/eva/actions/workflows/ci.yml)
 
 ## Wat gebeurt er na ‘Eva, doe de lampen in de woonkamer uit’?
 
@@ -143,6 +143,20 @@ of een uitgevallen Docker-daemon is hiermee niet afgedekt. Dit is geen
 schema-upgrade, back-up of Windows/WSL-terugval.
 
 </details>
+
+## MCP en eigen vaardigheden
+
+De [toolcatalogus](src/eva/operations/mcp_plugins/catalog.py) beschrijft voor elke ingebouwde tool of die alleen leest, gegevens kan vervangen of verwijderen, veilig te herhalen is en met externe systemen werkt. De hints gelden voor de hele tool. Een tool die zowel een lijst kan tonen als items kan verwijderen, krijgt dus een waarschuwing voor wijzigingen. Toestemming en toegangscontrole blijven afzonderlijke stappen.
+
+De [M8ven-scan van 23 december](https://m8ven.ai/mcp/jaapfrank/eva) telde 28 namen bij revisie `a80c734`. De gateway biedt 20 tools aan. De overige acht zijn vijf functies in een [archiefproef](development/archive/history/eva2/experiments/pydantic-mcp-discovery-v1/candidate.py), twee interne functies voor onderzoek en opzoeken en de LiveKit-functie `eva_turn`. De laatste drie hebben lokale metadata. Alleen het antwoord op `tools/list` van de gekozen server vertelt welke tools een MCP-client kan gebruiken.
+
+Eigen vaardigheden, apparaatproeven, cameravoorstellen en toolprogramma’s gebruiken een [beperkte set Python-bewerkingen](src/eva/application/restricted_steps.py). Denk aan JSON-gegevens, berekeningen, voorwaarden en begrensde lussen. Gebruik voor diensten de callbacks van de betreffende functie, zoals `ctx.http_json`, `channel.request_json` of `eva_tools.call`. Test bestaande uitbreidingen vóór een update. Vrije imports, toegang tot interne Python-objecten en dynamische code vallen buiten deze set. De afzonderlijke beheertool voor systeemopdrachten en programmeerwerk vereist nog steeds een vertrouwde omgeving.
+
+Externe gezondheidscontroles zijn standaard uitgeschakeld. Voor een controle zonder argumenten legt de beheerder per bronpad de naam van het toegestane programma vast in `runtime.behavior_checks`. Herstelproeven accepteren één aanroep van een functie in het doelbestand met letterlijke JSON-argumenten.
+
+### Historische installatieproeven
+
+Normale installatie en MCP-gebruik vereisen de oude proefbestanden niet. De twee installatiescripts van 22 september 2026 in `development/evidence/product` gebruikten een privéconfiguratie voor de mediaversie en terugval. Geef voor een reproductie zelf een absoluut pad naar een afgeschermde testconfiguratie via `--media-env`. Bij uitvoering van de proef voor ontvangen invoer moet `media_env` ook in het beoordelingsbestand staan. De gearchiveerde proef `managed-b-clean-graph-v1` gebruikt `EVA_PROBE_ROUTE_ENV_FILE` om de identiteit en Home Assistant-rechten van de testinstallatie over te nemen. Geen van deze proeven kiest zelf een systeembestand.
 
 ## Verder kijken
 [![M8ven Verified](https://m8ven.ai/badge/mcp/jaapfrank-eva-7kywzd?variant=verified&v=f47750b2345b5fe6cffe394fbb038250)](https://m8ven.ai/mcp/jaapfrank-eva-7kywzd?s=readme)

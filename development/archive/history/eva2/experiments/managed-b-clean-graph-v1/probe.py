@@ -26,17 +26,13 @@ import sys
 import time
 from typing import Any
 
-from tools.managed_b_candidate.private_receipt import (
-    PrivateReceiptError,
-    write_new_private_json,
-)
 from urllib import error, parse, request
 from uuid import uuid4
 
 from eva.operations.logical_restore_authority import logical_restore_preparation_sql
 from eva.adapters.credentials.runtime_files import read_private_runtime_file_bytes
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[6]
 MANIFEST = ROOT / "deploy" / "living-core" / "managed-b.compose.yml"
 STAGING_PARENT = Path("/var/lib/eva2")
 SOURCE_AUTH = Path("/var/lib/eva2/managed-b-slot4/model-access-lease/auth.json")
@@ -92,7 +88,6 @@ CURRENT_ROUTE_HA_TOKEN = Path(
 CURRENT_ROUTE_DASHBOARD_TOKEN = Path(
     "/var/lib/eva2/managed-b-slot4/secrets/dashboard-token"
 )
-CURRENT_ROUTE_ENVIRONMENT = Path("/var/lib/eva2/managed-b-slot4/candidate.env")
 CURRENT_ROUTE_HINDSIGHT_NAMESPACE = "eva2_candidate_be70ec4"
 _COUNT_SQL = """
 SELECT stats.schemaname || '.' || stats.relname || '=' ||
@@ -627,17 +622,18 @@ def _snapshot_current_route(
 
 
 def _current_environment_value(name: str) -> str:
-    metadata = os.lstat(CURRENT_ROUTE_ENVIRONMENT)
-    if (
-        not stat.S_ISREG(metadata.st_mode)
-        or stat.S_ISLNK(metadata.st_mode)
-        or metadata.st_uid != 0
-        or stat.S_IMODE(metadata.st_mode) != 0o600
-        or metadata.st_size > 65_536
-    ):
+    # Explicit opt-in for this historical clone. Never discover a live .env file.
+    location = os.environ.get("EVA_PROBE_ROUTE_ENV_FILE")
+    if not location or not Path(location).is_absolute():
+        raise ProbeError("EVA_PROBE_ROUTE_ENV_FILE must be an absolute path")
+    path = Path(location)
+    if path.resolve(strict=True) != path or stat.S_IMODE(path.stat().st_mode) != 0o600:
         raise ProbeError("current managed route environment is not private")
+    raw = read_private_runtime_file_bytes(
+        location, setting_name="current managed route environment", effective_uid=0
+    )
     matches = []
-    for raw_line in CURRENT_ROUTE_ENVIRONMENT.read_text(encoding="utf-8").splitlines():
+    for raw_line in raw.decode("utf-8").splitlines():
         key, separator, value = raw_line.partition("=")
         if separator and key == name:
             matches.append(value.strip())
@@ -1124,6 +1120,8 @@ def _inspect_started_local_candidate_services(
 
 
 def _write_new_private_receipt(path: Path, value: object) -> None:
+    from tools.managed_b_candidate.private_receipt import PrivateReceiptError, write_new_private_json
+
     try:
         write_new_private_json(path, value, label="clean-graph probe receipt")
     except PrivateReceiptError as error:
@@ -1192,6 +1190,11 @@ def main(
             )
         if receipt_path is not None:
             _validate_receipt_destination(receipt_path)
+            # The archived receipt writer is absent in newer runtime images.
+            # Refuse the run before opening any services in that case.
+            from importlib.util import find_spec
+            if find_spec("tools.managed_b_candidate.private_receipt") is None:
+                raise ProbeError("archived managed-B private receipt writer required")
         conversation_prompt = _conversation_prompt(conversation_prompt_file)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}", conversation_model):
             raise ProbeError("conversation model is invalid")

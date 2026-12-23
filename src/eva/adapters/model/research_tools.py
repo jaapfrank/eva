@@ -355,6 +355,8 @@ class OwnerResearchContinuationTool(NativeResearchTool):
     projection or grant initiative authority.
     """
 
+    annotations = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+
     async def prepare(self, turn, call):
         if require_initiative_context(turn) is not None or call.name not in self.action_names:
             raise ConversationConflict("owner research continuation requires an ordinary turn")

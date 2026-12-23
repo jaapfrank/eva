@@ -20,6 +20,7 @@ import time
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from eva.application import restricted_steps
 from eva.operations.mcp_plugins.common import (
     CAPABILITY_ID_RE,
     atomic_write_private_blob,
@@ -30,45 +31,9 @@ from eva.operations.mcp_plugins.common import (
     write_private_json,
 )
 
-_SAFE_IMPORTS = frozenset({"json", "math", "re", "base64", "binascii", "hashlib", "hmac", "datetime", "csv", "io", "statistics", "struct", "decimal", "collections", "itertools", "urllib.parse", "xml.etree.ElementTree", "zipfile", "zlib"})
+_SAFE_IMPORTS = frozenset({"json", "math", "re", "base64", "hashlib", "hmac", "datetime", "statistics"})
 _FORBIDDEN_NAMES = frozenset({"eval", "exec", "compile", "open", "__import__", "input", "breakpoint", "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr", "hasattr", "memoryview", "type", "object", "super", "classmethod", "staticmethod", "property"})
 _FORBIDDEN_ATTRS = frozenset({"format", "format_map", "gi_frame", "gi_code", "cr_frame", "cr_code", "ag_frame", "ag_code", "tb_frame", "tb_next", "f_globals", "f_locals", "f_back", "f_builtins", "f_code", "subclasses", "mro", "os", "sys", "builtins"})
-
-_ISOLATED_CAPABILITY_RUNNER = """
-import builtins, importlib, json, sys
-try:
-    import resource
-    resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
-    resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
-except Exception:
-    pass
-_ALLOWED = {"json","math","re","base64","binascii","hashlib","hmac","datetime","csv","io","statistics","struct","decimal","collections","itertools","urllib.parse","xml.etree.ElementTree","zipfile","zlib"}
-def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    if level != 0 or (name not in _ALLOWED and name.split(".")[0] not in _ALLOWED):
-        raise ImportError(f"Import niet toegestaan: {name}")
-    return importlib.import_module(name)
-class _Ctx:
-    def _rpc(self, p):
-        sys.stdout.write(json.dumps(p, allow_nan=False) + "\\n"); sys.stdout.flush()
-        r = json.loads(sys.stdin.readline())
-        if "error" in r: raise RuntimeError(r["error"])
-        return r.get("data")
-    def get_state(self): return self._rpc({"rpc": "get_state"}) or {}
-    def set_state(self, s): return self._rpc({"rpc": "set_state", "data": s})
-    def http_json(self, method="GET", path="/", body=None, headers=None):
-        return self._rpc({"rpc": "http_json", "method": str(method), "path": str(path), "body": body, "headers": headers or {}})
-init = json.loads(sys.stdin.readline())
-safe_b = {k: getattr(builtins, k) for k in ("abs","all","any","ascii","bin","bool","bytes","bytearray","callable","chr","complex","dict","divmod","enumerate","Exception","filter","float","frozenset","hex","int","isinstance","issubclass","iter","KeyError","len","list","map","max","min","next","oct","ord","pow","range","repr","reversed","round","RuntimeError","set","slice","sorted","str","sum","tuple","ValueError","zip") if hasattr(builtins, k)}
-safe_b["__import__"] = _safe_import
-ns = {"__builtins__": safe_b}
-exec(compile(init["source_code"], "<eva_capability>", "exec"), ns, ns)
-fn = ns.get("run_capability")
-if not callable(fn): raise ValueError("Definieer `def run_capability(ctx, params):`")
-res = fn(_Ctx(), init.get("params") or {})
-if not isinstance(res, dict): raise ValueError("run_capability moet een dict teruggeven")
-sys.stdout.write(json.dumps({"rpc": "result", "data": res}, allow_nan=False) + "\\n"); sys.stdout.flush()
-"""
-
 
 def validate_capability_python_ast(source_code: str) -> None:
     if not source_code or len(source_code) > 32_000:
@@ -89,6 +54,7 @@ def validate_capability_python_ast(source_code: str) -> None:
             raise ValueError(f"Naam '{node.id}' niet toegestaan in sandbox")
         elif isinstance(node, ast.Attribute) and (node.attr.startswith("__") or node.attr in _FORBIDDEN_ATTRS):
             raise ValueError(f"Attribuut '{node.attr}' niet toegestaan in sandbox")
+    restricted_steps.validate_steps(tree, "run_capability")
     if not has_entry:
         raise ValueError("Vaardigheid moet `def run_capability(ctx, params):` bevatten")
 
@@ -117,7 +83,7 @@ class AtelierMissionsMixin:
     def _run_isolated_capability(self, *, capability_id: str, service_id: str, source_code: str, params: dict[str, Any]) -> dict[str, Any]:
         validate_capability_python_ast(source_code)
         state_path = self.capability_state_dir / f"{capability_id}.json"
-        proc = subprocess.Popen([sys.executable, "-I", "-c", _ISOLATED_CAPABILITY_RUNNER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env={})  # noqa: S603
+        proc = subprocess.Popen([sys.executable, "-I", restricted_steps.__file__, "run_capability"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env={})  # noqa: S603
         deadline, buf = time.monotonic() + 12.0, bytearray()
         try:
             assert proc.stdin and proc.stdout and proc.stderr
@@ -138,6 +104,8 @@ class AtelierMissionsMixin:
                 msg = json.loads(bytes(buf[:nl]).decode("utf-8"))
                 del buf[: nl + 1]
                 rpc = msg.get("rpc")
+                if rpc == "step_limit":
+                    raise TimeoutError("Vaardigheid overschreed het maximale aantal stappen")
                 if rpc == "result":
                     if not isinstance(msg.get("data"), dict):
                         raise ValueError("Resultaat moet een JSON-object zijn")
@@ -177,6 +145,7 @@ class AtelierMissionsMixin:
         finally:
             if proc.poll() is None:
                 proc.kill()
+            proc.wait(timeout=1.0)
             for s in (proc.stdin, proc.stdout, proc.stderr):
                 if s:
                     s.close()

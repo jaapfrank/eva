@@ -21,7 +21,7 @@ from eva.operations.runtime_repair_target import repair_services
 
 
 _RUNNER = r'''
-import contextlib,hashlib,io,json,marshal,pathlib,sys
+import contextlib,hashlib,importlib,io,json,marshal,pathlib,sys,types
 cfg=json.loads(pathlib.Path('/repair/binding.json').read_text())
 root=pathlib.Path('/opt/eva/src/eva')
 expected_code={};executed={}
@@ -45,9 +45,14 @@ result={'contract':'EvaRuntimeRepairCaseResult/v1','target_id':cfg['target_id'],
         'outcome':None,'executed_sources':{}}
 with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
     try:
-        namespace={'__name__':'eva_independent_repair_driver','__file__':'/repair/driver.py'}
-        exec(compile(pathlib.Path('/repair/driver.py').read_bytes(),'/repair/driver.py','exec',dont_inherit=True),namespace)
-        value=namespace['run']()
+        call=cfg['call']
+        module=importlib.import_module(call['module'])
+        function=vars(module)[call['function']]
+        path=call['module'].removeprefix('eva.').replace('.', '/')+'.py'
+        if (path not in executed or not isinstance(function,types.FunctionType)
+                or function.__code__.co_filename != str(root/path)):
+            raise ValueError('repair call must name a function defined in the verified source')
+        value=function(*call['args'],**call['kwargs'])
         # The expected value and oracle are never mounted in this container.
         encoded=json.dumps(value,allow_nan=False,separators=(',',':'))
         assert len(encoded.encode())<=16384
@@ -118,6 +123,37 @@ def validate_repair_candidate(target, value):
     return json.loads(canonical_json_bytes(value))
 
 
+def _repair_call(source, sources):
+    """Parse the v1 two-statement driver into data. No driver is mounted or imported."""
+    try:
+        body = ast.parse(source, filename="independent-repair-driver.py").body
+    except (SyntaxError, RecursionError) as exc:
+        raise ValueError("invalid repair driver syntax") from exc
+    match body:
+        case [
+            ast.ImportFrom(module=str(module), level=0, names=[ast.alias(name=name, asname=None)]),
+            ast.FunctionDef(name="run", decorator_list=[], returns=None, type_params=[],
+                args=ast.arguments(posonlyargs=[], args=[], vararg=None, kwonlyargs=[], kwarg=None),
+                body=[ast.Return(value=ast.Call(func=ast.Name(id=callee), args=args, keywords=keywords))]),
+        ] if name == callee and module.startswith("eva."):
+            path = module.removeprefix("eva.").replace(".", "/") + ".py"
+        case _:
+            raise ValueError("repair driver must return one imported product function call")
+    from eva.application.self_repair import repairable_source
+    if not repairable_source(path) or path not in sources:
+        raise ValueError("repair driver module outside bound sources")
+    if any(kw.arg is None for kw in keywords) or len({kw.arg for kw in keywords}) != len(keywords):
+        raise ValueError("repair driver requires distinct named arguments")
+    try:
+        call = {"module": module, "function": name,
+                "args": [ast.literal_eval(arg) for arg in args],
+                "kwargs": {kw.arg: ast.literal_eval(kw.value) for kw in keywords}}
+        canonical_json_bytes(call)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ValueError("repair driver arguments must be JSON literals") from exc
+    return call
+
+
 def validate_repair_oracle(target, value):
     """Independent expected outcomes remain host-side, outside candidate execution."""
     import re
@@ -135,7 +171,7 @@ def validate_repair_oracle(target, value):
                 or not 1 <= len(case['driver_source'].encode()) <= 8192):
             raise ValueError('bounded independent repair case required')
         seen.add(case['id'])
-        ast.parse(case['driver_source'], filename='independent-repair-driver.py')
+        _repair_call(case['driver_source'], target['sources'])
         expected = case['expected']
         if not isinstance(expected, dict) or expected.get('kind') not in {'value', 'error'}:
             raise ValueError('independent expected outcome differs')
@@ -253,15 +289,13 @@ class RuntimeRepairEvaluator:
                             if leg == 'candidate':
                                 sources.update({e['path']:e['candidate_sha256'] for e in candidate['files']})
                             binding = {'target_id':identity, 'sources':sources,
+                                'call':_repair_call(case['driver_source'], sources),
                                 'criteria_sha256':target['criteria']['sha256'], 'case_id':case['id']}
                             file_id = canonical_sha256(list(key))
                             bindfile = directory/('binding-'+file_id+'.json')
                             bindfile.write_bytes(canonical_json_bytes(binding));bindfile.chmod(0o444)
-                            driver = directory/('driver-'+file_id+'.py')
-                            driver.write_text(case['driver_source']);driver.chmod(0o444)
                             # There is no oracle or expected value in these mounts.
-                            mounts = [(driver,'/repair/driver.py'),(runner,'/repair/runner.py'),
-                                      (bindfile,'/repair/binding.json')]
+                            mounts = [(runner,'/repair/runner.py'), (bindfile,'/repair/binding.json')]
                             if leg == 'candidate':
                                 mounts.extend((p,'/opt/eva/src/eva/'+relative) for relative,p in proposed.items())
                             result = executor._container(runtime['image'],

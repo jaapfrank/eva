@@ -449,3 +449,9 @@ async def test_ephemeral_call_ids_and_active_turn_suppression_prevent_livekit_co
             if chunk.delta and chunk.delta.tool_calls:
                 overlap_calls.extend(chunk.delta.tool_calls)
     assert overlap_calls == []
+
+
+def test_turn_metadata_survives_livekit_binding():
+    assert EvaAgent(BridgeState(Backend())).eva_turn.annotations == {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True,
+    }
