@@ -141,6 +141,28 @@ def test_sql_bad_reply_replacement_is_atomic_and_cannot_remove_other_fields(post
     assert _payloads(f) == events
 
 
+def test_household_exchange_cannot_block_or_enter_private_compaction(postgres_engine, tmp_path):
+    from eva.adapters.postgres.memory_chronology_cleanup import classify_memory_remnants
+
+    outbox, installation = _case(postgres_engine, tmp_path)
+    doc = _dream(installation, "group")
+    conv = "household:synthetic"
+    group = complete_dream_exchange(postgres_engine, replace(doc, conversation_id=conv,
+        document_id=f"{conv}:exchange:{doc.source_ref}"))
+    before = _payloads(group)
+    private = complete_dream_exchange(postgres_engine, _dream(installation, "ordinary"),
+                                      now=NOW + timedelta(seconds=1))
+    now = NOW + timedelta(days=2)
+    report = classify_memory_remnants(postgres_engine, tenant_id=doc.tenant_id,
+                                       installation_id=installation, now=now)
+    assert report.raw_source_categories["outside_private_day_scope"] == 1
+    assert report.raw_source_categories["eligible_for_day_compaction"] == 1
+    changed = outbox.compact_day_sources(now=now, limit=1)
+    assert [r["document_id"] for r in changed] == [private.document.document_id]
+    assert outbox.compact_day_sources(now=now, limit=1) == ()
+    assert _payloads(group) == before
+
+
 def test_legacy_and_already_compacted_cohorts_do_not_starve_later_day(postgres_engine,tmp_path):
     _,installation=_case(postgres_engine,tmp_path)
     legacy=complete_dream_exchange(postgres_engine,_dream(installation,"legacy"),bind=False)
@@ -167,7 +189,8 @@ def test_journal_memory_queue_binding_cannot_point_to_another_source(postgres_en
     assert _payloads(f) == before
 
 
-def test_erased_member_keeps_cohort_raw_rest_without_starving_next_cohort(postgres_engine,tmp_path):
+@pytest.mark.parametrize("blocked", ["erased", "recent_household"])
+def test_blocked_member_keeps_cohort_raw_without_starving_next_cohort(postgres_engine, tmp_path, blocked):
     _,installation=_case(postgres_engine,tmp_path)
     # Build one actual two-source cohort, each with a completed journal.
     one=complete_dream_exchange(postgres_engine,_dream(installation,"one"),bind=False,finish=False)
@@ -177,9 +200,13 @@ def test_erased_member_keeps_cohort_raw_rest_without_starving_next_cohort(postgr
     one.outbox.finish_dream_batch(one.batch,now=NOW)
     outbox=one.outbox
     docs=(_dream(installation,"mixed-a"),_dream(installation,"mixed-b"))
+    if blocked == "recent_household":
+        conv = "household:synthetic"
+        docs = (replace(docs[0], conversation_id=conv, occurred_at="2026-08-29T10:00:00Z",
+                        document_id=f"{conv}:exchange:{docs[0].source_ref}"), docs[1])
     receipts=[]; jobs=[]
     for doc in docs:
-        turn=replace(one.turn,conversation_id=doc.conversation_id,message_id=doc.source_ref)
+        turn=replace(one.turn,conversation_id=doc.conversation_id,message_id=doc.source_ref,occurred_at=doc.occurred_at)
         outbox_journal=PostgresConversationJournal(postgres_engine,outbox._scope_value)
         outbox_journal.admit(turn)
         outbox_journal.commit_reply(turn,replace(one.reply,conversation_id=turn.conversation_id,message_id=turn.message_id))
@@ -192,9 +219,10 @@ def test_erased_member_keeps_cohort_raw_rest_without_starving_next_cohort(postgr
     outbox.bind_dream_receipts(batch,tuple(receipts),now=NOW)
     for job,receipt in zip(jobs,receipts): outbox.succeed(outbox.begin(job,now=NOW),receipt,now=NOW)
     outbox.finish_dream_batch(batch,now=NOW)
-    outbox.erase_content(principal_sha256=hashlib.sha256(docs[0].principal_id.encode()).hexdigest(),
-        document_id=docs[0].document_id,operation_sha256="d"*64,erased_at=NOW)
-    # Drain the earlier independent cohort, then prove the mixed erased cohort consumes no slot.
+    if blocked == "erased":
+        outbox.erase_content(principal_sha256=hashlib.sha256(docs[0].principal_id.encode()).hexdigest(),
+            document_id=docs[0].document_id,operation_sha256="d"*64,erased_at=NOW)
+    # Drain the earlier independent cohort, then prove the mixed blocked cohort consumes no slot.
     assert len(outbox.compact_day_sources(now=NOW+timedelta(days=1, seconds=1),limit=1)) == 1
     later=complete_dream_exchange(postgres_engine,_dream(installation,"later-after-forget"))
     changed=outbox.compact_day_sources(now=NOW+timedelta(days=1, seconds=1),limit=1)
@@ -202,6 +230,10 @@ def test_erased_member_keeps_cohort_raw_rest_without_starving_next_cohort(postgr
     raw=outbox._timeline.events(outbox._thread_id(docs[1].document_id))[0].payload["data"]
     assert raw["content"] == docs[1].content
     assert "content_compaction" not in raw
+    if blocked == "recent_household":
+        changed = outbox.compact_day_sources(now=NOW + timedelta(days=2))
+        assert [r["document_id"] for r in changed] == [docs[1].document_id]
+        assert "content" in outbox._timeline.events(outbox._thread_id(docs[0].document_id))[0].payload["data"]
 
 
 @pytest.mark.parametrize("selected", [0, 1])
