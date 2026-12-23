@@ -67,7 +67,7 @@ function fixture(answer='Gelukt.',hold=false,opts={}) {
       if(path.endsWith('/prepare')){
         const msg=JSON.parse(opts.body);
         fragments.push(msg.transcript);
-        return {ok:true,json:async()=>({turn_id:msg.turn_id,text:preview(msg.transcript,msg.handoff)})};
+        return {ok:true,json:async()=>({turn_id:msg.turn_id,text:preview(msg.transcript,msg.handoff),preview_complete:preview.complete})};
       }
       const req=JSON.parse(opts.body);
       if (req.speech_for) {
@@ -1060,4 +1060,51 @@ test('timed words across a 400 ms slot stop the duplicate handoff even if the an
     assert.equal(f.track.enabled,false);
     assert.equal(f.jobs.length,0);
   }
+});
+
+for (const early of [false,true]) test('split screen request mutes a competing answer, ID first='+early,async t=>{
+  const hints=[];
+  const f=fixture('Hier is het.',false,{direct:true,native:true,offload:true,early:true,
+    preview:(words,flag)=>{hints.push([words,flag]);return null;}});
+  t.after(()=>f.pc.evaCloseCore());
+  const turn={role:'user',id:'u',transcript:'Laat de planning'};
+  f.send({type:'turn.created',turn});
+  const answer={type:'turn.created',turn:{role:'assistant',id:'early'}};
+  if (early) f.send(answer);
+  f.send({type:'turn.delta',turn_id:'u',delta:' op het scherm zien'});
+  await tick();
+  f.send({type:'turn.delta',turn_id:'u',delta:' voor komende week'});
+  if (!early) f.send(answer);
+  await tick();
+  assert.equal(f.track.enabled,false);
+  assert.deepEqual(hints,[['Laat de planning op het scherm zien',true]]);
+  assert.equal(f.jobs.length,0);
+  f.send({type:'turn.done',turn:{...turn,transcript:'Laat de planning op het scherm zien voor morgen'}});
+  await tick();
+  assert.equal(f.jobs.length,1);
+  assert.equal(f.jobs[0].show_on_wall,true);
+  assert.equal(f.jobs[0].transcript,'Laat de planning op het scherm zien voor morgen');
+});
+
+test('a bounded preview suppresses redundant hints but never supersedes a correction',async t=>{
+  const timers=[];
+  const schedule=(fn,ms)=>{const key=setTimeout(()=>{},60000);timers.push({fn,ms,key});return key;};
+  const preview=Object.assign(()=>null,{complete:true});
+  const f=fixture('Geregeld.',false,{direct:true,native:true,offload:true,early:true,preview,schedule});
+  t.after(()=>{f.pc.evaCloseCore();for(const t of timers) clearTimeout(t.key);});
+  f.send({type:'turn.created',turn:{id:'u',role:'user',transcript:'Waar'}});
+  for (const delta of [' kan',' ik',' dat',' vinden',' ']) f.send({type:'turn.delta',turn_id:'u',delta});
+  const group=timers.filter(x=>x.ms===400);
+  assert.equal(group.length,1);
+  assert.ok(!group[0].key._destroyed);
+  group[0].fn();
+  await tick();
+  f.send({type:'turn.delta',turn_id:'u',delta:'in mijn agenda?'});
+  f.send({type:'delegation.created',item:{type:'delegation',target:'client',handoff_id:'h',user_bidi_turn_id:'u'}});
+  await tick();
+  assert.deepEqual(f.fragments,['Waar kan ik dat vinden ']);
+  assert.equal(f.jobs.length,0);
+  f.send({type:'turn.done',turn:{role:'user',id:'u',transcript:'Waar kan ik dat vinden in mijn mail?'}});
+  await tick();
+  assert.deepEqual(f.jobs.map(x=>x.transcript),['Waar kan ik dat vinden in mijn mail?']);
 });

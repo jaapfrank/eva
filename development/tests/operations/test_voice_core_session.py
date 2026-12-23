@@ -170,6 +170,9 @@ def test_wall_previews_only_open_a_reader_for_a_handoff_or_public_computation(ca
     assert prepare.call_count == 1 and prepare.call_args.kwargs["preview"] is None
     assert prepare_voice_turn(service, dict(fragment, transcript="Hoeveel is 18 plus 6?"))["text"] is None
     assert prepare.call_count == 2 and prepare.call_args.kwargs["preview"] == "Dat is 24."
+    hint = prepare_voice_turn(service, dict(fragment, transcript="Blijft het morgen droog?"))
+    assert hint["text"] is None and hint["preview_complete"] is True
+    assert prepare.call_count == 3 and prepare.call_args.kwargs["preview"] is None
     assert not turns.seen
     handler.assert_not_called()
 

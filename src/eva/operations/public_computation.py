@@ -23,24 +23,28 @@ def _spoken(n: int) -> str:
 
 
 def compute_public(text: str, *, zone: str | None = None) -> str | None:
-    """No conversation, speaker, network, model, tools or write access."""
+    return preview_public(text, zone=zone)[0]
+
+
+def preview_public(text: str, *, zone: str | None = None) -> tuple[str | None, bool]:
+    """Local answer and recognition flag. Live facts have no provisional answer."""
     if not text or len(text) > 240 or "\n" in text:
-        return None
+        return None, False
     if number := spoken_numbers(text):
-        return number
+        return number, True
     if len(text.split()) < 2:
-        return None
+        return None, False
     try:
         now = datetime.now(ZoneInfo(zone or os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC")))
     except (ValueError, KeyError, OSError):
-        return None
+        return None, False
     req = parse_fact(text, now.date())
     if not req:
-        return None
+        return None, False
     if req.kind == "clock":
         minutes = " " + _spoken(now.minute) if now.minute else ""
-        return f"Het is {_spoken(now.hour)} uur{minutes}."
+        return f"Het is {_spoken(now.hour)} uur{minutes}.", True
     if req.kind == "date":
         from eva.operations.spoken_facts import _calendar
-        return _calendar(req, now.date())
-    return None
+        return _calendar(req, now.date()), True
+    return None, True

@@ -170,17 +170,20 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
 
 def prepare_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Tentative words can only request a transient public calculation."""
-    from eva.operations.public_computation import compute_public
+    from eva.operations.public_computation import preview_public
 
     call, turns, turn_id, words = _validated_input(service, payload)
     turns.preview(turn_id)
-    text = compute_public(words, zone=turns.zone)
+    text, recognized = preview_public(words, zone=turns.zone)
     if turns.server_audio and payload.get("stream_audio") is True:
         from eva.operations.display_stream import prepare
         # Ordinary Realtime dialogue needs no renderer. A handoff is a
         # transport hint only, never permission to speak or run an action.
-        if text or payload.get("handoff") is True:
+        if recognized or payload.get("handoff") is True:
             prepare(service, call, turns, turn_id, speculative=True, preview=text)
+            # No more fragments are needed. A different final answer still
+            # replaces any prediction during the independently checked turn.
+            return {"turn_id": turn_id, "text": None, "preview_complete": True}
         text = None  # The display must never start a second reader.
     return {"turn_id": turn_id, "text": text}
 

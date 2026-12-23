@@ -2625,12 +2625,25 @@
       if (d.id!==id || d.audio || d.count>=12 || d.words.length>240) return;
       d.begin=null;
       d.words+=delta.slice(0,241);
-      if (d.pending) return;
-      clearTimeout(d.batch);
-      // Combine bursts of partial words. Never delay a handoff or a final turn.
+      // Only a hint. The final transcript independently selects the display.
+      if (earlyWall && question?.id===id) {
+        const visual=wantsDocument(d.words);
+        if (visual && !question.visual) speak(false);
+        question.visual=visual;
+      }
+      if (d.pending || d.previewComplete) return;
       if (earlyWall && acknowledged!==id && !question?.visual) {
-        d.batch=setTimeout(()=>{if (!question?.output) preview(d);},400);
-      } else preview(d);
+        // Start a bounded batch after the opening words. A short
+        // command still flushes immediately on handoff.
+        if (!d.batch && /\S\s+\S+\s+\S/u.test(d.words)) d.batch=setTimeout(()=>{
+          d.batch=null;
+          if (!question?.output) preview(d);
+        },400);
+      } else {
+        clearTimeout(d.batch);
+        d.batch=null;
+        preview(d);
+      }
     }
     async function prepareMuted(d,text,current) {
       if (!current() || d.audio) return;
@@ -2688,6 +2701,7 @@
         });
         if (!res.ok || !current()) return;
         const result=await res.json();
+        if (result.turn_id===d.id && (handoff || result.preview_complete===true)) d.previewComplete=true;
         const prior=d.last;
         d.last=null;
         if (!current() || result.turn_id!==d.id || typeof result.text!=='string') return;
