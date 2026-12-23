@@ -167,6 +167,8 @@ class PostgresSensoryEventStore:
         self._family_reader = private_family_reader
         self._private_exchange_reader = private_exchange_reader
         self.private_followups_only = private_followups_only
+        self.private_check_outcome: str | None = None
+        self._draft_unavailable = False
         self._household_binding = household_binding
         if household_binding is not None:
             from eva.application.household_initiative import HouseholdInitiativeBinding
@@ -369,6 +371,7 @@ class PostgresSensoryEventStore:
 
     def _draft_source(self, now, *, live=False):
         """Require a grant, a fresh completed owner job or an approved dated family change."""
+        self._draft_unavailable = False
         if (not self.private_followups_only or self._initiative_authorizer is None
                 or self._private_capability_context_reader is None
                 or self._private_work_context_reader is None):
@@ -380,8 +383,10 @@ class PostgresSensoryEventStore:
         try:
             work = _ordinary_work_snapshot(self._private_work_context_reader(now=now), now)
         except Exception:
+            self._draft_unavailable = True
             return None  # The private job source is unavailable. Do not schedule from a guess.
         if not work.get("available"):
+            self._draft_unavailable = True
             return None
         latest = max((job for job in work["jobs"] if job.get("result_available") is True
                       and job.get("stop_requested") is False and job.get("recent_outcome") is True
@@ -423,7 +428,7 @@ class PostgresSensoryEventStore:
                     "source_mandate_sha256") == source["mandate_sha256"])
 
     def schedule_context_review(self, *, now: datetime, source_outcomes: tuple[dict, ...] = (),
-                                exchanges_only: bool = False) -> str:
+                                exchanges_only: bool = False, explain_idle: bool = False) -> str:
         """Serialize fresh occasions and scheduled attention for this audience."""
         if not self._context_reviews_only:
             raise ValueError("context review scheduler requires its private source")
@@ -619,8 +624,12 @@ class PostgresSensoryEventStore:
                                 ("private_family_moment", "recent_private_exchange")):
                             return "idle"
                         draft_source = self._draft_source(now)
+                        unavailable = (self._draft_unavailable
+                            or (today is not None and getattr(reader, "unavailable", False) is True)
+                            or (contact and getattr(self._family_reader, "unavailable", False) is True))
+                        empty = "source_unavailable" if unavailable else "no_source"
                         if draft_source is None:
-                            return "idle"
+                            return empty if explain_idle else "idle"
                         # A source disappearing or an older result surfacing is not new work.
                         previous = connection.scalar(sa.select(sa.func.max(e.occurred_at)).where(
                             e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
@@ -630,12 +639,12 @@ class PostgresSensoryEventStore:
                         completed_at = draft_source.get("changed_at") or draft_source.get("completed_at")
                         if previous is not None and (not completed_at
                                 or datetime.fromisoformat(completed_at) <= previous):
-                            return "idle"
+                            return empty if explain_idle else "idle"
                         exchange_id = str(int(canonical_sha256({"private_draft": draft_source}), 16))
                         if connection.scalar(sa.select(c.thread_id).where(
                                 c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
                                 c.thread_id == self._decision_prefix + exchange_id)) is not None:
-                            return "idle"
+                            return empty if explain_idle else "idle"
                     else:
                         family = True
             if exchanges_only and exchange_source is None and draft_source is None and not attention_due:
@@ -2018,6 +2027,7 @@ class PostgresSensoryEventStore:
             private_contact = {"owner_principal_id": self._initiative_principal_id,
                 "mandate_sha256": digest,
                 "source_sha256": self._private_expression_source_sha256(original)}
+        requested = decision.disposition
         if (self._context_reviews_only and self._household_binding is None
                 and decision.disposition == "respond" and private_contact is None):
             decision = FreeWillDecision("silence", decision.reason, 0, decision.provider,
@@ -2135,6 +2145,17 @@ class PostgresSensoryEventStore:
         )
         if self._household_binding is not None:
             transition["data"]["household_binding"] = self._household_binding.to_payload()
+        # Only the single private consumer reads this after successful completion.
+        # Its worker returns the original model disposition, before policy checks.
+        if self.private_followups_only:
+            if decision.provider == "eva:private-result-unavailable":
+                self.private_check_outcome = "cancelled"
+            elif decision.initiative is not None or decision.disposition == "respond":
+                self.private_check_outcome = "decision"
+            elif requested != decision.disposition:
+                self.private_check_outcome = "blocked"
+            else:
+                self.private_check_outcome = "silence"
         original = self._event_from_thread(claim.thread_id)
         if (original.event_type != "historical_observation_batch" and decision.initiative is None
                 and "next_attention" not in attention and decision.feedback_application is None

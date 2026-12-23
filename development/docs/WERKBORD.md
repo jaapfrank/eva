@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #343 zes afgeschermde situaties doorlopen met eerder gesprek, bordtaak, uitstel en afwijzing. Nut en zelfstandige keuze in de praktijk blijven open. Hierna #344 laten zien wanneer de privéroute controleerde, niets vond, wachtte of vastliep.
+Volgende stap: 23 december · #344 onderscheidt een aangevraagde controle, wachten, blokkade, geen geldige aanleiding, stilte, bronverlies en storing. Hierna #209 dezelfde bronvraag in gesprek en als uitdrukkelijk aangevraagd achtergrondwerk vergelijken met de werkregistratie.
 
 ## Voortgang
 

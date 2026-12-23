@@ -239,6 +239,25 @@ if (server) {
   await lane.getByText('Bewust geen actie', {exact:true}).waitFor();
   assert.doesNotMatch(await page.innerText('body'), /Geen passende actie|Geheugenvoorbereiding niet afgerond/);
   const refresh = () => page.getByRole('button',{name:'Vernieuwen',exact:true}).click();
+  const check = page.getByRole('article', {name:'Controle van privémomenten'});
+  await check.getByText(/Geen meting beschikbaar/).waitFor();
+  history.private_check = {state:'queued', at:null};
+  await refresh();
+  await check.getByText(/Controle aangevraagd/).waitFor();
+  assert.equal(await check.locator('time').count(), 0);
+  for (const [state, label] of [
+    ['checking', /Controle bezig/], ['no_source', /Geen nieuwe geldige aanleiding/],
+    ['waiting', /wacht op een volgende stap/], ['blocked', /Controle overgeslagen/],
+    ['failed', /controle is mislukt/], ['silence', /stil te blijven/], ['stale', /meting is verouderd/],
+    ['constructor', /Geen meting beschikbaar/],
+  ]) {
+    history.private_check = {state, at};
+    await refresh();
+    await check.getByText(label).waitFor();
+    assert.equal(await check.locator('time').count(), state === 'constructor' ? 0 : 1);
+    await lane.getByText('Bewust geen actie', {exact:true}).waitFor();
+  }
+  delete history.private_check;
   const original = history.review_lanes;
   const rejected = {...privateReview, phase:'will_decision_rejected', state:'rejected', reason:'PrivateReasonMarker'};
   history.latest_review = rejected;

@@ -270,6 +270,8 @@ class PostgresOwnerInitiatives:
             proposal = data.get("initiative")
             if data.get("provider") == "eva:background-budget":
                 state, blocker = "waiting", "background_budget"
+            elif data.get("provider") == "eva:private-result-unavailable":
+                state = "not_admitted"
             elif isinstance(proposal, dict) and proposal.get("status") == "adopted":
                 intent_id = self._intent_id(proposal.get("intent_id"))
                 state = "adopted"

@@ -49,10 +49,37 @@ function ReviewLane({ title, lane }) {
       : <p>De status van deze route is onbekend.</p>}
   </article>;
 }
+const checkLabels = {
+  checking: 'Controle bezig bij het ophalen van dit overzicht.',
+  no_source: 'Geen nieuwe geldige aanleiding gevonden in de beschikbare gegevens.',
+  blocked: 'Controle overgeslagen. De voorwaarden waren niet vervuld.',
+  waiting: 'Geen nieuwe beslissing. De route wacht op een volgende stap.',
+  silence: 'Eva koos ervoor stil te blijven.',
+  decision: 'Een actie is beoordeeld. Uitvoering en aflevering zijn daarmee nog niet bevestigd.',
+  cancelled: 'De beoordeling is vervallen.',
+  failed: 'De controle is mislukt of een bron was niet beschikbaar.',
+  stale: 'De laatste meting is verouderd. De huidige activiteit is onbekend.',
+  unknown: 'De uitkomst van de controle is onbekend.',
+};
+
+function PrivateCheck({ check }) {
+  const valid = isDate(check?.at) && typeof check.state === 'string' && Object.hasOwn(checkLabels, check.state);
+  return <article aria-label="Controle van privémomenten">
+    <h4>Laatste controle van privémomenten</h4>
+    {valid ? <>
+      <p><strong>{checkLabels[check.state]}</strong></p>
+      <p>Gestart op <time dateTime={check.at}>{new Date(check.at).toLocaleString('nl-NL')}</time></p>
+    </> : check?.state === 'queued' && check.at === null
+      ? <p>Controle aangevraagd. Nog geen meting sinds de start van Eva.</p>
+      : <p>Geen meting beschikbaar sinds de start van Eva.</p>}
+  </article>;
+}
+
 function ReviewStatus({ page }) {
   const latestResult = page.cards.map(card => card.result_at).filter(isDate).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
   return <div aria-label="Laatste beoordelingen">
     <h3>Zelfstandige activiteit</h3>
+    <PrivateCheck check={page.private_check} />
     <ReviewLane title="Privéoriëntatie" lane={page.review_lanes === undefined ? { latest_review: page.latest_review } : page.review_lanes.private} />
     <ReviewLane title="Gedeeld huisinitiatief" lane={page.review_lanes?.household} />
     <p><strong>Laatst opgeslagen eigen resultaat:</strong> {latestResult

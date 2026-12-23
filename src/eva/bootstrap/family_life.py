@@ -429,11 +429,14 @@ class FamilyMoments:
     def __init__(self, owner, runtime, *, read=_read):
         self._owner, self._runtime, self._read = owner, runtime, read
         self._snapshot = None
+        self.unavailable = False
 
     def refresh(self, now):
         try:
             self._snapshot = (now, self._read(self._runtime(), self._owner, now))
+            self.unavailable = False
         except Exception as exc:
+            self.unavailable = True
             self._snapshot = None
             _LOG.warning("Family review unavailable: %s", type(exc).__name__)
 

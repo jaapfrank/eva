@@ -4,7 +4,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 
-def _public_review_status(page):
+def _public_review_status(page, runtime):
     """Keep operator evidence in the journal. Both dashboard endpoints expose only status."""
     def review(value):
         if value is None:
@@ -17,7 +17,9 @@ def _public_review_status(page):
                   "source_payload_sha256", "payload_sha256")
         return {**{key: value[key] for key in fields if key in value}, "reason": None, "blocker": blocker}
 
+    from eva.bootstrap.private_followup import private_followup_check
     result = dict(page)
+    result["private_check"] = private_followup_check(getattr(runtime, "_private_followup_store", None))
     if "latest_review" in page:
         result["latest_review"] = review(page["latest_review"])
     if "review_lanes" in page:
@@ -72,7 +74,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         require_private_view()
         if request.query_params:raise HTTPException(422,"initiative history scope is server-bound")
         from eva.bootstrap.dashboard_learning import initiative_history
-        try:result=_public_review_status(initiative_history(runtime))
+        try:result=_public_review_status(initiative_history(runtime), runtime)
         except Exception:raise HTTPException(503,"initiative history unavailable") from None
         require_private_view()
         return JSONResponse(result,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
@@ -83,7 +85,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         require_private_view()
         if request.query_params:
             raise HTTPException(422, "initiative scope is server-bound")
-        result = _public_review_status(invoke("dashboard_initiatives"))
+        result = _public_review_status(invoke("dashboard_initiatives"), runtime)
         require_private_view()
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 

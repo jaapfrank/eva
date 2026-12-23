@@ -215,8 +215,11 @@ def test_household_trial_routes_accept_only_typed_owner_choices_and_exact_notice
 
 
 def test_review_status_keeps_both_routes_without_private_explanations(monkeypatch):
-    from eva.bootstrap import dashboard_learning
+    from types import SimpleNamespace
+    from eva.bootstrap import dashboard_learning, private_followup
 
+    at = private_followup._clock()
+    store = SimpleNamespace(_last_private_check=("no_source", at))
     rejected = {"state": "rejected", "phase": "will_decision_rejected", "reason": "PrivateMarker",
                 "blocker": None, "updated_at": "2026-12-23T12:00:00Z", "intent_id": None}
     attention = {**rejected, "state": "attention", "blocker": "PrivateMarker", "notes": "PrivateMarker"}
@@ -227,6 +230,8 @@ def test_review_status_keeps_both_routes_without_private_explanations(monkeypatc
     }}
 
     class Runtime:
+        _private_followup_store = store
+
         def dashboard_initiatives(self):
             return page
 
@@ -241,6 +246,11 @@ def test_review_status_keeps_both_routes_without_private_explanations(monkeypatc
         assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
         assert "PrivateMarker" not in response.text
         result = response.json()
+        assert result["private_check"] == {"state": "no_source", "at": at.isoformat()}
+        store._last_private_check = ("PrivateMarker", at)
+        invalid = client.get(url, headers={"authorization": "Bearer " + "t"*32})
+        assert invalid.json()["private_check"] is None and "PrivateMarker" not in invalid.text
+        store._last_private_check = ("no_source", at)
         assert result["latest_review"] == {**rejected, "reason": None}
         assert result["review_lanes"]["private"]["latest_review"] == result["latest_review"]
         shared = result["review_lanes"]["household"]

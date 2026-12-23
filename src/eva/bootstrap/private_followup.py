@@ -34,6 +34,7 @@ class PrivateExchangeSource:
 
     def __init__(self, runtime):
         self._runtime = runtime
+        self.unavailable = False
 
     @staticmethod
     def local_date(now):
@@ -46,12 +47,14 @@ class PrivateExchangeSource:
         return None
 
     def current(self, now):
+        self.unavailable = False
         today = self.local_date(now)
         if today is None:
             return None
         runtime = self._runtime()
         view = private_initiative_day_context(runtime, now=now)
-        if view.get("available") is not True or not view["sources"]:
+        self.unavailable = view.get("available") is not True
+        if self.unavailable or not view["sources"]:
             return None
         # Always inspect the newest exchange. Never fall back to an older
         # conversation while another one is active or still settling.
@@ -106,12 +109,38 @@ def private_window_open(now: datetime) -> bool:
         return False
 
 
+def private_followup_check(store, *, now=None):
+    """Last heartbeat consumed in this process, independent of durable reviews."""
+    check = getattr(store, "_last_private_check", None)
+    if check is None:
+        tick = getattr(store, "_private_check_tick", None)
+        if tick is not None and tick.is_set() is True:
+            return {"state": "queued", "at": None}
+    if not isinstance(check, tuple) or len(check) != 2:
+        return None
+    state, at = check
+    if (state not in ("checking", "blocked", "no_source", "waiting", "silence", "decision",
+                      "cancelled", "failed", "unknown")
+            or not isinstance(at, datetime) or at.tzinfo is None):
+        return None
+    elapsed = (now or _clock()) - at
+    if elapsed < timedelta(0):
+        return None
+    # An idle cycle is normally five minutes, even with one house hook per minute.
+    timeout = getattr(store, "_private_check_timeout", timedelta(minutes=5))
+    return {"state": "stale" if elapsed >= timeout else state, "at": at.isoformat()}
+
+
 def build_private_followup(*, tick, runtime, store, settings, model, memory, identity, budget,
                            clock=_clock):
     """No new timer. The heartbeat wakes a single consumer on the idle path."""
     if (store is None or budget is None or not settings.background_work_enabled
             or not settings.background_principal_id or not store.private_followups_only):
         return lambda: "idle"
+
+    store._private_check_tick = tick
+    idle_seconds = getattr(settings, "cold_path_idle_seconds", 300)
+    store._private_check_timeout = timedelta(seconds=max(300, 2 * idle_seconds + 60))
 
     def ready():
         return not runtime()._cold_path.foreground_active and private_window_open(clock())
@@ -141,36 +170,57 @@ def build_private_followup(*, tick, runtime, store, settings, model, memory, ide
     last_decision = None
 
     def consider():
-        nonlocal last_decision
         if not tick.is_set():
             return "idle"
         tick.clear()
         now = clock()
+        store._last_private_check = ("checking", now)
+        try:
+            result, state = evaluate(now)
+        except Exception:
+            store._last_private_check = ("failed", now)
+            raise
+        store._last_private_check = (state, now)
+        return result
+
+    def evaluate(now):
+        nonlocal last_decision
         interval = float(os.environ.get("EVA_WILL_MIN_INTERVAL_SECONDS", "2700"))
         if (not math.isfinite(interval) or interval < 0
                 or not ready() or model.autonomous_admission_blocker() is not None
                 or model.credential_status().ready is not True):
-            return "idle"
+            return "idle", "blocked"
         # Verify the current owner, revision and revocation before reading even
         # retained work. Rechecked by the scheduler, worker and delivery guard.
         try:
             authority().policy()
         except InitiativeMandateDenied:
-            return "idle"
+            return "idle", "blocked"
         store.refresh_private_family(now)
         if not ready():
-            return "idle"
+            return "idle", "blocked"
         # A previous thought must not throttle an unrelated personal exchange.
         # Keep the host interval for other autonomous sources.
         personal_only = last_decision is not None and (now - last_decision).total_seconds() < interval
-        result = store.schedule_context_review(now=now, source_outcomes=outcomes(now),
-                                               exchanges_only=personal_only)
-        if result == "mandate_unavailable" or not ready():
-            return "idle"
+        scheduled = store.schedule_context_review(
+            now=now, source_outcomes=outcomes(now), exchanges_only=personal_only, explain_idle=True)
+        if scheduled == "mandate_unavailable" or not ready():
+            return "idle", "blocked"
         # 'idle' can mean a previously deferred claim still owns this source.
+        store.private_check_outcome = None
         result = worker.run_once(now=clock())
         if result not in {"idle", "deferred", "cancelled", "waiting_for_model_access"}:
             last_decision = clock()
-        return result
+        if result in ("respond", "silence"):
+            return result, store.private_check_outcome or "unknown"
+        if result == "idle":
+            if scheduled == "source_unavailable":
+                return result, "failed"
+            return result, "no_source" if scheduled == "no_source" else "waiting"
+        if result in ("deferred", "waiting_for_model_access", "waiting_for_admission", "waiting_for_budget"):
+            return result, "waiting"
+        if result in ("failed", "cancelled"):
+            return result, result
+        return result, "unknown"
 
     return consider
