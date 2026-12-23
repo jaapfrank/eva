@@ -40,7 +40,7 @@ class _Memory:
                     source_event_ids=[fact.source_ref],
                     trust="model_inference_unconfirmed",
                     ranking_reason="hindsight_temporal_semantic_match",
-                ).model_dump(mode="json")
+                )
             ],
             excluded_reasons={},
             projection_version="hindsight-0.9.1-v1",

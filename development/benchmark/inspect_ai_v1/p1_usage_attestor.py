@@ -12,6 +12,9 @@ from pathlib import Path
 
 FailureCategory = str
 
+# Preserve the pinned provider AST. Its __post_init__ rejects missing and invalid
+# counts at runtime, so the three nullable JSON reads below are intentional.
+
 
 class CodexProviderError(RuntimeError):
     """A provider failure whose message is safe to expose to product code."""
@@ -44,7 +47,7 @@ class _RawSseUsageAttestor:
         self._pending = bytearray()
         self._terminal: RawUsageAttestation | None = None
         self._completed = False
-        self.event_counts = dict.fromkeys(("sse_events", "text_deltas", "tool_argument_deltas", "reasoning_deltas", "completed_events"), 0)
+        self.event_counts = dict.fromkeys(("sse_events", "text_deltas", "tool_argument_deltas", "reasoning_deltas", "completed_events"), 0)  # type: dict[str, int]
 
     def feed(self, chunk: bytes) -> None:
         self._pending.extend(chunk)
@@ -118,9 +121,9 @@ class _RawSseUsageAttestor:
             raise CodexProviderError("protocol")
         try:
             self._terminal = RawUsageAttestation(
-                input_tokens=usage.get("input_tokens"),
-                output_tokens=usage.get("output_tokens"),
-                total_tokens=usage.get("total_tokens"),
+                input_tokens=usage.get("input_tokens"),  # pyright: ignore[reportArgumentType]
+                output_tokens=usage.get("output_tokens"),  # pyright: ignore[reportArgumentType]
+                total_tokens=usage.get("total_tokens"),  # pyright: ignore[reportArgumentType]
             )
         except (TypeError, ValueError) as error:
             raise CodexProviderError("protocol") from error

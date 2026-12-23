@@ -4,6 +4,7 @@ Authentication context is a fixture; upstream invocation is replaced by a counte
 This is not an HTTP/JWT authentication or document-effect test.
 """
 import hashlib
+from importlib import import_module
 from importlib.util import find_spec
 import asyncio
 import json
@@ -13,7 +14,6 @@ from unittest.mock import patch
 
 import sqlalchemy as sa
 from mcpgateway import bootstrap_db
-from mcpgateway.auth_context import get_rpc_filter_context
 from mcpgateway.db import EmailUser
 from mcpgateway.services.tool_service import ToolNotFoundError, ToolService
 from starlette.requests import Request
@@ -33,12 +33,13 @@ def pinned_gateway():
     versions = {pins['main_original_sha256']: 'original', pins['main_candidate_sha256']: 'guarded'}
     if source_hash not in versions:
         raise RuntimeError('Unrecognized gateway source')
-    from mcpgateway import main as gateway
+    gateway = import_module("mcpgateway.main")
     return versions[source_hash], gateway
 
 
 async def main():
     version, gateway = pinned_gateway()
+    get_rpc_filter_context = import_module("mcpgateway.auth_context").get_rpc_filter_context
     await bootstrap_db.main()
     engine = sa.create_engine('sqlite:////tmp/rpc-owner.db')
     owner = 'fixture-admin@example.invalid'

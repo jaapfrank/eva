@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from importlib import import_module
 from pathlib import Path
 import subprocess
 import sys
@@ -50,7 +51,7 @@ def test_usage_fixture_checks_digest_and_never_evaluates_source(tmp_path):
 def test_prepared_validator_must_match_fixed_fixture(monkeypatch):
     folder = ARCHIVE / "native-duplex-v1"
     monkeypatch.syspath_prepend(str(folder))
-    import verify_speaker_auth as speaker
+    speaker = import_module("verify_speaker_auth")
 
     patch = (folder / "speaker-auth.patch").read_text()
     function = patch.split("+def validate_eva_transport", 1)[1].split("\n+\n", 1)[0]
@@ -70,7 +71,7 @@ def test_prepared_validator_must_match_fixed_fixture(monkeypatch):
 
 def test_research_profile_refuses_unreviewed_module(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT / "development/tools/voice/profiling"))
-    import research_profile
+    research_profile = import_module("research_profile")
 
     monkeypatch.delenv("EVA_RESEARCH_PROBE_SHA256", raising=False)
     with pytest.raises(RuntimeError, match="EVA_RESEARCH_PROBE_SHA256"):

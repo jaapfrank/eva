@@ -103,6 +103,8 @@ def parse_behavior_probe(raw: bytes, *, allowed_command: str | None):
     def verify(observation, *, source_sha256, run):
         context = {"observation": observation, "source_sha256": source_sha256}
         if command is not None:
+            if output is None:
+                raise ValueError("missing behavior probe output name")
             text = run([command], **limits)
             if not isinstance(text, str):
                 raise TypeError("expected bounded stdout text")

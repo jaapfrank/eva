@@ -452,6 +452,7 @@ async def test_ephemeral_call_ids_and_active_turn_suppression_prevent_livekit_co
 
 
 def test_turn_metadata_survives_livekit_binding():
-    assert EvaAgent(BridgeState(Backend())).eva_turn.annotations == {
+    turn = EvaAgent(BridgeState(Backend())).eva_turn
+    assert getattr(turn, "annotations", None) == {
         "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True,
     }

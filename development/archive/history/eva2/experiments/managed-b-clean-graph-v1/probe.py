@@ -1120,11 +1120,13 @@ def _inspect_started_local_candidate_services(
 
 
 def _write_new_private_receipt(path: Path, value: object) -> None:
-    from tools.managed_b_candidate.private_receipt import PrivateReceiptError, write_new_private_json
+    from importlib import import_module
+
+    writer = import_module("tools.managed_b_candidate.private_receipt")
 
     try:
-        write_new_private_json(path, value, label="clean-graph probe receipt")
-    except PrivateReceiptError as error:
+        writer.write_new_private_json(path, value, label="clean-graph probe receipt")
+    except writer.PrivateReceiptError as error:
         raise ProbeError(str(error)) from error
 
 

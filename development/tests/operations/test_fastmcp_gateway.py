@@ -283,8 +283,10 @@ def test_historical_mcp_decorators_explicitly_classify_every_tool():
                         and decorator.func.attr == "tool"):
                     continue
                 value = next(kw.value for kw in decorator.keywords if kw.arg == "annotations")
-                hints = ({kw.arg: ast.literal_eval(kw.value) for kw in value.keywords}
-                         if isinstance(value, ast.Call) else ast.literal_eval(value))
+                if isinstance(value, ast.Call):
+                    assert ast.unparse(value.func) == "ToolAnnotations.model_validate"
+                    value, = value.args
+                hints = ast.literal_eval(value)
                 assert set(hints) == {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"}
                 assert all(type(v) is bool for v in hints.values())
                 found.add(node.name)

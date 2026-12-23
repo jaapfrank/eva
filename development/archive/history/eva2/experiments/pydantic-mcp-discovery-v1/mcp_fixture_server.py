@@ -17,7 +17,10 @@ server = FastMCP(
 
 
 @server.tool(
-    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    annotations=ToolAnnotations.model_validate({
+        "readOnlyHint": True, "destructiveHint": False,
+        "idempotentHint": True, "openWorldHint": False,
+    }),
     description="Return a provider-owned observation without changing provider state."
 )
 async def observe_external_capability(subject: str) -> dict[str, object]:

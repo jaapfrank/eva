@@ -1,5 +1,6 @@
 """Observe an isolated public research request without changing its payload."""
 import hashlib
+from importlib import import_module
 from importlib.util import find_spec
 import json
 import os
@@ -60,7 +61,7 @@ def profile():
         patch.object(httpx2.AsyncClient, "send", send),
         patch.object(httpx2.Response, "aiter_bytes", aiter_bytes),
     ):
-        import original_probe  # noqa: F401 - the fixture makes its request on import
+        import_module("original_probe")  # The pinned fixture runs on import.
 
 
 if __name__ == "__main__":

@@ -153,8 +153,8 @@ def task_runner(original):
                     social_result, social_usage = await social  # Do not orphan an admitted provider request.
                     item["socialText"], item["socialCall"] = social_result.output, social_usage
                 except Exception as error:
-                    if hasattr(error, "contact_result"):
-                        social_result, social_usage = error.contact_result
+                    if (contact := getattr(error, "contact_result", None)) is not None:
+                        social_result, social_usage = contact
                         item["socialText"], item["socialCall"] = social_result.output, social_usage
                     record.update(status="failed", socialError=type(error).__name__)
             record.update(seconds=original.time.monotonic() - started, finalState=deepcopy(service.state),
