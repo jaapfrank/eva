@@ -200,6 +200,7 @@ class ToolReview:
     gap: SkillGap | None = None
     reconsidered: bool = False
     source_retry: bool = False
+    rejected_checks: bool = False
     pending_calculation: tuple | None = None
     rejected_at: int = 0
     empty_lookup: bool = False
@@ -266,7 +267,7 @@ class ToolReview:
         if self.gap is None and (not self.enabled or not receipts or call.name not in (
                 "build_and_run_capability", "use_connector_tool")):
             return True
-        from eva.application.skill_evidence import skill_followup_allowed
+        from eva.application.skill_evidence import invalid_build_checks, skill_followup_allowed
         from eva.application.skill_sources import calculation_target
         target = calculation_target(call)
         if self.pending_calculation and target and self.pending_calculation != target:
@@ -278,12 +279,19 @@ class ToolReview:
                 and self.gap and self.gap.reason == "uncertain_effect"):
             from eva.application.skill_evidence import storage_inspection
             return storage_inspection(receipts, call)
+        if (not allowed and self.enabled and not self.block_retry and self.gap and self.gap.retry_safe
+                and self.gap.reason in ("fixture_input", "fixture_output", "fixture_both", "checks_required")
+                and not self.reconsidered and invalid_build_checks(call)):
+            self.rejected_checks = True
         if not allowed and target and (not self.gap or self.gap.reason == "public_schema_changed"):
             self.pending_calculation = target
             self.rejected_at = len(receipts)
         return allowed
 
     def retry_source(self):
+        if self.rejected_checks and not self.reconsidered:
+            self.reconsidered = True
+            return True
         if self.source_retry or not self.pending_calculation or (self.gap and not self.gap.retry_safe):
             return False
         self.source_retry = True
@@ -346,6 +354,10 @@ class ToolReview:
                                 "velden. Herhaal de uitvoering niet. Opslag bewijst geen uitkomst.",)
                     if self.storage_notice:
                         return (self.storage_notice + " Geef alleen deze stand van zaken.",)
+                if self.rejected_checks:
+                    self.rejected_checks = False
+                    return ("De nieuwe poging is lokaal tegengehouden vóór uitvoering. "
+                            "Herstel eerst de proefgegevens. " + recovery_guidance(self.gap.reason),)
                 return (recovery_guidance(self.gap.reason),)
         self.listing = bool(self.enabled and receipts and completed is receipts[-1]
                             and discovery_only(receipts))

@@ -119,7 +119,10 @@ def recovery_guidance(reason: str) -> str:
                 "Herstel de bestaande proeven. Gebruik ook in geneste objecten neutrale sleutels "
                 "zoals item of result (geen id, name of mail), kleine getallen en voor tekst abc of xyz. "
                 "Houd minstens twee verschillende invoeren met volledige juiste _expect. "
-                "Pas de berekening zo nodig aan zonder de echte invoer of de gevraagde uitkomst te wijzigen.")
+                "Herschrijf niet steeds de code. Laat de functie neutrale data teruggeven, "
+                "zet vrije tekst en de uiteindelijke labels pas in je antwoord. "
+                'Voorbeeldvorm voor verdubbelen: [{"x":2,"_expect":{"result":4}},'
+                '{"x":3,"_expect":{"result":6}}]. Maak eigen juiste voorbeelden voor deze opdracht.')
     elif reason == "checks_required":
         step = ("Vul _checks aan met twee verschillende fictieve invoeren met elk een volledige "
                 "onafhankelijk berekende _expect. Alleen veldnamen zijn onvoldoende.")

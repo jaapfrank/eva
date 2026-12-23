@@ -304,6 +304,29 @@ def test_bad_fixtures_get_specific_guidance_without_copying_values(bad_input, ba
     assert completed_tool_evidence([rejected, fixed])
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_new_code_cannot_repeat_rejected_fixtures_but_valid_repair_can_run(nested):
+    from eva.application.tool_followthrough import ToolReview
+
+    checks = [{"a": n, "_expect": {"name": "untrusted"}} for n in (1, 2)]
+    failed = {**FAILED, "status": "checks_required"}
+    rejected = invocation("first", create(_checks=checks), failed, nested=nested)
+    rewritten = invocation("new", {**create(_checks=checks), "python_code": CODE + "\n"}, failed, nested=nested)
+    fixed = invocation("fixed", create(), BUILT, nested=nested)
+    review = ToolReview(enabled=True)
+    assert review.instructions(rejected, [rejected])
+    for changed in (invocation("switch", create(_checks=checks), failed, nested=not nested),
+                    invocation("rename", {**create(_checks=checks), "capability_id": "renamed"}, failed, nested=nested)):
+        assert not skill_followup_allowed([rejected], changed.call)
+    assert not review.allows([rejected], rewritten.call)
+    assert review.retry_source()
+    assert "vóór uitvoering" in review.instructions(rejected, [rejected])[0]
+    assert not review.allows([rejected], rewritten.call)
+    assert not review.retry_source()
+    assert review.allows([rejected], fixed.call)
+    assert completed_tool_evidence([rejected, fixed])
+
+
 @pytest.mark.parametrize("checks", [[CHECKS[0]], [{"a": 9, "_expect_keys": ["answer"]}], "invalid"])
 def test_missing_or_invalid_checks_can_be_replaced_without_losing_a_prior_valid_suite(checks):
     rejected = invocation("invalid", create(_checks=checks), {**FAILED, "status": "checks_required"})

@@ -290,6 +290,12 @@ def _duplicate_attempt(receipts, request):
     return False
 
 
+def invalid_build_checks(call) -> bool:
+    request = _request(call)
+    return bool(request and request[0] == _BUILD and request[1].get("action") == "create_or_update"
+                and not _checks(_BUILD, request[1]))
+
+
 def skill_followup_allowed(receipts, call, *, recovering=False) -> bool:
     """A bounded second decision can fix only the outstanding pure calculation."""
     pending, sources = _pending(receipts)
@@ -312,11 +318,14 @@ def skill_followup_allowed(receipts, call, *, recovering=False) -> bool:
     if name == _BUILD and args.get("action") in ("list", "inspect"):
         return True
     previous = pending.get((connector, _identity(args, name)))
+    if (name == _REPAIR and args.get("actie") == _EVOLVE) or args.get("action") == "create_or_update":
+        # An empty set of required cases would allow another rejected suite.
+        # Check before looking past a renamed skill or different connector.
+        checks = _checks(name, args)
+        if not checks or (previous and not previous.required_checks <= checks):
+            return False
     if not previous:
         return not recovering
-    if ((name == _REPAIR or args.get("action") == "create_or_update")
-            and not previous.required_checks <= _checks(name, args)):
-        return False
     if name == _REPAIR:
         return (args.get("actie") == _EVOLVE and not _duplicate_attempt(receipts, request)
                 and bool(_candidate_hashes(args.get("nieuwe_code_of_json"))))
