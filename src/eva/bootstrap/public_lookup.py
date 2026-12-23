@@ -242,6 +242,17 @@ class PublicLookupActions:
                     and not self._is_bound_member_turn(turn))):
             raise ConversationConflict("public lookup authority is unavailable")
 
+        # A nonempty private catalog means this is the delegated owner. Recheck
+        # that binding even when lookup came through a separate membership grant
+        # and the optional background research profile is disabled.
+        if names and getattr(getattr(turn, "audience", None), "kind", None) == "private_person":
+            validate = getattr(self.delegated_actions, "validate_private_lookup", None)
+            if callable(validate):
+                try:
+                    validate(turn)
+                except Exception:
+                    raise ConversationConflict("public lookup authority is unavailable") from None
+
     def available_for(self, turn):
         try:
             self._authorize(turn)

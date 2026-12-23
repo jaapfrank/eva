@@ -437,6 +437,10 @@ class PostgresDelegatedWorkActions:
     def available_for(self, turn: ConversationTurn) -> bool:
         return self._service.available_for(turn)
 
+    def validate_private_lookup(self, turn: ConversationTurn) -> None:
+        # A matching conversation identity alone does not prove a current binding.
+        self._service.validate_authority(turn)
+
     @property
     def parallel_context_reads(self):
         # The legacy execute('list') fallback is not a read-only contract.
