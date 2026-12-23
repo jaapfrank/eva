@@ -51,7 +51,9 @@ def test_save_only_after_proof_and_reuse_after_restart(local):
     response.read.return_value = b'{"price":0}'
     assert call(hub, "request", {"query": {"symbol": "USD"}})["data"] == {"price": 0}
     assert wire.request.call_args.args == ("GET", "/v1/current?symbol=USD")
-    assert set(wire.request.call_args.kwargs["headers"]) == {"Accept", "Connection"}
+    assert wire.request.call_args.kwargs["headers"] == {
+        "Accept": "application/json", "Connection": "close", "User-Agent": "Eva",
+    }
     response.read.return_value = b'{"wrong":1}'
     assert not call(hub, "request", {"query": {"symbol": "USD"}})["ok"]
     assert not hub.vault.list_metadata()
@@ -172,3 +174,52 @@ def test_failure_fields_are_checked_before_projection(local, failure):
     response.read.return_value = json.dumps({"price": 10, **failure}).encode()
     assert not call(hub, "connect_public", SPEC)["ok"]
     assert hub._load_service_cfg(ID) is None
+
+
+@pytest.mark.parametrize("status, expected", [(401, "needs_credentials"), (403, "public_request_refused")])
+def test_forbidden_public_request_does_not_imply_missing_credentials(local, status, expected):
+    hub, wire, response = local
+    response.status = status
+    result = call(hub, "connect_public", SPEC)
+    assert not result["ok"] and result["status"] == expected
+    assert not hub.services_file.exists() and wire.request.call_count == 1
+    response.read.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, PermissionError])
+def test_local_transport_failure_does_not_prompt_for_a_secret(local, failure):
+    hub, wire, _ = local
+    wire.getresponse.side_effect = failure("PRIVATE_DIAGNOSTIC")
+    result = call(hub, "connect_public", SPEC)
+    assert not result["ok"] and result["status"] == "invalid_public_connection"
+    assert "PRIVATE_DIAGNOSTIC" not in str(result) and not hub.services_file.exists()
+    wire.close.assert_called_once()
+
+
+def test_unrequested_public_links_are_discarded_without_contact_or_storage(local):
+    hub, wire, response = local
+    url = "https://other.example.org/unused"
+    response.read.return_value = json.dumps({
+        "price": 13, "url": url, "download_url": url, "html_url": url, "git_url": url,
+    }).encode()
+    result = call(hub, "connect_public", SPEC)
+    assert result["data"] == {"price": 13}
+    assert url not in str(result) and url not in hub.services_file.read_text()
+    assert not call(hub, "connect_public", {**SPEC, "expect_keys": ["download_url"]}, "public_other")["ok"]
+    assert wire.request.call_count == 1
+
+
+@pytest.mark.parametrize("body", [
+    b'{"price":7,"url":"https://a.example","url":"https://b.example"}',
+    b'{"price":7,"secret_url":"https://a.example"}',
+    b'{"price":7,"callback_url":"https://a.example"}',
+    b'{"price":7,"download_url":{"password":"x"}}',
+    b'{"price":7,"url":"http://a.example"}',
+    b'{"price":[{"url":"https://a.example"}]}',
+    b'{"price":7,"unselected":[{"token":"x"}]}',
+])
+def test_link_metadata_exception_never_applies_to_sensitive_or_nested_fields(local, body):
+    hub, wire, response = local
+    response.read.return_value = body
+    assert not call(hub, "connect_public", SPEC)["ok"]
+    assert wire.request.call_count == 1 and not hub.services_file.exists()
