@@ -1015,7 +1015,9 @@ class DelegatedDigitalRunner:
                 draft = PrivateWorkDraft(self.store._engine, spec, source, authorize, dispatch_guard, self.clock)
                 participating_tools = (progress, draft)
             local_repair = is_repair and getattr(improvements, "local_proposals", False)
-            local_stage = native_guard.repair_role if local_repair else None
+            if local_repair and native_guard is None:
+                raise _UnfinishedWorkPlan("repair guard unavailable")
+            local_stage = native_guard.repair_role if local_repair and native_guard is not None else None
             local_builder = local_repair and local_stage is None
             if local_repair:
                 improvements.repair_workspace = programming

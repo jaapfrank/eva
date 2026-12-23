@@ -43,7 +43,8 @@ def setup(isolated, tmp_path, monkeypatch, role):
     f.store.record_success(builder, result(builder), now=NOW)
     binding = current_repair_binding(f.auth, incident, now=NOW)
     sources = {name: digest}
-    target = canonical_sha256({"failure": binding, "sources": sources})
+    target_data: dict = {"failure": binding, "sources": sources}
+    target = canonical_sha256(target_data)
     data = {"target_id": target, "role": role, "incident_id": incident, "sources": sources,
             "candidate": None, "oracle": None, "comparison": None}
     oracle = {"contract": "EvaIndependentRuntimeRepairCases/v1", "target_id": target,
@@ -57,7 +58,7 @@ def setup(isolated, tmp_path, monkeypatch, role):
             "diagnosis": "fictional change", "files": [{"path": name, "baseline_sha256": digest,
                 "candidate_sha256": hashlib.sha256(replacement.encode()).hexdigest(),
                 "candidate_content": replacement}]}
-        comparison = {"target_id": target, "state": "awaiting_independent_review",
+        comparison: dict = {"target_id": target, "state": "awaiting_independent_review",
                       "candidate_sha256": canonical_sha256(candidate), "oracle_sha256": canonical_sha256(oracle)}
         data.update(oracle=oracle, candidate=candidate, comparison=comparison)
         pins = {"candidate_sha256": canonical_sha256(candidate), "comparison_sha256": canonical_sha256(comparison)}
@@ -90,6 +91,7 @@ def setup(isolated, tmp_path, monkeypatch, role):
         assert (session, workspace) == (program.session_key, program.workspace_key)
         if kind == "status":
             return {"idle": True}
+        assert arguments is not None
         key = arguments["path"]
         if name == "write_file":
             prefix = files[key] if arguments["mode"] == "append" else ""
