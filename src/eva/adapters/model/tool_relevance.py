@@ -56,8 +56,9 @@ def _rank(text, catalog):
         terms = title | purpose | (query & _words(tool.description))
         if terms:
             matches[name] = (title, terms, purpose)
-            primary.update(title | purpose)
-    # A passing mention in another description does not cover this purpose.
+            primary.update(purpose)
+    # Only a declared purpose can override incidental description matches.
+    # A word in a tool name alone need not describe the requested operation.
     frequency = Counter()
     for title, terms, purpose in matches.values():
         terms.difference_update(primary - title - purpose)

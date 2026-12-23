@@ -1,6 +1,7 @@
 """Exercise the actual WebRTC handlers offline with a synthetic browser clock."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -97,4 +98,4 @@ assert.equal(assignments.length,2);
 
 def test_stage_analyser_never_plays_unmuted_raw_sound_after_switching_from_pcm():
     assert "activeAnalyser.connect(ctx.destination)" not in STAGE
-    assert "src.connect(activeAnalyser);\n          src.connect(ctx.destination);" in STAGE
+    assert re.search(r"src\.connect\(activeAnalyser\);\s+src\.connect\(ctx\.destination\);", STAGE)
