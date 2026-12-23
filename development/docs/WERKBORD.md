@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #367, #342 en #344. Herhaalde fouten leveren op WSL één status per nieuwe vraag op. De eerste nieuwe praktijkherhaling ontbreekt. Verminder nu de losse databasevragen per kaart bij het ophalen van eigenaarswerk. Behoud identieke inhoud en broncontrole, vergelijk de geïnstalleerde route en wijzig geen opdrachten.
+Volgende stap: 23 december · #367, #342 en #344. Op WSL krijgen nieuwe privévragen bij dezelfde geldige kernfout elk één vastgelegde status zonder extra hersteldoel. Een herhaling wist de laatste beslissing niet. Het eigenaarsbord haalt werkresultaat, feedback en onderhoud gebundeld op. Bij de eerstvolgende geschikte praktijkherhaling de originele bronversie, onafhankelijke vergelijking en uitkomst bij later gebruik toetsen. Controleer de oorspronkelijke opdracht en bezorging apart. Geen oude opdracht opnieuw uitvoeren.
 
 ## Voortgang
 
