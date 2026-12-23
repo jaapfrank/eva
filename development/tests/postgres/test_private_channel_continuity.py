@@ -179,3 +179,82 @@ def test_two_hints_then_two_implicit_references_cross_the_same_owner_bridge(sess
     assert all(hints[0] not in m.text for m in rechecked)
     assert any(hints[1] in m.text for m in rechecked)
     assert continuity.search_private_history(runtime, turn, "blauwe map") == ()
+
+
+@pytest.mark.parametrize("to_telegram", [True, False])
+def test_ambiguous_channel_switch_at_model_boundary(session, tmp_path, monkeypatch, to_telegram):
+    from tests.model.test_pydantic_conversation_model import _identity, _memory, _phase_transport_adapter
+    from eva.application.memory_audience import HouseholdConsentReference, MemoryAudience
+
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
+    case, runtime, dashboard, _ = session
+    telegram = ConversationTurn.private(dashboard.tenant_id, dashboard.installation_id,
+        "telegram:101", "telegram:101", "telegram:101:2", dashboard.text, _time(0))
+    origin, target = (dashboard, telegram) if to_telegram else (telegram, dashboard)
+    titles = ("Koperwiek", "Stormmeeuw")
+    docs = []
+    for seconds, title in zip((50, 30), titles):
+        content = f"Ik heb een map voor {title}."
+        docs.append(seed(case, title, seconds=seconds, conversation=origin.conversation_id,
+                         principal=origin.principal_id, content=content, ingress_changes={"text": content}))
+
+    def prompt(turn, recent, *, excluded=()):
+        import json
+        model, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Test.",))])
+        memory = _memory()
+        recall = memory.recall.model_copy(update={"tenant_id": turn.tenant_id,
+            "principal_id": turn.principal_id, "conversation_id": turn.conversation_id})
+        model.generate(turn, _identity(), replace(memory, recall=recall), recent)
+        serialized = json.dumps(requests, ensure_ascii=False)
+        assert not any(title in serialized for title in excluded)
+        return requests[0]["instructions"]
+
+    both = continuity.with_private_continuity(runtime, target, ())
+    assert len(both) == 2
+    instructions = prompt(target, both)
+    assert all(title in instructions for title in titles)
+    assert "Vraag dan kort naar één onderscheidend kenmerk" in instructions
+    assert "vorige lokale uitwisseling is beurt" not in instructions
+
+    from tests.postgres.test_delegated_work_store import _id, _seed_authority
+    from eva.application.telegram_ingress import TelegramPrincipalBinding, TelegramPrincipalBindings
+    from eva.adapters.postgres.people_memory_overview import PostgresOwnerMemorySources
+
+    label = f"second-person-{to_telegram}"
+    scope, _, binding = _seed_authority(case.engine, label)
+    owner = _id(label, "principal")
+    mappings = TelegramPrincipalBindings((
+        TelegramPrincipalBinding(101, str(case.owner), ("101",), str(case.binding)),
+        TelegramPrincipalBinding(202, str(owner), ("202",), str(binding)),
+    ))
+    second = PostgresOwnerMemorySources(case.engine, tenant_id=target.tenant_id,
+        installation_id=target.installation_id, owner=owner, binding=binding,
+        authority_scope=scope, telegram_bindings=mappings)
+    runtime.private_person_memory_sources = lambda pid: second if pid == "telegram:202" else case.reader
+    assert mappings.private_bridge_principal(principal_id=str(owner), principal_binding_id=binding) == "telegram:202"
+    seed(case, "second", conversation=f"dashboard:{binding}", principal=str(owner),
+         content="Eigen map Vink.", ingress_changes={"text": "Eigen map Vink."})
+    shared = "household:home:conversation:screen"
+    person = dashboard.principal_id
+    screen = replace(dashboard, conversation_id=shared, message_id=shared + ":2",
+        audience=MemoryAudience.household(principal_id=person, household_id="home",
+            consent_ref=HouseholdConsentReference(person, "home", "household-consent:screen")))
+    for other in (screen, ConversationTurn.private(target.tenant_id, target.installation_id,
+                  "telegram:202", "telegram:202", "telegram:202:2", target.text, _time(0)),
+                  ConversationTurn.private(target.tenant_id, target.installation_id,
+                  "guest-room-visitor", "household:guest:screen", "guest:2", target.text, _time(0))):
+        recent = continuity.with_private_continuity(runtime, other, both)
+        if other.principal_id == "telegram:202":
+            assert len(recent) == 1 and "Eigen map Vink" in recent[0].text
+        else:
+            assert not recent
+        restricted = prompt(other, recent, excluded=titles)
+        assert not any(title in restricted for title in titles)
+        assert ("Eigen map Vink" in restricted) == (other.principal_id == "telegram:202")
+        assert not continuity.search_private_history(runtime, other, titles[0])
+
+    case.outbox.erase_content(principal_sha256=hashlib.sha256(origin.principal_id.encode()).hexdigest(),
+        document_id=docs[0].document_id, operation_sha256="bc" * 32, erased_at=NOW)
+    after = prompt(target, continuity.with_private_continuity(runtime, target, both), excluded=titles[:1])
+    assert titles[0] not in after and titles[1] in after
+    assert "Vraag dan kort naar één onderscheidend kenmerk" in after

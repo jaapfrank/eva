@@ -150,6 +150,11 @@ def reference_focus(turn, recent, available=()) -> str:
 
 
 def _reference_anchor(turn, recent, work, *, telegram=False):
+    if any(m.role == "Eerder privégesprek" for m in recent):
+        work += ("\nBlijven na de vraag en een eventueel citaat meerdere onderwerpen mogelijk? "
+                 "Vraag dan kort naar één onderscheidend kenmerk en wacht met handelen. "
+                 "Noem zelf geen titels, namen of opties uit het privégesprek. "
+                 "Kies alleen op volgorde of recentheid als de ander die zelf aanwijst.")
     if turn.reply_context is not None:
         if after_unbound_turn(turn.reply_context.text):
             return _MISSING_REFERENCE
