@@ -25,22 +25,43 @@ if not path and base:
         path = str(sibling)
 if path:
     data = json.loads(read_runtime_secret_file(path, setting_name="EVA_INITIATIVE_MANDATE_FILE"))
-    if data["enabled"] and "digital_work" in data:
-        if data["digital_work"]["worker_profile_release_sha256"] != digital_release["worker_profile_release_sha256"]:
+    if data.get("enabled") is True and "digital_work" in data:
+        digital = data["digital_work"]
+        if (not isinstance(digital, dict)
+                or digital.get("worker_profile_release_sha256") != digital_release["worker_profile_release_sha256"]):
             report["initiative_profile_mismatch"] = True
 if "--require-self-repair" in sys.argv:
     # Necessary configuration only. No policy() call, incident or grant change.
-    allowed = data.get("digital_work", {}).get("capability_ids", [])
+    digital = data.get("digital_work", {})
+    allowed = digital.get("capability_ids") if isinstance(digital, dict) else None
     required = {"manage_own_runtime_repair", "write_programming_file"}
-    repair = data.get("self_repair", {})
+    repair = data.get("self_repair")
     if data.get("enabled") is not True:
         reason = "disabled"
-    elif "save_private_draft" in allowed:
-        reason = "isolated_drafts"
-    elif (repair.get("enabled") is not True or not isinstance(repair.get("authorization_source"), str)
-          or not repair["authorization_source"].strip()):
+    elif (not isinstance(repair, dict) or repair.get("enabled") is not True
+          or set(repair) - {"digital_work"} != {"enabled", "authorization_source"}
+          or not isinstance(repair.get("authorization_source"), str)
+          or not repair["authorization_source"].strip() or len(repair["authorization_source"]) > 1000):
         reason = "no_repair_authorization"
-    elif not required.issubset(allowed) or not required.issubset(digital_profile.grant().capability_ids):
+    elif "digital_work" in repair:
+        from eva.adapters.postgres.initiative_execution import valid_repair_profile
+        separate = repair["digital_work"]
+        if (data.get("capabilities") != [] or "component_maintenance" in data
+                or not valid_repair_profile(digital, separate)
+                or set(digital) != {"worker_profile_release_sha256", "capability_ids"}
+                or allowed not in (["save_private_draft", "save_work_progress"],
+                                   ["save_work_progress", "save_private_draft"])):
+            reason = "invalid_repair_profile"
+        elif not set(separate["capability_ids"]).issubset(digital_profile.grant().capability_ids):
+            reason = "missing_tools"
+        else:
+            from eva.contracts.canonical_json import canonical_sha256
+            report["repair_profile"] = canonical_sha256(sorted(separate["capability_ids"]))
+            reason = "configured"
+    elif isinstance(allowed, list) and "save_private_draft" in allowed:
+        reason = "isolated_drafts"
+    elif (not isinstance(allowed, list) or not all(isinstance(tool, str) for tool in allowed)
+          or not required.issubset(allowed) or not required.issubset(digital_profile.grant().capability_ids)):
         reason = "missing_tools"
     else:
         reason = "configured"
@@ -143,7 +164,8 @@ def main() -> int:
         for role, value in (("core", core), ("worker", worker)):
             reason = value.get("repair_config")
             if reason != "configured":
-                if reason not in ("disabled", "isolated_drafts", "no_repair_authorization", "missing_tools"):
+                if reason not in ("disabled", "isolated_drafts", "no_repair_authorization",
+                                  "missing_tools", "invalid_repair_profile"):
                     reason = "unknown"
                 mismatches.append(f"{role}_repair_{reason}")
     report = {"contract": "EvaInstalledResearchCompatibility/v1",

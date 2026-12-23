@@ -34,7 +34,7 @@ def admit_native_initiative(authority, claim, service):
         raise InitiativeMandateDenied("native digital work is not composed")
     guard, turn = authority.bind(claim)
     profile = service.digital_profile
-    grant = guard.restrict_work_grant(authority.digital_grant(profile))
+    grant = guard.restrict_work_grant(authority.digital_grant(profile, repair=guard._repair_incident_id is not None))
     now = service.now()
     origin = {"kind": "eva_initiative", "intent_id": claim.intent_id,
         "thread_id": claim.thread_id, "claim_revision": claim.revision,
@@ -130,7 +130,11 @@ def resume_native_initiative(service, previous, *, created, recovery_ingress_sha
     elif not all(isinstance(v, str) and v for v in (
             recovery_ingress_sha256, recovery_conversation_id, recovery_message_id)):
         raise InitiativeMandateDenied("explicit native recovery requires its owner ingress")
-    current_grant = authority.digital_grant(service.digital_profile)
+    # Select only from the durable adoption. bind_resume_work rechecks the
+    # incident, owner, mandate, source, stop and grant under admission locks.
+    repair = any(e.event_type == "PERSONAL_INTENT_ADOPTED" and e.payload["data"].get("repair_incident_id")
+                 for e in authority.timeline.events(old.origin.thread_id))
+    current_grant = authority.digital_grant(service.digital_profile, repair=repair)
     if not set(old.grant.capability_ids) <= set(current_grant.capability_ids):
         raise InitiativeMandateDenied("native recovery grant no longer authorized")
     next_id = "work:eva-resume:" + str(uuid5(service.store.scope.installation_id,

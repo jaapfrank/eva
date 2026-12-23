@@ -806,6 +806,20 @@ class BackgroundConnectorActions:
         return receipt
 
 
+def _proposal_submitted(receipts) -> bool:
+    for receipt in receipts:
+        if receipt.call.name != "manage_own_runtime_repair" or receipt.call.arguments.get("action") != "submit":
+            continue
+        result = receipt.output.get("operation_result")
+        if (receipt.output.get("status") == "verified" and isinstance(result, dict)
+                and result.get("state") == "awaiting_independent_review"
+                and result.get("accepted") is True and result.get("installed") is False
+                and result.get("requires_independent_review") is True
+                and isinstance(result.get("candidate_sha256"), str) and len(result["candidate_sha256"]) == 64):
+            return True
+    return False
+
+
 def _has_completed_tool_evidence(receipts):
     """Use adapter-owned completion/readback interpretation for stored receipts."""
     return completed_tool_evidence(receipts)
@@ -1000,6 +1014,9 @@ class DelegatedDigitalRunner:
                     raise ConversationConflict("private draft requires its admitted native guard")
                 draft = PrivateWorkDraft(self.store._engine, spec, source, authorize, dispatch_guard, self.clock)
                 participating_tools = (progress, draft)
+            local_builder = is_repair and getattr(improvements, "local_proposals", False)
+            if local_builder:
+                improvements.repair_workspace = programming
             if is_repair:
                 # Repair deliberately excludes household/connector tools. Project
                 # its catalog from the original grant without changing that grant
@@ -1048,8 +1065,8 @@ class DelegatedDigitalRunner:
                                         "target_id, diagnosis en files[{path,baseline_sha256,candidate_sha256," 
                                         "candidate_content}]. Gebruik alleen de aangeboden bronnen; lees echte code "
                                         "en test de wijziging in je programmeeromgeving. Draag haar met action=submit "
-                                        "over en rond na accepted=true deze fase af. De herstelopdracht blijft dan "
-                                        "doorlopen bij de onafhankelijke beoordelaar. Claim geen toegepast herstel.",)),
+                                        "over en rond na accepted=true deze fase af. Het voorstel wacht dan "
+                                        "op onafhankelijke controle. Claim geen toegepast herstel.",)),
                                     attempt_work_id=spec.work_id, draft_only=draft_only,
                                     budget_context=lambda: _remaining_budget_context(spec.grant, latest_usage,
                                         calls=actions.calls, dispatches=actions.dispatches, receipts=actions.receipts,
@@ -1143,7 +1160,8 @@ class DelegatedDigitalRunner:
                         # A catalog completes an inventory only. Let the model identify that goal,
                         # then render the verified names without forwarding any free-form claim.
                         discovered = discovery_only(actions.receipts)
-                        if not remaining and (website or discovered or _has_completed_tool_evidence(actions.receipts)):
+                        if not remaining and (_proposal_submitted(actions.receipts) if local_builder else
+                                              website or discovered or _has_completed_tool_evidence(actions.receipts)):
                             if not discovered:
                                 if INVENTORY_MARKER in reply.text:
                                     raise _BlockedWorkPlan("inventory requested after substantive action")
@@ -1229,7 +1247,11 @@ class DelegatedDigitalRunner:
                             "Bij een echte blokkade: bewaar die met state blocked, de reden en een "
                             "bruikbare hervatnotitie; verzin geen succes en vergroot het mandaat niet."
                         ),)
-                        if discovered and not remaining:
+                        if local_builder and not remaining:
+                            task_model.continuation_feedback = (
+                                "De overdracht ontbreekt. Controleer het voorstel en gebruik action=submit. "
+                                "Als de bron beschermd is, bewaar de blokkade en claim geen succes.",)
+                        elif discovered and not remaining:
                             task_model.continuation_feedback = (DISCOVERY_GUIDANCE,)
                         elif catalog_only and not discovered:
                             task_model.continuation_feedback = (
@@ -1281,6 +1303,9 @@ class DelegatedDigitalRunner:
                 if (actions.dispatches or actions.receipts
                         or website_context(spec, source, self.store._engine) != website):
                     raise _UnfinishedWorkPlan("protected website reading changed")
+            elif local_builder:
+                if not _proposal_submitted(actions.receipts):
+                    raise _UnfinishedWorkPlan("repair proposal not submitted")
             elif (not _has_completed_tool_evidence(actions.receipts)
                     and inventory_answer(actions.receipts) != reply.text):
                 raise _UnfinishedWorkPlan("background task lacks verified completed tool results")

@@ -1,5 +1,9 @@
 """Scoped component drafts, evaluations and independently approved application."""
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from eva.adapters.postgres.programming_actions import ProgrammingActions
 import json
 
 from eva.adapters.connectors.component_evaluation import configured_component_evaluator
@@ -75,6 +79,14 @@ def _draft_provider_schema():
         "resource_path": {**schema["properties"]["resource_path"], "type": ["string", "null"]}}}
 
 
+def _repair_available(evaluator) -> bool:
+    if evaluator is not None:
+        return getattr(evaluator, "runtime_repair_enabled", False)
+    import os
+    from eva.adapters.connectors.programming_workspace import configured_programming_workspace
+    return os.environ.get("EVA_LOCAL_REPAIR_PROPOSALS") == "1" and configured_programming_workspace() is not None
+
+
 def component_descriptors():
     evaluator = configured_component_evaluator()
     evaluation = () if evaluator is None else (ConversationToolDescriptor(EVALUATE,
@@ -132,7 +144,7 @@ def component_descriptors():
         "geen extra volledige voorstel- of meetrapportkopie nodig. Dit is geen onafhankelijke "
         "eindbeoordeling, bewezen gezinswinst of installatie.",
         _SCHEMAS[COMPARE], "Meld scores, fouten en werkelijke keuze; promoveer geen onbewezen kandidaat."),)
-    repair = () if evaluator is None or not getattr(evaluator, "runtime_repair_enabled", False) else (
+    repair = () if not _repair_available(evaluator) else (
         ConversationToolDescriptor(REPAIR,
             "Alleen binnen je automatisch aangenomen herstelopdracht: describe geeft de actuele "
             "hostgebonden fout en toegestane bronhashes; submit draagt /workspace/repair/candidate.json "
@@ -196,11 +208,13 @@ class ComponentImprovementActions:
             self.action_names += (APPLY, APPLICATION_STATUS)
         if self.evaluator is not None and getattr(self.evaluator, "final_assessment_scopes", ()) and APPLICATION_STATUS not in self.action_names:
             self.action_names += (APPLICATION_STATUS,)
-        if self.evaluator is not None and getattr(self.evaluator, "runtime_repair_enabled", False):
+        if _repair_available(self.evaluator):
             self.action_names += (REPAIR,)
         if self.evaluator is not None and getattr(self.evaluator,"component_maintenance_enabled",False):
             self.action_names += (MAINTENANCE,)
+        self.local_proposals = self.evaluator is None and REPAIR in self.action_names
         self.repair_guard = repair_guard
+        self.repair_workspace: "ProgrammingActions | None" = None
         self.spec, self.source = spec, source
         self.authorize, self.dispatch, self.clock = authorize, dispatch, clock
         self.root = Path(__file__).resolve().parents[2]
@@ -327,6 +341,7 @@ class ComponentImprovementActions:
         return ConversationActionCall(call.call_id, call.name, prepared)
 
     def execute(self, turn, call, *, step_index=0):
+        proposal = None
         if call.name not in self.available_action_names(turn) or type(step_index) is not int or step_index < 0:
             raise ConversationConflict("component action scope differs")
         arguments = call.arguments
@@ -396,7 +411,20 @@ class ComponentImprovementActions:
             self.authorize(turn)
             guard.check(turn)
             try:
-                value = self._require_evaluator().runtime_repair(**request)
+                if self.evaluator is None:
+                    from eva.adapters.postgres.self_repair import current_repair_binding
+                    from eva.operations.runtime_repair_target import local_repair_proposal
+                    if (guard.repair_role is not None or self.repair_workspace is None
+                            or self.repair_workspace.spec != self.spec or guard.work_spec != self.spec
+                            or not guard.authority._read().get("self_repair", {}).get("digital_work")):
+                        raise ConversationConflict("isolated local builder required")
+                    binding = current_repair_binding(guard.authority, incident_id, now=self.clock())
+                    if binding["intent_id"] != self.spec.origin.intent_id or binding["scope_sha256"] != scope:
+                        raise ConversationConflict("local repair binding differs")
+                    value, proposal = local_repair_proposal(binding, self.root, self.repair_workspace,
+                        action=request["action"], request_id=request_id, check=lambda: guard.check(turn))
+                else:
+                    value = self._require_evaluator().runtime_repair(**request)
             except Exception as error:
                 # Error bodies/URLs/messages may contain private inputs. Keep
                 # only safe diagnostic evidence; even HTTP400 cannot authorize
@@ -615,6 +643,9 @@ class ComponentImprovementActions:
                   "component_step": step_index}
         self.authorize(turn)
         record = {"call_id": call.call_id, "name": call.name, "arguments": call.arguments, "output": output}
+        if proposal is not None:
+            # Preserve exact proposal bytes in the original private receipt only.
+            record["repair_candidate"] = proposal
         if call.name == REPAIR:
             self.timeline.transition(thread_id=self._thread(step_index), expected_revision=1,
                 checkpoint_id=self._thread(step_index) + ":saved", occurred_at=self.clock(),

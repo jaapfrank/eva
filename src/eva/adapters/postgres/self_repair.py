@@ -289,7 +289,7 @@ class PostgresSelfRepair:
         policy, digest = self.authority.policy()
         if policy.get('self_repair', {}).get('enabled') is not True:
             raise ValueError('automatic repair is not enabled')
-        self.authority.digital_grant(self.service.digital_profile)
+        self.authority.digital_grant(self.service.digital_profile, repair=True)
         return digest
 
     def _source(self, connection, turn):

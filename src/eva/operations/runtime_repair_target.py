@@ -307,9 +307,13 @@ def repair_builder_handoff(target):
     new permission. Unknown component paths come only from the verified target;
     no historical suite registration or model-supplied host path is required.
     """
+    repair_services(target)
+    return _builder_contract(target)
+
+
+def _builder_contract(target):
     _sha(target["target_id"])
     sources = target["sources"]
-    repair_services(target)
     if not isinstance(sources, dict) or not 1 <= len(sources) <= 8:
         raise ValueError("current repair source target required")
     file_schemas = []
@@ -342,3 +346,81 @@ def repair_builder_handoff(target):
             "After accepted=true finish this developer work; the host can start separate assessment only after completion."],
         "meaning":"Transfer for independent assessment, not accepted improvement, installation or repaired behavior.",
         "installed":False, "is_execution_permission":False}
+
+
+def local_repair_proposal(binding: dict, root: Path, workspace, *, action: str, request_id: str,
+                          check) -> tuple[dict, dict | None]:
+    """Seed only observed bytes and freeze an untrusted proposal, never run it on the host."""
+    import json
+    from eva.application.component_improvements import component_source
+    from eva.operations.hermes_working_memory import _contains_raw_secret
+    from eva.operations.runtime_repair_evaluation import validate_repair_candidate
+
+    failure = verified_failure_binding(binding)
+    sources: dict[str, str] = {}
+    content: dict[str, str] = {}
+    remaining = MAX_REPAIR_TOTAL_SOURCE_BYTES
+    for frame in reversed(failure["observation"]["frames"]):
+        name = frame["path"]
+        if not repairable_source(name) or name in sources or len(sources) >= 8:
+            continue
+        file = component_source(root, name)
+        if not file.is_file() or file.stat().st_size > remaining:
+            continue
+        raw = file.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != frame["source_sha256"]:
+            raise ValueError("observed repair source changed")
+        if _contains_raw_secret(raw.decode()):
+            continue
+        sources[name] = frame["source_sha256"]
+        content[name] = raw.decode()
+        remaining -= len(raw)
+    result: dict = {"installed": False, "accepted": False, "requires_independent_review": True}
+    if not sources:
+        return {**result, "state": "no_editable_observed_source"}, None
+    identity: dict = {"failure": failure, "sources": sources}
+    target_id = canonical_sha256(identity)
+    target = {"target_id": target_id, "sources": sources}
+    handoff = _builder_contract(target)
+    handoff.pop("import_root")
+    handoff["handoff_steps"][0] = "Read the observed source. Work on a copy and test in this isolated workspace."
+    result.update(target_id=target_id, state="proposal_only")
+    if action == "status":
+        return result, None
+
+    def transfer(tool: str, *, chunk_index: int = 0, **args) -> str:
+        check()
+        workspace.started = True
+        receipt = workspace.client.request(workspace.session_key, workspace.workspace_key, "call",
+            name=tool, arguments=args, request_id=canonical_sha256({"request": request_id, "tool": tool, "chunk": chunk_index, "args": args}))
+        if receipt.get("isError") is not False or len(receipt["content"]) != 1:
+            raise ValueError("repair workspace transfer failed")
+        return receipt["content"][0]["text"]
+
+    if action == "describe":
+        files = {f"{handoff['source_root']}/{k}": v for k, v in content.items()}
+        files["/workspace/repair/handoff.json"] = json.dumps(handoff)
+        for file_path, text in files.items():
+            for offset in range(0, len(text), 12000):
+                transfer("write_file", path=file_path, content=text[offset:offset+12000],
+                         mode="append" if offset else "rewrite", chunk_index=offset)
+        return {**result, "builder_handoff": handoff, "frames": failure["observation"]["frames"]}, None
+    if action != "submit" or not workspace.verify_idle():
+        raise ValueError("idle repair workspace required")
+    text = ""
+    while len(text) <= 2 * MAX_REPAIR_TOTAL_SOURCE_BYTES:
+        piece = transfer("read_file", path=handoff["candidate_file"], offset=len(text), length=16000)
+        if len(piece) > 16000:
+            raise ValueError("invalid candidate chunk")
+        text += piece
+        if len(piece) < 16000:
+            break
+    if len(text) > 2 * MAX_REPAIR_TOTAL_SOURCE_BYTES or _contains_raw_secret(text):
+        raise ValueError("unsafe proposal")
+    candidate = validate_repair_candidate(target, json.loads(text))
+    if _contains_raw_secret(candidate["diagnosis"]) or any(
+            _contains_raw_secret(f["candidate_content"]) for f in candidate["files"]):
+        raise ValueError("sensitive proposal")
+    check()
+    return {**result, "state": "awaiting_independent_review", "accepted": True,
+            "candidate_sha256": canonical_sha256(candidate)}, candidate

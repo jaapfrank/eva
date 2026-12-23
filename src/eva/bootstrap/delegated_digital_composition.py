@@ -112,6 +112,7 @@ _EXECUTION_SOURCES = (
     "operations/owned_package_application.py",
     "adapters/postgres/owned_package_context.py",
     "operations/component_application_runtime.py",
+    "operations/runtime_repair_target.py", "operations/runtime_repair_evaluation.py",
     "adapters/connectors/mcp_registration.py",
     "adapters/postgres/memory_outbox.py",
     "adapters/postgres/external_conversation_tools.py",
