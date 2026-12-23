@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from eva.application.telegram_ingress import (
     TelegramPrincipalBinding,
     TelegramPrincipalBindings,
@@ -97,6 +99,8 @@ def test_main_wires_one_pairing_store_as_responder_and_dynamic_resolver(
         return pairing_responder
 
     def create_worker(*args, **kwargs):  # type: ignore[no-untyped-def]
+        assert args[3] is bindings
+        captured["bindings_reader"] = kwargs["bindings_reader"]
         captured["pairing_responder"] = args[4]
         captured["dynamic_bindings"] = kwargs["dynamic_bindings"]
         captured["reply_drafts"] = kwargs["reply_drafts"]
@@ -126,6 +130,10 @@ def test_main_wires_one_pairing_store_as_responder_and_dynamic_resolver(
     monkeypatch.setattr(telegram_ingress.signal, "signal", lambda *args: None)
 
     assert telegram_ingress.main() == 0
+    reader = captured.pop("bindings_reader")
+    assert callable(reader)
+    bindings = TelegramPrincipalBindings((TelegramPrincipalBinding(202, "replacement", ("202",)),))
+    assert reader() is bindings
     assert captured == {
         "disposed": True,
         "dynamic_bindings": pairing_store,
@@ -135,6 +143,70 @@ def test_main_wires_one_pairing_store_as_responder_and_dynamic_resolver(
         "reply_drafts": provider,
         "streaming_core": core,
     }
+
+
+@pytest.mark.parametrize("embedded", [True, False])
+def test_reload_and_recheck_in_flight_without_mtime_change(monkeypatch, tmp_path, embedded):
+    import asyncio
+    import json
+    import os
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    path = tmp_path / "bindings.json"
+
+    def publish(principal, mtime):
+        path.write_text(json.dumps({
+            "contract": "EvaTelegramPrincipalBindings/v1",
+            "bindings": [{"principal_id": principal, "telegram_user_id": 101, "allowed_chat_ids": ["101"]}],
+        }))
+        path.chmod(0o600)
+        os.utime(path, ns=(mtime, mtime))
+
+    publish("first", 1_000_000_000)
+    readers = []
+    observed = []
+
+    def compose(*, bindings_reader, **_):
+        readers.append(bindings_reader)
+
+        def poll(stop):
+            observed.append(bindings_reader().resolve(101, "101"))
+            if len(observed) == 1:
+                publish("second", 2_000_000_000)
+            else:
+                stop.set()
+                publish("third", 2_000_000_000)
+                observed.append(bindings_reader().resolve(101, "101"))
+        return SimpleNamespace(run_once_interruptible=poll)
+
+    monkeypatch.setattr(telegram_ingress, "_compose_worker", compose)
+    monkeypatch.setattr(telegram_ingress, "read_runtime_secret_file", lambda *a, **k: "s" * 32)
+    monkeypatch.setattr(telegram_ingress, "TelegramBotApiAdapter", lambda **kw: object())
+    monkeypatch.setattr(telegram_ingress, "PersonDirectoryTelegramBridge",
+        lambda **kw: SimpleNamespace(bootstrap=lambda: None, hh_state_mtime_ns=lambda: 0))
+    monkeypatch.setattr(telegram_ingress, "_log_redacted_retry", lambda error: pytest.fail(str(error)))
+    if embedded:
+        asyncio.run(telegram_ingress.run_embedded_telegram_ingress(
+            engine=Mock(spec=telegram_ingress.sa.Engine), runtime=object(), bot_token="fixture", bindings_file=str(path),
+            pairing_secret_file="unused", tenant_id="test", installation_id="test", stop_event=Event(),
+        ))
+    else:
+        monkeypatch.setattr(telegram_ingress, "_required_environment",
+                            lambda name: str(path) if name == "EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE" else "test")
+        monkeypatch.setattr(telegram_ingress, "sqlalchemy_postgres_dsn", lambda _: "unused")
+        monkeypatch.setattr(telegram_ingress.sa, "create_engine",
+                            lambda *a, **k: SimpleNamespace(dispose=lambda: None))
+        monkeypatch.setattr(telegram_ingress, "LivingCoreTurnHttpAdapter", lambda **kw: object())
+        monkeypatch.setattr(telegram_ingress.signal, "signal", lambda *args: None)
+        assert telegram_ingress.main() == 0
+    assert len(readers) == 2
+    assert observed == ["first", "second", "third"]
+    path.unlink()
+    for reader in readers:
+        with pytest.raises(RuntimeError):
+            reader()
 
 
 def test_embedded_worker_does_not_wait_for_a_long_stop_poll_after_delivery(monkeypatch):
@@ -199,7 +271,7 @@ def test_embedded_worker_does_not_wait_for_a_long_stop_poll_after_delivery(monke
         def next_offset(self):
             return 7002 if delivered.is_set() else 7001
 
-        def admit(self, message, *, principal_id):
+        def admit(self, message, *, principal_id, private_grant: str | None = None):
             return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):
@@ -241,7 +313,7 @@ def test_embedded_worker_does_not_wait_for_a_long_stop_poll_after_delivery(monke
             )
             worker = telegram_ingress._compose_worker(
                 engine=engine, provider=api, core=Core(),
-                bindings=TelegramPrincipalBindings((TelegramPrincipalBinding(101, "owner", ("101",)),)),
+                bindings_reader=lambda: TelegramPrincipalBindings((TelegramPrincipalBinding(101, "owner", ("101",)),)),
                 pairing_secret=b"x" * 32, tenant_id="test", installation_id="test",
             )
             with ThreadPoolExecutor(max_workers=1) as executor:

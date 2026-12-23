@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 24 december · #342 twee weken vergeleken per foutsoort en terugmelding. In de tweede week drie onzekere interne fouten. Controleer hierna #184 en de samenhang met de gewijzigde ontvangercontrole uit #383.
+Volgende stap: 24 december · #184 de ontvangercontrole uit #383 en #416 is aangevuld en actief in Core en werker. 246 controles groen, geen echte berichten. Controleer hierna verbroken verbindingen en time-outs bij Telegram zonder verzending te herhalen.
 
 ## Voortgang
 

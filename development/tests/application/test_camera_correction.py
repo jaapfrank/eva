@@ -205,7 +205,7 @@ def test_adjacent_answer_and_yes_handle_exact_question_only_after_delivery(photo
     provider, store = Mock(), Mock()
     provider.poll.return_value = messages
     provider.send_reply.side_effect = ("telegram:777:22", "telegram:777:24")
-    store.admit.side_effect = lambda msg, principal_id: TelegramIngressJob(msg, principal_id, "ingress_admitted", 1)
+    store.admit.side_effect = lambda msg, *, principal_id, private_grant=None: TelegramIngressJob(msg, principal_id, "ingress_admitted", 1)
     store.prepare_reply.side_effect = lambda job, reply, now: replace(job, reply=reply)
     store.claim_delivery.side_effect = lambda job, now: job
     worker = TelegramIngressWorker(provider, send.adapter, store,
