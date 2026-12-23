@@ -37,7 +37,8 @@ def select(token, field="first", suffix=""):
 def page(call, text="ok"):
     return Receipt(call, {"status": "verified", "source": "stored_connector_result",
         "external_state_verified": False, "result": {"contract": "EvaStoredConnectorPage/v1",
-        "external_state_verified": False, "found": True, "text": text,
+        "external_state_verified": False, "found": True, "text": text, "offset": 0,
+        "pointer": json.loads(call.arguments["arguments_json"])["pointer"],
         "sha256": call.arguments["tool_id"].rsplit(":", 1)[1]}})
 
 
@@ -159,3 +160,30 @@ def test_document_retained_body_may_read_content_only():
     assert choices.permits(select(token, "call/arguments/content"))
     assert not choices.permits(select(token, "call/call_id"))
     assert not choices.permits(select(token, "output/status"))
+
+
+@pytest.mark.parametrize("change", ["matching", "pointer", "offset", "empty", "wrong_hash", "truncated_batch"])
+def test_one_exact_stored_selection_can_advance_only_local_analysis(change):
+    from eva.adapters.connectors.delegated_completion import completed_tool_evidence
+    initial = source()
+    choices = IndependentChecks([initial], {USE})
+    token, = choices.readers
+    calls = [select(token, field) for field in ("first", "second")]
+    pages = [page(item).output["result"] for item in calls]
+    selections = [json.loads(str(c.arguments["arguments_json"])) for c in calls]
+    call = Call("batch", USE, {"tool_id": token, "arguments_json": json.dumps({"selections": selections})})
+    assert choices.permits(call)
+    if change == "truncated_batch":
+        pages.pop()
+    elif change != "matching":
+        cast(dict[str, Any], pages[-1]).update({
+            "pointer": {"pointer": "/other"}, "offset": {"offset": 2},
+            "empty": {"text": " "}, "wrong_hash": {"sha256": "f"*64},
+        }[change])
+    receipt = Receipt(call, {"source": "stored_connector_result", "status": "verified",
+        "external_state_verified": False, "result": {"contract": "EvaStoredConnectorPages/v1",
+        "sha256": token.rsplit(":", 1)[1], "external_state_verified": False, "pages": pages}})
+    assert not completed_tool_evidence([receipt])
+    assert choices.after_check(receipt, completed_tool_evidence) == {SAVE}
+    assert choices.blocked_only == (change != "matching")
+    assert IndependentChecks([initial, receipt], {USE}).after_check(receipt, completed_tool_evidence) == set()

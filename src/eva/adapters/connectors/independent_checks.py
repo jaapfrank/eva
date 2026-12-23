@@ -80,10 +80,16 @@ def _local_read(call):
     return token, checked
 
 
-def _page(page, digest):
+def _page(page, digest, selection):
     return (isinstance(page, dict) and page.get("contract") == "EvaStoredConnectorPage/v1"
             and page.get("external_state_verified") is False and page.get("sha256") == digest
             and page.get("found") is True and isinstance(page.get("text"), str)
+            and page.get("pointer") == selection["pointer"]
+            and page.get("json_filter") == selection.get("json_filter")
+            and type(page.get("offset")) is int and page["offset"] >= selection["offset"]
+            and (page["offset"] == selection["offset"] if selection["query"] is None
+                 else page["text"].startswith(selection["query"][:selection["limit"]]))
+            and len(page["text"]) <= selection["limit"]
             and bool(page["text"].strip()) and page.get("matched_items", 1) != 0)
 
 
@@ -113,8 +119,9 @@ def useful_read(receipt):
     if result.get("contract") == "EvaStoredConnectorPages/v1":
         pages = result.get("pages")
         return (result.get("sha256") == digest and result.get("external_state_verified") is False
-                and isinstance(pages, list) and bool(pages) and all(_page(p, digest) for p in pages))
-    return _page(result, digest)
+                and isinstance(pages, list) and len(pages) == len(local[1])
+                and all(_page(p, digest, selection) for p, selection in zip(pages, local[1])))
+    return len(local[1]) == 1 and _page(result, digest, local[1][0])
 
 
 class IndependentChecks:
@@ -179,7 +186,12 @@ class IndependentChecks:
     def after_check(self, receipt, completed):
         if receipt.call.name not in self.names:
             return set()
-        self.blocked_only = not (useful_read(receipt) and completed([receipt]))
+        # A fresh selection can advance one pending analysis step. It cannot
+        # verify an external effect or lift the existing delivery blocker.
+        local = receipt.call.name == CONNECTOR
+        if local and not self.permits(receipt.call):
+            return set()
+        self.blocked_only = not (useful_read(receipt) and (local or completed([receipt])))
         if self.blocked_only:
             # Empty pages or a refused selection may explain one blocker.
             # Unbound or wrongly hashed answers are never grounds for progress.
