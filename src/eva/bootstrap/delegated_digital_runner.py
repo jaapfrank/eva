@@ -167,13 +167,15 @@ def _prior_model_timing_context(engine, source) -> tuple[str, ...]:
     import sqlalchemy as sa
     from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, operational_events
     from sqlalchemy.exc import SQLAlchemyError
-    from eva.application.conversation import ConversationModelTiming
+    from eva.application.conversation import ConversationModelTiming, ConversationModelUsage
+    from eva.bootstrap.conversation_trace import _completions
 
     scope = external_timeline_scope(source.tenant_id, source.installation_id,
                                     "diagnostic conversation scope is required")
     cutoff = parse_utc_timestamp(source.occurred_at)
     data = operational_events.c.payload["data"]
-    statement = sa.select(operational_events.c.occurred_at, data["model_timing"]).where(
+    statement = sa.select(operational_events.c.occurred_at, data["model_timing"],
+                          data["model_usage"], data["action_timing"]).where(
         operational_events.c.tenant_id == scope.tenant_id,
         operational_events.c.installation_id == scope.installation_id,
         operational_events.c.event_type == "REPLY_COMMITTED",
@@ -195,19 +197,33 @@ def _prior_model_timing_context(engine, source) -> tuple[str, ...]:
         # Optional evidence never blocks the underlying authorized task.
         return ()
     measured = []
-    for occurred_at, raw_timing in rows:
+    for occurred_at, raw_timing, raw_usage, raw_steps in rows:
         try:
             timing = ConversationModelTiming.from_wire(raw_timing)
         except (ValueError, TypeError):
             continue
-        if timing.completed_ms is not None:
-            measured.append({"reply_recorded_at": occurred_at.isoformat(), **timing.to_wire()})
+        if timing.completed_ms is None:
+            continue
+        row = {"turn_at": occurred_at.isoformat(), **timing.to_wire()}
+        try:
+            usage = ConversationModelUsage.from_wire(raw_usage)
+            if usage.measurement == "measured":
+                row.update(model_attempts=usage.model_attempts, input_tokens=usage.input_tokens)
+        except (ValueError, TypeError):
+            pass
+        observations = _completions(raw_steps, occurred_at, cutoff)
+        if observations and observations[0]:
+            steps = observations[0]
+            durations = [step["elapsed_ms"] for step in steps if "elapsed_ms" in step]
+            if len(durations) == len(steps):
+                row.update(recorded_steps=len(steps), step_ms=sum(durations))
+        measured.append(row)
     if not measured:
         return ()
     return (
-        "Indien relevant voor deze diagnose: gemeten modeltijd uit maximaal drie eerdere beurten in hetzelfde "
-        "privégesprek. Dit meet alleen de modelprovider, niet de totale tijd van spreken tot antwoord, "
-        "connectorwachttijd of de oorzaak. Koppel een waarde alleen aan de gemelde beurt als dat verifieerbaar is. "
+        "Diagnose per eerdere privébeurt (UTC). first_content_ms en completed_ms meten alleen het model, "
+        "step_ms is de som van de gemeten actiestappen, niet de totale tijd tot hoorbaar antwoord. "
+        "Ontbrekend is onbekend. Koppel alleen bij een eenduidig tijdstip. "
         + json.dumps(measured, separators=(",", ":")),
     )
 

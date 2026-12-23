@@ -2405,10 +2405,15 @@ def test_prior_model_timing_context_is_scoped_read_only_and_projects_no_content(
     monkeypatch.setattr(PostgresOperationalTimeline, "_scope", scoped)
     stamp = datetime(2026, 12, 4, 14, 35, tzinfo=UTC)
     conn = Mock()
+    usage = {"measurement": "measured", "model_attempts": 2, "tool_calls": 1,
+             "input_tokens": 400, "output_tokens": 20}
+    action = {"completed_at": stamp.isoformat(), "fractions": {"private-request": 120},
+              "completions": [{"at": stamp.isoformat(), "index": 1, "elapsed_ms": 32,
+                               "status": "proof_recorded", "action_sha256": "a" * 64}]}
     conn.execute.return_value.all.return_value = [
-        (stamp, {"first_content_ms": 240, "completed_ms": 580}),
-        (stamp, {"first_content_ms": None, "completed_ms": None}),
-        (stamp, {"first_content_ms": 500, "completed_ms": 100}),
+        (stamp, {"first_content_ms": 240, "completed_ms": 580}, usage, action),
+        (stamp, {"first_content_ms": None, "completed_ms": None}, None, None),
+        (stamp, {"first_content_ms": 500, "completed_ms": 100}, usage, action),
     ]
     engine = SimpleNamespace(begin=lambda: nullcontext(conn),
                              url=SimpleNamespace(get_backend_name=lambda: "postgresql"))
@@ -2418,6 +2423,9 @@ def test_prior_model_timing_context_is_scoped_read_only_and_projects_no_content(
     context = _prior_model_timing_context(engine, source)
     assert len(context) == 1
     assert '"completed_ms":580' in context[0]
+    assert '"model_attempts":2' in context[0] and '"step_ms":32' in context[0]
+    assert '"recorded_steps":1' in context[0] and '"input_tokens":400' in context[0]
+    assert "private-request" not in context[0] and "a" * 64 not in context[0]
     assert '"completed_ms":100' not in context[0]
     assert "niet de totale tijd" in context[0]
     assert all(value not in context[0] for value in ("private-chat", "diagnostic-request", "This is not"))
@@ -2429,6 +2437,13 @@ def test_prior_model_timing_context_is_scoped_read_only_and_projects_no_content(
         "owner", "private-chat", "diagnostic-request", "REPLY_COMMITTED", "model_timing",
         "content_compaction", "content_erasure", 3,
     }
+    # Missing and invalid step evidence must never be reported as zero latency.
+    for bad in (None, {}, {**action, "completed_at": "2027-01-01T10:00:00Z"},
+                {**action, "completions": [{**action["completions"][0], "elapsed_ms": True}]}):
+        conn.execute.return_value.all.return_value = [
+            (stamp, {"first_content_ms": 240, "completed_ms": 580}, {"private": "hidden"}, bad)]
+        projected, = _prior_model_timing_context(engine, source)
+        assert '"step_ms"' not in projected and "model_attempts" not in projected and "hidden" not in projected
     conn.reset_mock()
     denied = SimpleNamespace(audience=SimpleNamespace(kind="household", principal_id=source.principal_id),
                              principal_id=source.principal_id)
