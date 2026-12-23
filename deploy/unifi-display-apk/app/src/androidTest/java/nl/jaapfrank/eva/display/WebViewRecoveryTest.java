@@ -39,6 +39,12 @@ public class WebViewRecoveryTest {
         MainActivity activity = (MainActivity) instrumentation.startActivitySync(
                 new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         WebView first = waitForPairedView(activity, null);
+        // The native recognizer used to run in the Activity process.
+        for (Class<?> nested : MainActivity.class.getDeclaredClasses()) {
+            for (java.lang.reflect.Method method : nested.getDeclaredMethods()) {
+                assertNotEquals("submitWake", method.getName());
+            }
+        }
         long initialAppPss = Debug.getPss();
 
         crashFixtureRenderer(first);

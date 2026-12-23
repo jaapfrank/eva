@@ -25,6 +25,52 @@ from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
 
 _ACTION = "home_assistant_request"
 _MAX_BYTES = 2_097_152
+_THUMBNAIL = "home_assistant.api.protect_thumbnail"
+_PROTECT_PHOTO = re.compile(
+    r"/api/unifiprotect/thumbnail/[0-9a-f]{24}/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+)
+_BINARY_GUIDANCE = "Dit antwoord bevat binaire gegevens. Gebruik een toegestane bron met tekst of JSON."
+_PHOTO_GUIDANCE = ("Gebruik alleen de beschikbare thumbnail van dezelfde gebeurtenis of de "
+                   "gebeurtenisgegevens. Een losse foto toont geen videofragment of volledige beweging.")
+
+
+def _thumbnail_request(args):
+    if (args.get("transport") != "rest" or args.get("method") != "GET" or args.get("body_json") != ""
+            or args.get("target_query", "") != "" or not isinstance(args.get("path"), str)):
+        return False
+    path, _, query = args["path"].partition("?")
+    if not _PROTECT_PHOTO.fullmatch(path):
+        return False
+    dimensions = query.split("&") if query else []
+    return (len(dimensions) <= 2 and len({d.partition("=")[0] for d in dimensions}) == len(dimensions)
+            and all(re.fullmatch(r"(width|height)=[1-9][0-9]{0,3}", d)
+                    and int(d.partition("=")[2]) <= 4096 for d in dimensions))
+
+
+def _protect_media(args):
+    """Classify the decoded HA endpoint, separately from canonical photo admission."""
+    if args["transport"] != "rest":
+        return None
+    path = unquote(urlsplit(args["path"]).path)
+    match = re.match(r"/+api/+unifiprotect/+(video|thumbnail)(?:/|$)", path, re.IGNORECASE)
+    return match[1].lower() if match else None
+
+
+def _binary_response(media_type, raw):
+    if media_type.startswith(("video/", "audio/", "multipart/", "binary/")) or media_type in {
+            "application/octet-stream", "application/mp4", "application/ogg", "application/zip",
+            "application/pdf", "application/x-binary", "application/x-matroska"}:
+        return True
+    # Some proxies strip or mislabel the MIME header. Reject binary framing before
+    # decoding JSON/text, including MP4 fragments, WebM, RIFF and MPEG streams.
+    return (raw.startswith((b"\x1aE\xdf\xa3", b"RIFF", b"OggS", b"\xff\xd8\xff", b"\x89PNG"))
+            or re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", raw) is not None)
+
+
+def _media_failure(code, *, sent=True):
+    return {"success": False, "request_sent": sent, "external_state_verified": False,
+            "error_code": code,
+            "guidance": _BINARY_GUIDANCE if code == "unsupported_binary_response" else _PHOTO_GUIDANCE}
 
 
 class _InvalidRequestBody(ConversationConflict):
@@ -33,6 +79,46 @@ class _InvalidRequestBody(ConversationConflict):
 
 class _InvalidWebSocketCommand(ConversationConflict):
     """An invalid command envelope is local feedback, never a transport call."""
+
+
+def _static_action_entities(node):
+    """Only explicit targets of service actions, never labels, triggers or templates."""
+    if isinstance(node, list):
+        for item in node:
+            yield from _static_action_entities(item)
+    elif isinstance(node, dict):
+        if isinstance(node.get("action", node.get("service")), str):
+            for source in (node, node.get("target"), node.get("data"), node.get("data_template")):
+                if isinstance(source, dict):
+                    values = source.get("entity_id")
+                    for value in (values if isinstance(values, list) else [values]):
+                        if isinstance(value, str) and "{" not in value:
+                            for part in value.split(","):
+                                if re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", part.strip()):
+                                    yield part.strip()
+        for key in ("sequence", "choose", "default", "then", "else", "repeat", "parallel"):
+            yield from _static_action_entities(node.get(key))
+
+
+def _missing_target(client, base_url, token, body, deadline):
+    from eva.adapters.postgres.connector_results import check_capture_authority
+    from eva.adapters.connectors.home_assistant_service_query import check_deadline
+
+    entities = dict.fromkeys(_static_action_entities(body.get("actions", body.get("action"))))
+    for entity in entities:
+        check_capture_authority()
+        check_deadline(deadline)
+        with client.stream("GET", base_url + "/api/states/" + entity,
+                headers={"Authorization": "Bearer " + token},
+                timeout=max(.001, min(3, deadline - time.monotonic()))) as response:
+            if response.status_code == 404:
+                return {"success": False, "request_sent": False, "external_state_verified": False,
+                    "error_code": "automation_target_missing", "missing_entity": entity,
+                    "guidance": "Automation write not sent. This action target does not exist. Discover a working "
+                        "alternative, verify the dependencies and test the condition without sending a real "
+                        "notification. An enabled automation alone never proves that an action ran."}
+            response.raise_for_status()
+    return None
 
 
 class HomeAssistantApiTool:
@@ -62,12 +148,14 @@ class HomeAssistantApiTool:
             "be discovered through the ordinary API. This metadata grants no authority.",)
 
 
-    def __init__(self, *, base_url, token, vision=None, faces=None, capability_profile=None):
+    def __init__(self, *, base_url, token, vision=None, faces=None, capability_profile=None,
+                 event_face_counter=None):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.admin = HomeAssistantAdminAdapter(base_url=base_url, token=token)
         self.vision = vision
         self.faces = faces
+        self.event_face_counter = event_face_counter
         self.capability_profile = capability_profile
 
     @staticmethod
@@ -105,6 +193,9 @@ class HomeAssistantApiTool:
                 "it may be absent when the original response was truncated. Read the "
                 "advertised wrapper metadata if the inner reader is not yet visible. "
                 "Never repeat an API write to obtain another local selection. "
+                "For a requested UniFi Protect event, use the existing HA thumbnail path from the "
+                "event, not a video download. The local count of detected faces is neither identity "
+                "nor proof of presence, absence, action or event time. Never substitute a live camera. "
                 "Use ordinary Dutch names in your reply, not API implementation details."
             ),
         ),)
@@ -152,7 +243,6 @@ class HomeAssistantApiTool:
         return a, body
 
     async def prepare(self, turn, call):
-        del turn
         from eva.adapters.connectors.home_assistant_service_query import InvalidTargetQuery
         if call.name != _ACTION:
             raise ConversationConflict("Home Assistant API tool is unavailable")
@@ -169,14 +259,25 @@ class HomeAssistantApiTool:
                 prompt="Wacht, dat ging even mis. Wil je het nog eens zeggen?") from error
         camera_get = (args["transport"] == "rest" and args["method"] == "GET"
                       and re.fullmatch(r"/api/camera_proxy/camera\.[a-z0-9_]+", urlsplit(args["path"]).path))
+        tool_name = "home_assistant.api.request"
+        if _protect_media(args) == "thumbnail":
+            from eva.application.initiative_execution import require_initiative_context
+            if (turn is None or turn.audience.kind != "private_person"
+                    or turn.audience.principal_id != turn.principal_id or require_initiative_context(turn) is not None):
+                raise ConversationConflict("Protect event photos require an authorized private user turn")
+            if not _thumbnail_request(args):
+                raise ConversationActionInputRejected(("path",), prompt=(
+                    "Gebruik het exacte gebeurtenisfotopad met alleen optionele width en height."))
+            # A retained generic request cannot acquire new analysis authority after an upgrade.
+            tool_name = _THUMBNAIL
         return ConversationToolPreparation(
-            tool_name="home_assistant.api.request", arguments=args, expected_proof={},
+            tool_name=tool_name, arguments=args, expected_proof={},
             receipt_output={"operation_kind": "invoke", "external_state_verified": False},
             observation_output_key="result", execution_timeout_seconds=45 if (self.vision or self.faces) and camera_get else 25,
             verification_timeout_seconds=10,
         )
 
-    def _request(self, arguments, *, deadline=None):
+    def _request(self, arguments, *, deadline=None, event_photo=False):
         try:
             a, body = self._arguments(arguments)
         except _InvalidRequestBody:
@@ -189,6 +290,13 @@ class HomeAssistantApiTool:
                 "guidance": "No request was sent. For WebSocket use a JSON object with one nonempty string type; omit id and access_token. Authentication, subscriptions and arbitrary streams are unavailable. Correct only this rejected command; do not repeat prior actions."}
         if a.get("target_query"):
             raise ConversationConflict("Targeted service requests require the durable query path")
+        media_route = _protect_media(a)
+        if media_route == "video":
+            return _media_failure("protect_video_not_supported", sent=False)
+        if media_route == "thumbnail" and not event_photo:
+            return _media_failure("protect_thumbnail_not_admitted", sent=False)
+        if event_photo and not _thumbnail_request(a):
+            raise ConversationConflict("Protect photo request differs from its admission")
         from eva.adapters.connectors.home_assistant_service_query import check_deadline
         if deadline is not None:check_deadline(deadline)
         profile_receipt = (self.capability_profile.require_transport(a["transport"],
@@ -201,6 +309,21 @@ class HomeAssistantApiTool:
                 from eva.adapters.postgres.connector_results import check_capture_authority
                 check_capture_authority()
                 if deadline is not None:check_deadline(deadline)
+                if (a["method"] in {"POST", "PUT", "PATCH"} and isinstance(body, dict)
+                        and re.fullmatch(r"/api/config/automation/config/[^/]+", unquote(urlsplit(a["path"]).path))):
+                    try:
+                        failed = _missing_target(client, self.base_url, self.token, body,
+                            min(deadline or float("inf"), time.monotonic() + 5))
+                    except (httpx.HTTPError, TimeoutError):
+                        check_capture_authority()
+                        return {"success": False, "request_sent": False, "external_state_verified": False,
+                            "error_code": "automation_target_check_failed",
+                            "guidance": "Automation write not sent. Recheck the target availability before retrying."}
+                    if failed is not None:
+                        return failed
+                    check_capture_authority()
+                    if deadline is not None:
+                        check_deadline(deadline)
                 with client.stream(a["method"], self.base_url + a["path"],
                         headers={"Authorization": "Bearer " + self.token},
                         **({"json": body} if body is not None else {})) as response:
@@ -209,6 +332,8 @@ class HomeAssistantApiTool:
                         if deadline is not None:check_deadline(deadline)
                         size += len(chunk)
                         if size > _MAX_BYTES:
+                            if event_photo:
+                                return _media_failure("protect_thumbnail_too_large")
                             raise RuntimeError("Home Assistant response exceeds the transport limit")
                         chunks.append(chunk)
                     raw = b"".join(chunks)
@@ -216,7 +341,31 @@ class HomeAssistantApiTool:
                     if response.status_code in {401, 403} and self.capability_profile is not None:
                         self.capability_profile.invalidate()
                     media_type = getattr(response, "headers", {}).get("content-type", "").split(";", 1)[0].strip().lower()
-                    if media_type.startswith("image/"):
+                    if event_photo:
+                        if response.status_code != 200 or media_type not in {"image/jpeg", "image/png", "image/webp"}:
+                            return _media_failure("protect_thumbnail_unavailable")
+                        check_capture_authority()
+                        if deadline is not None: check_deadline(deadline)
+                        try:
+                            count = self.event_face_counter(raw, media_type) if self.event_face_counter else None
+                        except (OSError, ValueError):
+                            return _media_failure("protect_thumbnail_unreadable")
+                        except ImportError:
+                            count = None
+                        check_capture_authority()
+                        if deadline is not None: check_deadline(deadline)
+                        if type(count) is not int or not 0 <= count <= 8:
+                            return _media_failure("local_face_detection_unavailable")
+                        # Neither identifier proves a camera entity or capture time. Never send
+                        # event bytes to the live scene analyzer, identity matcher or a model.
+                        value = {"source": {"kind": "unifiprotect_event_thumbnail", "live": False,
+                                            "event_sha256": canonical_sha256(urlsplit(a["path"]).path),
+                                            "camera_entity_id": None, "captured_at": None},
+                                 "image_sha256": hashlib.sha256(raw).hexdigest(),
+                                 "detected_faces": count, "recognition_performed": False,
+                                 "limitations": "Maximaal acht gezichtsdetecties op één foto. Geen identificatie. "
+                                                "Geen gezicht gedetecteerd betekent niet dat niemand aanwezig was."}
+                    elif media_type.startswith("image/"):
                         match = re.fullmatch(r"/api/camera_proxy/(camera\.[a-z0-9_]+)", urlsplit(a["path"]).path)
                         if not status["success"] or a["method"] != "GET" or not match or media_type not in {"image/jpeg", "image/png", "image/webp"}:
                             value = {"error": "unsupported_image_response"}
@@ -259,11 +408,17 @@ class HomeAssistantApiTool:
                             check_capture_authority()
                             if deadline is not None: check_deadline(deadline)
                             value = combined
+                    elif _binary_response(media_type, raw):
+                        return _media_failure("unsupported_binary_response")
                     else:
                         try:
-                            value = json.loads(raw) if raw else None
+                            text = raw.decode("utf-8-sig")
+                        except UnicodeDecodeError:
+                            return _media_failure("unsupported_binary_response")
+                        try:
+                            value = json.loads(text) if text else None
                         except ValueError:
-                            value = raw.decode("utf-8", errors="replace")
+                            value = text
         else:
             with self.admin._session(**({"deadline": deadline} if deadline is not None else {})) as socket:
                 from eva.adapters.postgres.connector_results import check_capture_authority
@@ -336,6 +491,8 @@ class HomeAssistantApiTool:
             if request.arguments.get("target_query"):
                 result = await asyncio.to_thread(captured_call, request, "source_response",
                     lambda: self._targeted_request(request))
+            elif getattr(request, "tool_name", None) == _THUMBNAIL:
+                result = await asyncio.to_thread(self._request, request.arguments, event_photo=True)
             else:
                 result = await asyncio.to_thread(self._request, request.arguments)
         if "source_response_json" in result:
@@ -374,6 +531,18 @@ class HomeAssistantApiTool:
             or dispatch.details.get("request_sha256") != canonical_sha256(request.arguments)
             or dispatch.provider_ref != canonical_sha256(result)):
             raise RuntimeError("Home Assistant durable API response differs")
+        args = request.arguments
+        if result.get("success") is False and (
+                _protect_media(args) or result.get("error_code") == "unsupported_binary_response"):
+            if (args["transport"] != "rest" or args["method"] != "GET"
+                    or args["body_json"] or args.get("target_query")):
+                return ToolProofObservation("conflict", {}, {"source": "home_assistant_unsupported_media",
+                    "external_state_verified": False})
+            return ToolProofObservation("conflict", {}, {
+                "source": "home_assistant_api_read_error", "operation_kind": "read",
+                "error": {"code": result.get("error_code"), "messages": [
+                    _PHOTO_GUIDANCE if _protect_media(args) else _BINARY_GUIDANCE]},
+                "external_state_verified": False})
         source = ("home_assistant_request_validation" if result.get("request_sent") is False
                   else "home_assistant_api_response")
         return ToolProofObservation("verified", {}, {"observation": result,

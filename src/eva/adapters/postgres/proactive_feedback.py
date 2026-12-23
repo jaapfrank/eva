@@ -139,6 +139,9 @@ def evaluate_bandit_records(
     for rec in ordered:
         if rec.tier == 4:
             continue  # Tier 4 safety overrides never reset mute or Bandit backoff
+        if rec.outcome in {"snoozed", "dismissed"} and rec.notification_id.startswith("pft_"):
+            # Closing or moving a requested timer isn't ignoring a suggestion.
+            continue
         if rec.outcome == "pending":
             if rec.expires_at is not None and rec.expires_at <= now_utc:
                 settled.append(replace(rec, outcome="expired_ignored", acted_at=rec.expires_at))
@@ -264,6 +267,8 @@ class PostgresProactiveFeedbackStore:
     def record_action(
         self, notification_id: str, *, principal_id: str, action: str, now: datetime | None = None,
     ) -> ProactiveFeedbackRecord | None:
+        if notification_id.startswith("pft_") and action != "dismiss":
+            return None  # Timer snooze requires the private, atomic callback.
         outcome = ACTION_TO_OUTCOME.get(action.strip().lower())
         if outcome is None:
             raise ValueError(f"unsupported feedback action: {action}")
@@ -277,6 +282,7 @@ class PostgresProactiveFeedbackStore:
                     self._scope_where(),
                     t.c.notification_id == notification_id.strip(),
                     t.c.principal_id == UUID(clean_pid),
+                    t.c.outcome == "pending" if notification_id.startswith("pft_") else sa.true(),
                 ).values(outcome=outcome, acted_at=ts).returning(t)
             ).one_or_none()
             return None if row is None else _row_to_record(row)
@@ -321,6 +327,7 @@ class PostgresProactiveFeedbackStore:
                 sa.select(sa.func.count()).select_from(t).where(
                     self._scope_where(), t.c.principal_id == UUID(clean_pid),
                     t.c.tier >= 1, t.c.created_at >= since,
+                    ~t.c.notification_id.startswith("pft_s_", autoescape=True),
                 )
             ).scalar_one()
             return int(count or 0)
@@ -388,6 +395,8 @@ class InMemoryProactiveFeedbackStore:
     def record_action(
         self, notification_id: str, *, principal_id: str, action: str, now: datetime | None = None,
     ) -> ProactiveFeedbackRecord | None:
+        if notification_id.startswith("pft_") and action != "dismiss":
+            return None  # Timer snooze requires the private, atomic callback.
         outcome = ACTION_TO_OUTCOME.get(action.strip().lower())
         if outcome is None:
             raise ValueError(f"unsupported feedback action: {action}")
@@ -418,7 +427,8 @@ class InMemoryProactiveFeedbackStore:
         clean_pid = _clean_uuid(principal_id, "principal_id")
         since = _as_utc(since_utc) or datetime.now(timezone.utc)
         with self._lock:
-            return sum(1 for r in self._rows.values() if r.principal_id == clean_pid and r.tier >= 1 and r.created_at >= since)
+            return sum(1 for r in self._rows.values() if r.principal_id == clean_pid
+                       and r.tier >= 1 and r.created_at >= since and not r.notification_id.startswith("pft_s_"))
 
     def list_recent(self, *, principal_id: str | None = None, limit: int = 50) -> list[ProactiveFeedbackRecord]:
         with self._lock:

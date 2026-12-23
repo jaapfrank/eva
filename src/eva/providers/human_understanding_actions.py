@@ -8,6 +8,8 @@ from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeli
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.application.background_execution import authorize_background_dispatch, background_execution_namespace
 from eva.application.conversation import ConversationActionCall, ConversationActionReceipt, ConversationActionInputRejected, ConversationConflict, ConversationToolDescriptor
+from eva.application.guest_conversation import guest_turn
+from eva.application.preference_feedback import local_preference
 from eva.application.human_understanding import build_human_understanding_document, parse_human_understanding_record, MAX_LEARNING_RECORDS
 from eva.application.memory import RecallCurrentFacts
 from eva.contracts.canonical_json import canonical_sha256
@@ -68,7 +70,7 @@ class HumanUnderstandingActions:
             scope={"kind": "private"}, subject_ids=(turn.principal_id,), query_text=turn.text)
 
     def _host(self, turn):
-        if (turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
+        if (guest_turn(turn) or turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
                 or turn.observation_binding is not None or turn.conversation_id.startswith("initiative-task:")):
             raise ConversationConflict("learning requires a real private user source")
         now = self.clock()
@@ -106,11 +108,14 @@ class HumanUnderstandingActions:
             "source": PostgresConversationJournal._ingress_data(turn), "step_index": step,
             "execution_namespace": background_execution_namespace(turn)})
 
-    def _validate(self, turn, call, reader, query, now):
+    def _validate(self, turn, call, reader, query, now, *, replay_version=None):
         if call.name != ACTION:
             raise ConversationConflict("learning action differs")
+        if replay_version is None and local_preference(turn.text, call.arguments.get("kind")):
+            raise ConversationActionInputRejected(("learning_record",),
+                prompt="Pas dit direct toe binnen de bedoelde situatie. Bewaar geen vaste persoonsvoorkeur.")
         try:
-            doc = build_human_understanding_document(turn, call.arguments)
+            doc = build_human_understanding_document(turn, call.arguments, replay_version=replay_version)
             record = parse_human_understanding_record(doc.content, evidence_ref=doc.evidence_ref)
         except ValueError:
             raise ConversationActionInputRejected(("learning_record",),
@@ -128,8 +133,15 @@ class HumanUnderstandingActions:
 
     def execute(self, turn, call, *, step_index=0):
         reader, query, now, timeline = self._host(turn)
-        doc = self._validate(turn, call, reader, query, now)
         slot = self._slot(turn, step_index)
+        events = timeline.events(slot)
+        # Reconstruct the exact document of an already admitted action after
+        # an upgrade. Only the trusted journal may select the old encoding.
+        prior = events[0].payload["data"] if events else {}
+        if not isinstance(prior, dict):
+            raise ConversationConflict("learning admission differs")
+        replay_version = prior.get("record_version", 1) if events else None
+        doc = self._validate(turn, call, reader, query, now, replay_version=replay_version)
         admission = {"call_id": call.call_id, "name": call.name,
             "arguments_sha256": canonical_sha256(call.arguments), "document_id": doc.document_id,
             "source_ref": doc.source_ref, "evidence_ref": doc.evidence_ref,
@@ -138,7 +150,8 @@ class HumanUnderstandingActions:
             "principal_id": turn.principal_id, "project_id": turn.project_id,
             "source_ingress_sha256": canonical_sha256(PostgresConversationJournal._ingress_data(turn)),
             "step_index": step_index}
-        events = timeline.events(slot)
+        if replay_version != 1:
+            admission["record_version"] = 2
         if not events:
             # Serialize only admission, not retention or a model call. Otherwise
             # two conversations can both revise A and silently bypass correction B.
@@ -180,7 +193,7 @@ class HumanUnderstandingActions:
             raise ConversationConflict("learning admission is uncertain")
         # Current authority and the retained predecessor are checked again at the write boundary.
         reader, query, now, _ = self._host(turn)
-        self._validate(turn, call, reader, query, now)
+        self._validate(turn, call, reader, query, now, replay_version=replay_version)
         decision = self.submit(doc)
         admitted = None if decision is None else getattr(decision, "admitted", None)
         if admitted is not None and type(admitted) is not bool:
@@ -216,7 +229,7 @@ class HumanUnderstandingActions:
         record = parse_human_understanding_record(doc.content, evidence_ref=doc.evidence_ref)
         arguments = {key: record[key] for key in ("kind", "interpretation", "uncertainty_reason", "review_at",
                     "outcome", "previous_source_ref", "previous_evidence_ref")}
-        expected = build_human_understanding_document(turn, arguments)
+        expected = build_human_understanding_document(turn, arguments, replay_version=record["version"])
         if (replace(doc, retention_until=None) != expected
                 or sources[0].event_type != "MEMORY_RETAIN_QUEUED"
                 or (doc.retention_until is not None and doc.retention_until <= self.clock().strftime("%Y-%m-%dT%H:%M:%SZ"))):

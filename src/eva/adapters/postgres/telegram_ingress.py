@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import hashlib
 from uuid import NAMESPACE_URL, uuid5
 
@@ -11,12 +11,15 @@ from sqlalchemy.engine import Engine
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict,
     PostgresOperationalTimeline,
+    TimelineEvent,
     TimelineScope,
 )
 from eva.application.telegram_ingress import (
     TelegramCoreReply,
     TelegramInboundMessage,
     TelegramIngressJob,
+    TelegramProviderRateLimited,
+    private_response_kind,
 )
 from eva.contracts.base import JsonValue
 
@@ -53,7 +56,14 @@ class PostgresTelegramIngressStore:
     def _message_data(
         message: TelegramInboundMessage, *, principal_id: str | None
     ) -> dict[str, JsonValue]:
+        response: dict[str, JsonValue] = {}
+        if principal_id is not None and message.reply_context and message.text:
+            kind = private_response_kind(message.text)
+            if kind:
+                response = {"private_response": {"source_ref": message.reply_context.source_ref, "kind": kind}}
         return {
+            **response,
+            **({"unresolved_stop_target": True} if message.unresolved_stop_target else {}),
             "chat_id": message.chat_id,
             "kind": "telegram_inbound_message",
             "message_id": message.message_id,
@@ -67,6 +77,8 @@ class PostgresTelegramIngressStore:
                 else hashlib.sha256(message.text.encode()).hexdigest()
             ),
             "update_id": message.update_id,
+            **({"reply_context_sha256": message.reply_context.context_sha256}
+               if principal_id is not None and message.reply_context is not None else {}),
         }
 
     def next_offset(self) -> int:
@@ -86,6 +98,37 @@ class PostgresTelegramIngressStore:
         if unfinished:
             return min(unfinished)
         return max(update_id for update_id, _state in decoded) + 1
+
+    def callback_handled(self, message: TelegramInboundMessage) -> bool:
+        # Never dispatch a button for an already recorded provider update.
+        return bool(self._timeline.events(self._thread_id(message.update_id)))
+
+    def _retire_if_rebound(
+        self, events: tuple[TimelineEvent, ...], message: TelegramInboundMessage,
+        principal_id: str | None,
+    ) -> bool:
+        if not events or events[0].event_type != "TELEGRAM_INGRESS_ADMITTED":
+            return False
+        original = events[0].payload.get("data")
+        owner = original.get("principal_id") if isinstance(original, dict) else None
+        if not isinstance(owner, str) or owner == principal_id:
+            return False
+        if original != self._message_data(message, principal_id=owner):
+            return False
+        last = events[-1]
+        if last.event_type == "TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION":
+            return True
+        if last.event_type != "TELEGRAM_DELIVERY_RATE_LIMITED":
+            return False
+        self._timeline.transition(
+            thread_id=last.thread_id, expected_revision=last.sequence,
+            checkpoint_id=f"{last.thread_id}:recipient-changed:{last.sequence}",
+            operation_id=last.operation_id, occurred_at=datetime.now(UTC).replace(microsecond=0),
+            data={"reason": "recipient_changed"},
+            event_type="TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION",
+            phase="ingress_rejected", status="completed",
+        )
+        return True
 
     def reject(self, message: TelegramInboundMessage, *, reason: str) -> str:
         if reason not in {
@@ -113,6 +156,8 @@ class PostgresTelegramIngressStore:
             return "rejected"
         except CheckpointConflict:
             events = self._timeline.events(thread_id)
+            if reason == "sender_or_chat_not_authorized" and self._retire_if_rebound(events, message, None):
+                return "already_rejected"
             durable = events[0].payload.get("data") if events else None
             if (
                 not events
@@ -142,11 +187,15 @@ class PostgresTelegramIngressStore:
             )
         except CheckpointConflict:
             events = self._timeline.events(thread_id)
+            if self._retire_if_rebound(events, message, principal_id):
+                return None
             durable = events[0].payload.get("data") if events else None
             if (
                 not events
                 or events[0].event_type != "TELEGRAM_INGRESS_ADMITTED"
-                or durable != data
+                # Older ingresses already bound the exact quotation, before
+                # classifying feedback. Never retroactively apply a preference.
+                or (durable != data and durable != {k: v for k, v in data.items() if k != "private_response"})
             ):
                 raise RuntimeError("Telegram update identity collision") from None
             state = self._timeline.load(thread_id)
@@ -310,10 +359,13 @@ class PostgresTelegramIngressStore:
             return None
         if current.phase != "reply_prepared" or job.reply is None:
             raise RuntimeError("Telegram reply is not prepared for delivery")
+        if current.deadline is not None and current.deadline > now:
+            # Even a process restart must respect a persisted retry-after.
+            raise TelegramProviderRateLimited(int((current.deadline - now).total_seconds()))
         claimed = self._timeline.transition(
             thread_id=thread_id,
             expected_revision=current.revision,
-            checkpoint_id=f"{thread_id}:delivery-claimed",
+            checkpoint_id=f"{thread_id}:delivery-claimed:{current.revision}",
             operation_id=current.operation_id,
             occurred_at=now,
             deadline=now + timedelta(seconds=self._delivery_lease_seconds),
@@ -331,6 +383,21 @@ class PostgresTelegramIngressStore:
             claimed.phase,
             claimed.revision,
             job.reply,
+        )
+
+    def defer_delivery(
+        self, job: TelegramIngressJob, error: TelegramProviderRateLimited, *, now: datetime
+    ) -> None:
+        if job.phase != "delivery_claimed" or job.reply is None:
+            raise ValueError("Telegram reply has no delivery claim")
+        thread_id = self._thread_id(job.message.update_id)
+        self._timeline.transition(
+            thread_id=thread_id, expected_revision=job.revision,
+            checkpoint_id=f"{thread_id}:refused:{job.revision}",
+            operation_id=f"telegram-update:{job.message.update_id}", occurred_at=now,
+            deadline=now + timedelta(seconds=error.retry_after_seconds),
+            data={"retry_after_seconds": error.retry_after_seconds},
+            event_type="TELEGRAM_DELIVERY_RATE_LIMITED", phase="reply_prepared", status="active",
         )
 
     def acknowledge_delivery(

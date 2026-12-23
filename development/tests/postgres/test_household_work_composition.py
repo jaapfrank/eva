@@ -7,7 +7,7 @@ from eva.adapters.postgres.scoped_delegated_work_actions import ScopedDelegatedW
 from eva.adapters.postgres.conversation_actions import PostgresConversationActions
 from eva.adapters.postgres.delegated_work_actions import PostgresDelegatedWorkActions
 from eva.application.conversation import ConversationActionCall, ConversationConflict
-from tests.postgres.test_household_public_work import setup, PUBLIC, delegated_engine
+from tests.postgres.test_household_public_work import setup, PUBLIC, delegated_engine, _research_call
 
 
 class PrivateActions:
@@ -26,9 +26,13 @@ def test_shared_selector_admits_household_research_and_retains_private_route(del
     actions = PostgresConversationActions(delegated_engine, external_tools=(scoped,))
     names = actions.available_action_names(x.turn)
     assert set(names) & set(scoped.action_names) == {
-        "start_background_research", "get_delegated_work", "stop_delegated_work", "resume_delegated_work"}
+        "start_background_research", "get_delegated_work", "stop_delegated_work", "resume_delegated_work",
+        "list_delegated_work", "get_related_work", "stop_related_work", "set_household_work_destination"}
+    assert {"start_digital_work", "revise_digital_work"}.isdisjoint(names)
+    assert {"start_digital_work", "revise_digital_work"}.isdisjoint(
+        t.name for t in scoped._household_tools())
     assert len(scoped.conversation_tools(include_research=True)) == len(set(scoped.action_names))
-    call = ConversationActionCall("call:household", "start_background_research", {"research": PUBLIC})
+    call = _research_call("call:household", PUBLIC)
     receipt = scoped.execute(x.turn, call)
     work_id = receipt.output["operation_result"]["work"]["work_id"]
     assert scoped.pending(x.turn) == receipt
@@ -38,7 +42,8 @@ def test_shared_selector_admits_household_research_and_retains_private_route(del
     from eva.application.conversation import ConversationTurn
     private = ConversationTurn.private(x.turn.tenant_id, x.turn.installation_id,
         str(x.service._owner["owner_principal_id"]), "private", "private-message", "Hello", x.turn.occurred_at)
-    assert set(scoped.available_action_names(private)) == set(scoped.action_names)
+    assert set(scoped.available_action_names(private)) == set(PrivateActions.action_names)
+    assert "set_household_work_destination" not in scoped.available_action_names(private)
     assert scoped.execute(private, call) == "private-result"
     with pytest.raises(ConversationConflict):
         scoped.execute(x.turn, ConversationActionCall("forged", "start_delegated_work", {"task": "private"}))
@@ -57,7 +62,7 @@ def test_unadmitted_or_closed_household_turn_cannot_select_provider(delegated_en
     x.service.current("close")
     assert scoped.available_action_names(x.turn) == ()
     with pytest.raises((ValueError, RuntimeError)):
-        scoped.execute(x.turn, ConversationActionCall("closed", "start_background_research", {"research": PUBLIC}))
+        scoped.execute(x.turn, _research_call("closed", PUBLIC))
 
 
 @pytest.mark.parametrize("separate_scope", [False, True])
@@ -79,7 +84,7 @@ def test_http_real_ingress_reaches_shared_provider_and_original_result_session(d
         def respond(self, turn):
             admitted.append(turn)
             assert "start_delegated_work" not in scoped.available_action_names(turn)
-            receipt=scoped.execute(turn,ConversationActionCall("request:research","start_background_research",{"research":PUBLIC}))
+            receipt=scoped.execute(turn,_research_call("request:research", PUBLIC))
             work_ids.append(receipt.output["operation_result"]["work"]["work_id"])
             return GroundedReply(turn.conversation_id,turn.message_id,"Onderzoek aangenomen",(),turn.occurred_at,"fixture")
         def after_response(self, turn, reply):pass
@@ -125,7 +130,7 @@ def test_explicit_composition_reloads_parent_authority_and_rejects_scope(delegat
     assert composition.load_household_work_authority(None, **kwargs) is None
     assert not leases
     authority = composition.load_household_work_authority("/run/eva/household.json", **kwargs)
-    assert authority.voice is parent.voice and leases
+    assert authority is not None and authority.voice is parent.voice and leases
     authority.validate_current()
     with pytest.raises(ValueError, match="scope differs"):
         composition.load_household_work_authority("/run/eva/household.json", **(kwargs | {"scope": None}))

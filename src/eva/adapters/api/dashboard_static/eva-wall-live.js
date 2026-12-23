@@ -1,0 +1,153 @@
+(function(){
+  const $=id=>document.getElementById(id);
+  const title=spec=>spec.model_id.startsWith('gemini') ? 'Gemini Live 1' :
+    spec.model_id.endsWith('-mini') ? 'ChatGPT Realtime Mini' : 'ChatGPT Realtime';
+  window.evaVoiceChoice=rt=>({
+    model:rt?.selected_model || rt?.model || 'gpt-realtime-2.1',
+    voice:rt?.selected_voice || rt?.voice || '',
+    gemini:(rt?.selected_model || rt?.model || '').startsWith('gemini')
+  });
+  let shown='';
+  window.evaWallVoiceSettings=(snapshot,active,force=false)=>{
+    const rt=snapshot?.realtime_voice;
+    if (!rt) return;
+    const configured=window.evaVoiceChoice(rt);
+    const current=active?.choice || configured;
+    const badge=$('wall-engine');
+    if (badge) {
+      badge.textContent=(current.gemini?'Gemini':current.model.endsWith('-mini')?'ChatGPT Mini':'ChatGPT')+' ▾';
+      badge.title='Spraakmodel · '+current.voice;
+      badge.dataset.engine=current.gemini?'gemini':'chatgpt';
+    }
+    const key=configured.model+'/'+configured.voice;
+    if (!force && key===shown) return;
+    shown=key;
+    const model=$('wall-model-sel'), voice=$('wall-voice-sel'), msg=$('wall-voice-msg');
+    if (!model || !voice) return;
+    const options=rt.models || [];
+    model.replaceChildren(...options.map(spec=>new Option(title(spec),spec.model_id,false,spec.model_id===configured.model)));
+    const fill=()=>{
+      const spec=options.find(x=>x.model_id===model.value);
+      const selected=spec && spec.model_id!==configured.model ? spec.default_voice : configured.voice;
+      voice.replaceChildren(...(spec?.voices || rt.voices || []).map(v=>new Option(v,v,false,v===selected)));
+    };
+    fill();
+    model.onchange=()=>{fill();msg.textContent='Tik op Bewaar om dit op alle schermen te gebruiken.';};
+    if ($('wall-lang-sel') && snapshot.language) $('wall-lang-sel').value=snapshot.language;
+    msg.textContent=active?'De keuze geldt vanaf het volgende gesprek.':'';
+  };
+  window.evaVoiceHeaders=()=>{
+    const badge=$('wall-engine');
+    return badge?.offsetWidth && badge.dataset.engine ? {'X-Eva-Wall-Voice':badge.dataset.engine}:{};
+  };
+  // Audio always travels on the peer's single RTP track. Gemini can open its
+  // own "events" channel for replies, separate from the negotiated local one.
+  window.evaGeminiChannel=(pc,ctx)=>{
+    if (!window.isSecureContext) throw Error('Open Eva via HTTPS om te praten.');
+    const local=pc.createDataChannel('events');
+    const dc=Object.assign(new EventTarget(),{readyState:'connecting',send(){},close});
+    const stats=pc.evaLiveStats={live_inputs:0,live_starts:0,live_finishes:0,live_resets:0};
+    pc.geminiContext=ctx;
+    let remote, user, reply, latest;
+    const calls=new Set();
+    function close(){
+      if (dc.readyState==='closed') return;
+      dc.readyState='closed';
+      remote?.close();
+      local.close();
+      dc.dispatchEvent(new Event('close'));
+      dc.onclose?.();
+    }
+    function emit(type,payload={}){
+      dc.onmessage?.({data:JSON.stringify({type,...payload})});
+    }
+    function delegate(){
+      if (user) { user.pending=true; return; }
+      if (!latest || latest.delegated) return;
+      latest.delegated=true;
+      reply=null;
+      pc.delegateLiveTurn?.(latest.id);
+    }
+    function receive({data}){
+      if (dc.readyState==='closed') return;
+      let m;
+      try { m=JSON.parse(typeof data==='string'?data:new TextDecoder().decode(data)); }
+      catch (_) { return close(); }
+      const id=m.transcript_id;
+      switch(m.event_type){
+        case 'interaction.connected':
+          if (dc.readyState==='open') return;
+          dc.readyState='open';
+          dc.onopen?.();
+          emit('session.started');
+          break;
+        case 'output.interrupted':
+          // The next user transcript can start BEFORE this event.
+          stats.live_resets++;
+          reply=latest=null;
+          pc.resetLiveTurn?.();
+          break;
+        case 'output.transcript.start':
+          if (m.source==='user') {
+            pc.interruptReader?.();
+            user={id,text:''};
+            latest=null;
+          } else if (m.source==='model' && latest && !latest.delegated && !reply) {
+            stats.live_starts++;
+            reply={id,text:''};
+            emit('turn.created',{turn:{role:'assistant',id}});
+          }
+          break;
+        case 'output.transcript.delta':
+          if (m.transcription_type!=='final' || !m.text) return;
+          if (user && id===user.id) user.text+=m.text;
+          if (reply && id===reply.id) {
+            reply.text+=m.text;
+            emit('output_transcript.added',{turn_id:id,delta:m.text});
+          }
+          break;
+        case 'output.transcript.stop':
+          if (user && id===user.id) {
+            const transcript=user.text.trim(), pending=user.pending;
+            user=null;
+            if (!transcript) return;
+            stats.live_inputs++;
+            latest={id};
+            emit('turn.created',{turn:{role:'user',id,transcript}});
+            emit('input_audio_buffer.speech_stopped',{item_id:id});
+            emit('turn.done',{turn:{role:'user',id,transcript}});
+            if (pending) delegate();
+          } else if (reply && id===reply.id) {
+            stats.live_finishes++;
+            emit('turn.done',{turn:{role:'assistant',id,transcript:reply.text}});
+            reply=latest=null;
+          }
+          break;
+        case 'function_call':
+          if (m.name!=='eva_core' || !m.call_id || calls.has(m.call_id)) return;
+          calls.add(m.call_id);
+          // No model-supplied arguments, household information or tool results cross this boundary.
+          delegate();
+          const channel=remote?.readyState==='open'?remote:local;
+          channel.send(JSON.stringify({event_type:'function_result',name:'eva_core',call_id:m.call_id,
+            is_error:false,result:{instruction:'Blijf stil. Eva verzorgt het antwoord.'}}));
+          break;
+        case 'interaction.status_update':
+          if (m.status==='idle' && !user && !reply) delegate();
+          break;
+        case 'error': case 'interaction.completed': case 'interaction.failed': close();
+      }
+    }
+    function listen(channel){
+      channel.binaryType='arraybuffer';
+      channel.onmessage=receive;
+      channel.onclose=channel.onerror=close;
+    }
+    listen(local);
+    pc.ondatachannel=({channel})=>{
+      if (channel.label!=='events' || remote || dc.readyState==='closed') return channel.close();
+      listen(remote=channel);
+    };
+    return dc;
+  };
+})();

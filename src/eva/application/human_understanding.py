@@ -70,7 +70,7 @@ def _timestamp(value: object) -> str:
 def _record(payload: object) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.keys() != _RECORD_FIELDS:
         raise ValueError("learning record fields differ")
-    if type(payload["version"]) is not int or payload["version"] != 1:
+    if type(payload["version"]) is not int or payload["version"] not in (1, 2):
         raise ValueError("learning record version differs")
     if payload["kind"] not in ("person_hypothesis", "expectation", "personality_delta"):
         raise ValueError("learning kind differs")
@@ -128,15 +128,20 @@ def human_understanding_document_id(*, tenant_id: str, installation_id: str,
 
 
 def build_human_understanding_document(turn, arguments: dict[str, Any], *,
-                                      retention_until: str | None = None) -> ConversationMemoryDocument:
+                                      retention_until: str | None = None,
+                                      replay_version: int | None = None) -> ConversationMemoryDocument:
     """Bind model meaning to the current real private ingress and host-owned scope."""
     if (turn.audience.kind != "private_person"
             or turn.audience.principal_id != turn.principal_id
             or turn.observation_binding is not None
             or not isinstance(arguments, dict) or arguments.keys() != _ARGUMENT_FIELDS):
         raise ValueError("learning arguments or private source scope differ")
+    from eva.application.preference_feedback import local_preference
+    version = 2 if replay_version is None else replay_version
+    if version == 2 and local_preference(turn.text, arguments["kind"]):
+        raise ValueError("one-off adjustment is outside lasting person context")
     payload = _record({
-        **arguments, "version": 1, "recorded_at": _timestamp(turn.occurred_at),
+        **arguments, "version": version, "recorded_at": _timestamp(turn.occurred_at),
         "source_text_sha256": hashlib.sha256(turn.text.encode("utf-8")).hexdigest(),
     })
     evidence_ref = EVIDENCE_PREFIX + canonical_sha256(payload)
@@ -186,6 +191,28 @@ def validate_human_understanding_context(context: object, *, source_ref: str,
     return context
 
 
+def _learning_heads(memory):
+    """Resolve overlaps before ranking, including corrections outside the display budget."""
+    heads, replaced = {}, set()
+    for index, fact in enumerate(memory.confirmed_facts):
+        value = fact.value
+        if not isinstance(value, dict) or value.get("learning_context") is None:
+            continue
+        provenance = value.get("reference_provenance", {})
+        if not isinstance(provenance, dict):
+            continue
+        try:
+            records = validate_human_understanding_context(value["learning_context"],
+                source_ref=provenance.get("source_ref", fact.source_ref),
+                evidence_ref=provenance.get("evidence_ref", fact.evidence_ref))["records"]
+        except (ValueError, TypeError, KeyError):
+            continue
+        head = records[0]
+        heads[index] = (fact.subject, head["source_ref"], head["evidence_ref"])
+        replaced.update((fact.subject, r["source_ref"], r["evidence_ref"]) for r in records[1:])
+    return heads, replaced
+
+
 def current_person_context(memory, *, maximum_bytes: int = 8192) -> dict[str, Any]:
     """Project current, already source-checked memory; never infer another profile.
 
@@ -203,23 +230,19 @@ def current_person_context(memory, *, maximum_bytes: int = 8192) -> dict[str, An
         "omitted_by_limit": 0,
     }
     seen = set()
-    for fact in memory.confirmed_facts:
+    heads, replaced = _learning_heads(memory)
+    for index, fact in enumerate(memory.confirmed_facts):
         value = fact.value
         if not isinstance(value, dict):
             continue
         learning = value.get("learning_context")
         entry = None
         if learning is not None:
-            provenance = value.get("reference_provenance", {})
-            try:
-                context = validate_human_understanding_context(learning,
-                    source_ref=provenance.get("source_ref", fact.source_ref),
-                    evidence_ref=provenance.get("evidence_ref", fact.evidence_ref))
-            except (ValueError, TypeError, KeyError):
+            key = heads.get(index)
+            if key is None or key in replaced:
                 continue
-            head = context["records"][0]
+            head = learning["records"][0]
             record = head["record"]
-            key = (fact.subject, head["source_ref"], head["evidence_ref"])
             entry = {
                 "fact_id": fact.fact_id, "kind": record["kind"],
                 "text": record["interpretation"], "recorded_at": record["recorded_at"],
@@ -283,15 +306,33 @@ def current_person_context(memory, *, maximum_bytes: int = 8192) -> dict[str, An
 
 
 def person_context_fact_ids(memory, context: dict[str, Any]) -> set[str]:
-    """Remove all representations of a projected head, even with distinct IDs."""
+    """Keep projected heads and their superseded versions out of fallback recall."""
     ids = {entry["fact_id"] for entry in context["entries"]}
-    heads = {(ref["principal_id"], ref["source_ref"], ref["evidence_ref"])
-        for entry in context["entries"] if entry["kind"] in ("person_hypothesis", "expectation", "personality_delta")
-        for ref in entry["source_refs"]}
-    for fact in memory.confirmed_facts:
-        learning = fact.value.get("learning_context") if isinstance(fact.value, dict) else None
-        if isinstance(learning, dict) and isinstance(learning.get("records"), list) and learning["records"]:
-            head = learning["records"][0]
-            if isinstance(head, dict) and (fact.subject, head.get("source_ref"), head.get("evidence_ref")) in heads:
-                ids.add(fact.fact_id)
-    return ids
+    heads, replaced = _learning_heads(memory)
+    projected = {key for i, key in heads.items() if memory.confirmed_facts[i].fact_id in ids}
+    return ids | {memory.confirmed_facts[i].fact_id for i, key in heads.items()
+                  if key in replaced or key in projected}
+
+
+def current_learning_chain(reference, source):
+    """Match the selected source to a current revision before projecting its head."""
+    from eva.application.preference_feedback import unavailable_preference
+    if source is None:
+        raise ValueError("learning source missing")
+    context = validate_human_understanding_context(
+        source.get("learning_context"),
+        source_ref=reference[1], evidence_ref=reference[2])
+    selected = next(item["record"] for item in context["records"]
+                    if (item["source_ref"], item["evidence_ref"]) == reference[1:])
+    if selected["recorded_at"] != source["occurred_at"]:
+        raise ValueError("learning source time differs")
+    if (source.get("raw_state") == "compacted"
+            and selected["source_text_sha256"] != source["content_sha256"]):
+        raise ValueError("learning compacted source hash differs")
+    # Old entries can predate the storage guard. A refutation can itself
+    # contain an important revised interpretation, so inspect the head only.
+    text = source.get("text")
+    head = context["records"][0]
+    if head["source_ref"] == reference[1] and unavailable_preference(text, selected):
+        raise ValueError("local adjustment cannot become a persistent preference")
+    return context

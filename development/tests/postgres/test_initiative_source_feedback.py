@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from eva.application.free_will import FreeWillDecision
 from tests.postgres.test_subscription_initiative_reviews import review_setup
-from tests.postgres.test_owner_initiatives import NOW, costless_native
+from tests.support.native_initiative import NOW, costless_native
 
 SOURCE = ({"work_id": "work:eva-initiative:" + "a"*64, "spec_sha256": "b"*64, "result_sha256": "c"*64, "verified_reads":[{"status":"verified_original_read"}]},)
 

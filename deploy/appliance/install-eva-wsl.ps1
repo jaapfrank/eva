@@ -34,19 +34,21 @@ if (-not (Test-Path $wslExe)) {
     throw "wsl.exe niet gevonden. Gebruik Windows 10 (2004+) of Windows 11."
 }
 
-$installedDistros = @()
+. (Join-Path $PSScriptRoot 'eva-wsl-runtime.ps1')
+$selectionPath = Join-Path $env:LOCALAPPDATA 'Eva\wsl-distro.txt'
 try {
-    $rawList = & $wslExe --list --quiet 2>$null
-    if ($LASTEXITCODE -eq 0 -and $rawList) {
-        $installedDistros = @(
-            $rawList | ForEach-Object { ($_ -replace "`0", "").Trim() } | Where-Object { $_ -ne "" -and $_ -notmatch "^docker-desktop" }
-        )
-    }
+    $installedDistros = @(Get-EvaWslDistributions -WslExe $wslExe)
 } catch {
+    # On a fresh Windows host the WSL stub can fail until --install runs.
+    if ($Resume -or $DistroName -or (Test-Path -LiteralPath $selectionPath)) { throw }
     $installedDistros = @()
 }
 
 if ($installedDistros.Count -eq 0) {
+    if ($Resume -or ($DistroName -and $DistroName -ne 'Ubuntu-24.04') -or
+        (-not $DistroName -and (Test-Path -LiteralPath $selectionPath))) {
+        throw "De gevraagde WSL-distributie is niet geïnstalleerd."
+    }
     Write-Host "[1/5] WSL2 + Ubuntu 24.04 is nog niet geïnstalleerd op deze laptop." -ForegroundColor Yellow
     if (-not (Test-IsAdmin)) {
         Write-Host "      Bevestig het Windows-beheerdersvenster (UAC) om WSL2 + Ubuntu automatisch aan te zetten..." -ForegroundColor Yellow
@@ -65,10 +67,7 @@ if ($installedDistros.Count -eq 0) {
     exit 0
 }
 
-if (-not $DistroName) {
-    $preferred = $installedDistros | Where-Object { $_ -match "^Ubuntu" } | Select-Object -First 1
-    $DistroName = if ($preferred) { $preferred } else { $installedDistros[0] }
-}
+$DistroName = Resolve-EvaWslDistro -Installed $installedDistros -Preferred $DistroName -SelectionPath $selectionPath
 Write-Host "[1/5] WSL2 Linux-omgeving gevonden: $DistroName" -ForegroundColor Green
 
 # Every ordinary install refuses an existing path. An explicit resume may
@@ -133,11 +132,7 @@ if ($pid1 -ne "systemd" -or $wslConfigChanged) {
 
 # Houd WSL2 op de achtergrond wakker (naast vmIdleTimeout=-1 in .wslconfig), zonder VBScript popup of dubbele processen!
 Remove-Item -Force (Join-Path $env:TEMP "eva-wsl-keepalive.vbs") -ErrorAction SilentlyContinue
-$hasKeepalive = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match "sleep\s+infinity" }
-if (-not $hasKeepalive) {
-    Start-Process -WindowStyle Hidden -FilePath $wslExe -ArgumentList @("-d", $DistroName, "-u", "root", "--", "sleep", "infinity") | Out-Null
-}
+Start-EvaWslKeepalive -WslExe $wslExe -Distro $DistroName
 
 # 5. Keep staging and firstboot in the same locked Linux process.
 $mode = if ($Resume) { "--resume" } else { "--fresh" }
@@ -180,6 +175,7 @@ if (-not $workingHost) {
     throw "Poort 8765 werd niet op tijd bereikbaar."
 }
 
+Save-EvaWslDistro -Distro $DistroName -SelectionPath $selectionPath
 $openUrl = "http://${workingHost}:8765/pair"
 Write-Host ""
 Write-Host "================================================================" -ForegroundColor Green

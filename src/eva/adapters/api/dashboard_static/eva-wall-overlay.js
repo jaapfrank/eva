@@ -20,6 +20,100 @@
   var evtSource = null;
   var reconnectTimer = null;
   var rootEl = null;
+  var videoEl = null, stopLocal = null, watchImage = null;
+  var packaged = (document.currentScript && document.currentScript.src || '').includes('/wall-assets/');
+  function report(event, id) {
+    fetch('/internal/v1/appliance/wall-dashboard/display-status', {
+      method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({event:event,overlay_id:id})
+    }).catch(function () {});
+  }
+
+  function openLocalCamera(video, overlayId, onPlaying, onFailure) {
+    const controller = new AbortController();
+    let pc, track, stream, frame, stopped = false, playing = false;
+    let timer = setTimeout(fail, 5000);
+
+    function stop() {
+      if (stopped) return;
+      stopped = true;
+      clearTimeout(timer);
+      controller.abort();
+      if (frame != null && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(frame);
+      video.onplaying = video.ontimeupdate = video.onerror = video.onended = null;
+      if (stream) stream.oninactive = null;
+      if (track) {
+        track.onended = track.onmute = null;
+        track.stop();
+      }
+      if (pc) {
+        pc.ontrack = pc.onconnectionstatechange = pc.oniceconnectionstatechange = null;
+        pc.close();
+      }
+      video.srcObject = null;
+    }
+    function fail() {
+      if (stopped) return;
+      stop();
+      onFailure();
+    }
+    function progress() {
+      if (stopped) return;
+      clearTimeout(timer);
+      timer = setTimeout(fail, 5000); // Detect a frozen stream too.
+      if (video.requestVideoFrameCallback) frame = video.requestVideoFrameCallback(progress);
+      if (!playing) {
+        playing = true;
+        onPlaying();
+      }
+    }
+    function receive(event) {
+      if (stopped || track || event.track.kind !== 'video') return;
+      try {
+        track = event.track;
+        track.onended = track.onmute = fail;
+        stream = (event.streams && event.streams[0]) || new MediaStream([track]);
+        stream.oninactive = video.onerror = video.onended = fail;
+        video.srcObject = stream;
+        if (video.requestVideoFrameCallback) frame = video.requestVideoFrameCallback(progress);
+        else {
+          video.onplaying = () => { if (video.videoWidth > 0 && video.videoHeight > 0) progress(); };
+          video.ontimeupdate = () => { if (playing) progress(); };
+        }
+        var start = video.play(); if (start) start.catch(fail);
+      } catch { fail(); }
+    }
+    async function connect() {
+      video.muted = video.autoplay = video.playsInline = true;
+      pc = new RTCPeerConnection({ iceServers: [] });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.ontrack = receive;
+      pc.onconnectionstatechange = pc.oniceconnectionstatechange = () => {
+        const lost = ['failed', 'disconnected', 'closed'];
+        if (lost.includes(pc.connectionState) || lost.includes(pc.iceConnectionState)) fail();
+      };
+      const offer = await pc.createOffer();
+      if (stopped) return;
+      const body = JSON.stringify({ offer: offer.sdp, overlay_id: overlayId });
+      await pc.setLocalDescription(offer);
+      if (stopped) return;
+      const response = await fetch('/internal/v1/appliance/wall-dashboard/camera-offer', {
+        method: 'POST', credentials: 'same-origin', redirect: 'error', signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' }, body
+      });
+      if (stopped || !response.ok) return fail();
+      const { answer, candidates } = await response.json();
+      if (stopped || typeof answer !== 'string' || !answer.trim() || !Array.isArray(candidates)) return fail();
+      await pc.setRemoteDescription({ type: 'answer', sdp: answer });
+      for (const candidate of candidates) {
+        if (stopped) return;
+        await pc.addIceCandidate(candidate);
+      }
+    }
+    connect().catch(fail);
+    return stop;
+  }
+
   var imgEl = null;
   var titleEl = null;
   var subEl = null;
@@ -34,7 +128,7 @@
     var st = document.createElement('style');
     st.id = 'eva-wall-overlay-css';
     st.textContent =
-      '#eva-wall-overlay{position:fixed;inset:0;z-index:95;display:none;flex-direction:column;' +
+      '#eva-wall-overlay{position:fixed;inset:0;z-index:10001;display:none;flex-direction:column;' +
       'background:rgba(4,9,20,0.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);' +
       'color:#f8fafc;padding:20px;gap:14px;box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif;}' +
       '#eva-wall-overlay.open{display:flex;}' +
@@ -138,6 +232,9 @@
     noticeEl.className = 'evo-notice';
 
     stage.appendChild(statusEl);
+    videoEl = document.createElement('video');
+    videoEl.className = 'evo-img';
+    stage.appendChild(videoEl);
     stage.appendChild(imgEl);
     stage.appendChild(noticeEl);
 
@@ -160,6 +257,11 @@
   var BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
 
   function teardownStream() {
+    if (stopLocal) stopLocal();
+    stopLocal = null;
+    clearInterval(watchImage);
+    watchImage = null;
+    if (videoEl) videoEl.classList.remove('visible');
     if (imgEl) {
       imgEl.classList.remove('visible');
       imgEl.src = BLANK_GIF;
@@ -224,7 +326,7 @@
     if (activeOverlay && activeOverlay.overlay_id === ov.overlay_id) return;
 
     ensureDom();
-    teardownStream();
+    closeLocalOverlay();
     wakeScreensaverIfNeeded(ov);
 
     var rem = Math.max(1, Number(ov.remaining_seconds || ov.duration_seconds) || 45);
@@ -233,18 +335,44 @@
     titleEl.textContent = String(ov.title || 'Live weergave');
     subEl.textContent = String(ov.subtitle || '');
 
+    if (ov.kind === 'media') {
+      if (!window.EvaDisplayNative || !window.EvaDisplayNative.openMedia ||
+          !/^youtube:[a-zA-Z0-9_-]{11}$/.test(ov.media_ref)) {
+        report('media-error-0', ov.overlay_id);
+        closeLocalOverlay();
+        return;
+      }
+      var nativePlayer = window.EvaDisplayNative;
+      stopLocal = function () { nativePlayer.closeMedia(ov.overlay_id); };
+      nativePlayer.openMedia(ov.overlay_id, ov.media_ref.slice(8), ov.muted !== false);
+      countdownTimer = setInterval(updateCountdown, 500);
+      return;
+    }
     if (ov.kind === 'live_camera' && ov.camera_entity_id) {
       badgeEl.style.display = 'inline-flex';
       noticeEl.classList.remove('visible');
       statusEl.textContent = 'Live videobeeld verbinden...';
       statusEl.style.display = 'block';
-      imgEl.classList.add('visible');
-      imgEl.src =
-        STREAM_API +
-        '?entity_id=' +
-        encodeURIComponent(ov.camera_entity_id) +
-        '&ovl=' +
-        encodeURIComponent(ov.overlay_id);
+      var current = activeOverlay;
+      videoEl.classList.add('visible');
+      stopLocal = openLocalCamera(videoEl, ov.overlay_id, function () {
+        if (activeOverlay !== current || document.hidden) return;
+        statusEl.style.display = 'none';
+        report('direct-video', ov.overlay_id);
+      }, function () {
+        if (activeOverlay !== current || document.hidden) return;
+        videoEl.classList.remove('visible');
+        imgEl.classList.add('visible');
+        imgEl.src = STREAM_API + '?entity_id=' + encodeURIComponent(ov.camera_entity_id)
+          + '&ovl=' + encodeURIComponent(ov.overlay_id);
+        watchImage = setInterval(function () {
+          if (current === activeOverlay && !document.hidden && imgEl.naturalWidth > 1) {
+            clearInterval(watchImage);
+            statusEl.style.display = 'none';
+            report('relay-image', ov.overlay_id);
+          }
+        }, 200);
+      });
     } else {
       badgeEl.style.display = 'none';
       statusEl.style.display = 'none';
@@ -260,22 +388,51 @@
 
   function pollOnce() {
     if (document.hidden) return;
+    var timer = pollTimer;
     fetch(OVERLAY_API, { credentials: 'same-origin', cache: 'no-store' })
-      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (r) { return r.ok ? r.json() : {}; })
       .then(function (data) {
-        if (!data) return;
+        if (!data || document.hidden || timer !== pollTimer) return;
         applyOverlay(data.overlay || null);
       })
       .catch(function () {});
   }
 
   function startPolling() {
-    if (pollTimer) return;
-    pollOnce();
+    if (pollTimer || evtSource || document.hidden) return;
+    if (packaged && typeof EventSource === 'function') {
+      var channel = evtSource = new EventSource(SSE_API);
+      channel.addEventListener('overlay', function (e) {
+        if (channel !== evtSource || document.hidden) return;
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+        applyOverlay(JSON.parse(e.data).overlay || null);
+      });
+      channel.onerror = function () {
+        if (channel !== evtSource) return;
+        if (channel.readyState === EventSource.CONNECTING) {
+          if (!reconnectTimer) reconnectTimer = setTimeout(closeLocalOverlay, 3000);
+          return;
+        }
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+        closeLocalOverlay();
+        channel.close();
+        evtSource = null;
+        pollTimer = setInterval(pollOnce, 1000);
+        pollOnce();
+      };
+      return;
+    }
     pollTimer = setInterval(pollOnce, 1000);
+    pollOnce();
   }
 
   function stopPolling() {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    if (evtSource) evtSource.close();
+    evtSource = null;
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -291,12 +448,29 @@
     }
   });
 
+  function registerPlayer() {
+    if (!document.hidden && window.EvaDisplayNative && window.EvaDisplayNative.openMedia) {
+      report('media-ready', '');
+    }
+  }
+  registerPlayer();
+  if (window.EvaDisplayNative && window.EvaDisplayNative.openMedia) {
+    setInterval(registerPlayer, 25000);
+    document.addEventListener('visibilitychange', registerPlayer);
+  }
+  if (packaged) report('local-dashboard');
+  window.addEventListener('pageshow', startPolling);
   window.addEventListener('pagehide', function () {
-    teardownStream();
+    closeLocalOverlay();
     stopPolling();
   });
 
   window.__evaWallOverlay = {
+    mediaState: function (id, state) {
+      if (!activeOverlay || activeOverlay.kind !== 'media' || id !== activeOverlay.overlay_id) return;
+      if (state === 'closed') dismissOverlay(true);
+      else report('media-' + state, id);
+    },
     applyOverlay: applyOverlay,
     dismissOverlay: dismissOverlay,
     getActive: function () { return activeOverlay; },

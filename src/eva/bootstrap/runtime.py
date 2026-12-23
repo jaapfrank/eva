@@ -127,7 +127,7 @@ from eva.bootstrap.runtime_settings import RuntimeSettings
 
 class PostgresHindsightMemoryRuntime:
     """Operational PostgreSQL readiness plus Hindsight as the only memory engine."""
-
+    _voice_room: Callable[[str, str], str | None] | None = None
     def __init__(
         self,
         engine: Engine,
@@ -158,6 +158,7 @@ class PostgresHindsightMemoryRuntime:
         household_provision_runtime=None,
     ) -> None:
         self._engine = engine
+        self._private_followup_store: PostgresSensoryEventStore | None = None
         self._memory = memory
         if type(conversation_maximum_requests) is not int or conversation_maximum_requests < 1:
             raise ValueError("conversation request limit must be a positive integer")
@@ -861,28 +862,11 @@ class PostgresHindsightMemoryRuntime:
                 return committed
             from eva.application.voice_context import current_voice_context
             voice = current_voice_context()
-            if voice is None and turn.text.strip().casefold() in {"/stop", "stop deze opdracht", "stop deze opdracht."}:
-                count = journal.request_conversation_stop(
-                    principal_id=turn.principal_id, conversation_id=turn.conversation_id,
-                    request_message_id=turn.message_id,
-                )
-                if count:
-                    return journal.commit_reply(turn, GroundedReply(
-                        conversation_id=turn.conversation_id, message_id=turn.message_id,
-                        text="Ik start geen verdere stappen voor de lopende opdracht. Een stap die al in behandeling is, kan nog afronden.",
-                        evidence_memory_ids=(), generated_at=turn.occurred_at,
-                        provider="runtime:conversation-stop-command",
-                    ))
-                # Accepted background work outlives its completed admission turn.
-                # Let the shared conversation use its existing task context and
-                # stop tools rather than falsely claiming there is no active work.
-            durable_recent = journal.recent(turn, exclude_message_id=turn.message_id)
-            recent = (voice.recent if voice is not None
-                      else tuple((*recent_messages, *durable_recent)[-12:]))
-            from eva.bootstrap.private_continuity import with_private_continuity
-            recent = with_private_continuity(self, turn, recent)
-            from eva.bootstrap.household_continuity import with_household_continuity
-            recent = with_household_continuity(self, turn, recent)
+            if voice is None:
+                from eva.bootstrap.conversation_stop import stop_command
+                stopped = stop_command(self, journal, turn)
+                if stopped is not None:
+                    return stopped
             latest_usage = ConversationModelUsage.unmeasured()
 
             def checkpoint(current, usage):
@@ -895,9 +879,37 @@ class PostgresHindsightMemoryRuntime:
                 journal.ensure_running(current)
 
             try:
-                candidate = self._conversation.respond(
-                    turn, recent, before_step=checkpoint, model_journal=journal,
-                )
+                if (voice is None and turn.conversation_id.startswith(("dashboard:", "voice:room:", "household:member:", "household:guest:"))
+                        and turn.audience.kind == "private_person" and "\n" not in turn.text
+                        and all(x is None for x in (turn.media_context, turn.reply_context,
+                                                   turn.project_id, turn.observation_binding))):
+                    from eva.application.direct_contact import current_utterance
+                    from eva.bootstrap.room_facts import room_answer
+                    # Recompute after admission, including local time. No client draft is trusted.
+                    answer = room_answer(self, turn, current_utterance(turn.text))
+                    if answer:
+                        checkpoint(turn, latest_usage)
+                        return journal.commit_reply(turn, GroundedReply(
+                            turn.conversation_id, turn.message_id, answer, (), turn.occurred_at,
+                            "core:public-computation",
+                        ))
+                from eva.bootstrap.private_continuity import with_private_continuity
+                if voice is not None:
+                    recent = voice.recent
+                else:
+                    history = journal.recent(turn, exclude_message_id=turn.message_id)
+                    if recent_messages and turn.conversation_id.startswith("telegram:") and turn.audience.kind == "private_person":
+                        recent = tuple(sorted((*history, *recent_messages), key=lambda m: m.occurred_at)[-12:])
+                    else:
+                        recent = (*recent_messages, *history)[-12:]
+                recent = with_private_continuity(self, turn, recent)
+                from eva.bootstrap.family_life import with_family_context
+                recent = with_family_context(self, turn, recent)
+                from eva.bootstrap.household_continuity import with_household_continuity
+                recent = with_household_continuity(self, turn, recent)
+                from eva.bootstrap.codex_work import codex_scope
+                with codex_scope(turn):
+                    candidate = self._conversation.respond(turn, recent, before_step=checkpoint, model_journal=journal)
                 checkpoint(turn, candidate.model_usage)
             except ConversationExecutionLimitReached:
                 candidate = GroundedReply(
@@ -1296,6 +1308,8 @@ def create_runtime_app() -> FastAPI:
         if delegated_work_service is None:
             raise ValueError("digital work requires the configured private owner service")
         delegated_work_service.digital_profile = build_digital_profile(settings, provider_bundle)
+        from eva.bootstrap.work_watch import configured_watch_source
+        delegated_work_service.watch_source = configured_watch_source(engine, provider_bundle)
     if settings.household_work_config_file is not None:
         if (not settings.household_voice_session_enabled
                 or delegated_research_profile is None):
@@ -1323,7 +1337,7 @@ def create_runtime_app() -> FastAPI:
     learning_tools = (() if human_understanding_actions is None
                       else human_understanding_actions.conversation_tools())
     from eva.bootstrap.public_lookup import PUBLIC_LOOKUP, build_public_lookup, public_lookup_guidance
-    public_lookup = build_public_lookup(settings, engine, delegated_work_actions)
+    public_lookup = build_public_lookup(settings, engine, delegated_work_actions, maximum_reply_words=identity.maximum_reply_words)
     public_lookup_tools = () if public_lookup is None else (PUBLIC_LOOKUP,)
     from eva.bootstrap.recent_activity import RecentActivityActions, RECENT_ACTIVITY
     from eva.bootstrap.private_activity import PrivateActivityHistory
@@ -1339,7 +1353,11 @@ def create_runtime_app() -> FastAPI:
     )
     activity_actions = RecentActivityActions(lambda: runtime._household_conversation_context,
         private_reader=PrivateActivityHistory(lambda: runtime))
-    activity_tools = (RECENT_ACTIVITY,)
+    from eva.bootstrap.codex_work import CODEX_TOOLS, CodexSessionActions
+    from eva.contracts.delegated_digital_work import CODEX_SESSION
+    codex = CODEX_SESSION in getattr(getattr(delegated_work_service, "digital_profile", None), "capability_ids", ())
+    codex_actions = (CodexSessionActions(lambda: runtime),) if codex else ()
+    activity_tools = (RECENT_ACTIVITY,) + (CODEX_TOOLS if codex else ())
     holostage_actions = HoloStageConversationActions(lambda: runtime)
     camera_photo_actions = CameraPhotoConversationActions(lambda: runtime)
     holostage_tools = (MANAGE_HOLOSTAGE, SEND_CAMERA_PHOTO)
@@ -1351,10 +1369,12 @@ def create_runtime_app() -> FastAPI:
     from eva.bootstrap.contact_catalog import discoverable_contact_actions
     discoverable_names = discoverable_contact_actions(settings.external_provider)
     proactive_delivery = _build_proactive_delivery(settings, engine)
-    from eva.bootstrap.eva_heartbeat_runtime import build_eva_heartbeat_bundle
-
+    from eva.bootstrap.eva_heartbeat_runtime import build_eva_heartbeat_bundle, _resolve_runtime_root
+    observation_root = _resolve_runtime_root()
     heartbeat_bundle = build_eva_heartbeat_bundle(
+        runtime_root=observation_root,
         engine=engine,
+        maintenance_model=lambda: model, runtime_loader=lambda: runtime,
         tenant_id=settings.background_tenant_id,
         installation_id=settings.background_installation_id,
         proactive_delivery=proactive_delivery,
@@ -1445,7 +1465,7 @@ def create_runtime_app() -> FastAPI:
             + (() if human_understanding_actions is None else (human_understanding_actions,))
             + (() if delegated_work_actions is None else (delegated_work_actions,))
             + (() if public_lookup is None else (public_lookup,))
-            + (activity_actions, holostage_actions, camera_photo_actions, heartbeat_bundle.tool_handler)
+            + codex_actions + (activity_actions, holostage_actions, camera_photo_actions, heartbeat_bundle.tool_handler)
         ),
     )
     contact_model = (None if settings.conversation_contact_model is None else
@@ -1458,8 +1478,9 @@ def create_runtime_app() -> FastAPI:
             conversation_tools=conversation_tools,
         ))
     from eva.bootstrap.private_continuity import search_private_history
+    from eva.operations.aide2_decisions import decision_for
     conversation = LivingConversation(
-        memory, model, identity, conversation_actions, contact_model=contact_model,
+        memory, model, identity, conversation_actions, contact_model=contact_model, outcome_advisor=decision_for,
         history_search=lambda turn, query: search_private_history(runtime, turn, query),
     )
     sensory_store = (
@@ -1491,7 +1512,8 @@ def create_runtime_app() -> FastAPI:
         )
     )
     idle_tasks = ()
-    service_tasks = ()
+    from eva.adapters.postgres.owner_result_mail import mail_tasks
+    service_tasks = mail_tasks(delegated_work_service)
     from eva.adapters.postgres.work_source_retention import WorkSourceRetention
     memory_outbox = PostgresMemoryOutbox(
         engine,
@@ -1586,6 +1608,10 @@ def create_runtime_app() -> FastAPI:
             )
 
         from eva.adapters.postgres.initiative_failure_context import recorded_failure
+        from eva.bootstrap.private_followup import (
+            PrivateExchangeSource, build_private_followup, private_window_open,
+        )
+        from eva.bootstrap.family_life import FamilyMoments
         context_review_store = (
             None if settings.background_principal_id is None else PostgresSensoryEventStore(
                 engine, tenant_id=settings.background_tenant_id,
@@ -1594,7 +1620,9 @@ def create_runtime_app() -> FastAPI:
                 initiative_authorizer=lambda: runtime._initiative_authority().policy(),
                 initiative_failure_context_reader=lambda intent_id, now: recorded_failure(
                     runtime._initiative_authority(), intent_id, now=now),
-                context_reviews_only=True, decision_lease_seconds=300,
+                context_reviews_only=True, private_followups_only=True, decision_lease_seconds=300,
+                private_exchange_reader=PrivateExchangeSource(lambda: runtime),
+                private_family_reader=FamilyMoments(settings.background_principal_id, lambda: runtime),
                 private_review_profile=getattr(model, "private_opportunity_profile", None),
                 private_capability_context_reader=(private_capability_context
                     if callable(getattr(model, "private_action_descriptors", None)) else None),
@@ -1604,11 +1632,16 @@ def create_runtime_app() -> FastAPI:
                     else delegated_work_service.private_initiative_work_context),
             )
         )
+        consider_one_private_opportunity = build_private_followup(
+            tick=heartbeat_bundle.private_followup_tick, runtime=lambda: runtime,
+            store=context_review_store, settings=settings, model=model, memory=memory,
+            identity=identity, budget=reflection_budget)
         if context_review_store is not None and proactive_delivery is not None:
             from eva.bootstrap.native_initiative_work import private_contact_delivery
             service_tasks = (*service_tasks,
                 private_contact_delivery(context_review_store, proactive_delivery,
-                    can_send=lambda: not runtime._cold_path.foreground_active))
+                    can_send=lambda: not runtime._cold_path.foreground_active
+                    and private_window_open(datetime.now(UTC))))
         expression_worker = (
             None
             if sensory_store is None or proactive_delivery is None
@@ -1634,8 +1667,9 @@ def create_runtime_app() -> FastAPI:
                 now=datetime.now(tz=UTC).replace(microsecond=0)
             )
 
-        # Legacy sensory/private-opportunity/prototype/release loops retired in favor of EvaHeartbeat (#101).
+        # Only the existing heartbeat can wake a private follow-up.
         idle_tasks = (
+            consider_one_private_opportunity,
             explore_one_interest,
             deliver_one_proactive_expression,
         )
@@ -1715,7 +1749,7 @@ def create_runtime_app() -> FastAPI:
         service_tasks = (*service_tasks, work_memory.run_once)
     service_tasks = (*service_tasks, heartbeat_bundle.service_task)
     from eva.bootstrap.native_initiative_work import (
-        admit_initiative_review, subscription_initiative_available,
+        subscription_initiative_available,
     )
     from eva.bootstrap.idle_capacity import idle_capacity_available
     runtime = PostgresHindsightMemoryRuntime(
@@ -1769,23 +1803,30 @@ def create_runtime_app() -> FastAPI:
         delegated_work_store._initiative_authority_loader = runtime._initiative_authority
     runtime._work_memory = None if delegated_work_service is None else work_memory
     runtime.heartbeat = heartbeat_bundle.engine
+    runtime._private_followup_store = locals().get("context_review_store")
     from eva.bootstrap.self_repair import compose_self_repair
     runtime._self_repair = compose_self_repair(runtime)
     from eva.bootstrap.component_maintenance import compose_component_maintenance
     runtime._component_maintenance = compose_component_maintenance(
         runtime, attention_store=locals().get("context_review_store"))
-    from eva.adapters.postgres.household_observation_probe import PostgresHouseholdObservationProbe
-    from eva.application.household_observation import HouseholdObservationLedger
-    from eva.bootstrap.delegated_work_service import _provider_release
-    _rel_sel = _provider_release()
-    runtime._household_observation = HouseholdObservationLedger(
-        release_id=f"rel-{_rel_sel.worker_program_sha256[:16]}-{_rel_sel.engine_release_sha256[:16]}",
-        runtime_metrics_probe=PostgresHouseholdObservationProbe(
-            engine,
-            tenant_id=settings.dashboard_tenant_id,
-            installation_id=settings.dashboard_installation_id,
-        ),
-    )
+    if settings.background_work_enabled:
+        from eva.adapters.postgres.household_observation_probe import PostgresHouseholdObservationProbe
+        from eva.application.household_observation import HouseholdObservationLedger, observation_file
+        from eva.bootstrap.delegated_work_service import _provider_release
+        _rel_sel = _provider_release()
+        runtime._household_observation = HouseholdObservationLedger(
+            state_file=observation_file(observation_root),
+            release_id=f"rel-{_rel_sel.worker_program_sha256[:16]}-{_rel_sel.engine_release_sha256[:16]}",
+            runtime_metrics_probe=PostgresHouseholdObservationProbe(
+                engine,
+                conversation_scope=external_timeline_scope(
+                    settings.background_tenant_id, settings.background_installation_id,
+                    "conversation journal scope is required",
+                ) if settings.background_tenant_id and settings.background_installation_id else None,
+                tenant_id=settings.dashboard_tenant_id,
+                installation_id=settings.dashboard_installation_id,
+            ),
+        )
     _last_idle_obs_monotonic = [0.0]
 
     def _observe_zero_token_idle_tick() -> str:
@@ -1830,9 +1871,9 @@ def create_runtime_app() -> FastAPI:
         settings, dashboard_voice=dashboard_voice
     )
     runtime._holostage_vision = HoloStageVisionBridge.from_runtime_settings(settings)
+    runtime._voice_room = getattr(getattr(provider_bundle, "event_source", None), "satellite_room", None)
     native_voice = (None if household_voice is None else household_voice.build_service(
-        runtime=runtime, engine=engine, work_server=household_work_server,
-    ))
+        runtime=runtime, engine=engine, work_server=household_work_server))
     runtime.embedded_lifespan = build_core_embedded_lifespan(  # type: ignore[attr-defined]
         engine=engine,
         runtime=runtime,

@@ -66,6 +66,7 @@ class DelegatedWorkWorker:
         self,
         *,
         fault_after: FaultPoint | None = None,
+        on_claim: Callable[[], None] | None = None,
         cancellation_event: asyncio.Event | None = None,
     ) -> WorkerDisposition:
         if cancellation_event is not None and cancellation_event.is_set():
@@ -73,13 +74,17 @@ class DelegatedWorkWorker:
         claim = None
         for offset in range(len(self._releases)):
             index = (self._release_index + offset) % len(self._releases)
-            claim = self._store.claim_next(worker_id=self._worker_id,
+            # Keep the event loop responsive to other calls, stop events and
+            # health probes while this slot waits for PostgreSQL.
+            claim = await asyncio.to_thread(self._store.claim_next, worker_id=self._worker_id,
                 release=self._releases[index], now=self._now())
             if claim is not None:
                 self._release_index = (index + 1) % len(self._releases)
                 break
         if claim is None:
             return "idle"
+        if on_claim is not None:
+            on_claim()
         if fault_after == "after_claim":
             return "crashed_before_call"
         # Let a process stop requested while claim_next was committing become
@@ -89,7 +94,7 @@ class DelegatedWorkWorker:
         # leaves the admitted task reclaimable when this short lease expires.
         if cancellation_event is not None and cancellation_event.is_set():
             return "crashed_before_call"
-        call = self._store.start_call(claim, now=self._now())
+        call = await asyncio.to_thread(self._store.start_call, claim, now=self._now())
         if call is None:
             return "idle"
         if fault_after == "after_call_started":
@@ -114,16 +119,16 @@ class DelegatedWorkWorker:
             with suppress(asyncio.CancelledError):
                 await cancellation_watcher
         if await asyncio.to_thread(self._store.stop_requested, call):
-            self._store.record_stopped(call, usage=outcome.usage, now=self._now())
+            await asyncio.to_thread(self._store.record_stopped, call, usage=outcome.usage, now=self._now())
             return "stopped"
         if outcome.result is not None:
             completed_at = _parse_timestamp(outcome.result.completed_at)
             try:
-                self._store.record_success(call, outcome.result, now=completed_at)
+                await asyncio.to_thread(self._store.record_success, call, outcome.result, now=completed_at)
             except DelegatedWorkConflict:
                 if not await asyncio.to_thread(self._store.stop_requested, call):
                     raise
-                self._store.record_stopped(call, usage=outcome.usage, now=self._now())
+                await asyncio.to_thread(self._store.record_stopped, call, usage=outcome.usage, now=self._now())
                 return "stopped"
             return "succeeded"
         assert outcome.error_fingerprint is not None
@@ -140,8 +145,7 @@ class DelegatedWorkWorker:
         if outcome.status == "provider_transient" and outcome.provider_status_code == 429:
             ambiguous = False
         try:
-            self._store.record_failure(
-                call,
+            await asyncio.to_thread(self._store.record_failure, call,
                 usage=outcome.usage,
                 error_code=outcome.status,
                 error_fingerprint=outcome.error_fingerprint,
@@ -152,7 +156,7 @@ class DelegatedWorkWorker:
         except DelegatedWorkConflict:
             if not await asyncio.to_thread(self._store.stop_requested, call):
                 raise
-            self._store.record_stopped(call, usage=outcome.usage, now=self._now())
+            await asyncio.to_thread(self._store.record_stopped, call, usage=outcome.usage, now=self._now())
             return "stopped"
         return "ambiguous" if ambiguous else "failed"
 

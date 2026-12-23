@@ -3,6 +3,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import hashlib
 from uuid import UUID
+from typing import Never
+
+from eva.application.telegram_pairing import TelegramPairingResponder
 import pytest
 
 from eva.application.conversation import GroundedReply
@@ -16,6 +19,30 @@ from eva.application.telegram_ingress import (
     TelegramProviderRateLimited,
 )
 from eva.application.memory_audience import TelegramGroupConsentReference
+
+
+def _unexpected(*args: object, **kwargs: object) -> Never:
+    raise AssertionError((args, kwargs))
+
+
+class _NoStop:
+    stop_pending = _unexpected
+
+
+class _NoLateRejection:
+    reject_admitted = _unexpected
+
+
+class _NoDelivery:
+    prepare_reply = fail_processing = claim_delivery = _unexpected
+    acknowledge_delivery = mark_delivery_ambiguous = _unexpected
+
+
+class _NoPairing(TelegramPairingResponder):
+    def __init__(self) -> None:
+        pass
+
+    begin = confirm = _unexpected
 
 
 NOW = datetime(2026, 8, 24, 12, 0, tzinfo=UTC)
@@ -48,7 +75,7 @@ def test_worker_binds_each_sender_to_its_own_principal_and_rejects_unknown() -> 
             delivered.append((message.update_id, text))
             return f"telegram:{message.chat_id}:900{message.update_id}"
 
-    class Core:
+    class Core(_NoStop):
         def respond(self, message, *, principal_id, audience):  # type: ignore[no-untyped-def]
             calls.append((message.update_id, principal_id))
             text = f"Dag {principal_id}"
@@ -61,7 +88,7 @@ def test_worker_binds_each_sender_to_its_own_principal_and_rejects_unknown() -> 
                 hashlib.sha256(text.encode()).hexdigest(),
             )
 
-    class Store:
+    class Store(_NoLateRejection):
         def next_offset(self):  # type: ignore[no-untyped-def]
             return 0
 
@@ -85,11 +112,17 @@ def test_worker_binds_each_sender_to_its_own_principal_and_rejects_unknown() -> 
                 job.message, job.principal_id, "delivery_claimed", 3, job.reply
             )
 
-        def acknowledge_delivery(self, job, receipt, *, now):  # type: ignore[no-untyped-def]
-            assert receipt.endswith(f"900{job.message.update_id}")
+        def acknowledge_delivery(self, job, provider_message_id, *, now):  # type: ignore[no-untyped-def]
+            assert provider_message_id.endswith(f"900{job.message.update_id}")
 
         def mark_delivery_ambiguous(self, job, error, *, now):  # type: ignore[no-untyped-def]
             raise AssertionError((job, error, now))
+
+    observed: list[tuple[str, str]] = []
+
+    def observe(person: str, chat: str) -> None:
+        observed.append((person, chat))
+        raise OSError("offline ledger")
 
     class Commands:
         def handle(  # type: ignore[no-untyped-def]
@@ -127,11 +160,13 @@ def test_worker_binds_each_sender_to_its_own_principal_and_rejects_unknown() -> 
         Store(),
         bindings,
         delegated_work_commands=Commands(),
+        on_private_delivery=observe,
         tenant_id="11111111-1111-1111-1111-111111111111",
         installation_id="22222222-2222-2222-2222-222222222222",
     )
 
     assert worker.run_once() == "processed"
+    assert observed == [("person:jaap", "101"), ("person:frank", "202")]
     assert calls == [(2, "person:frank")]
     assert delivered == [(1, "Onderzoek gestart"), (2, "Dag person:frank")]
     assert rejected == [(3, "sender_or_chat_not_authorized")]
@@ -164,23 +199,23 @@ def test_one_person_can_bind_multiple_distinct_telegram_accounts() -> None:
 
 
 def test_dynamic_private_binding_reaches_normal_core_without_static_fallback() -> None:
-    message = _message(10, 303, "Ken je mij nog?")
+    original = _message(10, 303, "Ken je mij nog?")
     core_calls = []
     delivered: list[str] = []
 
     class Provider:
         def poll(self, *, offset):  # type: ignore[no-untyped-def]
             assert offset == 0
-            return (message,)
+            return (original,)
 
-        def send_reply(self, inbound, text):  # type: ignore[no-untyped-def]
-            assert inbound == message
+        def send_reply(self, message, text):  # type: ignore[no-untyped-def]
+            assert message == original
             delivered.append(text)
             return "telegram:303:910"
 
-    class Core:
-        def respond(self, inbound, *, principal_id, audience):  # type: ignore[no-untyped-def]
-            core_calls.append((inbound, principal_id, audience))
+    class Core(_NoStop):
+        def respond(self, message, *, principal_id, audience):  # type: ignore[no-untyped-def]
+            core_calls.append((message, principal_id, audience))
             import hashlib
 
             text = "Ja, jij bent dezelfde persoon."
@@ -191,16 +226,16 @@ def test_dynamic_private_binding_reaches_normal_core_without_static_fallback() -
                 hashlib.sha256(text.encode()).hexdigest(),
             )
 
-    class Store:
+    class Store(_NoLateRejection):
         def next_offset(self):  # type: ignore[no-untyped-def]
             return 0
 
-        def reject(self, inbound, *, reason):  # type: ignore[no-untyped-def]
-            raise AssertionError((inbound, reason))
+        def reject(self, message, *, reason):  # type: ignore[no-untyped-def]
+            raise AssertionError((message, reason))
 
-        def admit(self, inbound, *, principal_id):  # type: ignore[no-untyped-def]
+        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
             assert principal_id == "person:jaap"
-            return TelegramIngressJob(inbound, principal_id, "admitted", 1)
+            return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):  # type: ignore[no-untyped-def]
             return TelegramIngressJob(
@@ -215,8 +250,8 @@ def test_dynamic_private_binding_reaches_normal_core_without_static_fallback() -
                 job.message, job.principal_id, "claimed", 3, job.reply
             )
 
-        def acknowledge_delivery(self, job, receipt, *, now):  # type: ignore[no-untyped-def]
-            assert receipt == "telegram:303:910"
+        def acknowledge_delivery(self, job, provider_message_id, *, now):  # type: ignore[no-untyped-def]
+            assert provider_message_id == "telegram:303:910"
 
         def mark_delivery_ambiguous(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
@@ -254,30 +289,23 @@ def test_group_only_static_sender_conflicts_with_private_dynamic_binding() -> No
         def poll(self, *, offset):  # type: ignore[no-untyped-def]
             return (message,)
 
-        def send_reply(self, inbound, text):  # type: ignore[no-untyped-def]
-            raise AssertionError((inbound, text))
+        def send_reply(self, message, text):  # type: ignore[no-untyped-def]
+            raise AssertionError((message, text))
 
-    class Core:
+    class Core(_NoStop):
         def respond(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
 
-    class Store:
+    class Store(_NoDelivery, _NoLateRejection):
         def next_offset(self):  # type: ignore[no-untyped-def]
             return 0
 
-        def reject(self, inbound, *, reason):  # type: ignore[no-untyped-def]
-            rejected.append((inbound.update_id, reason))
+        def reject(self, message, *, reason):  # type: ignore[no-untyped-def]
+            rejected.append((message.update_id, reason))
             return "rejected"
 
         def admit(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
-
-    class Pairing:
-        def begin(self, **kwargs):  # type: ignore[no-untyped-def]
-            raise AssertionError(kwargs)
-
-        def confirm(self, **kwargs):  # type: ignore[no-untyped-def]
-            raise AssertionError(kwargs)
 
     class DynamicBindings:
         def resolve(self, *, telegram_user_id, chat_id):  # type: ignore[no-untyped-def]
@@ -294,7 +322,7 @@ def test_group_only_static_sender_conflicts_with_private_dynamic_binding() -> No
         Core(),
         Store(),
         static_bindings,
-        pairing=Pairing(),
+        pairing=_NoPairing(),
         dynamic_bindings=DynamicBindings(),
     )  # type: ignore[arg-type]
 
@@ -320,18 +348,11 @@ def test_dynamic_binding_never_grants_group_access_and_conflicts_fail_closed() -
         def send_reply(self, message, text):  # type: ignore[no-untyped-def]
             raise AssertionError((message, text))
 
-    class Core:
+    class Core(_NoStop):
         def respond(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
 
-    class Pairing:
-        def begin(self, **kwargs):  # type: ignore[no-untyped-def]
-            raise AssertionError(kwargs)
-
-        def confirm(self, **kwargs):  # type: ignore[no-untyped-def]
-            raise AssertionError(kwargs)
-
-    class Store:
+    class Store(_NoDelivery, _NoLateRejection):
         def next_offset(self):  # type: ignore[no-untyped-def]
             return 0
 
@@ -360,7 +381,7 @@ def test_dynamic_binding_never_grants_group_access_and_conflicts_fail_closed() -
                 TelegramPrincipalBinding(101, "person:jaap", ("101",)),
             )
         ),
-        pairing=Pairing(),
+        pairing=_NoPairing(),
         dynamic_bindings=DynamicBindings(),
     )  # type: ignore[arg-type]
 
@@ -389,23 +410,23 @@ def test_dynamic_private_binding_does_not_inherit_static_group_consent_scope() -
         def poll(self, *, offset):  # type: ignore[no-untyped-def]
             return (message,)
 
-        def send_reply(self, inbound, text):  # type: ignore[no-untyped-def]
+        def send_reply(self, message, text):  # type: ignore[no-untyped-def]
             delivered.append(text)
             return "telegram:303:935"
 
-    class Core:
+    class Core(_NoStop):
         def respond(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
 
-    class Store:
+    class Store(_NoLateRejection):
         def next_offset(self):  # type: ignore[no-untyped-def]
             return 0
 
         def reject(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
 
-        def admit(self, inbound, *, principal_id):  # type: ignore[no-untyped-def]
-            return TelegramIngressJob(inbound, principal_id, "admitted", 1)
+        def admit(self, message, *, principal_id):  # type: ignore[no-untyped-def]
+            return TelegramIngressJob(message, principal_id, "admitted", 1)
 
         def prepare_reply(self, job, reply, *, now):  # type: ignore[no-untyped-def]
             return TelegramIngressJob(
@@ -420,8 +441,8 @@ def test_dynamic_private_binding_does_not_inherit_static_group_consent_scope() -
                 job.message, job.principal_id, "claimed", 3, job.reply
             )
 
-        def acknowledge_delivery(self, job, receipt, *, now):  # type: ignore[no-untyped-def]
-            assert receipt == "telegram:303:935"
+        def acknowledge_delivery(self, job, provider_message_id, *, now):  # type: ignore[no-untyped-def]
+            assert provider_message_id == "telegram:303:935"
 
         def mark_delivery_ambiguous(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
@@ -478,7 +499,7 @@ def test_pairing_commands_bypass_core_but_use_the_normal_delivery_ledger() -> No
             calls.append(("send", message.update_id))
             return f"telegram:{message.chat_id}:{message.message_id}"
 
-    class Core:
+    class Core(_NoStop):
         def respond(self, message, *, principal_id, audience):  # type: ignore[no-untyped-def]
             calls.append(("core", message.update_id))
             import hashlib
@@ -491,7 +512,7 @@ def test_pairing_commands_bypass_core_but_use_the_normal_delivery_ledger() -> No
                 hashlib.sha256(text.encode()).hexdigest(),
             )
 
-    class Store:
+    class Store(_NoLateRejection):
         def next_offset(self):  # type: ignore[no-untyped-def]
             return 0
 
@@ -517,7 +538,7 @@ def test_pairing_commands_bypass_core_but_use_the_normal_delivery_ledger() -> No
                 job.message, job.principal_id, "claimed", 3, job.reply
             )
 
-        def acknowledge_delivery(self, job, receipt, *, now):  # type: ignore[no-untyped-def]
+        def acknowledge_delivery(self, job, provider_message_id, *, now):  # type: ignore[no-untyped-def]
             calls.append(("ack", job.message.update_id))
 
         def mark_delivery_ambiguous(self, *args, **kwargs):  # type: ignore[no-untyped-def]
@@ -571,7 +592,7 @@ def test_group_message_requires_private_person_consent_before_core_or_memory() -
             calls.append(("send", message.update_id))
             return f"telegram:{message.chat_id}:{message.message_id}"
 
-    class Core:
+    class Core(_NoStop):
         def respond(self, message, *, principal_id, audience):  # type: ignore[no-untyped-def]
             calls.append(("core", message.update_id))
             audiences.append(audience)
@@ -585,10 +606,12 @@ def test_group_message_requires_private_person_consent_before_core_or_memory() -
             )
 
     class NoPrivateDraft:
+        respond_stream = _unexpected
+
         def send_reply_draft(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
 
-    class Store:
+    class Store(_NoLateRejection):
         def next_offset(self):  # type: ignore[no-untyped-def]
             return 0
 
@@ -612,7 +635,7 @@ def test_group_message_requires_private_person_consent_before_core_or_memory() -
                 job.message, job.principal_id, "claimed", 3, job.reply
             )
 
-        def acknowledge_delivery(self, job, receipt, *, now):  # type: ignore[no-untyped-def]
+        def acknowledge_delivery(self, job, provider_message_id, *, now):  # type: ignore[no-untyped-def]
             calls.append(("ack", job.message.update_id))
 
         def mark_delivery_ambiguous(self, *args, **kwargs):  # type: ignore[no-untyped-def]
@@ -661,7 +684,7 @@ def test_group_message_requires_private_person_consent_before_core_or_memory() -
         ),
         group_consent=TelegramGroupConsentResponder(ConsentStore()),
         reply_drafts=NoPrivateDraft(),
-        streaming_core=object(),
+        streaming_core=NoPrivateDraft(),
     )  # type: ignore[arg-type]
 
     assert worker.run_once() == "processed"
@@ -684,11 +707,11 @@ def test_group_message_without_consent_never_reaches_core() -> None:
         def send_reply(self, message, text):  # type: ignore[no-untyped-def]
             raise AssertionError((message, text))
 
-    class Core:
+    class Core(_NoStop):
         def respond(self, message, *, principal_id, audience):  # type: ignore[no-untyped-def]
             raise AssertionError((message, principal_id))
 
-    class Store:
+    class Store(_NoDelivery):
         def next_offset(self):  # type: ignore[no-untyped-def]
             return 0
 
@@ -749,7 +772,7 @@ def test_private_core_uses_ephemeral_drafts_but_keeps_one_final_delivery() -> No
                 raise AssertionError("rate-limited draft route was called again")
             events.append(("draft", message.sender_id, text))
 
-    class Core:
+    class Core(_NoStop):
         def respond(self, message, *, principal_id, audience):  # type: ignore[no-untyped-def]
             assert message.sender_id in {202, 303}
             text = (
@@ -785,7 +808,7 @@ def test_private_core_uses_ephemeral_drafts_but_keeps_one_final_delivery() -> No
                 hashlib.sha256(text.encode()).hexdigest(),
             )
 
-    class Store:
+    class Store(_NoLateRejection):
         def next_offset(self):  # type: ignore[no-untyped-def]
             return 0
 
@@ -808,8 +831,8 @@ def test_private_core_uses_ephemeral_drafts_but_keeps_one_final_delivery() -> No
                 job.message, job.principal_id, "claimed", 3, job.reply
             )
 
-        def acknowledge_delivery(self, job, receipt, *, now):  # type: ignore[no-untyped-def]
-            assert receipt.startswith(f"telegram:{job.message.chat_id}:")
+        def acknowledge_delivery(self, job, provider_message_id, *, now):  # type: ignore[no-untyped-def]
+            assert provider_message_id.startswith(f"telegram:{job.message.chat_id}:")
 
         def mark_delivery_ambiguous(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError((args, kwargs))
@@ -844,7 +867,36 @@ def test_private_core_uses_ephemeral_drafts_but_keeps_one_final_delivery() -> No
 
 
 
-@pytest.mark.parametrize("transient", [False, True])
+def test_poll_rate_limit_preserves_offset_and_can_be_interrupted():
+    from threading import Event
+    from unittest.mock import Mock, call
+
+    provider, core, store = Mock(), Mock(), Mock()
+    store.next_offset.return_value = 41
+    provider.poll.side_effect = [TelegramProviderRateLimited(31), ()]
+    worker = TelegramIngressWorker(provider, core, store, TelegramPrincipalBindings((
+        TelegramPrincipalBinding(101, "owner", ("101",)),
+    )))
+    waits = []
+
+    class Shutdown(Event):
+        def wait(self, timeout=None):
+            if timeout == 31:
+                waits.append(timeout)
+                self.set()
+            return super().wait(timeout)
+
+    assert worker.run_once_interruptible(Shutdown()) == "rate_limited"
+    assert waits == [31]
+    assert provider.poll.call_args_list == [call(offset=41)]
+    assert worker.run_once_interruptible(Event()) == "idle"
+    assert provider.poll.call_args_list == [call(offset=41)] * 2
+    assert not core.mock_calls
+    provider.send_reply.assert_not_called()
+    store.admit.assert_not_called()
+
+
+@pytest.mark.parametrize("transient", [False, True, "limited"])
 def test_interruptible_poller_stops_exact_pending_turn_without_acknowledging_ahead(transient):
     from threading import Event
     from dataclasses import replace
@@ -863,6 +915,8 @@ def test_interruptible_poller_stops_exact_pending_turn_without_acknowledging_ahe
                 return (active,)
             if transient and not self.failed:
                 self.failed = True
+                if transient == "limited":
+                    raise TelegramProviderRateLimited(17)
                 raise RuntimeError("temporary poll failure")
             if middle_entered.is_set():
                 middle_polled.set()
@@ -894,13 +948,27 @@ def test_interruptible_poller_stops_exact_pending_turn_without_acknowledging_ahe
         def claim_delivery(self, job, *, now):
             return job
         def acknowledge_delivery(self, *args, **kwargs): pass
-        def reject(self, message, *, reason): rejected.append(message.update_id)
+        def reject(self, message, *, reason):
+            rejected.append(message.update_id)
+            return "rejected"
+        def reject_admitted(self, job, *, reason, now):
+            raise AssertionError("unexpected rejection")
         def fail_processing(self, job, error, *, now): raise error
         def mark_delivery_ambiguous(self, job, error, *, now): raise error
     worker = TelegramIngressWorker(Provider(), Core(), Store(), TelegramPrincipalBindings((
         TelegramPrincipalBinding(101, "owner", ("101",)),
     )))
-    assert worker.run_once_interruptible(Event()) == "processed"
+    waits = []
+
+    class ControlWait(Event):
+        def wait(self, timeout=None):
+            if timeout == 17:
+                waits.append(timeout)
+                return False
+            return super().wait(timeout)
+
+    assert worker.run_once_interruptible(ControlWait()) == "processed"
+    assert waits == ([17] if transient == "limited" else [])
     assert stopped == [1] and delivered == [1] and admitted == [1]
     assert len(offsets) >= 2 and set(offsets) == {1}  # No acknowledgement ahead.
     from concurrent.futures import ThreadPoolExecutor
@@ -940,3 +1008,86 @@ def test_native_stop_http_adapter_requires_an_exact_target_receipt(monkeypatch):
     wrong = True
     with pytest.raises(RuntimeError, match="not confirmed"):
         adapter.stop_pending(message, stop_message=_message(2, 101, "/stop"), principal_id="owner", audience=MemoryAudience.private_person(principal_id="owner"))
+
+
+@pytest.mark.parametrize("outcome", ["slow", "rate", "broken", "core_error"])
+def test_real_adapter_drafts_overlap_work_but_never_outlive_final_delivery(outcome, monkeypatch):
+    from threading import Event
+    from unittest.mock import Mock
+    from eva.application.memory_audience import MemoryAudience
+    from eva.adapters.connectors.telegram import TelegramBotApiAdapter
+
+    bot = TelegramBotApiAdapter(bot_token="123456:fixture")
+    started, release, settled = Event(), Event(), Event()
+    calls = []
+    tick = [1.0]
+    resp = TelegramCoreReply("telegram:101", "telegram:101:102", "Klaar", hashlib.sha256(b"Klaar").hexdigest())
+
+    def network(method, payload, **kw):
+        assert method == "sendMessageDraft"
+        calls.append(payload["text"])
+        started.set()
+        try:
+            if not release.wait(2):
+                calls.append("blocked the core")
+            if outcome == "rate":
+                raise TelegramProviderRateLimited(30)
+            if outcome == "broken":
+                raise OSError()
+            return True
+        finally:
+            settled.set()
+
+    def stream(message, *, principal_id, audience, on_delta):
+        assert started.wait(1)
+        assert not settled.is_set()
+        tick[0] += 2
+        on_delta("Klaar")
+        assert not settled.is_set()
+        release.set()
+        if outcome == "core_error":
+            raise ValueError("core failure")
+        return resp
+
+    monkeypatch.setattr(bot, "_call", network)
+    core = Mock()
+    core.respond_stream.side_effect = stream
+    core.respond.return_value = resp
+    worker = TelegramIngressWorker(bot, core, Mock(), TelegramPrincipalBindings((
+        TelegramPrincipalBinding(101, "person:p", ("101",)),)),
+        reply_drafts=bot, streaming_core=core, draft_clock=lambda: tick[0])
+
+    def invoke():
+        return worker._respond_core(_message(2, 101), principal_id="person:p",
+            audience=MemoryAudience.private_person(principal_id="person:p"))
+
+    if outcome == "core_error":
+        with pytest.raises(ValueError, match="core failure"):
+            invoke()
+    else:
+        assert invoke() is resp
+    assert settled.is_set() and calls == [""]
+    core.respond.assert_not_called()
+    if outcome == "rate":
+        tick[0] += 20
+        assert invoke() is resp
+        core.respond.assert_called_once()
+    core.respond_stream.assert_called_once()
+
+
+def test_draft_worker_failure_still_answers_once(monkeypatch):
+    from unittest.mock import Mock
+    from eva.application.memory_audience import MemoryAudience
+    from eva.application import telegram_ingress as ingress
+
+    def exhausted(*args, **kwargs):
+        raise RuntimeError("no draft thread available")
+
+    monkeypatch.setattr(ingress.ThreadPoolExecutor, "submit", exhausted)
+    core, bot = Mock(), Mock(concurrent_reply_drafts=True)
+    worker = TelegramIngressWorker(bot, core, Mock(), TelegramPrincipalBindings((
+        TelegramPrincipalBinding(101, "person:p", ("101",)),)), reply_drafts=bot, streaming_core=core)
+    assert worker._respond_core(_message(2, 101), principal_id="person:p",
+        audience=MemoryAudience.private_person(principal_id="person:p")) is core.respond.return_value
+    core.respond.assert_called_once()
+    core.respond_stream.assert_not_called()

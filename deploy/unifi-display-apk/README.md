@@ -1,6 +1,39 @@
 # Eva Hoofdscherm APK v2 voor Ubiquiti UniFi Connect Display (`UC-Display21`)
 
-Dit pakket ontgrendelt elke **Ubiquiti UniFi Connect Display (`UC-Display21` / `UC-Display-SE-21`, 21,5" Full HD, Android 9 `arm64-v8a`)** als centraal **Gezins-Hoofdscherm** van Eva — met werkende **ingebouwde microfoon, stereo speakers, hardware echo-onderdrukking (AEC), altijd-aan `"Hey Eva"` en automatische netwerk-ontdekking** in elk huishouden (zonder hardcoded IP-adressen).
+## Uitspraak van opdrachtresultaten op de schermserver
+
+Bij een live gesprek met Eva Spraak blijft de microfoon verbonden met Realtime. Op een Linux-schermserver kan de gecontroleerde uitspraak van een kernantwoord buiten de Android WebView draaien. Zo hoeft het scherm tijdens het gesprek geen tweede WebRTC-verbinding te openen. Dezelfde Realtime-stem blijft beschikbaar.
+
+Maak hiervoor een aparte Python 3.12-omgeving met de versies in [requirements-codex.lock](../voice-session/requirements-codex.lock). Stel `EVA_DISPLAY_READER_PYTHON` voor de schermdienst in op het absolute pad van de Python-interpreter in die omgeving. De schermdienst moet de bijbehorende `src/eva/voice_service/display_reader.py` kunnen lezen. Zonder deze configuratie blijft de bestaande voorlezer in de browser beschikbaar.
+
+De nieuwe versie van het gezinsbord en de server bevestigen beide `display_audio` tijdens het verbinden. De server accepteert de exacte tekst één keer voor de actieve, gekoppelde beurt. Het afgeschermde hulpproces heeft geen microfoon of eigen aanmelding. Na controle van de uitspraak speelt het scherm een tijdelijk WAV-fragment af. Een mislukte uitspraak laat de tekst staan en herhaalt geen opdracht.
+
+Test met meerdere vervolgvragen, een onderbreking en een nieuw gesprek. Vergelijk bij normale afsluiting de tellers `submitted`, `core_replies` en `played_replies`. Een geslaagde browsertest bewijst nog geen stabiliteit op het fysieke scherm.
+
+## Eva Spraak 2.6.1 voor UniFi Connect
+
+Werk **Eva Spraak** bij met dezelfde pakketnaam `nl.jaapfrank.eva.display.voice` en dezelfde ondertekeningssleutel. De versiecode gaat van 9 naar 10. Laat de app en de appgegevens staan om de bestaande koppeling te behouden. Eva Hoofdscherm heeft een andere pakketnaam.
+
+Bij tijdelijk verbindingsverlies, een serverfout of een ontbrekend spraakscript probeert de app de opgeslagen bestemming opnieuw. Een Android-foutpagina annuleert deze poging niet meer. Installeren via UniFi Connect blijft nodig voor dit herstel. De server bepaalt wanneer een extra voorlezer nodig is.
+
+Op de gekoppelde pagina `/wand` gebruikt Eva sinds versie 2.4.0 Android AudioRecord en een lokale Java-implementatie van de Rust-herkenner met dezelfde modelgewichten. Na de eerste ontvangen audio verschijnt **“Hé Eva” luistert via Android**. In rust verlaat geen audio de microfoondraad. Na activering levert Android de aanloop en de rest van de zin via één berichtpoort aan de gekoppelde pagina. Daar krijgt het gesprek één uitgaande audiotrack. De bestaande stemcontrole beoordeelt iedere uitspraak apart. Bij pauze, instellingen of navigatie sluit de app de microfoon.
+
+Vanaf versie 2.5.0 bevat de APK ook de vaste HTML, CSS en JavaScript voor het gezinsbord. De server controleert bij elk bezoek aan `/wand` eerst de koppeling. De app meldt in de useragent `EvaWall/<sha256>` met de vingerafdruk van de vaste HTML en beide scripts voor het bord. Bij gelijke versies laadt de WebView de drie bestanden uit de APK. De app beantwoordt uitsluitend de bijbehorende GET-verzoeken op de ingestelde HTTPS-host en poort. Bij versieverschil levert de server het volledige bord. Via `/wand?web=1` kun je de serverversie rechtstreeks openen.
+
+De bundel bevat geen gezinsgegevens. Agenda, camera, bevoegdheden, schoolinformatie en spraak blijven via de bestaande serverroutes lopen. Het scherm heeft een actieve verbinding met Eva nodig. De schoolmodule wordt alleen aangevraagd als de server het scherm daarvoor heeft aangewezen.
+
+Werk eerst de schermserver bij. Oudere APK's blijven het volledige bord laden. Controleer bij een upgrade het certificaat van de vorige installatie en test op het echte scherm ook een vervolgvraag, een andere spreker en terugkeer uit de achtergrond.
+
+Bouw de aparte variant met JDK 17, Android SDK 33, Python 3.8 of hoger en Gradle 8.5 vanuit deze map.
+
+```bash
+gradle --no-daemon -PevaSideBySide testDebugUnitTest assembleRelease
+bash ci/check-wall-assets.sh app/build/outputs/apk/release/app-release.apk
+```
+
+Standaard leest de bouwstap de vaste bronnen uit deze repository. Bij een lokale installatie met een afwijkende sjabloon kun je voor beide opdrachten `EVA_WALL_HTML_FILE` instellen op het absolute pad naar de ongewijzigde UTF-8-waarde van de constante `WALL_DASHBOARD_HTML`. Gebruik hiervoor uitsluitend een gecontroleerde statische bron. Een gedownloade of ingevulde pagina kan privégegevens bevatten. De twee scripts komen altijd uit de repository.
+
+De Gradle-uitvoer is een testbuild. Onderteken voor gebruik het bestand in `app/build/outputs/apk/release/` met een eigen stabiele sleutel en controleer pakket, versie, certificaat en rechten. Bewaar de sleutel buiten de bronmap. Test op het scherm een zin zonder pauze, een tik met direct gesproken woorden, een correctie, een lange opdracht en terugkeer uit de achtergrond. De scripts hieronder ondersteunen beide pakketten en weigeren een wisseling tussen de twee bij een update.
 
 ---
 

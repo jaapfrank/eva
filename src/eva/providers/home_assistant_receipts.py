@@ -13,6 +13,12 @@ import re
 from eva.contracts.canonical_json import canonical_json_bytes
 
 
+STATE_PREFIX = "/api/states/"
+STATE_RESOURCE = re.compile(re.escape(STATE_PREFIX) + r"[a-z_]+\.[a-z0-9_]{1,140}")
+BINARY_SERVICE = re.compile(r"/api/services/([a-z_]+)/(turn_on|turn_off)")
+SET_TEMPERATURE = "/api/services/climate/set_temperature"
+SET_HVAC_MODE = "/api/services/climate/set_hvac_mode"
+SET_VOLUME = "/api/services/media_player/volume_set"
 OBSERVATION_ACTION_NAMES = frozenset({"home_assistant_request", "read_home_assistant_inventory"})
 
 
@@ -25,8 +31,10 @@ def receipt_presentation(receipt, view):
     metadata = view.get("model_projection")
     proof = output.get("proof")
     key = metadata.get("observation_key") if isinstance(metadata, dict) else None
-    observation = output.get(key) if key in {"result", "inventory"} else None
-    manifest = view.get(key) if key in {"result", "inventory"} else None
+    if not isinstance(key, str) or key not in {"result", "inventory"}:
+        raise ValueError("retained action model projection is invalid")
+    observation = output.get(key)
+    manifest = view.get(key)
     if (output.get("contract") != "EvaConversationActionReceipt/v1"
             or output.get("durable") is not True or output.get("status") != "verified"
             or receipt.call.name not in {"home_assistant_request", "read_home_assistant_inventory"}
@@ -151,6 +159,10 @@ def historical_read_error_proof(admission, terminal_event_type):
         proof = {"evidence": {"source": "home_assistant_inventory_read_error",
             "operation_kind": "read", "classification": "historical_host_admission",
             "error": {"messages": ["The earlier household read failed; its recorded cause is unknown. Obtain a fresh observation before completing this assignment."]}}}
+    api_read = admission.get("request_tool_name") == "home_assistant.api.request"
+    if admission.get("request_tool_name") == "home_assistant.api.protect_thumbnail":
+        from eva.adapters.connectors.home_assistant_api import _thumbnail_request
+        api_read = isinstance(arguments, dict) and _thumbnail_request(arguments)
     # A failed REST GET remains a failed read, not an uncertain mutation.
     # Preserve its terminal event and let the currently authorized worker
     # choose a fresh indexed read. Never infer a result from its old dispatch.
@@ -160,7 +172,7 @@ def historical_read_error_proof(admission, terminal_event_type):
             and arguments.get("transport") == "rest"
             and arguments.get("method") == "GET"
             and arguments.get("body_json") == ""
-            and admission.get("request_tool_name") == "home_assistant.api.request"
+            and api_read
             and admission.get("request_arguments") == arguments
             and admission.get("request_expected_proof") == {}
             and admission.get("observation_output_key") == "result"
@@ -194,6 +206,23 @@ def retained_source_observation(action_name, arguments):
     return None, "only_retained_rest_get_or_inventory"
 
 
+def state_read_arguments(target: str):
+    """Build the exact inverse of a state read, without resolving names or sending a request."""
+    if not re.fullmatch(r"(light|switch|climate)\.[a-z0-9_]{1,140}", target):
+        raise ValueError("Invalid inventory state target")
+    return {"transport": "rest", "method": "GET", "path": STATE_PREFIX + target,
+            "target_query": "", "body_json": "", "response_pointer": "/state", "offset": 0, "limit": 1}
+
+
+def state_read_target(arguments) -> str | None:
+    """Extract only the exact entity of a single REST state GET, never a service or list."""
+    if arguments.get("transport") != "rest" or arguments.get("method") != "GET":
+        return None
+    path = arguments.get("path")
+    match = re.fullmatch(re.escape(STATE_PREFIX) + r"([a-z][a-z0-9_]*\.[a-zA-Z0-9_]+)", path) if isinstance(path, str) else None
+    return match.group(1) if match else None
+
+
 def retained_source_attention_selectors(action_name, arguments, observation):
     """Only IDs from an actual read target/page, never query prose or a write."""
     import json
@@ -205,9 +234,9 @@ def retained_source_attention_selectors(action_name, arguments, observation):
             and arguments.get("method") == "GET" and observation.get("success") is True
             and observation.get("http_status") == 200 and not observation.get("selection_error")):
         path = arguments.get("path", "")
-        exact = re.fullmatch(r"/api/states/([a-z][a-z0-9_]*\.[a-zA-Z0-9_]+)", path)
+        exact = state_read_target(arguments)
         if exact:
-            entities = [exact.group(1)]
+            entities = [exact]
         elif path == "/api/states" and observation.get("truncated") is False:
             try:
                 page = json.loads(observation.get("response_json", ""))
@@ -230,3 +259,30 @@ def retained_source_attention_selectors(action_name, arguments, observation):
         if len(selected) == 4:
             break
     return tuple(selected)
+
+
+def rest_change_verified(receipts) -> bool | None:
+    """Use the same pure readback check in the foreground and the worker."""
+    from eva.adapters.connectors.home_assistant_completion import rest_change_verified as check
+    return check(receipts)
+
+
+def write_readback_arguments(receipt):
+    """Only a successful durable dispatch with the matching host observation."""
+    from eva.adapters.connectors.home_assistant_completion import exact_readback_path
+    data = receipt.output
+    proof, result = data.get("proof"), data.get("result")
+    evidence = proof.get("evidence") if isinstance(proof, dict) else None
+    if (receipt.call.name != "home_assistant_request" or data.get("contract") != "EvaConversationActionReceipt/v1"
+            or data.get("durable") is not True or data.get("status") != "verified"
+            or data.get("operation_kind") != "invoke" or data.get("external_state_verified") is not False
+            or not isinstance(result, dict) or result.get("success") is not True
+            or result.get("request_sent") is False or type(result.get("http_status")) is not int
+            or not 200 <= result["http_status"] < 300 or not isinstance(evidence, dict)
+            or evidence.get("source") != "home_assistant_api_response" or evidence.get("observation") != result):
+        return None
+    path = exact_readback_path(receipt.call.arguments)
+    if path:
+        return {"transport": "rest", "method": "GET", "path": path, "target_query": "",
+                "body_json": "", "response_pointer": "", "offset": 0, "limit": 50}
+    return None

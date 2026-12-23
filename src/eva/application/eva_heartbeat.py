@@ -33,6 +33,11 @@ class TriggerFireResult:
     rendered_text: str
     used_llm: bool
     delivered: bool
+    outcome: str = "uncertain"
+
+
+class TriggerSuppressed(Exception):
+    """Attention policy deliberately withheld the notification."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +136,7 @@ class EvaHeartbeatEngine:
         house_hook_interval_seconds: float = 60.0,
     ) -> None:
         self.store = store
+        self.private_feedback: Any = None
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._deliver_fn = deliver_fn
         self._agent_fn = agent_fn
@@ -158,28 +164,57 @@ class EvaHeartbeatEngine:
     ) -> TriggerFireResult:
         payload = trigger.action_payload or {}
         used_llm = False
-        if trigger.execution_mode == "agent" and self._agent_fn is not None:
-            prompt = str(payload.get("prompt") or payload.get("message") or trigger.name).strip()
-            budget = max(32, min(_safe_int(payload.get("max_tokens"), MAX_AGENT_TOKENS), MAX_AGENT_TOKENS))
-            rendered = str(self._agent_fn(trigger, prompt, budget, event_context) or "").strip()
-            used_llm = True
-            with self._state_lock:
-                self.total_llm_calls += 1
-        else:
-            template = str(payload.get("message") or payload.get("prompt") or trigger.name).strip()
-            rendered = self._render_deterministic(template, event_context)
+        rendered = ""
+        outcome = "uncertain"
 
-        delivered = False
-        if self._deliver_fn is not None and rendered:
-            try:
-                delivered = bool(self._deliver_fn(trigger, rendered, event_context))
-            except Exception:
-                delivered = False
+        def advance(expected: str, target: str) -> bool:
+            nonlocal outcome
+            if self.store.advance_fire(trigger, expected, target, now=now):
+                outcome = target
+                return True
+            outcome = "uncertain"
+            return False
+
+        try:
+            if trigger.execution_mode == "agent" and self._agent_fn is None:
+                advance("claimed", "unavailable")
+            elif advance("claimed", "executing"):
+                try:
+                    if trigger.execution_mode == "agent" and self._agent_fn is not None:
+                        prompt = str(payload.get("prompt") or payload.get("message") or trigger.name).strip()
+                        budget = max(32, min(_safe_int(payload.get("max_tokens"), MAX_AGENT_TOKENS), MAX_AGENT_TOKENS))
+                        used_llm = True
+                        with self._state_lock:
+                            self.total_llm_calls += 1
+                        result = self._agent_fn(trigger, prompt, budget, event_context)
+                        if isinstance(result, str) and result.strip().casefold() != prompt.casefold():
+                            rendered = result.strip()
+                    elif not payload.get("prompt"):
+                        template = str(payload.get("message") or trigger.name).strip()
+                        rendered = self._render_deterministic(template, event_context)
+                except Exception:
+                    rendered = ""
+                if not rendered:
+                    advance("executing", "failed")
+                elif advance("executing", "executed"):
+                    delivery = "unavailable"
+                    if self._deliver_fn is not None:
+                        try:
+                            confirmed = self._deliver_fn(trigger, rendered, event_context)
+                            delivery = "delivered" if confirmed is True else "uncertain"
+                        except TriggerSuppressed:
+                            delivery = "suppressed"
+                        except Exception:
+                            delivery = "uncertain"
+                    advance("executed", delivery)
+        except Exception:
+            # Unknown transaction result. Never send or repeat after lost acknowledgement.
+            outcome = "uncertain"
         return TriggerFireResult(
             trigger_id=trigger.trigger_id, principal_id=trigger.principal_id,
             name=trigger.name, trigger_kind=trigger.trigger_kind,
             execution_mode=trigger.execution_mode, fired_at=now,
-            rendered_text=rendered, used_llm=used_llm, delivered=delivered,
+            rendered_text=rendered, used_llm=used_llm, delivered=outcome == "delivered", outcome=outcome,
         )
 
     @staticmethod
@@ -335,8 +370,8 @@ class EvaHeartbeatEngine:
             checked_at=ts,
             fired=tuple(results),
             llm_calls=llm_calls,
-            deterministic_fires=len(results) - llm_calls,
-            agent_fires=llm_calls,
+            deterministic_fires=sum(r.execution_mode == "deterministic" for r in results),
+            agent_fires=sum(r.execution_mode == "agent" for r in results),
             house_hooks_ran=house_ran,
         )
 

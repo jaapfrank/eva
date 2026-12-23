@@ -36,5 +36,8 @@ src/eva/adapters/model/tokenizer_data/* text eol=lf
 *.gpg binary
 *.mp3 binary
 *.wav binary
+*.pcm binary
+*.wasm binary
+*.bin binary
 *.so binary
 *.apk binary

@@ -25,6 +25,27 @@ from eva.application.memory import (
 from eva.application.memory_source_lifecycle import CompactedPrivateMemorySource
 
 
+class _RetentionState(Protocol):
+    @property
+    def status(self) -> str: ...
+
+    @property
+    def phase(self) -> str: ...
+
+
+class _DreamSource(Protocol):
+    @property
+    def document(self) -> ConversationMemoryDocument | CompactedPrivateMemorySource: ...
+
+    @property
+    def state(self) -> _RetentionState: ...
+
+
+class _DreamBatch(Protocol):
+    @property
+    def jobs(self) -> tuple[_DreamSource, ...]: ...
+
+
 class DurableMemoryOutboxPort(Protocol):
     def enqueue(self, document: ConversationMemoryDocument) -> object: ...
 
@@ -57,7 +78,24 @@ class DurableMemoryOutboxPort(Protocol):
 
     def fail(
         self, job: object, error: Exception, *, now: datetime | None = None
-    ) -> object: ...
+    ) -> _RetentionState: ...
+
+    def prepare_dream_batch(self, candidates: tuple[object, ...], *, now: datetime) -> _DreamBatch | None: ...
+
+    def bind_dream_operation(self, batch: _DreamBatch, *, bank_id: str, operation_id: str,
+                             now: datetime) -> object: ...
+
+    def block_dream_batch(self, thread_id: str, error: Exception, *, now: datetime) -> object: ...
+
+    def read_dream_batch(self, thread_id: str) -> _DreamBatch: ...
+
+    def bind_dream_receipts(self, batch: _DreamBatch, receipts: tuple[MemoryRetentionReceipt, ...],
+                            *, now: datetime) -> object: ...
+
+    def reconcile_dream_receipt(self, batch: _DreamBatch, receipt: MemoryRetentionReceipt,
+                                *, now: datetime) -> _DreamSource: ...
+
+    def finish_dream_batch(self, batch: _DreamBatch, *, now: datetime) -> object: ...
 
 
 class BackgroundReflectionBudgetPort(Protocol):
@@ -75,6 +113,8 @@ class MemoryStorageBudgetPort(Protocol):
     def admit_memory(
         self, document: ConversationMemoryDocument, *, now: datetime
     ) -> object: ...
+
+    def can_accept_late_receipt(self, document: ConversationMemoryDocument, *, now: datetime) -> bool: ...
 
     def mark_retained(
         self,
@@ -170,6 +210,8 @@ class SemanticMemoryColdPathWorker:
         self._lock = Lock()
         self._retention_fence = RLock()
         self._dream_pending: dict[str, _RetainJob] = {}
+        self._receipt_after = ""
+        self._next_receipt_check = 0.0
         self._last_activity = time.monotonic()
         self._reflection_scopes: set[tuple[str, str, str]] = set()
         self._last_error: str | None = None
@@ -724,24 +766,38 @@ class SemanticMemoryColdPathWorker:
                 self._reflection_scopes.add((active_job.document.tenant_id,
                     active_job.document.installation_id, active_job.document.principal_id))
 
+    def _dream_key(self, documents) -> tuple[str, str]:
+        identity = getattr(self._memory, "dream_operation_identity", None)
+        key = identity(documents) if callable(identity) else None
+        if not isinstance(key, tuple) or len(key) != 2 or not all(isinstance(part, str) and part for part in key):
+            raise RuntimeError("dream recovery has no operation identity")
+        return key[0], key[1]
+
     def _flush_dream_if_idle(self) -> None:
         if not self._idle_ready():
             return
-        prepare = getattr(self._outbox, 'prepare_dream_batch', None)
-        if not callable(prepare):
+        if self._outbox is None or not callable(getattr(self._outbox, "prepare_dream_batch", None)):
             return
         with self._retention_fence, self._durable_retention_guard():
-            batch = None
+            batch_state = None
             active = []
             stage_started = False
             try:
                 now = datetime.now(tz=UTC).replace(microsecond=0)
-                batch = prepare(tuple(job.durable_job for job in self._dream_pending.values()), now=now)
+                candidates = tuple(job.durable_job for job in self._dream_pending.values())
+                batch = self._outbox.prepare_dream_batch(candidates, now=now)
                 if batch is None:
                     self._dream_pending.clear()  # Originals remain in the durable outbox.
+                    self._read_late_receipts()
                     return
+                batch_state = getattr(batch, "state", None)
+                if batch_state is None:
+                    raise RuntimeError("dream batch is missing its checkpoint")
+                if batch_state.phase in {"memory_dream_receipts_bound", "memory_dream_dispatched"}:
+                    if self._recover_bound_batch(batch):
+                        return
                 if any(job.state.status == 'needs_help' for job in batch.jobs):
-                    self._outbox.block_dream_batch(batch.state.thread_id,
+                    self._outbox.block_dream_batch(batch_state.thread_id,
                         RuntimeError("dream cohort needs help; no new provider dispatch"), now=now)
                     return
                 if all(job.state.status == 'completed' for job in batch.jobs):
@@ -749,22 +805,23 @@ class SemanticMemoryColdPathWorker:
                     for job in batch.jobs:
                         self._dream_pending.pop(job.document.document_id, None)
                     return
-                checked = self._outbox.read_dream_batch(batch.state.thread_id)
+                checked = self._outbox.read_dream_batch(batch_state.thread_id)
                 if not self._idle_ready():
                     return
-                identity = getattr(self._memory, "dream_operation_identity", None)
                 retain = getattr(self._memory, "retain_dream_conversations", None)
-                if not callable(identity) or not callable(retain):
+                if not callable(retain):
                     raise RuntimeError("selected memory provider does not support dream batches")
-                bank_id, operation_id = identity(tuple(job.document for job in checked.jobs))
+                bank_id, operation_id = self._dream_key(tuple(job.document for job in checked.jobs))
                 stage_started = True
                 for job in checked.jobs:
                     if job.state.status == 'completed':
                         continue  # Keep its document in the same native replay.
-                    claimed = self._outbox.begin(job, now=now)
-                    if claimed is None:
+                    # Resume the durable pre-dispatch claim after an interrupted handoff.
+                    claimed = job if job.state.phase == "memory_retaining" else self._outbox.begin(job, now=now)
+                    document = getattr(claimed, "document", None)
+                    if not isinstance(document, ConversationMemoryDocument):
                         raise RuntimeError('dream source claim changed')
-                    active.append(_RetainJob(claimed.document, durable_job=claimed))
+                    active.append(_RetainJob(document, durable_job=claimed))
                 # This stage is now started. A later foreground arrival prevents the
                 # next stage, but does not burn a retry merely by deferring this one.
                 # The exact native operation is durable before its first POST.
@@ -793,15 +850,15 @@ class SemanticMemoryColdPathWorker:
             except Exception as error:
                 with self._lock:
                     self._last_error = 'dream memory: ' + type(error).__name__ + ': ' + str(error)
-                if batch is not None and not stage_started:
-                    self._outbox.block_dream_batch(batch.state.thread_id, error,
+                if batch_state is not None and not stage_started:
+                    self._outbox.block_dream_batch(batch_state.thread_id, error,
                         now=datetime.now(tz=UTC).replace(microsecond=0))
                 for job in active:
                     try:
                         state = self._outbox.fail(job.durable_job, error,
                             now=datetime.now(tz=UTC).replace(microsecond=0))
-                        if state.status == "needs_help" and batch is not None:
-                            self._outbox.block_dream_batch(batch.state.thread_id, error,
+                        if state.status == "needs_help" and batch_state is not None:
+                            self._outbox.block_dream_batch(batch_state.thread_id, error,
                                 now=datetime.now(tz=UTC).replace(microsecond=0))
                     except Exception:
                         # Keep the immutable manifest and original source claims.
@@ -810,11 +867,85 @@ class SemanticMemoryColdPathWorker:
                 self._dream_pending.clear()  # Recovery reloads canonical, still-pending sources.
                 self._stop.wait(self._retry_delay_seconds)
 
+    def _read_late_receipts(self) -> None:
+        # Called only by the idle worker under both retention/erasure fences.
+        find = getattr(self._outbox, "next_blocked_dream", None)
+        read = getattr(self._outbox, "read_dream_batch", None)
+        if not callable(find) or not callable(read) or time.monotonic() < self._next_receipt_check:
+            return
+        self._next_receipt_check = time.monotonic() + 300
+        thread = find(self._receipt_after)
+        if thread:
+            self._receipt_after = thread
+            self._recover_bound_batch(read(thread))
+
+    def _check_late_storage(self, documents, now: datetime) -> None:
+        for doc in documents:
+            if (not isinstance(doc, ConversationMemoryDocument)
+                    or (doc.retention_until and datetime.fromisoformat(doc.retention_until.replace("Z", "+00:00")) <= now)
+                    or (self._storage_budget is not None
+                        and not self._storage_budget.can_accept_late_receipt(doc, now=now))):
+                raise RuntimeError("dream storage is no longer available")
+
+    def _recover_bound_batch(self, batch) -> bool:
+        """A missing operation before the first receipt is the only safe new dispatch."""
+
+        documents = tuple(job.document for job in batch.jobs)
+        self._check_late_storage(documents, datetime.now(UTC))
+        matches = getattr(self._outbox, "matches_dream_dispatch", None)
+        if not callable(matches):
+            raise RuntimeError("dream recovery cannot verify the original operation")
+        bank, operation = self._dream_key(documents)
+        binding = {"bank_id": bank, "operation_id": operation}
+        if not matches(batch, binding):
+            raise RuntimeError("dream operation no longer matches the original sources")
+        if batch.state.phase == "memory_dream_dispatched":
+            settle = getattr(self._memory, "settle_dream_operation", None)
+            if not callable(settle):
+                raise RuntimeError("dream operation cannot be verified")
+            settled = settle(**binding)
+            if settled == "not_found":
+                self._check_late_storage(documents, datetime.now(UTC))
+                return False
+            if settled != "completed":
+                raise RuntimeError("dream operation has no completed proof")
+        self._accept_completed_dream(batch, binding, now=datetime.now(UTC).replace(microsecond=0))
+        return True
+
+    def _accept_completed_dream(self, batch, binding, *, now: datetime, erasing: str | None = None) -> None:
+        read = getattr(self._memory, "read_dream_operation_receipts", None)
+        if self._outbox is None or not callable(read):
+            raise RuntimeError("dream operation receipts unavailable")
+        receipts = read(tuple(job.document for job in batch.jobs), **binding)
+        if erasing is None:
+            now = datetime.now(UTC).replace(microsecond=0)
+            self._check_late_storage((job.document for job in batch.jobs), now)
+        expected = {job.document.document_id: job for job in batch.jobs}
+        if (not isinstance(receipts, tuple) or len(receipts) != len(expected)
+                or any(not isinstance(receipt, MemoryRetentionReceipt) for receipt in receipts)
+                or {receipt.document_id for receipt in receipts} != set(expected)):
+            raise RuntimeError("settled dream receipts differ from exact cohort")
+        self._outbox.bind_dream_receipts(batch, receipts, now=now)
+        for receipt in receipts:
+            durable = self._outbox.reconcile_dream_receipt(batch, receipt, now=now)
+            if durable.document.document_id == erasing or durable.state.status == "completed":
+                self._outbox.succeed(durable, receipt, now=now)
+            else:
+                if not isinstance(durable.document, ConversationMemoryDocument):
+                    raise RuntimeError("compacted dream source cannot be retained again")
+                self._accept_retention(_RetainJob(durable.document, durable_job=durable), receipt)
+        self._outbox.finish_dream_batch(batch, now=now)
+        for source in batch.jobs:
+            self._dream_pending.pop(source.document.document_id, None)
+
     def _settle_dream_erasure(self, *, document_id: str, now: datetime) -> None:
         find = getattr(self._outbox, "dream_batches_for_erasure", None)
-        if not callable(find):
+        if self._outbox is None or not callable(find):
             return
-        for state, binding in find(document_id):
+        batches = find(document_id)
+        if not isinstance(batches, tuple):
+            raise RuntimeError("invalid dream batch list")
+        for state, binding in batches:
             thread_id = state.thread_id
             if state.phase == "memory_dream_cancelled":
                 continue
@@ -831,24 +962,8 @@ class SemanticMemoryColdPathWorker:
             elif settled == "completed":
                 if state.phase == "memory_dream_completed":
                     continue
-                batch = self._outbox.read_dream_batch(thread_id)
-                receipts = self._memory.read_dream_operation_receipts(
-                    tuple(job.document for job in batch.jobs), **binding)
-                expected = {job.document.document_id: job for job in batch.jobs}
-                if (not isinstance(receipts, tuple) or len(receipts) != len(expected)
-                        or any(not isinstance(receipt, MemoryRetentionReceipt) for receipt in receipts)
-                        or {receipt.document_id for receipt in receipts} != set(expected)):
-                    raise RuntimeError("settled dream receipts differ from exact cohort")
-                self._outbox.bind_dream_receipts(batch, receipts, now=now)
-                for receipt in receipts:
-                    durable = self._outbox.reconcile_dream_receipt(batch, receipt, now=now)
-                    if durable.document.document_id == document_id or durable.state.status == "completed":
-                        self._outbox.succeed(durable, receipt, now=now)
-                    else:
-                        self._accept_retention(_RetainJob(durable.document, durable_job=durable), receipt)
-                self._outbox.finish_dream_batch(batch, now=now)
-                for source in batch.jobs:
-                    self._dream_pending.pop(source.document.document_id, None)
+                self._accept_completed_dream(self._outbox.read_dream_batch(thread_id), binding,
+                                             now=now, erasing=document_id)
             elif settled != "failed":
                 raise RuntimeError("native dream operation has not safely settled")
             # A failed, settled operation cannot write again. Its other members stay

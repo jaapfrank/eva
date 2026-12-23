@@ -14,7 +14,7 @@ from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
 from eva.application.conversation import ConversationModelUsage, IdentityProfile
 from eva.application.free_will import FreeWillDecision, SensoryDecisionWorker
 from eva.bootstrap.native_initiative_work import admit_initiative_review
-from tests.postgres.test_owner_initiatives import costless_native, NOW
+from tests.support.native_initiative import costless_native, NOW
 from tests.postgres.test_runtime_resource_usage import _budget
 
 

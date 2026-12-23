@@ -42,7 +42,7 @@ function fixture({ pocket = true, status = 200, match = null } = {}) {
     markLocalInteraction() {}, stopSpeaking() {}, touchConversationActivity() {},
     startIdleSleepWatchdog() {}, syncLiveCallUi() {},
     ensureAudioCtx: () => ctx,
-    startOpenAiOrCodexWebrtcSession: async () => {},
+    startUnifiedLiveSession: async () => {},
     setTimeout: fn => { timeouts.set(++nextTimer, fn); return nextTimer; },
     clearTimeout: id => { timeouts.delete(id); },
     floatTo16BitPcmB64: () => 'synthetic-fixture',

@@ -107,18 +107,21 @@ class HomeAssistantProviderFactory:
     execution_sources = (
         "providers/home_assistant.py", "providers/home_assistant_policy.py",
         "providers/home_assistant_capabilities.py",
-        "providers/home_assistant_command_cache.py",
+        "providers/home_assistant_command_cache.py", "providers/learned_controls.py",
+        "providers/control_intent.py", "providers/reading_intent.py", "providers/local_fact_route.py",
+        "operations/spoken_fact_request.py", "operations/spoken_facts.py", "operations/spoken_numbers.py",
+        "operations/appliance_fastpath.py",
         "adapters/connectors/home_assistant_context.py",
         "adapters/connectors/home_assistant_mcp.py",
         "providers/home_assistant_receipts.py", "providers/receipt_policies.py",
         "adapters/connectors/home_assistant_completion.py",
         "adapters/connectors/home_assistant.py",
-        "adapters/connectors/home_assistant_api.py",
-        "adapters/connectors/home_assistant_rooms.py",
+        "adapters/connectors/home_assistant_api.py", "operations/local_arcface_onnx.py",
+        "adapters/connectors/home_assistant_rooms.py", "adapters/connectors/home_assistant_family_calendar.py",
         "adapters/connectors/home_assistant_service_query.py",
         "adapters/connectors/home_assistant_admin.py",
         "adapters/connectors/home_assistant_automations.py",
-        "providers/smart_home_fast_actions.py",
+        "providers/smart_home_fast_actions.py", "providers/home_effects.py", "providers/house_lights.py",
         "application/household_head_settings.py",
         "data_paths.py",
     )
@@ -380,7 +383,9 @@ class HomeAssistantProviderFactory:
                 from eva.adapters.connectors.local_face_identity import LocalFaceIdentityHttpAnalyzer
                 faces = LocalFaceIdentityHttpAnalyzer(endpoint=settings.face_endpoint,
                     token=settings.face_credential, revision=settings.face_revision)
+            from eva.operations.local_arcface_onnx import count_visible_faces
             api = HomeAssistantApiTool(base_url=settings.endpoint_url, token=settings.credential,
+                event_face_counter=count_visible_faces,
                 vision=vision, faces=faces, capability_profile=capability_profile)
             api_configuration = home_assistant_read_configuration_sha256(settings.endpoint_url)
             if settings.vision_endpoint:
@@ -409,7 +414,7 @@ class HomeAssistantProviderFactory:
                 engine, api, api, authorize_turn=authorize_api,
                 configuration_sha256=api_configuration,
             ))
-        external_tools.append(SmartHomeFastActions(settings))
+        external_tools.append(SmartHomeFastActions(settings, device_context=device_context))
         available_actions = {
             name for external_tool in external_tools for name in external_tool.action_names
         }

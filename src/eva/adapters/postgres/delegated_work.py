@@ -123,6 +123,7 @@ class StoredDelegatedWork:
     retention_until: datetime
     failure_report: str | None = None
     repair_notice: str | None = None
+    execution_check: str | None = None
 
     @property
     def effect_state(self) -> dict | None:
@@ -484,7 +485,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
         retention_until: datetime,
         occurred_at: datetime,
         resumes_work_id: str | None = None,
-        delivery_destination: PrivateWorkDestination | None = None,
+        delivery_destination: PrivateWorkDestination | None = None, owner_mail: str | None = None,
         household_continuation_execution_id: str | None = None,
         household_request_origin=None,
         _connection=None,
@@ -776,6 +777,9 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 loaded = self._load_locked(connection, spec.work_id)
             record_admission_destination(connection, self.scope, spec=spec,
                 destination=delivery_destination, occurred_at=occurred_at, existing=False)
+            if owner_mail is not None:
+                from eva.adapters.postgres.owner_result_mail import record_mail
+                record_mail(connection, self.scope, spec, owner_mail, occurred_at)
         return DelegatedWorkAdmission("inserted", loaded)
 
     def retire_one_unstarted_native(self, *, release, owner_principal_id,
@@ -1601,14 +1605,15 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
 
     def list_owned(
         self, *, owner_principal_id: UUID, principal_binding_id: UUID,
-        limit: int = 21, active_first: bool = False,
+        limit: int = 21, active_first: bool = False, research_only: bool = False,
+        retained_at: datetime | None = None,
         query: str | None = None, before_work_id: str | None = None, parent_ids: tuple[str, ...] | None = None,
     ) -> tuple[StoredDelegatedWork, ...]:
         """Return bounded private job identifiers/results from this exact binding."""
         if type(limit) is not int or not 1 <= limit <= 65:
             raise ValueError("delegated work listing limit is invalid")
-        if type(active_first) is not bool:
-            raise ValueError("delegated work active-first flag must be boolean")
+        if type(active_first) is not bool or type(research_only) is not bool:
+            raise ValueError("delegated work listing flags must be boolean")
         if query is not None and (not isinstance(query, str) or not 1 <= len(query.strip()) <= 200):
             raise ValueError("work search requires 1..200 characters")
         if before_work_id is not None and (
@@ -1637,6 +1642,12 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                     delegated_work_runs.c.owner_principal_id == owner_principal_id,
                     delegated_work_runs.c.principal_binding_id == principal_binding_id,
                 )
+                if retained_at is not None:
+                    selection = selection.where(delegated_work_runs.c.retention_until > retained_at,
+                                                delegated_work_runs.c.created_at <= retained_at)
+                if research_only:
+                    selection = selection.where(delegated_work_runs.c.spec_payload["contract"].astext.in_(
+                        ("DelegatedWork/v1", "DelegatedResearchWork/v2")))
                 if parent_ids is not None:
                     selection = selection.where(delegated_work_runs.c.parent_task_id.in_(parent_ids))
                 if before_work_id is not None:
@@ -2024,21 +2035,19 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
             raise DelegatedWorkStoreError("stored failure report binding differs")
         return report
 
-    def _validated(
-        self,
-        connection: sa.Connection,
-        row: sa.RowMapping,
-    ) -> StoredDelegatedWork:
+    def _validated(self, connection: sa.Connection, row: sa.RowMapping) -> StoredDelegatedWork:
+        from dataclasses import replace
+        from eva.adapters.postgres.work_execution_check import execution_check
+
         work = self.validate_stored_row(row)
+        if work.state not in {"failed", "needs_help", "ambiguous"}:
+            return work
+        from eva.adapters.postgres.self_repair import failed_work_repair_notice
         report = self._read_failure_report(connection, work)
-        if report is not None and self._failure_report_clock() < work.retention_until:
-            from dataclasses import replace
-            work = replace(work, failure_report=report)
-        if work.state in {'failed','needs_help','ambiguous'}:
-            from dataclasses import replace
-            from eva.adapters.postgres.self_repair import failed_work_repair_notice
-            work=replace(work,repair_notice=failed_work_repair_notice(connection,self,work.spec))
-        return work
+        retained = self._failure_report_clock() < work.retention_until
+        return replace(work, repair_notice=failed_work_repair_notice(connection, self, work.spec),
+                       failure_report=report if retained else None,
+                       execution_check=execution_check(connection, work, self.scope) if retained else None)
 
     @staticmethod
     def validate_stored_row(row: sa.RowMapping) -> StoredDelegatedWork:
@@ -2181,9 +2190,8 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 )
             else:
                 health = "contact_lost"
-                reason = (
-                    "De uitkomst is onzeker; Eva voert de modelcall niet opnieuw uit."
-                )
+                from eva.application.work_failure_notice import checked_explanation
+                reason = checked_explanation(work) or "Ik heb nog geen bevestigd eindresultaat voor deze opdracht."
         elif state == "stopped":
             column, health, result_status = "done", "stopped", "stopped"
             reason = "De taak is gestopt voordat een resultaat is goedgekeurd."
@@ -2280,8 +2288,9 @@ def _validate_usage(
         (usage.cost_usd_micros, grant.maximum_cost_usd_micros, "cost"),
     )
     for actual, maximum, label in limits:
-        if actual is not None and maximum is not None and actual > maximum and (
-                successful or not isinstance(spec, DelegatedResearchSpec) and not digital):
+        # A provider may report the overrun only after returning. Keep the
+        # measured failure terminal, without accepting an over-budget result.
+        if successful and actual is not None and maximum is not None and actual > maximum:
             raise DelegatedWorkConflict(f"delegated {label} budget exceeded")
 
 

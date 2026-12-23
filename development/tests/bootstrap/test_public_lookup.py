@@ -88,7 +88,9 @@ def test_authority_checked_again_at_reply(scoped):
     guard = actions.reply_guard(turn(), [SimpleNamespace(call=SimpleNamespace(name="search_public_info"))])
     allowed[0] = False
     assert not actions.available_for(turn())
-    with pytest.raises(ConversationConflict): guard("No stale result")
+    assert guard is not None
+    with pytest.raises(ConversationConflict):
+        guard("No stale result")
 
 
 @pytest.mark.parametrize('variant', ['missing_optin', 'false_optin', 'failed', 'no_sources', 'altered_content', 'no_proof', 'too_long', 'multiple'])
@@ -117,3 +119,124 @@ def test_direct_answer_option_does_not_leak_into_public_query():
     assert 'answer_directly' not in args
     with pytest.raises(ConversationActionInputRejected):
         public_arguments({'question':'Public question', 'public_review':'public_unlinked','answer_directly':'yes'})
+
+
+@pytest.mark.parametrize("literal", [True, False])
+def test_literal_speech_omits_urls_while_transcript_retains_verified_link(literal):
+    from hashlib import sha256
+    from eva.application.conversation import ConversationActionCall, ConversationActionReceipt
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    url = "https://example.org/source"
+    text = f"Het is droog. {url} https://example.org/unverified"
+    receipt = ConversationActionReceipt(
+        ConversationActionCall("lookup", "search_public_info", {"answer_directly": True}),
+        {"status": "verified", "result": {
+            "content": text, "content_sha256": sha256(text.encode()).hexdigest(),
+            "sources": [{"url": url}], "verification_scope": "research_artifact_only",
+        }},
+    )
+    auth = SimpleNamespace(available_action_names=lambda _: ("start_background_research",))
+    provider = PublicLookupActions(None, None, auth)
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None, literal_speech=literal)):
+        reply = provider.direct_voice_reply(turn(), (receipt,))
+    assert reply == ("Het is droog." if literal else f"Het is droog. {url}")
+
+
+def _private_read(*, direct=True, words=40):
+    from hashlib import sha256
+    from eva.application.conversation import ConversationActionCall, ConversationActionReceipt
+    from eva.contracts.canonical_json import canonical_sha256
+
+    url = "https://example.org/hours"
+    text = f"Elke ochtend ([behalve zondag]({url})). ([example.org]({url}))\n\n## Bronnen\n\n- [Titel]({url})"
+    call = ConversationActionCall("read", "search_public_info", {
+        "question": "Openingstijden", "public_review": "public_unlinked", "answer_directly": direct})
+    result = {"title": "Public lookup", "question": "Openingstijden", "content": text,
+              "content_sha256": sha256(text.encode()).hexdigest(), "sources": [{"url": url}],
+              "verification_scope": "research_artifact_only", "source_coverage": "cited_topic_sources"}
+    receipt = ConversationActionReceipt(call, {"contract": "EvaConversationActionReceipt/v1",
+        "status": "verified", "durable": True, "result": result, "verification_scope": "research_artifact_only",
+        "proof": {"evidence": {"observation": result, "artifact_sha256": canonical_sha256(result)}}})
+    authority = SimpleNamespace(available_action_names=lambda _: ("start_background_research",))
+    return PublicLookupActions(None, None, authority, maximum_reply_words=words), receipt
+
+
+def test_private_reply_keeps_qualifiers_and_checked_links_only():
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    provider, receipt = _private_read()
+    result = provider.explicit_command_result(turn(), receipt)
+    assert result == "Elke ochtend (behalve zondag).\n\n[example.org](https://example.org/hours)"
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)):
+        assert provider.explicit_command_result(turn(), receipt) is None
+    provider.delegated_actions.available_action_names = lambda _: ()
+    with pytest.raises(ConversationConflict):
+        provider.explicit_command_result(turn(), receipt)
+
+
+@pytest.mark.parametrize("reason", ["missing", "changed", "failed", "followup", "long", "project"])
+def test_private_read_preserves_normal_model_path_when_not_complete(reason):
+    from dataclasses import replace
+    provider, receipt = _private_read(direct=reason != "followup", words=3 if reason == "long" else 40)
+    source = turn()
+    if reason == "missing":
+        receipt.output.pop("proof")
+    if reason == "changed":
+        result = receipt.output["result"]
+        assert isinstance(result, dict)
+        result["sources"] = [{"url": "https://example.org/unverified"}]
+    if reason == "failed":
+        receipt.output["status"] = "failed"
+    if reason == "project":
+        source = replace(source, project_id="other-project")
+    assert provider.explicit_command_result(source, receipt) is None
+
+
+def test_simple_lookup_profile_is_private_to_one_request_and_recoverable(tmp_path):
+    from eva.bootstrap.public_lookup import PublicLookupTool
+    from eva.contracts.canonical_json import canonical_sha256
+    from tests.model.test_pydantic_conversation_model import _runtime_budget
+
+    t = turn(text="Wanneer gaat het museum open?")
+    base = PublicLookupModel(auth_file=tmp_path/"unused", model="gpt-6.3-astra", reasoning_effort="high",
+        resource_budget=_runtime_budget(), research_timeout_seconds=40, research_maximum_tool_calls=2)
+    assert base.for_question("Vergelijk twee musea") is base and base.for_question("") is base
+    brief = JournaledLookup(base, t, None, None, local_query=t.text)
+    args = public_arguments({"question": "Museum hours", "public_review": "public_unlinked"})
+    def payload(model):
+        return model.research_request_payload(question=args["question"], options=tuple(args["options"]), research_mode="topic")
+
+    body = payload(brief)
+    assert body["reasoning"] == {"effort": "medium"} and t.text not in str(body)
+    assert payload(base)["reasoning"]["effort"] == "high"
+    assert callable(brief.model._instructions)
+    restored = PublicLookupTool(JournaledLookup(base, t, None, None), public_arguments)
+    for model in (brief, base):
+        request = SimpleNamespace(tool_name=restored.tool_name, observation_tool_name=restored.tool_name,
+            arguments=args, observation_arguments=args, tool_configuration_sha256=model.research_configuration_sha256(),
+            expected_proof={"provider_envelope_sha256": canonical_sha256(payload(model))})
+        restored._check(request)
+        request.expected_proof = {}
+        with pytest.raises(ConversationConflict):
+            restored._check(request)
+    request.tool_configuration_sha256 = "b" * 64
+    request.expected_proof = {"provider_envelope_sha256": canonical_sha256(body)}
+    with pytest.raises(ConversationConflict):
+        restored._check(request)
+
+
+def test_current_headlines_use_the_existing_scope_and_authority():
+    from eva.application.voice_context import VoiceContext, voice_context
+    provider, _ = _private_read()
+    t = turn(text="Eva, wat zijn de laatste Nederlandse nieuwskoppen?")
+    call = provider.explicit_action(t)
+    assert call and call.arguments["question"] == "Laatste nieuwskoppen uit binnenland"
+    assert public_arguments(call.arguments)["public_review"] == "public_unlinked"
+    for text in ("Toon het nieuws", "Nieuws over sport", "Nieuws van gisteren", "Nieuws uit Duitsland",
+                 "Nieuws en zet de radio aan", "Nieuws in de agenda", "Nieuws van mijn bedrijf", "Staat Eva in het nieuws?", "Zet nieuws aan"):
+        assert provider.explicit_action(turn(text=text)) is None
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)):
+        assert provider.explicit_action(t) is None
+    provider.delegated_actions.available_action_names = lambda _: ()
+    assert provider.explicit_action(t) is None

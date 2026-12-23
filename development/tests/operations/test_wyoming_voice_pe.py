@@ -219,7 +219,7 @@ def test_character_axes_synthesis_and_uniform_core_and_voice_projection(
     assert "droogkomische humor" in rich["persona_summary"]
     assert "Geen overbodige uitroeptekens" in rich["tone_guidelines"]
     assert len(rich["example_responses"]) == 3
-    assert any("19,5" in ex["eva"] for ex in rich["example_responses"])
+    assert any("zou ik hem niet afzeggen" in ex["eva"] for ex in rich["example_responses"])
 
     live_char = {
         "contract": "EvaCharacterLive/v1",
@@ -473,7 +473,13 @@ def test_hermes_working_memory_person_isolation_and_on_demand_skills(
         text="Hoe warm is het vandaag buiten?",
         occurred_at=now_iso,
     )
+    (mp_dir / "autonomous-missions.json").write_text(
+        '{"missions":[{"titel":"demo_mission","status":"actief"}]}')
+    (mp_dir / "connection-goals.json").write_text('{"goals":{"a":{"goal_nl":"demo_goal"}}}')
+    (mp_dir / "engineering-workspace").mkdir(exist_ok=True)
+    (mp_dir / "engineering-workspace" / "demo_file.py").touch()
     unrelated_ctx = "\n".join(str(x) for x in actions.active_context(unrelated_turn))
+    assert not any(token in unrelated_ctx for token in ("demo_mission", "demo_goal", "demo_file"))
     assert "zigbee_deursensor_herkoppelen" in unrelated_ctx
     assert "dichtstbijzijnde router" not in unrelated_ctx  # No prompt bloat when unrelated!
 
@@ -715,7 +721,7 @@ def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
             ) == 0
 
 
-def test_sleep_time_consolidation_and_fase5b_acceptance_tracker(tmp_path: Any) -> None:
+def test_sleep_time_consolidation_and_fase5b_acceptance_tracker(tmp_path: Any, monkeypatch: Any) -> None:
     from datetime import UTC, datetime, timedelta
     import json
 
@@ -769,6 +775,16 @@ def test_sleep_time_consolidation_and_fase5b_acceptance_tracker(tmp_path: Any) -
 
     # Nightly 03:20 UTC quiet window runs cleanly at 0 LLM tokens and prunes duplicates + completed items
     night1 = datetime(2026, 12, 2, 3, 20, tzinfo=UTC)
+    # A quiet night is not evidence that the household used this release.
+    from eva.application.household_observation import HouseholdObservationLedger
+
+    path = rt_root / "work/household-observation/ledger-v1.json"
+    monkeypatch.delenv("EVA_HOUSEHOLD_OBSERVATION_FILE", raising=False)
+    monkeypatch.setattr(cons, "_probe_live_rust_edge_active", lambda: False)
+    ledger = HouseholdObservationLedger(
+        state_file=path, release_id="rel-0123456789abcdef-0123456789abcdef", now=night1 - timedelta(days=2),
+    )
+    ledger.record_turn(principal_id="owner", channel="cockpit", now=night1 - timedelta(hours=12))
     res1 = cons.maybe_run_nightly(now=night1)
     assert res1["ran"] is True
     assert res1["summary"]["llm_tokens_spent"] == 0
@@ -783,6 +799,7 @@ def test_sleep_time_consolidation_and_fase5b_acceptance_tracker(tmp_path: Any) -
 
     # Simulate 6 additional consecutive healthy nights -> reaches 7/7 Fase 5B target!
     for day_offset in range(1, 7):
+        ledger.record_turn(principal_id="owner", channel="cockpit", now=night1 + timedelta(days=day_offset, hours=-12))
         r_day = cons.maybe_run_nightly(now=night1 + timedelta(days=day_offset))
         assert r_day["ran"] is True
     final_status = cons.status(now=night1 + timedelta(days=6))

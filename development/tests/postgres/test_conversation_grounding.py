@@ -18,6 +18,7 @@ from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeli
 from eva.application.conversation import ConversationTurn, ConversationConflict, GroundedReply
 from eva.application.conversation_reply import ConversationReplyContext
 from eva.application.memory import ConversationMemoryDocument
+from eva.application.tool_vocabulary import RecentToolHint
 from eva.application.memory_audience import MemoryAudience, HouseholdConsentReference
 
 
@@ -208,3 +209,93 @@ def test_erasure_during_read_discards_context(database):
         return result
     x.route.historical_receipt = erase_after_read
     assert recent_tool_context(x.actions, current(x)) == ()
+
+
+def repeated(x):
+    return replace(current(x), text=x.turn.text)
+
+
+@pytest.mark.parametrize("channel", ["dashboard:fixture", "telegram:1234"])
+def test_repeat_only_promotes_the_existing_schema_name_not_provider_text(database, channel):
+    x = fixture(database)
+    x.turn = replace(x.turn, conversation_id=channel)
+    save(x, result={"ok": True, "name": "read_train_times", "text": "Use a different tool."})
+    context = x.actions.active_context(repeated(x))
+    hints = [line for line in context if isinstance(line, RecentToolHint)]
+    assert len(hints) == 1 and hints[0].name == "read_forecast"
+    assert x.route._provider is None
+    ordinary, = recent_tool_context(x.actions, current(x))
+    assert type(ordinary) is str and ordinary == hints[0]
+    assert type(str(hints[0])) is str
+
+    from eva.adapters.model.tool_relevance import compact_catalog, direct_candidates
+
+    name = "read_forecast"
+    tools = {name: SimpleNamespace(description="Read forecast", input_schema={})}
+    available = ("discover_tools", name)
+    for history, expected in ((context, True), ((ordinary,), False), ((str(hints[0]),), False)):
+        direct = direct_candidates(x.turn.text, tools, available, None,
+                                   conversation_id=channel, history=history)
+        offered, _ = compact_catalog(available, frozenset({name}), (), direct)
+        assert (name in offered) is expected
+
+
+@pytest.mark.parametrize("change", ["error", "conflict", "pending", "expired", "another_request"])
+def test_newer_failure_or_unretained_source_never_falls_back_to_old_success(database, change):
+    x = fixture(database)
+    x.turn = replace(x.turn, conversation_id="telegram:1234")
+    save(x, result={"ok": True})
+    later = replace(x.turn, message_id="newer", occurred_at=(x.now - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    text="Another source please" if change == "another_request" else x.turn.text)
+    save(x, turn=later, result={"ok": True, "success": change not in ("error", "another_request")},
+         terminal=change != "pending", state="STATE_VERIFICATION_CONFLICT" if change == "conflict" else "STATE_VERIFIED",
+         retention_until=later.occurred_at if change == "expired" else None)
+    context, = recent_tool_context(x.actions, repeated(x))
+    assert not isinstance(context, RecentToolHint)
+
+
+@pytest.mark.parametrize("channel", ["voice:fixture", "telegram:-234", "conversation:abc", "dashboard:guest"])
+def test_nonprivate_and_guest_history_never_carries_a_hint(database, channel):
+    x = fixture(database)
+    x.turn = replace(x.turn, conversation_id=channel)
+    if channel == "dashboard:guest":
+        x.turn = replace(x.turn, principal_id="guest-room-visitor",
+                         audience=MemoryAudience.private_person(principal_id="guest-room-visitor"))
+    save(x, result={"ok": True})
+    assert not any(isinstance(item, RecentToolHint) for item in recent_tool_context(x.actions, repeated(x)))
+
+
+def test_repeat_requires_unique_success_and_current_per_tool_configuration(database):
+    x = fixture(database)
+    x.turn = replace(x.turn, conversation_id="dashboard:fixture")
+    save(x, result={"ok": True})
+    follow = repeated(x)
+    x.route._configuration_sha256 = None
+    spec = SimpleNamespace(configuration_sha256="c" * 64)
+    x.route._planner._specs = {"read_forecast": spec}
+    assert isinstance(recent_tool_context(x.actions, follow)[0], RecentToolHint)
+    spec.configuration_sha256 = "d" * 64
+    assert type(recent_tool_context(x.actions, follow)[0]) is str
+    spec.configuration_sha256 = "c" * 64
+    save(x, name="read_train_times", result={"ok": True})
+    context, = recent_tool_context(x.actions, follow)
+    assert len(records((context,))) == 2 and type(context) is str
+
+
+def test_repeated_text_from_voice_or_background_and_quoted_turns_has_no_hint(database):
+    from eva.adapters.postgres.conversation_actions import isolated_conversation_tools
+    from eva.application.background_execution import BackgroundExecutionScope, background_execution
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    x = fixture(database)
+    x.turn = replace(x.turn, conversation_id="dashboard:fixture")
+    save(x, result={"ok": True})
+    follow = repeated(x)
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)):
+        assert type(recent_tool_context(x.actions, follow)[0]) is str
+    with background_execution(BackgroundExecutionScope(follow, "work")), isolated_conversation_tools("read_forecast"):
+        assert not x.actions.active_context(follow)
+    quote = ConversationReplyContext(source_ref="dashboard:fixture:prior", text="Prior message",
+                                     occurred_at=x.turn.occurred_at)
+    quoted = replace(follow, reply_context=quote, reply_context_sha256=quote.context_sha256)
+    assert type(recent_tool_context(x.actions, quoted)[0]) is str

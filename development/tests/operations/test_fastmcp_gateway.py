@@ -59,55 +59,6 @@ def test_tool_schema_token_budget_under_1800_tokens() -> None:
     assert turn1_tokens < 1800, f"Turn-1 eva2-local-core schema budget exceeded 1,800 tokens: {turn1_tokens}"
 
 
-def test_all_builtin_handlers_and_hints(tmp_path, monkeypatch):
-    hub = UniversalIntegrationHub(tmp_path / "rt")
-    routes = {
-        "discover_tools": "discover_tools_catalog",
-        "discover_network_and_vault": "discover_overview",
-        "request_owner_connection": "record_connection_request",
-        "use_vault_service": "execute_service",
-        "build_and_run_capability": "handle_capability_tool",
-        "beheer_gezins_kennisbank": "handle_knowledge_bank_tool",
-        "toon_interactieve_kaart": "handle_spatial_card_tool",
-        "beheer_gezinsbord": "handle_family_board_tool",
-        "lees_webpagina_diep": "handle_deep_web_read_tool",
-        "bestuur_echte_browser": "handle_browser_tool",
-        "maak_en_publiceer_creatie": "handle_creation_tool",
-        "beheer_autonome_missies": "handle_missions_tool",
-        "beheer_dagelijkse_automatiseringen": "handle_scheduled_automations_tool",
-        "aide2_zelfontwikkeling_en_herstel": "handle_aide2_tool",
-        "voer_systeem_en_engineering_uit": "handle_engineering_tool",
-        "beheer_github_issues": "handle_github_issues_tool",
-        "beheer_wandscherm": "handle_wall_dashboard_tool",
-        "beheer_eva_extensies": "handle_eva_extensions_tool",
-        "beheer_werkgeheugen_en_skills": "handle_hermes_memory_and_skills_tool",
-    }
-    for name, method in routes.items():
-        monkeypatch.setattr(hub, method, lambda *a, expected=name, **kw: {"routed": expected})
-
-    for item in BUILTIN_TOOL_DEFINITIONS:
-        name, hints = item["name"], item["annotations"]
-        assert item["handler"].__name__ == name
-        assert set(hints) == {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"}
-        assert all(type(value) is bool for value in hints.values())
-        assert hints["readOnlyHint"] == (item["operation_kind"] == "read")
-        assert hints["readOnlyHint"] == (name in {"discover_tools", "read_personal_source", "lees_webpagina_diep"})
-        assert hints["destructiveHint"] == (not hints["readOnlyHint"])
-        assert hints["idempotentHint"] == (hints["readOnlyHint"] or name in {
-            "toon_interactieve_kaart", "maak_en_publiceer_creatie",
-        })
-        assert hints["openWorldHint"] == (name not in {
-            "discover_tools", "toon_interactieve_kaart", "maak_en_publiceer_creatie",
-            "beheer_autonome_missies", "beheer_werkgeheugen_en_skills",
-        })
-        if name == "read_personal_source":
-            assert dispatch_hub_tool(hub, name, {})["status"] == "invalid_source_request"
-        else:
-            assert dispatch_hub_tool(hub, name, {}) == {"routed": name}
-    assert dispatch_hub_tool(hub, "execute_service", {})["ok"] is False
-    assert dispatch_hub_tool(hub, "use_vault_service", {"operation": "send_email"})["status"] == "approval_required"
-
-
 def _source(hub, sid, kind, url=None):
     hub.save_and_verify_service(service_id=sid, title=sid, service_kind=kind,
         base_url=url or f"imaps://{sid}.example.test", username="fake",
@@ -140,6 +91,16 @@ def test_personal_source_is_direct_and_never_touches_other_sources(tmp_path, mon
     assert calls == [("private_mail", "inbox_summary", {"limit": 1})]
     assert not hub.task_ledger_file.exists()
 
+    def latest(sid, cfg, op, params):
+        assert sid == "private_mail" and op == "read_latest"
+        return {"ok": True, "folder": params["folder"], "body_text": "private fixture"}
+
+    monkeypatch.setattr(hub, "_exec_email", latest)
+    for folder, kind in (("sent", "latest_sent_email"), ("inbox", "latest_received_email")):
+        result = read(kind)
+        assert result["folder"] == folder and result["body_text"] == "private fixture"
+        assert not hub.task_ledger_file.exists()
+    monkeypatch.setattr(hub, "_exec_email", fixture_mail)
     assert read("calendar")["events"] == [{"summary": "First"}]
     assert calls[-1] == ("work_calendar", "upcoming", {"days": 14})
     _source(hub, "other_mail", "email")
@@ -148,6 +109,7 @@ def test_personal_source_is_direct_and_never_touches_other_sources(tmp_path, mon
         {"service_id": "other_mail", "title": "other_mail"},
         {"service_id": "private_mail", "title": "private_mail"},
     ]}
+    assert read("latest_sent_email")["status"] == "choose_source"
     assert read("email", "work_calendar")["status"] == "source_not_configured"
     assert read("email", "personal_mail", operation="send_email")["status"] == "invalid_source_request"
     assert not calls
@@ -195,11 +157,7 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path, monke
         expected = {item["name"]: item["annotations"] for item in BUILTIN_TOOL_DEFINITIONS}
         assert len(expected) == len(BUILTIN_TOOL_DEFINITIONS)
         assert set(asyncio.run(adapter.verify_catalog())) == set(expected)
-        with httpx2.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False,
-                           headers={"Authorization": f"Bearer {token}"}) as client:
-            rest = client.get("/tools").json()["tools"]
-            rpc = client.post("/rpc", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).json()
-        for rows in (tools, rest, rpc["result"]["tools"], hub.discover_tools_catalog()["tools"]):
+        for rows in (tools, hub.discover_tools_catalog()["tools"]):
             assert {row["name"]: row["annotations"] for row in rows} == expected
         # A scan can revoke stale device consent. Never rescan during recovery.
         scans = []
@@ -228,6 +186,23 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path, monke
         assert "beheer_eva_extensies" in names
         assert len(names) == 20
 
+        async def listings():
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamable_http_client
+
+            url = f"http://127.0.0.1:{port}"
+            async with httpx2.AsyncClient(trust_env=False, headers={"Authorization": f"Bearer {token}"}) as client:
+                rest = (await client.get(url + "/tools")).json()["tools"]
+                rpc = (await client.post(url + "/rpc", json={
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/list"})).json()["result"]["tools"]
+                async with streamable_http_client(url + "/mcp", http_client=client) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        advertised = (await session.list_tools()).tools
+                        return rest, rpc, [t.model_dump(by_alias=True, exclude_none=True) for t in advertised]
+
+        rest, rpc, sdk = asyncio.run(listings())
+        _assert_annotations(rest, rpc, sdk)
         assert "read_personal_source" in names
         _source(hub, "private_mail", "email")
         monkeypatch.setattr(hub, "_exec_email", lambda sid, cfg, op, params: {
@@ -257,6 +232,84 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path, monke
     finally:
         srv.server_close()
         t.join(timeout=2.0)
+
+
+def _assert_annotations(rest, rpc, sdk) -> None:
+    from eva.adapters.connectors.mcp_gateway import mcp_gateway_catalog_binding
+    from eva.contracts.canonical_json import canonical_sha256
+
+    reads = {"discover_tools", "read_personal_source", "lees_webpagina_diep"}
+    local = {"discover_tools", "toon_interactieve_kaart", "maak_en_publiceer_creatie",
+             "beheer_autonome_missies", "beheer_werkgeheugen_en_skills"}
+    idempotent = reads | {"toon_interactieve_kaart", "maak_en_publiceer_creatie"}
+    catalog = build_appliance_gateway_catalog()
+    tools = {t["eva_name"]: t for t in catalog["tools"]}
+    expected_hints = {t["name"]: t["annotations"] for t in BUILTIN_TOOL_DEFINITIONS}
+    for rows in (rest, rpc, sdk):
+        assert len(rows) == len(tools) == 20 and {r["name"] for r in rows} == set(tools)
+        for row in rows:
+            name = row["name"]
+            hints = row["annotations"]
+            assert hints == expected_hints[name]
+            assert all(type(value) is bool for value in hints.values())
+            assert hints["readOnlyHint"] == (tools[name]["operation_kind"] == "read")
+            assert hints == {"readOnlyHint": name in reads, "destructiveHint": name not in reads,
+                             "idempotentHint": name in idempotent, "openWorldHint": name not in local}
+    for row in rest:
+        tool = tools[row["name"]]
+        digest = tool["execute_catalog_sha256"]
+        assert digest == tool["observe_catalog_sha256"]
+        for key, value in row["annotations"].items():
+            changed = {**row, "annotations": {**row["annotations"], key: not value}}
+            assert canonical_sha256(mcp_gateway_catalog_binding(
+                changed, contract=catalog["contract"])) != digest
+
+
+def test_all_published_names_route_to_the_declared_handler(monkeypatch):
+    """Use real dispatch with inert method boundaries. Never invoke a connector."""
+    from unittest.mock import create_autospec
+    from eva.operations import appliance_mcp_gateway as gateway
+
+    handlers = {
+        "discover_tools": "discover_tools_catalog",
+        "discover_network_and_vault": "discover_overview",
+        "request_owner_connection": "record_connection_request",
+        "read_personal_source": "read_personal_source",
+        "use_vault_service": "execute_service",
+        "build_and_run_capability": "handle_capability_tool",
+        "beheer_gezins_kennisbank": "handle_knowledge_bank_tool",
+        "toon_interactieve_kaart": "handle_spatial_card_tool",
+        "beheer_gezinsbord": "handle_family_board_tool",
+        "lees_webpagina_diep": "handle_deep_web_read_tool",
+        "bestuur_echte_browser": "handle_browser_tool",
+        "maak_en_publiceer_creatie": "handle_creation_tool",
+        "beheer_autonome_missies": "handle_missions_tool",
+        "beheer_dagelijkse_automatiseringen": "handle_scheduled_automations_tool",
+        "aide2_zelfontwikkeling_en_herstel": "handle_aide2_tool",
+        "voer_systeem_en_engineering_uit": "handle_engineering_tool",
+        "beheer_github_issues": "handle_github_issues_tool",
+        "beheer_wandscherm": "handle_wall_dashboard_tool",
+        "beheer_eva_extensies": "handle_eva_extensions_tool",
+        "beheer_werkgeheugen_en_skills": "handle_hermes_memory_and_skills_tool",
+    }
+    assert set(handlers) == {s["name"] for s in BUILTIN_TOOL_DEFINITIONS}
+    hub = create_autospec(UniversalIntegrationHub, instance=True)
+    hub.begin_task_step.return_value = ("", "")
+    for spec in BUILTIN_TOOL_DEFINITIONS:
+        assert spec["handler"].__name__ == spec["name"]
+        assert gateway._HANDLERS[spec["name"]] is spec["handler"]
+    assert dispatch_hub_tool(hub, "read_personal_source", {})["status"] == "invalid_source_request"
+    personal = create_autospec(gateway._HANDLERS["read_personal_source"])
+    monkeypatch.setitem(gateway._HANDLERS, "read_personal_source", personal)
+    for name, handler in handlers.items():
+        hook = personal if handler == "read_personal_source" else getattr(hub, handler)
+        hook.return_value = {"handler": handler}
+        assert dispatch_hub_tool(hub, name, {}) == {"handler": handler}
+        hook.assert_called_once()
+        if name in {"build_and_run_capability", "aide2_zelfontwikkeling_en_herstel"}:
+            hook.assert_called_once_with({}, autonomous=True)
+    assert dispatch_hub_tool(hub, "execute_service", {})["ok"] is False
+    assert dispatch_hub_tool(hub, "use_vault_service", {"operation": "send_email"})["status"] == "approval_required"
 
 
 def test_research_and_lookup_metadata_does_not_publish_internal_tools():

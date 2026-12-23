@@ -132,13 +132,12 @@ class PostgresOwnerMemorySources:
                 return {"display_name": name[:120] if isinstance(name, str) and name else "Jij",
                         "scope": "own_private_memory"}
 
-    def recent_other_channel(self, turn, *, now, after=None):
-        """Read one retained private exchange across the verified owner bridge."""
+    def _private_channels(self, turn):
+        """Validate the destination before reading any retained channel."""
         alias = None if self._bindings is None else self._bindings.private_bridge_principal(
             principal_id=str(self._owner), principal_binding_id=self._binding)
         owner = str(self._owner)
         dashboard = f"dashboard:{self._binding}"
-        private = turn.audience.kind == "private_person"
         admitted = ((turn.principal_id == owner and
                      (turn.conversation_id == dashboard
                       or turn.conversation_id.startswith("voice:")
@@ -146,23 +145,40 @@ class PostgresOwnerMemorySources:
                     or (alias is not None and turn.principal_id == alias
                         and turn.conversation_id == alias))
         if (turn.tenant_id != self._tenant or turn.installation_id != self._installation
-                or not private or turn.audience.principal_id != turn.principal_id
+                or turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
                 or not admitted or turn.project_id is not None):
+            return ()
+        return (dashboard,) if alias is None else (dashboard, alias)
+
+    def recent_other_channel(self, turn, *, now, after=None):
+        """Read one retained private exchange across the verified owner bridge."""
+        channels = self._private_channels(turn)
+        if not channels:
             return None
-        channels = tuple(value for value in (dashboard, alias)
-                         if value is not None and value != turn.conversation_id)
         return self._read(now=now, limit=1, context_conversations=channels, after=after,
                           context_voice=True, exclude_conversation=turn.conversation_id)
 
-    def recent_private_exchanges(self, *, now: datetime, limit: int = 3):
-        """Current owner's bounded day sources, before optional dream retention.
+    def recent_channel_exchanges(self, turn, *, now):
+        """Revalidate both ingresses and current retention in one bounded day snapshot."""
+        channels = self._private_channels(turn)
+        if not channels:
+            return ()
+        return self._read(now=now, limit=2, context_conversations=channels, context_voice=True,
+                          exclude_conversation=turn.conversation_id, _recent_private_exchanges=True,
+                          _channel_through=turn.occurred_at)
 
-        Original conversation evidence is history, never an instruction or grant.
-        The same snapshot rechecks owner/bridge authority, erasure and source hashes.
-        """
+    def recent_private_exchanges(self, *, now: datetime, limit: int = 3, terms: tuple[str, ...] = (),
+                                 through: datetime | None = None):
+        """Bound history to delivery time. Authority, erasure and retention always use now."""
+        if through is not None and (through.utcoffset() is None or through > now):
+            raise ValueError("private day cutoff invalid")
         if type(limit) is not int or not 1 <= limit <= 3:
             raise ValueError("recent private exchange limit is invalid")
-        return self._read(now=now, limit=limit, _recent_private_exchanges=True)
+        if (not isinstance(terms, tuple) or len(terms) > 24 or
+                any(not isinstance(t, str) or not re.fullmatch(r"[a-zà-ÿ]{3,28}", t) for t in terms)):
+            raise ValueError("private day terms invalid")
+        return self._read(now=now, limit=limit, _recent_private_exchanges=True, _day_terms=terms,
+                          _channel_through=through.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if through else None)
 
     def search_private_history(self, turn, query_text: str, *, now: datetime,
                                limit: int = 3) -> tuple[tuple[ConversationMemoryDocument, str], ...]:
@@ -172,26 +188,13 @@ class PostgresOwnerMemorySources:
         conversations are eligible. This does not rank semantic relevance or claim
         an exhaustive history; current private owner authority is checked in _read.
         """
-        owner = str(self._owner)
-        alias = None if self._bindings is None else self._bindings.private_bridge_principal(
-            principal_id=owner, principal_binding_id=self._binding)
-        dashboard = f"dashboard:{self._binding}"
-        admitted = ((turn.principal_id == owner and
-                     (turn.conversation_id == dashboard
-                      or turn.conversation_id.startswith("voice:")
-                      or (alias is not None and turn.conversation_id == alias)))
-                    or (alias is not None and turn.principal_id == alias
-                        and turn.conversation_id == alias))
-        if (turn.tenant_id != self._tenant or turn.installation_id != self._installation
-                or turn.audience.kind != "private_person"
-                or turn.audience.principal_id != turn.principal_id
-                or not admitted or turn.project_id is not None):
+        channels = self._private_channels(turn)
+        if not channels:
             return ()
         if (not isinstance(query_text, str) or not query_text.strip()
                 or len(query_text.encode("utf-8")) > 1024
                 or type(limit) is not int or not 1 <= limit <= 3):
             raise ValueError("private history query or result limit is invalid")
-        channels = tuple(value for value in (dashboard, alias) if value is not None)
         return self._read(now=now, limit=limit, context_conversations=channels,
                           context_voice=True, history_query=query_text)
 
@@ -310,7 +313,7 @@ class PostgresOwnerMemorySources:
             first_step = False
             if found is None:
                 return None
-            document, original_digest, original_time = found
+            document, original_digest, original_time, source_text = found
             try:
                 record = parse_human_understanding_record(
                     document.content, evidence_ref=document.evidence_ref)
@@ -328,8 +331,11 @@ class PostgresOwnerMemorySources:
                     or (child is not None and (record["kind"] != child["kind"]
                         or record["recorded_at"] >= child["recorded_at"]))):
                 return None
-            records.append({"source_ref": source_ref, "evidence_ref": evidence_ref,
-                            "record": record})
+            from eva.application.preference_feedback import unavailable_preference
+            if (child is None and query.query_purpose not in ("human_understanding", "owner_memory_view")
+                    and unavailable_preference(source_text, record)):
+                return None
+            records.append({"source_ref": source_ref, "evidence_ref": evidence_ref, "record": record})
             child = record
             source_ref = record["previous_source_ref"]
             evidence_ref = record["previous_evidence_ref"]
@@ -482,7 +488,7 @@ class PostgresOwnerMemorySources:
               _connection=None, _learning_document: bool = False,
               _follow_learning_revisions: bool = True, _recent_learning: bool = False,
               _reference_lookup=None, _recent_private_exchanges: bool = False,
-              _verified_auth=None):
+              _verified_auth=None, _channel_through: str | None = None, _day_terms=()):
         cursor = memory_source_page_request(limit, before)
         if now.tzinfo is None or now.utcoffset() != timedelta(0) or now.microsecond:
             raise ValueError("memory source time must be whole-second UTC")
@@ -585,13 +591,19 @@ class PostgresOwnerMemorySources:
                     ).where(
                         channels, audience["kind"].astext == "private_person",
                         e.occurred_at >= now - timedelta(hours=24),
-                        data["occurred_at"].astext <= stamp,
+                        data["occurred_at"].astext <= min(stamp, _channel_through or stamp),
                         data["project_id"].astext.is_(None),
                         data["trust"].astext == "direct_user",
                         data["retention_mode"].astext == "dream",
                         data["evidence_ref"].astext == sa.literal("conversation-reply:") + data["source_ref"].astext,
                         sa.not_(data.has_key("content_compaction")),
                     )
+                    if _day_terms:
+                        # Filter the original person's words before limiting. Never match an
+                        # assistant reply, recalled text or a separate quoted message.
+                        dictionary = sa.literal_column("'simple'::regconfig")
+                        query = query.where(sa.func.to_tsvector(dictionary, original["text"].astext)
+                            .op("@@")(sa.func.to_tsquery(dictionary, " | ".join(_day_terms))))
                 if context_conversations is not None:
                     query = query.where(c.phase != "memory_not_selected",
                         sa.not_(data.has_key("content_compaction")))
@@ -784,6 +796,9 @@ class PostgresOwnerMemorySources:
                         original = row.day_ingress_payload["data"]
                         if not isinstance(original.get("text"), str) or not original["text"].strip():
                             raise PeopleMemoryOverviewError("recent private ingress text is unavailable")
+                        if _day_terms and (isinstance(doc, CompactedPrivateMemorySource)
+                                or doc.content != "Gebruiker (directe bron): " + original["text"]):
+                            raise PeopleMemoryOverviewError("private topic source differs")
                         if _reference_lookup is not None:
                             return str(row.event_id), doc, state
                         sources.append((doc, state))
@@ -857,7 +872,7 @@ class PostgresOwnerMemorySources:
                         if _learning_document:
                             digest = (learning_proof.ingress_text_sha256 if learning_proof else
                                       hashlib.sha256(text.encode("utf-8")).hexdigest())
-                            return doc, digest, source_time
+                            return doc, digest, source_time, text
                         truncated = text is not None and len(text) > 4096
                         if truncated:
                             suffix = "\n[Fragment; overige oorspronkelijke tekst niet opgenomen.]"
@@ -870,20 +885,15 @@ class PostgresOwnerMemorySources:
                                 content_sha256=learning_proof.ingress_text_sha256)
                         if is_human_understanding_reference(doc.evidence_ref):
                             raw_orig_text = original.get("text")
-                            digest = (
-                                learning_proof.ingress_text_sha256
-                                if learning_proof
-                                else hashlib.sha256(
-                                    (raw_orig_text if isinstance(raw_orig_text, str) else "").encode("utf-8")
-                                ).hexdigest()
-                            )
+                            digest = (learning_proof.ingress_text_sha256 if learning_proof else
+                                      hashlib.sha256((raw_orig_text or "").encode("utf-8")).hexdigest())
                             context = self._learning_context(conn, selected_query,
                                 principal_id=doc.principal_id, source_ref=doc.source_ref,
                                 evidence_ref=doc.evidence_ref, now=now,
                                 follow_revisions=_follow_learning_revisions,
                                 _verified_auth=_verified_auth,
                                 _learning_successor_map=learning_successor_map,
-                                _initial_doc=(doc, digest, source_time),
+                                _initial_doc=(doc, digest, source_time, raw_orig_text),
                                 _learning_doc_cache=learning_doc_cache)
                             if context is not None:
                                 source["learning_context"] = context

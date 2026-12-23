@@ -1,0 +1,98 @@
+"""Standalone facts, short follow-ups and turns which must remain with Core."""
+from datetime import date
+
+import pytest
+
+from eva.operations.spoken_fact_request import FactRequest, parse_fact
+
+
+TODAY = date(2026, 12, 31)
+TOMORROW = date(2027, 1, 1)
+LATER = date(2027, 1, 2)
+FORECAST = FactRequest("weather", TOMORROW)
+REPEAT = "Het duurt te lang. Je hoeft alleen het weer te checken."
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("Gelukkig. Hé, en wat wordt het weer morgen?", FORECAST),
+    ("Bedankt! En hoe laat is het?", FactRequest("clock")),
+    ("Oké, ja dat kan. Wat wordt het weer morgen?", FORECAST),
+    ("Inderdaad, dus geef mij nu het weer van morgen voor onze woonplaats.", FORECAST),
+    ("Het weerbericht van morgen bij ons thuis", FORECAST),
+    ("Hoe laat is het?", FactRequest("clock")),
+    ("Hé Eva, kun je me even vertellen hoe laat het is?", FactRequest("clock")),
+    ("Hoe laat is ’t dan nu?", FactRequest("clock")),
+    ("Geef me de lokale tijd.", FactRequest("clock")),
+    ("Wat is de datum vandaag?", FactRequest("date", TODAY)),
+    ("Welke datum is morgen?", FactRequest("date", TOMORROW)),
+    ("De hoeveelste is het?", FactRequest("date", TODAY)),
+    ("Welke dag van de week is het?", FactRequest("date", TODAY, "weekday")),
+    ("Wat is het overmorgen voor een dag?", FactRequest("date", LATER, "weekday")),
+    ("Welke dag is morgen?", FactRequest("date", TOMORROW, "weekday")),
+    ("Welk weeknummer hebben we?", FactRequest("date", TODAY, "week")),
+    ("In welke week zitten we nu?", FactRequest("date", TODAY, "week")),
+    ("Wat is het weeknummer op maandag?", FactRequest("date", date(2027, 1, 4), "week")),
+    ("Hoe is het weer?", FactRequest("weather")),
+    ("Hoe is het weer vandaag?", FactRequest("weather", TODAY)),
+    ("Wat voor weer wordt het morgen?", FORECAST),
+    ("Hoe ziet het weer er morgen uit?", FORECAST),
+    ("Het weer voor vrijdag", FORECAST),
+    ("Wil je het weer morgen even nakijken?", FORECAST),
+    ("Kun je me vertellen wat voor weer het morgen wordt?", FORECAST),
+    ("Ik ben even Eva aan het testen. De vraag is, "
+     "hoe wordt het weer morgen? Ben je er nog?", FORECAST),
+    ("Hoe koud is het buiten?", FactRequest("weather", None, "temperature")),
+    ("Wat is de buitentemperatuur?", FactRequest("weather", None, "temperature")),
+    ("Hoeveel graden wordt het overmorgen?", FactRequest("weather", LATER, "temperature")),
+    ("Regent het nu?", FactRequest("weather", None, "rain")),
+    ("Gaat het morgen nog regenen?", FactRequest("weather", TOMORROW, "rain")),
+    ("Blijft het vandaag droog?", FactRequest("weather", TODAY, "rain")),
+    ("Hoe hard waait het?", FactRequest("weather", None, "wind")),
+    ("Hoeveel wind staat er morgen?", FactRequest("weather", TOMORROW, "wind")),
+])
+def test_one_complete_question(question, expected):
+    assert parse_fact(question, TODAY) == expected
+
+
+def test_followup_changes_only_the_requested_detail():
+    rain = FactRequest("weather", TOMORROW, "rain")
+    assert parse_fact(REPEAT, TODAY, previous=FORECAST) == FORECAST
+    assert parse_fact("Regent het dan?", TODAY, previous=FORECAST) == rain
+    assert parse_fact("En overmorgen?", TODAY, previous=rain) == FactRequest("weather", LATER, "rain")
+    assert parse_fact("En de wind?", TODAY, previous=rain) == FactRequest("weather", TOMORROW, "wind")
+    assert parse_fact("Hoe warm is het?", TODAY, previous=rain) == FactRequest("weather", TOMORROW, "temperature")
+    assert parse_fact("En nu de wind?", TODAY, previous=rain) == FactRequest("weather", None, "wind")
+    weekday = FactRequest("date", TODAY, "weekday")
+    assert parse_fact("En morgen?", TODAY, previous=weekday) == FactRequest("date", TOMORROW, "weekday")
+    assert parse_fact("Regent het dan?", TODAY, previous=weekday) is None
+    assert parse_fact("En de wind?", TODAY, previous=weekday) is None
+
+
+@pytest.mark.parametrize("text", [
+    "Hoe warm is het?", "Wat is de temperatuur?", "Hoeveel graden is het nu?",
+    "En de wind?", "En morgen?", "Regent het dan?", REPEAT,
+])
+def test_no_implicit_context(text):
+    assert parse_fact(text, TODAY) is None
+    assert parse_fact(text, TODAY, previous=FactRequest("clock")) is None
+
+
+@pytest.mark.parametrize("text", [
+    "Het weer van morgen voor Oslo", "Het weer van morgen voor onze woonplaats en elders",
+    "", "Hoe laat is het in Londen?", "Hoe is het weer morgen in Parijs?",
+    "Mijn vraag is eigenlijk, wat wordt het weer in Arnhem morgen? Ben je er nog?",
+    "En in Spanje?", "En overmorgen in Rome?", "Wat is de datum in Tokio?",
+    "Hoe warm is het binnen?", "Hoe warm is het in de slaapkamer?", "Wat is de temperatuur van de oven?",
+    "Zet een wekker voor morgen.", "Hoe laat is het concert?", "Wat is de tijd van de trein?",
+    "Stop de muziek. Wat wordt het weer morgen?", "Hoe laat is het en zet het licht uit.",
+    "Hoe laat is het en welke datum is het?", "Wat voor weer wordt het vandaag en morgen?",
+    "Als het regent, doe het raam dicht.", "Wat voor weer wordt het morgen? Stuur me een bericht.",
+    "Ik vroeg niet hoe laat het is.", "Regent het morgen niet?", "Vertel me het weer niet.",
+    "Ik wil geen antwoord op mijn vraag. Wat is het weer?", "Zet het weer aan.",
+    "Herinner me morgen aan de datum.", "Op welke dag is de afspraak?",
+    "Hoe laat gaat het morgen regenen?", "Wat voor weer was het gisteren?",
+    "Wat is het weer morgen om acht uur?", "Wat is de datum van Pasen?",
+    "Hoe laat is het morgen?", "Hoelang duurt het nog?", "Weet je het weer?",
+])
+def test_retain_location_action_negation_and_scope(text):
+    assert parse_fact(text, TODAY, previous=FORECAST) is None

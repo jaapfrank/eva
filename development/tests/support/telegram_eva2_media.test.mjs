@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { analyseEva2Photo } from '../../deploy/telegram-bridge/src/integrations/eva2media.js';
-import { askEva2Canary } from '../../deploy/telegram-bridge/src/integrations/eva2canary.js';
+import { analyseEva2Photo } from '../../../deploy/telegram-bridge/src/integrations/eva2media.js';
+import { askEva2Canary } from '../../../deploy/telegram-bridge/src/integrations/eva2canary.js';
 
 test('actual image analysis is separated from the caption and forwarded to the same Eva2 core', async () => {
   const caption = 'Het apparaat registreert het wel in de Tuya app.';

@@ -7,6 +7,8 @@ from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
 
 @pytest.mark.parametrize("bad_step", [
     "if False: ctx.unlisted()",
+    "return isinstance(1, params['type'])",
+    "return isinstance(1, (int, object))",
     "return params.__class__",
     "import os",
     "return (lambda: {})()",
@@ -49,3 +51,40 @@ def test_fixed_interpreter_has_no_ambient_namespace():
         "def run_capability(ctx, params): return {'value': average(params['items'])}",
         entry="run_capability", arguments=(None, {"items": [{"n": 1}, {"n": -1}, {"n": 4}]}),
     ) == {"value": 2.5}
+
+
+def test_skill_checks_fixed_types_locally_and_in_offline_runner():
+    import json
+    import subprocess
+    import sys
+    from eva.operations.mcp_plugins.skill_runner import calculation_runner
+    from eva.operations.mcp_plugins.skill_contract import validate_capability_python_ast
+
+    code = ("def run_capability(ctx, params):\n"
+            "    return {'number': isinstance(params['x'], (float, int)), 'text': isinstance(params['x'], str)}")
+    validate_capability_python_ast(code)
+    params = {"x": 4.5}
+    expected = {"number": True, "text": False}
+    assert run_steps(code, entry="run_capability", arguments=(None, params)) == expected
+    runner = calculation_runner()
+    assert len(runner.encode()) <= 16384
+    result = subprocess.run([sys.executable, "-I", "-c", runner], timeout=5, check=True, capture_output=True,
+                            input=json.dumps({"source_code": code, "params": params}).encode())
+    assert json.loads(result.stdout) == {"rpc": "result", "data": expected}
+
+
+def test_previously_verified_unsupported_skill_is_not_offered_for_reuse(tmp_path):
+    import hashlib
+    import json
+    from eva.operations.mcp_plugins.skill_maintenance import eligible_for_reuse, search_skills
+
+    def record(code):
+        return {"capability_id": "sum_items", "title": "Sum items", "verified": True,
+                "python_code": code, "code_sha256": hashlib.sha256(code.encode()).hexdigest(),
+                "regression_cases": [{"x": n, "_expect": {"total": n}} for n in (1, 2)]}
+
+    for expr, supported in (("sum([params['x']])", True), ("sum(x for x in [params['x']])", False)):
+        rec = record("def run_capability(ctx, params): return {'total': " + expr + "}")
+        (tmp_path / "sum_items.json").write_text(json.dumps(rec))
+        assert eligible_for_reuse(rec, "sum_items", {}) is supported
+        assert bool(search_skills(tmp_path, "sum items", require_proof=True)) is supported

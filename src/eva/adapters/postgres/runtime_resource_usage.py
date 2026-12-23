@@ -929,6 +929,11 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
             reason=reason,
         )
 
+    def can_accept_late_receipt(self, document: ConversationMemoryDocument, *, now: datetime) -> bool:
+        state = self._timeline.load("memory-storage:" + self._document_sha256(document.document_id))
+        return (state.phase in {"memory_storage_reserved", "memory_storage_retained"}
+                and state.deadline is not None and state.deadline > now)
+
     def mark_retained(
         self,
         document: ConversationMemoryDocument,
@@ -974,7 +979,7 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
             phase="memory_storage_retained",
             status="active",
             event_type="MEMORY_STORAGE_RETAINED",
-            occurred_at=now,
+            occurred_at=max(state.updated_at, now),
             deadline=state.deadline,
             data={
                 "bank_id": receipt.bank_id,

@@ -113,11 +113,26 @@ def test_provider_authority_errors_are_not_reclassified_as_recoverable_reads():
 
 
 @pytest.mark.parametrize("historical", [False, True])
-def test_real_conversation_receives_read_error_and_finishes_following_service(historical):
+def test_real_conversation_receives_read_error_and_finishes_following_service(historical, monkeypatch):
+    from hashlib import sha256
+    from unittest.mock import Mock
+    from sqlalchemy import Engine
+    from eva.adapters.postgres.connector_results import ConnectorResults, _encoded
     reader = ChangingHouse()
     tool = HomeAssistantHouseholdTool(reader)
     turn = _turn()
     calls = []
+    retained = []
+
+    def stored_bytes(self, identifier):
+        binding, result = retained[-1]
+        assert canonical_sha256(binding) == identifier
+        raw = _encoded(result)
+        return raw, sha256(raw).hexdigest()
+
+    monkeypatch.setattr(ConnectorResults, "_bytes", stored_bytes)
+    monkeypatch.setattr(ConnectorResults, "_store",
+                        lambda self, binding, output: retained.append((binding, output)))
 
     class Route:
         action_names = ("read_home_assistant_inventory", "save_workspace_document")
@@ -132,6 +147,7 @@ def test_real_conversation_receives_read_error_and_finishes_following_service(hi
             proof = asyncio.run(tool.observe(command(call.arguments),
                 asyncio.run(tool.execute(command(call.arguments)))))
             admission = {
+                "step_index": step_index,
                 "action_name": call.name, "action_call_id": call.call_id,
                 "action_arguments": call.arguments, "conversation_id": turn.conversation_id,
                 "principal_id": turn.principal_id, "source_message_id": turn.message_id,
@@ -145,12 +161,27 @@ def test_real_conversation_receives_read_error_and_finishes_following_service(hi
             if historical and proof.disposition == "conflict":
                 failed_kind = "RECOVERY_FAILED"
                 verification = {"error_fingerprint": "b" * 64}
-            events = tuple(TimelineEvent(uuid4(), "read-thread", i, f"cp-{i}", "op", kind,
+            thread = PostgresExternalConversationTools._thread_id(turn, call.name, step_index)
+            events = tuple(TimelineEvent(uuid4(), thread, i, f"cp-{i}", "op", kind,
                 {"data": data}, canonical_sha256(data), datetime.now(timezone.utc))
                 for i, (kind, data) in enumerate((("TOOL_REQUEST_ADMITTED", admission),
                     (failed_kind if proof.disposition == "conflict"
                      else "STATE_VERIFIED", verification))))
-            return PostgresExternalConversationTools(None, tool, tool)._receipt(turn, events)
+            # Exercise the actual large-result projection with the same in-memory
+            # journal as the model fixture. Only the storage ports are synthetic.
+            port = PostgresExternalConversationTools(Mock(spec=Engine), tool, Mock(wraps=tool))
+
+            def read_events(key):
+                assert key == thread
+                return events
+
+            def check_turn(candidate):
+                assert candidate == turn
+
+            journal = SimpleNamespace(events=read_events, load=read_events)
+            monkeypatch.setattr(port, "_timeline", lambda candidate: journal)
+            monkeypatch.setattr(port, "_ensure_running", check_turn)
+            return port._receipt(turn, events, step_index)
 
     class Model:
         responses = 0
@@ -181,6 +212,10 @@ def test_real_conversation_receives_read_error_and_finishes_following_service(hi
     reply = LivingConversation(_Memory(), model, IdentityProfile("Eva", "Helpful", ("Be honest",)), actions).respond(turn)
     assert reply.text == "The current house note was saved."
     assert calls == ["read_home_assistant_inventory", "read_home_assistant_inventory", "save_workspace_document"]
+    sources = [binding["retained_source"] for binding, _ in retained]
+    assert [source["observation_key"] for source in sources] == ["inventory", "action_body"]
+    assert all(source["call_id"] == "fresh" and source["step_index"] == 1 for source in sources)
+    assert retained[0][1] == actions.receipts[1].output["inventory"]
     assert not _has_completed_tool_evidence(actions.receipts[:1])
     assert _has_completed_tool_evidence(actions.receipts)
 

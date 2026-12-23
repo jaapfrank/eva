@@ -117,6 +117,10 @@ def test_main_wires_one_pairing_store_as_responder_and_dynamic_resolver(
     monkeypatch.setattr(
         telegram_ingress, "TelegramGroupConsentResponder", lambda store: object()
     )
+    # No household data or binding files in this wiring test.
+    from types import SimpleNamespace
+    monkeypatch.setattr(telegram_ingress, "PersonDirectoryTelegramBridge",
+        lambda **kw: SimpleNamespace(bootstrap=lambda: None, hh_state_mtime_ns=lambda: 0))
     monkeypatch.setattr(telegram_ingress, "TelegramIngressWorker", create_worker)
     monkeypatch.setattr(telegram_ingress, "Event", StoppedEvent)
     monkeypatch.setattr(telegram_ingress.signal, "signal", lambda *args: None)

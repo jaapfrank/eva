@@ -18,7 +18,7 @@ from eva.application.memory import PresenceMemory
 from eva.application.sensory import SensoryEvent
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.memory import MemoryRecall
-from tests.postgres.test_owner_initiatives import costless_native, NOW
+from tests.support.native_initiative import costless_native, NOW
 
 
 def _binding(tenant, device="a" * 32):

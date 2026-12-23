@@ -1,6 +1,8 @@
 """Topic-independent public lookup using existing authority and durable steps."""
 from time import monotonic
 import logging
+import re
+from urllib.parse import urlsplit
 
 from eva.adapters.model.research_tools import NativeResearchTool, validate_public_projection
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
@@ -8,9 +10,11 @@ from eva.adapters.postgres.external_conversation_tools import PostgresExternalCo
 from eva.adapters.postgres.operational_timeline import external_timeline_scope
 from eva.application.conversation import (
     ConversationActionInputRejected, ConversationConflict, ConversationModelUsage,
-    ConversationToolDescriptor,
+    ConversationActionCall, ConversationActionReceipt, ConversationToolDescriptor, ConversationTurn,
 )
 from eva.application.initiative_execution import require_initiative_context
+from eva.application.voice_context import current_voice_context
+from eva.bootstrap.background_research import verified_artifact_urls
 
 
 PUBLIC_LOOKUP = ConversationToolDescriptor(
@@ -25,6 +29,8 @@ PUBLIC_LOOKUP = ConversationToolDescriptor(
         "conversation date, write dates with the month name (e.g. '15 november 2026', never "
         "YYYY-MM-DD), and express times of day in words (e.g. 'nieuwste stand', never HH:MM "
         "clock times like 15:36 or first-person words like mijn/ons/onze). "
+        "For general news, use a short Dutch question and Dutch editorial coverage by default, "
+        "including international developments relevant to the Netherlands. Preserve explicit location or topic. "
         "Set answer_directly=true when this lookup answers the entire request on its own; "
         "set answer_directly=false when you also need a follow-up step in the same turn "
         "(such as showing a holographic card or casting to Chromecast via manage_holostage)."),
@@ -70,11 +76,44 @@ def public_arguments(raw):
     return arguments
 
 
+def _spoken(turn: ConversationTurn) -> bool:
+    return (current_voice_context() is not None or turn.conversation_id.startswith(("voice:room:", "household:member:"))
+            or turn.conversation_id.startswith("dashboard:") and turn.text.startswith("[Stemherkenning:"))
+
+
+def _question(turn: ConversationTurn) -> str:
+    from eva.application.direct_contact import current_utterance
+    if not _spoken(turn):
+        return turn.text
+    words = current_utterance(turn.text)
+    return re.sub(r"(?i)^(?:h[eé]y?[, ]+)?eva[,.:!? ]+", "", words).strip()
+
+
+def _standalone(turn: ConversationTurn, call: ConversationActionCall) -> bool:
+    from eva.application.guest_conversation import guest_turn
+    voice = current_voice_context()
+    return ((voice is None and turn.audience.kind == "private_person"
+             or voice is not None and (turn.audience.kind == "household" or
+                 turn.audience.kind == "private_person" and turn.conversation_id.startswith(
+                     ("voice:", "household:", "dashboard:"))))
+            and not guest_turn(turn) and not turn.conversation_id.startswith("telegram:-")
+            and all(x is None for x in (turn.project_id, turn.reply_context, turn.media_context, turn.observation_binding))
+            and call.name == PUBLIC_LOOKUP.name and call.arguments.get("answer_directly") is True
+            and call.arguments.get("public_review") == "public_unlinked" and bool(call.arguments.get("question")))
+
+
 class PublicLookupTool(NativeResearchTool):
     action_names = (PUBLIC_LOOKUP.name,)
     tool_name = "research.short_public_lookup"
 
     annotations = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+
+    def _check(self, request):
+        # Recovery has the admitted configuration, not the original routing hint.
+        # Reconstruct that profile before checking BOTH the envelope and the hash.
+        if isinstance(self.research, JournaledLookup):
+            self.research.restore_profile(request.tool_configuration_sha256)
+        super()._check(request)
 
     async def prepare(self, turn, call):
         if require_initiative_context(turn) is not None or call.name not in self.action_names:
@@ -85,8 +124,19 @@ class PublicLookupTool(NativeResearchTool):
 
 class JournaledLookup:
     """One recorded provider request, including failures with unknown usage."""
-    def __init__(self, model, turn, journal, authorize):
-        self.model, self.turn, self.journal, self.authorize = model, turn, journal, authorize
+    def __init__(self, model, turn, journal, authorize, *, local_query: str = ""):
+        self.local_query = local_query
+        from eva.adapters.model.public_lookup import PublicLookupModel
+        self.baseline = model
+        self.model = model.for_question(local_query) if isinstance(model, PublicLookupModel) else model
+        self.turn, self.journal, self.authorize = turn, journal, authorize
+
+    def restore_profile(self, digest: str) -> None:
+        from eva.adapters.model.public_lookup import PublicLookupModel
+        if not isinstance(self.baseline, PublicLookupModel) or self.research_configuration_sha256() == digest:
+            return
+        self.model = (self.baseline if self.baseline.research_configuration_sha256() == digest
+                      else self.baseline.for_question(_question(self.turn)))
 
     def native_research_timeout_seconds(self):
         return self.model.native_research_timeout_seconds()
@@ -99,6 +149,20 @@ class JournaledLookup:
 
     def research_current_options(self, **kwargs):
         self.authorize(self.turn)
+        question = kwargs.get("question", "")
+        if kwargs.get("research_mode") == "topic" and question:
+            from eva.bootstrap.news_digest import news_digest
+
+            artifact = news_digest(question, kwargs["title"], kwargs["researched_at"], local_query=self.local_query)
+            if artifact is None and self.local_query:
+                from eva.bootstrap.public_facts import fact_artifact, public_fact
+                fact = public_fact(self.local_query)
+                if fact and fact.question == question:
+                    artifact = fact_artifact(fact, kwargs["title"], kwargs["researched_at"], turn=self.turn)
+            self.authorize(self.turn)
+            if artifact is not None:
+                # The native tool persists the source receipt. No model was called.
+                return artifact
         request_id = self.journal.begin_model_request(self.turn)
         started, outcome = monotonic(), "failed"
         try:
@@ -124,7 +188,8 @@ class PublicLookupActions:
     supports_indexed_steps = True
     action_names = (PUBLIC_LOOKUP.name,)
 
-    def __init__(self, engine, model, delegated_actions):
+    def __init__(self, engine, model, delegated_actions, *, maximum_reply_words: int = 40):
+        self.maximum_reply_words = maximum_reply_words
         self.engine, self.model, self.delegated_actions = engine, model, delegated_actions
 
     def _is_bound_member_turn(self, turn) -> bool:
@@ -186,13 +251,34 @@ class PublicLookupActions:
             return False
         return True
 
-    def _tools(self, turn):
+    def _tools(self, turn, *, local_query: str = ""):
         journal = PostgresConversationJournal(self.engine, external_timeline_scope(
             turn.tenant_id, turn.installation_id, "public lookup requires conversation scope"))
-        research = JournaledLookup(self.model, turn, journal, self._authorize)
+        research = JournaledLookup(self.model, turn, journal, self._authorize, local_query=local_query)
         adapter = PublicLookupTool(research, public_arguments)
         return PostgresExternalConversationTools(self.engine, adapter, adapter,
             authorize_turn=self._authorize)
+
+    def explicit_action(self, turn: ConversationTurn) -> ConversationActionCall | None:
+        from eva.bootstrap.news_digest import headline_question
+        from eva.contracts.canonical_json import canonical_sha256
+
+        words = _question(turn)
+        question = headline_question(words, turn.occurred_at)
+        if not question:
+            from eva.bootstrap.public_facts import public_fact
+            fact = public_fact(words)
+            if not fact:
+                return None
+            question = fact.question
+        args = {"question": question, "public_review": "public_unlinked", "answer_directly": True}
+        try:
+            public_arguments(args)
+        except ConversationActionInputRejected:
+            return None
+        key = canonical_sha256([turn.message_id, args])[:32]
+        call = ConversationActionCall("eva_source_" + key, PUBLIC_LOOKUP.name, args)
+        return call if _standalone(turn, call) and self.available_for(turn) else None
 
     def active_context(self, turn):
         return ()
@@ -202,13 +288,48 @@ class PublicLookupActions:
 
     def execute(self, turn, call, *, step_index=0):
         self._authorize(turn)
-        tools = self._tools(turn)
+        local_query = _question(turn) if step_index == 0 and _standalone(turn, call) else ""
+        tools = self._tools(turn, local_query=local_query)
         retained = tools.pending(turn, step_index=step_index)
         if retained is not None:
             if retained.call != call:
                 raise ConversationConflict("public lookup replay differs")
             return retained
         return tools.execute(turn, call, step_index=step_index)
+
+    def explicit_command_result(self, turn: ConversationTurn, receipt: ConversationActionReceipt) -> str | None:
+        """Keep citation links in the receipt, never in the literal speaker script."""
+        data = receipt.output
+        if (not _standalone(turn, receipt.call) or data.get("durable") is not True
+                or data.get("contract") != "EvaConversationActionReceipt/v1"):
+            return None
+        result = data.get("result")
+        urls = tuple(verified_artifact_urls(receipt, "Public lookup"))
+        if not urls or not isinstance(result, dict) or result.get("source_coverage") != "cited_topic_sources":
+            return None
+        sources, content = result.get("sources"), result.get("content")
+        if (not isinstance(sources, list) or not isinstance(content, str)
+                or len(urls) != len(sources) or any(re.search(r"[\[\]()]", u) for u in urls)):
+            return None
+        if _spoken(turn):
+            spoken = self.direct_voice_reply(turn, (receipt,))
+            return spoken if spoken and len(spoken.split()) <= self.maximum_reply_words else None
+        # The provider appends its own bibliography. Rebuild links from the bound
+        # URLs only, without copying titles or duplicate inline citations.
+        text = content.rsplit("\n\n## Bronnen\n\n", 1)[0].strip()
+        for url in urls:
+            host = urlsplit(url).hostname or ""
+            for label in (host, host.removeprefix("www.")):
+                text = text.replace(f"([{label}]({url}))", "")
+        text = re.sub(r"\[([^\]\n]+)\]\(https://[^)\s]+\)", r"\1", text).strip()
+        if not text or re.search(r"(?i)://|www\.|[\[\]<>]|\x60{3}", text):
+            return None
+        links = " · ".join(f"[{urlsplit(u).hostname}]({u})" for u in dict.fromkeys(urls))
+        reply = f"{text}\n\n{links}"
+        if len(reply.split()) > min(90, self.maximum_reply_words) or len(reply) > 3500:
+            return None
+        self._authorize(turn)
+        return reply
 
     def direct_voice_reply(self, turn, receipts):
         """Reuse one complete sourced answer; uncertain/multipart requests continue normally."""
@@ -226,28 +347,37 @@ class PublicLookupActions:
         if not isinstance(text, str) or not text.strip() or len(text.split()) > 120:
             return None
         import hashlib
-        import re
         if (result.get("verification_scope") != "research_artifact_only"
                 or result.get("content_sha256") != hashlib.sha256(text.encode()).hexdigest()):
             return None
         self._authorize(turn)
-        # Strip inline markdown URL citations so spoken voice replies never read raw URLs aloud.
+        # Streaming clients display the answer and strip URLs at synthesis.
+        # Literal clients speak the committed text verbatim.
+        voice = current_voice_context()
+        text = text.rsplit("\n\n## Bronnen\n\n", 1)[0].strip()
         spoken = re.sub(r"\(\s*\[[^\]]+\]\(https?://[^)]+\)\s*\)", "", text)
         spoken = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", spoken)
         spoken = re.sub(r"\(\s*https?://[^\s)]+\s*\)", "", spoken)
-        spoken = re.sub(r"https?://\S+", "", spoken)
+        citations = {row["url"] for row in result["sources"]
+                     if isinstance(row, dict) and isinstance(row.get("url"), str)}
+        show_links = voice is not None and not voice.literal_speech
+        spoken = re.sub(r"https?://\S+", lambda m: m[0] if show_links and m[0] in citations else "", spoken)
         spoken = re.sub(r"\s+([.,!?;:])", r"\1", spoken)
         spoken = re.sub(r"\s+", " ", spoken).strip()
-        return spoken or text.strip()
+        return spoken or None
 
     def reply_guard(self, turn, receipts):
         def guard(text):
             self._authorize(turn)
+            if (len(receipts) == 1 and _standalone(turn, receipts[0].call)
+                    and receipts[0].output.get("durable") is True):
+                from eva.bootstrap.public_facts import remember_source
+                remember_source(turn, _question(turn), receipts[0], tuple(verified_artifact_urls(receipts[0], "Public lookup")))
             return text
         return guard if any(r.call.name in self.action_names for r in receipts) else None
 
 
-def build_public_lookup(settings, engine, delegated_actions):
+def build_public_lookup(settings, engine, delegated_actions, *, maximum_reply_words: int = 40):
     if delegated_actions is None or settings.runtime_resource_budget is None:
         return None
     from pathlib import Path
@@ -257,4 +387,4 @@ def build_public_lookup(settings, engine, delegated_actions):
         reasoning_effort=settings.conversation_reasoning_effort,
         resource_budget=settings.runtime_resource_budget,
         research_timeout_seconds=40, research_maximum_tool_calls=2)
-    return PublicLookupActions(engine, model, delegated_actions)
+    return PublicLookupActions(engine, model, delegated_actions, maximum_reply_words=maximum_reply_words)

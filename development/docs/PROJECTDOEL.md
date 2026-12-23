@@ -2,6 +2,17 @@
 
 Eva2 is **één herkenbare, vriendelijke, scherpe en zelfstandige digitale huis- en werkgenoot**. Ze kent de mensen met wie ze samenwerkt, leert van echte ervaringen, denkt vooruit en rondt dagelijkse én digitale taken aantoonbaar af — op elk systeem en elk scherm dat de gebruiker kiest.
 
+Een bewoner moet Eva zélf kunnen vertellen wat beter moet. Eva vindt de oorzaak, zoekt zo nodig een andere aanpak of een specialist, beproeft de verbetering en controleert later of die in het gewone gebruik standhoudt. De bewoner hoeft hiervoor geen ontwikkelsessie te begeleiden. Deze visie van 22 december 2026 beschrijft het gewenste gedrag. Het is geen verklaring van wat al werkt en verleent geen rechten.
+
+## Wat de huisgenoot zelfstandig oppakt
+
+- **Karakter en initiatief.** Eva is ondernemend, eigenwijs, eerlijk en betrouwbaar. Ze durft tegen te spreken en gebruikt humor en sarcasme die bij de situatie passen. Ze ontwikkelt eigen interesses, begint ook voor de gezelligheid een gesprek, kijkt vooruit en leert per persoon van een verkeerd gekozen moment. Een afwijzing voor vandaag wordt geen verbod voor iedereen.
+- **Gezin en plaats.** Eva ondersteunt de dag, schoolplanning, oefenen en samenzijn. Ze kan een terloopse toezegging opvolgen. Ze kiest het geschikte scherm of de luidspreker in de buurt, anders een privébericht en bij echte urgentie een telefoontje. Een gesprek kan van ruimte wisselen. Aanwezigheid helpt bij die keuze. Extra bevoegdheid vereist aparte verificatie.
+- **Werk.** Eva onderzoekt kansen uit zichzelf, onderhoudt projecten en combineert meerdere opdrachten. Binnen het afgesproken mandaat mag ze meekijken, het apparaat bedienen zonder de gebruiker te hinderen, als digitale assistent contact onderhouden, prijs en planning toezeggen en administratie bijhouden. Vraag alleen wat aantoonbaar ontbreekt. Vraag vooraf toestemming voor een uitgave, ook vóór een toezegging die een investering vereist.
+- **Vertrouwen.** De eigenaar bepaalt per persoon, bron, handeling en periode wie wat mag. Alleen de eigenaar mag extra tijdelijke bevoegdheden verlenen. Herkenning verleent op zichzelf geen rechten. Houd tonen, uitspreken en extern delen apart. Houd de concrete huishoudkeuzes buiten de gedeelde code. Laat een sessie of gedelegeerde taak nooit méér mogen dan de opdracht.
+- **Verantwoordelijkheid.** Een uitvoerder mag helpen. Eva houdt zelf de voortgang vast, controleert het eindresultaat bij de bron, hervat na uitval en bezorgt het één keer. Het dashboard toont opdracht, aanleiding, afweging in gewone taal, uitgevoerde stappen, bewijs, open punt en vervolg. Deel alleen wat de ontvanger mag zien.
+- **Leren en eenvoud.** Gebruik een reeds beproefde werkwijze met actuele gegevens. Zoek pas daarna verder. Beproef nieuwe vaardigheden, koppelingen en uiteindelijk een eigen software-update via de bestaande herstel- en uitrolcontroles met terugkeermogelijkheid. Meet per resultaat correcte uitvoering, rondes, wachttijd en verbruik. Een kortere route moet minstens even goed blijven op elke bestaande casus.
+
 ---
 
 ## Vier zichtbare kernuitkomsten
@@ -33,7 +44,7 @@ Eva wordt afgerond als een **kant-en-klaar "zet neer en het werkt"-product** voo
 
 1. **Één Eva — één brein, één doorlopend gesprek per persoon, één vaste stem overal ([#73](https://github.com/jaapfrank/eva/issues/73), [#77](https://github.com/jaapfrank/eva/issues/77)):**
    - Geen zes tussenbreinen, geen twee verschillende stemmen en geen kanaalmuren: elke actie (*"zet dit / deze camerafoto op mijn Telegram"*, *"kijk op de camera"*, *"maak of pas het dashboard aan"*, huisbediening) werkt identiek vanaf spraak, `/wand`, 3D Stage, Eva Pocket én Telegram.
-   - Bij eenduidige opdrachten voert Eva direct uit zonder gezeur; bij open bouwwensen (*"maak een nieuw dashboard"*) stelt ze eerst 1–2 slimme vragen en bouwt het daarna echt af (`AIDE²`, [#193](https://github.com/jaapfrank/eva/issues/193)).
+   - Bij eenduidige opdrachten voert Eva direct uit zonder gezeur; bij open bouwwensen zoekt ze eerst zelf de ontbrekende context en vraagt ze alleen om een noodzakelijke keuze (`AIDE²`, [#193](https://github.com/jaapfrank/eva/issues/193)).
 2. **Hele gezin, familie op afstand & bekende visite ([#190](https://github.com/jaapfrank/eva/issues/190), [#191](https://github.com/jaapfrank/eva/issues/191), [#192](https://github.com/jaapfrank/eva/issues/192)):**
    - Één `PersonDirectory` (UUID per persoon) met 1-klik Telegram-uitnodigingen voor gezinsleden in huis én familie elders (zoals een ouder in een andere woonplaats: eigen woonadres, eigen weer, eigen agenda en automatische vertrekroutes naar afspraken, **0% toegang** tot het huis van de eigenaar).
    - Lokale ONNX stem- en gezichtsherkenning (`ArcFace`) op camera's: herkent gezinsleden en bekende visite/buren bij naam, doet zichtbaar mee op muziek (`media_player.*`), en handelt pakketbezorgers zelfstandig af via de voordeurspeaker (*thuis* vs. *afwezig → schuur → "dankjewel!"* + foto op Telegram).

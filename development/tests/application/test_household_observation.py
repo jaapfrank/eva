@@ -140,6 +140,43 @@ def test_seven_day_stability_gate_blocks_premature_acceptance_and_resets_on_new_
     assert reset_snap["release_window"]["prior_release_windows_count"] == 1
 
 
+def test_same_day_release_change_keeps_old_usage_out_of_new_window(tmp_path: Path) -> None:
+    path = tmp_path / "obs" / "ledger.json"
+    start = datetime(2026, 11, 14, 8, tzinfo=UTC)
+    first = HouseholdObservationLedger(state_file=path, release_id="v1", now=start)
+    first.record_turn(principal_id="owner-jaap", channel="telegram", known_cost_eur=0.25, now=start)
+    first.record_reflex_hit(latency_ms=8, now=start)
+    switch = start + timedelta(hours=1)
+    second = HouseholdObservationLedger(state_file=path, release_id="v2", now=switch)
+    snapshot = second.snapshot(now=switch)
+    assert snapshot["release_window"]["distinct_active_days"] == 0
+    assert snapshot["symbiotic_metrics"]["measured_model_calls"] == 0
+    assert snapshot["symbiotic_metrics"]["reflex_p95_ms"] is None
+    with second._locked_state(write=False, now=switch) as state:
+        previous, = state["prior_release_windows"]
+        assert previous["distinct_active_days"] == 1
+        assert previous["last_day_bucket"]["known_cost_eur"] == 0.25
+
+    for day in range(1, 7):
+        second.record_turn(principal_id="family-lola", channel="telegram", now=switch + timedelta(days=day))
+    window = second.snapshot(now=switch + timedelta(days=7))["release_window"]
+    assert window["distinct_active_days"] == 6
+    assert not window["seven_day_gate_met"]
+
+
+def test_stale_observer_cannot_reopen_previous_release(tmp_path: Path) -> None:
+    path = tmp_path / "obs" / "ledger.json"
+    first = HouseholdObservationLedger(state_file=path, release_id="v1")
+    second = HouseholdObservationLedger(state_file=path, release_id="v2")
+    second.record_turn(principal_id="owner-jaap", channel="telegram")
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="release changed"):
+        first.snapshot()
+    with pytest.raises(RuntimeError, match="release changed"):
+        first.record_zero_token_idle_tick()
+    assert path.read_bytes() == before
+
+
 def test_household_observation_api_requires_owner_auth_csrf_guards_and_7_day_gate(
     tmp_path: Path,
 ) -> None:
@@ -278,3 +315,18 @@ def test_household_observation_api_requires_owner_auth_csrf_guards_and_7_day_gat
     )
     assert accepted_res.status_code == 200
     assert accepted_res.json()["release_window"]["f2_2_owner_accepted"] is True
+
+
+def test_reserve_dashboard_cannot_create_or_replace_the_active_window(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from eva.adapters.api.dashboard_household_observation import _resolve_ledger
+
+    path = tmp_path / "ledger.json"
+    monkeypatch.setenv("EVA_HOUSEHOLD_OBSERVATION_FILE", str(path))
+    live = HouseholdObservationLedger(state_file=path, release_id="active")
+    before = path.read_bytes()
+    for ledger in (None, live):
+        with pytest.raises(HTTPException) as refusal:
+            _resolve_ledger(SimpleNamespace(_background_work_enabled=False, _household_observation=ledger))
+        assert refusal.value.status_code == 503
+        assert path.read_bytes() == before

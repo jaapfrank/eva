@@ -9,7 +9,8 @@ from eva.contracts.canonical_json import canonical_json_bytes,canonical_sha256
 from eva.contracts.component_target import validate_saved_artifact_target,saved_artifact_virtual_path
 from eva.operations.saved_artifact_application import publication_plan,materialize_candidate_artifact,validate_candidate_artifact,receipt_confirms_application
 from tests.application.test_skill_packages import package
-from tests.operations.test_saved_artifact_final_assessment import saved_source,proposal,entry
+from tests.application.test_saved_component_improvements import saved_source, proposal
+from tests.application.test_component_development import entry
 from eva.application.component_improvements import prepare_component_release,bind_selected_release
 from eva.application.component_development import compare_development_evaluations
 

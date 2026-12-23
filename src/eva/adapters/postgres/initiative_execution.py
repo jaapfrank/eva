@@ -132,6 +132,29 @@ def execution_turn(claim):
     )
 
 
+def valid_repair_profile(digital: dict, repair_digital: dict) -> bool:
+    """Only these local capabilities can be attached to a separate repair grant."""
+    if (not isinstance(digital, dict) or not isinstance(repair_digital, dict)
+            or set(repair_digital) != {"worker_profile_release_sha256", "capability_ids"}):
+        return False
+    sha = repair_digital["worker_profile_release_sha256"]
+    names = repair_digital["capability_ids"]
+    return (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha) is not None
+            and sha == digital.get("worker_profile_release_sha256")
+            and isinstance(names, list) and all(isinstance(n, str) for n in names)
+            and len(names) == len(set(names))
+            and {"manage_own_runtime_repair", "write_programming_file", "use_programming_tool"} <= set(names)
+            <= {"manage_own_runtime_repair", "read_own_component_source", "write_programming_file",
+                "start_programming_process", "use_programming_tool", "list_programming_tools", "save_work_progress"})
+
+
+def _work_profile(policy, *, repair):
+    separate = policy.get("self_repair", {}).get("digital_work")
+    if repair and separate is not None:
+        return separate
+    return policy.get("digital_work")
+
+
 class PostgresInitiativeAuthority:
     def __init__(self, owner_store, read_mandate: Callable[[], str]):
         if not callable(read_mandate):
@@ -202,7 +225,7 @@ class PostgresInitiativeAuthority:
         if "self_repair" in data:
             repair = data["self_repair"]
             if (not isinstance(repair, dict)
-                    or set(repair) != {"enabled", "authorization_source"}
+                    or set(repair) - {"digital_work"} != {"enabled", "authorization_source"}
                     or type(repair["enabled"]) is not bool
                     or not isinstance(repair["authorization_source"], str)
                     or not repair["authorization_source"].strip()
@@ -217,6 +240,13 @@ class PostgresInitiativeAuthority:
                     or contact["owner_principal_id"] != str(self.owner._owner)):
                 raise InitiativeMandateDenied("private contact requires the current private owner")
         digital = data.get("digital_work")
+        separate = data.get("self_repair", {}).get("digital_work")
+        if "digital_work" in data.get("self_repair", {}) and (
+                not isinstance(digital, dict) or not valid_repair_profile(digital, separate) or data["capabilities"]
+                or not isinstance(digital.get("capability_ids"), list)
+                or sorted(n for n in digital["capability_ids"] if isinstance(n, str)) != [
+                    "save_private_draft", "save_work_progress"]):
+            raise InitiativeMandateDenied("separate repair requires an isolated private draft profile")
         if digital is not None:
             from eva.contracts.delegated_digital_work import INITIATIVE_LOCAL_CAPABILITIES
             if (not isinstance(digital, dict)
@@ -229,6 +259,11 @@ class PostgresInitiativeAuthority:
                            for name in digital["capability_ids"])
                     or len(set(digital["capability_ids"])) != len(digital["capability_ids"])):
                 raise InitiativeMandateDenied("digital initiative requires an explicit local host profile")
+            if "save_private_draft" in digital["capability_ids"] and (
+                    set(digital["capability_ids"]) - {"save_work_progress", "save_private_draft"}
+                    or data["capabilities"] or (data.get("self_repair") and separate is None)
+                    or data.get("component_maintenance")):
+                raise InitiativeMandateDenied("private draft work must remain isolated")
         for cap in data["capabilities"]:
             required = {"action_name", "configuration_sha256", "new_cost_eur_cents",
                         "new_obligation", "data_scope", "communication_scope",
@@ -365,16 +400,21 @@ class PostgresInitiativeAuthority:
                     data={"owner_principal_id": str(self.owner._owner)})
         return {"status": "revoked", "new_actions_allowed": False}
 
-    def digital_grant(self, profile):
+    def digital_grant(self, profile, *, repair=False):
         from eva.contracts.delegated_digital_work import DelegatedDigitalWorkGrant
         policy, _ = self.policy()
-        digital = policy.get("digital_work")
+        if repair and policy.get("self_repair", {}).get("enabled") is not True:
+            raise InitiativeMandateDenied("automatic repair is disabled")
+        digital = _work_profile(policy, repair=repair)
         if (digital is None or digital["worker_profile_release_sha256"]
                 != profile.release.worker_profile_release_sha256):
             raise InitiativeMandateDenied("digital initiative host profile is not admitted")
         permitted = set(digital["capability_ids"]) | {c["action_name"] for c in policy["capabilities"]}
         grant = profile.grant().to_payload()
         grant["capability_ids"] = [name for name in grant["capability_ids"] if name in permitted]
+        if (repair and policy["self_repair"].get("digital_work")
+                and set(grant["capability_ids"]) != permitted):
+            raise InitiativeMandateDenied("installed repair tools differ from the separate grant")
         if not grant["capability_ids"]:
             raise InitiativeMandateDenied("digital initiative has no installed admitted capability")
         return DelegatedDigitalWorkGrant.model_validate(grant)
@@ -401,7 +441,7 @@ class PostgresInitiativeAuthority:
                 or origin.intent_id != claim.intent_id or self._work_mandate(spec) != guard.mandate_sha):
             raise InitiativeMandateDenied("native digital source differs from its durable initiative")
         policy, _ = self.policy()
-        digital = policy.get("digital_work")
+        digital = _work_profile(policy, repair=guard._repair_incident_id is not None)
         if (digital is None or digital["worker_profile_release_sha256"] != spec.worker_profile_release_sha256
                 or not set(spec.grant.capability_ids).issubset(
                     set(digital["capability_ids"]) | {c["action_name"] for c in policy["capabilities"]})):
@@ -614,7 +654,10 @@ class PostgresInitiativeAuthority:
         with self.owner._engine.begin() as conn:
             work, turn = self._completed_work(conn, work_id, now=now)
         spec = work.spec
-        digital = policy.get("digital_work")
+        adopted = next((event for event in self.timeline.events(spec.origin.thread_id)
+            if event.event_type == 'PERSONAL_INTENT_ADOPTED'), None)
+        incident = None if adopted is None else adopted.payload['data'].get('repair_incident_id')
+        digital = _work_profile(policy, repair=incident is not None)
         if (digest != self._work_mandate(spec) or digital is None
                 or digital["worker_profile_release_sha256"] != spec.worker_profile_release_sha256
                 or not set(spec.grant.capability_ids).issubset(
@@ -622,9 +665,6 @@ class PostgresInitiativeAuthority:
             raise InitiativeMandateDenied("completed native work mandate or grant changed")
         from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
         PostgresConversationJournal(self.owner._engine, self.owner._scope).ensure_running(turn)
-        adopted = next((event for event in self.timeline.events(spec.origin.thread_id)
-            if event.event_type == 'PERSONAL_INTENT_ADOPTED'), None)
-        incident = None if adopted is None else adopted.payload['data'].get('repair_incident_id')
         if incident is not None:
             from eva.adapters.postgres.self_repair import current_repair_binding
             try:
@@ -708,6 +748,9 @@ class PostgresInitiativeAuthority:
             try:
                 # Includes current owner, stop/revision and admitted mandate lock.
                 guard.check_locked(conn)
+                if result is not None and "save_private_draft" in spec.grant.capability_ids:
+                    from eva.adapters.postgres.private_work_draft import matches_saved_draft
+                    complete = matches_saved_draft(guard, spec, result.output)
             except (InitiativeMandateDenied, RuntimeError):
                 complete = False
         data = {"intent_id": spec.origin.intent_id, "origin": "eva_initiative",
@@ -808,7 +851,19 @@ class NativeInitiativeGuard:
         # uses mandate -> original intent -> source -> current intent order.
         adopted = conn.execute(owner._query().where(c.thread_id == self.claim.thread_id)).one_or_none()
         repair = {} if adopted is None else adopted.adoption["data"]
+        draft_policy = "save_private_draft" in policy.get("digital_work", {}).get("capability_ids", ())
+        if draft_policy and repair.get("repair_incident_id") is not None:
+            if "draft_mandate_sha256" in repair or not policy.get("self_repair", {}).get("digital_work"):
+                raise InitiativeMandateDenied("repair and private draft ancestry cannot be mixed")
+            draft_policy = False
+        if draft_policy or "draft_mandate_sha256" in repair:
+            if not draft_policy or repair.get("draft_mandate_sha256") != self.mandate_sha:
+                raise InitiativeMandateDenied("draft requires an initiative chosen under this private mandate")
         self._repair_incident_id = repair.get("repair_incident_id")
+        if self.work_spec is not None and policy.get("self_repair", {}).get("digital_work"):
+            digital = _work_profile(policy, repair=self._repair_incident_id is not None)
+            if digital is None or not set(self.work_spec.grant.capability_ids) <= set(digital["capability_ids"]):
+                raise InitiativeMandateDenied("work capabilities cross isolated profiles")
         self.repair_role = repair.get("repair_role")
         self.maintenance_origin=repair.get('maintenance_origin')
         self.maintenance_role=repair.get('maintenance_role')
@@ -996,6 +1051,12 @@ class NativeInitiativeGuard:
                   "dit verruimt geen mandaat, budget, gegevensdeling of toestemming voor derden. "
                   if resume is not None else
                   "Dit is Eva's eigen initiatief, geen verzoek of toestemming van de eigenaar. ")
+        if self.work_spec is not None and "save_private_draft" in self.work_spec.grant.capability_ids:
+            return (origin + "Maak één concreet bruikbaar privéconcept voor de eigenaar. "
+                "Sla het volledige resultaat op met save_private_draft en controleer de teruglezing. "
+                "De opgeslagen tekst is het eindproduct. Geef daarna kort aan wat klaarstaat. "
+                "Gebruik save_work_progress alleen voor tussenstappen en rond die ook af. "
+                "Doe geen externe acties. Verzin geen feiten. Schrijf voorstellen als voorstel.")
         return (origin +
                 "Kies en voltooi de nuttige uitkomst met de beschikbare toegelaten tools. "
                 "Geen verplichte documentvorm. Claim alleen wat resultaat en toolbewijs dragen. "

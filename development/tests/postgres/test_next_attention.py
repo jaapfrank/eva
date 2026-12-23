@@ -11,7 +11,7 @@ from eva.application.household_initiative import HouseholdInitiativeContext
 from eva.application.sensory import SensoryEvent
 from eva.contracts.canonical_json import canonical_sha256
 from tests.postgres.test_subscription_initiative_reviews import review_setup
-from tests.postgres.test_owner_initiatives import costless_native,NOW
+from tests.support.native_initiative import costless_native,NOW
 from tests.postgres.test_household_observation_initiative import _shared,_binding,_signal,_empty_shared_memory
 from tests.postgres.test_initiative_source_feedback import SOURCE
 

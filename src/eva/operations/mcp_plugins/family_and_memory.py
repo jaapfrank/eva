@@ -199,9 +199,11 @@ class FamilyAndMemoryMixin:
     def handle_wall_dashboard_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
         mapped = dict(args)
         actie = str(mapped.get("actie") or "").strip().lower()
+        if actie in ("play", "play_muted", "playback"):
+            from eva.operations.wall_playback import playback
+            return playback(self, actie, str(mapped.get("entity_id") or ""), title=str(mapped.get("titel") or "").strip(), public_review=mapped.get("public_review"))
         if actie == "toon_live_camera":
-            from eva.operations.wall_overlay import show_wall_overlay
-
+            from eva.operations.wall_overlay import camera_result, show_wall_overlay
             try:
                 ov = show_wall_overlay(
                     self.runtime_root,
@@ -212,7 +214,7 @@ class FamilyAndMemoryMixin:
                     duration_seconds=int(mapped.get("duur_seconden") or 45),
                     source="beheer_wandscherm",
                 )
-                return {"ok": True, "overlay": ov, "message_nl": f"Live camerabeeld `{ov['camera_entity_id']}` staat {ov['duration_seconds']}s op `/wand`."}
+                return camera_result(self.runtime_root, ov)
             except (ValueError, TypeError) as exc:
                 return {"ok": False, "message_nl": str(exc)}
         if actie == "sluit_overlay":

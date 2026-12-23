@@ -1,4 +1,27 @@
-  function renderGroceriesWidget(card, wItem, icon) {
+  function renderNotesWidget(card, wItem, icon) {
+    const pinned = snapshot.family_board?.pinned_note || {};
+    const text = pinned.text || 'Tik om een gezinsnotitie neer te zetten of vraag het aan Eva.';
+    card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)}</div></div>`;
+    const box = document.createElement('div');
+    box.className = 'note-box';
+    box.textContent = text;
+    card.appendChild(box);
+
+    const form = document.createElement('form');
+    form.className = 'inline-form';
+    form.innerHTML = `<input class="input" placeholder="Nieuwe notitie…" /><button class="btn btn-sm" type="submit">Bewaar</button>`;
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const inp = form.querySelector('input');
+      const val = (inp.value || '').trim();
+      if (!val) return;
+      inp.value = '';
+      await mutateFamilyBoard({ kind: 'note', text: val, for_whom: 'Gezin' });
+    };
+    card.appendChild(form);
+  }
+
+    function renderGroceriesWidget(card, wItem, icon) {
     const items = snapshot.family_board?.groceries || [];
     card.innerHTML = `<div class="widget-head"><div class="widget-title">${icon} ${escapeHtml(wItem.title)} (${items.filter((x) => !x.done).length})</div></div>`;
     const list = document.createElement('div');

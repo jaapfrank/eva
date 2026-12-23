@@ -50,6 +50,7 @@ from eva.application.memory_audience import (
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.memory import MemoryRecall, RecalledFact
 from eva.contracts.planning import ConfirmedFact
+from eva.application.preference_feedback import PrivateSources, preference_hint, without_local_adjustments
 
 
 _RECALL_QUERY_TOKEN_LIMIT = 500
@@ -421,7 +422,7 @@ class HindsightMemoryEngine:
         active_group_consent_resolver: ActiveGroupConsentResolver | None = None,
         active_household_consent_resolver: ActiveHouseholdConsentResolver | None = None,
         private_alias_resolver: Callable[[RecallCurrentFacts], tuple[str, ...]] | None = None,
-        private_source_resolver: Callable[[RecallCurrentFacts, tuple[tuple[str, str, str], ...]], tuple[dict[str, Any], ...]] | None = None,
+        private_source_resolver: Callable[[RecallCurrentFacts, tuple[tuple[str, str, str], ...]], tuple[dict[str, Any], ...] | PrivateSources] | None = None,
         development_projection: Any | None = None,
         exchange_context_resolver: Callable[[ConversationMemoryDocument], str | None] | None = None,
         person_card_file: Path | None = None,
@@ -808,7 +809,7 @@ class HindsightMemoryEngine:
         """Resolve selected sources and current typed learning on every cache hit."""
         from eva.application.human_understanding import (
             MAX_LEARNING_RECORDS, is_human_understanding_reference,
-            validate_human_understanding_context,
+            current_learning_chain,
         )
         # Only a source previously resolved under current host authority is
         # known here. A missing imported legacy reference is not deletion proof.
@@ -843,16 +844,17 @@ class HindsightMemoryEngine:
                 references.extend(complete)
             else:
                 references.append(primary)
-        available = {}
+        available, hint = {}, None
         sources_resolved = False
         if self._private_source_resolver is not None and query.audience.kind == "private_person":
             try:
-                sources = self._private_source_resolver(query, tuple(dict.fromkeys(references)))
+                resolved = self._private_source_resolver(query, tuple(dict.fromkeys(references)))
+                sources = resolved.documents if isinstance(resolved, PrivateSources) else resolved
                 if len(sources) > 3 + MAX_LEARNING_RECORDS:
                     raise HindsightProjectionProtocolError("original and learning source count differs")
                 principals = self._private_recall_principals(query)
                 ordinary_sources = 0
-                for item in sources:
+                for item in without_local_adjustments(sources):
                     reference = (item["principal_id"], item["source_ref"], item["evidence_ref"])
                     learning = is_human_understanding_reference(reference[2])
                     if not learning:
@@ -873,6 +875,8 @@ class HindsightMemoryEngine:
                         raise HindsightProjectionProtocolError("original source scope differs")
                     _canonical_timestamp(item["occurred_at"])
                     available[reference] = item
+                if isinstance(resolved, PrivateSources):
+                    hint = preference_hint(query, resolved.exchanges, principals)
                 sources_resolved = True
             except Exception:
                 _LOGGER.debug("Original private memory sources unavailable")
@@ -883,16 +887,7 @@ class HindsightMemoryEngine:
         enriched, excluded, used_learning, learning_records = [], dict(memory.recall.excluded_reasons), set(), set()
 
         def learning_value(reference, source):
-            context = validate_human_understanding_context(
-                None if source is None else source.get("learning_context"),
-                source_ref=reference[1], evidence_ref=reference[2])
-            selected_record = next(item["record"] for item in context["records"]
-                if (item["source_ref"], item["evidence_ref"]) == reference[1:])
-            if selected_record["recorded_at"] != source["occurred_at"]:
-                raise ValueError("learning source time differs")
-            if (source.get("raw_state") == "compacted"
-                    and selected_record["source_text_sha256"] != source["content_sha256"]):
-                raise ValueError("learning compacted source hash differs")
+            context = current_learning_chain(reference, source)
             head = context["records"][0]
             key = (reference[0], head["source_ref"], head["evidence_ref"])
             records = {(reference[0], item["source_ref"], item["evidence_ref"]) for item in context["records"]}
@@ -956,7 +951,7 @@ class HindsightMemoryEngine:
             [item for item in memory.recall.selected if item.fact_id in ids] + added, start=1)]
         recall = memory.recall.model_copy(update={"selected":selected,"excluded_reasons":excluded,
             "admitted_fact_ids_sha256":canonical_sha256(sorted(ids))}) if added or len(enriched) != len(facts) else memory.recall
-        current = replace(memory, recall=recall, confirmed_facts=tuple(enriched),
+        current = replace(memory, recall=recall, confirmed_facts=tuple(enriched), preference_hint=hint,
             style_mirror=(None if self._private_source_resolver is not None
                 and query.audience.kind == "private_person" else memory.style_mirror))
         if self._development_projection is not None:

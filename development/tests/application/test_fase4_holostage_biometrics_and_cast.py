@@ -223,6 +223,53 @@ def test_visitor_anti_spam_lingering_gate_and_owner_classification(tmp_path: Pat
     assert stat.S_IMODE(fusion.visitor_file.stat().st_mode) == 0o600
 
 
+def test_pitch_batch_preserves_exact_voiceprint_and_skips_quiet_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eva.application.biometric_presence import _pitch_correlations_python
+    from eva.operations import native_rust_bridge as bridge
+
+    pcm = _synth_voice_pcm16(f0_hz=183, formants_hz=(580, 1750, 2750), duration_s=0.25)
+    clip = pcm + bytes(3072) + pcm
+    native = bridge.native_pitch_correlations_512
+    native_available = hasattr(bridge.get_native_rust_lib(), "eva_pitch_correlations_s16le_512")
+    calls = []
+
+    def checked_batch(frames: bytes) -> list[list[float]]:
+        calls.append(len(frames) // 1024)
+        reference = [
+            _pitch_correlations_python(struct.unpack_from("<512h", frames, i))
+            for i in range(0, len(frames), 1024)
+        ]
+        rows = native(frames)
+        if native_available:
+            assert rows == reference
+        else:
+            assert rows is None
+        return reference if rows is None else rows
+
+    monkeypatch.setattr(bridge, "native_pitch_correlations_512", checked_batch)
+    vector, meta = extract_pcm16_voiceprint(bytearray(clip))
+    assert calls == [meta["voiced_frames"]]
+    assert 8 <= calls[0] < (len(clip) // 2 - 512) // 256 + 1
+    assert meta["pitched_frames"] > 0
+    monkeypatch.setattr(bridge, "native_pitch_correlations_512", lambda frames: None)
+    fallback, fallback_meta = extract_pcm16_voiceprint(clip)
+    assert struct.pack("<64d", *vector) == struct.pack("<64d", *fallback)
+    assert meta == fallback_meta
+
+
+def test_pitch_batch_optional_abi_and_invalid_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    from eva.operations import native_rust_bridge as bridge
+
+    for raw in (b"", bytes(1023), bytes(1025), bytes(1025 * 1024)):
+        assert bridge.native_pitch_correlations_512(raw) is None
+    monkeypatch.setattr(bridge, "get_native_rust_lib", lambda: object())
+    assert bridge.native_pitch_correlations_512(bytes(1024)) is None
+    monkeypatch.setattr(bridge, "get_native_rust_lib", lambda: None)
+    assert bridge.native_pitch_correlations_512(bytes(1024)) is None
+
+
 def test_local_speaker_biometrics_jaap_and_lola_gain_invariance_and_guest_rejection(tmp_path: Path) -> None:
     hh = HouseholdHeadSettings(tmp_path)
     hh.update_member_or_invite(

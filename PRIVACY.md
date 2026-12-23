@@ -1,27 +1,30 @@
-# Privacyverklaring voor Eva
+# Privacybeleid voor Eva en de MCP-gateway
 
-Eva draait op een server die jij of je beheerder beheert. Deze verklaring beschrijft de software en de MCP-gateway. De beheerder van jouw installatie kiest de modelaanbieder, de gekoppelde diensten en wie toegang krijgt. Vraag die beheerder welke opties bij jou actief zijn voordat je gevoelige gegevens deelt.
+Als beheerder kies je welke diensten je aansluit en wie toegang krijgt. Controleer vóór het eerste gesprek welke modellen en kanalen actief zijn en waar de geheugenservice Hindsight draait. Bespreek met huisgenoten wat op een gedeeld scherm mag verschijnen en waar camera’s en microfoons actief zijn.
 
-## Welke gegevens gebruikt Eva?
+## Wat kan Eva lezen en delen?
 
-| Functie | Gegevens en doel |
+- **Gesprekken.** PostgreSQL bewaart gespreksinhoud, opdrachten en uitkomsten. [Hindsight](src/eva/adapters/projection/hindsight.py) verwerkt herinneringen. Het gekozen taalmodel kan je vraag, eerdere berichten, relevante herinneringen en resultaten van tools ontvangen. Gebruik je Telegram, dan lopen de berichten en bijlagen ook via Telegram.
+- **Gekoppelde diensten.** Met de juiste toegang kan Eva bijvoorbeeld [sensorstanden](src/eva/adapters/connectors/home_assistant.py), [afzenders, onderwerpen en berichttekst](src/eva/adapters/connectors/agentmail.py) of tekst op een [website achter een login](src/eva/operations/website_browser.py) lezen. Het aparte browserprofiel kan aangemeld blijven.
+- **MCP en bestanden.** Een MCP-dienst ontvangt de invoer van de aangeroepen tool. Via [SMB of SSH](src/eva/operations/mcp_plugins/vault_transports.py) kan Eva met de rechten van het gekoppelde account bestanden lezen of wijzigen. Via SSH kan ze ook opdrachten uitvoeren. Geef een account alleen de toegang die het nodig heeft.
+- **Spraak en beeld.** De ingestelde spraakdienst kan audio ontvangen. Voor herkenning kan Eva [camerabeelden lokaal vergelijken](src/eva/operations/local_arcface_onnx.py) met opgeslagen gezichtsprofielen.
+
+Bij een MCP-aanroep ontvangt de aangesloten client het resultaat. Toolnamen, argumenten, tijdstippen, foutmeldingen en ontvangstbewijzen kunnen in de taakgeschiedenis terechtkomen. Een webverzoek geeft de bezochte server onder meer het netwerkadres van de aanvrager en de opgevraagde URL. Voor verwerking en bewaring bij andere diensten gelden hun eigen afspraken.
+
+## Hoe lang blijven gegevens bewaard?
+
+Deze termijnen gelden per soort gegeven. Na afloop kunnen bijvoorbeeld de gespreksgeschiedenis, logboeken en back-ups nog gegevens bevatten.
+
+| Gegevens | Termijn die Eva instelt |
 | --- | --- |
-| Gesprekken en geheugen | Eva gebruikt berichten, bijlagen, accountkoppelingen en eerdere gesprekken om je te herkennen, context op te halen en te antwoorden. |
-| Opdrachten en MCP | Toolnamen, argumenten, resultaten, tijdstippen, foutmeldingen en ontvangstbewijzen kunnen in de taakgeschiedenis terechtkomen. Daarmee kan Eva werk hervatten en controleren wat er is gebeurd. |
-| Huis en gedeelde schermen | Netwerkdetectie kan apparaatadressen en eigenschappen vastleggen. Gekoppelde apparaten leveren bijvoorbeeld sensorwaarden. Een gezinsbord kan notities, boodschappen en afspraken tonen aan iedereen die het scherm ziet. |
-| Spraak, camera en herkenning | Als deze functies aanstaan, kan Eva audio, transcripties, beelden en kenmerken van stemmen of gezichten verwerken voor gesprekken, herkenning en meldingen. Informeer ook huisgenoten en bezoekers. |
-| Koppelingen | Eva gebruikt ingestelde tokens en inloggegevens om diensten namens jou te benaderen. Vul geheimen in via de daarvoor bestemde kluis of het koppelvenster. Houd ze uit chatberichten en gewone toolargumenten. |
+| [Nieuwe privéopdracht op de achtergrond](src/eva/bootstrap/delegated_work_owner_service.py) | 7 dagen vanaf aanmaak. Een vervolg kan een nieuwe termijn krijgen. |
+| [Geheugendocument](src/eva/application/appliance_setup.py) | Standaard 365 dagen vanaf [opname in het geheugen](src/eva/adapters/postgres/runtime_resource_usage.py). |
+| [Persoonskoppeling van een gezinslid met Telegram](src/eva/bootstrap/person_directory_bridge.py) | 3.650 dagen vanaf registratie. Een statuswijziging kan de termijn opnieuw laten ingaan. Dit zegt niets over de bewaartijd van berichten. |
 
-## Waar gaan gegevens heen?
+## Wat kun je zelf doen?
 
-De installatie gebruikt onder meer PostgreSQL, lokale bestanden en de ingestelde Hindsight-geheugendienst. Wie de server, database of back-ups beheert, kan toegang hebben tot opgeslagen gegevens. De keuze van persoon, kanaal en publiek bepaalt welke informatie Eva in een gesprek beschikbaar stelt.
+- Kies in het eigenaarsdashboard **Vergeet deze beurt** bij een antwoord. Dat vraagt om [verwijdering van die vraag, het antwoord en het bijbehorende geheugendocument](src/eva/application/memory_background.py). **Wis klaar** op het [gedeelde scherm](deploy/appliance/README.md#opdrachten-op-het-scherm-en-in-de-eigenaarcockpit) ruimt alleen afgeronde schermopdrachten op.
+- Kies in de [beheerwizard](src/eva/adapters/api/appliance_wizard.py) **Intrekken** bij een apparaat of **Ontkoppel** bij een Telegram-contact. Als eigenaar kun je Eva vragen [alle geregistreerde MCP-koppelingen te pauzeren](src/eva/providers/mcp_registration.py). Lopende aanroepen kunnen nog afronden.
+- Trek zo nodig ook de toegang bij de dienst zelf in. Beheer externe kopieën en back-ups apart. Beperk toegang tot de server, database en back-ups tot vertrouwde beheerders. Gebruik voor sleutels het koppelvak buiten het gesprek.
 
-Bij gebruik van een externe taal- of spraakdienst kunnen de vraag, relevante context, audio en toolresultaten naar die aanbieder gaan. Bij een MCP-aanroep ontvangt de aangesloten client het resultaat. Een koppeling met bijvoorbeeld Telegram, e-mail, agenda, Home Assistant of GitHub wisselt de gegevens uit die voor de opdracht nodig zijn. Een webverzoek geeft de bezochte server onder meer het netwerkadres van de aanvrager en de opgevraagde URL. Voor verwerking en bewaring bij andere diensten gelden hun eigen afspraken.
-
-## Bewaren, corrigeren en verwijderen
-
-De bewaartijd verschilt per gegevenssoort, installatie en dienst. Gesprekken, herinneringen, taakbewijzen en bestanden kunnen na het gesprek beschikbaar blijven. De beheerder kan de ingestelde bewaartermijnen, opgeslagen gegevens en back-ups controleren.
-
-Neem voor inzage, correctie, verwijdering of het intrekken van toegang privé contact op met de beheerder van jouw installatie. Vermeld het kanaal en de datum van de betreffende opdracht. Wie zelf beheert, kan ongebruikte koppelingen uitschakelen, sleutels bij de aanbieder intrekken en ook de gekoppelde diensten en back-ups controleren. Ontkoppelen wist eerder verzonden gegevens niet automatisch.
-
-Meld algemene softwareproblemen via de [projectpagina](https://github.com/jaapfrank/eva). Deel in openbare meldingen uitsluitend fictieve gegevens.
+Neem voor inzage, correctie, verwijdering of het intrekken van toegang privé contact op met de beheerder van jouw installatie. Vermeld het kanaal en de datum van de betreffende opdracht. Deel geen geheimen in een openbaar issue.

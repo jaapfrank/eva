@@ -1069,29 +1069,42 @@ def test_realtime_voice_models_vault_keys_and_turn_streaming_fillers(tmp_path: P
     service = _service(tmp_path)
     client = _paired_client(service)
 
-    # 1. Stage exposes gpt-realtime-2.1, gpt-realtime-2.1-mini, and gemini-3.8-live
+    # 1. Stage exposes gpt-realtime-2.1, gpt-realtime-2.1-mini, and gemini-live-1
     st = client.get("/internal/v1/appliance/living/state").json()
     rt = st["realtime_voice"]
     assert rt["selected_model"] == "gpt-realtime-2.1"
     model_ids = [m["model_id"] for m in rt["models"]]
-    assert model_ids == ["gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gemini-3.8-live"]
+    assert model_ids == ["gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gemini-live-1"]
 
-    # 2. Switching to gemini-3.8-live and storing Gemini key in AES-256 Vault keeps secret out of state
+    # 2. Switching to gemini-live-1 and storing Gemini key in AES-256 Vault keeps secret out of state
     cfg_res = client.post(
         "/internal/v1/appliance/living/realtime/config",
         json={
-            "model": "gemini-3.8-live",
+            "model": "gemini-live-1",
             "voice": "Aoede",
             "api_key": "AIzaSy_test_gemini_live_secret_key_999",
         },
     )
     assert cfg_res.status_code == 200
     cfg_json = cfg_res.json()
-    assert cfg_json["realtime_voice"]["selected_model"] == "gemini-3.8-live"
-    assert cfg_json["stage"]["realtime_voice"]["selected_model"] == "gemini-3.8-live"
+    assert cfg_json["realtime_voice"]["selected_model"] == "gemini-live-1"
+    assert cfg_json["stage"]["realtime_voice"]["selected_model"] == "gemini-live-1"
     assert cfg_json["stage"]["realtime_voice"]["selected_voice"] == "Aoede"
     assert cfg_json["realtime_voice"]["has_gemini_key"] is True
     assert "AIzaSy_test_gemini_live_secret_key_999" not in json.dumps(cfg_json)
+
+    wall_url = "/internal/v1/appliance/wall-dashboard/snapshot"
+    wall = client.get(wall_url).json()["realtime_voice"]
+    assert (wall["model"], wall["voice"], wall["transport"]) == ("gemini-live-1", "Aoede", "webrtc")
+    assert wall["models"] == rt["models"]
+    poll = client.post("/internal/v1/appliance/living/proactive/poll", json={"since_ms": 1}).json()
+    assert (poll["live_model"], poll["live_voice"]) == (wall["model"], wall["voice"])
+    stale = client.post("/internal/v1/appliance/living/realtime/core/webrtc", json={
+        "for_live_call": True, "client_id": "display_test", "model": "gpt-realtime-2.1",
+        "offer_sdp": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
+    })
+    assert stale.status_code == 409 and "spraakmodel" in stale.text
+    assert "AIzaSy_test_gemini_live_secret_key_999" not in json.dumps(wall)
 
     # Switch back to gpt-realtime-2.1-mini and verify stage persistence across reload
     mini_res = client.post(
@@ -1104,6 +1117,9 @@ def test_realtime_voice_models_vault_keys_and_turn_streaming_fillers(tmp_path: P
     reloaded_st = client.get("/internal/v1/appliance/living/state").json()
     assert reloaded_st["realtime_voice"]["selected_model"] == "gpt-realtime-2.1-mini"
     assert reloaded_st["realtime_voice"]["selected_voice"] == "sol"
+
+    wall = client.get(wall_url).json()["realtime_voice"]
+    assert (wall["model"], wall["voice"], wall["transport"]) == ("gpt-realtime-2.1-mini", "sol", "webrtc")
 
     # 3. Streaming NDJSON turn returns speech clauses + final payload cleanly
     stream_res = client.post(
@@ -2479,19 +2495,14 @@ def test_aide2_self_healing_evolution_tree_and_atomic_self_update(tmp_path: Path
 
 def test_task_ledger_live_steps_outcomes_and_goodbye_hangup(tmp_path: Path) -> None:
     """Verify persistent Opdrachten & Uitkomsten ledger, live step tracking, clear endpoint, and 'doei'/'sluit het gesprek' hangup."""
-    import re
+    from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
     from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
     from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
 
-    # 1. Verify 'doei' and 'we sluiten het gesprek' trigger scheduleGoodbyeHangup without wakeSentinelEnabled gate
-    assert "function scheduleGoodbyeHangup(sess)" in IMMERSIVE_STAGE_HTML
-    assert "wakeSentinelEnabled && GOODBYE_PHRASE_RE" not in IMMERSIVE_STAGE_HTML
-    m_re = re.search(r"const GOODBYE_PHRASE_RE = /(.*)/i;", IMMERSIVE_STAGE_HTML)
-    assert m_re is not None
-    js_pat = re.compile(m_re.group(1), re.IGNORECASE)
-    for phrase in ("doei", "doeg", "we sluiten het gesprek", "sluit het gesprek", "stop het gesprek", "tot zo eva"):
-        assert js_pat.search(phrase), f"Expected goodbye match for: {phrase}"
-    assert not js_pat.search("sluit de gordijnen in de woonkamer")
+    # Both interfaces use the same complete-turn policy, exercised in test_wall_voice_opening.cjs.
+    for dashboard in (IMMERSIVE_STAGE_HTML, WALL_DASHBOARD_HTML):
+        assert "window.evaConversationPause" in dashboard
+        assert "window.evaFollowupMs" in dashboard
 
     # 2. Verify live task ledger tracks running tasks, MCP tool steps, outcomes, guest-mode privacy & clear endpoint
     svc = _service(tmp_path)
@@ -2661,9 +2672,9 @@ def test_worker_digital_tools_and_deferred_contact_speedup(tmp_path: Path) -> No
     _paired_client(svc)
     svc.apply_installation()
     env_txt = (tmp_path / "runtime" / "runtime.env").read_text(encoding="utf-8")
-    assert "EVA_CONVERSATION_CONTACT_MODEL=gpt-6.2-sol" in env_txt
+    assert "EVA_CONVERSATION_CONTACT_MODEL=gpt-6.3-astra" in env_txt
     assert "EVA_CONVERSATION_CONTACT_REASONING_EFFORT=low" in env_txt
-    assert "EVA_CONVERSATION_REASONING_EFFORT=medium" in env_txt
+    assert "EVA_CONVERSATION_REASONING_EFFORT=high" in env_txt
 
     # 2b. Fastpath handles 'laat alle opdrachten zien' and 'er staat niks in mijn scherm' in <80ms with open_spatial_tab='opdrachten'
     fp_tasks = svc._fastpath.try_fast_conversational_turn("Laat alle opdrachten zien", owner_name="Jaap")
@@ -2731,7 +2742,7 @@ def test_live_task_steps_aide2_source_search_session_close_and_long_continuation
     assert led_done["items"][0]["steps"][0]["state"] == "done"
 
     # 2. AIDE² `read_own_source` searches across ALL `src/eva/` (`adapters/api/`, `operations/`, `bootstrap/`)
-    src_search = hub.aide2.read_own_source("zoek:GOODBYE_PHRASE_RE")
+    src_search = hub.aide2.read_own_source("zoek:evaConversationPause")
     assert src_search["ok"] is True
     assert any("immersive_stage_html.py" in m["relative_path"] for m in src_search["matches"])
 
@@ -3026,17 +3037,24 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
         "_try_core_conversation_turn",
         lambda text: (captured_core_prompts.append(text) or ("Hoi Jaap, ik hoor dat jij het bent!", None)),
     )
+    # A browser hint is not a voiceprint. Forward the current server observation
+    # for the same device, even when the browser still has an older score.
+    monkeypatch.setattr(svc, "_recent_live_speaker_match", lambda **kw: {
+        "client_id": "test-stage", "status": "household_voice_candidate",
+        "member_id": "owner-jaap", "display_name": "Jaap", "similarity_pct": 99,
+        "matched": True,
+    })
     turn_resp = client.post(
         "/internal/v1/appliance/living/turn",
         json={
             "text": "Wie praat er nu tegen jou?",
-            "channel": "🎙️ Live Spraak",
+            "channel": "🎙️ Live Spraak", "client_id": "test-stage",
             "_voice_recent_context": "SYNTHETIC_UNBOUND_CONTEXT",
             "speaker_match": {
                 "status": "household_voice_candidate",
                 "member_id": "owner-jaap",
                 "display_name": "Jaap",
-                "similarity_pct": 99,
+                "similarity_pct": 76,
             },
         },
         headers={"Origin": "http://127.0.0.1:8765"},
@@ -3278,7 +3296,6 @@ def test_update_and_restart_keep_overlapping_turns_private_and_active(
     svc = _service(tmp_path)
     svc.dry_run_apply = False
     monkeypatch.setattr(svc._foreground_work, "wait", lambda _timeout: None)
-    monkeypatch.setattr(svc, "_should_log_as_task", lambda _prompt: False)
     monkeypatch.setattr(svc, "_detect_module_or_hey_eva_intent", lambda _prompt: "fixture")
     entered_voice, release_voice, entered_stream, release_stream = (Event() for _ in range(4))
     voice_text = "privéproef eerste invoer"
@@ -4359,3 +4376,50 @@ def test_wizard_voice_assets_revalidate_without_reusing_changed_bytes(tmp_path, 
     assert changed.headers["etag"] != previous.headers["etag"]
     asset.unlink()
     assert lan.get(url, headers={"If-None-Match": "*"}).status_code == 404
+
+
+def test_display_discovery_reuses_only_an_existing_kiosk_session(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    with _paired_client(service) as client:
+        assert client.get("/pair", follow_redirects=False).status_code == 200
+        resume = client.get("/pair?kiosk=1", follow_redirects=False)
+        assert resume.status_code == 303
+        assert resume.headers["location"] == "/?kiosk=1#"
+        client.cookies.clear()
+        assert client.get("/pair?kiosk=1", follow_redirects=False).status_code == 200
+        assert client.get("/?kiosk=1").status_code == 401
+
+
+def test_wall_health_allows_only_fixed_codes_and_bounded_counters() -> None:
+    from eva.adapters.api.appliance_wizard import _wall_call_health
+
+    for value in (None, "manual", {}, {"reason": "manual\nforged"}, {"reason": ["idle"]}):
+        assert not _wall_call_health(value)
+    health = {"reason": "channel", "peer": "failed", "provider": True, "ready": False,
+              "lost": 3, "jitter_ms": 41, "concealed": -1, "input": "text", "received": True,
+              "duration_ms": 11111, "sent": 10**12, "session_id": "private", "transcript": "private"}
+    assert _wall_call_health(dict(reason="manual", live_inputs=1, live_starts=4, live_finishes=1,
+                                    live_resets=3, transcript="private")) == (
+        "reason=manual live_inputs=1 live_starts=4 live_finishes=1 live_resets=3"
+    )
+    assert _wall_call_health(health) == (
+        "reason=channel peer=failed ready=0 provider=1 duration_ms=11111 lost=3 jitter_ms=41"
+    )
+
+
+def test_custom_humour_reaches_shared_voice_and_respects_explicit_style(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from eva.application.character_style import humour_axis
+    from eva.operations.appliance_realtime_voice import live_dialogue
+
+    service = _service(tmp_path)
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(service._model_providers_dir()))
+    chosen = {"preset_id": "creatief_nieuwsgierig", "humour": "Licht, droog en sarcastisch",
+              "persona_note": "private-note", "proactivity": "proactive"}
+    first = service.save_character(chosen)
+    assert first["character"]["personality_axes"]["humour_style"] == "droog_gevat"
+    prompt = live_dialogue("Nederlands", "")[1]
+    assert "sarcastisch" in prompt and "private-note" not in prompt
+    other = service.save_character({**chosen, "personality_axes": {"humour_style": "subtiel_warm"}})
+    assert other["character"]["personality_axes"]["humour_style"] == "subtiel_warm"
+    assert "sarcastisch" not in live_dialogue("Nederlands", "")[1]
+    assert humour_axis("Graag zonder sarcasme", "subtiel_warm") == "subtiel_warm"

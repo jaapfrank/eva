@@ -105,3 +105,69 @@ def test_ack_failure_does_not_repeat_the_provider_effect():
 def test_short_saved_reply_reaches_chat_without_internal_work_envelope():
     text = "UniFi is al aangesloten via Home Assistant. Ik kan de gegevens daar lezen."
     assert result_messages("work:private-internal-id", text) == (text,)
+
+
+def _receipt_worker(store, send, clock):
+    from eva.adapters.connectors.telegram import TelegramProactiveDelivery
+    from unittest.mock import create_autospec
+    transport = create_autospec(TelegramProactiveDelivery, instance=True)
+    transport.deliver_text.side_effect = send
+    return DelegatedWorkDeliveryWorker(store, transport, clock=clock)
+
+
+def test_multipart_ack_failure_only_retries_the_final_receipt_with_fresh_time(monkeypatch):
+    store = Store('a' * 7000)
+    now = [NOW]
+    sent, writes = [], []
+
+    def send(text, **kwargs):
+        sent.append(text)
+        return 'telegram:42:' + str(len(sent))
+
+    def acknowledge(claim, receipt, **kwargs):
+        writes.append((claim, receipt, kwargs['now']))
+        if len(writes) == 1:
+            now[0] = claim.deadline
+            raise TimeoutError('transaction aborted')
+        return 'ambiguous' if kwargs['now'] >= claim.deadline else 'acknowledged'
+
+    monkeypatch.setattr(store, 'acknowledge', acknowledge)
+    worker = _receipt_worker(store, send, lambda: now[0])
+    assert worker.run_once() == 'ambiguous'
+    assert writes == [(store.claim, 'telegram:42:3', NOW), (store.claim, 'telegram:42:3', store.claim.deadline)]
+    assert ''.join(sent) == store.result.output
+
+
+def test_ack_content_conflict_is_never_retried(monkeypatch):
+    store = Store()
+    writes = []
+
+    def reject(claim, receipt, **kwargs):
+        writes.append(receipt)
+        raise ValueError('inconsistent proof')
+
+    monkeypatch.setattr(store, 'acknowledge', reject)
+    worker = _receipt_worker(store, lambda *a, **k: 'telegram:42:1', lambda: NOW)
+    assert worker.run_once() == 'ambiguous'
+    assert writes == ['telegram:42:1']
+    assert store.calls[-1] == ('ambiguous', 'ValueError')
+
+
+def test_database_loss_cannot_replay_or_leak_provider_details(monkeypatch, caplog):
+    store = Store()
+    sent, writes = [], []
+
+    def lost(*args, **kwargs):
+        writes.append(1)
+        raise ConnectionError('private database connection detail')
+
+    def send(text, **kwargs):
+        sent.append(text)
+        return 'telegram:42:2'
+
+    monkeypatch.setattr(store, 'acknowledge', lost)
+    monkeypatch.setattr(store, 'mark_ambiguous', lost)
+    assert _receipt_worker(store, send, lambda: NOW).run_once() == 'ambiguous'
+    assert len(sent) == 1 and len(writes) == 4
+    assert 'ConnectionError' in caplog.text
+    assert 'private database connection detail' not in caplog.text

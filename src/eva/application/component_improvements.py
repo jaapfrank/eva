@@ -5,6 +5,15 @@ import hashlib
 import re
 
 
+_INSTALLED_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _active_sources(root: Path):
+    # Worktrees and independent review copies must keep their own exact bytes.
+    from eva.operations.aide2_source import ACTIVE_SOURCES
+    return ACTIVE_SOURCES if root == _INSTALLED_ROOT else {}
+
+
 def component_source(root, relative):
     if not isinstance(relative, str) or (relative and (
             not re.fullmatch(r"[A-Za-z0-9_.\-/]{1,240}", relative)
@@ -16,10 +25,25 @@ def component_source(root, relative):
             break
         if part.is_symlink():
             raise ValueError("component source cannot follow symbolic links")
+    active = _active_sources(root).get(relative)
+    if active is not None:
+        # Only the trusted loader can replace an exact module, never a caller.
+        if (not relative.endswith(".py") or active.resolve(strict=True) != active
+                or active.parts[-len(Path(relative).parts):] != Path(relative).parts):
+            raise ValueError("active component differs or uses a symbolic link")
+        return active
     target = target.resolve(strict=True)
     if not target.is_relative_to(root.resolve(strict=True)):
         raise ValueError("component source escapes installed package")
     return target
+
+
+class UnsupportedComponentSource(ValueError):
+    """A safe installed path is outside the component reader's file contract."""
+
+
+def _readable_source(target: Path) -> bool:
+    return target.suffix == ".py" and target.is_file() and target.stat().st_size <= 1_048_576
 
 
 def read_component(root, path, start_line=1):
@@ -27,14 +51,21 @@ def read_component(root, path, start_line=1):
     if type(start_line) is not int or start_line < 1:
         raise ValueError("source line must be positive")
     if target.is_dir():
-        children = sorted(p for p in target.iterdir() if not p.is_symlink()
-                          and p.name != "__pycache__" and (p.is_dir() or p.suffix == ".py"))
-        return {"kind": "directory", "path": path,
-                "entries": [{"path": p.relative_to(root).as_posix(),
-                             "kind": "directory" if p.is_dir() else "python"} for p in children[:100]],
-                "truncated": len(children) > 100}
-    if target.suffix != ".py" or target.stat().st_size > 1_048_576:
-        raise ValueError("component source must be a bounded Python file")
+        entries = {p.relative_to(root).as_posix(): p for p in target.iterdir()
+                   if not p.is_symlink() and p.name != "__pycache__"}
+        for name in _active_sources(root):
+            if (root / name).parent == target:
+                try:
+                    entries[name] = component_source(root, name)
+                except (OSError, ValueError):
+                    entries.pop(name, None)  # Never advertise a stale base copy.
+        children = [{"path": name, "kind": "directory" if child.is_dir() else "python"}
+                    for name, child in sorted(entries.items()) if child.is_dir() or _readable_source(child)]
+        end = start_line + 99
+        return {"kind": "directory", "path": path, "entries": children[start_line - 1:end],
+                "truncated": len(children) > end, "next_line": end + 1 if len(children) > end else None}
+    if not _readable_source(target):
+        raise UnsupportedComponentSource("component source must be a bounded Python file")
     raw = target.read_bytes()
     return read_component_content(path, raw, start_line=start_line)
 

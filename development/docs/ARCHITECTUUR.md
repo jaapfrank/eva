@@ -50,4 +50,4 @@ Er is **één** centrale Eva-identiteit en rechtenkern over alle kanalen heen. B
    - Een gedeeld scherm (`/wand`) of gedeelde kamerspeaker draait standaard onder het gedeelde huishoud- of gastmandaat en mag **nooit** privé-DM-gesprekken van een individueel gezinslid lekken.
    - Persoonlijke gegevens zijn inzichtelijk per bron en kunnen op elk moment gecorrigeerd of gewist worden (**Bron vergeten**).
    - Voor minderjarigen blijven persoonlijke profielen en biometrische kenmerken gesloten zonder expliciete, direct intrekbare toestemming van een geverifieerde ouder of voogd.
-5. **Gecontroleerde zelfontwikkeling (`AIDE²`) & herstel:** Zelfgegenereerde of aangepaste code krijgt nooit automatisch extra rechten en wordt pas na geïsoleerde toetsing en geslaagde gezondheidscontrole geactiveerd, met behoud van terugval naar een werkende versie.
+5. **Gecontroleerde zelfontwikkeling en herstel** volgen de [AIDE²-praktijkloop](AIDE2-PRAKTIJK.md). Eva toetst eerst een vaardigheid binnen de bestaande rechten. Een kernvoorstel blijft apart tot na de gedragstests, beleidscontrole en imageproef.

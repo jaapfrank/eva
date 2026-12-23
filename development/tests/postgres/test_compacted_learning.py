@@ -57,3 +57,29 @@ def test_retained_adjustment_survives_day_compaction_and_respects_erasure(select
     assert c.reader.learning_source(query, learned.source_ref, learned.evidence_ref, now=NOW) is None
     assert c.reader.selected_private_sources(query, (), now=NOW) == ()
     assert current_person_context(memory.read_contact_context(query))["entries"] == []
+
+
+def test_unchecked_legacy_preference_can_be_inspected_but_not_inferred_after_compaction(selected_private_case):
+    c = selected_private_case
+    conv = f"dashboard:{c.binding}"
+    message = "legacy-source:" + str(c.owner)
+    doc = replace(_document(message), tenant_id=c.reader._tenant,
+        installation_id=c.reader._installation, principal_id=str(c.owner),
+        conversation_id=conv, source_ref=message,
+        evidence_ref="conversation-reply:" + message, document_id=f"{conv}:exchange:{message}",
+        content="Synthetic day source",
+        occurred_at=(NOW-timedelta(days=1, seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        audience=MemoryAudience.private_person(principal_id=str(c.owner)),
+        project_id=None, retention_mode="dream")
+    f = complete_dream_exchange(c.engine, doc, now=NOW)
+    legacy = build_human_understanding_document(f.turn, _learning_arguments(
+        kind="personality_delta", interpretation="A legacy inference", review_at=None), replay_version=1)
+    _retain_learning(c, legacy)
+    query = replace(c.query, project_id=None, query_purpose="conversation_reply")
+    before = c.reader.learning_source(query, legacy.source_ref, legacy.evidence_ref, now=NOW)
+    assert before is not None
+    assert len(f.outbox.compact_day_sources(now=NOW)) == 1
+    assert c.reader.learning_source(query, legacy.source_ref, legacy.evidence_ref, now=NOW) is None
+    for purpose in ("owner_memory_view", "human_understanding"):
+        assert c.reader.learning_source(replace(query, query_purpose=purpose),
+            legacy.source_ref, legacy.evidence_ref, now=NOW) == before

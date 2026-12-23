@@ -105,6 +105,8 @@ class EscalationRequest:
     wait_until_greeted: bool = False
     expires_after_seconds: int = 3600
     action_payload: dict[str, Any] = field(default_factory=dict)
+    requested_timer_return: bool = False
+    requested_by_recipient: bool = False
 
     def __post_init__(self) -> None:
         if not 0 <= int(self.requested_tier) <= 4:
@@ -245,13 +247,17 @@ class CalmEscalationRouter:
         bandit = self.store.evaluate_bandit(principal_id=request.principal_id, topic_key=request.topic_key, now=now)
         if bandit.muted:
             return self._decision(nid, request, tier=0, channels=("digest",), suppressed=True, reason="topic_muted", bandit=bandit)
-        if bandit.backoff_until is not None and now < bandit.backoff_until:
+        private_timer = (request.action_payload.get("personal_timer") is True
+                         and request.action_payload.get("private_reminder") is True
+                         and env.channels.has_telegram and request.requested_tier == 2)
+        requested = private_timer and (request.requested_by_recipient or request.requested_timer_return)
+        if not requested and bandit.backoff_until is not None and now < bandit.backoff_until:
             return self._decision(
                 nid, request, tier=0, channels=("digest",), suppressed=True, reason="implicit_ignore_backoff", bandit=bandit
             )
 
-        tier = max(0, min(3, int(request.requested_tier) - bandit.tier_penalty))
-        reasons = [f"bandit_demoted_by_{bandit.tier_penalty}"] if bandit.tier_penalty > 0 else []
+        tier = 2 if requested else max(0, min(3, int(request.requested_tier) - bandit.tier_penalty))
+        reasons = [f"bandit_demoted_by_{bandit.tier_penalty}"] if not requested and bandit.tier_penalty > 0 else []
         if tier == 0:
             return self._decision(
                 nid, request, tier=0, channels=("digest",), suppressed=False,
@@ -277,7 +283,8 @@ class CalmEscalationRouter:
                 since_utc=_start_of_local_day_utc(now, self.policy.timezone_name),
             )
         )
-        if delivered_today >= self.policy.notification_budget_per_day:
+        # Only private, recipient-requested timers are independent of the prompt budget.
+        if delivered_today >= self.policy.notification_budget_per_day and not requested:
             return self._decision(
                 nid, request, tier=0, channels=("digest",), suppressed=True, reason="daily_notification_budget", bandit=bandit
             )
