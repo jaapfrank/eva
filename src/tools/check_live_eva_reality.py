@@ -322,17 +322,13 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
     will_1h_count: int | None = None
     will_1h_tokens: int | None = None
     will_1h_usage_incomplete: int | None = None
-    sql = (
-        "SELECT count(*) AS decisions, "
-        "COALESCE(sum(COALESCE((payload->'data'->'usage'->>'input_tokens')::bigint, 0)), 0) AS known_tokens, "
-        "count(*) FILTER (WHERE COALESCE(jsonb_typeof(payload->'data'->'usage'), 'null') <> 'null' "
-        "AND ((payload->'data'->'usage'->>'measurement') IS DISTINCT FROM 'measured' "
-        "OR payload->'data'->'usage'->>'input_tokens' IS NULL)) AS incomplete "
-        "FROM eva_core.operational_events "
-        "WHERE event_type IN ('WILL_DECIDED', 'PROACTIVE_EXPRESSION_PREPARED') "
-        "AND occurred_at > now() - interval '1 hour';"
-    )
-    rc, out, error = _run(["docker", "exec", "eva2-local-postgres", "psql", "-U", "postgres", "-d", "eva2", "-tAc", sql])
+    if __package__:
+        from .proactive_usage import USAGE_SQL
+    else:
+        from proactive_usage import USAGE_SQL
+    rc, out, error = _run([
+        "docker", "exec", "eva2-local-postgres", "psql", "-X", "-U", "postgres", "-d", "eva2", "-tAc", USAGE_SQL,
+    ])
     sample = re.fullmatch(r"([0-9]+)\|([0-9]+)\|([0-9]+)", out.strip()) if rc == 0 and not error else None
     if sample is None:
         issues.append("Tokenmeting proactieve beslissingen niet beschikbaar (#67)")
@@ -350,7 +346,7 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
         "ok": not issues,
         "label": "Huis & Telegram",
         "summary": (
-            f"Proactief 1u: {will_1h_count} beslissingen / {will_1h_tokens:,} inputtokens, {tg_summary}"
+            f"Proactief 1u: {will_1h_count} registraties / {will_1h_tokens:,} inputtokens, {tg_summary}"
             if will_1h_tokens is not None and not issues
             else (tg_summary if not issues else "; ".join(issues[:2]))
         ),

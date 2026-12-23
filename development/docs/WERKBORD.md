@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · Lokale PostgreSQL-buffer op 64 MB, alle zes rustcontroles groen. Controleer de lokale voorselectie en de gemeten modelkosten van huisinitiatieven in #67.
+Volgende stap: 23 december · #67 is geïnstalleerd en getoetst op gewone beweging en onbekend verbruik. Werkelijke bezorging en nut blijven open. Toets nu bij #339 de gekozen toon na opslaan en herladen.
 
 ## Voortgang
 

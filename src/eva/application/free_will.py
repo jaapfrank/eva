@@ -12,7 +12,7 @@ from eva.application.memory import PresenceMemory, RecallCurrentFacts
 from eva.application.memory_audience import MemoryAudience
 from eva.application.sensory import (
     SensoryEvent,
-    SensoryEventRevalidatorPort,
+    SensoryEventRevalidatorPort, protected_sensor, routine_motion_event,
     SensoryObservationCurrentlyUnavailable,
 )
 from eva.application.resident_attention import ResidentAttentionDecision, NextAttention
@@ -1155,7 +1155,7 @@ def _is_routine_binary_sensor(entity_id: str, payload: Mapping[str, Any]) -> boo
     if payload.get("camera_observation") is not None:
         return False
     low = entity_id.lower()
-    if any(urg in low for urg in ("smoke", "rook", "gas", "co_", "water", "leak", "lek", "alarm", "doorbell", "bel")):
+    if protected_sensor(low):
         return False
     # Prefer Home Assistant's canonical classification (independent of locale).
     # If metadata names a different class, never silence it based on its alias.
@@ -1219,7 +1219,7 @@ def _bounded_routine_decision(event: SensoryEvent) -> FreeWillDecision | None:
             0,
             "eva:bounded-prefilter",
         )
-    if (
+    if routine_motion_event(event) or (
         isinstance(entity_id, str)
         and (
             entity_id.split(".", 1)[0] in {"light", "switch"}
