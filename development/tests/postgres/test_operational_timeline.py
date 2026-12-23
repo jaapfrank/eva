@@ -3399,6 +3399,9 @@ def test_native_household_responder_runs_real_core_and_pydantic_with_stop_and_re
     outbox = PostgresMemoryOutbox(timeline_engine, tenant_id=runtime._runtime_tenant_id,
                                  installation_id=runtime._runtime_installation_id)
     class ColdPath:
+        def foreground(self):
+            from contextlib import nullcontext
+            return nullcontext()
         def submit(self, document):
             return outbox.enqueue(document)
     runtime._cold_path = ColdPath()
@@ -3409,7 +3412,10 @@ def test_native_household_responder_runs_real_core_and_pydantic_with_stop_and_re
                    conversation_id="ha-session", text="Hallo", language="nl")
     async def run():
         task = asyncio.create_task(respond(VoiceRequest(**payload)))
-        assert await asyncio.to_thread(started.wait, 3)
+        entered = await asyncio.to_thread(started.wait, 3)
+        if task.done():
+            task.result()
+        assert entered
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 3)
@@ -3646,7 +3652,9 @@ def test_retained_private_reflection_recovers_after_restart_without_retention(ti
                      audience=MemoryAudience.private_person(principal_id="legacy"))
     retain(legacy)
     outbox._timeline.create_thread(thread_id="legacy-reservation:fixture",
-        checkpoint_id="legacy-reservation:fixture:1", occurred_at=NOW,
+        checkpoint_id="legacy-reservation:fixture:1",
+        # The retained source is timestamped 12:56, after the 12:00 fixture clock.
+        occurred_at=NOW + timedelta(hours=1),
         data={"contract": "EvaDailyReflectionBudget/v1", "admitted": True,
               "principal_sha256": hashlib.sha256(b"legacy").hexdigest()},
         event_type="RUNTIME_REFLECTION_RESERVED", phase="reflection_budget_active")
@@ -3693,11 +3701,13 @@ def test_reflection_recovery_batches_1479_retained_documents(timeline_engine):
         person = "person-" + str(index % 3)
         doc = replace(base, document_id="bulk:" + str(index), principal_id=person,
                       audience=MemoryAudience.private_person(principal_id=person))
-        job = outbox.begin(outbox.enqueue(doc), now=NOW)
+        job = outbox.begin(outbox.enqueue(doc), now=NOW + timedelta(hours=1))
         outbox.succeed(job, MemoryRetentionReceipt(bank_id="synthetic-bank", document_id=doc.document_id,
-            content_sha256=content_hash), now=NOW)
+            content_sha256=content_hash), now=NOW + timedelta(hours=1))
     outbox._timeline.create_thread(thread_id="runtime-reflections:bulk-fixture",
-        checkpoint_id="runtime-reflections:bulk-fixture:1", occurred_at=NOW,
+        checkpoint_id="runtime-reflections:bulk-fixture:1",
+        # The retained source is timestamped 12:56, after the 12:00 fixture clock.
+        occurred_at=NOW + timedelta(hours=1),
         data={"contract": "EvaDailyReflectionBudget/v1", "admitted": True,
               "principal_sha256": hashlib.sha256(b"person-0").hexdigest()},
         event_type="RUNTIME_REFLECTION_RESERVED", phase="reflection_budget_active")
@@ -3707,12 +3717,12 @@ def test_reflection_recovery_batches_1479_retained_documents(timeline_engine):
             statements.append(statement)
     sa.event.listen(timeline_engine, "before_cursor_execute", observe)
     try:
-        scopes = outbox.pending_reflection_scopes(now=NOW)
+        scopes = outbox.pending_reflection_scopes(now=NOW + timedelta(hours=1))
     finally:
         sa.event.remove(timeline_engine, "before_cursor_execute", observe)
     assert scopes == ((tenant, "home", "person-1"), (tenant, "home", "person-2"))
     # Three data reads plus the existing two set_config SELECTs for RLS.
     assert len(statements) == 5
-    assert outbox.claim_reflection_scope(tenant, "home", "person-1", now=NOW)
-    assert not outbox.claim_reflection_scope(tenant, "home", "person-1", now=NOW)
-    assert outbox.pending_reflection_scopes(now=NOW) == ((tenant, "home", "person-2"),)
+    assert outbox.claim_reflection_scope(tenant, "home", "person-1", now=NOW + timedelta(hours=1))
+    assert not outbox.claim_reflection_scope(tenant, "home", "person-1", now=NOW + timedelta(hours=1))
+    assert outbox.pending_reflection_scopes(now=NOW + timedelta(hours=1)) == ((tenant, "home", "person-2"),)
