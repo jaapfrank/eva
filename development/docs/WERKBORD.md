@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #73 en #344 zijn gecontroleerd op modelwissel, persoonlijke stijl en achterhaalde voorstellen. Controleer nu de toelating en bezorging van timers en modelopdrachten in #341.
+Volgende stap: 23 december · #341 controleert in tijdelijk PostgreSQL een verlopen claim, twee herstelpogingen, intrekking en privéontvangst. 52 controles slagen ook met de geïnstalleerde kern. Menselijke ontvangst en uitval van externe bronnen staan open. Volgende stap bij #340 is een dubbelzinnige verwijzing bij een kanaalwissel en een wisseling van persoon.
 
 ## Voortgang
 
