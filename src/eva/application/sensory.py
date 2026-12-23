@@ -46,7 +46,7 @@ def routine_motion_event(event: SensoryEvent) -> bool:
     # Timestamp signals may arrive before camera enrichment. Keep visitor and
     # camera notifications available even when they also carry class motion.
     if any(token in entity.casefold() for token in (
-        "camera", "_cam_", ".cam_", "voordeur", "door_", "ring", "_ding", "person", "persoon",
+        "camera", "_cam_", ".cam_", "voordeur", ".door_", "_door_", "ring", "_ding", "person", "persoon",
         "visitor", "bezoek", "package", "pakket", "courier", "bezorger",
     )):
         return False

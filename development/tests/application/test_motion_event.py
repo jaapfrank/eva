@@ -8,6 +8,8 @@ from eva.application.sensory import SensoryEvent
 
 @pytest.mark.parametrize(("override", "local"), [
     ({}, True),
+    ({"entity_id": "event.indoor_motion"}, True),
+    ({"entity_id": "event.outdoor_motion"}, True),
     ({"entity_id": "event.doorbell_motion"}, False),
     ({"entity_id": "event.fire_alarm"}, False),
     ({"entity_id": "event.voordeur_ring"}, False),
