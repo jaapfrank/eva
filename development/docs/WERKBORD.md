@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #367 en E4.16. De WSL-timer, afzonderlijke gedragsproef en review, begrensde installatie en terugval zijn aangesloten. Volg een echte herhaling tot nieuw gebruik met dezelfde bronbinding. Alleen een afgebakende correctie voor ontbrekende invoer kan automatisch door. Houd een technische installatie en praktijkwinst gescheiden in #344. De bronwissel met behoud van een werkende berekening is gecontroleerd voor #365. Controleer na publicatie de nieuwe MCP-beoordeling via #372.
+Volgende stap: 23 december · #367, #342 en #344. Bij een herhaling slaat Eva nu geen antwoord op en kan de kaart een eerdere terugval vergeten. Koppel de nieuwe vraag aan de actuele status van hetzelfde hersteldoel. Behoud bevestigde uitkomsten, STOP en privacy en herhaal geen effecten. Controleer het resultaat via de geïnstalleerde route en een losse database.
 
 ## Voortgang
 
