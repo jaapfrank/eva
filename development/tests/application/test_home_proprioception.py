@@ -137,7 +137,9 @@ def test_pre_llm_aes_256_gcm_credential_vault(tmp_path: Path) -> None:
     assert len(quarantined) == 1
 
 
-def test_lan_discovery_consent_spatial_presence_and_liquid_ode(tmp_path: Path) -> None:
+def test_lan_discovery_consent_spatial_presence_and_pulse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pulse = LivingEntityPulseEngine()
+    monkeypatch.setattr(LivingEntityPulseEngine, "_singleton", pulse)
     hp_dir = tmp_path / "hp"
     hp = HomeProprioceptionManager(hp_dir)
     t0 = datetime(2026, 11, 13, 18, 0, 0, tzinfo=UTC)
@@ -200,6 +202,7 @@ def test_lan_discovery_consent_spatial_presence_and_liquid_ode(tmp_path: Path) -
         value=210.0,
         now=t0 + timedelta(seconds=20),
     )
+    before_motion = pulse.snapshot().drives.anticipation
     # Large LQI drop when person walks between Hue bulbs
     ripple = hp.ingest_signal_sample(
         room_id="woonkamer",
@@ -218,9 +221,8 @@ def test_lan_discovery_consent_spatial_presence_and_liquid_ode(tmp_path: Path) -
     assert wk["motion_energy"] < ripple["motion_energy"]
     assert wk["occupancy_probability"] < ripple["occupancy_probability"]
 
-    # Verify pulse coupling remains valid
-    ode_snap = LivingEntityPulseEngine.get().snapshot().liquid_ode
-    assert 0.0 <= ode_snap.state["home_proprioception"] <= 1.0
+    # Motion must reach the current pulse engine, even when the caller ignores errors.
+    assert 0.0 <= before_motion < pulse.snapshot().drives.anticipation <= 1.0
 
 
 def test_digital_organogenesis_ast_sandbox_and_capability_pinning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -328,7 +330,24 @@ def organ_probe(channel):
         server.server_close()
 
 
-def test_owner_commands_guest_isolation_and_api_endpoints(tmp_path: Path) -> None:
+@pytest.fixture
+def telegram_bridge_headers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    import hashlib
+    import hmac
+    from secrets import token_hex
+
+    token = token_hex(32)
+    path = tmp_path / "bridge-token"
+    path.write_text(token + "\n", encoding="utf-8")
+    path.chmod(0o600)
+    monkeypatch.setenv("EVA_TELEGRAM_BOT_TOKEN_FILE", str(path))
+    proof = hmac.new(token.encode(), b"EvaTelegramVaultAuth/v1", hashlib.sha256).hexdigest()
+    return {"X-Eva-Telegram-Bridge-Proof": proof}
+
+
+def test_owner_commands_guest_isolation_and_api_endpoints(
+    tmp_path: Path, telegram_bridge_headers: dict[str, str],
+) -> None:
     hh_dir = tmp_path / "hh-prop"
     hh = HouseholdHeadSettings(hh_dir)
     hp = HomeProprioceptionManager(hh_dir)
@@ -455,6 +474,7 @@ def test_owner_commands_guest_isolation_and_api_endpoints(tmp_path: Path) -> Non
 
     forbidden_res = core_client.post(
         "/internal/v1/telegram/vault/store",
+        headers=telegram_bridge_headers,
         json={
             "telegram_user_id": DEFAULT_LOLA_TELEGRAM_ID,
             "chat_id": str(DEFAULT_LOLA_TELEGRAM_ID),
@@ -463,9 +483,11 @@ def test_owner_commands_guest_isolation_and_api_endpoints(tmp_path: Path) -> Non
         },
     )
     assert forbidden_res.status_code == 403
+    assert "gezinshoofd" in forbidden_res.json()["detail"]
 
     ok_res = core_client.post(
         "/internal/v1/telegram/vault/store",
+        headers=telegram_bridge_headers,
         json={
             "telegram_user_id": DEFAULT_OWNER_TELEGRAM_ID,
             "chat_id": str(DEFAULT_OWNER_TELEGRAM_ID),
@@ -479,10 +501,8 @@ def test_owner_commands_guest_isolation_and_api_endpoints(tmp_path: Path) -> Non
 
 
 def test_security_review_regressions_c01_c02_h01_h04_m01_m02(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, telegram_bridge_headers: dict[str, str],
 ) -> None:
-    import hashlib
-    import hmac
     import eva.application.home_proprioception as hp_mod
     from eva.adapters.model.pydantic_conversation import PydanticConversationModel
     from eva.application.memory_audience import MemoryAudience
@@ -613,10 +633,6 @@ def test_security_review_regressions_c01_c02_h01_h04_m01_m02(
         )
 
     # H-01 & H-02: Pre-LLM dashboard `/Kluis` interception + HMAC enforcement on `/internal/v1/telegram/vault/store`
-    bot_tok_file = tmp_path / "tg-bot-token.secret"
-    bot_tok_file.write_text("999888:SecretBotTokenForHmacTest\n", encoding="utf-8")
-    monkeypatch.setenv("EVA_TELEGRAM_BOT_TOKEN_FILE", str(bot_tok_file))
-
     turn_calls: list[str] = []
 
     class DummyControl:
@@ -672,14 +688,9 @@ def test_security_review_regressions_c01_c02_h01_h04_m01_m02(
     )
     assert no_hmac_res.status_code == 403
 
-    valid_proof = hmac.new(
-        b"999888:SecretBotTokenForHmacTest",
-        b"EvaTelegramVaultAuth/v1",
-        hashlib.sha256,
-    ).hexdigest()
     with_hmac_res = core_client.post(
         "/internal/v1/telegram/vault/store",
-        headers={"X-Eva-Telegram-Bridge-Proof": valid_proof},
+        headers=telegram_bridge_headers,
         json={
             "telegram_user_id": DEFAULT_OWNER_TELEGRAM_ID,
             "chat_id": str(DEFAULT_OWNER_TELEGRAM_ID),
@@ -691,3 +702,18 @@ def test_security_review_regressions_c01_c02_h01_h04_m01_m02(
     assert with_hmac_res.status_code == 200
     assert "handmatig" in with_hmac_res.json()["reply_text"]
     assert "GeheimMetHmac!11" not in json.dumps(with_hmac_res.json())
+
+    # Without a bridge token, even the previous valid proof cannot authorize storage.
+    monkeypatch.setenv("EVA_TELEGRAM_BOT_TOKEN_FILE", str(tmp_path / "missing-token"))
+    unavailable = core_client.post(
+        "/internal/v1/telegram/vault/store",
+        headers=telegram_bridge_headers,
+        json={
+            "telegram_user_id": DEFAULT_OWNER_TELEGRAM_ID,
+            "chat_id": str(DEFAULT_OWNER_TELEGRAM_ID),
+            "device_id": "cam_unbound",
+            "secret_value": "fixture",
+        },
+    )
+    assert unavailable.status_code == 503
+    assert "cam_unbound" not in hp.vault.list_metadata()
