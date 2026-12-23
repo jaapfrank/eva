@@ -32,9 +32,7 @@ from eva.application.holostage import HoloStageManager
 from eva.application.home_proprioception import HomeProprioceptionManager
 from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.application.living_entity_pulse import (
-    HomeostaticDrives,
     LivingEntityPulseEngine,
-    ResidentMindState,
 )
 from eva.application.native_fastpath import NATIVE_ACCELERATOR_ACTIVE
 from eva.contracts.living_cortex import (
@@ -136,47 +134,6 @@ def _ensure_pulse_engine(runtime: Any) -> LivingEntityPulseEngine:
     if isinstance(engine, LivingEntityPulseEngine):
         return engine
     engine = LivingEntityPulseEngine.get()
-    owner_name = "Jaap"
-    owner_id = str(getattr(runtime, "_dashboard_owner_principal_id", None) or "owner-jaap")
-    try:
-        reader = runtime._owner_memory_sources()
-        ident = reader.owner_identity(now=datetime.now(UTC).replace(microsecond=0))
-        if isinstance(ident, dict) and ident.get("display_name"):
-            owner_name = str(ident["display_name"])
-    except Exception:
-        pass
-    engine.upsert_resident(
-        ResidentMindState(
-            principal_id=owner_id,
-            display_name=owner_name,
-            perceived_mood="gefocust & betrokken",
-            perceived_energy=0.82,
-            social_receptivity=0.78,
-            current_context_hypothesis="Werkt aan Eva's 3D aanwezigheid, wereldmodel en Multi-Brein Cloud",
-            open_care_threads=(
-                "Volledig cloud-gebaseerde LLM-failover (ChatGPT OAuth + Gemini Cloud + Claude Cloud, geen lokale GPU vereist)",
-                "Minimale CPU/RAM-voetafdruk zodat Eva soepel op elke lichte machine draait",
-            ),
-            prediction_confidence=0.88,
-            last_prediction_error=0.03,
-        )
-    )
-    engine.upsert_resident(
-        ResidentMindState(
-            principal_id="household-family",
-            display_name="Gezin & Thuisomgeving",
-            perceived_mood="rustig in balans",
-            perceived_energy=0.76,
-            social_receptivity=0.72,
-            current_context_hypothesis="Natuurlijk dagritme in huis; geen openstaande storingen",
-            open_care_threads=(
-                "Subtiel en warm aanwezig zijn zonder onnodige meldingen",
-                "Samenhang tussen privégesprekken, geheugen en gedeelde huiskamer",
-            ),
-            prediction_confidence=0.84,
-            last_prediction_error=0.05,
-        )
-    )
     setattr(runtime, "_living_pulse_engine", engine)
     return engine
 
@@ -524,8 +481,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
     @app.post("/internal/v1/dashboard/cortex/sleep-consolidate")
     def trigger_sleep_consolidation(request: Request) -> JSONResponse:
         access.require(request)
-        engine = _ensure_pulse_engine(runtime)
-        engine.run_sleep_consolidation()
+        _ensure_pulse_engine(runtime).run_sleep_consolidation()
         return JSONResponse(
             build_cortex_state_payload(runtime),
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
@@ -539,7 +495,8 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
         except Exception as exc:
             raise HTTPException(status_code=422, detail="invalid jarvis action decision") from exc
         engine = _ensure_pulse_engine(runtime)
-        engine.decide_jarvis_staged_action(parsed.action_id, decision=parsed.decision)
+        if engine.decide_jarvis_staged_action(parsed.action_id, decision=parsed.decision) is None:
+            raise HTTPException(409, "proposal is no longer available")
         obs_ledger = getattr(runtime, "_household_observation", None)
         if obs_ledger is not None:
             try:
@@ -563,11 +520,11 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
             owner_id = str(
                 parsed.resident_id
                 or getattr(runtime, "_dashboard_owner_principal_id", None)
-                or "owner-jaap"
+                or "owner"
             )
             engine.record_resident_signal(
                 principal_id=owner_id,
-                display_name=parsed.resident_name or "Jaap",
+                display_name=parsed.resident_name or "Gezinslid",
                 actual_receptivity=parsed.actual_receptivity if parsed.actual_receptivity is not None else 0.3,
                 observed_mood=parsed.observed_mood,
                 context_hypothesis=parsed.context_hypothesis,
