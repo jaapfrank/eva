@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · #73 en #353. cea34701 draait op de schermserver. Bij dezelfde woordtijden startte de voorbereiding na 0,54 in plaats van 1,33 s. Eén vergelijking met twee echte voorleessessies gaf het eerste geluidspakket na 3,33 in plaats van 4,40 s. Bij de eerstvolgende gewone schermoproep de wachttijd van de eerste vraag en de vervolgvraag vergelijken. De eerdere meting met 2,22 s vertraging bij aanvoer dateert van vóór deze update. Eén seconde en gezinsacceptatie blijven open. #184. e4c8cf3c draait op kern en worker. Herstart na expliciete Telegram-weigering en één uitvoering bij herhaalde knopontvangst zijn apart beproefd. Werkelijke aflevering na een nieuwe begrenzing nog controleren.
+Volgende stap: 23 december · 19 open taken. Werk vanuit E4.16 aan terugkerende fouten en onnodige herbeoordeling. Op de server zijn 257 gevallen beoordeeld, 256 juist vóór en na. De geïsoleerde bevoegdheid voor privéconcepten sluit automatisch codeherstel uit. Behoud die grens. Controleer daarnaast spraakherstel en gezinswaarneming. Houd technische resultaten, dagelijks gebruik en eigenaaracceptatie gescheiden.
 
 ## Voortgang
 
