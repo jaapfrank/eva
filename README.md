@@ -192,4 +192,5 @@ schema-upgrade, back-up of Windows/WSL-terugval.
 
 - [Technische architectuur](development/docs/ARCHITECTUUR.md) en [installatiebeheer](deploy/appliance/README.md)
 - [Geheugentests](development/tests/projection/test_hindsight.py), [CI-configuratie](.github/workflows/ci.yml) en [meetprogramma voor het wekwoord](src/tools/measure_wake_resources.py)
-- [Bijdragen](.github/CONTRIBUTING.md) en [een probleem melden](https://github.com/jaapfrank/eva/issues/new/choose). Gebruik fictieve voorbeelden en laat persoonsgegevens, gespreksinhoud en toegangssleutels weg.
+- [Een kwetsbaarheid privé melden](SECURITY.md). Daar lees je ook wie de lokale MCP-gateway kan gebruiken, hoe Eva tools controleert en waar de bestandspaden uit de M8ven-scan vandaan komen.
+- [Bijdragen](.github/CONTRIBUTING.md) en [een bug melden](https://github.com/jaapfrank/eva/issues/new/choose). Gebruik fictieve voorbeelden en laat persoonsgegevens, gespreksinhoud en toegangssleutels weg.
