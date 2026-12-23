@@ -24,6 +24,7 @@ from eva.adapters.postgres.operational_timeline import (
 )
 from eva.adapters.postgres.scope import PostgresScopedRole
 from eva.contracts.canonical_json import canonical_sha256
+from eva.application.work_failure_notice import PRE_CALL_DEADLINE, checked_explanation, delivery_outcome
 from eva.contracts.delegated_work import (
     DelegatedWorkResult,
     DelegatedWorkSpec, DelegatedResearchSpec, DelegatedHouseholdResearchSpec, load_delegated_work_spec, load_delegated_work_result,
@@ -394,7 +395,6 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
     def _authorize_household_delivery(self, work, connection, *, origin, binding, explicit=False):
         """Read only a retained outcome for its sealed original native destination."""
         from eva.adapters.postgres.household_work_sessions import verify_origin
-        from eva.application.work_failure_notice import delivery_outcome
         if (not isinstance(work.spec, _HOUSEHOLD_WORK_TYPES) or origin is None
                 or binding != work.spec.origin.destination() or origin.destination() != binding
                 or self._household_clock() >= work.retention_until
@@ -950,7 +950,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 lease_expires_at,
                 _parse_timestamp(loaded.spec.deadline),
             )
-            if now > _parse_timestamp(loaded.spec.deadline):
+            if now >= _parse_timestamp(loaded.spec.deadline):
                 self._mark_needs_help(
                     connection, loaded, now=now, error_code="deadline_expired"
                 )
@@ -1037,7 +1037,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
             if row.state != "admitted":
                 return None
             loaded = self._validated(connection, row)
-            if now > _parse_timestamp(loaded.spec.deadline):
+            if now >= _parse_timestamp(loaded.spec.deadline):
                 self._mark_needs_help(
                     connection, loaded, now=now, error_code="deadline_expired"
                 )
@@ -1911,7 +1911,8 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
         error_code: str,
         settle_parent: bool = True,
     ) -> None:
-        fingerprint = canonical_sha256({"error": error_code})
+        fingerprint = (PRE_CALL_DEADLINE if error_code == "deadline_expired" and work.call_id is None
+                       else canonical_sha256({"error": error_code}))
         work_result = connection.execute(
             sa.update(delegated_work_runs)
             .where(
@@ -2179,7 +2180,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
             reason = "Het ontvangen resultaat is gecontroleerd."
         elif state in {"failed", "needs_help"}:
             column, health, result_status = "attention", "stopped", "failed"
-            reason = "De taak is veilig gestopt en vraagt aandacht."
+            reason = (checked_explanation(work) if state == "needs_help" else None) or "De taak is veilig gestopt en vraagt aandacht."
         elif state == "ambiguous":
             column, result_status = "attention", "ambiguous"
             if work.error_code == "cancelled":
@@ -2190,7 +2191,6 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 )
             else:
                 health = "contact_lost"
-                from eva.application.work_failure_notice import checked_explanation
                 reason = checked_explanation(work) or "Ik heb nog geen bevestigd eindresultaat voor deze opdracht."
         elif state == "stopped":
             column, health, result_status = "done", "stopped", "stopped"
