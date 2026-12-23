@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · 19 open taken. Geïnstalleerd op de server. C4.1 late herhaling na onderbreking genegeerd. E1.6 privéconcepten en voortgang opnieuw toegelaten binnen dezelfde grenzen. E4.11 eerste groep vanzelf verwerkt, gezinsbronnen beschermd. F2.1 gebruikt één waarnemingsbestand, telt bevestigde Telegram-antwoorden en wacht na een laat gesprek op rust. Volg dagelijks de achterstand, de volgende nacht, beide speakers en werkelijk vervolgwerk. E4.16 behoudt bij gelijke kwaliteit zonder gemeten winst de referentie. Geen automatische verruiming van de rechten voor privéconcepten. Houd daadwerkelijk gebruik en het eindoordeel van de eigenaar apart.
+Volgende stap: 23 december · 19 open taken. E4.16 en E4.15. Na afkeuring van de proefgegevens liet de vorige versie tien ongeldige vervolgen door. Bij herbeoordeling hield de geïnstalleerde versie alle tien tegen. Een gecorrigeerde proefvaardigheid werkte na heropenen. Controleer of Eva zelfstandig de geldige correctie kiest bij een volgende echte opdracht. Bewaak ook de nieuwe onderbrekingscontrole, lokale concepten, resterende geheugenverwerking, bevestigde Telegram-beurten en volgende nacht. Bewaar rechten en actieve bronnen. Geen sluiting op basis van een nagebootste eerste afwijzing of een technische proef.
 
 ## Voortgang
 
