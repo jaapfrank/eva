@@ -4,6 +4,30 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 
+def _public_review_status(page):
+    """Keep operator evidence in the journal. Both dashboard endpoints expose only status."""
+    def review(value):
+        if value is None:
+            return None
+        blocker = value.get("blocker")
+        if blocker not in (None, "background_budget", "model_admission", "initiative_mandate_unavailable",
+                           "review_preparation_failed", "review_needs_help"):
+            blocker = "unavailable"
+        fields = ("state", "phase", "updated_at", "intent_id", "thread_id", "revision",
+                  "source_payload_sha256", "payload_sha256")
+        return {**{key: value[key] for key in fields if key in value}, "reason": None, "blocker": blocker}
+
+    result = dict(page)
+    if "latest_review" in page:
+        result["latest_review"] = review(page["latest_review"])
+    if "review_lanes" in page:
+        result["review_lanes"] = {
+            name: {key: review(lane[key]) for key in ("latest_review", "unresolved_review") if key in lane}
+            for name, lane in page["review_lanes"].items() if name in ("private", "household")
+        }
+    return result
+
+
 def install_dashboard_initiatives(app, *, access, runtime):
     def invoke(name, *args):
         call = getattr(runtime, name, None)
@@ -18,9 +42,19 @@ def install_dashboard_initiatives(app, *, access, runtime):
         except Exception as error:
             raise HTTPException(503, "owner initiatives unavailable") from error
 
+    def require_private_view():
+        from eva.bootstrap.private_followup import guest_present
+        try:
+            private = not guest_present()
+        except Exception:
+            private = False
+        if not private:
+            raise HTTPException(403, "private view unavailable", headers={"Cache-Control": "no-store"})
+
     @app.get("/internal/v1/dashboard/initiatives/state")
     def housemate_state(request: Request):
         access.require(request)
+        require_private_view()
         if request.query_params:
             raise HTTPException(422, "housemate overview scope is server-bound")
         from eva.bootstrap.dashboard_housemate import housemate_state as project
@@ -28,23 +62,29 @@ def install_dashboard_initiatives(app, *, access, runtime):
             result = project(runtime)
         except Exception:
             raise HTTPException(503, "owner housemate overview unavailable") from None
+        require_private_view()
         return JSONResponse(result, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     @app.get("/internal/v1/dashboard/initiatives/history")
     def history(request: Request):
         access.require(request)
+        require_private_view()
         if request.query_params:raise HTTPException(422,"initiative history scope is server-bound")
         from eva.bootstrap.dashboard_learning import initiative_history
-        try:result=initiative_history(runtime)
+        try:result=_public_review_status(initiative_history(runtime))
         except Exception:raise HTTPException(503,"initiative history unavailable") from None
+        require_private_view()
         return JSONResponse(result,headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
 
     @app.get("/internal/v1/dashboard/initiatives")
     def initiatives(request: Request):
         access.require(request)
+        require_private_view()
         if request.query_params:
             raise HTTPException(422, "initiative scope is server-bound")
-        return JSONResponse(invoke("dashboard_initiatives"), headers={"Cache-Control": "no-store"})
+        result = _public_review_status(invoke("dashboard_initiatives"))
+        require_private_view()
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get("/internal/v1/dashboard/household-provisions")
     def household_provisions(request: Request):
@@ -203,11 +243,13 @@ def install_dashboard_initiatives(app, *, access, runtime):
     @app.get("/internal/v1/dashboard/initiatives/{intent_id}/artifact")
     def artifact(request: Request, intent_id: str):
         access.require(request)
+        require_private_view()
         if request.query_params:
             raise HTTPException(422, "initiative scope is server-bound")
         result = invoke("dashboard_initiative_artifact", intent_id)
         if not isinstance(result, dict):
             raise HTTPException(503, "initiative artifact unavailable")
+        require_private_view()
         return Response(result["content"], media_type="text/markdown", headers={
             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
             "Content-Disposition": "attachment; filename*=UTF-8''" + quote(result["filename"], safe=""),

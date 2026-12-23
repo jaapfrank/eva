@@ -234,6 +234,36 @@ const browser=await chromium.launch({executablePath:process.env.EVA_DASHBOARD_CH
 try{const context=await browser.newContext({viewport:{width:1440,height:1000}});await context.route('**/*',route=>{if(route.request().url().startsWith(origin+'/'))return route.continue();external.push(route.request().url());return route.abort();});
 const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));page.setDefaultTimeout(12000);
 await page.goto(origin+base+'#/?section=initiative');await page.getByRole('heading',{name:'Leren en dromen',exact:true}).waitFor();
+if (server) {
+  const lane = page.getByRole('article', {name:'Privéoriëntatie',exact:true});
+  await lane.getByText('Bewust geen actie', {exact:true}).waitFor();
+  assert.doesNotMatch(await page.innerText('body'), /Geen passende actie|Geheugenvoorbereiding niet afgerond/);
+  const refresh = () => page.getByRole('button',{name:'Vernieuwen',exact:true}).click();
+  const original = history.review_lanes;
+  const rejected = {...privateReview, phase:'will_decision_rejected', state:'rejected', reason:'PrivateReasonMarker'};
+  history.latest_review = rejected;
+  original.private.latest_review = rejected;
+  await refresh();
+  await lane.getByText('Modelantwoord afgewezen',{exact:true}).waitFor();
+  await page.getByText('Korte bijdrage',{exact:true}).waitFor();
+  assert.doesNotMatch(await page.innerText('body'), /PrivateReasonMarker/);
+  history.review_lanes = {private:original.private};
+  await refresh();
+  await page.getByRole('article',{name:'Gedeeld huisinitiatief',exact:true})
+    .getByText('De status van deze route is onbekend.',{exact:true}).waitFor();
+  await lane.getByText('Modelantwoord afgewezen',{exact:true}).waitFor();
+  delete history.review_lanes;
+  delete history.latest_review;
+  await refresh();
+  await lane.getByText('De status van deze route is onbekend.',{exact:true}).waitFor();
+  history.latest_review = null;
+  await refresh();
+  await lane.getByText('Er is voor deze route nog geen beoordeling geregistreerd.',{exact:true}).waitFor();
+  history.latest_review = privateReview;
+  original.private.latest_review = privateReview;
+  history.review_lanes = original;
+  await refresh();
+}
 if(server){await page.getByRole('article',{name:'Gedeeld huisinitiatief',exact:true}).getByText('Technisch vastgelopen · herstel nodig',{exact:true}).waitFor();await page.getByRole('article',{name:'Privéoriëntatie',exact:true}).getByText('Bewust geen actie',{exact:true}).waitFor();await page.getByText('Laatst opgeslagen eigen resultaat:',{exact:true}).waitFor();history.review_lanes.household={latest_review:{...stuckReview,state:'working',phase:'will_model_started',blocker:null,reason:'Een actuele afweging is bezig.'},unresolved_review:{...stuckReview,state:'working',phase:'will_model_started',blocker:null,reason:'Een actuele afweging is bezig.'}};await page.getByRole('button',{name:'Vernieuwen',exact:true}).click();await page.getByRole('article',{name:'Gedeeld huisinitiatief',exact:true}).getByText('Beoordeling bezig',{exact:true}).waitFor();assert.equal(await page.getByText('Technisch vastgelopen · herstel nodig',{exact:true}).count(),0);await page.getByText('Korte bijdrage',{exact:true}).waitFor();assert.equal(artifactReads,0);await page.getByRole('button',{name:'Volledige bijdrage tonen'}).click();await page.getByText('Full synthetic contribution',{exact:true}).waitFor();assert.equal(artifactReads,1);
 await page.getByLabel('Feedback: Synthetic contribution',{exact:true}).fill('Dit is bruikbaar');await page.getByRole('button',{name:'Feedback bewaren'}).click();await page.getByText('Dit is bruikbaar',{exact:true}).waitFor();assert.equal(writes,1);
 await page.getByText('Werkelijk geïnstalleerd volgens het ontvangstbewijs',{exact:true}).waitFor();await page.getByText('Toepassing aangevraagd',{exact:true}).waitFor();await page.getByText('Referentie behouden',{exact:true}).first().waitFor();

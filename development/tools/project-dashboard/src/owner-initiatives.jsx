@@ -9,9 +9,9 @@ const endpoint = '/internal/v1/dashboard/initiatives';
 const labels = { working: 'Bezig', done: 'Resultaat klaar', stopped: 'Gestopt', attention: 'Aandacht nodig' };
 const reviewLabels = {
   contact_pending: 'Eigen bericht klaar voor aflevering', contact_sending: 'Eigen bericht wordt afgeleverd',
-  contact_delivered: 'Eigen bericht via Telegram afgeleverd', contact_expired: 'Eigen bericht niet verzonden',
+  contact_delivered: 'Aflevering door het kanaal bevestigd', contact_expired: 'Eigen bericht niet verzonden',
   scheduled: 'Beoordeling gepland', working: 'Beoordeling bezig', waiting: 'Wacht op volgende stap',
-  silence: 'Bewust geen actie', adopted: 'Initiatief opgepakt', not_admitted: 'Geen initiatief gestart',
+  rejected: 'Modelantwoord afgewezen', silence: 'Bewust geen actie', adopted: 'Initiatief opgepakt', not_admitted: 'Geen initiatief gestart',
   abandoned: 'Afgesloten · verbruik onbekend', attention: 'Aandacht nodig', unknown: 'Uitkomst onbekend',
 };
 const isDate = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
@@ -23,8 +23,9 @@ function validReview(review) {
 }
 function validLanes(lanes) {
   return lanes === undefined || (lanes && typeof lanes === 'object' && !Array.isArray(lanes)
-    && ['private', 'household'].every(key => lanes[key] && validReview(lanes[key].latest_review)
-      && validReview(lanes[key].unresolved_review)));
+    && ['private', 'household'].every(key => lanes[key] === undefined || (lanes[key] && typeof lanes[key] === 'object'
+      && !Array.isArray(lanes[key]) && validReview(lanes[key].latest_review)
+      && validReview(lanes[key].unresolved_review))));
 }
 function ReviewLane({ title, lane }) {
   const review = lane?.unresolved_review || lane?.latest_review;
@@ -34,20 +35,25 @@ function ReviewLane({ title, lane }) {
     {review ? <>
       <p><strong style={{ color: blocked ? '#a12520' : undefined }}>{blocked ? 'Technisch vastgelopen · herstel nodig' : reviewLabels[review.state]}</strong></p>
       <p>Bijgewerkt: <time dateTime={review.updated_at}>{new Date(review.updated_at).toLocaleString('nl-NL')}</time></p>
-      {review.reason && <p>{review.reason}</p>}
-      {review.blocker && <p>Blokkade: {review.blocker === 'background_budget'
+      {review.state === 'rejected' && <p>Er is geen actie uitgevoerd op basis van dit antwoord.</p>}
+      {review.blocker && <p>{review.blocker === 'background_budget'
         ? 'Het beschikbare achtergrondbudget laat deze stap nu niet toe.'
-        : blocked ? 'Deze beoordeling is niet afgerond. Dat houdt deze initiatiefroute tegen.' : review.blocker}</p>}
+        : review.blocker === 'model_admission' ? 'De modelaanvraag wacht op toelating.'
+        : review.blocker === 'initiative_mandate_unavailable' ? 'De benodigde toestemming ontbreekt.'
+        : blocked ? 'Deze beoordeling is niet afgerond. Dat houdt deze initiatiefroute tegen.'
+        : 'Deze stap kon nog niet worden uitgevoerd.'}</p>}
       {blocked && <p>Een recente beoordeling in de andere route heft deze blokkade niet op.</p>}
       {!blocked && review.state === 'silence' && <p>Geen actie gekozen. Dit is geen afgeronde bijdrage.</p>}
-    </> : <p>Voor deze route is nog geen beoordeling beschikbaar.</p>}
+    </> : lane && lane.latest_review === null
+      ? <p>Er is voor deze route nog geen beoordeling geregistreerd.</p>
+      : <p>De status van deze route is onbekend.</p>}
   </article>;
 }
 function ReviewStatus({ page }) {
   const latestResult = page.cards.map(card => card.result_at).filter(isDate).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
   return <div aria-label="Laatste beoordelingen">
     <h3>Zelfstandige activiteit</h3>
-    <ReviewLane title="Privéoriëntatie" lane={page.review_lanes?.private || { latest_review: page.latest_review }} />
+    <ReviewLane title="Privéoriëntatie" lane={page.review_lanes === undefined ? { latest_review: page.latest_review } : page.review_lanes.private} />
     <ReviewLane title="Gedeeld huisinitiatief" lane={page.review_lanes?.household} />
     <p><strong>Laatst opgeslagen eigen resultaat:</strong> {latestResult
       ? <time dateTime={latestResult}>{new Date(latestResult).toLocaleString('nl-NL')}</time>

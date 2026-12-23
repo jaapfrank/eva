@@ -212,3 +212,82 @@ def test_household_trial_routes_accept_only_typed_owner_choices_and_exact_notice
         result = client.post(url + action, headers=auth, json=body)
         assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
         assert calls[-1] == (action, "fixture", *extra.values(), 9, "a" * 64, "owner-trial")
+
+
+def test_review_status_keeps_both_routes_without_private_explanations(monkeypatch):
+    from eva.bootstrap import dashboard_learning
+
+    rejected = {"state": "rejected", "phase": "will_decision_rejected", "reason": "PrivateMarker",
+                "blocker": None, "updated_at": "2026-12-23T12:00:00Z", "intent_id": None}
+    attention = {**rejected, "state": "attention", "blocker": "PrivateMarker", "notes": "PrivateMarker"}
+    page = {"cards": [], "latest_review": rejected, "review_lanes": {
+        "private": {"latest_review": rejected, "unresolved_review": None},
+        "household": {"latest_review": {**attention, "blocker": "background_budget"},
+                      "unresolved_review": attention},
+    }}
+
+    class Runtime:
+        def dashboard_initiatives(self):
+            return page
+
+    monkeypatch.setattr(dashboard_learning, "initiative_history", lambda runtime: page)
+    app = FastAPI()
+    install_dashboard_initiatives(app, access=DashboardAccess("t"*32), runtime=Runtime())
+    client = TestClient(app)
+    for suffix in ("", "/history"):
+        url = "/internal/v1/dashboard/initiatives" + suffix
+        assert client.get(url).status_code == 401
+        response = client.get(url, headers={"authorization": "Bearer " + "t"*32})
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert "PrivateMarker" not in response.text
+        result = response.json()
+        assert result["latest_review"] == {**rejected, "reason": None}
+        assert result["review_lanes"]["private"]["latest_review"] == result["latest_review"]
+        shared = result["review_lanes"]["household"]
+        assert shared["latest_review"]["blocker"] == "background_budget"
+        assert shared["unresolved_review"]["blocker"] == "unavailable"
+        assert rejected["reason"] == attention["blocker"] == "PrivateMarker"
+
+
+def test_guest_switch_blocks_private_views_before_read_and_before_response(monkeypatch, tmp_path):
+    from eva.bootstrap import dashboard_housemate, dashboard_learning
+
+    root = tmp_path / "runtime"
+    monkeypatch.setenv("EVA_DATA_DIR", str(root))
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(root / "work" / "model-providers"))
+    state = root / "wizard" / "appliance-state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text('{"guest_mode_active":true}', encoding="utf-8")
+    calls = []
+
+    enable_during_read = False
+
+    def read(*args):
+        calls.append(True)
+        if enable_during_read:
+            state.write_text('{"guest_mode_active":true}', encoding="utf-8")
+        return {"cards": ["PrivateMarker"], "content": "PrivateMarker", "filename": "private.md", "sha256": "a"*64}
+
+    class Runtime:
+        dashboard_initiatives = read
+        dashboard_initiative_artifact = read
+
+    monkeypatch.setattr(dashboard_learning, "initiative_history", read)
+    monkeypatch.setattr(dashboard_housemate, "housemate_state", read)
+    app = FastAPI()
+    install_dashboard_initiatives(app, access=DashboardAccess("t"*32), runtime=Runtime())
+    client = TestClient(app, headers={"authorization": "Bearer " + "t"*32})
+    urls = ["/internal/v1/dashboard/initiatives" + path for path in ("", "/history", "/state", "/fixture/artifact")]
+    for url in urls:
+        assert client.get(url).status_code == 403
+    assert not calls
+    state.write_text('{"guest_mode_active":false}', encoding="utf-8")
+    assert client.get(urls[0]).status_code == 200
+    calls.clear()
+    enable_during_read = True
+    for url in urls:
+        state.write_text('{"guest_mode_active":false}', encoding="utf-8")
+        response = client.get(url)
+        assert response.status_code == 403 and response.headers["cache-control"] == "no-store"
+        assert "PrivateMarker" not in response.text and "private.md" not in response.headers.get("content-disposition", "")
+    assert len(calls) == len(urls)
