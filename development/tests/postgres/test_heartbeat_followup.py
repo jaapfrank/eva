@@ -198,6 +198,60 @@ def erase(state, doc):
         document_id=doc.document_id, operation_sha256="ab"*32, erased_at=state.now)
 
 
+def test_private_check_distinguishes_missing_empty_failure_and_recovery(opening, monkeypatch):
+    state = opening
+
+    def check():
+        return private_followup.private_followup_check(state.store, now=state.now)
+
+    assert state.run() == "idle" and check() is None
+    state.tick()
+    assert check() == {"state": "queued", "at": None}
+    assert state.run() == "idle"
+    measured = {"state": "no_source", "at": NOW.isoformat()}
+    assert check() == measured
+    state.now += timedelta(minutes=1)
+    assert state.run() == "idle" and check() == measured
+    state.now += timedelta(minutes=4)
+    assert check() == measured
+    state.now += timedelta(minutes=6)
+    assert check() == {**measured, "state": "stale"}
+    assert private_followup.private_followup_check(followups(state.auth, state.old)) is None
+
+    def broken(now):
+        assert check() == {"state": "checking", "at": state.now.isoformat()}
+        raise RuntimeError("PrivateMarker")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state.store, "refresh_private_family", broken)
+        state.tick()
+        with pytest.raises(RuntimeError, match="PrivateMarker"):
+            state.run()
+    assert check() == {"state": "failed", "at": state.now.isoformat()}
+    assert state.run() == "idle" and check() == {"state": "failed", "at": state.now.isoformat()}
+    state.now += timedelta(minutes=1)
+    seed(state.case, "eligible", seconds=1200)
+    state.tick()
+    assert state.run() == "silence" and check() == {"state": "silence", "at": state.now.isoformat()}
+    state.model.evaluate_sensory_event.assert_called_once()
+
+
+@pytest.mark.parametrize("source", ["day", "family"])
+def test_failed_source_is_not_an_empty_check(opening, source):
+    from eva.bootstrap.family_life import FamilyMoments
+
+    if source == "day":
+        opening.runtime._owner_memory_sources.side_effect = RuntimeError("PrivateMarker")
+    else:
+        opening.store._family_reader = FamilyMoments(opening.old.principal_id, lambda: opening.runtime,
+            read=Mock(side_effect=RuntimeError("PrivateMarker")))
+    opening.tick()
+    assert opening.run() == "idle"
+    assert private_followup.private_followup_check(opening.store, now=NOW) == {
+        "state": "failed", "at": NOW.isoformat()}
+    opening.model.evaluate_sensory_event.assert_not_called()
+
+
 def test_old_hourly_observation_retires_without_recall_or_model(lane):
     assert lane.run() == "idle"
     lane.tick()
@@ -223,6 +277,8 @@ def test_due_attention_wakes_once_and_resumes_after_foreground(lane):
         return object()
     lane.memory.recall_for_presence.side_effect = interrupt
     assert lane.run() == "deferred"
+    assert private_followup.private_followup_check(lane.store, now=lane.now) == {
+        "state": "waiting", "at": lane.now.isoformat()}
     lane.model.evaluate_sensory_event.assert_not_called()
     lane.runtime._cold_path.foreground_active = False
     lane.memory.recall_for_presence.side_effect = None
@@ -259,6 +315,8 @@ def test_only_new_success_and_owner_feedback_beyond_interval(lane):
     assert event.payload["native_completion_source"]["result_sha256"] == outcome["result_sha256"]
     decision = lane.store._timeline.events("sensory:" + event.source_event_id)[-1].payload["data"]
     assert decision["initiative"]["status"] == "not_admitted"
+    assert private_followup.private_followup_check(lane.store, now=lane.now) == {
+        "state": "decision", "at": lane.now.isoformat()}
     lane.control.feedback(old_intent, "New owner feedback", now=lane.now)
     lane.now += timedelta(minutes=44)
     lane.tick()
@@ -292,6 +350,8 @@ def test_blocked_before_retained_sources_or_provider(lane, reason, monkeypatch):
         lane.auth.revoke()
     lane.tick()
     assert lane.run() == "idle"
+    assert private_followup.private_followup_check(lane.store, now=lane.now) == {
+        "state": "blocked", "at": lane.now.isoformat()}
     lane.runtime._initiative_source_outcomes.assert_not_called()
     lane.memory.recall_for_presence.assert_not_called()
     lane.model.evaluate_sensory_event.assert_not_called()
@@ -309,6 +369,9 @@ def test_stale_result_between_schedule_and_dispatch_spends_no_model_call(lane):
     lane.now += timedelta(minutes=5)
     lane.tick()
     assert lane.run() == "silence"
+    assert private_followup.private_followup_check(lane.store, now=lane.now) == {
+        "state": "cancelled", "at": lane.now.isoformat()}
+    assert lane.control.page(now=lane.now)["latest_review"]["state"] == "not_admitted"
     lane.model.evaluate_sensory_event.assert_not_called()
 
 
