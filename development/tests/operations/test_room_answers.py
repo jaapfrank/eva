@@ -151,8 +151,22 @@ def test_unverified_visitor_only_gets_current_room_measurements(monkeypatch):
     assert ask(turn.text) == "Daar is het nu 20,5 graden."
     assert ask("Hé Eva, wat is nu de temperatuur in de leeszaal?") == "Daar is het nu 20,5 graden."
     assert ask("Hoe hoog is de luchtvochtigheid in de leeszaal?") == "De luchtvochtigheid is daar nu 51 procent."
+    from eva.operations.public_computation import preview_public
+    for words in ("Gelukkig. Hé, en wat is de temperatuur in de leeszaal",
+                  "Oké, bedankt! En kun je me vertellen hoe warm het is in de leeszaal?"):
+        assert preview_public(words) == (None, True)
+        assert ask(words) == "Daar is het nu 20,5 graden."
+    row["attributes"]["current_temperature"] = 21.5
+    assert ask("Prima. En hoe warm is het in de leeszaal?") == "Daar is het nu 21,5 graden."
+    row["attributes"]["current_temperature"] = 20.5
     inventory.reset_mock()
-    for words in ("Wie is er in de leeszaal?", "Zet de verwarming in de leeszaal op twintig.",
+    combined = "Hoe warm is het in de leeszaal? Bel mij."
+    assert preview_public(combined) == (None, False)
+    assert ask(combined) is None
+    for words in ("Gelukkig niet. Hoe warm is het in de leeszaal?",
+                  "Vertel me waarom de temperatuur in de leeszaal zo traag is.",
+                  "Doe het raam dicht. Hé, en wat is de temperatuur in de leeszaal?",
+                  "Hoe warm is het in de leeszaal? En morgen?", "Wie is er in de leeszaal?", "Zet de verwarming in de leeszaal op twintig.",
                   "Hoe warm is het in de leeszaal en zet de lamp aan?", "Wat is de temperatuur van de oven?",
                   "Hoe warm wordt het in de leeszaal morgen?", "Waar staat de thermostaat in de leeszaal op?"):
         assert ask(words) is None

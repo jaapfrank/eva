@@ -14,6 +14,8 @@ REPEAT = "Het duurt te lang. Je hoeft alleen het weer te checken."
 
 
 @pytest.mark.parametrize(("question", "expected"), [
+    ("Gelukkig. Hé, en wat wordt het weer morgen?", FORECAST),
+    ("Bedankt! En hoe laat is het?", FactRequest("clock")),
     ("Oké, ja dat kan. Wat wordt het weer morgen?", FORECAST),
     ("Inderdaad, dus geef mij nu het weer van morgen voor onze woonplaats.", FORECAST),
     ("Het weerbericht van morgen bij ons thuis", FORECAST),

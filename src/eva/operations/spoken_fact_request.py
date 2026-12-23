@@ -17,6 +17,7 @@ class FactRequest:
 # a question: the skipped part could change the place, negate it or ask for work.
 _INTRO = re.compile(
     r"^(?:(?:hé|he|hey|hoi|hallo|oké|oke) (?:eva )?|eva |en |nou |zeg |"
+    r"(?:bedankt|dank je(?: wel)?|dankjewel|gelukkig|prima|mooi|top|ok|uhm?|ehm?) |"
     r"inderdaad |dus |ja dat (?:kan|klopt) |(?:geef|vertel) (?:me|mij|ons) (?:nu |even )?(?=(?:het weer|de weers))|"
     r"ik ben (?:(?:eigenlijk|nu|even) )?(?:jou|je|eva) aan het (?:verbeteren|testen) |"
     r"(?:mijn|de) vraag is (?:eigenlijk )?|ik (?:wil|wilde) (?:alleen maar |even )?weten |"
@@ -61,10 +62,45 @@ _OFFSETS = {"gisteren": -1, "vandaag": 0, "morgen": 1, "overmorgen": 2}
 _WHEN = re.compile(r"\b(?:(?:voor|op) )?(" + "|".join([*_DAYS, *_OFFSETS, "nu", "op dit moment", "dan"]) + r")\b")
 
 
+_INDOOR = re.compile(
+    r"(?:(?:hoe warm|hoe koud|hoe ?veel graden) (?:is het|het is)|"
+    r"(?:(?:wat|hoe hoog) is (?:nu )?)?(?:de )?(?:temperatuur|(?P<humidity>luchtvochtigheid))) "
+    r"(?:(?:nu|op dit moment|hier) )?(?:in|op) (?:de |het )?"
+    r"(?P<room>[^\W_]+(?:[ -][^\W_]+){0,3}?)(?: nu| op dit moment)?"
+)
+
+
+def _words(text: str) -> str:
+    return " ".join(re.sub(r"[.,?!:…]", " ", text.casefold().replace("’", "'")).split())
+
+
+def _question(words: str) -> str:
+    for _ in range(5):
+        clean = _TAIL.sub("", _INTRO.sub("", words))
+        if clean == words:
+            break
+        words = clean
+    return words
+
+
+def indoor_measurement(text: str) -> re.Match[str] | None:
+    """Recognize the complete request only. The preview has no access to devices."""
+    if not text or len(text) > 240 or "\n" in text:
+        return None
+    # A sentence after the requested room must not become part of its name.
+    if re.search(r"\b(?:in|op)\s+[^.,?!:…]+[.,?!:…]+\s*\w",
+                 _TAIL.sub("", text.casefold().rstrip(".,?!:… "))):
+        return None
+    match = _INDOOR.fullmatch(_question(_words(text)))
+    if match and not re.search(r"\b(?:en|niet|of|maar|morgen|gisteren)\b", match["room"]):
+        return match
+    return None
+
+
 def parse_fact(text: str, today: date, *, previous: FactRequest | None = None) -> FactRequest | None:
     if not text or len(text) > 400:
         return None
-    words = " ".join(re.sub(r"[.,?!:…]", " ", text.casefold().replace("’", "'")).split())
+    words = _words(text)
     prior_weather = previous if previous and previous.kind == "weather" else None
     if prior_weather and re.fullmatch(
         r"(?:het duurt (?:veel )?te lang )?je hoeft alleen (?:maar )?het weer "
@@ -73,11 +109,7 @@ def parse_fact(text: str, today: date, *, previous: FactRequest | None = None) -
         return prior_weather
 
     followup = words.startswith("en ")
-    for _ in range(5):
-        clean = _TAIL.sub("", _INTRO.sub("", words))
-        if clean == words:
-            break
-        words = clean
+    words = _question(words)
     if _CLOCK.fullmatch(words):
         return FactRequest("clock")
 

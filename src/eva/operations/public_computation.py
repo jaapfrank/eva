@@ -5,7 +5,7 @@ from datetime import datetime
 import os
 from zoneinfo import ZoneInfo
 
-from eva.operations.spoken_fact_request import parse_fact
+from eva.operations.spoken_fact_request import indoor_measurement, parse_fact
 from eva.operations.spoken_numbers import spoken_numbers
 
 
@@ -40,7 +40,7 @@ def preview_public(text: str, *, zone: str | None = None) -> tuple[str | None, b
         return None, False
     req = parse_fact(text, now.date())
     if not req:
-        return None, False
+        return None, indoor_measurement(text) is not None
     if req.kind == "clock":
         minutes = " " + _spoken(now.minute) if now.minute else ""
         return f"Het is {_spoken(now.hour)} uur{minutes}.", True

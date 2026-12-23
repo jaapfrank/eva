@@ -11,15 +11,7 @@ from eva.application.cancellation import WorkInterrupted, check_cancellation
 from eva.application.conversation import ConversationConflict, ConversationTurn
 from eva.application.initiative_execution import require_initiative_context
 from eva.operations.public_computation import compute_public
-from eva.operations.spoken_fact_request import _INTRO, _TAIL, parse_fact
-
-
-_INDOOR = re.compile(
-    r"(?:(?:hoe warm|hoe koud|hoe ?veel graden) (?:is het|het is)|"
-    r"(?:(?:wat|hoe hoog) is (?:nu )?)?(?:de )?(?:temperatuur|(?P<humidity>luchtvochtigheid))) "
-    r"(?:(?:nu|op dit moment|hier) )?(?:in|op) (?:de |het )?"
-    r"(?P<room>[^\W_]+(?:[ -][^\W_]+){0,3}?)(?: nu| op dit moment)?"
-)
+from eva.operations.spoken_fact_request import indoor_measurement, parse_fact
 
 
 def _ambient(provider: Any, question: re.Match[str]) -> str | None:
@@ -95,12 +87,7 @@ def room_answer(runtime: Any, turn: ConversationTurn, words: str) -> str | None:
             if previous and previous.kind == "weather" and wall_followup(raw, previous, now.date())[0] == words:
                 words = topic[:-1]
         req = parse_fact(words, now.date())
-        query = " ".join(words.casefold().replace(",", " ").rstrip("?.!").split())
-        for _ in range(2):
-            query = _TAIL.sub("", _INTRO.sub("", query))
-        indoor = _INDOOR.fullmatch(query)
-        if indoor and re.search(r"\b(?:en|niet|of|maar|morgen|gisteren)\b", indoor["room"]):
-            return None
+        indoor = indoor_measurement(words)
         if not indoor and (not req or req.kind != "weather"):
             return None
         # Same public forecast as public_fact_reply. Never expose a station
