@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 24 december · #184 Telegram hergebruikt de verbinding bij ophalen. 269 controles groen, langere meting loopt. Controleer hierna of een gedeeld scherm uitsluitend neutrale activiteit toont, ook bij hervatten en een nieuwe sessie.
+Volgende stap: 24 december · #184 gedeelde taakweergave en browsergeschiedenis in Chromium en WebKit gecontroleerd. De wandinstallatie blijft bij de schermuitvoerder. Controleer hierna #67 van aanleiding tot keuze en ontvangst met afzonderlijke routegegevens.
 
 ## Voortgang
 
