@@ -1057,9 +1057,22 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       && !$('eva-quick-input').value.trim();
   }
 
-  let passiveSnapshotPending = false, snapshotRequest = 0, lastApplied = 0;
+  let passiveSnapshotPending = false, snapshotRequest = 0, lastApplied = 0, workPageHidden = false;
+  function wallWorkStatus(ledger) {
+    // Older servers can still return owner rows or free text. Only local
+    // display activity belongs in the shared screen's in-memory snapshot.
+    const rows = Array.isArray(ledger?.items) ? ledger.items : [];
+    const items = [];
+    for (const row of rows.slice(0, 18)) {
+      if (row?.status !== 'running' || typeof row.task_id !== 'string' ||
+          !/^tsk_[0-9]{10,14}_[0-9a-f]{6}$/.test(row.task_id)) continue;
+      const elapsed = Number.isInteger(row.elapsed_s) ? Math.min(3600, Math.max(0, row.elapsed_s)) : 0;
+      items.push({task_id: row.task_id, elapsed_s: elapsed});
+    }
+    return {items};
+  }
   async function fetchSnapshot(silent = false, passive = false) {
-    if (passive && passiveSnapshotPending) return;
+    if (workPageHidden || (passive && passiveSnapshotPending)) return;
     if (passive) passiveSnapshotPending = true;
     try {
       const request = ++snapshotRequest;
@@ -1067,7 +1080,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       if (activeBoardQuery) query.set('bord', activeBoardQuery);
       if (from) query.set('from', from);
       const snapQs = query.toString() ? '?' + query : '';
-      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { credentials: 'same-origin', headers: {...(window.evaNativeMic?.wakeHeaders() || wakeNodes?.wakeHeaders?.()),...window.evaVoiceHeaders?.()} });
+      const res = await fetch('/internal/v1/appliance/wall-dashboard/snapshot' + snapQs, { cache: 'no-store', credentials: 'same-origin', headers: {...(window.evaNativeMic?.wakeHeaders() || wakeNodes?.wakeHeaders?.()),...window.evaVoiceHeaders?.()} });
+      if (workPageHidden || request < lastApplied) return;
       if (res.status === 401) {
         location.replace('/pair?kiosk=1');
         return;
@@ -1103,7 +1117,8 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       }
       window.evaWallPrivate = !!data.guest_mode; if (window.evaWallPrivate) window.evaCloseDocument?.();
       window.evaWallViews?.observe(activeBoardQuery || data.active_board || 'gezin', data.guest_mode, revision);
-      snapshot = data;
+      snapshot = {...data, live_tasks: wallWorkStatus(data.live_tasks),
+                  family_board: data.guest_mode === false ? data.family_board : {}};
       window.evaWallVoiceSettings?.(snapshot,wallLiveSession);
       renderAll();
       renderLiveWorkPanel(); if (typeof renderCalmProactiveCards === 'function') renderCalmProactiveCards();
@@ -2704,79 +2719,45 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     }
   });
 
-  let dismissedWorkTaskId = '';
   let liveWorkFastPollTimer = null;
+  function clearWallWork() {
+    $('eva-live-work').classList.remove('show');
+    for (const part of ['title','elapsed','activity','steps','outcome']) {
+      $('eva-work-' + part).textContent = '';
+    }
+    $('eva-work-outcome').hidden = true;
+    if (liveWorkFastPollTimer) clearInterval(liveWorkFastPollTimer);
+    liveWorkFastPollTimer = null;
+  }
   function renderLiveWorkPanel() {
-    const panel = $('eva-live-work');
-    if (!panel || !snapshot || !snapshot.live_tasks) return;
-    const items = Array.isArray(snapshot.live_tasks.items) ? snapshot.live_tasks.items : [];
-    const running = items.find((t) => t && t.status === 'running');
-    const nowMs = Date.now();
-    const recentDone = !running
-      ? items.find((t) => {
-          if (!t || t.status === 'running' || t.task_id === dismissedWorkTaskId) return false;
-          const updMs = Number(t.updated_epoch_ms || 0);
-          const isRealWork =
-            String(t.task_id || '').startsWith('work_') ||
-            String(t.channel || '').indexOf('Zelfstandig') !== -1 ||
-            String(t.channel || '').indexOf('automatisering') !== -1 ||
-            (Array.isArray(t.steps) && t.steps.length >= 2);
-          return isRealWork && updMs > 0 && (nowMs - updMs) <= 95000;
-        })
-      : null;
-
-    const active = running || recentDone;
-    if (!active) {
-      panel.classList.remove('show');
-      if (liveWorkFastPollTimer) { clearInterval(liveWorkFastPollTimer); liveWorkFastPollTimer = null; }
-      return;
-    }
-
-    panel.classList.add('show');
-    const pulse = $('eva-work-pulse');
-    pulse.classList.remove('done', 'failed');
-    if (active.status === 'completed') pulse.classList.add('done');
-    else if (active.status === 'failed') pulse.classList.add('failed');
-
-    const statusPrefix = active.status === 'running' ? '🛠️ Eva werkt live aan:' : (active.status === 'completed' ? '✅ Afgerond:' : '⚠️ Gestopt / hulp nodig:');
-    const cleanPrompt = String(active.prompt || 'Opdracht').slice(0, 120);
-    $('eva-work-title').textContent = `${statusPrefix} ${cleanPrompt}`;
-    $('eva-work-elapsed').textContent = active.elapsed_s ? `⏱️ ${active.elapsed_s}s` : '';
-    $('eva-work-activity').textContent = active.current_activity || (active.status === 'running' ? '🧠 Eva voert stappen uit…' : '');
-    $('eva-work-activity').hidden = !$('eva-work-activity').textContent;
-
-    const stepsBox = $('eva-work-steps');
-    const steps = Array.isArray(active.steps) ? active.steps.slice(-8) : [];
-    stepsBox.innerHTML = steps.map((st) => {
-      const icon = st.state === 'running' ? '⏳' : (st.ok === false || st.state === 'failed' ? '❌' : '✅');
-      const msTxt = st.elapsed_ms ? (st.elapsed_ms >= 1000 ? `${(st.elapsed_ms / 1000).toFixed(1)}s` : `${st.elapsed_ms}ms`) : '';
-      const det = st.detail ? ` — ${escapeHtml(String(st.detail).slice(0, 95))}` : '';
-      return `<div class="eva-live-step"><span>${icon} <strong>${escapeHtml(st.label || st.tool || 'Stap')}</strong>${det}</span><span class="step-meta">${escapeHtml(msTxt)}</span></div>`;
-    }).join('');
-    stepsBox.scrollTop = stepsBox.scrollHeight;
-
-    const outBox = $('eva-work-outcome');
-    if (active.status !== 'running' && active.outcome) {
-      outBox.textContent = String(active.outcome);
-      outBox.hidden = false;
-    } else {
-      outBox.hidden = true;
-    }
-
-    if (running && !liveWorkFastPollTimer) {
+    const active = snapshot?.live_tasks?.items[0];
+    if (!active) return clearWallWork();
+    $('eva-work-title').textContent = 'Opdracht';
+    $('eva-work-elapsed').textContent = active.elapsed_s ? ('⏱️ ' + active.elapsed_s + 's') : '';
+    $('eva-work-activity').textContent = 'Eva is bezig…';
+    $('eva-work-activity').hidden = false;
+    $('eva-live-work').classList.add('show');
+    if (!liveWorkFastPollTimer) {
       liveWorkFastPollTimer = setInterval(() => fetchSnapshot(true, true), 2000);
-    } else if (!running && liveWorkFastPollTimer) {
-      clearInterval(liveWorkFastPollTimer);
-      liveWorkFastPollTimer = null;
     }
   }
+  window.addEventListener('pagehide', () => {
+    workPageHidden = true;
+    lastApplied = ++snapshotRequest;
+    if (snapshot) {
+      snapshot.live_tasks = {items: []};
+      snapshot.family_board = {};
+    }
+    $('board-main').replaceChildren();
+    clearWallWork();
+  });
+  window.addEventListener('pageshow', event => {
+    workPageHidden = false;
+    if (event.persisted) fetchSnapshot(true);
+  });
 
   $('eva-reply-close').onclick = () => $('eva-reply-banner').classList.remove('show');
-  $('eva-work-close').onclick = () => {
-    const items = (snapshot && snapshot.live_tasks && snapshot.live_tasks.items) || [];
-    if (items[0] && items[0].task_id) dismissedWorkTaskId = items[0].task_id;
-    $('eva-live-work').classList.remove('show');
-  };
+  $('eva-work-close').onclick = clearWallWork;
   $('btn-screensaver').onclick = () => $('screensaver').classList.add('open');
   $('screensaver').onclick = touchActivity;
   $('btn-customize').onclick = openDrawer;
