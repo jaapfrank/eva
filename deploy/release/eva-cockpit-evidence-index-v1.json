@@ -403,10 +403,6 @@
           "sha256": "6e2a5c2a6832a71756932b078a5d2e2e51768808b2e517365c101e1af9e93241"
         },
         {
-          "path": "development/tests/operations/test_installer_secret_store.py",
-          "sha256": "1870dd18bad0d8257c4891246976b656acf751883523c13ee1f455f9f7557ded"
-        },
-        {
           "path": "src/eva/adapters/connectors/installer_agentmail_probe.py",
           "sha256": "0105ade8f8eb7260ef1443d5d945b24d03b567e867a705754e99ea413e2c49ea"
         },
@@ -571,6 +567,10 @@
         {
           "url": "https://github.com/jaapfrank/eva/blob/32fb12d75f3f78410d1c1e591bc12a93d618f472/eva2/tests/operations/test_installer_runtime_budget.py",
           "sha256": "590fc6a69a67d8629f0aa4db652ba4e93e3cf7237a12c7a47994fdb58f72369f"
+        },
+        {
+          "url": "https://github.com/jaapfrank/eva/blob/32fb12d75f3f78410d1c1e591bc12a93d618f472/eva2/tests/operations/test_installer_secret_store.py",
+          "sha256": "1870dd18bad0d8257c4891246976b656acf751883523c13ee1f455f9f7557ded"
         },
         {
           "url": "https://github.com/jaapfrank/eva/blob/32fb12d75f3f78410d1c1e591bc12a93d618f472/eva2/tests/postgres/test_operational_timeline.py",

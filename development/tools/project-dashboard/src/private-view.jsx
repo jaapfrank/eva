@@ -1,7 +1,7 @@
 import React from 'react';
 import { flushSync } from 'react-dom';
 
-export default function PrivateView({ children, work = false, title, label, blocked }) {
+export default function PrivateView({ children, work = false, title, label, blocked, onConceal }) {
   // A slow request or a pending confirmation must not pause privacy checks.
   const [access, setAccess] = React.useState('checking');
   const [attempt, retry] = React.useReducer(n => n + 1, 0);
@@ -14,7 +14,7 @@ export default function PrivateView({ children, work = false, title, label, bloc
     }
     function conceal() {
       cancel();
-      flushSync(() => setAccess('checking'));
+      flushSync(() => { onConceal?.(); setAccess('checking'); });
     }
     async function check() {
       if (away || document.hidden || controller) return;
@@ -33,7 +33,7 @@ export default function PrivateView({ children, work = false, title, label, bloc
         setAccess('private');
         timer = setTimeout(check, 3000);
       } catch {
-        if (controller === current) setAccess('denied');
+        if (controller === current) { onConceal?.(); setAccess('denied'); }
       } finally {
         clearTimeout(deadline);
         if (controller === current) controller = null;
@@ -52,7 +52,7 @@ export default function PrivateView({ children, work = false, title, label, bloc
       window.removeEventListener('pageshow', show);
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [attempt, work]);
+  }, [attempt, work, onConceal]);
   if (access === 'private') return children;
   return <section className={work ? 'owner-work' : 'owner-panel'} aria-label={label || title}>
     <h2>{title}</h2>

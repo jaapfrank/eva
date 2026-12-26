@@ -15,7 +15,7 @@ const fixtures = {
   'memory-sources': { contract: 'EvaOwnerMemorySources/v1', read_only: true, meaning: 'Synthetic sources', sources: [{ source_id: sid, occurred_at: at, excerpt: 'Synthetic private source', truncated: false, retention_state: 'retained', raw_state: 'available' }], next_cursor: null },
 };
 (async () => {
-  let origin = process.env.EVA_DASHBOARD_ORIGIN, server, changed = false, denied = false;
+  let origin = process.env.EVA_DASHBOARD_ORIGIN, server, changed = false, denied = false, guest = false;
   const mutations = [], searches = [], errors = [], external = [];
   if (!origin) {
     server = http.createServer(async (req, res) => {
@@ -34,6 +34,10 @@ const fixtures = {
       if (req.method === 'POST') {
         let body = ''; for await (const chunk of req) body += chunk;
         payload = JSON.parse(body);
+      }
+      if (resource === 'privacy') {
+        if (guest) res.writeHead(403);
+        res.end(JSON.stringify({ state: guest ? 'blocked' : 'private' })); return;
       }
       if (resource === 'memory-view' || resource === 'memory-view/search') {
         if (denied) { res.writeHead(503); res.end('{}'); return; }
@@ -99,13 +103,33 @@ const fixtures = {
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true);
     if (server) {
-      // A hidden tab clears private text before the next server request.
+      await cards.first().getByRole('button', { name: 'Bron bekijken en aanpassen' }).click();
+      await detail.locator('.memory-full-content').waitFor();
+      guest = true;
+      const retry = page.getByRole('button', { name: 'Toegang opnieuw controleren' });
+      await retry.waitFor({ timeout: 6000 });
+      assert.doesNotMatch(await page.content(), /Mila|Synthetic private source|memory-full-content/);
+      guest = false;
+      await retry.click();
+      await cards.first().waitFor();
+      assert.equal(await detail.count(), 0);
+      assert.equal(await page.locator('.memory-sources[open]').count(), 0);
+      await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+      assert.equal(await cards.count(), 0);
+      guest = true;
+      await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
+      await retry.waitFor({ timeout: 3000 });
+      assert.doesNotMatch(await page.content(), /Mila|Synthetic private source/);
+      guest = false;
+      await retry.click();
+      await cards.first().waitFor();
       await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, value: true }); document.dispatchEvent(new Event('visibilitychange')); });
       await page.waitForFunction(() => !document.querySelector('.memory-view-card'));
       denied = true;
       await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, value: false }); document.dispatchEvent(new Event('visibilitychange')); });
       await panel.getByRole('alert').waitFor(); assert.equal(await cards.count(), 0);
-      await page.getByText('Synthetic private source', { exact: true }).waitFor();
+      assert.equal(await page.locator('.memory-sources[open]').count(), 0);
+      assert.equal(mutations.length, 2);
     }
     await page.getByRole('navigation', { name: 'Eva beheer' }).getByRole('link', { name: 'Overzicht', exact: true }).click();
     await page.getByRole('heading', { name: 'Overzicht', exact: true }).waitFor();
