@@ -1747,17 +1747,20 @@ def test_phase3_phase4_unified_ha_skills_settings_and_pocket(tmp_path: Path) -> 
             "action": "create_or_update",
             "capability_id": "energie_rekenaar",
             "title": "Energie rekenaar",
-            "description": "Rekent stroomkosten per dag uit",
+            "description": "Rekent stroomkosten per dag uit voor een vermogen in watt",
             "python_code": (
                 "import statistics\n"
                 "def run_capability(ctx, params):\n"
                 "    avg_w = statistics.mean([float(params.get('watt', 100)), float(params.get('watt', 100))])\n"
                 "    return {'euro_per_dag': round(avg_w * 0.024 * 0.30, 2)}\n"
             ),
-            "params_json": '{"watt": 200}',
-        }
+            "params_json": json.dumps({"watt": 200, "_checks": [
+                {"watt": 100, "_expect": {"euro_per_dag": 0.72}},
+                {"watt": 300, "_expect": {"euro_per_dag": 2.16}},
+            ]}),
+        }, autonomous=True,
     )
-    assert cap_res["ok"] is True, cap_res
+    assert cap_res["ok"] is True and cap_res["verified"] is True, cap_res
     assert (hub.mp_dir / "skills-index.json").is_file()
     idx_data = json.loads((hub.mp_dir / "skills-index.json").read_text(encoding="utf-8"))
     assert any(c["capability_id"] == "energie_rekenaar" for c in idx_data["custom_capabilities"])
