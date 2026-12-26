@@ -1,0 +1,47 @@
+import json
+
+from tools.report_model_requests import summarize
+
+
+def row(group=1, index=1, phase=0, **changes):
+    return json.dumps(dict(dict(event="eva_model_transport", request_group=group, request_index=index,
+                                 phase_index=phase, model="test", input_tokens=100, output_tokens=5,
+                                 cached_input_tokens=20, duration_ms=10, content="CANARY"), **changes))
+
+
+def test_cache_weighted_only_by_covered_input_and_valid_values():
+    result = summarize([row(), row(2, cached_input_tokens=None, input_tokens=10000),
+                        row(3, input_tokens=300, cached_input_tokens=0), row(4, cached_input_tokens=True),
+                        row(5, cached_input_tokens=101), row(6, input_tokens=None, duration_ms=-1)])
+    total = result["all"]
+    assert total["requests"] == 6 and total["usage_known"] == 5 and total["duration_known"] == 5
+    assert total["input_tokens"] == 10600 and total["output_tokens"] == 25
+    assert total["cache_known"] == 2 and total["cache_hits"] == 1
+    assert total["cache_measured_input_tokens"] == 400 and total["cache_read_percent"] == 5
+    assert result["follow_up"]["cache_hits"] is result["follow_up"]["duration_ms_sum"] is None
+    assert "CANARY" not in json.dumps(result)
+
+
+def test_interleaving_retry_gap_threshold_and_duplicates():
+    result = summarize([row(), row(2), row(3), row(4), row(5), row(1, 2, input_tokens=200),
+                        row(1, 3, 1, input_tokens=1699, tools_changed=0), row(1, 3, 1),
+                        row(2, 2, 1, input_tokens=1600, tools_changed=1), row(3, 3, 1),
+                        row(4, 2, 1, model="other"), row(5, 2, 1, input_tokens=None), row(1, 4, 1)])
+    assert result["phase_one_pairs"] == 2 and result["growth_below_1500"] == 1
+    assert result["maximum_growth_tokens"] == 1500 and result["duplicate_or_out_of_order"] == 1
+    assert result["follow_up"]["catalog_compared"] == 2 and result["follow_up"]["catalog_changed"] == 1
+
+
+def test_legacy_and_invalid_records_never_invent_zero_measurements():
+    result = summarize(["noise", "{eva_model_transport", row(request_group=None), row(phase=True),
+                        row(input_tokens=0, cached_input_tokens=0)])
+    assert result["unscoped_records"] == 2
+    assert result["maximum_growth_tokens"] is result["all"]["cache_read_percent"] is None
+    assert result["all"]["cached_input_tokens"] == 0 and result["all"]["cache_known"] == 1
+
+
+def test_retry_cannot_replace_unknown_first_request_and_history_is_bounded():
+    result = summarize([row(), row(1, 2, 1, input_tokens=None), row(1, 3, 1)])
+    assert result["phase_one_pairs"] == 0
+    assert result["follow_up"]["usage_known"] == 1
+    assert summarize(row(i) for i in range(1027))["groups_evicted"] == 3
