@@ -1,6 +1,8 @@
 -- Run in BEGIN READ ONLY with SET LOCAL eva.audit_start = '2026-12-11 23:00Z'.
 -- Seven days of recorded evidence. A review is a separate origin, not one
 -- new decision per raw sensor reading. Never print ids, reasons or prompts.
+-- A channel receipt establishes at least one attempt. A reservation alone
+-- cannot tell whether the adapter reached the transport. Keep that unknown.
 WITH bounds AS (
     SELECT current_setting('eva.audit_start')::timestamptz AS since
 ), events AS (
@@ -38,8 +40,12 @@ WITH bounds AS (
                      AND jsonb_typeof(u->'input_tokens') = 'number'
                      AND u->>'input_tokens' ~ '^[0-9]{1,18}$'
                 THEN (u->>'input_tokens')::bigint END AS tokens,
+           CASE WHEN u->>'measurement' IN ('measured','partial')
+                     AND jsonb_typeof(u->'output_tokens') = 'number'
+                     AND u->>'output_tokens' ~ '^[0-9]{1,18}$'
+                THEN (u->>'output_tokens')::bigint END AS output_tokens,
            previous = 'WILL_MODEL_STARTED' AND prior_sequence = sequence - 1 AS after_model,
-           count(*) FILTER (WHERE kind = 'PROACTIVE_EXPRESSION_DELIVERED') OVER (
+           count(*) FILTER (WHERE kind IN ('PROACTIVE_EXPRESSION_DELIVERED','PROACTIVE_EXPRESSION_OFFERED')) OVER (
                PARTITION BY tenant_id, installation_id,
                    COALESCE(d->>'provider_message_id', thread_id)
            ) AS receipt_copies
@@ -70,19 +76,28 @@ WITH bounds AS (
            count(*) FILTER (WHERE kind = 'PROACTIVE_EXPRESSION_CLAIMED') AS reservations,
            max(sequence) FILTER (WHERE kind = 'PROACTIVE_EXPRESSION_DELIVERED'
                AND d->>'channel' = 'telegram' AND receipt_copies = 1
-               AND d->>'provider_message_id' ~ '^telegram:-?[1-9][0-9]*:[1-9][0-9]*$') AS delivered,
+               AND d->>'provider_message_id' ~ '^telegram:[1-9][0-9]{0,15}:[1-9][0-9]*$') AS delivered,
            max(sequence) FILTER (WHERE kind = 'PROACTIVE_EXPRESSION_OFFERED'
-               AND d->>'channel' = 'home_assistant' AND d->>'disposition' = 'offered'
+               AND d->>'channel' = 'home_assistant' AND d->>'disposition' = 'offered' AND receipt_copies = 1
                AND d->>'provider_message_id' ~ '^ha-offered:[0-9a-f]{64}$'
                AND d->'household_binding' = original_binding AND prepared_binding = original_binding
                AND original_binding->>'policy_sha256' ~ '^[0-9a-f]{64}$'
                AND original_binding->>'device_id' ~ '^[0-9a-f]{32}$') AS offered,
+           max(sequence) FILTER (WHERE linked AND kind = 'PROACTIVE_EXPRESSION_EXPIRED'
+               AND d->'provider_dispatched' = 'false'::jsonb AND NOT d ? 'provider_message_id') AS expired,
+           max(sequence) FILTER (WHERE linked AND kind = 'PROACTIVE_EXPRESSION_INTERRUPTED'
+               AND d->>'channel' = 'home_assistant' AND d->>'disposition' = 'interrupted'
+               AND d->'provider_message_id' = 'null'::jsonb
+               AND d->'household_binding' = original_binding AND prepared_binding = original_binding
+               AND original_binding->>'policy_sha256' ~ '^[0-9a-f]{64}$'
+               AND original_binding->>'device_id' ~ '^[0-9a-f]{32}$') AS interrupted,
            max(sequence) AS last_step,
            bool_or(kind IN ('SENSORY_EVENT_HOUSEHOLD_GROUPED','SENSORY_EVENT_HOUSEHOLD_ROUTED')) AS grouped,
            bool_or(kind = 'WILL_REVIEW_ABANDONED') AS abandoned,
+           sum(output_tokens) FILTER (WHERE metered) AS known_output,
            sum(tokens) FILTER (WHERE metered) AS known_input,
            count(*) FILTER (WHERE metered AND (kind = 'WILL_USAGE_UNCERTAIN'
-               OR u->>'measurement' IS DISTINCT FROM 'measured' OR tokens IS NULL)) AS gaps
+               OR u->>'measurement' IS DISTINCT FROM 'measured' OR tokens IS NULL OR output_tokens IS NULL)) AS gaps
     FROM classified
     GROUP BY tenant_id, installation_id, thread_id, operation_id
 ), outcomes AS (
@@ -99,9 +114,12 @@ WITH bounds AS (
         WHEN rejected THEN 'rejected'
         WHEN silence AND reservations = 0 THEN 'model_silence'
         WHEN prepared + 1 = claimed AND reservations = 1 AND claimed + 1 = last_step
-             AND route <> 'household-initiative' AND delivered = last_step THEN 'telegram_receipt'
+             AND route = 'initiative-review' AND delivered = last_step THEN 'telegram_receipt'
         WHEN prepared + 1 = claimed AND reservations = 1 AND claimed + 1 = last_step
              AND route = 'household-initiative' AND offered = last_step THEN 'speaker_offer'
+        WHEN prepared + 1 = claimed AND reservations = 1 AND claimed + 1 = last_step
+             AND ((route = 'initiative-review' AND expired = last_step)
+                 OR (route = 'household-initiative' AND interrupted = last_step)) THEN 'send_prevented'
         WHEN prepared IS NOT NULL THEN 'no_confirmed_delivery'
         ELSE 'unresolved' END AS outcome
     FROM paths
@@ -112,5 +130,9 @@ SELECT COALESCE(route, 'unlinked') AS route, outcome, count(*) AS paths,
        sum(origins) AS observations, sum(starts) AS model_reservations,
        sum(not_dispatched) AS local_reservations,
        sum(reservations) AS send_reservations, sum(known_input) AS known_input,
-       sum(gaps + greatest(starts - not_dispatched - results, 0)) AS unknown_usage
+       sum(gaps + greatest(starts - not_dispatched - results, 0)) AS unknown_usage,
+       sum(known_output) AS known_output,
+       count(*) FILTER (WHERE outcome IN ('telegram_receipt','speaker_offer')) AS proven_attempts,
+       sum(CASE WHEN outcome IN ('telegram_receipt','speaker_offer','send_prevented')
+                THEN 0 ELSE reservations END) AS unproven_attempts
 FROM outcomes GROUP BY 1, 2 ORDER BY 1, 2;

@@ -1478,6 +1478,7 @@ class PostgresSensoryEventStore:
             phase="expression_expired", status="completed",
             event_type="PROACTIVE_EXPRESSION_EXPIRED", occurred_at=now,
             data={"reason": "private contact guard rejected before transport",
+                "source_event_id": claim.source_event_id,
                 "provider_dispatched": False,
                 "failure_type": type(error).__name__})
 
@@ -2763,7 +2764,8 @@ class PostgresSensoryEventStore:
     def fail_expression(
         self, claim: ProactiveExpressionClaim, error: Exception, *, now: datetime
     ) -> None:
-        error_text = f"{type(error).__name__}: {error}"
+        # A transport exception may include the bot URL, recipient or message.
+        error_text = "proactive expression acceptance is ambiguous"
         self._timeline.transition(
             thread_id=claim.thread_id,
             expected_revision=claim.revision,
@@ -2773,7 +2775,7 @@ class PostgresSensoryEventStore:
             status="needs_help",
             event_type="PROACTIVE_EXPRESSION_AMBIGUOUS",
             occurred_at=now,
-            data={"reason": error_text},
+            data={"reason": error_text, "source_event_id": claim.source_event_id},
             retry_count=3,
             last_error_fingerprint=hashlib.sha256(error_text.encode()).hexdigest(),
         )

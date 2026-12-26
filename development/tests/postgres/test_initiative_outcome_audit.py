@@ -12,10 +12,10 @@ BINDING: dict[str, JsonValue] = {"device_id": "b" * 32, "policy_sha256": "c" * 6
 QUERY = (Path(__file__).resolve().parents[2] / "tools/initiative_outcomes.sql").read_text()
 START = ("WILL_MODEL_STARTED", {})
 SILENCE = ("WILL_DECIDED", {"disposition": "silence", "provider": "model",
-                            "usage": {"measurement": "measured", "input_tokens": 9}})
+                            "usage": {"measurement": "measured", "input_tokens": 9, "output_tokens": 3}})
 LOCAL = ("WILL_DECIDED", {"disposition": "silence", "provider": "eva:bounded-prefilter"})
 PREPARE = ("PROACTIVE_EXPRESSION_PREPARED", {"disposition": "respond",
-            "usage": {"measurement": "measured", "input_tokens": 11}})
+            "usage": {"measurement": "measured", "input_tokens": 11, "output_tokens": 5}})
 CLAIM = ("PROACTIVE_EXPRESSION_CLAIMED", {})
 ACK = ("PROACTIVE_EXPRESSION_DELIVERED", {"channel": "telegram", "provider_message_id": "telegram:11:12"})
 
@@ -29,13 +29,13 @@ def audit(engine, day):
         return result
 
 
-def record(engine, day, *events, source="initiative-review", key=None, scope=None):
+def record(engine, day, *events, source="initiative-review", key=None, scope=None, original_binding=BINDING):
     timeline = PostgresOperationalTimeline(engine, scope or TimelineScope(uuid4(), uuid4()))
     key = key or uuid4().hex
     thread = "sensory:" + key
     timeline.create_thread(thread_id=thread, operation_id=key, checkpoint_id=key + ":1",
         occurred_at=day, phase="sensory_observed", event_type="SENSORY_EVENT_OBSERVED",
-        data={"source": source, "source_event_id": key, "payload": {"household_binding": BINDING, "label": "private-fixture"}})
+        data={"source": source, "source_event_id": key, "payload": {"household_binding": original_binding, "label": "private-fixture"}})
     for seq, (kind, data) in enumerate(events, 2):
         timeline.transition(thread_id=thread, operation_id=key, checkpoint_id=f"{key}:{seq}",
             occurred_at=day + timedelta(seconds=seq-1), expected_revision=seq-1,
@@ -126,3 +126,47 @@ def test_reused_receipt_within_an_installation_is_not_proof_of_two_deliveries(da
     rows = audit(database, day)
     assert rows["initiative-review", "no_confirmed_delivery"].paths == 2
     assert ("initiative-review", "telegram_receipt") not in rows
+
+
+def test_attempts_need_evidence_and_unmeasured_output_stays_unknown(database):
+    day = NOW + timedelta(days=50)
+    record(database, day, START, PREPARE, CLAIM, ACK)
+    record(database, day, START, PREPARE, CLAIM, ("PROACTIVE_EXPRESSION_AMBIGUOUS", {}))
+    for flag in (False, "false"):
+        record(database, day, START, PREPARE, CLAIM, ("PROACTIVE_EXPRESSION_EXPIRED", {"provider_dispatched": flag}))
+    record(database, day, START, ("WILL_DECIDED", {"disposition": "silence",
+        "usage": {"measurement": "measured", "input_tokens": 4}}))
+    rows = audit(database, day)
+    sent = rows["initiative-review", "telegram_receipt"]
+    assert sent.proven_attempts == 1 and sent.known_output == 5 and not sent.unproven_attempts
+    stopped = rows["initiative-review", "send_prevented"]
+    assert stopped.send_reservations == 1 and not stopped.proven_attempts and not stopped.unproven_attempts
+    unknown = rows["initiative-review", "no_confirmed_delivery"]
+    assert unknown.unproven_attempts == 2 and not unknown.proven_attempts
+    incomplete = rows["initiative-review", "model_silence"]
+    assert incomplete.known_input == 4 and incomplete.known_output is None and incomplete.unknown_usage == 1
+
+
+def test_private_receipts_and_household_interruptions_cannot_cross_routes(database):
+    day = NOW + timedelta(days=60)
+    for source, receipt in (("initiative-review", "telegram:-100:12"),
+                            ("initiative-review", "telegram:12345678901234567:12"),
+                            ("other", "telegram:11:12")):
+        record(database, day, START, PREPARE, CLAIM, (ACK[0], {**ACK[1], "provider_message_id": receipt}),
+               source=source)
+    for source, binding, proof in (("household-initiative", BINDING, None),
+                                    ("household-initiative", {}, None),
+                                    ("household-initiative", BINDING, "ha-offered:" + "a"*64),
+                                    ("initiative-review", BINDING, None)):
+        record(database, day, START, (PREPARE[0], {**PREPARE[1], "household_binding": binding}), CLAIM,
+            ("PROACTIVE_EXPRESSION_INTERRUPTED", {"channel": "home_assistant", "disposition": "interrupted",
+                "household_binding": binding, "provider_message_id": proof}), source=source,
+            original_binding=binding)
+    record(database, day, START, PREPARE, CLAIM, ("PROACTIVE_EXPRESSION_EXPIRED",
+        {"provider_dispatched": False}), source="household-initiative")
+    rows = audit(database, day)
+    assert rows["household-initiative", "send_prevented"].paths == 1
+    assert rows["household-initiative", "no_confirmed_delivery"].unproven_attempts == 3
+    assert rows["initiative-review", "no_confirmed_delivery"].unproven_attempts == 3
+    assert rows["other", "no_confirmed_delivery"].unproven_attempts == 1
+    assert sum(row.proven_attempts for row in rows.values()) == 0
