@@ -81,3 +81,63 @@ def test_typographic_quotes_are_equivalent_but_changed_words_are_not(echo):
             asyncio.run(check())
     else:
         asyncio.run(check())
+
+
+@pytest.mark.parametrize("fragments, final, ok", [
+    (["De accu is ", "64", " %", " vol."], "De accu is 64 % vol.", True),
+    (["De accu is 64", "\u202f% vol."], "De accu is 64% vol.", True),
+    (["De accu is 64% vol."], "De accu is 46% vol.", False),
+    (["De accu is 64 %", " leeg."], "De accu is 64% vol.", False),
+    (["De accu is 64 %"], "De accu is 64% vol.", False),
+    (["De accu is 64 vol."], "De accu is 64% vol.", False),
+])
+def test_percent_spacing_during_playback_still_requires_both_transcripts(fragments, final, ok):
+    async def playback():
+        messages = asyncio.Queue()
+        started = asyncio.Event()
+        turn = {"id": "test", "role": "assistant"}
+        for event in ({"type": "turn.created", "turn": turn},
+                      *({"type": "output_transcript.added", "delta": part} for part in fragments),
+                      {"type": "turn.done", "turn": {**turn, "transcript": final}}):
+            messages.put_nowait(json.dumps(event))
+        await verified(SimpleNamespace(send=lambda _: None), messages, "De accu is 64% vol.", started)
+        assert started.is_set()
+
+    if ok:
+        asyncio.run(playback())
+    else:
+        with pytest.raises(ValueError, match="mismatch"):
+            asyncio.run(playback())
+
+
+def test_error_packet_never_releases_later_audio_or_private_text(capsys):
+    import os
+    from contextlib import closing
+
+    output = ds._Output()
+    read, write = os.pipe()
+    with closing(os.fdopen(read, "rb")) as source:
+        with os.fdopen(write, "wb") as target:
+            target.write(b"YQ==\n!prefix\nYg==\ndone\n")
+        with pytest.raises(ValueError):
+            output._read(SimpleNamespace(stdout=source), lambda: None)
+    assert output.packets.get_nowait() == "YQ==" and output.packets.empty()
+    log = capsys.readouterr().out
+    assert "reason=prefix" in log and "YQ==" not in log and "Yg==" not in log
+
+
+def test_mismatch_notifies_parent_before_peer_teardown(monkeypatch, capsys):
+    from eva.voice_service import display_reader as reader
+
+    async def close():
+        assert capsys.readouterr().out == "!final\n"
+
+    async def render(_):
+        raise reader.TranscriptMismatch(partial=False)
+
+    rtc = SimpleNamespace(RTCPeerConnection=lambda _: SimpleNamespace(close=close),
+                          RTCConfiguration=lambda **_: None)
+    monkeypatch.setattr(reader, "render", render)
+    monkeypatch.setattr(reader, "import_module", lambda _: rtc)
+    with pytest.raises(reader.TranscriptMismatch):
+        asyncio.run(reader.main())

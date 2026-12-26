@@ -6,6 +6,7 @@ import base64
 import contextlib
 import io
 import json
+import re
 import sys
 import unicodedata
 import wave
@@ -20,7 +21,16 @@ _QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
 
 
 def normalized(text):
-    return " ".join(unicodedata.normalize("NFC", text).translate(_QUOTES).split()).lower().rstrip(".!?…")
+    value = " ".join(unicodedata.normalize("NFC", text).translate(_QUOTES).split()).lower().rstrip(".!?…")
+
+    # An echo can space the percent sign independently of the digits.
+    return re.sub(r"(?<=[0-9]) %(?=$|[ .,!?;:])", "%", value)
+
+
+class TranscriptMismatch(ValueError):
+    def __init__(self, *, partial: bool):
+        super().__init__("mismatch")
+        self.partial = partial
 
 
 async def receive(track, frames, ended):
@@ -170,7 +180,7 @@ async def verified(channel, messages, text, matched=None):
             current = normalized("".join(fragments))
             if matched is not None and current:
                 if not normalized(text).startswith(current):
-                    raise ValueError("mismatch")
+                    raise TranscriptMismatch(partial=True)
                 matched.set()
         elif kind == "turn.created" and requested and not turn and event["turn"]["role"] == "assistant":
             turn = event["turn"]["id"]
@@ -178,7 +188,7 @@ async def verified(channel, messages, text, matched=None):
             expected = normalized(text)
             if expected and normalized("".join(fragments)) == expected == normalized(event["turn"]["transcript"]):
                 return
-            raise ValueError("mismatch")
+            raise TranscriptMismatch(partial=False)
         elif kind not in {"session.usage.updated", "session.context.appended", "turn.delta"}:
             raise ValueError("unexpected event")
 
@@ -226,6 +236,9 @@ async def main():
     peer = rtc.RTCPeerConnection(rtc.RTCConfiguration(iceServers=[]))
     try:
         print(await asyncio.wait_for(render(peer), 90), flush=True)
+    except TranscriptMismatch as error:
+        print("!prefix" if error.partial else "!final", flush=True)
+        raise
     finally:
         await peer.close()
 
