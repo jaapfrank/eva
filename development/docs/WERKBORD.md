@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #16 · Bevestigde Telegrambezorging gemeten. 50 databaseproeven en 177 controles. Wacht voor installatie op lopende opdracht. Controleer eerst de vastgelopen wachtrij onder #342.
+Volgende stap: 26 december · #342 · Eén eerder onopgepakte opdracht afgerond. Wachten op de beheerde lijst en het geladen profiel controleren. Ook #475 en #476 actief. 69 opstartproeven groen. Echte ontvangst blijft open.
 
 ## Voortgang
 

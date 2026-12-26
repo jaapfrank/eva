@@ -569,12 +569,10 @@ async def serve_openai_delegated_work(
 ) -> Literal["stopped", "completed"]:
     """Run bounded worker lanes; each task opens its own provider session."""
 
-    digital_settings = None
-    if settings.digital_enabled:
-        from eva.bootstrap.runtime_settings import RuntimeSettings
-        digital_settings = RuntimeSettings.from_environment()
-        if not digital_settings.delegated_digital_enabled:
-            raise ValueError("digital worker and runtime settings differ")
+    from eva.bootstrap.digital_worker_settings import digital_worker_settings
+    digital_settings = await digital_worker_settings() if settings.digital_enabled else None
+    if digital_settings is not None and not digital_settings.delegated_digital_enabled:
+        raise ValueError("digital worker and runtime settings differ")
     if settings.research_enabled:
         from eva.bootstrap.delegated_research import serve_research_enabled_work
         research, profile = _research_composition(settings)
