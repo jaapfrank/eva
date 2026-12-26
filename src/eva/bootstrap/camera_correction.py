@@ -30,6 +30,10 @@ _UNCERTAIN = {"nee", "niet", "niemand", "iemand", "geen", "de", "een", "die", "d
               "wel", "onbekend", "onbekende", "geenidee", "wie", "welke", "alleen", "geennaam"}
 
 
+class _PhotoUnavailable(PermissionError):
+    """The owner or the original image is no longer verifiable."""
+
+
 def _visitor(text):
     if len(text) > 160:
         return None
@@ -53,12 +57,13 @@ def _visitor(text):
     return label, bool(request)
 
 
-def _label_photo(ring, stored, name):
+def _label_photo(ring, stored, name, require_current):
     """Update only a surviving frame and retain its original expiry."""
     with ring._locked():
         rows = ring._load_entries_unlocked(now=datetime.now(UTC))
         for row in rows:
             if row["image_sha256"] == stored[0]["image_sha256"]:
+                require_current()
                 label = f"Naam op deze foto gecorrigeerd door het gezinshoofd. {name}."
                 if row.get("scene_description") != label:
                     row["scene_description"] = label
@@ -156,6 +161,27 @@ def correction(runtime, turn, *, offer=None, confirmation=None):
         stored = ring.get_snapshot(ident, now=now)
         if not stored or stored[0]["snapshot_id"] != ident:
             return _EXPIRED
+
+        def validate_new_member(current):
+            # Also called under the household lock. Read the supplied state,
+            # never re-enter HouseholdHeadSettings.status() or the photo lock.
+            if (str(runtime._dashboard_owner_principal_id) != principal
+                    or resident_id(current, chat) != mid or not any(
+                    row.get("member_id") == mid and row.get("principal_id") == principal
+                    and str(row.get("principal_binding_id")) == binding and row.get("role") == "gezinshoofd"
+                    and row.get("status") == "active" and str(row.get("telegram_user_id")) == chat
+                    for row in current["members"])
+                    or lookup_camera_photo(quote.source_ref, member_id=mid, marker=quote.text,
+                        photo_root=ring.directory, occurred_at=quote.occurred_at) != ident
+                    or guest_present()):
+                raise _PhotoUnavailable
+
+        def require_current():
+            at = datetime.now(UTC)
+            if guest_present() or _member(runtime, turn.principal_id, at, turn) != member:
+                raise _PhotoUnavailable
+            validate_new_member(HouseholdHeadSettings(root).status(now=at))
+
         if visitor:
             from eva.operations.face_profile_binding import FaceDirectory
             label, remember = visitor
@@ -184,38 +210,48 @@ def correction(runtime, turn, *, offer=None, confirmation=None):
         store = LocalFaceEnrollmentStore(root)
         if visitor and target is None:
             label, remember = visitor
-            if not _label_photo(ring, stored, label):
-                return _EXPIRED
             if not remember:
+                if not _label_photo(ring, stored, label, require_current):
+                    return _EXPIRED
                 if offer is not None:
                     offer(quote, label, (mid, binding))
                 return f"Ik heb {label} bij de foto gezet. Zal ik dit gezicht ook onthouden?"
             try:
-                result = store.enroll_new_visitor(stored[1], display_name=label)
-            except VisitorConflict:
-                return (f"Ik heb {label} alleen bij deze foto gezet. "
-                        "Dit gezicht lijkt te veel op iemand die ik al ken.")
-            except ValueError:
-                return (f"Ik heb {label} alleen bij deze foto gezet. "
-                        "Om het gezicht te onthouden heb ik een scherpe foto van één persoon nodig.")
+                result = store.enroll_new_visitor(stored[1], display_name=label, revalidate=require_current,
+                                                  validate_new_member=validate_new_member)
+            except (VisitorConflict, ValueError) as error:
+                if not _label_photo(ring, stored, label, require_current):
+                    return _EXPIRED
+                reason = ("Dit gezicht lijkt te veel op iemand die ik al ken." if isinstance(error, VisitorConflict)
+                          else "Om het gezicht te onthouden heb ik een scherpe foto van één persoon nodig.")
+                return f"Ik heb {label} alleen bij deze foto gezet. " + reason
+            if not _label_photo(ring, stored, label, require_current):
+                return "Ik kan de foto niet meer controleren. Controleer het profiel bij Instellingen."
             if result.get("ok") and result.get("display_name") == label and result.get("role") == "bekende":
                 return f"Ik heb {label} onthouden. Ik herken dit gezicht nu op de foto."
             return "De naam staat bij de foto. Ik weet nog niet of ik het gezicht nu herken."
         if target is None:
             return _CLARIFY
         try:
-            result = store.enroll_correction(stored[1], person_or_member_id=target["member_id"])
+            result = store.enroll_correction(stored[1], person_or_member_id=target["member_id"],
+                                             revalidate=require_current)
         except ValueError:
             return ("Ik kan op deze foto niet goed zien wie je bedoelt. Ik heb niets aangepast. "
                     "Heb je een scherpe foto van alleen die persoon?")
         if result.get("ok") and result["member_id"] == target["member_id"]:
             try:
-                _label_photo(ring, stored, result["display_name"])
+                if not _label_photo(ring, stored, result["display_name"], require_current):
+                    return "Ik kan de foto niet meer controleren. Controleer het profiel bij Instellingen."
+            except _PhotoUnavailable:
+                raise
             except (OSError, KeyError, ValueError):
+                require_current()
                 return f"Ik herken {result['display_name']} nu op deze foto. Er kan nog een oude naam bij staan."
             if result["member_id"] == mid:
                 return f"Dank je, {result['display_name']}! Ik herken je nu op deze foto."
             return f"Dank je! Ik herken {result['display_name']} nu op deze foto."
+    except _PhotoUnavailable:
+        return "Ik kan de oorspronkelijke foto of je toestemming niet meer controleren."
     except (OSError, sqlite3.Error, ValueError, LookupError, TypeError, RuntimeError, AttributeError):
         if not quote:
             return None

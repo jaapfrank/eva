@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import struct
 import threading
@@ -105,7 +107,8 @@ class LocalFaceEnrollmentStore:
         )
         return FaceDirectory(updated).require(clean)
 
-    def enroll_correction(self, image_bytes: bytes, *, person_or_member_id: str) -> dict[str, Any]:
+    def enroll_correction(self, image_bytes: bytes, *, person_or_member_id: str,
+                          revalidate: Callable[[], None] | None = None) -> dict[str, Any]:
         """Only for an owner-confirmed reply to this exact photo, never a recognition hint."""
         member = FaceDirectory(self.household_settings.status()).require(person_or_member_id)
         if not isinstance(image_bytes, bytes) or not image_bytes:
@@ -114,9 +117,13 @@ class LocalFaceEnrollmentStore:
         if engine is None:
             raise RuntimeError("De lokale gezichtsmodellen zijn niet beschikbaar.")
         face, quality = single_correction_face(engine.extract_faces(image_bytes, det_thresh=0.50, max_faces=8))
-        return self._store_sample(member, face["embedding"], quality, correction=face)
+        if revalidate is not None:
+            revalidate()
+        return self._store_sample(member, face["embedding"], quality, correction=face, revalidate=revalidate)
 
-    def enroll_new_visitor(self, image_bytes: bytes, *, display_name: str) -> dict[str, Any]:
+    def enroll_new_visitor(self, image_bytes: bytes, *, display_name: str,
+                          revalidate: Callable[[], None] | None = None,
+                          validate_new_member: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
         """Only after explicit owner confirmation for a single verified Telegram photo."""
         if not image_bytes or FaceDirectory(self.household_settings.status()).lookup(display_name):
             raise ValueError("Kies een nieuw, eenduidig bezoekersprofiel.")
@@ -124,10 +131,12 @@ class LocalFaceEnrollmentStore:
         if engine is None:
             raise RuntimeError("De lokale gezichtsmodellen zijn niet beschikbaar.")
         face, quality = single_correction_face(engine.extract_faces(image_bytes, det_thresh=0.50, max_faces=8))
+        if revalidate is not None:
+            revalidate()
         # Test recognition before creating a person. An ambiguous existing
         # match can be reported as unknown, so evaluate the proposed margin too.
         status = self.household_settings.status()
-        pending = {"member_id": "pending-visitor", "role": "bekende",
+        pending = {"member_id": "pending-visitor-" + secrets.token_hex(16), "role": "bekende",
                    "display_name": display_name, "status": "active"}
         directory = FaceDirectory(status)
         profiles = self._profiles(directory)
@@ -137,11 +146,9 @@ class LocalFaceEnrollmentStore:
         if (confirmed([directory.observation(face, profiles)]) or not check
                 or check.get("member_id") != pending["member_id"]):
             raise VisitorConflict("Dit gezicht is niet uniek.")
-        member = self.resolve_or_create_person(display_name)
-        if (member.get("role") != "bekende" or member.get("display_name") != display_name
-                or member.get("telegram_user_id") is not None):
-            raise PermissionError("De gekozen naam is al gekoppeld.")
-        return self._store_sample(member, face["embedding"], quality, correction=face, allow_reassignment=False)
+        return self._store_sample(pending, face["embedding"], quality, correction=face,
+                                  allow_reassignment=False, revalidate=revalidate, new_visitor=True,
+                                  validate_new_member=validate_new_member)
 
     def enroll_embedding(
         self,
@@ -157,6 +164,8 @@ class LocalFaceEnrollmentStore:
     def _store_sample(
         self, member: dict[str, Any], embedding: list[float] | tuple[float, ...], quality: float,
         *, correction: dict[str, Any] | None = None, allow_reassignment: bool = True,
+        revalidate: Callable[[], None] | None = None, new_visitor: bool = False,
+        validate_new_member: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         profile = EnrolledFaceProfile(str(member["display_name"]), tuple(embedding), float(quality))
         blob = struct.pack("<512f", *profile.vector)
@@ -167,7 +176,14 @@ class LocalFaceEnrollmentStore:
             with closing(sqlite3.connect(self.db_path, timeout=5.0)) as conn, conn:
                 # Serialize across stores and workers before testing for the exact float32 copy.
                 conn.execute("BEGIN IMMEDIATE")
-                directory = FaceDirectory(self.household_settings.status())
+                status = self.household_settings.status()
+                if new_visitor:
+                    if correction is None or allow_reassignment or FaceDirectory(status).lookup(member["display_name"]):
+                        raise VisitorConflict("De naam is inmiddels in gebruik.")
+                    # Prove the tentative sample under the SQLite write lock before
+                    # creating a person. A rejected sample never creates an empty profile.
+                    status = {"members": [*status["members"], member]}
+                directory = FaceDirectory(status)
                 current = directory.lookup(member_id, id_only=True)
                 if (not current or not eligible(current) or any(
                         current.get(k) != member.get(k) for k in (
@@ -205,6 +221,21 @@ class LocalFaceEnrollmentStore:
                     proof = confirmed([directory.observation(correction, directory.profiles(conn))])
                     if not proof or proof.get("member_id") != member_id:
                         raise ValueError("Ik kan dit gezicht nog niet eenduidig onderscheiden.")
+                    # A blocked write or verification may outlive the owner's authority.
+                    if revalidate is not None:
+                        revalidate()
+                    if new_visitor:
+                        updated = self.household_settings.update_member_or_invite(
+                            action="upsert_member", role="bekende", display_name=member["display_name"],
+                            notes="Gezicht lokaal geregistreerd", require_new=True,
+                            validate_new_member=validate_new_member)
+                        added = FaceDirectory(updated).require(member["display_name"])
+                        if (added.get("role") != "bekende" or added.get("display_name") != member["display_name"]
+                                or added.get("telegram_user_id") is not None):
+                            raise PermissionError("De gekozen naam is al gekoppeld.")
+                        conn.execute("UPDATE faces SET member_id=? WHERE id=? AND member_id=?",
+                                     (added["member_id"], sample_id, member_id))
+                        member, member_id = added, added["member_id"]
             self._chmod_db_files()
         if correction is not None:
             observed = confirmed(self._match_frame([correction])[0])

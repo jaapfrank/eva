@@ -17,7 +17,7 @@ from pathlib import Path
 from eva.data_paths import core_model_provider_dir
 import re
 import secrets
-from typing import Any, Iterator, Literal
+from typing import Any, Callable, Iterator, Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 RoleKind = Literal["gezinshoofd", "gezin", "familie_extern", "bekende", "gast"]
@@ -774,6 +774,8 @@ class HouseholdHeadSettings:
         telegram_user_id: int | None = None,
         home_location: str | None = None,
         notes: str = "",
+        require_new: bool = False,
+        validate_new_member: Callable[[dict[str, Any]], None] | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         current = _utc_now(now)
@@ -814,6 +816,10 @@ class HouseholdHeadSettings:
                     ),
                     None,
                 )
+                if require_new and (existing is not None or any(
+                        " ".join(str(m.get(field, "")).split()).casefold() == clean_name.casefold()
+                        for m in state.get("members", []) for field in ("member_id", "display_name"))):
+                    raise ValueError("De naam is inmiddels in gebruik.")
                 clean_notes = re.sub(r"\s+", " ", (notes or "")).strip()[:200]
                 clean_loc = (
                     re.sub(r"\s+", " ", home_location).strip()[:120]
@@ -856,6 +862,8 @@ class HouseholdHeadSettings:
                         },
                         now_str=now_str,
                     )
+                    if validate_new_member is not None:
+                        validate_new_member(state)
                     state.setdefault("members", []).append(new_rec)
             else:
                 member = next(

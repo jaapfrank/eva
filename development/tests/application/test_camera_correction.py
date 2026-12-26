@@ -283,3 +283,133 @@ def test_old_and_new_captions_keep_the_same_verified_photo(photo, caption):
     receipt["photo"][0]["file_unique_id"] = "other"
     assert "niets aangepast" in send("Dat is Sam")
     engine.extract_faces.assert_called_once()
+
+
+@pytest.mark.parametrize("visitor", [False, True])
+@pytest.mark.parametrize("change", ["guest", "owner", "role", "chat", "receipt", "frame"])
+def test_correction_loses_authority_during_face_extraction(photo, tmp_path, monkeypatch, change, visitor):
+    send, _, engine, face, raw, sender = photo
+    status = correction.HouseholdHeadSettings(tmp_path).status()
+    ring = CameraSnapshotRingBuffer()
+    created = []
+
+    def register(settings, **kwargs):
+        created.append(True)
+        status["members"].append(dict(member_id="p3", role="bekende", status="active",
+                                      display_name=kwargs["display_name"]))
+        return status
+
+    def extract(image, **kwargs):
+        assert image == raw
+        if change == "guest":
+            monkeypatch.setattr(correction, "guest_present", lambda: True)
+        elif change == "owner":
+            send.runtime._dashboard_owner_principal_id = "other"
+        elif change == "role":
+            sender["role"] = "gezin"
+        elif change == "chat":
+            monkeypatch.setattr(correction, "_member", lambda *args: None)
+        elif change == "receipt":
+            (ring.directory / ".telegram-camera-receipts.json").write_text("[]")
+        else:
+            import hashlib
+            frame = ring.directory / ("snap_" + hashlib.sha256(raw).hexdigest()[:24] + ".jpg")
+            frame.write_bytes(b"replaced")
+        return [face]
+
+    monkeypatch.setattr(correction.HouseholdHeadSettings, "update_member_or_invite", register)
+    engine.extract_faces.side_effect = extract
+    answer = send("Onthoud Mika de buurman als bekende" if visitor else "Dat is Robin")
+    engine.extract_faces.assert_called_once()
+    assert not created and not (tmp_path / "faces.db").exists()
+    assert "Robin" not in answer and "Mika" not in answer
+    assert all(not row.get("scene_description") for row in ring.list_recent())
+
+
+def test_guest_switch_while_verifying_a_reassignment_rolls_back_the_previous_identity(photo, tmp_path, monkeypatch):
+    from eva.operations import local_face_enrollment as local
+
+    send, _, _, face, _, _ = photo
+    store = LocalFaceEnrollmentStore(tmp_path)
+    store.enroll_embedding(person_or_member_id="p1", embedding=face["embedding"])
+    check = local.confirmed
+    calls = []
+
+    def switch_after_write(observations):
+        proof = check(observations)
+        assert proof and proof.get("member_id") == "p2"
+        calls.append(True)
+        monkeypatch.setattr(correction, "guest_present", lambda: True)
+        return proof
+
+    monkeypatch.setattr(local, "confirmed", switch_after_write)
+    answer = send("Dat is Robin")
+    assert calls == [True] and "Robin" not in answer
+    monkeypatch.setattr(local, "confirmed", check)
+    assert LocalFaceEnrollmentStore(tmp_path).match_detections([face])[0]["member_id"] == "p1"
+    assert all(not row.get("scene_description") for row in CameraSnapshotRingBuffer().list_recent())
+
+
+def test_guest_at_photo_write_prevents_name_and_offer(photo, monkeypatch):
+    send, _, _, _, _, _ = photo
+    load = CameraSnapshotRingBuffer._load_entries_unlocked
+    calls = []
+
+    def after_lock(self, **kwargs):
+        rows = load(self, **kwargs)
+        calls.append(True)
+        if len(calls) == 2:
+            monkeypatch.setattr(correction, "guest_present", lambda: True)
+        return rows
+
+    monkeypatch.setattr(CameraSnapshotRingBuffer, "_load_entries_unlocked", after_lock)
+    answer = send("Dat is Mika de buurman")
+    assert len(calls) >= 2 and "Mika" not in answer and "onthouden?" not in answer
+    assert all(not row.get("scene_description") for row in CameraSnapshotRingBuffer().list_recent())
+
+
+def test_guest_at_final_visitor_check_leaves_no_new_person_or_sample(photo, tmp_path, monkeypatch):
+    from eva.operations import local_face_enrollment as local
+
+    send, _, _, _, _, _ = photo
+    members = correction.HouseholdHeadSettings(tmp_path).status()["members"]
+    original = local.confirmed
+    calls = []
+
+    def verify(observations):
+        proof = original(observations)
+        calls.append(True)
+        if len(calls) == 3:
+            monkeypatch.setattr(correction, "guest_present", lambda: True)
+        return proof
+
+    def register(settings, **kwargs):
+        members.append(dict(member_id="p3", role="bekende", status="active", display_name=kwargs["display_name"]))
+        return {"members": members}
+
+    monkeypatch.setattr(correction.HouseholdHeadSettings, "update_member_or_invite", register)
+    monkeypatch.setattr(local, "confirmed", verify)
+    answer = send("Onthoud Mika de buurman als bekende")
+    assert len(calls) == 3 and "Mika" not in answer
+    assert len(members) == 2
+    assert LocalFaceEnrollmentStore(tmp_path).status_summary()["total_profiles"] == 0
+    assert all(not row.get("scene_description") for row in CameraSnapshotRingBuffer().list_recent())
+
+
+def test_guest_switch_while_waiting_for_real_household_write_lock(photo, tmp_path, monkeypatch):
+    send, _, _, _, _, _ = photo
+    settings = correction.HouseholdHeadSettings(tmp_path)
+    before = settings.state_file.read_bytes()
+    checks = []
+
+    def after_household_lock(self, now):
+        checks.append(True)
+        monkeypatch.setattr(correction, "guest_present", lambda: True)
+        return json.loads(self.state_file.read_bytes())
+
+    monkeypatch.setattr(correction.HouseholdHeadSettings, "_read_unlocked", after_household_lock)
+    answer = send("Onthoud Mika de buurman als bekende")
+    assert checks == [True] and "Mika" not in answer
+    assert settings.state_file.read_bytes() == before
+    assert LocalFaceEnrollmentStore(tmp_path).status_summary()["total_profiles"] == 0
+    assert all(not row.get("scene_description") for row in CameraSnapshotRingBuffer().list_recent())
