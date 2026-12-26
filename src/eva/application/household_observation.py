@@ -27,11 +27,16 @@ from eva.data_paths import configured_data_dir
 import re
 import secrets
 import threading
-from typing import Any, Iterator
+from typing import Any, Iterator, TYPE_CHECKING
+
+from eva.application.household_usage import daily_rows, record_usage
+
+if TYPE_CHECKING:
+    from eva.application.conversation import ConversationModelUsage
 
 _SAFE_RELEASE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,96}$")
 _VALID_CHANNELS: frozenset[str] = frozenset(
-    {"telegram", "holostage", "voice_realtime", "cockpit", "native_speaker"}
+    {"telegram", "holostage", "voice_realtime", "cockpit", "native_speaker", "room"}
 )
 MAX_DAILY_BUCKETS = 30
 MAX_PRIOR_WINDOWS = 16
@@ -101,7 +106,7 @@ def household_day_used(day: str, bucket: Any) -> bool:
     if not isinstance(bucket, dict) or bucket.get("date") != day:
         return False
     channels = bucket.get("channel_turns")
-    if not isinstance(channels, dict) or set(channels) != _VALID_CHANNELS:
+    if not isinstance(channels, dict) or set(channels) not in (_VALID_CHANNELS, _VALID_CHANNELS - {"room"}):
         return False
     members: list[Any] = [bucket.get(key) for key in ("turns_jaap", "turns_lola", "turns_shared_household")]
     if any(type(n) is not int or n < 0 for n in [
@@ -307,7 +312,9 @@ class HouseholdObservationLedger:
         *,
         principal_id: str | None,
         channel: str,
-        used_model: bool = True,
+        used_model: bool | None = True,
+        model_usage: ConversationModelUsage | None = None,
+        elapsed_ms: float | None = None,
         known_cost_eur: float | None = None,
         now: datetime | None = None,
     ) -> None:
@@ -325,14 +332,7 @@ class HouseholdObservationLedger:
             bucket[key] = int(bucket.get(key, 0)) + 1
             ch_map = bucket.setdefault("channel_turns", {ch: 0 for ch in sorted(_VALID_CHANNELS)})
             ch_map[safe_channel] = int(ch_map.get(safe_channel, 0)) + 1
-            if used_model:
-                bucket["measured_model_calls"] = int(bucket.get("measured_model_calls", 0)) + 1
-                if known_cost_eur is None or math.isnan(known_cost_eur) or known_cost_eur < 0:
-                    bucket["unpriced_model_calls"] = int(bucket.get("unpriced_model_calls", 0)) + 1
-                else:
-                    bucket["known_cost_eur"] = round(
-                        float(bucket.get("known_cost_eur", 0.0)) + float(known_cost_eur), 6
-                    )
+            record_usage(bucket, self._release_id, elapsed_ms, model_usage, used_model, known_cost_eur)
 
     def record_zero_token_idle_tick(self, *, count: int = 1, now: datetime | None = None) -> None:
         if count <= 0:
@@ -466,8 +466,13 @@ class HouseholdObservationLedger:
             round(accepted / proactive_total, 4) if proactive_total > 0 else None
         )
 
-        if model_calls == 0:
-            estimated_cost_eur: float | None = 0.0
+        unknown = sum(int(b.get("unknown_replies", 0)) for b in window_buckets)
+        if unknown or any(b.get("partial_replies") for b in window_buckets):
+            zero_token_ratio = None
+            estimated_cost_eur = None
+            cost_status = "unknown_subscription_or_partial_credits"
+        elif model_calls == 0:
+            estimated_cost_eur = 0.0
             cost_status = "zero_model_calls"
         elif unpriced_calls > 0:
             estimated_cost_eur = None
@@ -478,12 +483,15 @@ class HouseholdObservationLedger:
 
         active = self._active_dates(buckets, started_dt, current)
         active_days = len(active)
-        # Today's unfinished UTC day need not have a conversation yet.
-        cursor = current.date()
-        if cursor.isoformat() not in active:
-            cursor -= timedelta(days=1)
-        streak = 0
+        today = current.date()
+        rows = daily_rows(buckets, start_day, today.isoformat(), active, self._release_id)
+        measured = {row["date"] for row in rows if row["complete"]}
+        # An unfinished day with no conversation can be skipped, an incomplete turn cannot.
+        cursor = today if today.isoformat() in active else today - timedelta(days=1)
+        streak = measured_streak = 0
         while cursor.isoformat() in active:
+            if streak == measured_streak and cursor.isoformat() in measured:
+                measured_streak += 1
             streak += 1
             cursor -= timedelta(days=1)
         unresolved_critical = state.get("unresolved_critical_errors")
@@ -491,7 +499,7 @@ class HouseholdObservationLedger:
             unresolved_critical = None
         seven_day_met = (
             elapsed_hours >= SEVEN_DAYS_HOURS
-            and streak >= REQUIRED_ACTIVE_DAYS
+            and measured_streak >= REQUIRED_ACTIVE_DAYS
             and unresolved_critical == 0
         )
         acceptance = state.get("owner_acceptance") or {}
@@ -526,6 +534,7 @@ class HouseholdObservationLedger:
                 "required_contiguous_hours": SEVEN_DAYS_HOURS,
                 "distinct_active_days": active_days,
                 "consecutive_active_days": streak,
+                "consecutive_measured_days": measured_streak,
                 "required_active_days": REQUIRED_ACTIVE_DAYS,
                 "unresolved_critical_errors": unresolved_critical,
                 "seven_day_gate_met": seven_day_met,
@@ -550,9 +559,11 @@ class HouseholdObservationLedger:
                 "self_repairs_verified": repairs,
                 "measured_model_calls": model_calls,
                 "unpriced_model_calls": unpriced_calls,
+                "unknown_replies": unknown,
                 "estimated_runtime_cost_eur": estimated_cost_eur,
                 "cost_measurement_status": cost_status,
             },
+            "daily_measurements": rows,
             "live_database_window": live_db_window,
         }
 

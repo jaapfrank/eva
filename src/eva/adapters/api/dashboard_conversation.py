@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import hashlib
 import logging
+import time
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Thread
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from fastapi.responses import StreamingResponse
 from eva.application.conversation_receipt import RECEIVED_INPUT_TEXT
@@ -190,11 +191,25 @@ def grounded_reply_wire(reply: GroundedReply, *, buffered_dashboard: bool = Fals
             **({"response_mode": "silent"} if not buffered_dashboard and reply.response_mode == "silent" else {})}
 
 
-def _observe_stream_reply(runtime: Any, principal: str, channel: str) -> None:
+def room_observer(turn: ConversationTurn, member: str | None, settings: Callable[[], Any]) -> Callable[[], str | None]:
+    def resolve() -> str | None:
+        from eva.application.household_usage import room_member
+
+        if not member or member != turn.principal_id.removeprefix("household-member:"):
+            return None
+        return room_member(settings().state_file, turn.principal_id, turn.conversation_id)
+    return resolve
+
+
+def observe_reply(runtime: Any, reply: GroundedReply, start: float,
+                  room: Callable[[], str | None] | None = None) -> None:
     ledger = getattr(runtime, "_household_observation", None)
     if ledger is not None:
         try:
-            ledger.record_turn(principal_id=principal, channel=channel, used_model=True)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            principal = room() if room else "owner-jaap"
+            ledger.record_turn(principal_id=principal, channel="room" if room else "cockpit",
+                               model_usage=reply.model_usage, elapsed_ms=elapsed_ms)
         except Exception:
             pass  # Telemetry cannot suppress the terminal reply.
 
@@ -230,6 +245,7 @@ def dashboard_stream_response(runtime: Any, text: str) -> StreamingResponse:
                 pass  # The terminal stream record must survive a logging failure.
 
     def events() -> Iterator[bytes]:
+        start = time.perf_counter()
         Thread(target=run, name="eva-owner-text-stream", daemon=True).start()
         while True:
             kind, value = queue.get()
@@ -238,7 +254,7 @@ def dashboard_stream_response(runtime: Any, text: str) -> StreamingResponse:
                        else {"contract": "EvaTextStreamError/v1", **({"code": value} if value else {})})
             line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
             if kind == "final":
-                _observe_stream_reply(runtime, "owner-jaap", "cockpit")
+                observe_reply(runtime, value, start)
             yield line
             if kind != "delta":
                 return
@@ -248,7 +264,7 @@ def dashboard_stream_response(runtime: Any, text: str) -> StreamingResponse:
 
 
 def conversation_stream_response(runtime: Any, turn: ConversationTurn,
-                                 recent: tuple[RecentConversationMessage, ...], *, observe_room: bool = False) -> StreamingResponse:
+                                 recent: tuple[RecentConversationMessage, ...], *, observe_room: Callable[[], str | None] | None = None) -> StreamingResponse:
     queue: SimpleQueue[tuple[str, Any]] = SimpleQueue()
 
     def run() -> None:
@@ -275,6 +291,7 @@ def conversation_stream_response(runtime: Any, turn: ConversationTurn,
                 pass
 
     def events() -> Iterator[bytes]:
+        start = time.perf_counter()
         Thread(target=run, name="eva-text-stream", daemon=True).start()
         while True:
             kind, value = queue.get()
@@ -283,7 +300,7 @@ def conversation_stream_response(runtime: Any, turn: ConversationTurn,
                        else {"contract": "EvaTextStreamError/v1", **({"code": value} if value else {})})
             line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
             if kind == "final" and observe_room:
-                _observe_stream_reply(runtime, turn.principal_id, "room")
+                observe_reply(runtime, value, start, room=observe_room)
             yield line
             if kind != "delta":
                 return

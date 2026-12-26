@@ -7,6 +7,7 @@ import stat
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 import pytest
+from eva.application.conversation import ConversationModelUsage
 
 from eva.adapters.api.dashboard_household_observation import (
     install_dashboard_household_observation,
@@ -47,9 +48,10 @@ def test_household_ledger_enforces_jaap_lola_scope_and_honest_null_costs(tmp_pat
     assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
     assert stat.S_IMODE(state_file.parent.stat().st_mode) == 0o700
 
-    ledger.record_turn(principal_id="owner-jaap", channel="telegram", used_model=True, known_cost_eur=None, now=t0)
+    usage = ConversationModelUsage.measured(tool_calls=0, input_tokens=3, output_tokens=1)
+    ledger.record_turn(principal_id="owner-jaap", channel="telegram", model_usage=usage, now=t0)
     ledger.record_turn(principal_id="family-lola", channel="holostage", used_model=False, now=t0)
-    ledger.record_turn(principal_id="household-device:living-room-satellite", channel="native_speaker", used_model=True, known_cost_eur=None, now=t0)
+    ledger.record_turn(principal_id="household-device:living-room-satellite", channel="native_speaker", model_usage=usage, now=t0)
     ledger.record_turn(principal_id="untrusted-stranger-payload", channel="telegram", used_model=False, now=t0)
     ledger.record_zero_token_idle_tick(count=18, now=t0)
     ledger.record_reflex_hit(latency_ms=1.42, now=t0)
@@ -96,7 +98,8 @@ def test_seven_day_stability_gate_blocks_premature_acceptance_and_resets_on_new_
             principal_id="owner-jaap",
             channel="holostage",
             used_model=True,
-            known_cost_eur=0.01,
+            known_cost_eur=0.01, elapsed_ms=280,
+            model_usage=ConversationModelUsage.measured(tool_calls=0, input_tokens=30, output_tokens=4),
             now=t0 + timedelta(days=day, hours=1),
         )
 
@@ -108,7 +111,7 @@ def test_seven_day_stability_gate_blocks_premature_acceptance_and_resets_on_new_
     ledger.record_turn(
         principal_id="family-lola",
         channel="holostage",
-        used_model=False,
+        used_model=False, elapsed_ms=1,
         now=t0 + timedelta(days=6, hours=2),
     )
     ledger.record_runtime_fault(critical=True, repaired=False, now=t0 + timedelta(days=6, hours=3))
@@ -305,7 +308,7 @@ def test_household_observation_api_requires_owner_auth_csrf_guards_and_7_day_gat
         ledger.record_turn(
             principal_id="owner-jaap" if d % 2 == 0 else "family-lola",
             channel="holostage",
-            used_model=False,
+            used_model=False, elapsed_ms=1,
             now=start_7d_ago + timedelta(days=d, hours=1),
         )
     accepted_res = client.post(
@@ -344,7 +347,7 @@ def test_elapsed_time_and_distinct_dates_cannot_certify_a_broken_week(tmp_path, 
         else:
             if day == 3 and reason == "future":
                 when += timedelta(days=10)
-            ledger.record_turn(principal_id="owner", channel="telegram", now=when)
+            ledger.record_turn(principal_id="owner", channel="telegram", used_model=False, elapsed_ms=3, now=when)
     now = start + timedelta(days=13 if reason == "gap" else 9 if reason == "stale" else 7)
     if reason in ("duplicate_date", "missing"):
         with ledger._locked_state(write=True, now=now) as state:

@@ -509,7 +509,8 @@ class SleepTimeConsolidator:
             if not isinstance(bucket, dict) or bucket.get("date") != day.date().isoformat():
                 break
             from eva.application.household_observation import household_day_used
-            used = household_day_used(day.date().isoformat(), bucket)
+            from eva.application.household_usage import complete
+            used = household_day_used(day.date().isoformat(), bucket) and complete(bucket, release)
             if recording and row is history[-1]:
                 row["usage_observed"] = used
             if not used or row.get("usage_observed") is not True or bucket.get("runtime_errors_detected") != 0:
