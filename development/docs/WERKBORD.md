@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #344 Leerhistorie afgeschermd bij gastmodus en terugkeer. Feedback en gewijzigde toestemming beschermd. 24 API-proeven in bron en installatie en 11 browserproeven geslaagd.
+Volgende stap: 26 december · #344 Negen geheugenroutes afgeschermd, geselecteerde bron vervalt ook bij geweigerde overgang. Oorspronkelijke bewijsindex met 232 verwijzingen gecontroleerd.
 
 ## Voortgang
 

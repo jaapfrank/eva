@@ -1,5 +1,7 @@
 """Owner-bound inspection and deliberate changes using existing memory routes."""
+from functools import wraps
 from uuid import UUID
+from eva.adapters.api.dashboard_initiatives import require_private_view
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from eva.application.conversation import ConversationConflict
@@ -8,8 +10,21 @@ from eva.application.conversation import ConversationConflict
 def install_dashboard_memory(app, *, access, runtime):
     headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
+    def private_memory(handler):
+        @wraps(handler)
+        def checked(request, **kwargs):
+            access.require(request)
+            if access.token is None:
+                raise HTTPException(403, "owner authentication required", headers=headers)
+            require_private_view()
+            try:
+                return handler(request=request, **kwargs)
+            finally:
+                # A switch during a write can hide its receipt, not undo the write.
+                require_private_view()
+        return checked
+
     def require_source(request, source_id):
-        access.require(request)
         try:
             if request.query_params or str(UUID(source_id)) != source_id:
                 raise ValueError()
@@ -28,18 +43,18 @@ def install_dashboard_memory(app, *, access, runtime):
             return method(*args)
         except LookupError as error:
             raise HTTPException(404, "owner memory source unavailable", headers=headers) from error
-        except ConversationConflict as error:
-            raise HTTPException(409, str(error), headers=headers) from error
+        except ConversationConflict:
+            raise HTTPException(409, "memory change conflict", headers=headers) from None
         except ValueError as error:
             raise HTTPException(422, "memory change is invalid", headers=headers) from error
         except Exception as error:
             raise HTTPException(503, "memory change could not be confirmed; refresh before retrying", headers=headers) from error
 
     @app.get("/internal/v1/dashboard/memory-sources")
+    @private_memory
     def dashboard_memory_sources(request: Request) -> JSONResponse:
         from eva.application.people_memory_overview import MemorySourcePage, memory_source_page_request
 
-        access.require(request)
         try:
             if (set(request.query_params) - {"limit", "before"}
                     or len(request.query_params.multi_items()) != len(request.query_params)):
@@ -64,11 +79,13 @@ def install_dashboard_memory(app, *, access, runtime):
         return JSONResponse(page.to_payload(), headers={"Cache-Control": "no-store"})
 
     @app.get("/internal/v1/dashboard/memory-sources/{source_id}")
+    @private_memory
     def detail(request: Request, source_id: str):
         require_source(request, source_id)
         return JSONResponse(invoke("dashboard_memory_source", source_id), headers=headers)
 
     @app.post("/internal/v1/dashboard/memory-sources/{source_id}/forget")
+    @private_memory
     def forget(request: Request, source_id: str, payload: dict):
         require_source(request, source_id)
         if payload != {"confirm": True} or type(payload.get("confirm")) is not bool:
@@ -76,6 +93,7 @@ def install_dashboard_memory(app, *, access, runtime):
         return JSONResponse(invoke("dashboard_forget_memory_source", source_id), headers=headers)
 
     @app.post("/internal/v1/dashboard/memory-sources/{source_id}/correct")
+    @private_memory
     def correct(request: Request, source_id: str, payload: dict):
         require_source(request, source_id)
         if (set(payload) != {"text"} or not isinstance(payload["text"], str)
@@ -86,16 +104,16 @@ def install_dashboard_memory(app, *, access, runtime):
 
     # Browser input selects text/source only; host settings bind person and installation.
     @app.get("/internal/v1/dashboard/memory-view")
+    @private_memory
     def view(request: Request):
-        access.require(request)
         if request.query_params: raise HTTPException(422, "memory view scope is server-bound", headers=headers)
         from eva.bootstrap.dashboard_memory import memory_view
         try: return JSONResponse(memory_view(runtime), headers=headers)
         except Exception: raise HTTPException(503, "owner memory view unavailable", headers=headers) from None
 
     @app.post("/internal/v1/dashboard/memory-view/search")
+    @private_memory
     def search(request: Request, payload: dict):
-        access.require(request)
         if request.query_params or set(payload) != {"text"}: raise HTTPException(422, "memory search is invalid", headers=headers)
         if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}: raise HTTPException(403, "memory search origin differs", headers=headers)
         from eva.bootstrap.dashboard_memory import memory_view
@@ -104,6 +122,7 @@ def install_dashboard_memory(app, *, access, runtime):
         except Exception: raise HTTPException(503, "owner memory search unavailable", headers=headers) from None
 
     @app.get("/internal/v1/dashboard/memory-view/sources/{source_id}")
+    @private_memory
     def source_presentation(request: Request, source_id: str):
         require_source(request, source_id)
         from eva.bootstrap.dashboard_memory import source_view
@@ -112,6 +131,7 @@ def install_dashboard_memory(app, *, access, runtime):
         except Exception: raise HTTPException(503, "owner source view unavailable", headers=headers) from None
 
     @app.post("/internal/v1/dashboard/memory-view/sources/{source_id}/{operation}")
+    @private_memory
     def source_change(request: Request, source_id: str, operation: str, payload: dict):
         require_source(request, source_id)
         from eva.bootstrap.dashboard_memory import correct_source, forget_source

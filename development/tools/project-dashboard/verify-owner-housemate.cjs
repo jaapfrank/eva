@@ -31,6 +31,7 @@ const untrusted = '<img src="https://external.invalid/tracker" onerror="alert(1)
       development_state: erased || !processed ? 'no_processed_current_sources' : 'available', development_attention: false,
       shared_trace: null, shared_trace_state: 'no_current_authorized_shared_source',
       curiosity_source: erased || !processed ? 'current_open_project_questions' : 'processed_current_development' } });
+  let sourceReads = 0;
   const server = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://localhost'); res.setHeader('Cache-Control', 'no-store');
     if (u.pathname === base || u.pathname === base + '/') { res.setHeader('Content-Type', 'text/html'); return res.end(fs.readFileSync(path.join(dist, 'index.html'))); }
@@ -64,6 +65,7 @@ const untrusted = '<img src="https://external.invalid/tracker" onerror="alert(1)
       meaning: 'Synthetic source index', sources: [], next_cursor: null }));
     const match = u.pathname.match(/\/memory-view\/sources\/([0-9a-f-]+)(?:\/(correct|forget))?$/);
     if (match) {
+      if (req.method === "GET") sourceReads++;
       assert.equal(match[1], ids[revision]);
       if (req.method === 'GET') return res.end(JSON.stringify({ contract: 'EvaOwnerMemorySourceView/v1', source_id: ids[revision],
         content: item().text, occurred_at: item().recorded_at, retention_state: 'retained', origin: 'Synthetic private source', kind: 'inference',
@@ -99,6 +101,22 @@ const untrusted = '<img src="https://external.invalid/tracker" onerror="alert(1)
     await panel.getByText('0 open eigen projecten', { exact: false }).waitFor();
     assert.equal(await panel.getByText('Synthetic next exploration', {exact:true}).count(),0);
     assert.equal(stopWrites,1);
+    // A guest arrives while crossing from a learning insight to its source.
+    const blockSource = async route => {
+      if (page.url().includes('section=memory')) return route.fulfill({ status:403, json:{} });
+      await route.continue();
+    };
+    await page.route('**/dashboard/privacy', blockSource);
+    await panel.getByRole('button', { name: 'Bron bekijken, corrigeren of vergeten' }).click();
+    const retry = page.getByRole('button', {name:'Toegang opnieuw controleren'});
+    await retry.waitFor();
+    await page.unroute('**/dashboard/privacy', blockSource);
+    await retry.click();
+    await page.getByText(/jouw privégeheugen/).waitFor();
+    assert.equal(await page.locator('.memory-sources[open]').count(), 0);
+    assert.equal(sourceReads, 0);
+    await page.evaluate(() => { location.hash = '#/?section=initiative'; });
+    await panel.getByText(untrusted, { exact: true }).waitFor();
     await panel.getByRole('button', { name: 'Bron bekijken, corrigeren of vergeten' }).click();
     const source = page.getByRole('region', { name: 'Geheugenbron bekijken en aanpassen' });
     await source.getByText(/Soort: Eva’s eigen omgangsbijstelling/).waitFor();

@@ -29,6 +29,7 @@ const firstMemoryPage = memoryPage([
 ], cursor);
 
 const fixtures = {
+  '/internal/v1/dashboard/privacy': { state: 'private' },
   '/internal/v1/dashboard/work/privacy': { state: 'private' },
   '/internal/v1/dashboard/work': {
     contract: 'EvaDelegatedWorkOwnerResult/v1', operation: 'list', jobs: [], truncated: false,

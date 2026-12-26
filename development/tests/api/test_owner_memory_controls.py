@@ -54,3 +54,77 @@ def test_memory_control_failures_never_claim_success_or_leak_provider_details(er
     assert response.status_code == status
     assert "private detail" not in response.text
     assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("route,payload", [
+    ("memory-sources", None),
+    ("memory-sources/" + SOURCE, None),
+    ("memory-sources/" + SOURCE + "/forget", {"confirm": True}),
+    ("memory-sources/" + SOURCE + "/correct", {"text": "test"}),
+    ("memory-view", None),
+    ("memory-view/search", {"text": "test"}),
+    ("memory-view/sources/" + SOURCE, None),
+    ("memory-view/sources/" + SOURCE + "/forget", {"confirm": True}),
+    ("memory-view/sources/" + SOURCE + "/correct", {"text": "test"}),
+])
+def test_private_memory_checks_guest_before_and_after_access(route, payload, monkeypatch):
+    from fastapi import FastAPI
+    from eva.adapters.api.dashboard_access import DashboardAccess
+    from eva.adapters.api.dashboard_memory import install_dashboard_memory
+    from eva.bootstrap import dashboard_memory, private_followup
+
+    runtime = Runtime()
+    calls = []
+
+    def read(*args, **kwargs):
+        calls.append(route)
+        return {"private": "hidden"}
+
+    def page(**kwargs):
+        read()
+        return MemorySourcePage(())
+
+    for name in ("source_view", "memory_view", "forget_source", "correct_source"):
+        monkeypatch.setattr(dashboard_memory, name, read)
+    for name in ("dashboard_memory_source", "dashboard_forget_memory_source", "dashboard_correct_memory_source"):
+        monkeypatch.setattr(runtime, name, read)
+    monkeypatch.setattr(runtime, "dashboard_memory_sources", page)
+
+    def send(access, auth):
+        app = FastAPI()
+        install_dashboard_memory(app, access=access, runtime=runtime)
+        client = TestClient(app)
+        url = "/internal/v1/dashboard/" + route
+        if payload is None:
+            return client.get(url, headers=auth)
+        return client.post(url, json=payload, headers=auth)
+
+    owner = DashboardAccess("t"*32)
+    monkeypatch.setattr(private_followup, "guest_present", lambda: True)
+    assert send(owner, {}).status_code == 401
+    denied = send(owner, HEADERS)
+    assert denied.status_code == 403 and denied.headers["cache-control"] == "no-store"
+    monkeypatch.setattr(private_followup, "guest_present", lambda: False)
+    assert send(DashboardAccess(), {}).status_code == 403
+    assert not calls
+    checks = iter((False, True))
+    monkeypatch.setattr(private_followup, "guest_present", lambda: next(checks, True))
+    reply = send(owner, HEADERS)
+    assert reply.status_code == 403 and "hidden" not in reply.text and calls == [route]
+    monkeypatch.setattr(private_followup, "guest_present", lambda: False)
+    assert send(owner, HEADERS).status_code in {200, 202}
+    assert calls == [route, route]
+
+
+def test_memory_conflict_does_not_expose_provider_text():
+    class Conflict(Runtime):
+        def dashboard_forget_memory_source(self, source_id):
+            raise ConversationConflict("personal provider detail")
+    from fastapi import FastAPI
+    from eva.adapters.api.dashboard_access import DashboardAccess
+    from eva.adapters.api.dashboard_memory import install_dashboard_memory
+    app = FastAPI()
+    install_dashboard_memory(app, access=DashboardAccess("t"*32), runtime=Conflict())
+    client = TestClient(app)
+    reply = client.post(URL + "/forget", json={"confirm": True}, headers=HEADERS)
+    assert reply.status_code == 409 and "personal provider detail" not in reply.text
