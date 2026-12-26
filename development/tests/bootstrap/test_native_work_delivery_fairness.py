@@ -7,9 +7,7 @@ import pytest
 from tests.bootstrap.test_native_work_delivery_sessions import fixture
 
 
-@pytest.mark.parametrize("reason", ["busy", "probe_timeout", "stopped", "unreachable"])
-@pytest.mark.parametrize("explicit", [False, True])
-def test_pre_send_block_does_not_starve_another_device(monkeypatch, reason, explicit):
+def speaker_scenario(monkeypatch, reason, explicit):
     delivery, sent, _, _, _ = fixture(monkeypatch, [])
     server = delivery.server
     rooms = ("study", "hall") if reason == "stopped" else ("study", "study-2", "hall")
@@ -65,6 +63,13 @@ def test_pre_send_block_does_not_starve_another_device(monkeypatch, reason, expl
             for room in rooms)
         server.delivery_session = lambda **kwargs: session(kwargs["session_id"])
 
+    return delivery, sent, actions, probes, stopped
+
+
+@pytest.mark.parametrize("reason", ["busy", "probe_timeout", "stopped", "unreachable"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_pre_send_block_does_not_starve_another_device(monkeypatch, reason, explicit):
+    delivery, sent, actions, probes, _ = speaker_scenario(monkeypatch, reason, explicit)
     delivery.run_once()
     assert [content["entity_id"] for _, content in sent] == ["assist_satellite.hall"]
     if reason == "unreachable":

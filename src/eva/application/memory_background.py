@@ -169,8 +169,8 @@ class SemanticMemoryColdPathWorker:
 
     Retain is offered to the selected provider outside the response path.
     Provider maintenance starts only after the configured idle period. A poison
-    job is tried at most three times. Admitted-work service callbacks use one
-    separate serial thread, independent of the conversation idle timer.
+    job is tried at most three times. The optional private result sender runs
+    separately so a slow transport cannot hold up the other service callbacks.
     """
 
     def __init__(
@@ -182,6 +182,7 @@ class SemanticMemoryColdPathWorker:
         idle_tasks: tuple[Callable[[], object], ...] = (),
         idle_capacity: Callable[[], bool] | None = None,
         service_tasks: tuple[Callable[[], object], ...] = (),
+        result_delivery_task: Callable[[], object] | None = None,
         outbox: DurableMemoryOutboxPort | None = None,
         reflection_budget: BackgroundReflectionBudgetPort | None = None,
         storage_budget: MemoryStorageBudgetPort | None = None,
@@ -197,6 +198,8 @@ class SemanticMemoryColdPathWorker:
         self._idle_capacity = idle_capacity
         self._foreground_count = 0
         self._service_tasks = service_tasks
+        self._result_delivery_task = result_delivery_task
+        self._result_thread: Thread | None = None
         self._outbox = outbox
         self._reflection_budget = reflection_budget
         self._storage_budget = storage_budget
@@ -286,7 +289,7 @@ class SemanticMemoryColdPathWorker:
             raise RuntimeError("durable reflection scope is invalid")
         with self._lock:
             if self._stopping or any(thread is not None and thread.is_alive()
-                                     for thread in (self._thread, self._service_thread)):
+                                     for thread in (self._thread, self._service_thread, self._result_thread)):
                 return
             self._reflection_scopes.update(recovered_scopes)
             self._stop.clear()
@@ -300,6 +303,10 @@ class SemanticMemoryColdPathWorker:
                 self._service_thread = Thread(target=self._run_services,
                     name="eva-background-services", daemon=True)
                 self._service_thread.start()
+            if self._result_delivery_task is not None:
+                self._result_thread = Thread(target=self._run_services,
+                    args=((self._result_delivery_task,),), name="eva-private-results", daemon=True)
+                self._result_thread.start()
         if self._outbox is not None:
             for durable_job in pending_jobs:
                 document = getattr(durable_job, "document", None)
@@ -313,7 +320,7 @@ class SemanticMemoryColdPathWorker:
             self._stopping = True
             self._stop.set()
             self._queue.put(None)
-            threads = (self._thread, self._service_thread)
+            threads = (self._thread, self._service_thread, self._result_thread)
         try:
             for thread in threads:
                 if thread is not None and thread is not current_thread():
@@ -322,16 +329,16 @@ class SemanticMemoryColdPathWorker:
             with self._lock:
                 self._stopping = False
 
-    def _run_services(self) -> None:
+    def _run_services(self, tasks: tuple[Callable[[], object], ...] | None = None) -> None:
         """Advance admitted work and returns independently of memory maintenance.
 
-        Each callback owns durable claims and its bounded operation. There is
-        one serial lane: a slow callback is never overlapped or forcibly retried.
+        A given callback runs serially and owns its durable claims. A slow
+        callback is never overlapped with itself or forcibly retried.
         """
         idle_streak = 0
         while not self._stop.is_set():
             did_work = False
-            for task in self._service_tasks:
+            for task in (self._service_tasks if tasks is None else tasks):
                 if self._stop.is_set():
                     return
                 try:

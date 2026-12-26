@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · Zes bestaande fouten in de configuratiecontrole opgelost. 58 controles slagen ook met de installatiemodules. Hervat #184 met de gezamenlijke achtergrondlus en een wegvallende Telegram-verbinding.
+Volgende stap: 26 december · #184 De vrije kamer gaat door bij een bezette speaker en een vertraagde terugmelding. Stop en herstart zijn getoetst. 127 controles geslaagd. Controleer onder #343 de zelfstandige afweging bij een eerder besproken project.
 
 ## Voortgang
 

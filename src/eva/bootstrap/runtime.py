@@ -1675,6 +1675,7 @@ def create_runtime_app() -> FastAPI:
             explore_one_interest,
             deliver_one_proactive_expression,
         )
+    result_delivery = None
     if (settings.delegated_result_delivery_enabled
             and delegated_work_service is not None and proactive_delivery is not None
             and settings.telegram_principal_bindings_file is not None):
@@ -1682,9 +1683,6 @@ def create_runtime_app() -> FastAPI:
             delegated_work_store, proactive_delivery, document_source=document_results,
             bindings_loader=lambda: load_principal_bindings(settings.telegram_principal_bindings_file),
         )
-        # Requested work must return while conversation and memory retention
-        # remain active. Existing delivery claims still govern every send.
-        service_tasks = (*service_tasks, result_delivery.run_once)
     if (settings.delegated_result_delivery_enabled and proactive_delivery is not None
             and dashboard_owner_principal_id is not None
             and dashboard_principal_binding_id is not None
@@ -1769,6 +1767,7 @@ def create_runtime_app() -> FastAPI:
                     runtime._initiative_authority(), model),
             ),
             service_tasks=service_tasks,
+            result_delivery_task=None if result_delivery is None else result_delivery.run_once,
             outbox=memory_outbox,
             reflection_budget=reflection_budget,
             storage_budget=storage_budget,
