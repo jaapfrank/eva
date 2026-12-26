@@ -229,11 +229,17 @@ def install_dashboard_initiatives(app, *, access, runtime):
     @app.post("/internal/v1/dashboard/initiatives/review/abandon")
     def abandon_review(request: Request, payload: dict):
         access.require(request)
-        if request.query_params or set(payload) != {"thread_id", "expected_revision"}:
+        if access.token is None:
+            raise HTTPException(403, "owner authentication required", headers={"Cache-Control": "no-store"})
+        if (request.query_params or set(payload) != {"thread_id", "expected_revision"}
+                or not isinstance(payload["thread_id"], str) or not payload["thread_id"].strip()
+                or len(payload["thread_id"]) > 256 or type(payload["expected_revision"]) is not int
+                or payload["expected_revision"] < 1):
             raise HTTPException(422, "invalid private review recovery request")
-        return JSONResponse(invoke("dashboard_abandon_private_review",
-            payload["thread_id"], payload["expected_revision"]),
-            headers={"Cache-Control": "no-store"})
+        require_private_view()
+        result = invoke("dashboard_abandon_private_review", payload["thread_id"], payload["expected_revision"])
+        require_private_view()
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.post("/internal/v1/dashboard/initiatives/stop")
     def stop(request: Request, payload: dict):

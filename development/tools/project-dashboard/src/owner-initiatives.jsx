@@ -27,9 +27,13 @@ function validLanes(lanes) {
       && !Array.isArray(lanes[key]) && validReview(lanes[key].latest_review)
       && validReview(lanes[key].unresolved_review))));
 }
-function ReviewLane({ title, lane }) {
+function ReviewLane({ title, lane, busy, recover }) {
+  const [confirming, setConfirming] = React.useState(false);
   const review = lane?.unresolved_review || lane?.latest_review;
   const blocked = review?.state === 'attention';
+  const canClose = blocked && lane.unresolved_review === review && review.phase === 'will_usage_uncertain'
+    && review.blocker === 'review_needs_help' && typeof review.thread_id === 'string'
+    && review.thread_id.trim() && Number.isSafeInteger(review.revision) && review.revision > 0;
   return <article aria-label={title} style={{ borderLeft: `5px solid ${blocked ? '#b33932' : '#b1842f'}`, padding: '0 14px', margin: '16px 0' }}>
     <h4>{title}</h4>
     {review ? <>
@@ -43,6 +47,15 @@ function ReviewLane({ title, lane }) {
         : blocked ? 'Deze beoordeling is niet afgerond. Dat houdt deze initiatiefroute tegen.'
         : 'Deze stap kon nog niet worden uitgevoerd.'}</p>}
       {blocked && <p>Een recente beoordeling in de andere route heft deze blokkade niet op.</p>}
+      {canClose && <div>
+        <p>Het modelverbruik is onbekend. Je kunt deze beoordeling afsluiten zonder de opdracht te herhalen.
+          Eva mag dan nieuwe aanleidingen beoordelen binnen de bestaande toestemming.</p>
+        {confirming ? <div role="group" aria-label={title + ' afsluiten'}>
+          <p>Deze beoordeling definitief afsluiten?</p>
+          <button disabled={busy} onClick={() => setConfirming(false)}>Annuleren</button>
+          <button disabled={busy} onClick={() => recover(review)}>Ja, afsluiten zonder herhaling</button>
+        </div> : <button disabled={busy} onClick={() => setConfirming(true)}>Beoordeling afsluiten</button>}
+      </div>}
       {!blocked && review.state === 'silence' && <p>Geen actie gekozen. Dit is geen afgeronde bijdrage.</p>}
     </> : lane && lane.latest_review === null
       ? <p>Er is voor deze route nog geen beoordeling geregistreerd.</p>
@@ -75,13 +88,13 @@ function PrivateCheck({ check }) {
   </article>;
 }
 
-function ReviewStatus({ page }) {
+function ReviewStatus({ page, busy, recover }) {
   const latestResult = page.cards.map(card => card.result_at).filter(isDate).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
   return <div aria-label="Laatste beoordelingen">
     <h3>Zelfstandige activiteit</h3>
     <PrivateCheck check={page.private_check} />
-    <ReviewLane title="Privéoriëntatie" lane={page.review_lanes === undefined ? { latest_review: page.latest_review } : page.review_lanes.private} />
-    <ReviewLane title="Gedeeld huisinitiatief" lane={page.review_lanes?.household} />
+    <ReviewLane busy={busy} recover={recover} title="Privéoriëntatie" lane={page.review_lanes === undefined ? { latest_review: page.latest_review } : page.review_lanes.private} />
+    <ReviewLane busy={busy} recover={recover} title="Gedeeld huisinitiatief" lane={page.review_lanes?.household} />
     <p><strong>Laatst opgeslagen eigen resultaat:</strong> {latestResult
       ? <time dateTime={latestResult}>{new Date(latestResult).toLocaleString('nl-NL')}</time>
       : 'Nog geen opgeslagen resultaat in dit overzicht.'}</p>
@@ -96,6 +109,7 @@ export default function OwnerInitiatives({ onSource }) {
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState('');
   const refreshSequence = React.useRef(0);
+  const recovering = React.useRef(false);
   const refresh = React.useCallback(async (signal) => {
     const sequence = ++refreshSequence.current;
     setPage(null); if (document.hidden) return;
@@ -119,12 +133,47 @@ export default function OwnerInitiatives({ onSource }) {
   }, []);
   React.useEffect(() => {
     let controller;
-    const load = () => { controller?.abort(); controller = new AbortController();
+    const load = () => {
+      if (recovering.current) return;
+      controller?.abort(); controller = new AbortController();
       refresh(controller.signal).catch(e => { if (e.name !== 'AbortError') setError(e.message); }); };
-    const visibility = () => { ++refreshSequence.current; controller?.abort(); setPage(null); setNotice(''); if (!document.hidden) load(); };
+    const visibility = () => {
+      if (!recovering.current) ++refreshSequence.current;
+      controller?.abort(); setPage(null); setNotice('');
+      if (!document.hidden) load();
+    };
     load(); document.addEventListener('visibilitychange', visibility); window.addEventListener('focus', load);
     return () => { ++refreshSequence.current; controller?.abort(); document.removeEventListener('visibilitychange', visibility); window.removeEventListener('focus', load); };
   }, [refresh]);
+  async function recover(review) {
+    if (busy || recovering.current || document.hidden) return;
+    recovering.current = true;
+    const sequence = ++refreshSequence.current;
+    setBusy(true);
+    setPage(null);
+    setNotice('');
+    try {
+      const response = await fetch(endpoint + '/review/abandon', {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ thread_id: review.thread_id, expected_revision: review.revision }),
+      });
+      if (!response.ok) throw new Error();
+      const result = await response.json();
+      if (result.contract !== 'EvaPrivateReviewRecovery/v1' || result.disposition !== 'abandoned'
+          || result.usage !== 'unknown' || result.replayed !== false) throw new Error();
+      if (sequence !== refreshSequence.current || document.hidden) return;
+      recovering.current = false;
+      setNotice('Beoordeling afgesloten zonder herhaling. Het verbruik blijft onbekend.');
+      await refresh();
+    } catch {
+      if (sequence === refreshSequence.current && !document.hidden)
+        setError('Afsluiten is niet bevestigd. Vernieuw het overzicht om de actuele status te controleren.');
+    } finally {
+      recovering.current = false;
+      setBusy(false);
+    }
+  }
   async function stop(intent_id) {
     setBusy(true);
     setNotice('');
@@ -149,7 +198,7 @@ export default function OwnerInitiatives({ onSource }) {
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
     {!page && !error && <p>Initiatieven ophalen…</p>}
-    {page && !error && <ReviewStatus page={page} />}
+    {page && !error && <ReviewStatus page={page} busy={busy} recover={recover} />}
     {page && !error && <OwnerCurrentProjects page={page} openProject={intentId => {
       const target = document.getElementById(initiativeCardId(intentId));
       target?.scrollIntoView({ behavior: 'auto', block: 'start' });
