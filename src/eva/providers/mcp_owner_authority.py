@@ -23,6 +23,7 @@ from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict, PostgresOperationalTimeline, TimelineNotFound,
     external_timeline_scope,
 )
+from eva.application.guest_conversation import guest_turn
 from eva.application.conversation import ConversationConflict, ConversationTurn
 from eva.contracts.canonical_json import canonical_sha256
 from eva.providers.mcp_gateway import parse_mcp_gateway_catalog
@@ -152,6 +153,8 @@ class McpOwnerAuthority:
         raise ConversationConflict("connector mandate changed concurrently")
 
     def canonical_owner(self, turn: ConversationTurn) -> str:
+        if guest_turn(turn):
+            raise ConversationConflict("connector mandate is unavailable for guests")
         principal = (turn.principal_id if self._private_owner_resolver is None
                      else self._private_owner_resolver(turn))
         if (principal != self.owner_principal_id

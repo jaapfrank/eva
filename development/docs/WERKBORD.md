@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #100 De schone Compose-kern leest afgeschermde bronbestanden. Herstelvenster, koppeling en twee journaalgebeurtenissen bleven intact bij afzonderlijke uitval van kern en database. WSL na afloop zes van zes groen. Volledige gelijkwaardigheid en fysiek Windows-herstel blijven open.
+Volgende stap: 26 december · #364 Gastcontrole op vaste MCP-gateway, eigenaarsmandaat en opgeslagen resultaten geplaatst. Kern en werker gecontroleerd met gelijke profielen. Zes regressies hersteld en 236 proeven groen. De vergelijking via Instellingen staat open.
 
 ## Voortgang
 
