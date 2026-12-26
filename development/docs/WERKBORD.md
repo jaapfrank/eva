@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #73 · Bij een losse begroeting met acht bewaarde bronnen daalde de invoer van 2.261 naar 533 tokens. Controleer nu de keten lezen, schakelen, teruglezen en één antwoord met de geïsoleerde proeflamp.
+Volgende stap: 26 december · #73 · Tien tekstbeurten met geïnstalleerde kernmodules en afgeschermde HTTP-proeflamp gaven tien bevestigingen, tien wijzigingen en nul modelfouten. Apart één lege start met zichtbare fout en één geslaagde wijziging. Echte cache en hoorbare tijd blijven open.
 
 ## Voortgang
 
