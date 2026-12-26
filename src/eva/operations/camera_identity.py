@@ -12,11 +12,18 @@ def _area(box):
     return w*h if min(w, h) > 0 and max(w, h) <= 2 * min(w, h) else 0
 
 
-def _metrics(face):
-    detection, sharp, pose = (face.get(k) for k in ("det_score", "sharpness", "frontal_pose"))
-    if (type(detection) not in (int, float) or type(sharp) not in (int, float)
-            or type(pose) not in (int, float)
-            or not (.60 <= detection <= 1 and .42 <= sharp <= 1 and .45 <= pose <= 1)):
+def _score(value: object, minimum: float) -> float | None:
+    if type(value) is int or type(value) is float:
+        if minimum <= value <= 1:
+            return value
+    return None
+
+
+def _metrics(face) -> tuple[float, float, float] | None:
+    detection = _score(face.get("det_score"), .60)
+    sharp = _score(face.get("sharpness"), .42)
+    pose = _score(face.get("frontal_pose"), .45)
+    if detection is None or sharp is None or pose is None:
         return None
     return detection, sharp, pose
 

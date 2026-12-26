@@ -28,6 +28,13 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+if __package__:
+    from .proactive_usage import USAGE_SQL
+else:
+    # Direct invocation starts in src/tools. Resolve our own package first.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.proactive_usage import USAGE_SQL
+
 CONTRACT = "EvaLiveRealityCheck/v1"
 
 
@@ -335,10 +342,6 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
     will_1h_count: int | None = None
     will_1h_tokens: int | None = None
     will_1h_usage_incomplete: int | None = None
-    if __package__:
-        from .proactive_usage import USAGE_SQL
-    else:
-        from proactive_usage import USAGE_SQL
     rc, out, error = _run([
         "docker", "exec", "eva2-local-postgres", "psql", "-X", "-U", "postgres", "-d", "eva2", "-tAc", USAGE_SQL,
     ])
