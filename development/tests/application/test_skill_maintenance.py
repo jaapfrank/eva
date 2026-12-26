@@ -292,3 +292,40 @@ def test_manual_state_counter_runs_only_as_an_existing_local_tool(hub, monkeypat
         hub._run_isolated_capability(capability_id=CID, service_id="", source_code=outbound,
                                      params={"divisor": 1}, state_only=True)
     network.assert_not_called()
+
+
+@pytest.mark.parametrize("changes", [
+    {"uses": None}, {"failed": True}, {"cases": "0"}, {"uses": -1},
+    {"uses": 2**53}, {"checked": 1}, {"passed": 1}, {"untested": 1},
+    {"repaired": 1}, {"skills": 1}, {"failed": 1},
+    {"skills": 1, "untested": 1, "cases": 2, "passed": 2},
+    {"skills": 1, "untested": 1, "model_calls": 1},
+])
+def test_unmeasured_skills_are_not_presented_as_zero_after_reopening(hub, tmp_path, changes):
+    initial = check_skills(hub)
+    assert owner_report(hub.mp_dir) == initial and initial["uses"] == 0
+    partial = {**initial, **changes, "detail": "CANARY"}
+    if changes.get("uses", 1) is None:
+        del partial["uses"]
+    hub.aide2.record_skill_check(partial)
+    reopened = UniversalIntegrationHub(tmp_path)
+    assert owner_report(reopened.mp_dir) == {"checked_at": initial["checked_at"]}
+    assert not schedule_check(reopened, datetime.now(UTC))
+
+
+@pytest.mark.parametrize("stamp", ["CANARY", None, True, ["CANARY"], "2099-12-31T12:00:00Z"])
+def test_owner_report_exposes_no_free_text_as_measurement_time(hub, stamp):
+    initial = check_skills(hub)
+    hub.aide2.record_skill_check({**initial, "checked_at": stamp})
+    assert owner_report(hub.mp_dir) == {}
+    now = datetime.now(UTC)
+    assert not schedule_check(hub, now)
+    hub.aide2.record_skill_check(initial)
+    assert not schedule_check(hub, datetime.now(UTC))
+
+
+def test_precheck_failure_is_not_an_untested_or_passing_skill(hub):
+    report = check_skills(hub)
+    report.update(skills=3, checked=1, cases=2, passed=1, failed=2, untested=1)
+    hub.aide2.record_skill_check(report)
+    assert owner_report(hub.mp_dir) == report
