@@ -7,6 +7,11 @@ Each known cache ratio uses only requests with both measurements. Growth pairs
 the last phase-zero request with the immediately following phase-one request
 of the same run and model. A missing first phase-one measurement is not replaced
 by a later retry. Use one chronological export without overlapping windows.
+phase_one_by_catalog measures cache hits and input growth on that same request.
+Read the joint hit count against cache_known_below_1500. Without eligible cache data
+it stays unknown, even when other requests report a hit.
+Changes to membership or order may coincide with definition changes. A definition
+change means the body differed while membership and order stayed the same.
 Only the 1,024 most recent groups are retained for pairing and deduplication.
 """
 from collections import OrderedDict
@@ -50,8 +55,38 @@ def _add(row: dict[str, Any], bucket: dict[str, Any]) -> None:
         bucket["catalog_changed"] += change
 
 
+def _catalog_change(row: dict[str, Any]) -> str:
+    changed, members, order = (row.get(k) for k in ("tools_changed", "tool_set_changed", "tool_order_changed"))
+    if any(v is not None and not (_count(v) and v <= 1) for v in (changed, members, order)):
+        return "unknown"
+    if changed == 0 and not members and not order:
+        return "unchanged"
+    if changed == 1:
+        if members == 1 and order is None:
+            return "membership_changed"
+        if members == 0 and order is not None:
+            return "order_changed" if order else "definition_changed"
+    return "unknown"
+
+
+def _add_pair(row: dict[str, Any], bucket: dict[str, Any], growth: int) -> None:
+    hits, known = bucket["cache_hits"], bucket["cache_known"]
+    _add(row, bucket)
+    peak = bucket["maximum_growth_tokens"]
+    bucket["maximum_growth_tokens"] = growth if peak is None else max(peak, growth)
+    if growth < 1500:
+        bucket["growth_below_1500"] += 1
+        bucket["cache_known_below_1500"] += bucket["cache_known"] - known
+        bucket["cache_hit_and_growth_below_1500"] += bucket["cache_hits"] - hits
+
+
 def summarize(lines: Iterable[str]) -> dict[str, Any]:
     buckets = {key: _bucket() for key in ("all", "initial", "follow_up")}
+    by_catalog = {
+        key: dict(_bucket(), maximum_growth_tokens=None, growth_below_1500=0,
+                  cache_known_below_1500=0, cache_hit_and_growth_below_1500=0)
+        for key in ("unchanged", "membership_changed", "order_changed", "definition_changed", "unknown")
+    }
     recent: OrderedDict[int, tuple[int, int, int | None, str | None]] = OrderedDict()
     pairs = passed = skipped = duplicates = evictions = 0
     peak = None
@@ -69,7 +104,7 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
             skipped += 1
             continue
         previous = recent.get(group)
-        if previous is not None and index <= previous[0]:
+        if previous is not None and (index <= previous[0] or phase < previous[1]):
             duplicates += 1
             continue
         incoming = row.get("input_tokens")
@@ -84,6 +119,7 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
             peak = growth if peak is None else max(peak, growth)
             pairs += 1
             passed += int(growth < 1500)
+            _add_pair(row, by_catalog[_catalog_change(row)], growth)
         recent[group] = index, phase, incoming, model
         recent.move_to_end(group)
         if len(recent) > 1024:
@@ -91,7 +127,9 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
             evictions += 1
         _add(row, buckets["all"])
         _add(row, buckets["initial" if phase == 0 else "follow_up"])
-    for counts in buckets.values():
+    for counts in (*buckets.values(), *by_catalog.values()):
+        if "cache_known_below_1500" in counts and not counts["cache_known_below_1500"]:
+            counts["cache_hit_and_growth_below_1500"] = None
         denominator = counts["cache_measured_input_tokens"]
         counts["cache_read_percent"] = round(100 * counts["cached_input_tokens"] / denominator, 2) if denominator else None
         for field in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_measured_input_tokens",
@@ -100,7 +138,7 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
                         else "catalog_compared" if field.startswith("catalog") else "usage_known")
             if not counts[coverage]:
                 counts[field] = None
-    return {**buckets, "groups_evicted": evictions, "unscoped_records": skipped, "duplicate_or_out_of_order": duplicates,
+    return {**buckets, "phase_one_by_catalog": by_catalog, "groups_evicted": evictions, "unscoped_records": skipped, "duplicate_or_out_of_order": duplicates,
             "phase_one_pairs": pairs, "growth_below_1500": passed, "maximum_growth_tokens": peak}
 
 

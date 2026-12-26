@@ -45,3 +45,62 @@ def test_retry_cannot_replace_unknown_first_request_and_history_is_bounded():
     assert result["phase_one_pairs"] == 0
     assert result["follow_up"]["usage_known"] == 1
     assert summarize(row(i) for i in range(1027))["groups_evicted"] == 3
+
+
+def test_growth_and_hit_must_apply_to_the_same_first_follow_up_not_to_a_retry():
+    lines = [row(i) for i in range(5)]
+    lines += [
+        row(0, 2, 1, tools_changed=0, input_tokens=1599, cached_input_tokens=0),
+        row(0, 3, 1, tools_changed=0, cached_input_tokens=80),
+        row(1, 2, 1, tools_changed=0, input_tokens=1600, cached_input_tokens=220),
+        row(2, 2, 1, tools_changed=1, tool_set_changed=1, input_tokens=1599, cached_input_tokens=1200),
+        row(3, 2, 1, tools_changed=1, tool_set_changed=1, cached_input_tokens=None),
+        row(4, 2, 1, tools_changed=1, tool_set_changed=1, cached_input_tokens=101),
+    ]
+    by = summarize(lines)["phase_one_by_catalog"]
+    same = by["unchanged"]
+    assert same["requests"] == same["cache_known"] == 2
+    assert same["cache_hits"] == same["growth_below_1500"] == 1
+    assert same["cache_hit_and_growth_below_1500"] == 0
+    assert same["cache_read_percent"] == round(22000 / 3199, 2)
+    changed = by["membership_changed"]
+    assert changed["requests"] == 3 and changed["cache_known"] == 1
+    assert changed["cache_hit_and_growth_below_1500"] == 1
+    assert changed["maximum_growth_tokens"] == 1499
+    assert by["unknown"]["cache_hit_and_growth_below_1500"] is None
+
+
+def test_catalog_comparison_partition_and_content_free_unknowns():
+    lines = [row(i, model="CANARY") for i in range(9)]
+    flags = [
+        {"tools_changed": 1, "tool_set_changed": 0, "tool_order_changed": 1},
+        {"tools_changed": 1, "tool_set_changed": 0, "tool_order_changed": 0},
+        {"tools_changed": 1, "tool_set_changed": 0}, {"tools_changed": True},
+        {"tools_changed": 0, "tool_set_changed": 1}, {"tools_changed": 1, "tool_set_changed": "CANARY"},
+        {"tools_changed": 1, "tool_set_changed": 1, "tool_order_changed": 1},
+    ]
+    lines.extend(row(i, 2, 1, model="CANARY", cached_input_tokens=None, **change) for i, change in enumerate(flags))
+    lines.extend([row(7, 3, 1, model="CANARY"), row(8, 2, 1)])
+    report = summarize(lines)
+    by = report["phase_one_by_catalog"]
+    assert by["order_changed"]["requests"] == by["definition_changed"]["requests"] == 1
+    assert by["unknown"]["requests"] == 5
+    assert by["unknown"]["cache_hit_and_growth_below_1500"] is None
+    assert report["phase_one_pairs"] == sum(b["requests"] for b in by.values()) == 7
+    assert "CANARY" not in json.dumps(report)
+
+
+def test_cache_coverage_below_the_limit_cannot_be_borrowed_from_high_growth():
+    result = summarize([row(1), row(2), row(1, 2, 1, tools_changed=0, cached_input_tokens=None),
+                        row(2, 2, 1, tools_changed=0, input_tokens=1600, cached_input_tokens=80)])
+    same = result["phase_one_by_catalog"]["unchanged"]
+    assert same["cache_known"] == 1 and same["growth_below_1500"] == 1
+    assert same["cache_known_below_1500"] == 0
+    assert same["cache_hit_and_growth_below_1500"] is None
+
+
+def test_a_phase_regression_cannot_generate_another_first_transition():
+    result = summarize([row(), row(index=2, phase=1), row(index=3), row(index=4, phase=1)])
+    assert result["phase_one_pairs"] == 1
+    assert result["duplicate_or_out_of_order"] == 1
+    assert result["initial"]["requests"] == 1 and result["follow_up"]["requests"] == 2
