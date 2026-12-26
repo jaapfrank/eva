@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #100 · Proefverbruik apart zichtbaar, 51 controles geslaagd. Twee inhoudelijke vervolgproeven na uitval geslaagd. Bevestig de volledige GitHub-controle en houd de praktijkproeven open.
+Volgende stap: 26 december · #106 · Inkomende bijlage geeft geen automatisch recht op een uitgaande bijlage. Eigenaarsvraag beantwoord tijdens zes lopende deeltaken. Controleer de mislukte WSL-proef bij #100.
 
 ## Voortgang
 
