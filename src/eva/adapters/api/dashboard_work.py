@@ -138,6 +138,23 @@ def install_dashboard_work(app, *, access, runtime):
         require_private_view()
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
+    @app.post("/internal/v1/dashboard/work/privacy")
+    def work_privacy(request: Request, payload: dict):
+        """Check the current binding without fetching, claiming or acknowledging work."""
+        access.require_local_work(request)
+        if request.query_params or payload:
+            raise HTTPException(422, "work scope is server-bound")
+        if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
+            raise HTTPException(403, "work origin differs")
+        require_private_view()
+        from eva.bootstrap.dashboard_work_context import owner_turn
+        try:
+            owner_turn(runtime)
+        except Exception:
+            raise HTTPException(403, "private view unavailable", headers={"Cache-Control": "no-store"}) from None
+        require_private_view()
+        return JSONResponse({"state": "private"}, headers={"Cache-Control": "no-store"})
+
     @app.get("/internal/v1/dashboard/work")
     def jobs(request: Request):
         access.require_local_work(request)

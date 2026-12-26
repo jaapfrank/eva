@@ -33,6 +33,10 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   const route = url.pathname.slice(base.length);
   const json = data => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(data)); };
+  if (route === '/work/privacy') {
+    if (denied) res.statusCode = 403;
+    return json({ state: denied ? 'blocked' : 'private' });
+  }
   if (route === '/work' || route.startsWith('/work/')) {
     active++; maximumActive = Math.max(maximumActive, active);
     res.once('finish', () => active--);
@@ -44,6 +48,8 @@ const server = http.createServer(async (req, res) => {
     let body = ''; for await (const chunk of req) body += chunk;
     const data = JSON.parse(body);
     assert.deepEqual(Object.keys(data), ['work_id']);
+    if (operation === 'context') return json({ contract: 'EvaOwnerWorkContext/v1',
+      work_id: data.work_id, origin: { state: 'unavailable' } });
     let selected = jobs.find(job => job.work_id === data.work_id);
     if (operation === 'stop') {
       if (selected.state === 'call_started') selected.stop_requested = true;
@@ -77,9 +83,13 @@ const server = http.createServer(async (req, res) => {
     const errors = [], external = [];
     page.on('pageerror', error => errors.push(error.message));
     page.on('request', req => { if (!req.url().startsWith('http://127.0.0.1:')) external.push(req.url()); });
-    await page.goto(`http://127.0.0.1:${server.address().port}${base}`);
+    await page.goto(`http://127.0.0.1:${server.address().port}${base}#/?section=work`);
     const area = page.getByRole('region', { name: 'Mijn hulpopdrachten' });
-    await area.getByRole('button', { name: 'Opdracht openen' }).nth(1).click();
+    const history = () => area.getByRole('button', { name: 'Recente afgesloten opdrachten tonen' }).click();
+    const results = area.getByRole('button', { name: 'Resultaat bekijken' });
+    const runningJob = area.getByRole('button', { name: 'Opdracht openen' }).first();
+    await history();
+    await results.first().click();
     await area.getByText('<img src="https://external.invalid/leak"> Bewaard tuinadvies', { exact: true }).waitFor();
     assert.equal(await area.locator('img').count(), 0);
     await area.getByRole('button', { name: 'Opdracht openen' }).first().click();
@@ -89,16 +99,16 @@ const server = http.createServer(async (req, res) => {
     await area.getByRole('button', { name: 'Hervatten met nieuwe poging' }).click();
     await area.getByText('Nieuwe poging ingepland. De vorige poging blijft bewaard.', { exact: true }).waitFor();
     assert.equal(jobs[0].generation, 2);
-    await area.getByRole('button', { name: 'Werk vernieuwen' }).click();
+    await area.getByRole('button', { name: 'Recente opdrachten' }).click();
     await area.getByRole('article', { name: 'Geopende hulpopdracht' }).getByText('Ingepland · poging 2', { exact: true }).waitFor();
     assert.equal(await area.getByRole('article', { name: 'Geopende hulpopdracht' }).count(), 1);
-    await area.getByRole('button', { name: 'Opdracht openen' }).nth(3).click();
+    await area.getByRole('button', { name: 'Opdracht openen' }).nth(1).click();
     await area.getByRole('button', { name: 'Stop deze hulpopdracht' }).click();
     await area.getByText('Stopverzoek opgeslagen. Een lopende berekening kan nog aflopen; het resultaat wordt niet geleverd.', { exact: true }).waitFor();
     assert.equal(jobs[3].state, 'call_started');
     assert.equal(jobs[3].stop_requested, true);
     assert.equal(await area.getByRole('button', { name: 'Hervatten met nieuwe poging' }).count(), 0);
-    await area.getByRole('button', { name: 'Opdracht openen' }).nth(2).click();
+    await results.first().click();
     await area.getByText('<img src="https://external.invalid/leak"> Bewaard tuinadvies', { exact: true }).waitFor();
     const opened = area.getByRole('article', { name: 'Geopende hulpopdracht' });
     await area.getByRole('button', { name: 'Opdracht openen' }).first().click();
@@ -108,30 +118,35 @@ const server = http.createServer(async (req, res) => {
     let response = page.waitForResponse(res => res.url().endsWith('/work'));
     await page.clock.fastForward(5001); await response;
     await page.waitForTimeout(50);
-    assert.equal(getCount(), unchangedGets);
+    assert.equal(getCount(), unchangedGets + 1, 'open work still refreshes progress');
     jobs[0].state = 'call_started';
     await page.clock.fastForward(5001);
     await opened.getByText('Bezig · poging 2', { exact: true }).waitFor();
     Object.assign(jobs[0], work('work:resumed', 'succeeded', 2));
     await page.clock.fastForward(5001);
-    await opened.getByText('Resultaat klaar · poging 2', { exact: true }).waitFor();
+    await opened.getByText('Afgesloten · resultaat ontvangen · poging 2', { exact: true }).waitFor();
     await opened.getByText('<img src="https://external.invalid/leak"> Bewaard tuinadvies', { exact: true }).waitFor();
     const finishedGets = getCount();
     response = page.waitForResponse(res => res.url().endsWith('/work'));
     await page.clock.fastForward(5001); await response;
     await page.waitForTimeout(50);
     assert.equal(getCount(), finishedGets);
-    // Hold the old selection response while the owner chooses a newer task.
-    heldId = 'work:finished';
-    const started = new Promise(resolve => { heldStarted = resolve; });
-    await area.getByRole('button', { name: 'Opdracht openen' }).nth(2).click();
-    await started;
-    await area.getByRole('button', { name: 'Opdracht openen' }).first().click();
+    // A background refresh can overlap selection. Foreground mutations stay disabled while busy.
+    async function holdRefresh() {
+      await runningJob.click();
+      await opened.getByText('Bezig · poging 1', { exact: true }).waitFor();
+      heldId = 'work:running';
+      const started = new Promise(resolve => { heldStarted = resolve; });
+      await page.clock.fastForward(5001);
+      await started;
+      await results.first().click();
+    }
+    await holdRefresh();
     await page.clock.fastForward(15001);
     assert.equal(maximumActive, 1);
     releaseHeld(); heldId = null;
-    await opened.getByText('Resultaat klaar · poging 2', { exact: true }).waitFor();
-    assert.equal(await opened.getByText('Resultaat klaar · poging 1', { exact: true }).count(), 0);
+    await opened.getByText('Afgesloten · resultaat ontvangen · poging 2', { exact: true }).waitFor();
+    assert.equal(await opened.getByText('Afgesloten · resultaat ontvangen · poging 1', { exact: true }).count(), 0);
     // Exercise document visibility independently of headless window activation.
     await page.evaluate(() => {
       Object.defineProperty(document, 'hidden', { configurable: true, value: true });
@@ -159,14 +174,10 @@ const server = http.createServer(async (req, res) => {
     assert.equal(await opened.count(), 0);
     assert.equal(maximumActive, 1);
     denied = false;
-    await area.getByRole('button', { name: 'Werk vernieuwen' }).click();
-    await area.getByRole('button', { name: 'Opdracht openen' }).first().waitFor();
+    await area.getByRole('button', { name: 'Toegang opnieuw controleren' }).click();
+    await history();
     // A denied superseded request must also clear the pending newer selection.
-    heldId = 'work:finished';
-    const deniedStarted = new Promise(resolve => { heldStarted = resolve; });
-    await area.getByRole('button', { name: 'Opdracht openen' }).nth(2).click();
-    await deniedStarted;
-    await area.getByRole('button', { name: 'Opdracht openen' }).first().click();
+    await holdRefresh();
     denied = true; releaseHeld(); heldId = null;
     await area.getByRole('alert').waitFor();
     assert.equal(await opened.count(), 0);
@@ -174,15 +185,15 @@ const server = http.createServer(async (req, res) => {
     await page.clock.fastForward(10001); await page.waitForTimeout(50);
     assert.equal(calls.length, staleDeniedCalls);
     denied = false;
-    await area.getByRole('button', { name: 'Werk vernieuwen' }).click();
-    await area.getByRole('button', { name: 'Opdracht openen' }).first().waitFor();
+    await area.getByRole('button', { name: 'Toegang opnieuw controleren' }).click();
+    await history();
     heldId = 'work:finished';
     const unmountStarted = new Promise(resolve => { heldStarted = resolve; });
-    await area.getByRole('button', { name: 'Opdracht openen' }).nth(2).click();
+    await results.nth(1).click();
     await unmountStarted;
     const aborted = page.waitForEvent('requestfailed', req => req.url().endsWith('/work/get'));
     // Switching away from the dashboard unmounts OwnerWork.
-    await page.evaluate(() => { window.location.hash = '#/workboard'; });
+    await page.evaluate(() => { window.location.hash = '#/?section=overview'; });
     await area.waitFor({ state: 'detached' });
     await aborted;
     releaseHeld(); heldId = null;

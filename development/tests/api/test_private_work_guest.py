@@ -96,3 +96,33 @@ def test_unreadable_privacy_source_is_not_owner_clearance(tmp_path, monkeypatch,
     assert not calls
     assert call(client, "stop").json() == {"operation": "stop", "private_view": False}
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("stage", ["open", "guest", "changed", "revoked"])
+def test_work_privacy_checks_binding_without_reading_work(monkeypatch, stage):
+    from eva.bootstrap import dashboard_work_context
+    checked = []
+    monkeypatch.setattr(private_followup, "guest_present",
+        lambda: stage == "guest" or (stage == "changed" and bool(checked)))
+
+    def verify(runtime):
+        checked.append(True)
+        if stage == "revoked":
+            raise ValueError("private diagnostic")
+
+    monkeypatch.setattr(dashboard_work_context, "owner_turn", verify)
+    client = client_for(lambda *args: pytest.fail("unexpected work access"))
+    url = "/internal/v1/dashboard/work/privacy"
+    headers = owner_work_headers("POST", url)
+    assert client.post(url, json={}).status_code == 401
+    assert client.post(url, json={}, headers=owner_work_headers("POST", "/internal/v1/dashboard/work")).status_code == 403
+    assert client.post(url + "?owner=other", json={}, headers=headers).status_code == 422
+    assert client.post(url, json={"owner": "other"}, headers=headers).status_code == 422
+    assert client.post(url, json={}, headers={**headers, "Origin": "https://other.invalid"}).status_code == 403
+    reply = client.post(url, json={}, headers=headers)
+    assert reply.headers["cache-control"] == "no-store"
+    assert reply.status_code == (200 if stage == "open" else 403)
+    assert "private diagnostic" not in reply.text
+    if stage == "open":
+        assert reply.json() == {"state": "private"}
+    assert len(checked) == (0 if stage == "guest" else 1)

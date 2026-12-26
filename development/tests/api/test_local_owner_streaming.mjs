@@ -416,3 +416,33 @@ test('only the host owner connector supplies work-return proof to Core', {timeou
     await Promise.all([new Promise(r => proxy.close(r)), new Promise(r => upstream.close(r))]);
   }
 });
+
+test('private work monitoring receives a proof only for the signed action path', {timeout:4000}, async () => {
+  const {createHmac} = await import('node:crypto');
+  const token = 'synthetic-work-authority';
+  const path = '/internal/v1/dashboard/work/privacy';
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    seen.push([req.method, req.url, req.headers['x-eva-local-work-proof'], req.headers.origin]);
+    req.resume();
+    res.writeHead(200).end('{}');
+  });
+  upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
+  const proxy = createLocalOwner({ token, port: 0, upstreamPort: upstream.address().port });
+  proxy.listen(0, '127.0.0.1'); await once(proxy, 'listening');
+  try {
+    const origin = 'http://127.0.0.1:' + proxy.address().port;
+    const target = 'http://localhost:' + upstream.address().port;
+    for (const method of ['GET', 'POST']) {
+      const result = await fetch(origin + path, { method, headers: {
+        origin, 'content-type': 'application/json', 'x-eva-local-work-proof': 'untrusted',
+      }, body: method === 'POST' ? '{}' : undefined });
+      await result.text();
+    }
+    const proof = createHmac('sha256', token).update('eva-local-work-route-v1\nPOST\n' + path).digest('hex');
+    assert.deepEqual(seen, [['GET', path, undefined, target], ['POST', path, proof, target]]);
+  } finally {
+    proxy.closeAllConnections(); upstream.closeAllConnections();
+    await Promise.all([new Promise(r => proxy.close(r)), new Promise(r => upstream.close(r))]);
+  }
+});
