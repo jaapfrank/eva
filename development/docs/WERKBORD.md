@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #340 Hindsight vond in de geïsoleerde proef alle zes fictieve onderwerpen terug. Vijf begroetingen zonder semantische zoekslag. Controleer hierna #209 actuele bronnen en toegestane uitwijkroute na een leesfout.
+Volgende stap: 26 december · #209 Drie opeenvolgende vragen met een 503 gaven elk één actuele uitkomst zonder achtergrondtaak. Volgende controle is de persoonskaart en de scheiding van projecten onder #340.
 
 ## Voortgang
 
