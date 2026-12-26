@@ -56,3 +56,24 @@ Standaard toont het programma uitsluitend de huidige omvang, het swapgebruik en 
 Tijdens een rustig venster kan de beheerder dezelfde opdracht als root met `--apply` uitvoeren. Het programma controleert de containeridentiteit, gezondheid, lokale procesgroep, databaseactiviteit en actieve Eva-opdrachten. Het weigert bij swapgebruik en laat ruimte voor gedeelde, gekoppelde en nog te schrijven pagina’s plus 128 MiB. Bij ten minste 64 MiB speelruimte vraagt het één keer maximaal 320 MiB terug met `swappiness=0`. Het werkelijke bedrag kan afwijken. Een gedeeltelijke vrijgave wordt niet herhaald. De controle is een momentopname. Er komt geen timer, vaste geheugenlimiet of systeemwijde ingreep bij. Controleer daarna de responstijd, het swapgebruik en de rustmeting.
 
 Op een tijdelijke PostgreSQL 16.13 met 307 MB proefgegevens, 64 MB gedeelde buffers en vier clients bedroeg de gemiddelde leestijd vóór de aanvraag 0,074 en 0,082 ms. Na een aanvraag van 200 MiB was dit 0,087 en 0,093 ms zonder swap. Een afzonderlijke proef met `memory.high` op 256 MiB gaf 0,222 en 0,221 ms en gebruikte swap. Alle zes reeksen van 40.000 transacties verliepen zonder fouten. Die vaste drempel is niet overgenomen.
+
+## Optionele controle bij terugkerende druk
+
+De WSL-installatie liep na nieuw werk opnieuw op tot 2.663 MiB. Na de eenmalige cachevrijgave van 89 MiB bleef het swapgebruik van PostgreSQL nul. Voor installaties met dit patroon kan systemd iedere vijf minuten een korte controle uitvoeren. Er blijft geen extra proces draaien.
+
+De automatische modus telt het resident geheugen van kern, worker, schermservice en Hindsight-API en het geheugen van de PostgreSQL-container zonder inactieve bestandscache. De kleinere randprocessen ontbreken in deze schatting. Gebruik de volledige rustcontrole voor het oordeel over de grens van 2.600 MiB. De eerste uitvoering gaf een schatting van 2.378 MiB bij een rustmeting van 2.401 MiB. Er werd niets vrijgegeven.
+
+Bij minder dan 2.550 MiB blijft de cache ongemoeid. Daarboven gelden dezelfde rustcontroles als bij de losse opdracht. Geplande starts verder dan drie minuten in de toekomst mogen blijven staan. Werk dat al aan de beurt is, recente activiteit en lopende claims blokkeren de vrijgave. De controle meet de druk opnieuw en trekt voor de aanvraag ook de inactieve bestandscache af. De kernel bepaalt welke pagina’s werkelijk vrijkomen. Dit garandeert geen bovengrens bij een grote actieve werkset of tijdens uitvoering.
+
+Controleer de meting eerst met `python3 -IS src/tools/reclaim_postgres_cache.py --if-needed`. Beoordeel als beheerder de drie bestanden en controleer of de installatiepaden nog vrij zijn. De service draait als root voor toegang tot de lokale Docker-socket en de geheugengroep. Gebruik uitsluitend een vertrouwde lokale installatie en bescherm de bestanden tegen wijzigingen door andere gebruikers.
+
+```sh
+install -o root -g root -m 0644 src/tools/reclaim_postgres_cache.py /usr/libexec/eva2-cache-check.py
+install -o root -g root -m 0644 deploy/appliance/eva2-cache-check.service deploy/appliance/eva2-cache-check.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl start eva2-cache-check.service
+journalctl -u eva2-cache-check.service -n 8
+systemctl enable --now eva2-cache-check.timer
+```
+
+Controleer de volgende cyclus via het journaal en vergelijk de rustmeting na langdurig gebruik. Bij achteruitgang stopt `systemctl disable --now eva2-cache-check.timer` alle volgende controles. Een reeds gestarte controle mag uitlopen. De database en de overige services hoeven hiervoor niet te herstarten.
