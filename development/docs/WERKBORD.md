@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #100 Dezelfde Telegram-update heeft één verwerker. Werkversie en installatie elk 94 controles groen. De bezorggeschiedenis bevat nog afzonderlijke tekstkopieën.
+Volgende stap: 26 december · #184 Werkvenster toetst privétoegang ook bij gepauzeerde bijsturing. Vijf browserproeven, 45 API-controles en de lokale proxy gecontroleerd. De echte eigenaarstoegang geeft alleen een privéstatus terug.
 
 ## Voortgang
 

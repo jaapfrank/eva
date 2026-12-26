@@ -49,6 +49,7 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
       display_name: 'Eva', identity_id: 'synthetic', language: 'nl', pack_sha256: '0'.repeat(64), pack_version: 1,
       state: 'current', temperament: ['warm'], voice_style: { maximum_paragraphs: 3, name: 'warm', qualities: ['helder'] },
     } })); return; }
+    if (resource === 'work/privacy') { assert.equal(req.method, 'POST'); assert.deepEqual(payload, {}); res.end(JSON.stringify({ state: 'private' })); return; }
     if (resource === 'work/projects') {
       assert.equal(req.method, 'POST');
       assert.deepEqual(payload, {});
@@ -125,11 +126,19 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
     await page.getByText('Bewaarde mislukte taak', { exact: true }).waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+    await page.getByRole('searchbox', { name: 'Zoek opdracht' }).fill('Vertrouwelijke zoekterm');
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+    assert.equal(await projects.count(), 0);
+    assert.equal(await page.getByRole('searchbox', { name: 'Zoek opdracht' }).count(), 0);
+    assert.equal(await detail.count(), 0);
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+    await projects.waitFor();
+    assert.equal(await page.getByRole('searchbox', { name: 'Zoek opdracht' }).inputValue(), '');
     await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, value: true }); document.dispatchEvent(new Event('visibilitychange')); });
     await page.waitForFunction(() => !document.querySelector('.work-detail'));
     assert.equal(await page.getByText('Bewaarde mislukte taak', { exact: true }).count(), 0);
     assert.equal(await projects.count(), 0);
-    assert.equal(await page.getByRole('searchbox', { name: 'Zoek opdracht' }).inputValue(), '');
+    assert.equal(await page.getByRole('searchbox', { name: 'Zoek opdracht' }).count(), 0);
     denied = true;
     await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, value: false }); document.dispatchEvent(new Event('visibilitychange')); });
     await page.getByRole('alert').waitFor();
@@ -139,7 +148,7 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
     console.log(JSON.stringify({ contract: 'EvaOwnerWorkOverviewBrowserProof/v1', status: 'passed',
       privateProjects: true, noSessionBindings: true, projectSearch: true, currentZeroOpenCount: true, historyExplicit: true, failedAndUncertainClosed: true,
       actualLinkedPlanningState: true, waitingPlanningVisible: true, historicalSearch: true,
-      exactSourceAndFullResultPreserved: true, hiddenRevocationCleared: true, mobileWidth: 390,
+      exactSourceAndFullResultPreserved: true, pageCacheCleared: true, hiddenRevocationCleared: true, mobileWidth: 390,
       javascriptErrors: 0, externalRequests: 0, modelCalls: 0, liveWrites: 0 }));
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });
