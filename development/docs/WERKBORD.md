@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #344 dashboard hersteld. Zonder huisvoorziening verschijnt de juiste uitleg. De echte pagina opent zonder foutmeldingen en beide herstelkeuzes zijn zichtbaar. Controleer vervolgens onder #340 de gerichte verduidelijking bij twee verklaringen.
+Volgende stap: 26 december · #340 het bestaande abonnementsmodel vroeg in beide richtingen welke map werd bedoeld. Geen titel of actie. Controleer vervolgens gericht terugzoeken in Hindsight en meet of gewone begroetingen die zoekslag overslaan.
 
 ## Voortgang
 
