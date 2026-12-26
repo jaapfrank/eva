@@ -434,32 +434,8 @@ class CameraPhotoConversationActions:
             lines.extend(recent_notice(getattr(turn, "text", "") or "",
                 _read_json_mtime_cached(mp_dir / "proactive-inbox.json"), now))
 
-        # 1b. Always-ready compact Owner Person & Project Card (`owner-person-card.json`, strictly owner-only)
-        if is_owner_turn:
-            try:
-                pc_file = mp_dir / "owner-person-card.json"
-                pc_raw = _read_json_mtime_cached(pc_file)
-                if isinstance(pc_raw, dict):
-                    pc_facts_raw = pc_raw.get("facts")
-                    if isinstance(pc_facts_raw, list):
-                        pc_facts = [
-                            str(f).strip()[:220]
-                            for f in pc_facts_raw[:14]
-                            if isinstance(f, str) and str(f).strip()
-                        ]
-                        if pc_facts:
-                            lines.append(
-                                "Parate persoons- & projectkaart van de eigenaar (geverifieerd langetermijngeheugen uit eerdere gesprekken — zeg nooit dat je buiten dit gesprek niets van de eigenaar weet): "
-                                + " | ".join(pc_facts)
-                            )
-                    pc_style = pc_raw.get("style_mirror")
-                    if isinstance(pc_style, str) and pc_style.strip():
-                        lines.append("Bekende communicatievoorkeuren van de eigenaar: " + pc_style.strip()[:420])
-            except Exception:
-                pass
-
-        # Conversation history belongs to Core's scoped journal, not the
-        # unbound appliance Stage scratch file.
+        # Private person context comes from Core's current scoped sources.
+        # Cached camera context cannot attest to corrections or erasure.
 
         # 3. Direct verbatim recall from Gezins-Kennisbank (`knowledge-bank.json`)
         try:

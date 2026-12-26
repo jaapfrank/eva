@@ -535,7 +535,8 @@ class SleepTimeConsolidator:
             and int(t.get("updated_epoch_ms") or 0) >= cutoff_24h_ms
         )
 
-        pc_facts = len(pc_doc.get("facts") or []) if isinstance(pc_doc.get("facts"), list) else 0
+        items = pc_doc.get("entries" if pc_doc.get("contract") == "EvaOwnerPersonCard/v2" else "facts")
+        pc_facts = len(items) if isinstance(items, list) else 0
         wm_jobs = (
             len(hwm_doc.get("environment_and_active_jobs") or [])
             if isinstance(hwm_doc.get("environment_and_active_jobs"), list)

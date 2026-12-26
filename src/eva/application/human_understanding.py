@@ -336,3 +336,20 @@ def current_learning_chain(reference, source):
     if head["source_ref"] == reference[1] and unavailable_preference(text, selected):
         raise ValueError("local adjustment cannot become a persistent preference")
     return context
+
+
+def owner_card_evidence(memory, installation_id: str) -> dict[str, Any]:
+    """Keep provenance on disk. Private content requires fresh authority on each turn."""
+    context = current_person_context(memory)
+    entries = [{
+        "source_sha256": canonical_sha256(item["source_refs"]),
+        "recorded_at": item["recorded_at"], "epistemic_status": item["epistemic_status"],
+        "outcome": item.get("outcome"), "review_at": item.get("review_at"),
+        "kind": item["kind"],
+    } for item in context["entries"]]
+    return {
+        "contract": "EvaOwnerPersonCard/v2", "updated_at": context["as_of"],
+        "owner_principal_sha256": hashlib.sha256(memory.recall.principal_id.encode()).hexdigest(),
+        "scope_sha256": canonical_sha256([memory.recall.tenant_id, installation_id, memory.recall.principal_id]),
+        "fact_count": len(entries), "entries": entries, "is_execution_permission": False,
+    }
