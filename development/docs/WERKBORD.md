@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #67 Na herstart blijft de wachttijd gelden vanaf de laatste huishoudelijke modelstart. Nieuw signaal na 45 minuten toegelaten, oud signaal niet herhaald. Werkversie en installatie elk 50 controles groen.
+Volgende stap: 26 december · #100 Dezelfde Telegram-update heeft één verwerker. Werkversie en installatie elk 94 controles groen. De bezorggeschiedenis bevat nog afzonderlijke tekstkopieën.
 
 ## Voortgang
 

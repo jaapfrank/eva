@@ -17,6 +17,7 @@ from eva.adapters.postgres.operational_timeline import (
     operational_checkpoints,
     TimelineScope,
 )
+from eva.adapters.postgres.scope import try_execution_lock
 from eva.application.telegram_ingress import (
     TelegramCoreReply,
     TelegramInboundMessage,
@@ -47,6 +48,11 @@ class PostgresTelegramIngressStore:
         )
         self._timeline = PostgresOperationalTimeline(engine, self._scope)
         self._delivery_lease_seconds = delivery_lease_seconds
+
+    def processing_batch(self):
+        """One ordered consumer of the installation's shared Telegram offset."""
+        return try_execution_lock(self._engine,
+            f"eva:telegram-ingress:{self._scope.tenant_id}:{self._scope.installation_id}")
 
     @staticmethod
     def _thread_id(update_id: int) -> str:

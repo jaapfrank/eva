@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from threading import Event, Lock
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -312,6 +312,11 @@ class TelegramDelegatedWorkCommandsPort(Protocol):
     ) -> GroundedReply | None: ...
 
 
+@runtime_checkable
+class _OrderedIngressPort(Protocol):
+    def processing_batch(self) -> AbstractContextManager[bool]: ...
+
+
 class TelegramIngressStorePort(Protocol):
     def next_offset(self) -> int: ...
 
@@ -423,7 +428,10 @@ class TelegramIngressWorker:
                     if shutdown.wait(delay):
                         break
             try:
-                return future.result()
+                result = future.result()
+                if result == "busy":
+                    shutdown.wait(1)
+                return result
             except _ReplyDeferred as error:
                 # The durable deadline gates this send across restarts. Poll
                 # for other recipients and STOP without spinning on the offset.
@@ -485,6 +493,15 @@ class TelegramIngressWorker:
         updates = self._provider.poll(offset=self._store.next_offset())
         if not updates:
             return "idle"
+        # Poll outside the lock. A second consumer must not count contention
+        # as a processing failure, change the offset or send a second reply.
+        batch = self._store.processing_batch() if isinstance(self._store, _OrderedIngressPort) else nullcontext(True)
+        with batch as acquired:
+            if not acquired:
+                return "busy"
+            return self._process_updates(updates)
+
+    def _process_updates(self, updates: tuple[TelegramInboundMessage, ...]) -> str:
         deferred: dict[str, int] = {}
         finished = getattr(self._store, "update_finished", None)
         for message in sorted(updates, key=lambda item: item.update_id):
