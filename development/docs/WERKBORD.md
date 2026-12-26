@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #106 · Bron en licentie blijven bij updates behouden, vervangen bestanden krijgen actuele zoekwoorden en alleen de stappen gaan automatisch mee. 257 controles groen in bron en installatie.
+Volgende stap: 26 december · #73 · Per Codex-aanvraag staan tokenaantallen, cachelezing, duur en wijzigingen in gereedschappen bij elkaar. 1.070 modeltests en vier procesproeven groen in bron en installatie.
 
 ## Voortgang
 

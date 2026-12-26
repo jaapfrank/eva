@@ -325,6 +325,13 @@ def test_duplicate_raw_completion_is_a_sanitized_protocol_failure() -> None:
                     usage_limits=UsageLimits(request_limit=1),
                 )
         assert failure.value.category == "protocol"
+        with pytest.raises(CodexProviderError):
+            session.consume_raw_usage()
+        observed = session.observation
+        assert observed["input_tokens"] is observed["cached_input_tokens"] is None
+        assert observed["duration_ms"] is not None
+        await asyncio.sleep(0.01)
+        assert observed == session.observation
 
     asyncio.run(run())
 

@@ -1,0 +1,98 @@
+"""Ephemeral comparisons of offered tools within a single run. No persistent identity."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from hashlib import sha256
+import json
+from secrets import randbits
+from time import monotonic
+from typing import Any, Iterator
+
+
+@dataclass
+class _Series:
+    group: int = field(default_factory=lambda: randbits(53))
+    phase: int = 0
+    request: int = 0
+    previous: tuple[bytes, ...] | None = None
+
+
+_current: ContextVar[_Series | None] = ContextVar("request_series", default=None)
+
+
+@contextmanager
+def request_series() -> Iterator[None]:
+    token = _current.set(_Series())
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
+@contextmanager
+def request_phase() -> Iterator[None]:
+    series = _current.get() or _Series()
+    series.phase += 1
+    token = _current.set(series)
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
+def _digest(value: object) -> bytes:
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).digest()
+
+
+def _tools(tools: list[Any]) -> Iterator[dict[str, Any]]:
+    for tool in tools:
+        if isinstance(tool, dict):
+            if tool.get("type") == "namespace" and isinstance(tool.get("tools"), list):
+                yield from _tools(tool["tools"])
+            else:
+                yield tool
+
+
+class RequestMeasurement:
+    """Snapshot just the counters at dispatch. Never keep the body or publish its digests."""
+
+    def __init__(self, body: dict[str, Any], *, route: str) -> None:
+        series = _current.get() or _Series()
+        series.request += 1
+        tools = body.get("tools") or []
+        catalog = list(_tools(tools))
+        names = [_digest((t.get("type"), t.get("name"))) for t in catalog]
+        current = (_digest(tools), _digest(sorted(n.hex() for n in names)), _digest([n.hex() for n in names]))
+        previous, series.previous = series.previous, current
+        model = body.get("model")
+        self.fields: dict[str, Any] = {
+            "request_group": series.group,
+            "request_index": series.request,
+            "phase_index": max(0, series.phase - 1),
+            "route": route if route in ("sdk", "direct", "research") else None,
+            "model": model if model in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "gpt-6-sol",
+                                       "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-luna", "gpt-5.4-mini") else None,
+            "tool_count": len(catalog),
+            "tools_changed": None if previous is None else int(current[0] != previous[0]),
+            "tool_set_changed": None if previous is None else int(current[1] != previous[1]),
+            "tool_order_changed": (None if previous is None or current[1] != previous[1]
+                                   else int(current[2] != previous[2])),
+            "input_tokens": None, "output_tokens": None, "cached_input_tokens": None,
+            # The Codex receipt does not establish a write or the lifetime of a cache entry.
+            "cache_write_tokens": None, "cache_lifetime_seconds": None,
+        }
+        self._start = monotonic()
+        self._duration: int | None = None
+
+    def finish(self) -> None:
+        if self._duration is None:
+            self._duration = round((monotonic() - self._start) * 1000)
+
+    def usage(self, incoming: int, outgoing: int, cached: Any) -> None:
+        self.fields.update(input_tokens=incoming, output_tokens=outgoing,
+                           cached_input_tokens=cached if type(cached) is int and 0 <= cached <= incoming else None)
+
+    def observation(self) -> dict[str, Any]:
+        return {**self.fields, "duration_ms": self._duration}
