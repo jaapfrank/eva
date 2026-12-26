@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #342 · Eén eerder onopgepakte opdracht afgerond. Wachten op de beheerde lijst en het geladen profiel controleren. Ook #475 en #476 actief. 69 opstartproeven groen. Echte ontvangst blijft open.
+Volgende stap: 26 december · RAM · Lokale tokentellers na één minuut rust vrijgegeven en opnieuw offline gecontroleerd. Volg het verbruik na nieuw werk en controleer de integratie op GitHub.
 
 ## Voortgang
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer
 from eva.adapters.model.tool_namespaces import direct_tool_hints, function_defer_loading
 from eva.adapters.model.tool_relevance import compact_catalog, preference_for_turn
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
@@ -17,7 +18,6 @@ import asyncio
 import base64
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
-from functools import lru_cache
 import hashlib
 import bisect
 import json
@@ -209,30 +209,25 @@ class _InputBudgetError(ConversationModelInputBudgetExceeded):
 # A local envelope estimate, not a claim about a private model's tokenizer or
 # wire framing. In particular, tiktoken does not map gpt-6-astra. Keep the
 # provider's reported usage as the authoritative token measurement.
-_INPUT_ENCODING = "o200k_base"
 _INPUT_ENCODING_URL = "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken"
 _INPUT_ENCODING_SHA256 = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
 _INPUT_FRAMING_RESERVE_TOKENS = 256
 
 
-@lru_cache(maxsize=1)
+@idle_tokenizer
 def _input_tokenizer() -> Any:
     """Load pinned local tokenizer data; admission never downloads a vocabulary."""
-    import tiktoken
-
     cache_directory = os.environ.get("TIKTOKEN_CACHE_DIR") or str(
         Path(__file__).with_name("tokenizer_data")
     )
     cache_path = Path(cache_directory) / hashlib.sha1(_INPUT_ENCODING_URL.encode()).hexdigest()
     try:
-        if hashlib.sha256(cache_path.read_bytes()).hexdigest() != _INPUT_ENCODING_SHA256:
+        data = cache_path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != _INPUT_ENCODING_SHA256:
             raise ValueError("tokenizer data hash differs")
     except (OSError, ValueError) as error:
         raise ConversationModelError("conversation input tokenizer data is unavailable or differs") from error
-    # tiktoken's public loader honors this cache. Its data has already been
-    # verified, so it cannot enter the runtime download path.
-    os.environ["TIKTOKEN_CACHE_DIR"] = cache_directory
-    return tiktoken.get_encoding(_INPUT_ENCODING)
+    return from_verified_bytes(data, name="o200k_base")
 
 
 _MODEL_LEASE_READER_GID = 65532

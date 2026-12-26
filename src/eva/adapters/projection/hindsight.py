@@ -20,7 +20,6 @@ import json
 import logging
 import math
 import os
-from functools import lru_cache
 from pathlib import Path
 import re
 import socket
@@ -34,6 +33,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Protocol
 
+from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer
 from eva.application.memory import (
     ConversationMemoryDocument,
     MemoryRetentionReceipt,
@@ -197,22 +197,20 @@ def hindsight_http_json_request(
 _RECALL_ENCODING_SHA256 = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
 
 
-@lru_cache(maxsize=1)
+@idle_tokenizer
 def _recall_tokenizer() -> Any:
     """Use the same verified local vocabulary cache as conversation admission."""
-    import tiktoken
-
     cache_directory = os.environ.get("TIKTOKEN_CACHE_DIR") or str(
         Path(__file__).parent.parent / "model" / "tokenizer_data"
     )
     cache_path = Path(cache_directory) / hashlib.sha1(_RECALL_ENCODING_URL.encode()).hexdigest()
     try:
-        if hashlib.sha256(cache_path.read_bytes()).hexdigest() != _RECALL_ENCODING_SHA256:
+        data = cache_path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != _RECALL_ENCODING_SHA256:
             raise ValueError("tokenizer data hash differs")
     except (OSError, ValueError) as error:
         raise HindsightProjectionProtocolError("recall tokenizer data unavailable or differs") from error
-    os.environ["TIKTOKEN_CACHE_DIR"] = cache_directory
-    return tiktoken.get_encoding("cl100k_base")
+    return from_verified_bytes(data, name="cl100k_base")
 
 
 def _bounded_recall_query(text: str) -> str:
