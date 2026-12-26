@@ -16,6 +16,7 @@ from uuid import UUID
 
 from eva.application.conversation import ConversationTurn, GroundedReply
 from eva.application.conversation_reply import ConversationReplyContext
+from eva.application.telegram_reply import Measurement, TelegramCoreReply as TelegramCoreReply
 from eva.application.telegram_group_consent import TelegramGroupConsentResponder
 from eva.application.telegram_pairing import (
     TelegramDynamicBindingResolverPort,
@@ -240,20 +241,6 @@ class TelegramPrincipalBindings:
 
 
 @dataclass(frozen=True, slots=True)
-class TelegramCoreReply:
-    conversation_id: str
-    message_id: str
-    text: str
-    text_sha256: str
-    ephemeral: bool = False
-    # In-memory continuation only. Never serialize a callback into a prepared reply.
-    on_delivered: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
-    vault_request_id: str | None = field(default=None, repr=False, compare=False)
-    group_consent_operation: str | None = None
-    private_binding_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class TelegramIngressJob:
     message: TelegramInboundMessage
     principal_id: str
@@ -376,6 +363,7 @@ class TelegramIngressWorker:
         callback_handler: Callable[[str, TelegramInboundMessage], str | None] | None = None,
         on_private_delivery: Callable[[str, str], None] | None = None,
         bindings_reader: Callable[[], TelegramPrincipalBindings] | None = None,
+        on_private_measurement: Measurement | None = None,
     ) -> None:
         if delegated_work_commands is not None and (
             tenant_id is None or installation_id is None
@@ -394,6 +382,7 @@ class TelegramIngressWorker:
         self._tenant_id = tenant_id
         self._installation_id = installation_id
         self._on_private_delivery = on_private_delivery
+        self._on_private_measurement = on_private_measurement
         self._reply_drafts = reply_drafts
         self._streaming_core = streaming_core
         self._draft_clock = draft_clock
@@ -655,9 +644,11 @@ class TelegramIngressWorker:
             job = self._store.admit(message, principal_id=principal_id, private_grant=private_grant)
             if job is None:
                 continue
+            elapsed_ms = usage = None
             outgoing_text: str | None = None
             on_delivered = None
             if job.reply is None:
+                started = monotonic()
                 if job.phase == "command_claimed":
                     if job.command_deadline is not None and job.command_deadline > self._now():
                         deferred[message.chat_id] = 3
@@ -737,6 +728,7 @@ class TelegramIngressWorker:
                         continue
                     self._store.fail_processing(job, error, now=self._now())
                     return "processing_failed"
+                elapsed_ms, usage = (monotonic() - started) * 1000, getattr(reply, "model_usage", None)
                 outgoing_text = reply.text
                 if (
                     not had_reply_before_core
@@ -813,9 +805,12 @@ class TelegramIngressWorker:
             self._store.acknowledge_delivery(
                 claimed, provider_message_id, now=self._now()
             )
-            if private_text and self._on_private_delivery is not None:
+            if private_text:
                 try:
-                    self._on_private_delivery(claimed.principal_id, claimed.message.chat_id)
+                    if self._on_private_measurement is not None:
+                        self._on_private_measurement(claimed.principal_id, claimed.message.chat_id, elapsed_ms, usage)
+                    elif self._on_private_delivery is not None:
+                        self._on_private_delivery(claimed.principal_id, claimed.message.chat_id)
                 except Exception as error:
                     logging.getLogger(__name__).warning("Turn observation failed: %s", type(error).__name__)
             if on_delivered is not None:
@@ -1068,7 +1063,7 @@ class TelegramIngressWorker:
             reply.conversation_id,
             reply.message_id,
             reply.text,
-            reply.text_sha256,
+            reply.text_sha256, model_usage=getattr(reply, "model_usage", None),
         )
 
     def _private_recipient_current(

@@ -622,3 +622,77 @@ def test_pair_confirmation_cannot_use_an_old_owner_after_poll(timeline_engine, m
     assert worker.run_once() == "processed"
     assert store.resolve(telegram_user_id=404, chat_id="404") is None
     core.respond.assert_not_called()
+
+
+@pytest.mark.parametrize("route", ["normal", "rate_limit", "ambiguous", "revoked"])
+def test_observation_waits_for_confirmed_private_receipt(timeline_engine, monkeypatch, tmp_path, route):
+    from types import SimpleNamespace
+    from eva.application.conversation import ConversationModelUsage, GroundedReply
+    from eva.application.household_head_settings import HouseholdHeadSettings
+    from eva.application.household_observation import HouseholdObservationLedger
+    from eva.bootstrap.telegram_ingress import InProcessLivingCoreTurnAdapter
+
+    path = tmp_path / "ledger.json"
+    ledger = HouseholdObservationLedger(state_file=path, release_id="sample")
+    msg = TelegramInboundMessage(97, "101", 41, 101, NOW, "PrivateQuestion")
+    current = _private_bindings()
+    api = Mock()
+    api.poll.side_effect = lambda offset: (msg,) if offset <= msg.update_id else ()
+    ctx = dict(allowed=True, person_principal_id="first", speaker_role="gezinshoofd")
+    monkeypatch.setattr(HouseholdHeadSettings, "build_turn_context", lambda *_a, **_kw: ctx)
+    calls = []
+
+    def respond(turn, *_):
+        nonlocal current
+        calls.append(True)
+        if route == "revoked":
+            current = _private_bindings(_RENEWED_BINDING)
+        return GroundedReply(turn.conversation_id, turn.message_id, "PrivateAnswer", (), turn.occurred_at,
+            "synthetic", model_usage=ConversationModelUsage.measured(
+                model_attempts=2, tool_calls=1, input_tokens=81, output_tokens=7))
+
+    runtime = SimpleNamespace(_household_observation=ledger, _dashboard_owner_principal_id="first",
+                              admit_turn_audience=lambda *_: None, respond=respond, after_response=lambda *_: None)
+    core = InProcessLivingCoreTurnAdapter(runtime, tenant_id="test", installation_id="proof")
+
+    def snapshot():
+        return ledger.snapshot(include_external_probe=False)["daily_measurements"]
+
+    def send(*args):
+        assert not snapshot()
+        if route == "rate_limit" and api.send_reply.call_count == 1:
+            raise TelegramProviderRateLimited(7)
+        if route == "ambiguous":
+            raise TimeoutError("lost confirmation")
+        return "telegram:101:501"
+
+    api.send_reply.side_effect = send
+
+    def resume(seconds):
+        store = PostgresTelegramIngressStore(timeline_engine, tenant_id="test", installation_id=f"measure-{route}")
+        worker = TelegramIngressWorker(api, core, store, current, bindings_reader=lambda: current,
+                                       on_private_measurement=core.observe_private_delivery)
+        monkeypatch.setattr(worker, "_now", lambda: NOW + timedelta(seconds=seconds))
+        return worker.run_once()
+
+    if route == "rate_limit":
+        with pytest.raises(TelegramProviderRateLimited):
+            resume(0)
+        assert not snapshot()
+        assert resume(7) == "processed"
+    else:
+        assert resume(0) == ("delivery_ambiguous" if route == "ambiguous" else "processed")
+    assert calls == [True]
+    if route in {"ambiguous", "revoked"}:
+        assert not snapshot()
+        return
+    assert resume(10) == "idle"
+    day, = snapshot()
+    assert day["turns"] == 1 and day["cost_eur"] is None
+    if route == "normal":
+        assert day["mean_reply_ms"] >= 0 and day["complete"] is True
+        assert (day["model_attempts"], day["input_tokens"], day["output_tokens"]) == (2, 81, 7)
+    else:
+        assert day["mean_reply_ms"] is day["model_attempts"] is day["input_tokens"] is None
+        assert day["complete"] is False
+    assert not any(word in path.read_text() for word in ("PrivateQuestion", "PrivateAnswer", "first"))

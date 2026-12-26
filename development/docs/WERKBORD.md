@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #16 · Dashboard en kamer leggen dagelijkse antwoordtijd en gemeten verbruik vast. 117 controles op beide versies. Controleer Telegram voor gezamenlijke installatie.
+Volgende stap: 26 december · #16 · Bevestigde Telegrambezorging gemeten. 50 databaseproeven en 177 controles. Wacht voor installatie op lopende opdracht. Controleer eerst de vastgelopen wachtrij onder #342.
 
 ## Voortgang
 

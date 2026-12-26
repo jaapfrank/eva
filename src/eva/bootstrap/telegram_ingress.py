@@ -34,7 +34,7 @@ from eva.adapters.postgres.telegram_group_consent import (
 from eva.adapters.postgres.telegram_ingress import PostgresTelegramIngressStore
 from eva.adapters.postgres.telegram_pairing import PostgresTelegramPairingStore
 from eva.application.conversation import (
-    ConversationTurn,
+    ConversationModelUsage, ConversationTurn,
     stream_conversation_text,
 )
 from eva.application.memory_audience import MemoryAudience
@@ -78,7 +78,8 @@ class InProcessLivingCoreTurnAdapter:
         self._photo_sender = photo_sender
         self._local_context = LocalTelegramContext()
 
-    def observe_private_delivery(self, principal_id: str, chat_id: str) -> None:
+    def observe_private_delivery(self, principal_id: str, chat_id: str, elapsed_ms: float | None = None,
+                                 usage: ConversationModelUsage | None = None) -> None:
         """A delivered reply proves one turn, never a particular model call."""
         from eva.application.household_head_settings import HouseholdHeadSettings
 
@@ -94,7 +95,8 @@ class InProcessLivingCoreTurnAdapter:
         # A display name is not a stable identity. Attribute other verified
         # family turns to the household without guessing an individual.
         member = "owner" if principal_id == owner else "household-shared"
-        ledger.record_turn(principal_id=member, channel="telegram", used_model=False)
+        ledger.record_turn(principal_id=member, channel="telegram", used_model=None,
+                           elapsed_ms=elapsed_ms, model_usage=usage)
 
     def _build_turn(
         self,
@@ -185,7 +187,7 @@ class InProcessLivingCoreTurnAdapter:
             turn.message_id,
             fitted,
             hashlib.sha256(fitted.encode("utf-8")).hexdigest(),
-            vault_request_id=_verified_card_id(self._runtime, turn),
+            vault_request_id=_verified_card_id(self._runtime, turn), model_usage=getattr(reply, "model_usage", None),
         )
 
     def _core_reply(self, turn: ConversationTurn, message: TelegramInboundMessage, last: Any) -> TelegramCoreReply:
@@ -512,7 +514,8 @@ def _compose_worker(
         installation_id=installation_id,
         reply_drafts=provider,
         streaming_core=core,
-        on_private_delivery=getattr(core, "observe_private_delivery", None),
+        on_private_delivery=None if isinstance(core, InProcessLivingCoreTurnAdapter) else getattr(core, "observe_private_delivery", None),
+        on_private_measurement=core.observe_private_delivery if isinstance(core, InProcessLivingCoreTurnAdapter) else None,
         pocket_confirmation=(
             None if pocket_approval is None else _pocket_confirmation_handler(
                 pocket_approval, tenant_id=tenant_id, installation_id=installation_id,
