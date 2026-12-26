@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #364 Gastcontrole op vaste MCP-gateway, eigenaarsmandaat en opgeslagen resultaten geplaatst. Kern en werker gecontroleerd met gelijke profielen. Zes regressies hersteld en 236 proeven groen. De vergelijking via Instellingen staat open.
+Volgende stap: 26 december · #184 Gastbeurten in de kern en werker slaan hervatting, privégeschiedenis en bijgevoegde context over. De volgende eigenaar behoudt de gewone route. Zes regressiegevallen groen. Oud versieverschil in de afzonderlijke spraakinstallatie blijft open.
 
 ## Voortgang
 
