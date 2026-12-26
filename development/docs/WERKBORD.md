@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #353 Echte spraakkeuze van de wizard opgenomen in de wandproef. Vijf overdrachten bij tik of lokaal wekwoord slagen in Chromium op de bronversie en met de schermmodules. Ook vervolgbeurten, afscheid, opnieuw verbinden en onderbroken privéverbinding gecontroleerd. Fysieke hoorproef blijft open.
+Volgende stap: 26 december · #456 · Twee exacte voorbeelden maken de energieberekening vindbaar voor de eigenaar. De kluisproeven volgen de berichtfasen en toetsen afscherming. 73 controles geslaagd in de werkmap en met de geïnstalleerde kernmodules. Herhaal de volledige controle op GitHub.
 
 ## Voortgang
 
