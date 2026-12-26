@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #209 De dubbele late bronuitkomst gaf één afspeelbeurt in dezelfde open WebRTC-sessie. Fysieke hoorbaarheid blijft open. Vergelijk bij #100 de verwerking van één bericht op gekoppelde en onbevoegde kanalen.
+Volgende stap: 26 december · #67 Na herstart blijft de wachttijd gelden vanaf de laatste huishoudelijke modelstart. Nieuw signaal na 45 minuten toegelaten, oud signaal niet herhaald. Werkversie en installatie elk 50 controles groen.
 
 ## Voortgang
 
