@@ -240,7 +240,7 @@ class FamilyAndMemoryMixin:
         if actie == "werk_persoonsvoorkeur_bij":
             return store.update_person_card(person_key=p_key, operation=operatie, entry_text=inhoud or titel, match_or_replace=zoek_v or doel_id)
         if actie == "bewaar_skill":
-            res = store.save_skill(skill_id=doel_id or titel, title=titel or doel_id, triggers=str(arguments.get("triggers_komma") or "").strip(), summary=zoek_v or titel or doel_id, content_md=inhoud)
+            res = store.save_skill(skill_id=doel_id, title=titel or doel_id, triggers=str(arguments.get("triggers_komma") or "").strip(), summary=zoek_v or titel or doel_id, content_md=inhoud)
             if res.get("ok"):
                 self._sync_unified_skills_index()
             return res

@@ -92,6 +92,17 @@ def _record(hub, cid, **overrides):
     (hub.capabilities_dir / (cid + ".json")).write_text(json.dumps(data))
 
 
+def _verified(hub, cid, title, description, code=None, cases=None):
+    checks = cases or [{"x": n, "_expect": {"value": 2*n}} for n in (2, 5)]
+    result = hub.handle_capability_tool({
+        "action": "create_or_update", "capability_id": cid, "service_id": "", "title": title,
+        "description": description,
+        "python_code": code or "def run_capability(ctx, params): return {'value': 2 * params['x']}",
+        "params_json": json.dumps({**{k: v for k, v in checks[0].items() if k != "_expect"}, "_checks": checks}),
+    }, autonomous=True)
+    assert result["ok"] and result["verified"]
+
+
 def _context(hub, text, principal="owner"):
     actions = CameraPhotoConversationActions(
         lambda: SimpleNamespace(_dashboard_owner_principal_id="owner"),
@@ -108,8 +119,8 @@ def _context(hub, text, principal="owner"):
 def test_matching_uses_full_metadata_without_filling_context_with_unrelated_skills(hub):
     for i in range(10):
         _record(hub, f"unrelated_{i}")
-    _record(hub, "export_a", title="CSV")
-    _record(hub, "export_b", description="onderdeel " * 18 + "papierbreedte in mm")
+    _verified(hub, "export_a", "CSV", "Waarden")
+    _verified(hub, "export_b", "Afronden", "onderdeel " * 18 + "papierbreedte in mm")
     assert "export_a" in _context(hub, "Kun je de CSV controleren?")
     assert "export_b" in _context(hub, "Bereken de papierbreedte")
     assert "unrelated" not in _context(hub, "Kun je de CSV controleren?")
@@ -119,6 +130,13 @@ def test_matching_uses_full_metadata_without_filling_context_with_unrelated_skil
 def test_legacy_skill_matches_its_input_names_but_no_other_source_literals(hub):
     code = "def run_capability(ctx, data): return {'secretlabel': data.get('thickness', 1) * data['width']}"
     _record(hub, "panel", python_code=code, code_sha256=hashlib.sha256(code.encode()).hexdigest())
+    assert "panel" not in _context(hub, "width")
+    from eva.operations.mcp_plugins.discovery import input_fields
+    assert set(input_fields(code).split()) == {"thickness", "width"}
+    # A legacy record can be searched manually, but automatic suggestions need real checks.
+    _verified(hub, "panel", "Afronden", "Waarden",
+              "def run_capability(ctx, params): return {'area': params['width'] * params['thickness']}",
+              [{"width": n, "thickness": 2, "_expect": {"area": n*2}} for n in (3, 5)])
     for name in ("width", "thickness"):
         context = _context(hub, name)
         assert "panel" in context and "secretlabel" not in context
@@ -126,7 +144,7 @@ def test_legacy_skill_matches_its_input_names_but_no_other_source_literals(hub):
 
 
 def test_owner_only_no_invalid_or_external_code_in_automatic_suggestions(hub):
-    _record(hub, "billing", title="Omrekening")
+    _verified(hub, "billing", "Omrekening", "Waarden")
     _record(hub, "bad_digest", title="Omrekening", code_sha256="broken")
     _record(hub, "bad_state", title="Omrekening", verified=False)
     _record(hub, "external", title="Omrekening", service_id="private")

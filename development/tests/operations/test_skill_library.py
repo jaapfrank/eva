@@ -151,3 +151,52 @@ def test_never_reads_oversized_files_or_fifos(catalog):
     path.unlink()
     os.mkfifo(path)
     assert "skill_error" in hub.discover_tools_catalog("skill:pocock-tdd")
+
+
+def test_skill_identifiers_survive_tool_import_update_and_reopen(tmp_path):
+    from eva.operations.hermes_working_memory import HermesWorkingMemoryStore
+    import yaml
+
+    store = HermesWorkingMemoryStore(UniversalIntegrationHub(tmp_path).mp_dir)
+    for name in ("x", "nl", "hand-over"):
+        folder = store.skills_dir / name
+        folder.mkdir()
+        (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Check the spare parts.\n---\nInspect {name}.")
+
+    def invoke(action, name, **kwargs):
+        return dispatch_hub_tool(UniversalIntegrationHub(tmp_path), "beheer_werkgeheugen_en_skills",
+                                 {"actie": action, "doel_of_skill_id": name, **kwargs})
+
+    def save(name, value):
+        result = invoke("bewaar_skill", name, titel="Controle", inhoud_of_stappenplan=value,
+                        zoek_of_vervang_tekst="Tel de onderdelen.")
+        assert result["ok"] and result["skill"]["skill_id"] == name
+        document = (store.skills_dir / name / "SKILL.md").read_text()
+        fields = yaml.safe_load(document.split("---")[1])
+        assert fields["name"] == name and fields["description"] == "Tel de onderdelen."
+        return result["skill"]["version"]
+
+    for name in ("x", "nl", "hand-over"):
+        result = invoke("laad_skill", name)
+        assert result["ok"] and result["content_md"].endswith(f"Inspect {name}.")
+        assert save(name, "Controleer na afloop.") == 2
+        assert "Controleer na afloop." in invoke("laad_skill", name)["content_md"]
+
+    assert not store.match_skills_for_text("Een taxi bestellen")
+    assert [r["skill_id"] for r in store.match_skills_for_text("Gebruik x")] == ["x"]
+    assert save("x-", "separate") == 1
+    assert not invoke("bewaar_skill", "../x", titel="Controle", inhoud_of_stappenplan="oversized")["ok"]
+    assert "Controleer na afloop." in invoke("laad_skill", "x")["content_md"]
+    auto = invoke("bewaar_skill", "", titel="Kleur van onderdeel", inhoud_of_stappenplan="Kijk goed.")
+    assert auto["skill"]["skill_id"] == "kleur-van-onderdeel"
+    prefix = "a" * 63
+    for name, value in ((prefix, "green"), (prefix + "b", "amber"), (prefix + "c", "blue")):
+        assert save(name, value) == 1
+    assert save(prefix + "b", "orange") == 2
+    for invalid in (prefix + "bc", "../" + prefix, ""):
+        assert not invoke("verwijder_skill", invalid)["ok"]
+    assert not invoke("bewaar_skill", prefix + "bc", titel="Controle", inhoud_of_stappenplan="oversized")["ok"]
+    assert invoke("verwijder_skill", prefix + "c")["ok"]
+    assert "green" in invoke("laad_skill", prefix)["content_md"]
+    assert "orange" in invoke("laad_skill", prefix + "b")["content_md"]
+    assert not (store.skills_dir / (prefix + "c")).exists()
