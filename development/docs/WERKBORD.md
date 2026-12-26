@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #353 en #456 · Koude tik bij drukke hoofdthread opgevangen en geïnstalleerd. Drie tikken en twee wekwoorden gecontroleerd met geïsoleerde WebRTC.
+Volgende stap: 26 december · #67 · Voorbereiding en beoordeling van privéconcepten krijgen alleen de eigen gegevens en beslisruimte. Meet het uurverbruik na nieuw gebruik.
 
 ## Voortgang
 
