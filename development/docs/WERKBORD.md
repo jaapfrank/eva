@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · 240.000 PostgreSQL-proeflezingen zonder fouten. Gerichte cachevrijgave getest zonder swap. Controleer in #342 herhaalde broncontext na de echte uitval op de staplimiet.
+Volgende stap: 26 december · #342 Bij 21 fictieve bronlezingen daalde modelcontext voor dit onderdeel van 21.655 naar 5.716 bytes met behoud van toegang. Controleer hierna #184 terugmelding bij een geblokkeerde opdracht.
 
 ## Voortgang
 
