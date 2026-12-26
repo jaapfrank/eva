@@ -8,7 +8,13 @@ export EVA_COMPOSE_HTTP_PORT=18765
 export EVA_COMPOSE_HINDSIGHT_URL=http://127.0.0.1:8888
 base=http://127.0.0.1:${EVA_COMPOSE_HTTP_PORT}
 work="$(mktemp -d)"
-trap 'docker compose down --volumes --remove-orphans; rm -rf -- "$work"' EXIT
+recovery_network=""
+cleanup() {
+  docker compose down --volumes --remove-orphans
+  if [[ -n "$recovery_network" ]]; then docker network rm "$recovery_network"; fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
 report_failure() {
   docker compose ps --all || true
   # Only these synthetic CI containers, with even their local secrets filtered.
@@ -213,7 +219,7 @@ except HTTPError as error:
     detail = re.sub(r"(?:postgresql|http)[^\s\"]+", "<address-redacted>", detail)
     detail = re.sub(r"[A-Za-z0-9_=-]{24,}", "<id-redacted>", detail)
     raise AssertionError(f"Isolated provider turn returned HTTP {error.code}: {detail[:450]}") from None
-assert response["text"] == "Dit antwoord komt uit de geïsoleerde modelproef."
+assert re.fullmatch(r"Mijn proefcode is [a-f0-9]{16}\.", response["text"])
 scope = external_timeline_scope(instance["tenant_id"], instance["installation_id"], "fixture scope missing")
 with psycopg.connect((secret / "database-dsn").read_text().strip()) as connection:
     connection.execute("SET LOCAL ROLE eva_runtime")
@@ -232,10 +238,11 @@ docker compose exec -T wizard python -c 'from pathlib import Path; assert not Pa
 # The fixture is isolated from the wizard. Snapshot the real journal before
 # switching back to the ordinary network. Never echo IDs, text or cookies.
 paired_journal() {
-  docker compose exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d eva2 <<'SQL'
+  docker compose exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d eva2 -v exclude="${1:-}" <<'SQL'
 WITH turns AS (
   SELECT sequence, event_type, payload->'data'->>'message_id' AS message, to_jsonb(e) AS entry
   FROM eva_core.operational_events e WHERE event_type IN ('INGRESS_COMMITTED','REPLY_COMMITTED')
+    AND (:'exclude' = '' OR payload->'data'->>'message_id' IS DISTINCT FROM :'exclude')
 ), binding AS (
   SELECT to_jsonb(b) AS entry FROM eva_core.principal_bindings b
 )
@@ -259,7 +266,7 @@ check_paired_conversation() {
     (( SECONDS < deadline )) || return 1
     sleep 2
   done
-  [[ "$(paired_journal)" == "$original_journal" ]]
+  [[ "$(paired_journal "$@")" == "$original_journal" ]]
 }
 check_recovery_page() {
   [[ "$(curl --silent --show-error --max-time 5 --output /dev/null \
@@ -309,6 +316,70 @@ check_paired_conversation
 [[ "$(docker inspect --format '{{.State.StartedAt}}' "$postgres_id")" == "$postgres_start" ]]
 echo "Core-only outage: recovered the paired session, binding and exact two journal events."
 
+# Start a fresh test provider without a conversation or memory bank. Only
+# Core can supply the prior exchange. The browser sends no code or history.
+provider_compose up -d --no-deps --force-recreate core
+deadline=$((SECONDS + 60))
+until docker compose exec -T core python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:44710/readyz",timeout=3).read()' 2>/dev/null; do
+  (( SECONDS < deadline )) || exit 1
+  sleep 2
+done
+# Keep the fixture off the ordinary application network and the wizard off
+# the database network. The temporary bridge has no external route.
+recovery_network="$(docker network create --internal "$COMPOSE_PROJECT_NAME-recovery")"
+docker network connect --alias core "$recovery_network" "$(docker compose ps -q core)"
+docker network connect "$recovery_network" "$(docker compose ps -q wizard)"
+check_paired_conversation
+followup_url="$base/internal/v1/dashboard/conversation/respond"
+followup_body='{"text":"Welke proefcode gaf je mij zojuist?"}'
+[[ "$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' \
+  --header "Origin: $base" --header 'Content-Type: application/json' --data "$followup_body" "$followup_url")" == 401 ]]
+[[ "$(paired_journal)" == "$original_journal" ]]
+curl --silent --show-error --fail --max-time 35 --cookie "$work/cookies" --header "Origin: $base" \
+  --header 'Content-Type: application/json' --data "$followup_body" "$followup_url" --output "$work/followup"
+docker compose exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d eva2 > "$work/turns" <<'SQL'
+SELECT jsonb_agg(jsonb_build_array(event_type, payload->'data'->>'message_id', payload->'data'->>'text',
+  payload->'data'->>'principal_id', payload->'data'->>'conversation_id') ORDER BY sequence)
+FROM eva_core.operational_events WHERE event_type IN ('INGRESS_COMMITTED','REPLY_COMMITTED');
+SQL
+python3 - "$work" <<'PYRECOVERY'
+import json
+from pathlib import Path
+import re
+import sys
+
+work = Path(sys.argv[1])
+response = json.loads((work / "followup").read_bytes())
+turns = json.loads((work / "turns").read_bytes())
+assert len(turns) == 4
+second = response["message_id"]
+prior = [row for row in turns if row[1] != second]
+current = [row for row in turns if row[1] == second]
+assert len(prior) == len(current) == 2
+first = prior[0][1]
+assert all(prior[0][3:]) and all(row[3:] == prior[0][3:] for row in turns)
+assert first and second and first != second
+proof = re.fullmatch(r"Mijn proefcode is ([a-f0-9]{16})\.", prior[1][2])
+assert proof and response["text"] == f"De vorige code was {proof[1]}."
+assert [row[:3] for row in prior + current] == [
+    ["INGRESS_COMMITTED", first, "Kun je de geïsoleerde modelproef bevestigen?"],
+    ["REPLY_COMMITTED", first, prior[1][2]],
+    ["INGRESS_COMMITTED", second, "Welke proefcode gaf je mij zojuist?"],
+    ["REPLY_COMMITTED", second, response["text"]],
+]
+(work / "second-id").write_text(second)
+PYRECOVERY
+second_id="$(cat "$work/second-id")"
+[[ "$(paired_journal "$second_id")" == "$original_journal" ]]
+echo "After both outages only the paired browser recovered the prior code, with exactly two exchanges."
+
+# Restore the stock topology for the combined outage and update rehearsal.
+docker network disconnect "$recovery_network" "$(docker compose ps -q wizard)"
+docker network disconnect "$recovery_network" "$(docker compose ps -q core)"
+docker network rm "$recovery_network"
+recovery_network=""
+docker compose up -d --no-deps --force-recreate core
+check_paired_conversation "$second_id"
 docker compose stop core postgres
 curl --fail --silent --show-error --max-time 5 "$base/pair" -o /dev/null
 check_recovery_page
