@@ -47,6 +47,11 @@ def contact_text(text: str) -> str:
     return " ".join(current_utterance(text).casefold().split()).rstrip(" 😊🙂😄🥳😅😔😢")
 
 
+def plain_greeting(text: str) -> bool:
+    """Match only the greeting alternative of a previously checked social turn."""
+    return re.fullmatch(rf"{_HELLO}{_NAME}[.!?,…]*", contact_text(text)) is not None
+
+
 def plain_social_contact(turn: "ConversationTurn") -> bool:
     if turn.audience.kind != "private_person" or any(value is not None for value in (
         turn.media_context, turn.reply_context, turn.project_id, turn.observation_binding,

@@ -216,11 +216,31 @@ def social_reply(
     remembered: list[str],
     person_context: dict[str, Any],
     self_context: tuple[str, ...],
+    greeting: bool = False,
+    preference_hint: str | None = None,
 ) -> str:
     """No work catalog, status report or memory lookup for an isolated social turn."""
-    context = list(remembered)
-    if person_context["entries"]:
-        context.append(json.dumps(person_context, ensure_ascii=False, separators=(",", ":")))
+    if greeting:
+        # Keep a checked, provisional style in the data section. An unrelated
+        # hypothesis or a superseded preference is not part of saying hello.
+        context = [preference_hint] if preference_hint else []
+        adjustments = [entry for entry in person_context["entries"] if entry["kind"] == "personality_delta"]
+        if adjustments or preference_hint or person_context.get("omitted_by_limit"):
+            style_mirror = ""
+        active = [entry for entry in adjustments if entry["outcome"] in ("open", "confirmed")
+                  and entry["recorded_at"] <= person_context["as_of"]
+                  and (entry["review_at"] is None or entry["review_at"] > person_context["as_of"])]
+        # Repeated, accepted feedback for this very greeting takes precedence.
+        if len(active) == 1 and not preference_hint and not person_context.get("omitted_by_limit"):
+            entry = active[0]
+            current = {key: entry[key] for key in ("text", "recorded_at", "epistemic_status",
+                                                    "outcome", "uncertainty_reason", "fact_id")}
+            context.append(json.dumps({"style_mirror": current, "is_execution_permission": False},
+                                      ensure_ascii=False, separators=(",", ":")))
+    else:
+        context = list(remembered)
+        if person_context["entries"]:
+            context.append(json.dumps(person_context, ensure_ascii=False, separators=(",", ":")))
     return (
         f"Je bent {identity.name}. {identity.description}\n{identity_rules}{live_style}{style_mirror}"
         "Dit is gewoon contact. Reageer kort als jezelf, in het ritme van de ander. "

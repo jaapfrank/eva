@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #363 · Een geplande projectvraag verwijst naar de geldige privébron en het laatste startbesluit. Een verlopen of vervangen koppeling blokkeert de start. De drie gesimuleerde weken en de afscherming zijn getoetst. Controleer verder de begroeting met karakter en privéstijl onder #73.
+Volgende stap: 26 december · #73 · Bij een losse begroeting met acht bewaarde bronnen daalde de invoer van 2.261 naar 533 tokens. Controleer nu de keten lezen, schakelen, teruglezen en één antwoord met de geïsoleerde proeflamp.
 
 ## Voortgang
 
