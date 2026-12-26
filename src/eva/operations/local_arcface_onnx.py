@@ -152,6 +152,7 @@ class LocalArcFaceEngine:
         # Counting and frames without usable landmarks need only the detector.
         self._rec_path = models["w600k_r50.onnx"]
         self._options = opts
+        self._ort = ort
         self._rec: Any = None
         self._det_in = self._det.get_inputs()[0].name
         self._det_outs = [o.name for o in self._det.get_outputs()]
@@ -169,7 +170,6 @@ class LocalArcFaceEngine:
     def _recognize(self, blob: Any) -> Any:
         with self._infer_lock:
             if self._rec is None:
-                import onnxruntime as ort
                 try:
                     def identity():
                         info = self._rec_path.stat()
@@ -178,7 +178,7 @@ class LocalArcFaceEngine:
                     before = identity()
                     if _sha256_file(self._rec_path) != PINNED_MODEL_HASHES["w600k_r50.onnx"]:
                         raise ValueError()
-                    session = ort.InferenceSession(
+                    session = self._ort.InferenceSession(
                         str(self._rec_path), sess_options=self._options, providers=["CPUExecutionProvider"]
                     )
                     if before != identity():

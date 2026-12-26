@@ -85,7 +85,10 @@ def _runtime(engine, model, monkeypatch):
         runtime_tenant_id=SCOPE["tenant_id"], runtime_installation_id=SCOPE["installation_id"],
         background_work_enabled=False)
     monkeypatch.setattr(core, "after_response", lambda *_: None)
-    pairs = PostgresTelegramPairingStore(engine, **SCOPE, trusted_bindings=_pairing_bindings())
+    pairs = PostgresTelegramPairingStore(
+        engine, tenant_id=SCOPE["tenant_id"], installation_id=SCOPE["installation_id"],
+        trusted_bindings=_pairing_bindings(),
+    )
     return core, pairs
 
 

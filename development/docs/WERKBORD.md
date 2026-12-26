@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #353 · Drie reeksen van vijf openingen geslaagd. De ontvangstmeting bewaakt ontbrekende meetblokken en beide oorspronkelijke grenzen. Ook de directe tik slaagt bij vertraagde browserbesturing. Fysieke hoorbaarheid blijft open.
+Volgende stap: 26 december · #456 · Zes typemeldingen hersteld. Bij 6.859 combinaties bleef de beeldscore gelijk. Koppeling en gesprek overleefden een proefherstel. De beeldmodules zijn geïnstalleerd en de vier profielen komen overeen. Controleer de nieuwe versie op GitHub.
 
 ## Voortgang
 
