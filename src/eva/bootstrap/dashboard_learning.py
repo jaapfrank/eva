@@ -306,19 +306,25 @@ def initiative_history(runtime):
         try:content=memory._recall_style_mirror(bank,principal);state="available" if content else "absent"
         except Exception:content=None;state="unavailable"
         mirrors.append({"state":state,"content":content,"meaning":"Afgeleide communicatiestijl, geen nieuw zelfstandig getoetst feit."})
-    with owner._engine.begin() as conn:
-        owner._authorize(conn,datetime.now(UTC))
-    service.validate_authority(turn)
-    if _principals(service)!=principals:raise RuntimeError("private alias changed during history read")
+    def recheck_owner():
+        with owner._engine.begin() as conn:
+            owner._authorize(conn, datetime.now(UTC))
+        service.validate_authority(turn)
+        if _principals(service) != principals:
+            raise RuntimeError("private alias changed during history read")
+
+    recheck_owner()
     from eva.data_paths import core_model_provider_dir
     from eva.operations.mcp_plugins.skill_maintenance import owner_report
     from eva.operations.aide2_decisions import owner_report as decision_report, scope_key
     scopes = [scope_key(turn.tenant_id, turn.installation_id, p) for p in principals]
-    return {**page,"contract":"EvaOwnerInitiativeHistory/v1","learning":{
+    result = {**page,"contract":"EvaOwnerInitiativeHistory/v1","learning":{
         "core_learning":decision_report(core_model_provider_dir(), scopes=scopes),
         "aide2":owner_report(core_model_provider_dir()),"reflections":reflections,
         "reflections_truncated":reflection_truncated,"current_styles":mirrors,"components":components,
         "components_truncated":component_truncated,"meaning":"Echte opgeslagen registraties; een reflectie of voorstel is geen bewezen verbetering. Geen modelproef gestart door deze pagina."}}
+    recheck_owner()
+    return result
 
 
 def _feedback_application(conn, owner, timeline, card, feedback, now):

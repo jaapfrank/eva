@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #353 · De geïsoleerde wandproef wacht op de geselecteerde engine zonder een expressie als tekst te evalueren. De volledige lokale browserproef slaagt met de bestaande beveiliging en audiogrenzen. De variatie in ontvangen audio en de hoorproef op het apparaat blijven open.
+Volgende stap: 26 december · #344 · Het dashboard controleert de eigenaar en privékoppeling opnieuw na het lezen van beide leerrapporten. 31 tests op bron en installatiekandidaat slagen, inclusief intrekking en verandering van privékoppeling tijdens de aanvraag. De beoordeling van werkelijk later gebruik blijft open.
 
 ## Voortgang
 

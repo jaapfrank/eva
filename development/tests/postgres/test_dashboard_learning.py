@@ -134,3 +134,54 @@ def test_dashboard_links_only_the_original_private_job_and_reports_stop(context_
     from eva.bootstrap.dashboard_learning import conversation_history
     assert "traces" not in initiative_history(runtime)["learning"]
     assert conversation_history(runtime)["traces"] == []
+
+
+@pytest.mark.parametrize("report", ["eva.operations.aide2_decisions", "eva.operations.mcp_plugins.skill_maintenance"])
+def test_history_rechecks_binding_after_reading_reports(context_engine, monkeypatch, report):
+    from importlib import import_module
+
+    runtime, service, _, _ = prepared(context_engine, "report-" + report.split(".")[-1], monkeypatch)
+    reader = import_module(report)
+    original = reader.owner_report
+    calls = []
+
+    def revoke_during_read(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with context_engine.begin() as conn:
+            changed = conn.execute(principal_bindings.update().where(
+                principal_bindings.c.principal_binding_id == service.principal_binding_id
+            ).values(status="revoked"))
+            assert changed.rowcount == 1
+        calls.append(True)
+        return result
+
+    monkeypatch.setattr(reader, "owner_report", revoke_during_read)
+    with pytest.raises(RuntimeError, match="initiative owner binding is not current"):
+        initiative_history(runtime)
+    assert calls == [True]
+
+
+def test_changed_private_alias_during_last_report_withholds_entire_history(context_engine, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from eva.adapters.api.dashboard_access import DashboardAccess
+    from eva.adapters.api.dashboard_initiatives import install_dashboard_initiatives
+    from eva.operations.mcp_plugins import skill_maintenance
+
+    runtime, service, _, _ = prepared(context_engine, "report-alias", monkeypatch)
+    app = FastAPI()
+    install_dashboard_initiatives(app, access=DashboardAccess("t" * 32), runtime=runtime)
+    client = TestClient(app)
+    path = "/internal/v1/dashboard/initiatives/history"
+    headers = {"authorization": "Bearer " + "t" * 32}
+    first = client.get(path, headers=headers)
+    assert first.status_code == 200 and "Owned derived style" in first.text
+
+    def change_alias(directory):
+        monkeypatch.setattr(service, "_private_bridge_principal_loader", lambda: "different-alias")
+        return {"source": "synthetic-private-report"}
+
+    monkeypatch.setattr(skill_maintenance, "owner_report", change_alias)
+    response = client.get(path, headers=headers)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "initiative history unavailable"}
