@@ -15,6 +15,7 @@ from time import monotonic
 from typing import Callable, Iterator, Literal, Protocol
 
 from eva.application import action_timing
+from eva.application.guest_conversation import guest_turn
 from eva.application.memory import PresenceMemory, RecallCurrentFacts
 from eva.application.memory_audience import MemoryAudience
 from eva.application.conversation_media import ConversationMediaContext
@@ -584,6 +585,8 @@ class ConversationTurn:
 
     @property
     def grounded_text(self) -> str:
+        if guest_turn(self):
+            return self.text
         from eva.application.background_execution import independent_task
         task = independent_task(self)
         if task is not None:
@@ -962,11 +965,11 @@ class LivingConversation:
         before_step: Callable[[ConversationTurn, ConversationModelUsage], None] | None = None,
         model_journal: ConversationModelJournal | None = None,
     ) -> GroundedReply:
-        hint_loader = (
-            None
-            if self._actions is None
-            else getattr(self._actions, "memory_query_hints", None)
-        )
+        is_ephemeral_guest = guest_turn(turn)
+        actions = None if is_ephemeral_guest else self._actions
+        if is_ephemeral_guest:
+            recent_messages = ()
+        hint_loader = getattr(actions, "memory_query_hints", None)
         memory_query_hints = _text_items(hint_loader(turn)) if callable(hint_loader) else ()
         from eva.application.initiative_execution import require_initiative_context
         initiative = require_initiative_context(turn)
@@ -1038,7 +1041,7 @@ class LivingConversation:
 
         def recall(query_text: str, *, fast: bool = False) -> PresenceMemory:
             query = recall_query(query_text)
-            if turn.conversation_id.startswith("household:guest:") or turn.principal_id == "guest-room-visitor":
+            if is_ephemeral_guest:
                 return PresenceMemory(
                     MemoryRecall(
                         schema_version=1,
@@ -1085,13 +1088,13 @@ class LivingConversation:
                 before_step(turn, usage)
 
         def needs_read_grant(receipt: ConversationActionReceipt) -> bool:
-            if getattr(self._actions, "requires_bound_read", False) is not True:
+            if getattr(actions, "requires_bound_read", False) is not True:
                 return False
             from eva.application.read_alternative import requires_read_grant
             return requires_read_grant(receipt)
 
         def continuation_names(receipt: ConversationActionReceipt) -> tuple[str, ...]:
-            selector = getattr(self._actions, "continuation_action_names", None)
+            selector = getattr(actions, "continuation_action_names", None)
             if receipt.call.name in {"find_codex_sessions", "continue_codex_sessions"}:
                 if (receipt.call.name == "find_codex_sessions" and receipt.output.get("status") == "verified"
                         and callable(selector) and selector(turn) == ("continue_codex_sessions",)):
@@ -1117,7 +1120,7 @@ class LivingConversation:
                 return ()
             bound_read = needs_read_grant(receipt)
             if bound_read or receipt.output.get("status") != "verified":
-                permits = getattr(self._actions, "can_continue_after", None)
+                permits = getattr(actions, "can_continue_after", None)
                 if not callable(permits) or permits(turn, receipt) is not True:
                     return ()
                 if bound_read:
@@ -1130,16 +1133,16 @@ class LivingConversation:
             return _text_items(selector(turn))
 
         checkpoint()
-        completed = None if self._actions is None else self._actions.pending(turn)
+        completed = None if actions is None else actions.pending(turn)
         receipts: list[ConversationActionReceipt] = []
         if completed is not None:
             receipts.append(completed)
-            pending_step = getattr(self._actions, "pending_step", None)
+            pending_step = getattr(actions, "pending_step", None)
             # Recover admitted steps before asking the model to choose again.
             while callable(pending_step):
                 checkpoint()
                 if needs_read_grant(completed) or completed.output.get("status") != "verified":
-                    permits = getattr(self._actions, "can_continue_after", None)
+                    permits = getattr(actions, "can_continue_after", None)
                     if not callable(permits) or permits(turn, completed) is not True:
                         break
                 recovered = pending_step(turn, step_index=len(receipts))
@@ -1154,11 +1157,11 @@ class LivingConversation:
         from eva.application.voice_context import (
             current_voice_context, STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE,
         )
-        voice = current_voice_context()
+        voice = None if is_ephemeral_guest else current_voice_context()
         from eva.application.turn_recovery import accepted_work, recovered_admission
         from eva.application.cancellation import check_cancellation
         if voice is None and initiative is None and (text := recovered_admission(
-                turn, receipts, self._actions, self._identity.maximum_reply_words, checkpoint)):
+                turn, receipts, actions, self._identity.maximum_reply_words, checkpoint)):
             return GroundedReply(turn.conversation_id, turn.message_id, text, (), turn.occurred_at,
                                  "eva:recovered-admission", model_usage=total_usage())
         preference = getattr(contact_model, "prefers_tool_free_contact", None)
@@ -1167,7 +1170,7 @@ class LivingConversation:
         # Optional modules may reuse a retained interpretation. Pending work
         # always wins; the module still owns fresh resolution, durable dispatch
         # and independent proof. No lexical/provider routing lives here.
-        reuse = getattr(self._actions, "reuse_verified_action", None)
+        reuse = getattr(actions, "reuse_verified_action", None)
         if (_SILENT_COMPLETION_SUPPORTED.get() and not receipts and not direct_contact and callable(reuse)
                 and initiative is None and total_usage().measurement == "unmeasured"):
             checkpoint()
@@ -1187,7 +1190,7 @@ class LivingConversation:
                     cached_voice.event({"type": "action_finished", "name": reused.call.name,
                                         "status": reused.output.get("status", "unknown")})
                 action_timing.completed(_INITIAL_MEMORY_TIMING_LOG, turn, reused, 1, reuse_elapsed_ms)
-                eligible = getattr(self._actions, "silent_completion_allowed", None)
+                eligible = getattr(actions, "silent_completion_allowed", None)
                 if (reused.output.get("status") == "verified" and callable(eligible)
                         and eligible(turn, tuple(receipts)) is True):
                     checkpoint()
@@ -1198,16 +1201,11 @@ class LivingConversation:
                         provider="eva:verified-reuse", model_usage=ConversationModelUsage.measured(
                             model_attempts=0, tool_calls=0, input_tokens=0, output_tokens=0))
         available_names: tuple[str, ...] = ()
-        from eva.application.guest_conversation import guest_turn
-        is_ephemeral_guest = guest_turn(turn)
-        if self._actions is not None and not is_ephemeral_guest and not direct_contact:
+        if actions is not None and not direct_contact:
             if completed is None:
-                action_selector = getattr(self._actions, "available_action_names", None)
-                available_names = (
-                    _text_items(action_selector(turn))
-                    if callable(action_selector)
-                    else self._actions.action_names
-                )
+                action_selector = getattr(actions, "available_action_names", None)
+                available_names = (_text_items(action_selector(turn)) if callable(action_selector)
+                                   else actions.action_names)
             else:
                 if not isinstance(completed, ConversationActionReceipt):
                     raise ConversationConflict("invalid pending action receipt")
@@ -1255,9 +1253,9 @@ class LivingConversation:
                 excluded_reasons={}, projection_version=DEFERRED_MEMORY_PROJECTION,
                 scope_sha256=canonical_sha256(query.scope), created_at=turn.occurred_at,
             ), (), style_mirror)
-            if callable(contact_reader) and self._actions is not None and not direct_contact:
+            if callable(contact_reader) and actions is not None and not direct_contact:
                 with ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-context") as preparation:
-                    context_fut = preparation.submit(copy_context().run, self._actions.active_context, turn)
+                    context_fut = preparation.submit(copy_context().run, actions.active_context, turn)
                     current: PresenceMemory = contact_reader(query)  # type: ignore[assignment]
                     memory = replace(current, recall=current.recall.model_copy(update={
                         "projection_version": DEFERRED_MEMORY_PROJECTION,
@@ -1271,14 +1269,14 @@ class LivingConversation:
                     memory = replace(current_seq, recall=current_seq.recall.model_copy(update={
                         "projection_version": DEFERRED_MEMORY_PROJECTION,
                     }))
-                self_context = (() if self._actions is None or direct_contact
-                                else self._actions.active_context(turn))
-        elif self._actions is None:
+                self_context = (() if actions is None or direct_contact
+                                else actions.active_context(turn))
+        elif actions is None:
             self_context = ()
             memory = initial_memory()
         else:
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-context") as preparation:
-                context = preparation.submit(copy_context().run, self._actions.active_context, turn)
+                context = preparation.submit(copy_context().run, actions.active_context, turn)
                 memory = initial_memory()
                 self_context = context.result()
         _INITIAL_MEMORY_TIMING_LOG.info("conversation_preparation_timing %s", json.dumps({
@@ -1351,7 +1349,7 @@ class LivingConversation:
                 "queries to a public lookup. A short read from an authorized source, including "
                 "calendar, inbox or household state, is not background work. Answer from the "
                 "result, ask for a missing detail or name the access problem in this turn.")
-        provider_instructions = getattr(self._actions, "conversation_instructions", None)
+        provider_instructions = getattr(actions, "conversation_instructions", None)
         if callable(provider_instructions) and not direct_contact:
             self_context = (*self_context, *_text_items(provider_instructions(turn, available_names)))
         if "search_public_info" in available_names:
@@ -1413,7 +1411,7 @@ class LivingConversation:
             check_cancellation()
 
         while True:
-            silent = getattr(self._actions, "silent_completion_allowed", None)
+            silent = getattr(actions, "silent_completion_allowed", None)
             if (_SILENT_COMPLETION_SUPPORTED.get() and len(receipts) == 1
                     and receipts[0].output.get("status") == "verified"
                     and callable(silent)):
@@ -1433,12 +1431,12 @@ class LivingConversation:
             # A tool may already own a complete, sourced answer. Let the voice
             # layer phrase it, without another text-model round trip. This also
             # handles durable receipt replay, and never skips final authority.
-            direct_reader = getattr(self._actions, "direct_voice_reply", None)
-            guard_factory = getattr(self._actions, "reply_guard", None)
+            direct_reader = getattr(actions, "direct_voice_reply", None)
+            guard_factory = getattr(actions, "reply_guard", None)
             if (voice is None and receipts and receipts[0].call.name == "start_digital_work"
                     and "independent_slot" in receipts[0].output):
                 from eva.application.independent_work import continue_group
-                text = continue_group(turn, receipts, self._actions, checkpoint)
+                text = continue_group(turn, receipts, actions, checkpoint)
                 reply_guard = guard_factory(turn, tuple(receipts)) if callable(guard_factory) else None
                 if reply_guard is None:
                     raise ConversationConflict("independent admissions require a publication guard")
@@ -1484,7 +1482,7 @@ class LivingConversation:
                                                        previous=receipts[-2] if len(receipts) > 1 else None)
                                    if self._outcome_advisor and (completed is not None or recent_messages) else ((), None))
             advice = (*advice, *guidance)
-            baseline_contact = contact_eligible(contact_model, self._actions, turn, completed, prior_actions, receipts)
+            baseline_contact = contact_eligible(contact_model, actions, turn, completed, prior_actions, receipts)
             use_contact_model = not advice and baseline_contact
             model = contact_model if use_contact_model and contact_model is not None else self._model
             if not use_contact_model and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION:
@@ -1495,8 +1493,8 @@ class LivingConversation:
                 check_cancellation()
             from eva.application.turn_recovery import next_action, rejected_timer, timer_question
             alternative = next_action(turn, completed, receipts, available_names)
-            selector = getattr(self._actions, "select_explicit_command", None)
-            command_result = getattr(self._actions, "explicit_command_result", None)
+            selector = getattr(actions, "select_explicit_command", None)
+            command_result = getattr(actions, "explicit_command_result", None)
             explicit = (selector(turn, available_names)
                         if alternative is None and not receipts and completed is None and not memory_searched
                         and not direct_contact and not is_ephemeral_guest and initiative is None
@@ -1522,7 +1520,7 @@ class LivingConversation:
                                 hashlib.sha256(memory.style_mirror.encode('utf-8')).hexdigest())
                 if request_id is not None:
                     _record_model_memory_context(turn, model_journal, request_id, style_digest)
-                guard_factory = getattr(self._actions, "reply_guard", None)
+                guard_factory = getattr(actions, "reply_guard", None)
                 reply_guard = (guard_factory(turn, tuple(
                     item for item in receipts if item.call.name not in {STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE}
                 )) if callable(guard_factory) else None)
@@ -1538,7 +1536,9 @@ class LivingConversation:
                     context_lines = (self_context if voice is not None else
                                      skill_instructions(self_context, available_names, voice=False))
                     generated = model.generate(
-                        turn, self._identity, memory, recent_messages,
+                        replace(turn, observation_binding=None, media_context=None, reply_context=None,
+                                media_context_sha256=None, reply_context_sha256=None) if is_ephemeral_guest else turn,
+                        self._identity, memory, recent_messages,
                         available_actions=available_names,
                         completed_action=completed,
                         self_context=(*context_lines, *advice),
@@ -1570,7 +1570,7 @@ class LivingConversation:
                     check_cancellation()
                     if completed is None or (review.promised and review.promise_source is completed):
                         current_tools = continuation_names(completed) if completed is not None and receipts else None
-                        available_names = review.revalidated(available_names, current_tools, self._actions, turn)
+                        available_names = review.revalidated(available_names, current_tools, actions, turn)
                         if not available_names:
                             generated = review.unavailable(generated)
                             break
@@ -1592,7 +1592,7 @@ class LivingConversation:
                 raise ConversationConflict("conversation model reused a completed call ID")
             seen_call_ids.add(call.call_id)
             if call.name == MEMORY_SEARCH_ACTION:
-                if direct_contact or memory_searched or any(item.call.name != SPEAK_AND_CONTINUE for item in receipts):
+                if is_ephemeral_guest or direct_contact or memory_searched or any(item.call.name != SPEAK_AND_CONTINUE for item in receipts):
                     raise RuntimeError("conversation memory search is unavailable")
                 arguments = call.arguments
                 query_text = arguments.get("query_text")
@@ -1641,7 +1641,7 @@ class LivingConversation:
                 receipts.append(completed)
                 # Keep the usual tools available to implement a corrected request.
                 continue
-            if self._actions is None or call.name not in available_names:
+            if actions is None or call.name not in available_names:
                 raise RuntimeError("conversation model requested an unavailable action")
             if not review.allows(receipts, call):
                 if review.retry_source():
@@ -1663,17 +1663,17 @@ class LivingConversation:
             try:
                 slot = sum(item.call.name not in {STOP_VOICE_WORK, SPEAK_AND_CONTINUE, VERIFY_VOICE} for item in receipts)
                 if slot:
-                    execute_step = getattr(self._actions, "execute_step", None)
+                    execute_step = getattr(actions, "execute_step", None)
                     if not callable(execute_step):
                         raise ConversationConflict("conversation continuation is unavailable")
                     if alternative is not None and completed is not None and completed is receipts[-1] and not rejected_timer(completed):
                         from eva.application.read_alternative import recheck_alternative
-                        recheck_alternative(self._actions, turn, receipts, call)
+                        recheck_alternative(actions, turn, receipts, call)
                     completed = execute_step(turn, call, step_index=slot)
                     if not isinstance(completed, ConversationActionReceipt) or completed.call != call:
                         raise ConversationConflict("conversation step returned another call")
                 else:
-                    completed = self._actions.execute(turn, call)
+                    completed = actions.execute(turn, call)
             except ConversationClarificationRequired as clarification:
                 if isinstance(clarification, ConversationReadAlreadyFailed) and not action_input_repaired:
                     action_input_repaired = True
@@ -1725,7 +1725,7 @@ class LivingConversation:
             # never proves the requested result or permits skipping another goal.
             after_lookup = (len(receipts) == 2 and receipts[0].call.name == "discover_tools"
                             and voice is None and turn.audience.kind == "private_person")
-            finish = getattr(self._actions, "discovered_read_result", None) if after_lookup else command_result
+            finish = getattr(actions, "discovered_read_result", None) if after_lookup else command_result
             if ((len(receipts) == 1 or after_lookup) and not memory_searched and not is_ephemeral_guest
                     and initiative is None and callable(finish) and callable(guard_factory)
                     and not needs_read_grant(completed) and not receipt_failures(completed)):

@@ -641,3 +641,60 @@ def test_saved_byte_read_preserves_contact_only_without_prior_work(
     contact, work = Model(choose), Model(choose)
     LivingConversation(_Memory(), work, IDENTITY, ReadActions(), contact_model=contact).respond(turn())
     assert len(work.calls) == expected_work
+
+
+@pytest.mark.parametrize("guest_channel", [True, False])
+@pytest.mark.parametrize("pending", [True, False])
+def test_guest_turn_never_opens_owner_recovery_or_reuse(guest_channel, pending):
+    from eva.application.conversation import silent_completion_scope
+    from unittest.mock import Mock
+
+    private = RecentConversationMessage("Eva", "Fictief privéresultaat", NOW)
+    call = ConversationActionCall("read", "inspect_item", {})
+    receipt = ConversationActionReceipt(call, {"status": "verified", "detail": private.text})
+    actions = Mock(spec=["memory_query_hints", "pending", "reuse_verified_action",
+                         "conversation_instructions", "reply_guard", "pending_step"])
+    actions.memory_query_hints.return_value = ()
+    actions.pending.return_value = receipt if pending else None
+    actions.pending_step.return_value = None
+    actions.reuse_verified_action.return_value = None
+    actions.conversation_instructions.return_value = (private.text,)
+    actions.reply_guard.return_value = None
+    advice = Mock(return_value=((), None))
+    model = Model(lambda t, k: "Hallo!")
+    service = LivingConversation(_Memory(), model, IDENTITY, actions, outcome_advisor=advice)
+    guest = (replace(turn(), conversation_id="household:guest:wall") if guest_channel
+             else turn(principal="guest-room-visitor"))
+    with silent_completion_scope():
+        reply = service.respond(guest, (private,))
+    assert not actions.mock_calls
+    advice.assert_not_called()
+    assert reply.text == "Hallo!" and reply.evidence_memory_ids == ()
+    (args, kwargs), = model.calls
+    assert args[3] == () and kwargs["completed_action"] is None
+    assert kwargs["available_actions"] == () and private.text not in repr(kwargs)
+
+    # The boundary belongs to the turn, not the shared service.
+    actions.pending.return_value = None
+    actions.available_action_names = lambda t: ()
+    actions.active_context = lambda t: ()
+    service.respond(turn(message="owner-again"), (private,))
+    actions.pending.assert_called_once()
+    assert model.calls[-1][0][3] == (private,)
+
+
+def test_guest_model_cannot_request_private_history_or_stop_existing_work():
+    from unittest.mock import Mock
+    from eva.application.voice_context import STOP_VOICE_WORK
+    history, stop = Mock(return_value=()), Mock()
+    voice = VoiceContext((), (("other", "Fictieve taak"),), stop, Mock())
+    guest = replace(turn(), conversation_id="household:guest:wall")
+    for call in (ConversationActionCall("unexpected", MEMORY_SEARCH_ACTION, {"query_text": "mijn afspraak"}),
+                 ConversationActionCall("unexpected", STOP_VOICE_WORK, {"message_id": "other"})):
+        model = Model(lambda t, k: call)
+        with voice_context(voice), pytest.raises(RuntimeError, match="unavailable"):
+            LivingConversation(_Memory(), model, IDENTITY, history_search=history).respond(guest)
+        assert not model.calls[0][1]["available_actions"]
+        assert "Fictieve taak" not in repr(model.calls)
+    history.assert_not_called()
+    stop.assert_not_called()
