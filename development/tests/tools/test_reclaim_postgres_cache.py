@@ -214,3 +214,22 @@ def test_unrecognized_or_running_helper_never_reclaims(scope, local_units):
     (local_units / "7/task/8/status").write_text("State:\tR (running)\nPPid:\t3\nVmRSS: 133120 kB\n")
     cache.run(True, if_needed=True)
     assert not (scope / "memory.reclaim").exists()
+
+
+def test_parallel_helpers_defer_reclaim_until_single_helper_remains(scope, local_units, capsys):
+    import shutil
+
+    group = _wizard_helper(scope, local_units)
+    shutil.copytree(local_units / "7", local_units / "9")
+    members = group / "cgroup.procs"
+    members.write_text("9\n3\n7\n")
+    (scope / "memory.current").write_text(str(540 << 20))
+    cache.run(True, if_needed=True)
+    assert "helper busy, skipped" in capsys.readouterr().out
+    assert not (scope / "memory.reclaim").exists()
+    (local_units / "9/comm").write_text("unexpected")
+    with pytest.raises(RuntimeError, match="wizard helper"):
+        cache.run(True, if_needed=True)
+    assert not (scope / "memory.reclaim").exists()
+    members.write_text("7\n3\n")
+    assert cache.pressure(scope)
