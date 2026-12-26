@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
-import json
 import logging
 import os
 from pathlib import Path
@@ -77,22 +76,14 @@ def is_guest_mode_active(mp_dir: Path, runtime_root: Path) -> bool:
     except Exception:
         pass
     try:
-        from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
+        from eva.operations.hermes_working_memory import guest_file_blocks_private_view, is_guest_mode_active_in_mp_dir
 
         if is_guest_mode_active_in_mp_dir(mp_dir):
             return True
+        if guest_file_blocks_private_view(runtime_root / "work" / "appliance-state.json", "living", "guest_mode"):
+            return True
     except Exception:
-        pass
-    try:
-        state_file = runtime_root / "work" / "appliance-state.json"
-        if state_file.is_file() and not state_file.is_symlink():
-            doc = json.loads(state_file.read_text(encoding="utf-8"))
-            if isinstance(doc, dict):
-                living = doc.get("living")
-                if bool(doc.get("guest_mode_active")) or (isinstance(living, dict) and bool(living.get("guest_mode"))):
-                    return True
-    except Exception:
-        pass
+        return True
     try:
         if os.name != "nt":
             from eva.application.holostage import HoloStageManager

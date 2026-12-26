@@ -5,6 +5,7 @@ from urllib.parse import unquote
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from eva.adapters.api.dashboard_initiatives import require_private_view
 
 
 DASHBOARD_WORK_RETURN_PREFIX = "/internal/v1/dashboard/work/return"
@@ -26,6 +27,14 @@ def install_dashboard_work(app, *, access, runtime):
     install_dashboard_agentmail(app, access=access, runtime=runtime)
 
     def invoke(operation, work_id=None, search=None, revision=None):
+        halt = operation in {"stop", "stop_related", "schedule_cancel", "schedule_cancel_chain"}
+        shielded = False
+        try:
+            require_private_view()
+        except HTTPException:
+            if not halt:
+                raise
+            shielded = True
         call = getattr(runtime, "dashboard_delegated_work", None)
         if not callable(call):
             raise HTTPException(503, "owner work unavailable")
@@ -39,6 +48,16 @@ def install_dashboard_work(app, *, access, runtime):
         if not isinstance(result, dict):
             raise HTTPException(503, "owner work response unavailable")
         status = 404 if result.get("status") == "not_found" else 200
+        try:
+            require_private_view()
+        except HTTPException:
+            if not halt:
+                raise
+            shielded = True
+        if shielded:
+            status = 200
+            # A stop can still be requested. Neither its outcome nor its work is public.
+            result = {"operation": operation, "private_view": False}
         return JSONResponse(result, status_code=status, headers={"Cache-Control": "no-store"})
 
     @app.post(DASHBOARD_WORK_RETURN_PREFIX + "/{operation}")
@@ -53,19 +72,23 @@ def install_dashboard_work(app, *, access, runtime):
                     or not isinstance(payload["operation_id"], str)
                     or re.fullmatch(r"[0-9a-f]{64}", payload["operation_id"]) is None))):
             raise HTTPException(422, "invalid private return request")
+        require_private_view()
         try:
             result = runtime.dashboard_delegated_work("return_"+operation, **payload)
         except Exception:
             raise HTTPException(403, "private return unavailable") from None
+        require_private_view()
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get("/internal/v1/dashboard/conversation/work")
     def conversation_work(request: Request):
         access.require_local_work(request)
         if request.query_params: raise HTTPException(422, "conversation scope is server-bound")
+        require_private_view()
         from eva.bootstrap.dashboard_work_context import conversation_jobs
         try: result = conversation_jobs(runtime)
         except Exception: raise HTTPException(503, "conversation work unavailable") from None
+        require_private_view()
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.post("/internal/v1/dashboard/work/traces")
@@ -75,11 +98,13 @@ def install_dashboard_work(app, *, access, runtime):
             raise HTTPException(422, "conversation scope is server-bound")
         if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
             raise HTTPException(403, "conversation history origin differs")
+        require_private_view()
         from eva.bootstrap.dashboard_learning import conversation_history
         try:
             result = conversation_history(runtime)
         except Exception:
             raise HTTPException(503, "private history unavailable") from None
+        require_private_view()
         return JSONResponse(result, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     @app.post("/internal/v1/dashboard/work/context")
@@ -89,10 +114,12 @@ def install_dashboard_work(app, *, access, runtime):
             raise HTTPException(422, "work context request is invalid")
         if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
             raise HTTPException(403, "work context origin differs")
+        require_private_view()
         from eva.bootstrap.dashboard_work_context import work_context
         try: result = work_context(runtime, payload["work_id"])
         except LookupError: raise HTTPException(404, "work context unavailable") from None
         except Exception: raise HTTPException(503, "work context unavailable") from None
+        require_private_view()
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.post("/internal/v1/dashboard/work/projects")
@@ -102,11 +129,13 @@ def install_dashboard_work(app, *, access, runtime):
             raise HTTPException(422, "project selection is server-bound")
         if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
             raise HTTPException(403, "project context origin differs")
+        require_private_view()
         from eva.bootstrap.dashboard_projects import project_overview
         try:
             result = project_overview(runtime)
         except Exception:
             raise HTTPException(503, "project overview unavailable") from None
+        require_private_view()
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get("/internal/v1/dashboard/work")
