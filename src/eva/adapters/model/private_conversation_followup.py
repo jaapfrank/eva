@@ -150,7 +150,14 @@ def prepare_family_contact(body, name, character, context, *, revisit=False):
                   "Gebruik next_attention voor een passend later tijdstip, at in UTC vóór review_until, "
                   "een neutrale reason en source_event_id null. Bij een achterhaald onderwerp kies je null.")
     preparation = ""
-    if moment.get("prepare"):
+    if revisit and moment.get("asked_later"):
+        preparation = (
+            "Je hebt al een voorstel gedaan en de ander wilde er later op terugkomen. "
+            "Herhaal het voorstel of de berekening niet. Vraag kort hoe het nu staat met het concrete "
+            "onderwerp, zonder aan te nemen dat de ander al iets gedaan heeft. "
+            "Als de aanleiding is vervallen, kies stilte. Wijzig niets en claim geen uitvoering. "
+        )
+    elif moment.get("prepare"):
         preparation = (
             "Kijk wat je de ander nu al uit handen kunt nemen met de open punten en afspraken. "
             "Werk één nuttig stukje hier zelf uit. Deel het bruikbare resultaat, zoals een haalbare "

@@ -481,6 +481,13 @@ def test_prepare_useful_plan_from_current_shared_work_only(family_day):
     body = {}
     prepare_family_contact(body, "Eva", "", ctx)
     assert "Werk één nuttig stukje" in body["instructions"]
+    assert isinstance(ctx, dict)
+    postponed = {**ctx, "family_moment": dict(ctx["family_moment"], asked_later=True)}
+    second = {}
+    prepare_family_contact(second, "Eva", "", postponed, revisit=True)
+    assert "Herhaal het voorstel" in second["instructions"]
+    assert "Werk één nuttig stukje" not in second["instructions"]
+    assert "Gebruik null voor next_attention" in second["instructions"]
     assert "Ontwerp brug" in str(body["input"]) and "Samen koken" in str(body["input"])
     assert "PRIVATE" not in str(body) and "Frans" not in str(body)
     assert not allowed_followup(dict(disposition="respond", expression="OK", urgency=1, initiative={"run":True}),
