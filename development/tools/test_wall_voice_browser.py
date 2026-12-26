@@ -56,7 +56,7 @@ window.fetch=async (input,params)=>{
     const {offer_sdp}=JSON.parse(params.body), pc=new Original({iceServers:[]}), ctx=new AudioContext(), out=ctx.createMediaStreamDestination();
     const bytes=Uint8Array.from(atob(window.fixtureSpeech), byte=>byte.charCodeAt(0));
     const reply=await ctx.decodeAudioData(bytes.buffer);
-    if (fake.receiveOpening) fake.receiveOpening(pc,ctx,out,reply);
+    if (fake.receiveOpening) await fake.receiveOpening(pc,ctx,out,reply);
     if (fake.audioTap) {
       pc.ontrack=({track})=>{
         const src=ctx.createMediaStreamSource(new MediaStream([track]));

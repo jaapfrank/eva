@@ -102,7 +102,7 @@ window.fetch = (url, opts) => {
     return send(url, opts);
 };
 // Inspect what a second, real WebRTC peer decodes, independently of the sender.
-fake.capture = (peer, ctx, out, reply) => {
+fake.capture = async (peer, ctx, out, reply) => {
     fake.reply = () => {
         const source = ctx.createBufferSource();
         source.buffer = reply;
@@ -110,17 +110,16 @@ fake.capture = (peer, ctx, out, reply) => {
         fake.replies.push(performance.now());
         source.start();
     };
+    // Finish loading before SDP negotiation. A late attachment would miss
+    // the beginning without leaving a gap between the recorded blocks.
+    const input = new AudioContext({sampleRate:16000});
+    await input.suspend();
+    await input.audioWorklet.addModule('/fixture-peer-meter.js');
     peer.ontrack = async ({track, receiver}) => {
-        // Keep the measuring peer from chasing short scheduling bursts on
-        // the runner. This is a target, not an assurance of zero time stretch.
-        receiver.jitterBufferTarget = 100;
-        const input = new AudioContext({sampleRate:16000});
-        // Attach the meter before the first render quantum.
-        await input.suspend();
+        // Balance receiver acceleration against stretching during startup.
+        // This is a target on the measuring peer, not the wall's playback.
+        receiver.jitterBufferTarget = 50;
         const mic = input.createMediaStreamSource(new MediaStream([track]));
-        // A main-thread ScriptProcessor can drop 32 ms blocks while Chromium is
-        // rendering. Record on the audio thread, with an independent sample clock.
-        await input.audioWorklet.addModule('/fixture-peer-meter.js');
         const meter = new AudioWorkletNode(input, 'fixture-peer-meter');
         const chunks = [];
         let nextFrame;
@@ -138,9 +137,10 @@ fake.capture = (peer, ctx, out, reply) => {
         fake.peerStats = async () => {
             for (const stat of (await peer.getStats()).values()) {
                 if (stat.type === 'inbound-rtp' && stat.kind === 'audio') {
-                    const {packetsLost, concealedSamples, insertedSamplesForDeceleration,
+                    const {packetsLost, concealedSamples, silentConcealedSamples, insertedSamplesForDeceleration,
                            removedSamplesForAcceleration} = stat;
-                    return {targetMs:receiver.jitterBufferTarget, packetsLost, concealedSamples, insertedSamplesForDeceleration,
+                    return {targetMs:receiver.jitterBufferTarget, packetsLost, concealedSamples,
+                            silentConcealedSamples, insertedSamplesForDeceleration,
                             removedSamplesForAcceleration};
                 }
             }
