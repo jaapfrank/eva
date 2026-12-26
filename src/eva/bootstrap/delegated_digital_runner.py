@@ -1214,12 +1214,13 @@ class DelegatedDigitalRunner:
                         if actions.duplicate_read_declined:
                             raise _BlockedWorkPlan("no alternative to failed read")
                         catalog_only = discovered or catalog_after_failed_read(actions.receipts)
-                        # Repeated discovery does not earn another follow-up pass.
                         state_key = (("source_read",) if catalog_only else
                                      (None if not progress_state else progress_state["revision"], actions.calls))
                         if catalog_only and state_key in prompted_states:
                             raise _BlockedWorkPlan("catalog cannot verify task execution")
                         if state_key in prompted_states:
+                            if not progress_state and not is_repair and actions.receipts:
+                                raise _BlockedWorkPlan("task results remain unverified after continuation")
                             raise _UnfinishedWorkPlan("task made no progress after continuation")
                         if (actual.measurement != "measured" or actual.model_attempts is None
                                 or actual.input_tokens is None or actual.output_tokens is None):
@@ -1379,8 +1380,7 @@ class DelegatedDigitalRunner:
                     and not isinstance(error, (_BlockedWorkPlan, WorkSourceUnavailable, DelegatedWorkConflict))):
                 with suppress(Exception):
                     await asyncio.to_thread(self.failure_observer,source,spec,error)
-            # Preserve only a complete returned reply, never streamed fragments or
-            # an extra model attempt. Failure and measured usage remain unchanged.
+            # Keep complete replies only, never streamed fragments or an extra attempt.
             report = (reply.text if reply is not None
                       and (status == "budget_exceeded" or (status == "incomplete_work"
                            and actions is not None
