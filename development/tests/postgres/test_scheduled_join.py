@@ -206,7 +206,7 @@ def test_corrected_source_is_substituted_only_after_its_own_success(database):
 
 @pytest.mark.parametrize("recovery", ("before", "after", "expired", "revoked", "stop"))
 def test_recover_without_second_admission_or_reviving_retained_data(database, monkeypatch, recovery):
-    service, turn, clock = configured(database, "join-restart-" + recovery)
+    service, turn, clock = configured(database, "join-restart-" + recovery, authority_days=14)
     parents = _jobs(service, turn, clock)
     for i, active in enumerate(_calls(service, clock, parents)):
         _succeed(service, active, clock, f"Sample {i}")

@@ -432,3 +432,21 @@ def test_guest_arriving_during_draft_selection_blocks_the_whole_result(portfolio
     monkeypatch.setattr(family, "canonical_sha256", switch_after_first_item)
     assert reader.draft_signal(NOW) is None
     assert portfolio.guest
+
+
+def test_only_single_project_replies_request_a_decision(portfolio, monkeypatch):
+    reads = []
+
+    def decision(runtime, turn, prefs, project, now):
+        reads.append(project)
+        return {"project_id": project, "is_execution_permission": False}
+
+    monkeypatch.setattr("eva.bootstrap.project_commitment.project_commitment", decision)
+    for question in ("Hoi!", "Mijn projecten", "Vergelijk Ruby met Ocean"):
+        assert "project_commitment" not in repr(ask(portfolio, question))
+    assert not reads
+    reply = json.loads(ask(portfolio, "Hoe staat het met Ruby?")[0].text)
+    assert reply["project_commitment"] == {"project_id": "red", "is_execution_permission": False}
+    portfolio.guest = True
+    assert not ask(portfolio, "Hoe staat het met Ruby?")
+    assert reads == ["red"]

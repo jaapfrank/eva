@@ -15,8 +15,8 @@ from tests.postgres.test_delegated_work_store import delegated_engine, _seed_aut
 from tests.postgres.test_delegated_delivery_store import NOW, succeed
 
 
-def setup(engine, label, voice=True):
-    scope, _, binding = _seed_authority(engine, label)
+def setup(engine, label, voice=True, *, authority_days=7):
+    scope, _, binding = _seed_authority(engine, label, authority_days=authority_days)
     owner = _id(label, 'principal')
     work = PostgresDelegatedWorkStore(engine, scope)
     at = [NOW]

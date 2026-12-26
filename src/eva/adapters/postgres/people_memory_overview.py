@@ -10,6 +10,7 @@ import re
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import distinct_on
 
 from sqlalchemy.engine import Engine
 
@@ -717,7 +718,7 @@ class PostgresOwnerMemorySources:
                         query = query.where(c.phase == "memory_retained", c.status == "completed").order_by(
                             e.occurred_at.desc(), e.event_id.desc())
                     else:
-                        query = query.distinct(ingress.c.event_id).order_by(
+                        query = query.ext(distinct_on(ingress.c.event_id)).order_by(
                             ingress.c.event_id, e.occurred_at.desc(), e.event_id.desc())
                 if _reference_lookup is not None:
                     query = query.where(data["principal_id"].astext == _reference_lookup[0],

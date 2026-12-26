@@ -160,7 +160,7 @@ def _id(label: str, part: str) -> UUID:
     return uuid5(NAMESPACE_URL, f"eva2-delegated-store-{label}-{part}")
 
 
-def _seed_authority(engine: Engine, label: str) -> tuple[TimelineScope, UUID, UUID]:
+def _seed_authority(engine: Engine, label: str, *, authority_days: int = 7) -> tuple[TimelineScope, UUID, UUID]:
     scope = external_timeline_scope(
         f"tenant:{label}", f"installation:{label}", "test scope is required"
     )
@@ -170,7 +170,7 @@ def _seed_authority(engine: Engine, label: str) -> tuple[TimelineScope, UUID, UU
     principal = _id(label, "principal")
     binding = _id(label, "binding")
     at = datetime(2026, 8, 26, 12, 0, tzinfo=UTC)
-    until = at + timedelta(days=7)
+    until = at + timedelta(days=authority_days)
     tables = (principals, principal_bindings, episode_generations, episodes)
     with engine.begin() as connection:
         for table in tables:

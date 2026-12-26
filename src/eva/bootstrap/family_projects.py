@@ -83,7 +83,7 @@ def attach_projects(facts, prefs, now, read, ids=None):
             facts.setdefault("projects", []).append(row)
 
 
-def requested_projects(prefs, text, recent):
+def requested_projects(prefs, text, recent, *, explicit_only=False):
     """Return selected IDs, or None only for a continuation without a named source.
 
     An empty set forbids opening any source, including the last delivered one.
@@ -145,6 +145,8 @@ def requested_projects(prefs, text, recent):
         return set()
     if direct:
         return direct
+    if explicit_only:
+        return set()
     if _PROJECT.search(text):
         return set(selected)
     related, _ = matches(text, terms)
