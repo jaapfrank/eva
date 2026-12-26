@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #340 · Bij een late eindtekst behoudt de native herkenning in de proef 520 ms meer spraak. De controle ontvangt maximaal vier seconden per beurt. 197 browserproeven slagen. De kandidaat wacht met #353 en #339 op rust.
+Volgende stap: 26 december · #339 · De herkenningsscore blijft bij de bron. Een gewoon percentage in de vraag blijft zichtbaar. De 188 proeven slagen op bron en installatiekandidaat. De profielen van kern en werker komen overeen.
 
 ## Voortgang
 
