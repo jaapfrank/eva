@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #342 Andere instrumenten per broninstallatie gecontroleerd. Twee weken, één latere uitvoering, geen aangetoond herstel met hetzelfde bewijs. 17 PostgreSQL-proeven groen in bron en installatie.
+Volgende stap: 26 december · #344 Leerhistorie afgeschermd bij gastmodus en terugkeer. Feedback en gewijzigde toestemming beschermd. 24 API-proeven in bron en installatie en 11 browserproeven geslaagd.
 
 ## Voortgang
 

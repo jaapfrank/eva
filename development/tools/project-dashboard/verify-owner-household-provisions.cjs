@@ -64,6 +64,7 @@ const history = { contract: 'EvaOwnerInitiativeHistory/v1', cards: [], latest_re
           in_flight_effect_may_complete: value.action === 'pause' }));
       }); return;
     }
+    if (url.pathname === base + '/privacy') return res.end(JSON.stringify({ state: 'private' }));
     if (url.pathname === base + '/initiatives/history') return res.end(JSON.stringify(history));
     if (url.pathname === base + '/status') return res.end(JSON.stringify({ contract: 'EvaDashboardStatus/v1', read_only: true, runtime: { ready: true, state: 'ready' } }));
     if (url.pathname === base + '/identity') return res.end(JSON.stringify({ contract: 'EvaDashboardIdentity/v1', read_only: true,

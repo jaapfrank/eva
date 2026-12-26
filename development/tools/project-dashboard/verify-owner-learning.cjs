@@ -8,6 +8,7 @@ const privateReview={updated_at:at,phase:'will_decided',state:'silence',reason:'
 const stuckReview={updated_at:'2026-10-15T10:00:00Z',phase:'will_usage_uncertain',state:'attention',reason:'Geheugenvoorbereiding niet afgerond.',blocker:'review_needs_help',intent_id:null};
 history.latest_review=privateReview;
 history.review_lanes={private:{latest_review:privateReview,unresolved_review:null},household:{latest_review:stuckReview,unresolved_review:stuckReview}};
+let access = 'private', reads = 0;
 const privateWork = {traces:[], denied:true, requests:0};
 async function verifyTraces(page) {
   const panel = page.getByRole('region', {name:'Leerhistorie'});
@@ -142,6 +143,32 @@ async function verifyTraces(page) {
   await first.locator('summary').click();
   await first.getByText('Verloop', {exact:true}).waitFor();
   assert.equal(privateWork.requests, 5);
+  const loaded = reads;
+  const retry = page.getByRole('button', {name:'Toegang opnieuw controleren'});
+  access = 'guest';
+  await retry.waitFor({timeout:6000});
+  assert.equal(loaded, reads);
+  assert.doesNotMatch(await page.content(), /Privévraag|Voorbeeldantwoord|Synthetic derived style|Synthetic contribution/);
+  access = 'private';
+  await retry.click();
+  await header.waitFor();
+  assert.equal(await conversations.count(), 0);
+  assert.equal(privateWork.requests, 5);
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  assert.doesNotMatch(await page.content(), /Gesprekken en uitvoering|Synthetic derived style|Synthetic contribution/);
+  const before = reads;
+  access = 'unknown';
+  await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
+  await retry.waitFor();
+  assert.equal(reads, before);
+  access = 'slow';
+  await retry.click();
+  await retry.waitFor({timeout:2700});
+  assert.equal(reads, before);
+  access = 'private';
+  await retry.click();
+  await header.waitFor();
+  assert.equal(privateWork.requests, 5);
 }
 
 async function verifyDecisions(page) {
@@ -210,6 +237,12 @@ if(!origin){server=http.createServer((req,res)=>{const u=new URL(req.url,'http:/
 if(u.pathname===base||u.pathname===base+'/'){res.setHeader('Content-Type','text/html');return res.end(fs.readFileSync(path.join(dist,'index.html')));}
 if(u.pathname.startsWith(base+'/assets/')){const f=path.join(dist,'assets',path.basename(u.pathname));res.setHeader('Content-Type',f.endsWith('.js')?'text/javascript':'text/css');return res.end(fs.readFileSync(f));}
 res.setHeader('Content-Type','application/json');
+if(u.pathname===base+'/privacy'){
+  assert.equal(req.method,'GET'); assert.equal(u.search,'');
+  if (access === 'guest') res.writeHead(403);
+  if (access === 'slow') return setTimeout(() => res.end('{"state":"private"}'), 3000);
+  return res.end(JSON.stringify({state:access}));
+}
 if(u.pathname===base+'/work/traces'){
   assert.equal(req.method, 'POST');
   assert.equal(req.headers['content-type'], 'application/json');
@@ -224,7 +257,7 @@ if(u.pathname===base+'/work/traces'){
   });
   return;
 }
-if(u.pathname===base+'/initiatives/history'){if(denied){res.writeHead(503);return res.end('{}');}return res.end(JSON.stringify(history));}
+if(u.pathname===base+'/initiatives/history'){reads++;if(denied){res.writeHead(503);return res.end('{}');}return res.end(JSON.stringify(history));}
 if(u.pathname.endsWith('/artifact')){artifactReads++;return res.end('Full synthetic contribution');}
 if(u.pathname===base+'/initiatives/feedback'&&req.method==='POST'){let body='';req.on('data',x=>body+=x);req.on('end',()=>{const p=JSON.parse(body);assert.equal(p.intent_id,card.intent_id);card.feedback=p.feedback;writes++;res.end(JSON.stringify({status:'recorded',intent_id:p.intent_id}));});return;}
 if(u.pathname===base+'/status')return res.end(JSON.stringify({contract:'EvaDashboardStatus/v1',read_only:true,runtime:{ready:true,state:'ready'}}));

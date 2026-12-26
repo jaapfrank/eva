@@ -1,3 +1,4 @@
+import PrivateView from './private-view.jsx';
 import React from 'react';
 import OwnerLearning from './owner-learning.jsx';
 import OwnerHousemateState from './owner-housemate-state.jsx';
@@ -104,6 +105,12 @@ function ReviewStatus({ page, busy, recover }) {
 }
 
 export default function OwnerInitiatives({ onSource }) {
+  return <PrivateView title="Eigen initiatieven" blocked="Je initiatieven en leerhistorie zijn afgeschermd.">
+    <PrivateInitiatives onSource={onSource} />
+  </PrivateView>;
+}
+
+function PrivateInitiatives({ onSource }) {
   const [page, setPage] = React.useState(null);
   const [error, setError] = React.useState('');
   const [busy, setBusy] = React.useState(false);

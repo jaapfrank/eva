@@ -54,6 +54,15 @@ def install_dashboard_initiatives(app, *, access, runtime):
         except Exception as error:
             raise HTTPException(503, "owner initiatives unavailable") from error
 
+    @app.get("/internal/v1/dashboard/privacy")
+    def dashboard_privacy(request: Request):
+        """Check the same access as history without fetching any personal data."""
+        access.require(request)
+        if request.query_params:
+            raise HTTPException(422, "dashboard scope is server-bound")
+        require_private_view()
+        return JSONResponse({"state": "private"}, headers={"Cache-Control": "no-store"})
+
     @app.get("/internal/v1/dashboard/initiatives/state")
     def housemate_state(request: Request):
         access.require(request)
@@ -94,7 +103,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         if access.token is None:
             raise HTTPException(403, "owner authentication required", headers={"Cache-Control": "no-store"})
 
-    def private_provision_call(name, *args):
+    def private_call(name, *args):
         require_private_view()
         result = invoke(name, *args)
         require_private_view()
@@ -105,7 +114,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         require_owner(request)
         if request.query_params:
             raise HTTPException(422, "household provision scope is server-bound")
-        return JSONResponse(private_provision_call("dashboard_household_provisions"),
+        return JSONResponse(private_call("dashboard_household_provisions"),
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/internal/v1/dashboard/household-provisions/register")
@@ -117,7 +126,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
                 or not payload["request_id"].strip()):
             raise HTTPException(422, "invalid household provision registration")
         # Source, household, evidence and verifier callbacks belong to the host.
-        return JSONResponse(private_provision_call("dashboard_register_household_provision",
+        return JSONResponse(private_call("dashboard_register_household_provision",
                                    payload["request_id"]),
                             headers={"Cache-Control": "no-store"})
 
@@ -139,7 +148,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
             raise HTTPException(422, "invalid household provision command")
         # A verified owner can still halt work, even if a guest arrived.
         # The stored receipt includes private evidence and trial history.
-        call = invoke if payload["action"] in {"stop", "pause"} else private_provision_call
+        call = invoke if payload["action"] in {"stop", "pause"} else private_call
         result = call("dashboard_household_provision_command", payload["provision_id"],
             payload["action"], payload["expected_revision"], payload["binding_sha256"], payload["request_id"])
         if not isinstance(result, dict):
@@ -153,7 +162,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         require_owner(request)
         if request.query_params:
             raise HTTPException(422, "household provision scope is server-bound")
-        return JSONResponse(private_provision_call("dashboard_household_provision_version_choices"),
+        return JSONResponse(private_call("dashboard_household_provision_version_choices"),
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/internal/v1/dashboard/household-provisions/{provision_id}/history")
@@ -161,7 +170,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         require_owner(request)
         if request.query_params or not 1 <= len(provision_id) <= 160 or not provision_id.strip():
             raise HTTPException(422, "invalid household provision history request")
-        return JSONResponse(private_provision_call("dashboard_household_provision_version_history", provision_id),
+        return JSONResponse(private_call("dashboard_household_provision_version_history", provision_id),
                             headers={"Cache-Control": "no-store"})
 
     def version_mutation(request, payload, selector, method):
@@ -184,7 +193,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         if selector is not None:
             args.append(payload[selector])
         args.extend([payload["expected_revision"], payload["binding_sha256"], payload["request_id"]])
-        return JSONResponse(private_provision_call(method, *args), headers={"Cache-Control": "no-store"})
+        return JSONResponse(private_call(method, *args), headers={"Cache-Control": "no-store"})
 
     @app.post("/internal/v1/dashboard/household-provisions/versions/stage")
     def stage_household_provision_version(request: Request, payload: dict):
@@ -227,7 +236,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         method = {"authorize": "dashboard_authorize_household_provision_trial",
                   "evaluate": "dashboard_evaluate_household_provision_trial",
                   "acknowledge": "dashboard_acknowledge_household_provision_trial_notice"}[action]
-        return JSONResponse(private_provision_call(method, payload["provision_id"], *(payload[key] for key in extra),
+        return JSONResponse(private_call(method, payload["provision_id"], *(payload[key] for key in extra),
             payload["expected_revision"], payload["binding_sha256"], payload["request_id"]),
             headers={"Cache-Control": "no-store"})
 
@@ -258,7 +267,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
 
     @app.post("/internal/v1/dashboard/initiatives/stop")
     def stop(request: Request, payload: dict):
-        access.require(request)
+        require_owner(request)
         if request.query_params or set(payload) != {"intent_id"}:
             raise HTTPException(422, "invalid initiative stop request")
         return JSONResponse(invoke("dashboard_stop_initiative", payload["intent_id"]),
@@ -282,15 +291,15 @@ def install_dashboard_initiatives(app, *, access, runtime):
 
     @app.post("/internal/v1/dashboard/initiatives/feedback")
     def feedback(request: Request, payload: dict):
-        access.require(request)
+        require_owner(request)
         if request.query_params or set(payload) != {"intent_id", "feedback"}:
             raise HTTPException(422, "invalid initiative feedback")
-        return JSONResponse(invoke("dashboard_initiative_feedback", payload["intent_id"], payload["feedback"]),
+        return JSONResponse(private_call("dashboard_initiative_feedback", payload["intent_id"], payload["feedback"]),
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/internal/v1/dashboard/initiatives/revoke")
     def revoke(request: Request, payload: dict):
-        access.require(request)
+        require_owner(request)
         if request.query_params or payload:
             raise HTTPException(422, "initiative mandate scope is server-bound")
         return JSONResponse(invoke("dashboard_revoke_initiative_mandate"),
@@ -298,9 +307,9 @@ def install_dashboard_initiatives(app, *, access, runtime):
 
     @app.post("/internal/v1/dashboard/initiatives/mandate/revise")
     def revise(request: Request, payload: dict):
-        access.require(request)
+        require_owner(request)
         if request.query_params or set(payload) != {"expected_sha256", "candidate_sha256"}:
             raise HTTPException(422, "invalid initiative mandate revision")
-        return JSONResponse(invoke("dashboard_revise_initiative_mandate",
+        return JSONResponse(private_call("dashboard_revise_initiative_mandate",
             payload["expected_sha256"], payload["candidate_sha256"]),
             headers={"Cache-Control": "no-store"})
