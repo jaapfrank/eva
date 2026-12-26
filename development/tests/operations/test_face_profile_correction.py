@@ -220,3 +220,25 @@ def test_close_candidate_below_single_frame_confirmation_margin_rolls_back(local
     with pytest.raises(ValueError, match="onderscheiden"):
         store.enroll_correction(PHOTO, person_or_member_id="m2")
     assert records(store) == before
+
+
+def test_new_visitor_with_real_local_settings_and_distinct_synthetic_observation(tmp_path, monkeypatch):
+    settings = HouseholdHeadSettings(tmp_path, owner_telegram_id=101)
+    engine = Mock()
+    engine.extract_faces.return_value = [detection()]
+    monkeypatch.setattr(local, "get_shared_arcface_engine", lambda root: engine)
+    store = local.LocalFaceEnrollmentStore(tmp_path, household_settings=settings)
+    later = detection(embedding=[.8, .6] + [0.] * 510)
+    assert store.match_detections([later])[0]["status"] == "unknown"
+    result = store.enroll_new_visitor(PHOTO, display_name="Testbezoek")
+    assert result["role"] == "bekende" and result["samples"] == 1
+    assert not result["member_id"].startswith("pending-")
+    reopened = local.LocalFaceEnrollmentStore(tmp_path, household_settings=settings)
+    assert reopened.match_detections([later])[0]["member_id"] == result["member_id"]
+    assert reopened.match_detections([detection(2)])[0]["status"] == "unknown"
+    before = settings.state_file.read_bytes()
+    with pytest.raises(ValueError, match="in gebruik"):
+        settings.update_member_or_invite(action="upsert_member", display_name="TESTBEZOEK", role="bekende",
+                                         require_new=True)
+    assert before == settings.state_file.read_bytes()
+    assert [row[1] for row in records(store)] == [result["member_id"]]
