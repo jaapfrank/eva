@@ -77,7 +77,7 @@ def _ack(state, index):
 
 
 def _feedback(state, index, reply_to, original, text):
-    sent = NOW if reply_to == 201 else NOW + timedelta(minutes=40)
+    sent = NOW if reply_to == 201 else state.now
     quote = ConversationReplyContext(f"telegram:101:{reply_to}", original, sent.strftime("%Y-%m-%dT%H:%M:%SZ"))
     incoming = TelegramInboundMessage(71000 + index, "101", 201 + index if index < 4 else 206, 101,
         state.now + timedelta(seconds=index), text, reply_context=quote)
@@ -145,3 +145,25 @@ def test_one_proposal_derived_from_project_then_recheck_before_return(project, c
         expected = {"muted": "mute", "done": "later", "rebound": "later"}.get(change, "dismiss")
         assert feedback[state.topic][1] == expected
         assert not state.store.family_responses(state.old.principal_id, "telegram:102", (state.topic,), now=state.now)
+
+
+def test_deferred_project_runs_on_next_household_tick_not_on_a_second_timer(project):
+    state = project
+    due = NOW + timedelta(minutes=150)
+    state.model.evaluate_sensory_event.side_effect = [
+        FreeWillDecision("respond", "Open plan", 1, "test", expression="Drie stapeltjes van vier latjes?"),
+        FreeWillDecision("silence", "Later", 0, "test", next_attention=NextAttention(due, "Vraag later")),
+        FreeWillDecision("respond", "Nog open", 1, "test", expression="Hoe gaat het met de brug?"),
+    ]
+    assert _tick(state, 0) == "respond"
+    _feedback(state, 1, 201, _ack(state, 201), "Liever later")
+    assert _tick(state, 25) == "silence"
+    assert _tick(state, 149.5) == "idle"
+    assert _tick(state, 150) == "idle"  # only thirty seconds since the last check
+    assert _tick(state, 150.5) == "respond"
+    assert state.model.evaluate_sensory_event.call_args.args[0].payload["exchange_revisit"] is True
+    _feedback(state, 4, 205, _ack(state, 205), "Al geregeld")
+    assert state.store.family_responses(state.old.principal_id, "telegram:101", (state.topic,),
+        now=state.now + timedelta(minutes=1))[state.topic][1] == "dismiss"
+    assert _tick(state, 190) == "idle"
+    assert state.model.evaluate_sensory_event.call_count == 3

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #184 De vrije kamer gaat door bij een bezette speaker en een vertraagde terugmelding. Stop en herstart zijn getoetst. 127 controles geslaagd. Controleer onder #343 de zelfstandige afweging bij een eerder besproken project.
+Volgende stap: 26 december · #343 Voorstel, verzoek om uitstel, gerichte vervolgvraag en afronding aangetoond in een fictief project. 98 controles en afzonderlijke abonnementsproef. Controleer bij #67 wat sinds herstel meetbaar is per kanaal.
 
 ## Voortgang
 
