@@ -7,7 +7,7 @@ from eva.adapters.model.tool_namespaces import direct_tool_hints, function_defer
 from eva.adapters.model.tool_relevance import compact_catalog, preference_for_turn
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
 from eva.application.character_style import PRIVATE_FILE, dialogue_direction, has_selected_style, personal_style, resolve_character
-from eva.adapters.model.private_contact import DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
+from eva.adapters.model.private_contact import conversation_prompt, spoken_message, DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup, prepare_family_contact,
 )
@@ -191,7 +191,7 @@ def _recent_message_line(message: RecentConversationMessage, source_label: int |
     source = ("" if source_label is None else f" [beurt {source_label}]")
     source += f" [berichttijd UTC: {message.occurred_at}]"
     if message.playback_status is None:
-        return f"{message.role}{source}: {message.text}"
+        return f"{message.role}{source}: {spoken_message(message.text) if message.role in ('Gebruiker', 'Onbekende spreker', 'user') else message.text}"
     return (f"{message.role}{source} [gegenereerd antwoord; {descriptions[message.playback_status]}]: "
             f"{message.text}")
 
@@ -2692,7 +2692,7 @@ class PydanticConversationModel:
                 )
             try:
                 self._admit_request(self._phase_admission_body(
-                    prompt=turn.grounded_text, instructions=instructions,
+                    prompt=conversation_prompt(turn), instructions=instructions,
                     tools=pydantic_catalog, completed_action=completed_action,
                     prior_actions=prior_actions,
                 ), autonomous=False)
@@ -2721,7 +2721,7 @@ class PydanticConversationModel:
                 omitted = True
         if read_overview and archive is not None and completed_action is not None:
             prior_actions = self._retain_working_reads(receipts, prior_actions, completed_action,
-                prompt=turn.grounded_text, instructions=instructions, tools=pydantic_catalog)
+                prompt=conversation_prompt(turn), instructions=instructions, tools=pydantic_catalog)
         initial_output_limit = background_model_output_limit(turn)
         if initial_output_limit is None and self._resource_budget is not None and set(available_actions).intersection({"maak_en_publiceer_creatie", "beheer_wandscherm", "build_and_run_capability", "beheer_eva_extensies", "voer_systeem_en_engineering_uit", "aide2_zelfontwikkeling_en_herstel"}):
             initial_output_limit = max(self._resource_budget.max_output_tokens, 8192)
@@ -2729,7 +2729,7 @@ class PydanticConversationModel:
         usages: list[ConversationModelUsage] = []
         timings: list[ConversationModelTiming] = []
         text, action_call, usage, timing = self._run_pydantic_phase(
-            prompt=turn.grounded_text,
+            prompt=conversation_prompt(turn),
             instructions=instructions,
             tools=pydantic_catalog,
             completed_action=completed_action,
@@ -2755,7 +2755,7 @@ class PydanticConversationModel:
                     "conversation input budget exhausted before language repair", model_usage=used,
                 )
             text, action_call, usage, timing = self._run_pydantic_phase(
-                prompt=turn.grounded_text,
+                prompt=conversation_prompt(turn),
                 instructions=(
                     instructions
                     + "\n\nJe vorige formulering bevatte onverwacht tekens uit een "

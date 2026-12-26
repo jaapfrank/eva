@@ -104,3 +104,30 @@ def test_guest_or_unverified_identity_never_gets_private_correction_guidance(mon
     monkeypatch.setattr("eva.application.voice_context.current_voice_context",
                         lambda: SimpleNamespace(request_identity=object()))
     assert CHECK not in reference_focus(turn, PAIR, WORK)
+
+
+@pytest.mark.parametrize("unbound", [False, True])
+def test_voice_score_stays_in_journal_and_out_of_current_and_recent_prompts(tmp_path, monkeypatch, unbound):
+    label = "[Stemherkenning: geverifieerde spreker is Alex (83% stemmatch)] "
+    words = "De accu is 72% vol. Hoeveel ontbreekt er?"
+    turn = replace(correction(), text=label + (UNBOUND_TURN if unbound else "") + words)
+    recent = (replace(PAIR[0], text=label + PAIR[0].text), PAIR[1])
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
+    _, _, requests, _ = _phase_transport_adapter(tmp_path, monkeypatch, [("final_answer", ("Fictief.",))])
+    model = PydanticConversationModel(auth_file=tmp_path / "offline", model="gpt-6-astra")
+    model.generate(turn, _identity(), _memory(), recent, available_actions=())
+    payload = json.dumps(requests[-1], ensure_ascii=False)
+    assert "83% stemmatch" not in payload and words in payload
+    assert "Alex" in payload and PAIR[0].text in payload
+    assert ("Noem dan geen oud onderwerp" in payload) == unbound
+    assert turn.text.startswith(label) and recent[0].text.startswith(label)
+
+
+@pytest.mark.parametrize("route", ["Voice PE", "deze spreekbeurt"])
+def test_wall_history_never_quotes_internal_match_but_keeps_user_numbers(route):
+    from eva.adapters.model.pydantic_conversation import _recent_message_line
+    prefix = f"[Stemherkenning {route}: de huidige spreker is Alex (92% stemmatch)] "
+    text = "Hoe laat was het 92%?"
+    line = _recent_message_line(replace(PAIR[0], role="Onbekende spreker", text=prefix + text))
+    assert "stemmatch" not in line and text in line
+    assert prefix in _recent_message_line(replace(PAIR[0], text="Voorbeeld " + prefix))

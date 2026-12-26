@@ -64,10 +64,30 @@ def _prior_work(turn, available) -> str:
                if "start_digital_work" in available else ""))
 
 
+_VOICE_SCORE = re.compile(
+    r"^(\[Stemherkenning(?:: geverifieerde| (?:Voice PE|deze spreekbeurt): de huidige) spreker is "
+    r"[^\[\]\n]{1,120}) \(\d{1,3}% stemmatch\)\]"
+)
+
+
+def spoken_message(text: str) -> str:
+    """Hide the recognition score in model input only. Never change audience or evidence."""
+    return _VOICE_SCORE.sub(r"\1]", text, count=1)
+
+
+def conversation_prompt(turn) -> str:
+    prompt = turn.grounded_text
+    if not turn.text or not prompt.endswith(turn.text):
+        return prompt
+    return prompt[:-len(turn.text)] + spoken_message(turn.text)
+
+
 _MISSING_REFERENCE = (
     "De vorige zin is niet aan deze spreker gekoppeld. Vul een los vervolg niet in vanuit oudere "
     "berichten of werk. Noem dan geen oud onderwerp, haal geen oude taak op en vraag alleen naar "
-    "het ontbrekende deel. Beantwoord een complete nieuwe vraag wel direct."
+    "het ontbrekende deel. Beantwoord een complete nieuwe vraag wel direct. "
+    "De meting geldt alleen nu. Geef geen scores en verzin geen oorzaak of sprekerswissel. "
+    "Herhaal geen interne melding. Sluit aan bij het laatste duidelijke detail van de vraag."
 )
 
 
