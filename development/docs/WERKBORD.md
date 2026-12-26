@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #340 · De schermroute bewaart de onderbreking ook na een geweigerde gastvraag en verbergt technische stemscores voor het model. 330 tests en twaalf overdrachten tussen de installatieversies slagen. Controleer het vervolg in gewoon gebruik na een echte onderbreking.
+Volgende stap: 26 december · #100 · De Telegram-bibliotheek laadt bij het eerste gebruik. In afzonderlijke nieuwe processen daalt het geheugenverbruik na import met circa 125 MiB per rol. 261 tests slagen op bron en installatiekandidaat. Meet de actieve diensten na rust en houd het verschil bij werkelijk gebruik apart.
 
 ## Voortgang
 
