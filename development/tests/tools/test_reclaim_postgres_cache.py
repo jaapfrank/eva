@@ -76,3 +76,80 @@ def test_partial_reclaim_is_not_repeated(scope, monkeypatch, partial):
     assert attempt[1] == b"224M swappiness=0\n"
     with pytest.raises(OSError):
         os.fstat(attempt[0])
+
+
+@pytest.fixture
+def local_units(scope, monkeypatch):
+    proc = scope / "proc"
+    monkeypatch.setattr(cache, "_SYSTEM", scope)
+    monkeypatch.setattr(cache, "_PROC", proc)
+    group = scope / ("docker-" + "c"*64 + ".scope")
+    group.mkdir()
+    monkeypatch.setattr(cache, "docker", lambda *args:
+        f"{'c'*64} /eva2-local-hindsight healthy eva2-local hindsight 4" if args[0] == "inspect" else "t")
+    (scope / "memory.current").write_text(str(640 << 20))
+    with (scope / "memory.stat").open("a") as stream:
+        stream.write("inactive_file 52428800\n")
+    for i, size in enumerate((400, 400, 300, 1, 860, 80), start=1):
+        unit = scope / (cache._UNITS[i-1] + ".service") if i <= 3 else group
+        unit.mkdir(exist_ok=True)
+        with (unit / "cgroup.procs").open("a") as stream:
+            stream.write(f"{i}\n")
+        d = proc / str(i)
+        d.mkdir(parents=True)
+        (d / "comm").write_text("hindsight-api" if i == 5 else "other")
+        (d / "status").write_text(f"VmRSS:  {size * 1024} kB\n")
+        (d / "cgroup").write_text(f"0::/system.slice/{unit.name}\n")
+    return proc
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux cgroup file descriptor")
+def test_only_idle_and_above_threshold(scope, local_units, monkeypatch):
+    request = scope / "memory.reclaim"
+    request.touch()
+    cache.run(False, if_needed=True)
+    assert request.read_bytes() == b""
+    current = scope / "memory.current"
+    current.write_text(str((640 << 20) - 1))
+    cache.run(True, if_needed=True)
+    assert request.read_bytes() == b""
+    current.write_text(str(640 << 20))
+    original = cache.docker
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "docker", lambda *args: "f" if args[0] == "exec" else original(*args))
+        cache.run(True, if_needed=True)
+        assert request.read_bytes() == b""
+    cache.run(True, if_needed=True)
+    assert request.read_text() == "174M swappiness=0\n"
+
+
+@pytest.mark.parametrize("file", ["1/cgroup", "2/status", "4/cgroup", "5/comm", "5/cgroup", "5/status"])
+def test_missing_or_changed_process_never_reclaims(scope, local_units, file):
+    (local_units / file).write_text("changed")
+    with pytest.raises(RuntimeError):
+        cache.run(True, if_needed=True)
+    assert not (scope / "memory.reclaim").exists()
+
+
+@pytest.mark.parametrize("value", ["", "1\n2", "../other"])
+def test_service_not_stable(scope, local_units, value):
+    (scope / "eva2-local-core.service" / "cgroup.procs").write_text(value)
+    with pytest.raises(RuntimeError):
+        cache.run(True, if_needed=True)
+    assert not (scope / "memory.reclaim").exists()
+
+
+def test_only_inactive_file_cache_is_ignored(scope, local_units):
+    stats = scope / "memory.stat"
+    stats.write_text(stats.read_text().replace("inactive_file 52428800", "inactive_file 369098752"))
+    (local_units / "1/status").write_text("VmRSS: 800000 kB\n")
+    assert cache.pressure(scope)
+    cache.run(True, if_needed=True)
+    assert not (scope / "memory.reclaim").exists()
+
+
+def test_pressure_must_persist_until_recheck(scope, local_units, monkeypatch):
+    checks = iter((True, False))
+    monkeypatch.setattr(cache, "pressure", lambda _: next(checks))
+    cache.run(True, if_needed=True)
+    assert not (scope / "memory.reclaim").exists()

@@ -7,7 +7,10 @@ import re
 import subprocess
 
 _MIB = 1024 * 1024
-_NAME = "eva2-local-postgres"
+_TRIGGER_MIB = 2550
+_SYSTEM = Path("/sys/fs/cgroup/system.slice")
+_PROC = Path("/proc")
+_UNITS = ("eva2-local-core", "eva2-local-worker", "eva2-appliance-wizard")
 _INSPECT = ('{{.Id}} {{.Name}} {{.State.Health.Status}} '
             '{{index .Config.Labels "com.docker.compose.project"}} '
             '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Pid}}')
@@ -23,7 +26,9 @@ SELECT NOT (
  OR EXISTS (SELECT FROM eva_core.operational_checkpoints WHERE status NOT IN ('completed','cancelled')
             AND phase != 'memory_storage_retained' AND (
                 updated_at>now()-interval '3 minutes'
-                OR (deadline>now() AND phase!='memory_storage_reserved')
+                OR (phase='scheduled' AND (status!='active' OR deadline IS NULL
+                    OR deadline<=now()+interval '3 minutes'))
+                OR (deadline>now() AND phase NOT IN ('memory_storage_reserved','scheduled'))
                 OR phase IN ('memory_retaining','memory_dream_dispatched','memory_storage_removing')))
  OR EXISTS (SELECT FROM eva_core.conversations WHERE updated_at>now()-interval '3 minutes')
 );
@@ -35,40 +40,85 @@ def docker(*args: str) -> str:
     return subprocess.check_output(["docker", *args], text=True, timeout=10).strip()
 
 
-def target() -> tuple[str, Path]:
-    row = docker("inspect", "--type", "container", "--format", _INSPECT, _NAME)
-    match = re.fullmatch(r"([0-9a-f]{64}) /eva2-local-postgres healthy eva2-local postgres ([1-9][0-9]*)", row)
+def _container(service: str) -> tuple[str, Path]:
+    row = docker("inspect", "--type", "container", "--format", _INSPECT, f"eva2-local-{service}")
+    match = re.fullmatch(rf"([0-9a-f]{{64}}) /eva2-local-{service} healthy eva2-local {service} ([1-9][0-9]*)", row)
     if not match:
-        raise RuntimeError("local database identity or health differs")
+        raise RuntimeError("local container identity or health differs")
     cid, pid = match.groups()
     path = f"/system.slice/docker-{cid}.scope"
-    if Path(f"/proc/{pid}/cgroup").read_text().strip() != "0::" + path:
-        raise RuntimeError("database is not in the expected local systemd scope")
-    return cid, Path("/sys/fs/cgroup" + path)
+    if (_PROC / pid / "cgroup").read_text().strip() != "0::" + path:
+        raise RuntimeError("container is not in the expected local systemd scope")
+    return cid, _SYSTEM / f"docker-{cid}.scope"
 
 
-def sample(scope: Path) -> tuple[int, int, int]:
+def target() -> tuple[str, Path]:
+    return _container("postgres")
+
+
+def _rss(scope: Path, comm: str | None = None) -> int:
+    pids = (scope / "cgroup.procs").read_text().split()
+    if not pids or not all(pid.isdecimal() for pid in pids):
+        raise RuntimeError("unit not ready")
+    if comm:
+        pids = [pid for pid in pids if (_PROC / pid / "comm").read_text().strip() == comm]
+    if len(pids) != 1:
+        raise RuntimeError("expected one stable process per service")
+    proc = _PROC / pids[0]
+    if (proc / "cgroup").read_text().strip() != "0::/system.slice/" + scope.name:
+        raise RuntimeError("process changed group")
+    line = re.search(r"^VmRSS:\s+([0-9]+) kB$", (proc / "status").read_text(), re.M)
+    if not line:
+        raise RuntimeError("process memory unavailable")
+    return int(line[1]) * 1024
+
+
+def pressure(scope: Path) -> bool:
+    # Underestimate the operator total by ignoring the tiny edge processes.
+    _, hindsight = _container("hindsight")
+    rss = sum(_rss(_SYSTEM / (name + ".service")) for name in _UNITS)
+    rss += _rss(hindsight, "hindsight-api")
+    stats = dict(line.split() for line in (scope / "memory.stat").read_text().splitlines())
+    database = int((scope / "memory.current").read_text()) - int(stats["inactive_file"])
+    if database <= 0:
+        raise RuntimeError("database accounting unavailable")
+    total = (rss + database) // _MIB
+    print(f"Eva working set estimate {total} MiB, trigger {_TRIGGER_MIB} MiB")
+    return total >= _TRIGGER_MIB
+
+
+def sample(scope: Path, *, active_only: bool = False) -> tuple[int, int, int]:
     stats = {k: int(v) for k, v in (line.split() for line in (scope / "memory.stat").read_text().splitlines())}
     # Discount shared buffers, mapped pages, dirty writes and a working set.
     room = stats["file"] - sum(stats[k] for k in ("shmem", "file_mapped", "file_dirty", "file_writeback"))
+    if active_only:
+        room -= stats["inactive_file"]
     request = min(320, max(0, room // _MIB - 128))
     total = int((scope / "memory.current").read_text()) // _MIB
     swap = int((scope / "memory.swap.current").read_text())
     return total, swap, request if request >= 64 and not swap else 0
 
 
-def run(apply: bool) -> None:
+def run(apply: bool, *, if_needed: bool = False) -> None:
     cid, scope = target()
-    before, swap, amount = sample(scope)
+    before, swap, amount = sample(scope, active_only=if_needed)
     print(f"PostgreSQL cgroup {before} MiB, swap {swap} bytes, candidate {amount} MiB")
+    if if_needed and not pressure(scope):
+        return
     if not apply or not amount:
         return
-    if docker("exec", cid, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
-              "-U", "postgres", "-d", "eva2", "-c", _IDLE) != "t":
+    idle = docker("exec", cid, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
+                  "-U", "postgres", "-d", "eva2", "-c", _IDLE)
+    if idle == "f" and if_needed:
+        print("Eva busy, skipped")
+        return
+    if idle != "t":
         raise RuntimeError("database or Eva still busy")
+    if if_needed and not pressure(scope):
+        return
     if target() != (cid, scope):
         raise RuntimeError("database changed")
-    amount = min(amount, sample(scope)[2])
+    amount = min(amount, sample(scope, active_only=if_needed)[2])
     if not amount:
         return
     request = f"{amount}M swappiness=0\n".encode("ascii")
@@ -90,4 +140,6 @@ def run(apply: bool) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--apply", action="store_true", help="Request one reclaim after checking idle state")
-    run(parser.parse_args().apply)
+    parser.add_argument("--if-needed", action="store_true", help="Require a high local Eva working set and skip busy periods")
+    args = parser.parse_args()
+    run(args.apply, if_needed=args.if_needed)

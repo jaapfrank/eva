@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #106 De cockpit schermt concepten bij bezoek af en toetst toestemming en geldigheid opnieuw na een wachttijd. 93 controles met lokale proefserver en Chromium. Echte bezorging blijft open. Volg het geheugengebruik na nieuw werk.
+Volgende stap: 26 december · Automatische cachecontrole bij langdurig gebruik actief na 28 controles. Eerste cyclus zonder vrijgave. Volg het totaal na nieuwe opdrachten en controleer de onafhankelijke afhandeling van bezette kanalen onder #184.
 
 ## Voortgang
 
