@@ -103,7 +103,9 @@ from eva.adapters.model.contracts import (
     ConversationModelUnavailable,
     ConversationModelInputBudgetExceeded,
 )
+from eva.application.request_measurement import RequestMeasurement, request_phase, request_series
 from eva.adapters.model.openai_codex_provider import (
+    direct_attempt,
     CodexProviderError,
     OpenAICodexProvider,
     OpenAICodexProviderSettings,
@@ -1976,6 +1978,7 @@ class PydanticConversationModel:
             ),
         }
 
+    @request_phase()
     def _run_pydantic_phase(
         self,
         *,
@@ -3069,6 +3072,7 @@ class PydanticConversationModel:
     supports_private_context_search = True
     private_opportunity_profile = "private-person-context-orientation-contract-v12"
 
+    @request_series()
     def _request_private_opportunity(self, body, search):
         """One optional read through the existing private memory port, then decide.
 
@@ -3690,6 +3694,7 @@ class PydanticConversationModel:
             output_tokens_limit=output_tokens_limit,
         )
 
+    @request_phase()
     def _request_using(
         self,
         body: dict[str, Any],
@@ -3744,106 +3749,111 @@ class PydanticConversationModel:
                     "session-id": str(body.get("prompt_cache_key") or hashlib.sha256(f"eva-sse:{self._model}".encode()).hexdigest()[:32]),
                 },
             )
-            try:
-                started_at = monotonic()
-                response = (
-                    open_research_response(request, deadline=research_deadline,
-                                           maximum_bytes=_MAX_STREAM_BYTES)
-                    if research_deadline is not None else urllib.request.urlopen(
-                        request, timeout=timeout_seconds or self._timeout_seconds
-                    )
-                )
-            except urllib.error.HTTPError as error:
-                if error.code in {401, 403} and attempt == 0:
-                    continue
-                if error.code in {401, 403}:
-                    with self._credential_lock:
-                        self._rejected_token_sha256 = hashlib.sha256(
-                            auth[0].encode()
-                        ).hexdigest()
-                detail = error.read(1024).decode("utf-8", errors="replace")
-                failure = ConversationModelError(
-                    f"conversation provider returned HTTP {error.code}: {detail}"
-                )
-                if type(error.code) is int and 100 <= error.code <= 599:
-                    failure.failure_http_status_code = error.code
-                raise failure from error
-            except (TimeoutError, socket.timeout, urllib.error.URLError) as error:
-                raise ConversationModelError(
-                    "conversation provider is unavailable"
-                ) from error
-            try:
-                with self._credential_lock:
-                    self._rejected_token_sha256 = None
+            with direct_attempt(body, research=parser == self._parse_research_sse) as measurement:
                 try:
-                    terminal_usage: list[tuple[int, int]] = []
-                    hosted_search_ids: set[str] | None = (
-                        set() if parser == self._parse_research_sse else None
-                    )
-                    capture_finished = False
-
-                    def captured_stream():
-                        nonlocal capture_finished
-                        yield from self._capture_terminal_usage(
-                            response, terminal_usage, hosted_search_ids=hosted_search_ids,
+                    started_at = monotonic()
+                    response = (
+                        open_research_response(request, deadline=research_deadline,
+                                               maximum_bytes=_MAX_STREAM_BYTES)
+                        if research_deadline is not None else urllib.request.urlopen(
+                            request, timeout=timeout_seconds or self._timeout_seconds
                         )
-                        capture_finished = True
-
-                    stream = (captured_stream()
-                              if self._resource_budget is not None or include_usage
-                              else response)
-                    try:
-                        parsed = (
-                            parser(
-                                stream,
-                                started_at=started_at,
-                                tools_disabled=body.get("tool_choice") == "none",
-                            )
-                            if include_timing
-                            else parser(stream)
-                        )
-                    except ConversationModelError as error:
-                        # Validation can fail after a complete paid response.
-                        # A truncated/contradictory stream is never measured here.
-                        if (include_usage and hosted_search_ids is not None
-                                and capture_finished and len(terminal_usage) == 1
-                                and error.model_usage is None):
-                            error.model_usage = ConversationModelUsage.measured(
-                                model_attempts=attempt + 1, tool_calls=len(hosted_search_ids),
-                                input_tokens=terminal_usage[0][0], output_tokens=terminal_usage[0][1])
-                        raise
-                    if research_deadline is not None:
-                        check_cancellation()
-                        if monotonic() >= research_deadline:
-                            raise ConversationModelError("research provider deadline expired")
-                    if self._resource_budget is None and not include_usage:
-                        return parsed
-                    if len(terminal_usage) != 1:
-                        raise _ProviderUsageError(
-                            "conversation provider usage is missing"
-                        )
-                    tool_calls = len(hosted_search_ids) if hosted_search_ids is not None else int(
-                        isinstance(parsed, tuple)
-                        and len(parsed) >= 2
-                        and isinstance(parsed[1], ConversationActionCall)
                     )
-                    usage = ConversationModelUsage.measured(
-                        model_attempts=attempt + 1,
-                        tool_calls=tool_calls,
-                        input_tokens=terminal_usage[0][0],
-                        output_tokens=terminal_usage[0][1],
+                except urllib.error.HTTPError as error:
+                    if type(error.code) is int and 100 <= error.code <= 599:
+                        measurement.fields["response_status"] = error.code
+                    if error.code in {401, 403} and attempt == 0:
+                        continue
+                    if error.code in {401, 403}:
+                        with self._credential_lock:
+                            self._rejected_token_sha256 = hashlib.sha256(
+                                auth[0].encode()
+                            ).hexdigest()
+                    detail = error.read(1024).decode("utf-8", errors="replace")
+                    failure = ConversationModelError(
+                        f"conversation provider returned HTTP {error.code}: {detail}"
                     )
-                    self._enforce_reported_usage(
-                        usage, provider_managed_research_input=provider_managed_research_input,
-                        output_tokens_limit=output_tokens_limit,
-                    )
-                    return (parsed, usage) if include_usage else parsed
+                    if type(error.code) is int and 100 <= error.code <= 599:
+                        setattr(failure, "failure_http_status_code", error.code)
+                    raise failure from error
                 except (TimeoutError, socket.timeout, urllib.error.URLError) as error:
                     raise ConversationModelError(
                         "conversation provider is unavailable"
                     ) from error
-            finally:
-                response.close()
+                try:
+                    status = getattr(response, "status", None)
+                    if type(status) is int and 100 <= status <= 599:
+                        measurement.fields["response_status"] = status
+                    with self._credential_lock:
+                        self._rejected_token_sha256 = None
+                    try:
+                        terminal_usage: list[tuple[int, int]] = []
+                        hosted_search_ids: set[str] | None = (
+                            set() if parser == self._parse_research_sse else None
+                        )
+                        capture_finished = False
+
+                        def captured_stream():
+                            nonlocal capture_finished
+                            yield from self._capture_terminal_usage(
+                                response, terminal_usage, hosted_search_ids=hosted_search_ids,
+                                measurement=measurement, observe_only=self._resource_budget is None and not include_usage,
+                            )
+                            capture_finished = True
+
+                        stream = captured_stream()
+                        try:
+                            parsed = (
+                                parser(
+                                    stream,
+                                    started_at=started_at,
+                                    tools_disabled=body.get("tool_choice") == "none",
+                                )
+                                if include_timing
+                                else parser(stream)
+                            )
+                        except ConversationModelError as error:
+                            # Validation can fail after a complete paid response.
+                            # A truncated/contradictory stream is never measured here.
+                            if (include_usage and hosted_search_ids is not None
+                                    and capture_finished and len(terminal_usage) == 1
+                                    and error.model_usage is None):
+                                error.model_usage = ConversationModelUsage.measured(
+                                    model_attempts=attempt + 1, tool_calls=len(hosted_search_ids),
+                                    input_tokens=terminal_usage[0][0], output_tokens=terminal_usage[0][1])
+                            raise
+                        if research_deadline is not None:
+                            check_cancellation()
+                            if monotonic() >= research_deadline:
+                                raise ConversationModelError("research provider deadline expired")
+                        if self._resource_budget is None and not include_usage:
+                            return parsed
+                        if len(terminal_usage) != 1:
+                            raise _ProviderUsageError(
+                                "conversation provider usage is missing"
+                            )
+                        tool_calls = len(hosted_search_ids) if hosted_search_ids is not None else int(
+                            isinstance(parsed, tuple)
+                            and len(parsed) >= 2
+                            and isinstance(parsed[1], ConversationActionCall)
+                        )
+                        usage = ConversationModelUsage.measured(
+                            model_attempts=attempt + 1,
+                            tool_calls=tool_calls,
+                            input_tokens=terminal_usage[0][0],
+                            output_tokens=terminal_usage[0][1],
+                        )
+                        self._enforce_reported_usage(
+                            usage, provider_managed_research_input=provider_managed_research_input,
+                            output_tokens_limit=output_tokens_limit,
+                        )
+                        return (parsed, usage) if include_usage else parsed
+                    except (TimeoutError, socket.timeout, urllib.error.URLError) as error:
+                        raise ConversationModelError(
+                            "conversation provider is unavailable"
+                        ) from error
+                finally:
+                    response.close()
         if last_auth is not None:
             with self._credential_lock:
                 self._rejected_token_sha256 = hashlib.sha256(
@@ -4006,6 +4016,7 @@ class PydanticConversationModel:
     def _capture_terminal_usage(
         response: Any, retained: list[tuple[int, int]], *,
         hosted_search_ids: set[str] | None = None,
+        measurement: RequestMeasurement | None = None, observe_only: bool = False,
     ) -> Any:
         def retain_search(item: Any) -> None:
             if (hosted_search_ids is None or not isinstance(item, dict)
@@ -4018,16 +4029,17 @@ class PydanticConversationModel:
             hosted_search_ids.add(item_id)
 
         completed = False
+        cached = None
         for raw, line, kind, data in _iter_sse_lines(response, "conversation"):
+            if completed and observe_only and line not in {"", "data: [DONE]"}:
+                measurement = None
+                yield raw
+                continue
             if completed:
                 if kind == "response.completed" and data is not None:
-                    raise ConversationModelError(
-                        "conversation provider returned multiple completions"
-                    )
+                    raise ConversationModelError("conversation provider returned multiple completions")
                 if line not in {"", "data: [DONE]"}:
-                    raise ConversationModelError(
-                        "conversation provider returned data after completion"
-                    )
+                    raise ConversationModelError("conversation provider returned data after completion")
             if data is not None:
                 if hosted_search_ids is not None:
                     if kind in {"error", "response.failed", "response.incomplete", "response.cancelled"}:
@@ -4043,48 +4055,27 @@ class PydanticConversationModel:
                 if kind == "response.completed":
                     completed = True
                     completed_response = data.get("response")
-                    if (
-                        not isinstance(completed_response, dict)
-                        or completed_response.get("status") != "completed"
-                        or completed_response.get("error") is not None
-                    ):
-                        raise ConversationModelError(
-                            "conversation provider completion status is invalid"
-                        )
-                    usage = (
-                        completed_response.get("usage")
-                        if isinstance(completed_response, dict)
-                        else None
-                    )
-                    input_tokens = (
-                        usage.get("input_tokens") if isinstance(usage, dict) else None
-                    )
-                    output_tokens = (
-                        usage.get("output_tokens") if isinstance(usage, dict) else None
-                    )
-                    total_tokens = (
-                        usage.get("total_tokens") if isinstance(usage, dict) else None
-                    )
-                    if (
-                        not isinstance(input_tokens, int)
-                        or isinstance(input_tokens, bool)
-                        or input_tokens < 0
-                        or not isinstance(output_tokens, int)
-                        or isinstance(output_tokens, bool)
-                        or output_tokens < 0
-                        or not isinstance(total_tokens, int)
-                        or isinstance(total_tokens, bool)
-                        or total_tokens != input_tokens + output_tokens
-                    ):
-                        raise _ProviderUsageError(
-                            "conversation provider usage is invalid"
-                        )
-                    retained.append((input_tokens, output_tokens))
+                    if (not isinstance(completed_response, dict) or completed_response.get("status") != "completed"
+                            or completed_response.get("error") is not None):
+                        if not observe_only:
+                            raise ConversationModelError("conversation provider completion status is invalid")
+                        yield raw
+                        continue
+                    try:
+                        receipt, cached = RawUsageAttestation.read(completed_response.get("usage"))
+                    except (TypeError, ValueError):
+                        if not observe_only:
+                            raise _ProviderUsageError("conversation provider usage is invalid") from None
+                        yield raw
+                        continue
+                    retained.append((receipt.input_tokens, receipt.output_tokens))
                     output = completed_response.get("output")
                     if hosted_search_ids is not None and isinstance(output, list):
                         for item in output:
                             retain_search(item)
             yield raw
+        if measurement is not None and len(retained) == 1:
+            measurement.usage(*retained[0], cached)
 
     def _load_auth(self) -> tuple[str, str]:
         try:

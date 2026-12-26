@@ -2062,7 +2062,13 @@ def _closed_process(process: subprocess.Popen[bytes], *, transport: bool = False
         line, = stdout.splitlines()
         event = json.loads(line)
         assert event.pop("event") == "eva_model_transport"
+        assert event.pop("route") == "sdk"
+        assert event.pop("model") in (None, "gpt-6.3-astra", "gpt-5.4-mini")
+        assert event["request_index"] == 1 and event["phase_index"] == 0
         assert set(event) == {
+            "request_group", "request_index", "phase_index", "duration_ms", "input_tokens", "output_tokens",
+            "cache_write_tokens", "cache_lifetime_seconds", "tool_count", "tools_changed",
+            "tool_set_changed", "tool_order_changed",
             "network_started_ms", "headers_received_ms", "response_status",
             "received_bytes", "received_chunks", "cached_input_tokens",
             "sse_events", "text_deltas", "tool_argument_deltas", "reasoning_deltas", "completed_events",

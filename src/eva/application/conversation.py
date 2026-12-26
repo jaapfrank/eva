@@ -15,6 +15,7 @@ from time import monotonic
 from typing import Callable, Iterator, Literal, Protocol
 
 from eva.application import action_timing
+from eva.application.request_measurement import request_series
 from eva.application.guest_conversation import guest_turn
 from eva.application.memory import PresenceMemory, RecallCurrentFacts
 from eva.application.memory_audience import MemoryAudience
@@ -957,6 +958,7 @@ class LivingConversation:
         self._history_search = history_search
         self._outcome_advisor = outcome_advisor or getattr(actions, "outcome_advisor", None)
 
+    @request_series()
     def respond(
         self,
         turn: ConversationTurn,
