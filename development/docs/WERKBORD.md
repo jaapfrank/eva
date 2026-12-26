@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #184 · Een geweigerde of vastgelopen toegang schermt beide werkweergaven in het gesprek af. Drie browserproeven en controle op de host geslaagd.
+Volgende stap: 26 december · #106 · Bron en licentie blijven bij updates behouden, vervangen bestanden krijgen actuele zoekwoorden en alleen de stappen gaan automatisch mee. 257 controles groen in bron en installatie.
 
 ## Voortgang
 
