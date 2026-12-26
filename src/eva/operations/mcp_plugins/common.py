@@ -222,40 +222,26 @@ def ensure_gateway_runtime_files(
 
     secrets_dir = ensure_private_dir(runtime_root / "secrets")
     priv_dir = ensure_private_dir(runtime_root / "private")
-    for fname in ("mcp-gateway-token", "mcp-registration-token"):
-        tok_f = secrets_dir / fname
+    from eva.operations.mcp_plugins.gateway_mandate import ensure_connector_mandate
+
+    mandate_file = priv_dir / "mcp-owner-mandate.json"
+    catalog_file = priv_dir / "mcp-gateway-catalog.json"
+    tokens = (secrets_dir / "mcp-gateway-token", secrets_dir / "mcp-registration-token")
+    # The updater may refresh the catalog before pairing has ever run.
+    init_mandate_file = priv_dir / "initiative-mandate.json"
+    with private_file_lock(mandate_file):
+        ensure_connector_mandate(
+            mandate_file, existing_artifacts=(*tokens, runtime_root / "runtime.env", init_mandate_file),
+            tenant_id=tenant_id, installation_id=installation_id,
+            owner_principal_id=owner_principal_id,
+        )
+    for tok_f in tokens:
         if not tok_f.is_file():
             atomic_write_private(tok_f, (secrets.token_urlsafe(36) + "\n").encode("utf-8"))
 
-    mandate_file = priv_dir / "mcp-owner-mandate.json"
-    existing_mandate = read_private_json(mandate_file, {})
-    if (
-        existing_mandate.get("contract") == "OwnerConnectorMandate/v1"
-        and existing_mandate.get("tenant_id") == tenant_id
-        and existing_mandate.get("installation_id") == installation_id
-        and existing_mandate.get("owner_principal_id") == owner_principal_id
-    ):
-        mandate_payload = {**existing_mandate, "enabled": True}
-    else:
-        mandate_payload = {
-            "authorization_source": "appliance_owner_setup",
-            "contract": "OwnerConnectorMandate/v1",
-            "enabled": True,
-            "installation_id": installation_id,
-            "issued_at": utc_now_iso(),
-            "local_networks": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
-            "mandate_id": f"mandate:{installation_id}:owner",
-            "owner_principal_id": owner_principal_id,
-            "public_https": True,
-            "tenant_id": tenant_id,
-        }
-    atomic_write_private(mandate_file, canonical_json_bytes(mandate_payload))
-
-    catalog_file = priv_dir / "mcp-gateway-catalog.json"
     build_fn = catalog_builder or build_appliance_gateway_catalog
     atomic_write_private(catalog_file, canonical_json_bytes(build_fn()))
 
-    init_mandate_file = priv_dir / "initiative-mandate.json"
     # Existing grants (including disabled, legacy or mismatched scopes) are
     # never migrated or re-enabled by installation or a gateway reload.
     if not os.path.lexists(init_mandate_file):
