@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #353 · De geïsoleerde WebRTC-ontvanger vraagt 100 ms buffer. In vijf extra wekwoordproeven nul verwijderde samples tegenover 227–576 bij de standaardinstelling. Volledige lokale reeks geslaagd. Grens blijft 80 ms. Fysieke controle blijft open.
+Volgende stap: 26 december · #343 · Eva controleert de oorspronkelijke aanleiding van privévoorwerk vóór beoordeling en terugmelding. Uitstel en stoppen houden het concept intact. Kern, worker en dashboard gecontroleerd. 265 tests per versie en drie browserproeven geslaagd. Nut voor de ontvanger blijft open.
 
 ## Voortgang
 

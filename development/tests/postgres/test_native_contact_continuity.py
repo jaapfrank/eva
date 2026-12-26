@@ -46,7 +46,7 @@ def contact(native_digital, monkeypatch, tmp_path):
 
     monkeypatch.setattr(family, "datetime", Clock)
     monkeypatch.setattr(family, "_member", lambda *args: state.member)
-    monkeypatch.setattr(family, "_facts", lambda *args: ({}, []))
+    monkeypatch.setattr(family, "_facts", lambda *args, ids: ({}, []))
     monkeypatch.setattr(family, "add_personal_day", lambda r, m, t, recent, *args: recent)
     monkeypatch.setattr("eva.bootstrap.school_day.day_facts", lambda *args: None)
     monkeypatch.setattr("eva.bootstrap.private_followup.guest_present", lambda: state.guest)

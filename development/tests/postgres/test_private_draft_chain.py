@@ -59,9 +59,7 @@ def select_draft(f):
     assert f.review.schedule_context_review(now=NOW) == "idle"
 
 
-def test_from_idle_decision_through_worker_and_exact_artifact(native_digital):
-    f = native_digital
-    select_draft(f)
+def _finish_draft(f):
     _, work = admitted(f)
     assert f.review.schedule_context_review(now=NOW) == "idle"
     source = f.auth.bind_work(work.spec)[1]
@@ -92,6 +90,16 @@ def test_from_idle_decision_through_worker_and_exact_artifact(native_digital):
     assert artifact["content"] == "# Privéconcept · Inpakken\n\nRegenjas en een fles water."
     assert f.store.load(work.spec.work_id, **f.service._owner).result.output == artifact["content"]
     assert _recorded_action_slots(f.store._engine, work.spec, source) == ((0, "save_private_draft", "save"),)
+    return work
+
+
+def test_from_idle_decision_through_worker_and_exact_artifact(native_digital):
+    f = native_digital
+    from eva.bootstrap.family_life import FamilyMoments
+    select_draft(f)
+    runtime = SimpleNamespace(_initiative_authority=lambda: f.auth)
+    f.review._family_reader = FamilyMoments(str(f.control._owner), lambda: runtime, read=lambda *args: ())
+    work = _finish_draft(f)
     assert f.review.schedule_context_review(now=NOW + timedelta(hours=2)) == "idle"
     # A completed concept can be discussed once. It must not issue itself unlimited work.
     from eva.adapters.postgres.initiative_source_outcomes import read_recent_source_outcomes
@@ -239,3 +247,104 @@ def test_owner_chat_choice_keeps_the_same_draft_permission(native_digital, monke
     _, work = admitted(f)
     assert work.spec.origin.mandate_sha256 == f.auth.policy()[1]
     assert set(work.spec.grant.capability_ids) == {"save_work_progress", "save_private_draft"}
+
+
+@pytest.mark.parametrize("change", ["unchanged", "cancelled", "rescheduled", "guest", "stopped", "unavailable",
+                                     "later_stop", "later_valid", "before_model", "newer_item",
+                                     "prior_work", "prior_removed"])
+def test_check_original_plan_after_private_work_before_contact(native_digital, monkeypatch, change):
+    from eva.adapters.postgres.initiative_source_outcomes import read_recent_source_outcomes
+    from eva.application.free_will import ProactiveExpressionWorker
+    from eva.application.resident_attention import NextAttention
+    from eva.bootstrap.family_life import FamilyMoments
+
+    f = native_digital
+    _setup(f)
+    earlier = NOW - timedelta(minutes=10)
+    moment = {"prepare": True, "facts": {"board_dates": ["Monday"], "board": {"focus_items": [
+        {"text": "Test trip", "updated": earlier.isoformat()}]}}}
+    binding = {"scope": "x", "episode": "y", "project": False}
+    runtime = SimpleNamespace(_initiative_authority=lambda: f.auth, _private_followup_store=f.review)
+    guest = False
+    monkeypatch.setattr("eva.bootstrap.private_followup.guest_present", lambda: guest)
+    family = FamilyMoments(str(f.control._owner), lambda: runtime,
+        read=lambda *args: ((binding, {"family_moment": moment}),))
+    f.review._family_reader = family
+    family.refresh(earlier)
+    assert f.review.schedule_context_review(now=earlier) == "scheduled"
+    contact = f.review.claim_next(now=earlier)
+    assert contact.event.payload["review_cause"] == "private_family_moment"
+    f.review.complete(contact, FreeWillDecision("silence", "No contact", 0, "test"), now=earlier)
+    if change.startswith("prior_"):
+        moment["facts"]["board"]["focus_items"].clear()
+        f.jobs.append({"work_id": "work:test", "result_available": True, "stop_requested": False,
+            "state": "verified", "recent_outcome": True, "spec_sha256": "1" * 64, "source_ingress_sha256": "2" * 64,
+            "source_conversation_kind": "dashboard", "completed_at": earlier.isoformat()})
+    family.refresh(NOW)
+    assert f.review.schedule_context_review(now=NOW, exchanges_only=True) == "scheduled"
+    review = f.review.claim_next(now=NOW)
+    if change.startswith("prior_"):
+        assert review.event.payload["private_draft_source"]["completed_spec_sha256"] == "1" * 64
+    else:
+        context = f.review.draft_day_context(review, {"available": True, "sources": []}, now=NOW)
+        assert context["current_preparation"]["item"]["text"] == "Test trip"
+    f.review.complete(review, FreeWillDecision("silence", "A useful plan", 0, "test",
+        next_attention=NextAttention(NOW + timedelta(minutes=5), "Check the plan separately"),
+        initiative=PersonalInitiativeProposal("A private plan", "An upcoming trip", "Prepare a packing list")), now=NOW)
+    decision = f.review._timeline.events(review.thread_id)[-1].payload["data"]
+    assert "next_attention" not in decision and decision["initiative"]["status"] == "adopted"
+    f.claim = f.interests.claim_next(tenant_id=f.claim.tenant_id, installation_id=f.claim.installation_id, now=NOW)
+    work = _finish_draft(f)
+    outcomes = read_recent_source_outcomes(f.auth, now=NOW)
+    assert f.review.schedule_context_review(now=NOW, source_outcomes=outcomes) == "scheduled"
+    review = f.review.claim_next(now=NOW)
+    assert review.event.payload["native_completion_source"]["work_id"] == work.spec.work_id
+    when = NOW
+    if change in ("later_stop", "later_valid", "before_model"):
+        when += timedelta(minutes=10)
+        f.review.complete(review, FreeWillDecision("silence", "Check later", 0, "test",
+            next_attention=NextAttention(when, "Return to packing")), now=NOW)
+        assert f.review.schedule_context_review(now=when) == "scheduled"
+        review = f.review.claim_next(now=when)
+        assert f.review.attention_source_binding(review)["work_id"] == work.spec.work_id
+        if change == "before_model":
+            moment["facts"]["board"]["focus_items"].clear()
+            assert f.review.cancel_superseded_attention(review, now=when)
+            assert f.review.claim_next_expression(now=when) is None
+            return
+    assert not f.review.cancel_superseded_attention(review, now=when)
+    f.review.complete(review, FreeWillDecision("respond", "Share a useful step", 1, "test",
+        expression="Regenjas en water staan op je paklijst."), now=when)
+    if change == "cancelled":
+        moment["facts"]["board"]["focus_items"].clear()
+    elif change == "rescheduled":
+        moment["facts"]["board_dates"] = ["Wednesday"]
+    elif change == "guest":
+        guest = True
+    elif change == "newer_item":
+        moment["facts"]["board"]["focus_items"].append({"text": "Other item", "updated": NOW.isoformat()})
+    elif change == "prior_removed":
+        f.jobs.clear()
+    elif change in ("stopped", "later_stop"):
+        def stoppable():
+            return next(c for c in f.control.page(now=when)["cards"] if c["intent_id"] == f.claim.intent_id)["can_stop"]
+        assert stoppable()
+        assert f.control.stop(f.claim.intent_id, now=when)["followup_stopped"]
+        assert f.control.stop(f.claim.intent_id, now=when)["followup_stopped"]
+        assert not stoppable()
+        assert f.control.artifact(f.claim.intent_id, now=when)["content"].endswith("een fles water.")
+        assert sum(event.event_type == "PERSONAL_INITIATIVE_FOLLOWUP_STOPPED"
+                   for event in f.auth.timeline.events(f.claim.thread_id)) == 1
+    elif change == "unavailable":
+        f.review._family_reader = None
+    sent = []
+    class Transport:
+        def deliver(self, claim):
+            sent.append(claim)
+            return "telegram:42:1"
+
+    delivery = ProactiveExpressionWorker(f.review, Transport(), channel="telegram",
+        before_send=lambda claim: f.review.authorize_private_expression(claim, now=when))
+    delivery.run_once(now=when)
+    assert len(sent) == int(change in ("unchanged", "newer_item", "later_valid", "prior_work"))
+    assert delivery.run_once(now=when) == "idle"

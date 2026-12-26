@@ -302,6 +302,9 @@ def test_only_new_success_and_owner_feedback_beyond_interval(lane):
     outcome = {**SOURCE[0], "work_outcome": {"state": "ambiguous"},
                "reported_output": {"text": "Result", "output_sha256": "d" * 64}}
     lane.outcomes = (outcome,)
+    # The outcome here is synthetic, including its original worker binding.
+    lane.store._family_reader = SimpleNamespace(refresh=lambda now: None, bindings=lambda now: (),
+        result_current=lambda ref, now: ref["spec_sha256"] == outcome["spec_sha256"])
     lane.tick()
     assert lane.run() == "idle"
     outcome["work_outcome"] = {"state": "succeeded"}
@@ -362,6 +365,9 @@ def test_stale_result_between_schedule_and_dispatch_spends_no_model_call(lane):
     outcome = {**SOURCE[0], "work_outcome": {"state": "verified"},
                "reported_output": {"text": "Result", "output_sha256": "d" * 64}}
     lane.outcomes = (outcome,)
+    # The outcome here is synthetic, including its original worker binding.
+    lane.store._family_reader = SimpleNamespace(refresh=lambda now: None, bindings=lambda now: (),
+        result_current=lambda ref, now: ref["spec_sha256"] == outcome["spec_sha256"])
     def remove_result(query):
         lane.outcomes = ()
         return object()
