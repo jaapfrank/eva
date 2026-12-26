@@ -42,3 +42,27 @@ def test_shared_voice_reopens_after_private_turn_with_only_public_style(tmp_path
         assert ("sarcasme op de inhoud" in prompt) == dry
         assert ("inhoudelijke spot" in first["text"]) == dry
     assert paths
+
+
+def test_literal_reader_uses_only_public_delivery_and_preserves_input(tmp_path, monkeypatch):
+    from eva.operations.voice_core_session import media_instructions
+
+    style = tmp_path / "eva-character-style.json"
+    monkeypatch.setattr(voice, "model_provider_dir", lambda: tmp_path)
+    original = voice._read_voice_json_mtime_cached
+
+    def public_only(path):
+        assert path == style
+        return original(path)
+
+    monkeypatch.setattr(voice, "_read_voice_json_mtime_cached", public_only)
+    default = media_instructions(True, "Nederlands")
+    microphone = media_instructions(False, "Nederlands")
+    style.write_text('{"humour_style":"droog_gevat","persona_note":"PrivateMarker"}')
+    supplied = media_instructions(True, "Nederlands")
+    assert "dry timing" in supplied and "serious" in supplied
+    assert supplied.startswith(default) and "once verbatim" in supplied
+    assert "PrivateMarker" not in supplied
+    assert media_instructions(False, "Nederlands") == microphone
+    style.write_text('{"humour_style":"subtiel_warm"}')
+    assert media_instructions(True, "Nederlands") == default

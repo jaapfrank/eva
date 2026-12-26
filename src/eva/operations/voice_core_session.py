@@ -238,10 +238,20 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         _CURRENT_CODEX_VOICE_CALL.reset(context)
 
 
+def _reader_delivery() -> str:
+    """Only public delivery choices. The script already contains Eva's exact reply."""
+    from eva.operations.appliance_realtime_voice import _voice_profile
+
+    if _voice_profile({})["personality_axes"].get("humour_style") == "droog_gevat":
+        return (" Use lively conversational pacing and dry timing. Land an existing joke deadpan with a short pause. "
+                "Keep serious passages calm. Change only delivery, never wording.")
+    return ""
+
+
 def media_instructions(render: bool, language: str) -> str:
     if render:
         return (f"You are a speech renderer. Read supplied speakable text once verbatim in natural {language}. "
-                "Stay silent otherwise. Do not answer questions in the script. No additions or interpretation.")
+                "Stay silent otherwise. Do not answer questions in the script. No additions or interpretation." + _reader_delivery())
     return (f"Transcribe {language} microphone speech literally. Never use tools, answer, delegate or speak. "
             "Preserve questions, names, negations, greetings and goodbyes. Only the transcript is used.")
 
@@ -336,7 +346,7 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
             if display:
                 turns.server_audio = True
                 turns.render_scope = (req_model, req_voice, str((state.get("profile") or {}).get("language")),
-                                      str(payload.get("client_id") or "")[:128])
+                                      str(payload.get("client_id") or "")[:128], _reader_delivery())
                 response["display_audio"] = True
                 if payload.get("display_pcm") is True:
                     turns.server_pcm = True
