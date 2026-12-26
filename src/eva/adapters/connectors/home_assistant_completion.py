@@ -1,12 +1,13 @@
 """Home Assistant receipt interpretation; transport success alone is insufficient."""
 import json
 import re
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from urllib.parse import unquote, urlsplit
 
 from eva.contracts.canonical_json import _reject_constant, _unique_object
 from eva.providers.home_assistant_receipts import (
-    BINARY_SERVICE, SET_HVAC_MODE, SET_TEMPERATURE, SET_VOLUME, STATE_PREFIX, STATE_RESOURCE,
+    BINARY_SERVICE, CALENDAR_CREATE, CALENDAR_EVENTS, SET_HVAC_MODE, SET_TEMPERATURE, SET_VOLUME, STATE_PREFIX, STATE_RESOURCE,
 )
 
 
@@ -203,9 +204,107 @@ def _checked(path, wanted, actual) -> bool | None:
     return _matches_fields(wanted, actual)
 
 
+_PERIOD = ("start_date_time", "end_date_time")
+
+
+def _period(fields):
+    if not isinstance(fields, dict) or not all(isinstance(fields.get(k), str) for k in _PERIOD):
+        return None
+    start, end = (datetime.fromisoformat(fields[k]) for k in _PERIOD)
+    return (start, end) if start < end else None
+
+
+def _calendar_page(args, result, body):
+    """Only a whole response covering exactly the requested calendars to an explicit time range."""
+    if (args.get("response_pointer") != "" or args.get("offset") != 0
+            or result.get("truncated") is not False or result.get("next_offset") is not None
+            or "selection_error" in result or type(result.get("http_status")) is not int
+            or result.get("service_request_sent") is False or not isinstance(body, dict)
+            or set(body) - {*_PERIOD, "entity_id"} or not (period := _period(body))):
+        return None
+    entity = body.get("entity_id")
+    if args.get("target_query"):
+        selection = result.get("discovery")
+        if ("entity_id" in body or result.get("service_request_sent") is not True
+                or not isinstance(selection, dict) or selection.get("service") != "calendar.get_events"):
+            return None
+        entity = selection.get("entity_id")
+    entities = entity if isinstance(entity, list) and not args.get("target_query") else [entity]
+    if not entities or not all(isinstance(item, str) and re.fullmatch(r"calendar\.[a-z0-9_]+", item)
+                               for item in entities) or len(set(entities)) != len(entities):
+        return None
+    page = _ha_json(result.get("response_json", ""))
+    if not isinstance(page, dict) or type(result.get("total")) is not int or len(page) != result["total"]:
+        return None
+    data = page.get("service_response")
+    if not isinstance(data, dict) or set(data) != set(entities):
+        return None
+    for row in data.values():
+        events = row.get("events") if isinstance(row, dict) else None
+        if not isinstance(events, list) or not all(isinstance(item, dict) for item in events):
+            return None
+    return period, data
+
+
+def _event_matches(event, requested, period):
+    if event.get("status") != "confirmed" or any(
+            event.get(k) != requested[k] for k in ("summary", "description", "location") if k in requested):
+        return False
+    for key, field in zip(_PERIOD, ("start", "end"), strict=True):
+        if not isinstance(event.get(field), str):
+            return False
+        wanted = datetime.fromisoformat(requested[key])
+        observed = datetime.fromisoformat(event[field])
+        if wanted.tzinfo is None:
+            # Infer a local offset only from an unambiguous observation window.
+            if not (period[0].utcoffset() == observed.utcoffset() == period[1].utcoffset()):
+                return False
+            observed = observed.replace(tzinfo=None)
+        if wanted != observed:
+            return False
+    return True
+
+
+def _covers(period, appointment):
+    start, end = period
+    when = datetime.fromisoformat(appointment["start_date_time"])
+    if when.tzinfo is None:
+        start, end = start.replace(tzinfo=None), end.replace(tzinfo=None)
+    return start <= when < end
+
+
+def _appointments_verified(appointments, pages):
+    """Match one new event per write against its latest complete observation."""
+    claimed = set()
+    for appointment, boundary in appointments:
+        entity = appointment["entity_id"]
+        local = datetime.fromisoformat(appointment["start_date_time"]).tzinfo is None
+        offsets = set()
+        matches = []
+        for index, (period, data) in enumerate(pages):
+            if entity not in data or not _covers(period, appointment):
+                continue
+            if local:
+                offsets.update(value.utcoffset() for value in period)
+                if len(offsets) != 1:
+                    return False
+            matches = [event for event in data[entity]["events"] if _event_matches(event, appointment, period)]
+            if index < boundary and matches:
+                return False  # Already present before submission.
+        if len(matches) != 1:
+            return False
+        event = matches[0]
+        key = (entity, event["summary"], datetime.fromisoformat(event["start"]), datetime.fromisoformat(event["end"]))
+        if key in claimed:
+            return False
+        claimed.add(key)
+    return True
+
+
 def rest_change_verified(receipts) -> bool | None:
     """Only prove supported writes against fresh observations. None leaves other protocols alone."""
     failed, expected, observed = set(), {}, {}
+    pending_reads, appointments, pages = set(), [], []
     power: dict[str, str] = {}
     unsupported = False
     try:
@@ -228,12 +327,36 @@ def rest_change_verified(receipts) -> bool | None:
                 continue
             key = (method, path, body, args.get("target_query", ""))
             result = output.get("result")
+            if (method == "POST" and path == CALENDAR_EVENTS and args.get("target_query") == "*"
+                    and output.get("status") == "verified" and isinstance(result, dict)
+                    and result.get("success") is False and result.get("service_request_sent") is False
+                    and result.get("external_state_verified") is False
+                    and result.get("error_code") == "target_absent_or_ambiguous"
+                    and isinstance(info := result.get("discovery"), dict)
+                    and info.get("service") == "calendar.get_events"
+                    and isinstance(fields := _ha_json(body), dict) and set(fields) == set(_PERIOD)
+                    and (period := _period(fields))):
+                pending_reads.add(period)
+                continue
             if (output.get("status") != "verified" or not isinstance(result, dict)
                     or result.get("success") is not True or result.get("request_sent") is False
                     or not 200 <= result.get("http_status", 200) < 300):
                 failed.add(key)
                 continue
             failed.discard(key)
+            if method == "POST" and path == CALENDAR_CREATE:
+                fields = _ha_json(body)
+                if isinstance(fields, dict) and any(k in fields for k in _PERIOD):
+                    if (not _period(fields) or not fields.get("summary") or not fields.get("entity_id")
+                            or set(fields) - {*_PERIOD, "summary", "description", "location", "entity_id"}
+                            or result.get("service_request_sent") is False or type(result.get("http_status")) is not int):
+                        return False
+                    appointments.append((fields, len(pages)))
+            if method == "POST" and path == CALENDAR_EVENTS:
+                page = _calendar_page(args, result, _ha_json(body))
+                if page:
+                    pending_reads.discard(page[0])
+                    pages.append(page)
             target = _automation_config_target(args)
             resource = unquote(urlsplit(path).path)
             if not target and not resource.startswith(STATE_PREFIX):
@@ -278,7 +401,7 @@ def rest_change_verified(receipts) -> bool | None:
             expected[target] = values
         checks = [_checked(path, wanted, observed.get(path)) for path, wanted in expected.items()]
         checks.extend(_checked(path, service, observed.get(path)) for path, service in power.items())
-        if failed or False in checks:
+        if failed or pending_reads or not _appointments_verified(appointments, pages) or False in checks:
             return False
         return True if checks and None not in checks and not unsupported else None
     except (InvalidOperation, ValueError, TypeError, RecursionError):

@@ -16,6 +16,8 @@ from eva.contracts.canonical_json import canonical_json_bytes
 STATE_PREFIX = "/api/states/"
 STATE_RESOURCE = re.compile(re.escape(STATE_PREFIX) + r"[a-z_]+\.[a-z0-9_]{1,140}")
 BINARY_SERVICE = re.compile(r"/api/services/([a-z_]+)/(turn_on|turn_off)")
+CALENDAR_EVENTS = "/api/services/calendar/get_events?return_response"
+CALENDAR_CREATE = "/api/services/calendar/create_event"
 SET_TEMPERATURE = "/api/services/climate/set_temperature"
 SET_HVAC_MODE = "/api/services/climate/set_hvac_mode"
 SET_VOLUME = "/api/services/media_player/volume_set"

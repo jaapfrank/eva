@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #367 · Geïnstalleerd met #339. Na een onbevestigde combinatie van resultaten volgt zonder plan geen extra reparatie. Echte uitvoeringsfouten en vastgelopen plannen blijven zichtbaar. Controleer het herstel van een afgewezen agenda-uitlezing.
+Volgende stap: 26 december · #342 · De correctie herkent een volledige nieuwe agenda-uitlezing na een te brede keuze. Een aanmaak vereist één passende nieuwe afspraak. 278 proeven slagen op bron en kandidaat. De installatie wacht op de actieve beoordeling van Eva.
 
 ## Voortgang
 
