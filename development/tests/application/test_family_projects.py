@@ -322,3 +322,113 @@ def test_ambiguous_continuation_does_not_fall_back_to_last_delivery(portfolio, m
     monkeypatch.setattr(family, "project_progress", lambda *_: pytest.fail("unexpected checkout"))
     for text in ("Ga door met Ruby", "Ruby: voortgang?", "Ruby, ga door"):
         assert "Voorstel voor" not in repr(ask(state, text))
+
+
+@pytest.mark.parametrize("change", ["guest", "correction", "removal", "deleted_file"])
+def test_project_draft_expires_before_cached_context_can_be_reused(portfolio, monkeypatch, change):
+    state = portfolio
+    reader = family.FamilyMoments("B", lambda: state)
+    reader.refresh(NOW)
+    key = reader.bindings(NOW)[2]
+    assert "Ruby" in repr(reader.context(key, NOW))
+    if change == "guest":
+        state.guest = True
+        monkeypatch.setattr(family, "project_progress", lambda *_: pytest.fail("guest read"))
+    elif change == "deleted_file":
+        state.file.unlink()
+    else:
+        if change == "removal":
+            del state.cfg["projects"][0]
+        else:
+            state.cfg["projects"][0]["name"] = "Quartz"
+        state.save()
+    assert reader.context(key, NOW) is None
+    assert reader.draft_signal(NOW) is None
+    assert reader.context(key, NOW, live=True) is None
+    if change == "guest":
+        assert reader.draft_signal(NOW, live=True) is None
+        state.guest = False
+        assert not reader.bindings(NOW)
+    else:
+        assert "Ruby" not in repr(ask(state, "Mijn projecten"))
+        if change == "correction":
+            assert "Quartz" in repr(ask(state, "Hoe loopt Quartz?"))
+
+
+@pytest.mark.parametrize("change", ["guest", "removal"])
+def test_switch_after_reading_project_discards_proposal_and_facts(portfolio, monkeypatch, change):
+    state = portfolio
+    _, _, (key, _), _ = family._read(state, "B", NOW)
+    state.delivery = NOW, "Privévoorstel voor Ruby", {"private_family_source": key}
+
+    def change_during_day_lookup(runtime, member, turn, recent, facts, local):
+        assert facts["resuming_project"]["name"] == "Ruby"
+        if change == "guest":
+            state.guest = True
+        else:
+            del state.cfg["projects"][0]
+            state.save()
+        return recent
+
+    monkeypatch.setattr(family, "add_personal_day", change_during_day_lookup)
+    assert not ask(state, "Ja, doe maar")
+    assert state.guest or not state.cfg["projects"][0]["name"] == "Ruby"
+
+
+def test_greeting_cost_with_and_without_project_sources(portfolio, monkeypatch):
+    from statistics import median
+    from time import perf_counter_ns
+
+    def unexpected(*args):
+        pytest.fail("greeting read a project")
+
+    monkeypatch.setattr(family, "project_progress", unexpected)
+    monkeypatch.setattr("eva.adapters.connectors.project_outputs.project_outputs", unexpected)
+    state = portfolio
+    plain = {k: v for k, v in state.cfg.items() if k not in ("project", "projects")}
+    plain["openings"] = [option for option in plain["openings"] if not option.get("project")]
+    variants = [json.dumps(cfg) for cfg in (plain, state.cfg)]
+    elapsed = [[], []]
+    paired = []
+    baseline = None
+    for i in range(110):
+        for index in (i % 2, 1 - i % 2):
+            state.file.write_text(variants[index])
+            start = perf_counter_ns()
+            reply = ask(state, "Hoi!")
+            duration = (perf_counter_ns() - start) / 1e6
+            assert reply and reply[0].role == "Gezinscontext"
+            if baseline is None:
+                baseline = reply
+            assert reply == baseline
+            if i >= 10:
+                elapsed[index].append(duration)
+        if i >= 10:
+            paired.append(elapsed[1][-1] - elapsed[0][-1])
+    print("greeting (100 pairs, ms), median / p95",
+          [(round(median(t), 3), round(sorted(t)[94], 3)) for t in (*elapsed, paired)])
+
+
+def test_changed_private_alias_blocks_existing_project_drafts(portfolio):
+    reader = family.FamilyMoments("B", lambda: portfolio)
+    reader.refresh(NOW)
+    key = reader.bindings(NOW)[2]
+    assert reader.draft_signal(NOW)
+    portfolio.alias = "telegram:2"
+    assert reader.context(key, NOW) is None
+    assert reader.draft_signal(NOW) is None
+
+
+def test_guest_arriving_during_draft_selection_blocks_the_whole_result(portfolio, monkeypatch):
+    reader = family.FamilyMoments("B", lambda: portfolio)
+    reader.refresh(NOW)
+    digest = family.canonical_sha256
+
+    def switch_after_first_item(value):
+        if isinstance(value, list) and len(value) == 2 and value[1].get("source") == "project":
+            portfolio.guest = True
+        return digest(value)
+
+    monkeypatch.setattr(family, "canonical_sha256", switch_after_first_item)
+    assert reader.draft_signal(NOW) is None
+    assert portfolio.guest

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, UTC
+import hashlib
 import json
 import logging
 import os
@@ -204,7 +205,7 @@ def exchange_hash(item, reply):
 
 def with_family_context(runtime, turn, recent):
     """No network reads on the reply path. Only an authenticated personal channel."""
-    recent = tuple(m for m in recent if m.role not in (_ROLE, _SENT, REMINDER_ROLE))
+    original = recent = tuple(m for m in recent if m.role not in (_ROLE, _SENT, REMINDER_ROLE))
     if (turn.audience.kind != "private_person" or turn.project_id is not None
             or not turn.conversation_id.startswith(("dashboard:", "telegram:"))):
         return recent
@@ -265,12 +266,17 @@ def with_family_context(runtime, turn, recent):
                     fragments.append({"at": local_time(when).isoformat(), "text": doc.content, "partial": False})
             if fragments:
                 facts["earlier_private"] = fragments[:2] if topic_doc else fragments
+        # Day lookups can outlive the selection or the audience. Never keep
+        # a proposal already appended to recent if authority changed.
+        if (guest_present() or prefs != _preferences(member)
+                or member != _member(runtime, turn.principal_id, datetime.now(UTC).replace(microsecond=0), turn)):
+            return original
         context = RecentConversationMessage(_ROLE, json.dumps(facts, ensure_ascii=False, separators=(",", ":")),
                                             turn.occurred_at)
         return (context, *recent[-11:])
     except Exception as exc:
         _LOG.debug("Family context unavailable: %s", type(exc).__name__)
-        return recent
+        return original
 
 
 def _pair(runtime, item, now):
@@ -425,6 +431,14 @@ def _read(runtime, owner, now) -> tuple:
     return tuple(result)
 
 
+def _private_snapshot_key():
+    from eva.bootstrap.private_followup import guest_present
+    if guest_present():
+        return None
+    path = os.environ.get("EVA_FAMILY_LIFE_FILE")
+    return hashlib.sha256(Path(path).read_bytes()).digest() if path else b""
+
+
 class FamilyMoments:
     """No new timer. The existing private heartbeat owns admission and budget."""
     def __init__(self, owner, runtime, *, read=_read):
@@ -434,7 +448,12 @@ class FamilyMoments:
 
     def refresh(self, now):
         try:
-            self._snapshot = (now, self._read(self._runtime(), self._owner, now))
+            key = _private_snapshot_key()
+            self._snapshot = None
+            if key is not None:
+                rows = self._read(self._runtime(), self._owner, now)
+                if key == _private_snapshot_key():
+                    self._snapshot = (now, rows, key)
             self.unavailable = False
         except Exception as exc:
             self.unavailable = True
@@ -444,19 +463,44 @@ class FamilyMoments:
     def bindings(self, now) -> tuple:
         if not self._snapshot or not timedelta() <= now - self._snapshot[0] < timedelta(minutes=5):
             return ()
+        try:
+            if self._snapshot[2] != _private_snapshot_key():
+                self._snapshot = None
+                return ()
+        except Exception:
+            self._snapshot = None
+            self.unavailable = True
+            return ()
         return tuple(key for key, _ in self._snapshot[1]
                      if "until" not in key or now < parse_utc_timestamp(key["until"]))
+
+    def _current(self, snapshot, now):
+        """Recheck the person once per private result, outside the poll for IDs."""
+        try:
+            if any(key.get("project") for key, _ in snapshot[1]):
+                member = _member(self._runtime(), self._owner, now)
+                if not member or member[1] != self._owner:
+                    return False
+                allowed = {canonical_sha256([member[3], member[4], option])
+                           for option in openings_for(_preferences(member)) if option.get("project")}
+                if any(key["scope"] not in allowed for key, _ in snapshot[1] if key.get("project")):
+                    return False
+            return snapshot is self._snapshot and bool(self.bindings(now))
+        except Exception:
+            self.unavailable = True
+            return False
 
     def draft_signal(self, now, *, live=False):
         """One current, dated owner-selected change. No chat, reminder or pinned note."""
         if live:
             self.refresh(now)
+        snapshot = self._snapshot
+        if not snapshot:
+            return None
+        active = self.bindings(now)
         signals = []
-        for binding in self.bindings(now):
-            if binding.get("deferred"):
-                continue
-            data = self.context(binding, now)
-            if not data:
+        for binding, data in snapshot[1]:
+            if binding not in active or binding.get("deferred") or not data:
                 continue
             moment = data["family_moment"]
             facts = moment["facts"]
@@ -480,11 +524,14 @@ class FamilyMoments:
                     item["project"] = {k: facts["project"][k] for k in ("project_id", "name", "branch")}
                 proof = canonical_sha256([binding["scope"], item])
                 signals.append((at.astimezone(UTC).isoformat(), proof, item))
+        if not signals or not self._current(snapshot, now):
+            return None
         return max(signals, key=lambda x: (x[0], x[1]), default=None)
 
     def context(self, binding, now, *, live=False):
         if live or not self._snapshot:
             self.refresh(now)
-        if not self._snapshot or binding not in self.bindings(now):
+        snapshot = self._snapshot
+        if not snapshot or binding not in self.bindings(now) or not self._current(snapshot, now):
             return None
-        return next((data for key, data in self._snapshot[1] if key == binding), None)
+        return next((data for key, data in snapshot[1] if key == binding), None)
