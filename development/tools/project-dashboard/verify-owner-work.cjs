@@ -8,6 +8,7 @@ const dist = path.resolve(__dirname, 'dist');
 const base = '/internal/v1/dashboard';
 const work = (id, state, generation = 1) => ({ work_id: id, state, generation,
   stop_requested: false, task: 'Onderzoek de tuin', task_preview: 'Onderzoek de tuin',
+  delivery: {state:'private_route_available'},
   result_available: state === 'succeeded', result: state === 'succeeded'
     ? { output: '<img src="https://external.invalid/leak"> Bewaard tuinadvies' } : null });
 let jobs = [work('work:active', 'admitted'), work('work:finished', 'succeeded'), work('work:running', 'call_started')];
@@ -60,6 +61,8 @@ const server = http.createServer(async (req, res) => {
       selected = work('work:resumed', 'admitted', 2); jobs.unshift(selected); mutations.push(operation);
     }
     const snapshot = JSON.parse(JSON.stringify(selected));
+    if (operation === 'get' && snapshot.result_available)
+      snapshot.delivery = {state:'private_route_available', website_transfer:snapshot.transfer || 'unconfirmed'};
     if (operation === 'get' && data.work_id === heldId) {
       heldStarted();
       await new Promise(resolve => { releaseHeld = resolve; });
@@ -124,8 +127,16 @@ const server = http.createServer(async (req, res) => {
     await opened.getByText('Bezig · poging 2', { exact: true }).waitFor();
     Object.assign(jobs[0], work('work:resumed', 'succeeded', 2));
     await page.clock.fastForward(5001);
-    await opened.getByText('Afgesloten · resultaat ontvangen · poging 2', { exact: true }).waitFor();
+    await opened.getByText('Afgesloten · resultaat opgeslagen · poging 2', { exact: true }).waitFor();
     await opened.getByText('<img src="https://external.invalid/leak"> Bewaard tuinadvies', { exact: true }).waitFor();
+    await opened.getByText('Bij het openen van deze opdracht was er nog geen bevestiging van de gesprekspagina.', {exact:true}).waitFor();
+    assert.equal(await area.getByText(/resultaat ontvangen/).count(), 0);
+    jobs[0].transfer = 'unknown';
+    await results.first().click();
+    await opened.getByText('De bevestiging van de gesprekspagina kon niet worden gecontroleerd.', {exact:true}).waitFor();
+    jobs[0].transfer = 'acknowledged';
+    await results.first().click();
+    await opened.getByText('De gesprekspagina heeft de terugmelding bevestigd. Of je die hebt gelezen is onbekend.', {exact:true}).waitFor();
     const finishedGets = getCount();
     response = page.waitForResponse(res => res.url().endsWith('/work'));
     await page.clock.fastForward(5001); await response;
@@ -145,8 +156,8 @@ const server = http.createServer(async (req, res) => {
     await page.clock.fastForward(15001);
     assert.equal(maximumActive, 1);
     releaseHeld(); heldId = null;
-    await opened.getByText('Afgesloten · resultaat ontvangen · poging 2', { exact: true }).waitFor();
-    assert.equal(await opened.getByText('Afgesloten · resultaat ontvangen · poging 1', { exact: true }).count(), 0);
+    await opened.getByText('Afgesloten · resultaat opgeslagen · poging 2', { exact: true }).waitFor();
+    assert.equal(await opened.getByText('Afgesloten · resultaat opgeslagen · poging 1', { exact: true }).count(), 0);
     // Exercise document visibility independently of headless window activation.
     await page.evaluate(() => {
       Object.defineProperty(document, 'hidden', { configurable: true, value: true });

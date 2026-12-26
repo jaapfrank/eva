@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #67 · Intrekking en opnieuw toestaan maken een ouder privébericht ongeldig. Nieuwe beoordeling en gemeten afwijzing gecontroleerd. 195 PostgreSQL-proeven en 136 toepassingscontroles geslaagd met geïnstalleerde code.
+Volgende stap: 26 december · #184 · Een opgeslagen opdracht en een bevestigde overdracht naar de gesprekspagina zijn apart zichtbaar. 20 PostgreSQL-proeven, 115 andere controles en vijf browserproeven geslaagd. Actieve schermbestanden geverifieerd.
 
 ## Voortgang
 
