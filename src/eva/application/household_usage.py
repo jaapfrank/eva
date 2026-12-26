@@ -59,7 +59,7 @@ def complete(bucket: dict[str, Any], release: str) -> bool:
             and (bucket["measured_model_calls"] > 0 or bucket["input_tokens"] == bucket["output_tokens"] == 0))
 
 
-def daily_rows(buckets, started, current, active: set[str], release: str) -> list[dict[str, Any]]:
+def daily_rows(buckets, started, current, turns: dict[str, int | None], release: str) -> list[dict[str, Any]]:
     rows = []
     for day in sorted(buckets):
         if not started <= day <= current:
@@ -72,7 +72,7 @@ def daily_rows(buckets, started, current, active: set[str], release: str) -> lis
         b = buckets[day]
         if not isinstance(b, dict):
             continue
-        valid = day in active and complete(b, release)
+        valid = bool(turns.get(day)) and complete(b, release)
         timed = b.get("timed_replies", 0)
         total = b.get("reply_total_us")
         average = round(total / (1000 * timed), 3) if (
@@ -83,7 +83,7 @@ def daily_rows(buckets, started, current, active: set[str], release: str) -> lis
         priced = valid and not b.get("unpriced_model_calls") and type(cost) in (int, float)
         rows.append({
             "date": day, "release_id": release if b.get("release_id") == release else None,
-            "turns": sum(b["channel_turns"].values()) if day in active else 0,
+            "turns": turns.get(day),
             "errors": b.get("runtime_errors_detected"), "timed_replies": timed,
             "mean_reply_ms": average, "model_attempts": b.get("measured_model_calls") if observed else None,
             "unknown_replies": b.get("unknown_replies", 0),
