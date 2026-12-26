@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #106 · Inkomende bijlage geeft geen automatisch recht op een uitgaande bijlage. Eigenaarsvraag beantwoord tijdens zes lopende deeltaken. Controleer de mislukte WSL-proef bij #100.
+Volgende stap: 26 december · #100 · De geïnstalleerde databasecontrole herkent gelijktijdige helpers en wacht bij drukte. De timer werkt weer en 33 proeven slagen. Onderzoek nu waarom een onvolledige opdracht extra herstelwerk start.
 
 ## Voortgang
 

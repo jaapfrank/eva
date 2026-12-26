@@ -86,11 +86,15 @@ def _rss(scope: Path, comm: str | None = None) -> int:
         roots = [pid for pid in pids if parents[pid] == "1"]
         if len(roots) != 1 or any(parents[pid] != roots[0] for pid in pids if pid != roots[0]):
             raise RuntimeError("unexpected service process tree")
-        if scope.name != "eva2-appliance-wizard.service" or len(pids) != 2:
+        if scope.name != "eva2-appliance-wizard.service":
             raise RuntimeError("unexpected service helper")
-        child = next(pid for pid in pids if pid != roots[0])
-        if (_PROC / child / "comm").read_text().strip() != "codex":
+        children = [pid for pid in pids if pid != roots[0]]
+        if any((_PROC / pid / "comm").read_text().strip() != "codex" for pid in children):
             raise RuntimeError("unexpected wizard helper")
+        # Overlapping model calls are busy even when all threads wait on I/O.
+        if len(children) > 1:
+            raise BlockingIOError("parallel wizard helpers")
+        child = children[0]
         # The main thread can sleep while another thread is doing work.
         tasks = _PROC / child / "task"
         threads = set(tasks.iterdir())
