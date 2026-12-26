@@ -614,3 +614,64 @@ def test_live_speaker_only_computes_enrolled_spaces(tmp_path, monkeypatch):
     speaker.enroll_embedding(member_id="family-lola", embedding=_unit_vec512(1))
     assert speaker.match_pcm(pcm)["space"] == "sherpa512"
     assert calls == [True]
+
+
+@pytest.mark.parametrize("dim, expected", [(192, "ecapa192"), (256, None), (512, "sherpa512")])
+def test_speaker_extraction_tracks_enrollment_after_reopen_and_deletion(tmp_path, monkeypatch, dim, expected):
+    from types import SimpleNamespace
+    from eva.application import biometric_presence as biometric
+    from eva.operations import sherpa_speaker_bridge as bridge
+
+    pcm = _synth_voice_pcm16(f0_hz=218.0, formants_hz=(580.0, 1750.0, 2750.0))
+    monkeypatch.setattr(bridge, "extract_sherpa_vad_speech_pcm", lambda *a, **k: None)
+    calls = []
+
+    def sherpa(*args, **kwargs):
+        calls.append("sherpa")
+        return (1.0,) + (0.0,) * 511
+
+    def ecapa(*args):
+        calls.append("ecapa")
+        return (1.0,) + (0.0,) * 191
+
+    def reopen():
+        return BiometricPresenceFusion(tmp_path, HouseholdHeadSettings(tmp_path)).speaker
+
+    assets = (tmp_path / "lib", tmp_path / "model")
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(bridge, "resolve_sherpa_speaker_assets", lambda *_: assets)
+    extractor = SimpleNamespace(dim=512, extract_pcm16=sherpa)
+    monkeypatch.setattr(bridge, "_EXTRACTOR_CACHE", {f"{assets[0]}:{assets[1]}": extractor})
+    monkeypatch.setattr(biometric, "extract_ecapa192_onnx_if_available", ecapa)
+    speaker = reopen()
+    assert speaker.match_pcm(pcm)["status"] == "unconfigured"
+    assert not calls
+    speaker.enroll_embedding(member_id="family-lola", embedding=[1.0] + [0.0] * (dim - 1))
+    other = reopen()
+    result = other.match_pcm(pcm)
+    assert calls == {192: ["ecapa"], 256: [], 512: ["sherpa"]}[dim]
+    if dim == 256:
+        # A local 512-D extractor cannot prove identity against a 256-D enrollment.
+        assert result["status"] == "unconfigured"
+    else:
+        assert result["space"] == expected
+    calls.clear()
+    assert speaker.delete_voiceprint("family-lola")
+    for reader in (other, reopen()):
+        assert reader.match_pcm(pcm)["status"] == "unconfigured"
+    assert not calls
+    if dim == 512:
+        # Enrollment may compute the first print. Removal during matching must
+        # still invalidate the result before the voice can count as evidence.
+        assert bridge.extract_sherpa_speaker_embedding(pcm, biometric_dir=tmp_path)
+        assert calls == ["sherpa"]
+        speaker.enroll_embedding(member_id="family-lola", embedding=[1.0] + [0.0] * 511)
+
+        def remove_during_inference(*args, **kwargs):
+            calls.append("removed")
+            assert speaker.delete_voiceprint("family-lola")
+            return (1.0,) + (0.0,) * 511
+
+        extractor.extract_pcm16 = remove_during_inference
+        assert other.match_pcm(pcm)["status"] == "unconfigured"
+        assert calls == ["sherpa", "removed"]

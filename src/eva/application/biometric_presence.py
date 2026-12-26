@@ -806,7 +806,7 @@ class LocalSpeakerBiometrics:
             from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
 
             # Only compute representations for which an active reference exists.
-            sherpa_hit = (extract_sherpa_speaker_embedding(eval_pcm, biometric_dir=self.directory)
+            sherpa_hit = (extract_sherpa_speaker_embedding(eval_pcm, biometric_dir=self.directory, enrolled_spaces=spaces)
                           if any(name.startswith("sherpa") for name in spaces) else None)
         except Exception:
             sherpa_hit = None

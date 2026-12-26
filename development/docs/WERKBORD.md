@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #184 · Gedeelde stem na privégesprek en bezoekersgrens bewezen met geïsoleerde profielen. Kernkandidaat en werkmap 154 groen, wand 67. Samen activeren na afzonderlijke speakercontrole.
+Volgende stap: 26 december · #340 · Speakerherkenning slaat een onbruikbaar stemmodel over. 65 controles inclusief verwijderen tijdens herkenning. Verifieer samen met #473 op beide installaties.
 
 ## Voortgang
 
