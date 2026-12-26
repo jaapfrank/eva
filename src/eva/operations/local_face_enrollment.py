@@ -21,6 +21,7 @@ from eva.data_paths import model_provider_dir
 from eva.operations.local_arcface_onnx import (
     LocalArcFaceEngine,
     PINNED_MODEL_HASHES,
+    RecognitionUnavailable,
     get_shared_arcface_engine,
     resolve_pinned_buffalo_models,
 )
@@ -378,7 +379,11 @@ class LocalFaceEnrollmentStore:
         engine = get_shared_arcface_engine(self.model_root)
         if engine is None:
             return {"models_ready": False, "faces": []}
-        faces, _ = self._match_frame(engine.extract_faces(image_bytes))
+        try:
+            detections = engine.extract_faces(image_bytes)
+        except RecognitionUnavailable:
+            return {"models_ready": False, "faces": []}
+        faces, _ = self._match_frame(detections)
         return {"models_ready": True, "faces": faces}
 
     def analyze_image_bytes_with_embeddings(self, image_bytes: bytes) -> dict[str, Any]:
@@ -389,7 +394,10 @@ class LocalFaceEnrollmentStore:
         engine = get_shared_arcface_engine(self.model_root)
         if engine is None:
             return {"models_ready": False, "faces": []}
-        detections = engine.extract_faces(image_bytes)
+        try:
+            detections = engine.extract_faces(image_bytes)
+        except RecognitionUnavailable:
+            return {"models_ready": False, "faces": []}
         faces, profiles_ready = self._match_frame(detections)
         for face, det in zip(faces, detections[:8]):
             face["_embedding"] = [float(v) for v in det["embedding"]]

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · RAM De controle telt de schermhulp mee en verifieert de threads. 43 controles en twee databaseproeven geslaagd. Live vrijgave 66 MiB zonder swap. Camerageheugen volgt.
+Volgende stap: 26 december · RAM Het herkenningsmodel laadt alleen bij bruikbare herkenningspunten en vervalt na vijf seconden. 62 proeven groen in bron en installatie. Drie gepaarde metingen.
 
 ## Voortgang
 
