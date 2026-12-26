@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import threading
 from typing import Any, Iterator, Mapping
@@ -327,12 +328,31 @@ def resolve_principal_person_key(principal_id: str, mp_dir: Path) -> str | None:
     return normalize_person_key(pid)
 
 
+def guest_file_blocks_private_view(path: Path, group: str, flag: str) -> bool:
+    """Optional before setup. A damaged or unreadable switch grants no access."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISREG(mode):
+        return True
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return True
+    if not isinstance(doc, dict):
+        return True
+    section = doc.get(group, {})
+    return (not isinstance(section, dict) or doc.get("guest_mode_active", False) is not False
+            or section.get(flag, False) is not False)
+
+
 def is_guest_mode_active_in_mp_dir(mp_dir: Path) -> bool:
     from eva.operations.personal_calendar_routes import _is_guest_mode
 
-    hh = read_json_mtime_cached(mp_dir / "household-head-state.json") or {}
-    gs = hh.get("guest_shield")
-    if hh.get("guest_mode_active") or (isinstance(gs, dict) and gs.get("manual_enabled")):
+    if guest_file_blocks_private_view(mp_dir / "household-head-state.json", "guest_shield", "manual_enabled"):
         return True
     # The wizard persists its switch in appliance-state, independently of the household profile.
     return mp_dir.parts[-2:] == ("work", "model-providers") and _is_guest_mode(mp_dir.parent.parent)
