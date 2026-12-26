@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #184 Gastbeurten in de kern en werker slaan hervatting, privégeschiedenis en bijgevoegde context over. De volgende eigenaar behoudt de gewone route. Zes regressiegevallen groen. Oud versieverschil in de afzonderlijke spraakinstallatie blijft open.
+Volgende stap: 26 december · #106 Bewaar exacte namen van één tot 64 tekens en scheid vaardigheden met dezelfde eerste 63 tekens. Toets heropenen en bijwerken via de beheerfunctie. De kern en werker zijn bijgewerkt. Drie verouderde lokale MCP-metadataproeven blijven apart zichtbaar.
 
 ## Voortgang
 

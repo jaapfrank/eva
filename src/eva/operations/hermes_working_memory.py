@@ -35,7 +35,7 @@ MAX_PERSON_CARD_ITEMS = 10
 MAX_SKILL_MARKDOWN_CHARS = 8000
 MAX_SKILLS_COUNT = 64
 
-_SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
+_SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SKILL_ID_RE = _SKILL_ID_RE
 _SECRET_PATTERNS = (
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
@@ -159,10 +159,8 @@ def _utc_now_iso() -> str:
 
 
 def _slugify_skill_id(raw: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9_-]+", "_", (raw or "").strip().lower()).strip("_-")
-    if len(cleaned) < 3:
-        cleaned = f"skill_{cleaned}" if cleaned else "skill_recept"
-    return cleaned[:63]
+    cleaned = re.sub(r"[^a-z0-9]+", "-", (raw or "").strip().lower()).strip("-")
+    return cleaned if _SKILL_ID_RE.fullmatch(cleaned) else ""
 
 
 def _contains_raw_secret(text: str) -> bool:
@@ -806,12 +804,12 @@ class HermesWorkingMemoryStore:
         summary: str,
         content_md: str,
     ) -> dict[str, Any]:
-        sid = _slugify_skill_id(skill_id or title)
+        sid = skill_id if skill_id else _slugify_skill_id(title)
         clean_title = re.sub(r"\s+", " ", (title or sid)).strip()[:100]
         clean_summary = re.sub(r"\s+", " ", (summary or clean_title)).strip()[:200]
         clean_md = (content_md or "").strip()
-        if not clean_md:
-            return {"ok": False, "message_nl": "Geef het concrete stappenplan/recept op in `inhoud_of_stappenplan`."}
+        if not _SKILL_ID_RE.fullmatch(sid) or not clean_md:
+            return {"ok": False, "message_nl": "Geef een naam van 1 tot 64 tekens en een concreet stappenplan op."}
         if len(clean_md) > MAX_SKILL_MARKDOWN_CHARS:
             return {
                 "ok": False,
@@ -945,10 +943,9 @@ class HermesWorkingMemoryStore:
         }
 
     def delete_skill(self, skill_id: str) -> dict[str, Any]:
-        sid = _slugify_skill_id(skill_id)
         with self._lock:
             skills_map = self._load_skills_index()
-            target_id = skill_id.strip().lower() if skill_id.strip().lower() in skills_map else sid
+            target_id = skill_id.strip().lower()
             if target_id not in skills_map:
                 return {"ok": False, "message_nl": f"Skill '{skill_id}' bestaat niet."}
             removed = skills_map.pop(target_id)
@@ -1029,7 +1026,7 @@ class HermesWorkingMemoryStore:
             title_low = str(meta.get("title") or "").lower()
             summary_low = str(meta.get("summary") or "").lower()
             sid_words = set(re.split(r"[_-]+", sid.lower()))
-            if sid.lower() in q_low:
+            if sid in q_low and (len(sid) >= 3 or re.search(rf"\b{re.escape(sid)}\b", q_low)):
                 score += 80
             if title_low and len(title_low) >= 4 and title_low in q_low:
                 score += 70
@@ -1037,7 +1034,7 @@ class HermesWorkingMemoryStore:
                 trig_low = str(trig).strip().lower()
                 if not trig_low:
                     continue
-                if trig_low in q_low:
+                if trig_low in q_low and (len(trig_low) >= 3 or re.search(rf"\b{re.escape(trig_low)}\b", q_low)):
                     score += 45 if " " in trig_low else 30
                 else:
                     trig_toks = {w for w in re.split(r"\W+", trig_low) if len(w) >= 3 and w not in _STOPWORDS_NL}
