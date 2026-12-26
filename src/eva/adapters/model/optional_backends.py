@@ -7,6 +7,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 from eva.adapters.model.contracts import ConversationModelError
 from eva.adapters.model.openai_codex_provider import CodexProviderError
 from eva.application.cancellation import WorkInterrupted
+from eva.operations.model_provider_settings import LOCAL_MODEL_HOSTS
 
 
 _TIMEOUT_ERROR_NAMES = frozenset({
@@ -133,7 +134,13 @@ class OptionalBackend(WrapperModel):
     def _make_backend(self):
         self.row, key = self.registry.connection(self.identifier, selected=self.selected)
         import httpx2
-        http = httpx2.AsyncClient(transport=self.transport, timeout=60, follow_redirects=False)
+        # A local route must not inherit a system proxy for prompts or credentials.
+        url = urlsplit(self.row["endpoint"])
+        local = url.hostname in LOCAL_MODEL_HOSTS
+        # Keep the existing certificate trust configuration for private HTTPS.
+        verify = httpx2.create_ssl_context(trust_env=True) if local and url.scheme == "https" else True
+        http = httpx2.AsyncClient(transport=self.transport, timeout=60, follow_redirects=False,
+                                  trust_env=not local, verify=verify)
         if self.row['kind']=='anthropic':
             from anthropic import AsyncAnthropic
             from pydantic_ai.models.anthropic import AnthropicModel
