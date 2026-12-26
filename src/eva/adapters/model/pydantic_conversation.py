@@ -49,6 +49,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.messages import (
     BaseToolCallPart,
+    ThinkingPart,
     ModelRequest,
     ModelResponse,
     ToolCallPart,
@@ -716,6 +717,8 @@ _TOPIC_RESEARCH_INSTRUCTIONS = (
     "concisely what remains unknown. Never invent facts or present incomplete research as certainty."
 )
 
+
+_PhaseResult = tuple[str, ConversationActionCall | None, ConversationModelUsage, ConversationModelTiming]
 
 class PydanticConversationModel:
     """One stateless Eva generation after Hindsight has recalled context."""
@@ -1989,8 +1992,7 @@ class PydanticConversationModel:
         cache_key: str | None = None,
         output_tokens_limit: Callable[[], int] | None = None,
         timeout_seconds_limit: Callable[[], float | None] | None = None,
-    ) -> tuple[str, ConversationActionCall | None, ConversationModelUsage,
-               ConversationModelTiming]:
+    ) -> _PhaseResult:
         """Run one framework-owned phase and stop before external execution."""
         task_time = timeout_seconds_limit() if timeout_seconds_limit is not None else None
         phase_deadline = monotonic() + (self._timeout_seconds if task_time is None else task_time)
@@ -2004,15 +2006,11 @@ class PydanticConversationModel:
         async def run(
             model_backend: Model,
             output_started: list[bool],
+            reasoning_started: list[bool],
             maximum_output_tokens: int | None,
             *,
             force_plain_text: bool = False,
-        ) -> tuple[
-            str,
-            ConversationActionCall | None,
-            ConversationModelUsage,
-            ConversationModelTiming,
-        ]:
+        ) -> _PhaseResult:
             first_content_ms: int | None = None
             text_phases: dict[int, str | None] = {}
             deferred_started = False
@@ -2023,7 +2021,9 @@ class PydanticConversationModel:
                 async for event in events:
                     delta = ""
                     if isinstance(event, PartStartEvent):
-                        if isinstance(event.part, TextPart):
+                        if isinstance(event.part, ThinkingPart):
+                            reasoning_started[0] = True
+                        elif isinstance(event.part, TextPart):
                             if event.index in text_phases:
                                 raise ConversationModelError(
                                     "conversation replaced a streamed text part"
@@ -2249,12 +2249,7 @@ class PydanticConversationModel:
                 ConversationModelTiming(first_content_ms, completed_ms),
             )
 
-        async def execute() -> tuple[
-            str,
-            ConversationActionCall | None,
-            ConversationModelUsage,
-            ConversationModelTiming,
-        ]:
+        async def execute() -> _PhaseResult:
             dispatched_attempts = 0
             unavailable_failure: CodexProviderError | ConversationModelError | None = None
             prior_raw_usage: RawUsageAttestation | None = None
@@ -2277,15 +2272,16 @@ class PydanticConversationModel:
                         model_usage=usage_error.model_usage,
                     ) from unavailable_failure
                 output_started = [False]
+                reasoning_started = [False]
                 session = None
                 request_id = None
                 raw_usage = None
                 raw_usage_consumed = False
 
-                def record_failure(error: BaseException) -> None:
+                def record_failure(error: BaseException, *, retry_empty: bool = False) -> None:
                     nonlocal raw_usage, raw_usage_consumed
                     _log_model_failure(error, request_id, getattr(session, "observation", None))
-                    if request_id is None:
+                    if request_id is None and not retry_empty:
                         return
                     usage = getattr(error, "model_usage", None)
                     if usage is None and session is not None:
@@ -2302,6 +2298,10 @@ class PydanticConversationModel:
                                 model_attempts=1, tool_calls=0,
                                 input_tokens=raw_usage.input_tokens, output_tokens=raw_usage.output_tokens,
                             )
+                    # A direct caller also needs the first provider attestation
+                    # when the second request succeeds without a journal.
+                    if request_id is None:
+                        return
                     try:
                         complete_current_model_request(
                             request_id, usage or ConversationModelUsage.unmeasured(),
@@ -2317,9 +2317,7 @@ class PydanticConversationModel:
                         request_id = begin_current_model_request()
                         dispatched_attempts += 1
                         phase = await run(
-                            injected_backend,
-                            output_started,
-                            maximum_output_tokens,
+                            injected_backend, output_started, reasoning_started, maximum_output_tokens,
                             force_plain_text=retry_force_plain_text,
                         )
                     else:
@@ -2339,9 +2337,7 @@ class PydanticConversationModel:
                             request_id = begin_current_model_request()
                             dispatched_attempts += 1
                             phase = await run(
-                                session.model,
-                                output_started,
-                                maximum_output_tokens,
+                                session.model, output_started, reasoning_started, maximum_output_tokens,
                                 force_plain_text=retry_force_plain_text,
                             )
                             raw_usage_consumed = True
@@ -2386,17 +2382,20 @@ class PydanticConversationModel:
                         message = "conversation provider returned an invalid response"
                     raise ConversationModelError(message) from error
                 except (Exception, asyncio.CancelledError) as error:
-                    record_failure(error)
-                    if (
+                    retry_empty = (
                         attempt == 0
-                        and (session is not None or completed_action is not None)
+                        and (session is not None or completed_action is not None or reasoning_started[0])
                         and not output_started[0]
                         and isinstance(error, ConversationModelError)
                         and isinstance(error.__cause__, UnexpectedModelBehavior)
-                    ):
+                    )
+                    record_failure(error, retry_empty=retry_empty)
+                    if retry_empty:
                         unavailable_failure = error
                         prior_raw_usage = raw_usage
-                        retry_force_plain_text = True
+                        # Without a receipt the requested action has not happened.
+                        # Keep exactly the tools authorized for this first phase.
+                        retry_force_plain_text = completed_action is not None
                         continue
                     raise
                 complete_current_model_request(
@@ -2426,22 +2425,15 @@ class PydanticConversationModel:
                 return phase
             raise AssertionError("conversation retry loop exhausted")
 
-        async def bounded_execute() -> tuple[
-            str,
-            ConversationActionCall | None,
-            ConversationModelUsage,
-            ConversationModelTiming,
-        ]:
+        async def bounded_execute() -> _PhaseResult:
             async with asyncio.timeout(max(0.0, phase_deadline - monotonic())):
                 return await run_cancellable(execute)
 
-        has_running_loop = False
         try:
             asyncio.get_running_loop()
-            has_running_loop = True
         except RuntimeError:
-            has_running_loop = False
-        if has_running_loop:
+            pass
+        else:
             raise ConversationModelError(
                 "synchronous conversation port cannot run inside an event loop"
             )
