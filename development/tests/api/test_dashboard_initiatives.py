@@ -355,3 +355,62 @@ def test_recovery_respects_persisted_guest_switch_and_invalid_wizard_state(tmp_p
     runtime.dashboard_abandon_private_review.assert_not_called()
     assert client.post(url, json=payload).status_code == 200
     runtime.dashboard_abandon_private_review.assert_called_once_with("review", 4)
+
+
+def test_household_provision_not_configured_is_distinct_from_failed_read(monkeypatch):
+    from unittest.mock import Mock
+    from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
+    from eva.bootstrap.household_provision_runtime import configured_household_provision_runtime
+
+    runtime = object.__new__(PostgresHindsightMemoryRuntime)
+    runtime._household_provision_runtime = configured_household_provision_runtime(
+        None, owner_loader=Mock(), environ={})
+    app = FastAPI()
+    install_dashboard_initiatives(app, access=DashboardAccess("t"*32), runtime=runtime)
+    client = TestClient(app, headers={"authorization": "Bearer " + "t"*32})
+    url = "/internal/v1/dashboard/household-provisions"
+    result = client.get(url)
+    assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
+    assert result.json() == {"contract": "EvaOwnerHouseholdProvisions/v1", "availability": "not_configured"}
+    assert client.post(url + "/register", json={"request_id": "test"}).status_code == 503
+    controls = Mock()
+    controls.overview.side_effect = RuntimeError("private detail")
+    runtime._household_provision_runtime = controls
+    failed = client.get(url)
+    assert failed.status_code == 503 and "private detail" not in failed.text
+
+
+def test_private_provision_controls_recheck_guest_state_without_blocking_owner_stop(monkeypatch):
+    from unittest.mock import Mock
+    from eva.bootstrap import private_followup
+
+    runtime = Mock()
+    runtime.dashboard_household_provisions.return_value = {"card": "private"}
+    runtime.dashboard_household_provision_command.return_value = {
+        "status": "paused", "revision": 2, "owner_principal_id": "private",
+        "evidence": {"secret": "private"}, "trial": {"review": "private"}}
+    app = FastAPI()
+    install_dashboard_initiatives(app, access=DashboardAccess("t"*32), runtime=runtime)
+    client = TestClient(app, headers={"authorization": "Bearer " + "t"*32})
+    url = "/internal/v1/dashboard/household-provisions"
+    checks = iter((False, True))
+    monkeypatch.setattr(private_followup, "guest_present", lambda: next(checks, True))
+    response = client.get(url)
+    assert response.status_code == 403 and "card" not in response.text
+    for route in ("", "/versions", "/fixture/history"):
+        assert client.get(url + route).status_code == 403
+    assert runtime.dashboard_household_provisions.call_count == 1
+    assert client.post(url + "/register", json={"request_id": "test"}).status_code == 403
+    command = {"provision_id": "fixture", "expected_revision": 1,
+               "binding_sha256": "a" * 64, "request_id": "test"}
+    assert client.post(url + "/command", json={**command, "action": "resume"}).status_code == 403
+    runtime.dashboard_register_household_provision.assert_not_called()
+    runtime.dashboard_household_provision_command.assert_not_called()
+    for action in ("pause", "stop"):
+        stopped = client.post(url + "/command", json={**command, "action": action})
+        assert stopped.status_code == 200 and stopped.json() == {"status": "paused", "revision": 2}
+    checks = iter((False, True))
+    runtime.dashboard_register_household_provision.return_value = {"evidence": "private"}
+    result = client.post(url + "/register", json={"request_id": "switch"})
+    assert result.status_code == 403 and "evidence" not in result.text
+    runtime.dashboard_register_household_provision.assert_called_once_with("switch")
