@@ -8,6 +8,8 @@ import json
 import re
 from typing import Any
 
+from eva.application.restricted_steps import validate_steps
+
 _SAFE_IMPORTS = frozenset({"json", "math", "re", "base64", "binascii", "hashlib", "hmac", "datetime", "csv", "io", "statistics", "struct", "decimal", "collections", "itertools", "urllib.parse", "xml.etree.ElementTree", "zipfile", "zlib"})
 _FORBIDDEN_NAMES = frozenset({"eval", "exec", "compile", "open", "__import__", "input", "breakpoint", "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr", "hasattr", "memoryview", "type", "object", "super", "classmethod", "staticmethod", "property"})
 _FORBIDDEN_ATTRS = frozenset({"format", "format_map", "gi_frame", "gi_code", "cr_frame", "cr_code", "ag_frame", "ag_code", "tb_frame", "tb_next", "f_globals", "f_locals", "f_back", "f_builtins", "f_code", "subclasses", "mro", "os", "sys", "builtins"})
@@ -31,6 +33,7 @@ def validate_capability_python_ast(source_code: str) -> None:
             raise ValueError(f"Naam '{node.id}' niet toegestaan in sandbox")
         elif isinstance(node, ast.Attribute) and (node.attr.startswith("__") or node.attr in _FORBIDDEN_ATTRS):
             raise ValueError(f"Attribuut '{node.attr}' niet toegestaan in sandbox")
+    validate_steps(tree, "run_capability")
     if not has_entry:
         raise ValueError("Vaardigheid moet `def run_capability(ctx, params):` bevatten")
 
@@ -138,6 +141,15 @@ def _matches(output, case):
     if "_expect" in case:
         return _equivalent(output, case["_expect"])
     return all(k in output and output[k] is not None for k in case.get("_expect_keys", ()))
+
+
+def supported_skill(code):
+    """Old verification evidence may describe operations unavailable in this runtime."""
+    try:
+        validate_capability_python_ast(code)
+    except (SyntaxError, ValueError, RecursionError, TypeError):
+        return False
+    return True
 
 
 def _pure(code):

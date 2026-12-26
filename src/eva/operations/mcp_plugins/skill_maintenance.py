@@ -12,7 +12,7 @@ from eva.application.cancellation import WorkInterrupted
 from eva.operations.mcp_plugins.common import (
     CAPABILITY_ID_RE, private_file_lock, read_private_json, utc_now_iso, write_private_json,
 )
-from eva.operations.mcp_plugins.skill_contract import local_state_only
+from eva.operations.mcp_plugins.skill_contract import local_state_only, supported_skill
 from eva.operations.mcp_plugins.skill_evaluation import (
     _pure, _valid_cases, check_regressions, evaluate_skill, exact_checks, execute_once, merged_cases, pending_cases,
     proved_calculation_failure,
@@ -251,6 +251,7 @@ def proposal_for(model, tenant_id, installation_id):
 def eligible_for_reuse(rec, cid, pending):
     """Match the same proof and outstanding checks as an autonomous run."""
     return (_valid(rec, cid) and not rec.get("service_id") and _proven(rec) and _pure(rec["python_code"])
+            and supported_skill(rec["python_code"])
             and rec.get("recheck_sha256") != rec["code_sha256"]
             and pending.get(cid, {}).get("sha256") != rec["code_sha256"])
 
@@ -289,7 +290,7 @@ def search_skills(directory, text, *, include_manual=False, require_proof=False,
         if not score and matches.query.terms and not matches.metadata_found:
             # Search literal input keys only. Never return the source, values or fixtures.
             score = matches.score(path.stem, title, input_fields(code))
-        if score and _pure(code):
+        if score and _pure(code) and (not _proven(rec) or supported_skill(code)):
             matches.add(rec, proven, score, path.stem, title, desc, metadata=metadata)
     return matches.results()
 

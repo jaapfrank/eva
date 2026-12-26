@@ -4,19 +4,15 @@ Run only in the pinned Hindsight image with a new empty vector database and
 existing local model resources. No production credentials or banks are used.
 """
 import argparse
-import ast
 import asyncio
 import base64
 from contextvars import ContextVar
-from dataclasses import dataclass
 import hashlib
 import inspect
 import json
 import os
 from pathlib import Path
-import sys
 import time
-import types
 from unittest.mock import patch
 
 import asyncpg
@@ -24,6 +20,7 @@ import httpx
 
 from cp001_accounting import ProviderSampleLedger, SampleStopped
 from cp001_http_accounting import ResponsesSampleTransport
+from p1_usage_attestor import load_attestor
 
 ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
 FACT = "Fixture visitor prefers chamomile tea."
@@ -32,13 +29,8 @@ SCOPE = ContextVar("probe_native_scope", default=None)
 
 
 def bound_attestor(source, expected):
-    # Reuse the existing loader without importing its global socket denial.
-    loader = Path(__file__).with_name("p1_hindsight_accounting_probe.py")
-    tree = ast.parse(loader.read_bytes())
-    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "load_attestor")
-    scope = dict(ast=ast, hashlib=hashlib, types=types, sys=sys, dataclass=dataclass, json=json)
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(loader), "exec"), scope)
-    return scope["load_attestor"](source, expected), hashlib.sha256(loader.read_bytes()).hexdigest()
+    loader = Path(__file__).with_name("p1_usage_attestor.py")
+    return load_attestor(source, expected), hashlib.sha256(loader.read_bytes()).hexdigest()
 
 
 class Body(httpx.AsyncByteStream):

@@ -15,7 +15,7 @@ from eva.contracts.canonical_json import canonical_json_bytes
 from eva.operations.component_evaluation import ComponentEvaluator, EvaluationConfig
 from eva.operations.reviewed_component_application import _artifact
 from eva.operations.runtime_repair_evaluation import (
-    _RUNNER, _case_result, _matches, validate_repair_candidate, validate_repair_oracle,
+    _RUNNER, _case_result, _matches, _repair_call, validate_repair_candidate, validate_repair_oracle,
 )
 
 # Locally provisioned python:3.12.16-slim-bookworm. Never resolve a mutable tag.
@@ -90,15 +90,16 @@ def verify_snapshot(target: dict, candidate: dict, image: str, config: Evaluatio
     binding = {"target_id": target["target_id"], "sources": {**target["sources"], **changed},
                "criteria_sha256": target["criteria"]["sha256"]}
     executor = ComponentEvaluator(replace(config, image=image))
-    # Transport only the driver and binding in private container tmpfs. Never
+    # Transport only the parsed call and binding in private container tmpfs. Never
     # pass expected values, the original directory, or candidate source bytes.
     runner = _RUNNER.replace("pathlib.Path('/repair/", "pathlib.Path('/tmp/repair/")
     setup = ("from pathlib import Path\nroot=Path('/tmp/repair');root.mkdir()\n"
-             "(root/'binding.json').write_bytes({!r})\n(root/'driver.py').write_bytes({!r})\n")
+             "(root/'binding.json').write_bytes({!r})\n")
     executed, passed = set(), True
     for case in oracle["cases"]:
-        data = canonical_json_bytes({**binding, "case_id": case["id"]})
-        script = setup.format(data, case["driver_source"].encode()) + runner
+        call = _repair_call(case["driver_source"], binding["sources"])
+        data = canonical_json_bytes({**binding, "case_id": case["id"], "call": call})
+        script = setup.format(data) + runner
         output = executor._container(image, ("/usr/local/bin/python", "-c", script))
         result = _case_result(output, target=target, criteria_sha256=binding["criteria_sha256"],
                               case_id=case["id"])

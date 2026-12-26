@@ -23,7 +23,7 @@ def encoded(value):
 
 def run(tmp_path, user_source, history=None, input_data=None, max_frame_bytes=16384):
     source = build_program_source(user_source, max_frame_bytes=max_frame_bytes)
-    payload = build_program_input(input_data, [] if history is None else history)
+    payload = build_program_input(input_data, [] if history is None else history, program=user_source)
     path = tmp_path / "wrapped.py"
     path.write_text(source)
     result = subprocess.run([sys.executable, "-I", "-B", str(path)],
@@ -107,8 +107,8 @@ def test_caught_suspend_still_emits_only_first_new_call(tmp_path):
     "eva_tools.call('other:' + 'b'*64 + ':' + 'c'*64)",
 ])
 def test_crash_oversize_direct_stdout_and_invalid_calls_never_become_results(tmp_path, user):
-    report, args = run(tmp_path, user)
     with pytest.raises(ToolProgramRejected):
+        report, args = run(tmp_path, user)
         parse_program_report(report, **args)
 
 
@@ -144,12 +144,12 @@ def test_report_and_frame_binding_fail_closed(tmp_path, fault):
 def test_input_builder_copies_data_and_bounds_complete_history():
     original = {"values": ["é😀"]}
     history = [{"name": "read", "arguments": {"q": 1}, "output": original}]
-    first = build_program_input(original, history)
-    assert first == build_program_input(original, history)
+    first = build_program_input(original, history, program="print(1)")
+    assert first == build_program_input(original, history, program="print(1)")
     original["values"].append("changed")
     assert first["input_data"]["values"] == first["history"][0]["output"]["values"] == ["é😀"]
     with pytest.raises(ToolProgramRejected):
-        build_program_input(None, [{"name": "read", "arguments": {}, "output": "x" * 32768}])
+        build_program_input(None, [{"name": "read", "arguments": {}, "output": "x" * 32768}], program="print(1)")
 
 
 @pytest.mark.parametrize("value,history", [
@@ -160,7 +160,7 @@ def test_input_builder_copies_data_and_bounds_complete_history():
 ])
 def test_non_json_or_ambiguous_history_is_rejected(value, history):
     with pytest.raises(ToolProgramRejected):
-        build_program_input(value, history)
+        build_program_input(value, history, program="print(1)")
 
 
 @pytest.mark.parametrize("source", ["", "   ", "def syntax error", "\ud800", "#" * 17000])
@@ -230,3 +230,45 @@ def test_encoded_frame_uses_the_actual_executor_capture_bound(tmp_path, limit):
 def test_untrusted_or_unsupported_output_bound_rejected(limit):
     with pytest.raises(ToolProgramRejected):
         build_program_source("print('small')",max_frame_bytes=limit)
+
+
+def test_long_program_is_only_input_and_is_bound_to_wrapper(tmp_path):
+    user = "# unreachable-marker" + "z" * 11000 + "\nprint('ok')"
+    report, args = run(tmp_path, user)
+    assert "unreachable-marker" not in args["source"]
+    assert parse_program_report(report, **args) == {"kind": "result", "output": "ok\n"}
+    args["input_data"]["program"] = "print('other')"
+    with pytest.raises(ToolProgramRejected):
+        parse_program_report(report, **args)
+
+
+@pytest.mark.parametrize("unsupported", [
+    "import os", "unknown()", "x = (lambda: 1)()", "if False: open('secret')",
+    "def helper(x=1): return x", "data.__class__",
+])
+def test_unsupported_later_step_rejected_before_first_call(unsupported):
+    with pytest.raises(ToolProgramRejected):
+        build_program_source("eva_tools.call('first')\n" + unsupported)
+
+
+def test_dict_unpacking_preserves_order_and_values(tmp_path):
+    report, args = run(tmp_path, "print({**input_data, 'x': 2})", input_data={"x": 1})
+    assert parse_program_report(report, **args)["output"] == "{'x': 2}\n"
+
+
+def test_v2_opaque_reader_replays_only_the_exact_connector_receipt(tmp_path):
+    reader = "eva-stored-result:" + "a" * 64 + ":" + "f" * 64
+    program = "print(eva_tools.call(input_data['reader'], **input_data['args'])['value'])"
+    inputs = {"reader": reader, "args": {"offset": 4, "query": "café"}}
+    report, args = run(tmp_path, program, input_data=inputs)
+    assert args["input_data"]["contract"] == "EvaToolProgramInput/v2"
+    assert reader not in args["source"] and program not in args["source"]
+    call = parse_program_report(report, **args)
+    assert call == {"kind": "call", "index": 0, "name": "use_connector_tool",
+                    "arguments": {"tool_id": reader, "arguments_json": encoded(inputs["args"]).decode()}}
+    history = [{"name": call["name"], "arguments": call["arguments"], "output": {"value": "ok"}}]
+    replay, args = run(tmp_path, program, history, inputs)
+    assert parse_program_report(replay, **args) == {"kind": "result", "output": "ok\n"}
+    changed, args = run(tmp_path, program, history, {**inputs, "args": {"offset": 5, "query": "café"}})
+    with pytest.raises(ToolProgramRejected):
+        parse_program_report(changed, **args)

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · Schermgeheugen na 48 uur opnieuw onderzocht. Twee gedeelde geheugenpools ingesteld, poorten en wandtoegang gecontroleerd. Totaal 2.359–2.392 MB na herstart, langdurige meting loopt. Hervat #67 met de koppeling tussen aanleiding, modelkeuze en aflevering.
+Volgende stap: 26 december · #184 tijdelijke modelweigering en ontvangercontrole samen beproefd met en zonder streaming. Bij intrekking geen bericht. In 48 uur geen verbindingsreset, wel vijf nachtelijke fouten. Controleer bij de volgende echte weigering het ontvangstbewijs en de uitkomst. Hervat #67 en blijf het schermgeheugen volgen.
 
 ## Voortgang
 

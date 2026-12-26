@@ -442,3 +442,29 @@ def test_invalid_versioned_identity_stops_before_source_execution(tmp_path,monke
     with pytest.raises(ValueError,match='identity differs'):
         p(event,now=now)
     assert inputs==[]
+
+
+@pytest.mark.parametrize("source, accepted", [
+    ("def propose(event, binding, *, now):\n"
+     "    if event['source_event_id'] == binding['source_event_id']:\n"
+     "        return {'action': 'none', 'reason': 'no_faces', 'version': '1'}", True),
+    ("import os\ndef propose(event, binding, *, now): return os.getcwd()", False),
+    ("def propose(event, binding, *, now): return now.__class__.__name__", False),
+])
+def test_fixed_camera_runner_accepts_only_supported_operations(tmp_path, source, accepted):
+    import subprocess
+    import sys
+    from eva.providers.home_assistant_procedure import RUNNER
+
+    assert len(RUNNER.encode()) <= 16384
+    runner = tmp_path / "runner.py"
+    runner.write_text(RUNNER, encoding="utf-8")
+    inputs = {"source": source, "event": {"source_event_id": "test"},
+              "binding": {"source_event_id": "test"}, "now": "2026-01-01T00:00:00+00:00"}
+    result = subprocess.run([sys.executable, "-I", "-S", str(runner)], input=json.dumps(inputs),
+                            text=True, capture_output=True, timeout=5)
+    if accepted:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {"action": "none", "reason": "no_faces", "version": "1"}
+    else:
+        assert result.returncode != 0 and not result.stdout

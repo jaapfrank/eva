@@ -19,11 +19,13 @@ from eva.operations.mcp_plugins.atelier_and_missions import validate_capability_
 from eva.operations.mcp_plugins.catalog import BUILTIN_TOOL_DEFINITIONS, build_appliance_gateway_catalog, gateway_tool_rows
 from eva.operations.mcp_plugins.common import canonical_safe_value, detect_local_unifi_console, ensure_gateway_runtime_files
 from eva.operations.mcp_plugins.http_access import GatewayAccess
-from eva.operations.mcp_plugins.personal_source_read import read_personal_source
+
+_HANDLERS = {item["name"]: item["handler"] for item in BUILTIN_TOOL_DEFINITIONS}
 
 
 def dispatch_hub_tool(hub: UniversalIntegrationHub, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    if tool_name == "read_personal_source": return canonical_safe_value(read_personal_source(hub, arguments))
+    if tool_name == "read_personal_source":
+        return canonical_safe_value(_invoke_raw(hub, tool_name, arguments))
     if tool_name == "use_vault_service" and str(arguments.get("operation", "")).strip().lower() == "send_email":
         return {"ok": False, "status": "approval_required", "message_nl": "Maak een concept met prepare_eva_email en bevestig het in de eigenaar-cockpit."}
     step_id, auto_tid = "", ""
@@ -49,37 +51,10 @@ def dispatch_hub_tool(hub: UniversalIntegrationHub, tool_name: str, arguments: d
 
 
 def _invoke_raw(hub: UniversalIntegrationHub, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-    if tool_name == "discover_tools":
-        return hub.discover_tools_catalog(str(args.get("query") or ""))
-    if tool_name == "discover_network_and_vault":
-        return hub.discover_overview(scan_lan=bool(args.get("scan_lan", False)))
-    if tool_name == "request_owner_connection":
-        return hub.record_connection_request(args)
-    if tool_name == "use_vault_service":
-        try:
-            extra = json.loads(str(args.get("params_json") or "{}") or "{}")
-            extra = extra if isinstance(extra, dict) else {}
-        except ValueError:
-            extra = {}
-        return hub.execute_service(str(args.get("service_id") or ""), str(args.get("operation") or "summary"), extra)
-    routes = {
-        "build_and_run_capability": lambda item: hub.handle_capability_tool(item, autonomous=True),
-        "beheer_gezins_kennisbank": hub.handle_knowledge_bank_tool,
-        "toon_interactieve_kaart": hub.handle_spatial_card_tool,
-        "beheer_gezinsbord": hub.handle_family_board_tool,
-        "lees_webpagina_diep": hub.handle_deep_web_read_tool,
-        "bestuur_echte_browser": hub.handle_browser_tool,
-        "maak_en_publiceer_creatie": hub.handle_creation_tool,
-        "beheer_autonome_missies": hub.handle_missions_tool,
-        "beheer_dagelijkse_automatiseringen": hub.handle_scheduled_automations_tool,
-        "aide2_zelfontwikkeling_en_herstel": lambda item: hub.handle_aide2_tool(item, autonomous=True),
-        "voer_systeem_en_engineering_uit": hub.handle_engineering_tool,
-        "beheer_github_issues": hub.handle_github_issues_tool,
-        "beheer_wandscherm": hub.handle_wall_dashboard_tool,
-        "beheer_eva_extensies": hub.handle_eva_extensions_tool,
-        "beheer_werkgeheugen_en_skills": hub.handle_hermes_memory_and_skills_tool,
-    }
-    fn = routes.get(tool_name); return fn(args) if fn is not None else {"ok": False, "message_nl": f"Onbekende gateway-tool: {tool_name}"}
+    handler = _HANDLERS.get(tool_name)
+    if handler is None:
+        return {"ok": False, "message_nl": f"Onbekende gateway-tool: {tool_name}"}
+    return handler(hub, args)
 
 
 def create_fastmcp_server(hub: UniversalIntegrationHub) -> MCPServer:
@@ -95,8 +70,10 @@ def create_fastmcp_server(hub: UniversalIntegrationHub) -> MCPServer:
         fn.__name__ = name
         fn.__annotations__ = {**{p.name: p.annotation for p in params}, "return": dict[str, Any]}
         fn.__signature__ = inspect.Signature(parameters=params, return_annotation=dict[str, Any])  # type: ignore[attr-defined]
-        mcp.add_tool(fn, name=name, description=spec["description"], structured_output=False,
-                     annotations=ToolAnnotations.model_validate(spec["annotations"]))
+        mcp.add_tool(
+            fn, name=name, description=spec["description"], structured_output=False,
+            annotations=ToolAnnotations.model_validate(spec["annotations"], strict=True),
+        )
     return mcp
 
 

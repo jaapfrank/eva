@@ -6,7 +6,6 @@ from uuid import UUID
 
 P = pathlib.Path('/var/lib/eva2/private-result-return-20260922')
 RECORD = pathlib.Path('/var/lib/eva2/managed-b-slot3/core-worker-active-compose.json')
-MEDIA_ENV = pathlib.Path('/var/lib/eva2/voice-session/runtime.env')
 DB = 'eva2-managed-b-slot3-postgres-1'
 SERVICES = {'core': 'core', 'worker': 'delegated-work-worker', 'media': 'media'}
 TERMINAL = {'succeeded', 'verified', 'failed', 'ambiguous', 'needs_help', 'stopped'}
@@ -156,7 +155,7 @@ def persist(value):
     stat=RECORD.stat(); temp=RECORD.with_suffix('.private-return-new')
     save_private(temp,value);os.chown(temp,stat.st_uid,stat.st_gid);os.replace(temp,RECORD)
 
-def main(execute):
+def main(execute, media_env):
     os.umask(0o077); require(os.geteuid()==0,'existing root management route required')
     sealed_paths=[P/'images.json',P/'commands.private.json',P/'source-verification.json']
     hashes={p.name:sha(p.read_bytes()) for p in sealed_paths}
@@ -167,7 +166,14 @@ def main(execute):
     if execute:
         review=read(P/'install-review.json')
         require(review.get('decision')=='GO' and review.get('scriptSha256')==sha(pathlib.Path(__file__).read_bytes()) and review.get('inputs')==hashes,'exact independent review seal required')
-    before={r:inspect(v['container']) for r,v in roles.items()};old=read(RECORD);record_raw=RECORD.read_bytes();env_raw=MEDIA_ENV.read_bytes()
+    # Only the explicitly selected, reviewed Compose input may be updated or restored.
+    files = [p for flag, p in zip(commands['media'], commands['media'][1:]) if flag == '--env-file']
+    require(files == [str(media_env)] and media_env.is_absolute() and media_env.resolve(strict=True) == media_env,
+            'media environment must match the reviewed absolute Compose input')
+    metadata = media_env.stat()
+    require(media_env.is_file() and metadata.st_uid == 0 and metadata.st_mode & 0o777 == 0o600
+            and metadata.st_size <= 65536, 'private media environment required')
+    before={r:inspect(v['container']) for r,v in roles.items()};old=read(RECORD);record_raw=RECORD.read_bytes();env_raw=media_env.read_bytes()
     require(old['verified'] and old['command']==commands['core'],'active composition changed')
     for r,v in roles.items():
         require(before[r]['Id']==v['beforeId'] and before[r]['Image']==v['parent'] and before[r]['State']['Running'],'parent baseline changed')
@@ -194,7 +200,7 @@ def main(execute):
     protected={c['Name']:(c['Id'],c['Image'],c['State']['Running'],c['State']['StartedAt']) for c in others if c['Id'] not in {b['Id'] for b in before.values()}}
     inputs={p:sha(pathlib.Path(p).read_bytes()) for cmd in commands.values() for i,p in enumerate(cmd) if i and cmd[i-1] in {'-f','--env-file'}}
     def unchanged_inputs():
-        require(all(sha(pathlib.Path(p).read_bytes())==h for p,h in inputs.items() if p!=str(MEDIA_ENV)),'release inputs changed')
+        require(all(sha(pathlib.Path(p).read_bytes())==h for p,h in inputs.items() if p!=str(media_env)),'release inputs changed')
     def protect():
         for n,expected_identity in protected.items():
             c=inspect(n);require((c['Id'],c['Image'],c['State']['Running'],c['State']['StartedAt'])==expected_identity,'protected container changed')
@@ -204,7 +210,7 @@ def main(execute):
     current_baseline();unchanged_inputs();protect()
     if not execute:
         print(json.dumps({'preflight':True,'mutated':False,'historicalRows':len(rows),'rooms':0,'inputs':hashes,'scriptSha256':sha(pathlib.Path(__file__).read_bytes())}));return
-    require(RECORD.read_bytes()==record_raw and MEDIA_ENV.read_bytes()==env_raw,'management record changed')
+    require(RECORD.read_bytes()==record_raw and media_env.read_bytes()==env_raw,'management record changed')
     require(all(sha(p.read_bytes())==hashes[p.name] for p in sealed_paths),'reviewed inputs changed')
     stage=P/('installation-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ'));stage.mkdir(mode=0o700)
     save_private(stage/'containers.before.private.json',before);save_private(stage/'rows.before.private.json',rows);save_private(stage/'protected.private.json',protected)
@@ -258,7 +264,7 @@ def main(execute):
         require(inventory(scope)==rows,'task arrived during quiescence')
         stop_exact(roles['worker']['container'],before['worker']['Id'])
         require(inventory(scope)==rows,'task changed after worker stop');unchanged_inputs();protect()
-        write_preserving(MEDIA_ENV,new_env);require(render(commands['media'])==media_expected,'media environment changed more than image')
+        write_preserving(media_env,new_env);require(render(commands['media'])==media_expected,'media environment changed more than image')
         start(candidate_core,['core','delegated-work-worker'],candidate=True)
         ready('core',roles['core']['container'],before['core']);ready('worker',roles['worker']['container'],before['worker'])
         start(commands['media'],['media'],candidate=True);validate(True);record(True,'installed-private-result-return')
@@ -272,14 +278,14 @@ def main(execute):
             require(inventory(scope)==rows,'rollback inventory differs')
         except Exception as e:failures.append('rollback-precondition:'+type(e).__name__)
         if not failures:
-            try:write_preserving(MEDIA_ENV,env_raw)
+            try:write_preserving(media_env,env_raw)
             except Exception as e:failures.append('media-env:'+type(e).__name__)
             try:start(commands['core'],['core','delegated-work-worker'],candidate=False)
             except Exception as e:failures.append('core-worker:'+type(e).__name__)
             try:start(commands['media'],['media'],candidate=False)
             except Exception as e:failures.append('media:'+type(e).__name__)
             try:
-                require(MEDIA_ENV.read_bytes()==env_raw and render(commands['core'])==base_cfg['core'] and render(commands['media'])==base_cfg['media'],'rollback inputs differ')
+                require(media_env.read_bytes()==env_raw and render(commands['core'])==base_cfg['core'] and render(commands['media'])==base_cfg['media'],'rollback inputs differ')
                 validate(False)
                 if not failures:record(False,'private-result-return-rollback-verified')
             except Exception as e:failures.append('rollback-readback:'+type(e).__name__)
@@ -290,7 +296,9 @@ def main(execute):
     if not result['installed']:raise SystemExit(1)
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--execute',action='store_true');args=parser.parse_args()
-    try:main(args.execute)
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--execute',action='store_true')
+    parser.add_argument('--media-env', required=True, type=pathlib.Path, help='Reviewed private Compose environment file')
+    args=parser.parse_args()
+    try:main(args.execute, args.media_env)
     except Exception as error:
         print(json.dumps({'failed':True,'failureType':type(error).__name__,'credentialsPrinted':False}));raise SystemExit(1) from None

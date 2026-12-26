@@ -22,7 +22,7 @@ De 26 namen uit het oude rapport omvatten ook vijf functies van een [archiefexpe
 
 ## Wat de broncodescan vond
 
-[M8ven](https://m8ven.ai/mcp/jaapfrank/eva) bekeek op 6 december 2026 [commit `cb3dc1a`](https://github.com/jaapfrank/eva/commit/cb3dc1a1388ac1bbbddf2435d46ed01385c63a82). De scan omvat ook archiefcode en bewijsstukken. De [standaard Docker-build](Dockerfile) laat de map `development/` buiten de installatie.
+[M8ven](https://m8ven.ai/mcp/jaapfrank/eva) bekeek op 6 december 2026 [commit `cb3dc1a`](https://github.com/jaapfrank/eva/commit/cb3dc1a1388ac1bbbddf2435d46ed01385c63a82). De meting van 23 december betrof [a80c734](https://github.com/jaapfrank/eva/commit/a80c734935bf4e2140f154668c3634d4ea44213c). De drie historische proeven vereisen nu expliciete [testconfiguratie](README.md#historische-installatieproeven). De scan omvat ook archiefcode en bewijsstukken. De [standaard Docker-build](Dockerfile) laat de map `development/` buiten de installatie.
 
 - De installatiescripts voor [ontvangen invoer](development/evidence/product/received-input-installation-20260922.py) en [privéterugmeldingen](development/evidence/product/private-result-return-installation-20260922.py) lazen `/var/lib/eva2/voice-session/runtime.env` om de versie van de spraakcontainer te wijzigen en bij fouten te herstellen.
 - Een [gearchiveerde proef](development/archive/history/eva2/experiments/managed-b-clean-graph-v1/probe.py) las instellingen uit `/var/lib/eva2/managed-b-slot4/candidate.env` na controle van eigenaar en bestandsrechten.
