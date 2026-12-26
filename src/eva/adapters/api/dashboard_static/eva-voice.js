@@ -1432,6 +1432,22 @@
         sp.connect(zeroGain);
         zeroGain.connect(ctx.destination);
       }
+      let stopCold;
+      if (coldTap && wall && ownsCtx && ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+        stopCold = window.evaColdTapCapture?.(ctx, src, zeroGain, sp, (pcm, rms) => {
+          if (stopped) return;
+          const paused = Boolean(cfg.isPaused?.());
+          let power = 0;
+          for (const value of pcm) {
+            const s = value / 32768;
+            hpOut = .957 * (hpOut + s - hpPrev);
+            hpPrev = s;
+            power += hpOut * hpOut;
+          }
+          if (cfg.hasPcmConsumer?.()) cfg.onPcm16Chunk(pcm, rms);
+          observe(pcm, Math.sqrt(power / pcm.length), paused, true);
+        });
+      }
       return {
         feed: shared ? (frame, rms, roomFloor) => {
           if (!stopped) observe(frame, rms, Boolean(cfg.isPaused?.()), true, roomFloor);
@@ -1475,6 +1491,7 @@
           resetWindow();
           clearTimeout(labelExpiry);
           if (activeAbort) { try { activeAbort.abort(); } catch (_e) {} activeAbort = null; }
+          stopCold?.();
           if (sp) sp.onaudioprocess = null;
           try { sp?.disconnect(); } catch (_e) {}
           try { src?.disconnect(); } catch (_e) {}

@@ -1235,3 +1235,68 @@ test('audible WebRTC tail delays farewell, silent packets do not',async()=>{
   assert.equal(session.lastPlaybackMs,1000);
   assert.doesNotMatch(JSON.stringify(watch.finish('idle')),/nergy|layback/);
 });
+
+function coldCapture() {
+  let load, reject, node;
+  const window={}, captured=[], fed=[];
+  class AudioWorkletNode {
+    constructor(){this.port={};node=this;}
+    connect(){}
+    disconnect(){this.detached=true;}
+  }
+  vm.runInNewContext(fs.readFileSync(path.join(assets,'eva-wall-live.js'),'utf8'),{window,AudioWorkletNode});
+  const ctx={sampleRate:48000,currentTime:.05,
+    audioWorklet:{addModule:()=>new Promise((yes,no)=>{load=yes;reject=no;})}};
+  const original=e=>captured.push(e.inputBuffer.getChannelData(0)[0]);
+  const legacy={onaudioprocess:original,connect(){},disconnect(){}};
+  const stop=window.evaColdTapCapture(ctx,{connect(){},disconnect(){}},{},legacy,pcm=>fed.push(pcm[0]));
+  return {ctx,legacy,original,load,reject,stop,captured,fed,
+    node:()=>node,
+    script:x=>legacy.onaudioprocess?.({inputBuffer:{getChannelData:()=>[x]}}),
+    frame:x=>node.port.onmessage?.({data:{pcm16:new Int16Array(320).fill(x),rms:x/32768}})};
+}
+
+test('cold wall tap moves once during quiet overlap and disconnects on stop',async()=>{
+  const tap=coldCapture();
+  tap.script(0);tap.load();await new Promise(resolve=>setImmediate(resolve));
+  tap.frame(0);tap.frame(0);tap.frame(0);
+  assert.ok(tap.legacy.onaudioprocess);
+  tap.script(0);tap.script(0);
+  tap.frame(0);
+  assert.equal(tap.legacy.onaudioprocess,null);
+  tap.script(.5);tap.frame(3200);
+  const late=tap.node().port.onmessage;
+  tap.stop();late({data:{pcm16:[3000]}});
+  assert.deepEqual(tap.captured,[0,0,0]);
+  assert.deepEqual(tap.fed,[0,3200]);
+  assert.equal(tap.node().detached,true);
+});
+
+for (const reason of ['speech','overlap','slow','blocked','closed']) {
+  test('cold tap keeps a single capture path on '+reason,async()=>{
+    const tap=coldCapture();
+    if(reason==='speech')tap.script(.25);
+    if(reason==='slow')tap.ctx.currentTime=.5;
+    if(reason==='closed'){tap.stop();tap.legacy.onaudioprocess=null;}
+    if(reason==='blocked')tap.reject(new Error('offline'));else tap.load();
+    await new Promise(resolve=>setImmediate(resolve));
+    if(reason==='overlap'){tap.frame(0);tap.frame(34);assert.equal(tap.node().detached,true);}
+    else assert.equal(tap.node(),undefined);
+    assert.equal(tap.legacy.onaudioprocess,reason==='closed'?null:tap.original);
+    tap.script(.5);
+    assert.deepEqual(tap.captured,reason==='speech'?[.25,.5]:reason==='closed'?[]:[.5]);
+    assert.deepEqual(tap.fed,[]);
+  });
+}
+
+test('cold wall tap returns to original capture on worklet failure',async()=>{
+  const tap=coldCapture();
+  tap.load();await new Promise(resolve=>setImmediate(resolve));
+  tap.frame(0);tap.script(0);tap.frame(0);tap.script(0);tap.frame(0);
+  assert.equal(tap.legacy.onaudioprocess,null);
+  tap.node().onprocessorerror();
+  tap.script(.5);
+  assert.equal(tap.node().detached,true);
+  assert.deepEqual(tap.captured,[0,0,.5]);
+  assert.deepEqual(tap.fed,[0]);
+});
