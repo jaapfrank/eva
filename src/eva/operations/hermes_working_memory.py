@@ -86,9 +86,10 @@ _STOPWORDS_NL = frozenset(
 
 _MTIME_CACHE_LOCK = threading.Lock()
 _MTIME_CACHE: dict[str, tuple[int, int, Any]] = {}
+_SKILL_TEXT_CACHE: dict[Path, tuple[tuple[int, ...], str]] = {}
 _DROPIN_SKILLS_CACHE: dict[
     str,
-    tuple[tuple[int, tuple[tuple[str, int, int], ...]], dict[str, dict[str, Any]]],
+    tuple[tuple[int, tuple[tuple[str, tuple[int, ...]], ...]], dict[str, dict[str, Any]]],
 ] = {}
 _MAX_FRONTMATTER_BYTES = 2048
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
@@ -124,6 +125,37 @@ def parse_skill_md_frontmatter(raw_md: str) -> tuple[dict[str, Any], str]:
     return dict(parsed), body
 
 
+def _skill_options(document: str) -> dict[str, Any]:
+    """Retain portable file metadata. It grants no permissions to the host."""
+    fields, _ = parse_skill_md_frontmatter(document)
+    if not fields and _FRONTMATTER_RE.match(document):
+        raise ValueError("unreadable skill metadata")
+    options = {k: fields[k] for k in ("license", "compatibility", "allowed-tools", "metadata") if k in fields}
+    for key, value in options.items():
+        if key == "metadata":
+            if not isinstance(value, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+            ):
+                raise ValueError("invalid skill metadata")
+        elif not isinstance(value, str) or (key == "compatibility" and len(value) > 500):
+            raise ValueError("invalid skill option")
+    return options
+
+
+def _merge_skill_options(previous: str, incoming: str) -> dict[str, Any]:
+    options = _skill_options(previous)
+    new = _skill_options(incoming)
+    if "license" in options and "license" in new and options["license"] != new["license"]:
+        raise ValueError("conflicting skill license")
+    if "metadata" in new:
+        previous_meta = options.get("metadata", {})
+        for key in ("author", "source"):
+            if key in previous_meta and key in new["metadata"] and previous_meta[key] != new["metadata"][key]:
+                raise ValueError("conflicting skill origin")
+        new["metadata"] = {**previous_meta, **new["metadata"]}
+    return {**options, **new}
+
+
 def format_skill_md(
     *,
     skill_id: str,
@@ -132,6 +164,7 @@ def format_skill_md(
     summary: str,
     version: int,
     body_md: str,
+    previous: str = "",
 ) -> str:
     """Format a skill in the open `agentskills.io` `SKILL.md` standard (YAML frontmatter + Markdown body)."""
     _, stripped_body = parse_skill_md_frontmatter(body_md)
@@ -140,6 +173,7 @@ def format_skill_md(
         "name": skill_id,
         "title": title,
         "description": summary,
+        **_merge_skill_options(previous, body_md),
         "triggers": list(triggers),
         "version": int(version),
     }
@@ -149,6 +183,8 @@ def format_skill_md(
         allow_unicode=True,
         default_flow_style=False,
     ).strip()
+    if len(yaml_block.encode("utf-8")) > _MAX_FRONTMATTER_BYTES:
+        raise ValueError("encoded skill metadata exceeds limit")
     if not clean_body.lstrip().startswith("# "):
         clean_body = f"# {title}\n\n{clean_body}" if clean_body else f"# {title}"
     return f"---\n{yaml_block}\n---\n\n{clean_body.rstrip()}\n"
@@ -249,6 +285,10 @@ def read_json_mtime_cached(path: Path) -> dict[str, Any] | None:
     return parsed
 
 
+def _skill_identity(st: os.stat_result) -> tuple[int, ...]:
+    return (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+
+
 def read_text_mtime_cached(path: Path) -> str | None:
     try:
         if path.is_symlink():
@@ -256,19 +296,30 @@ def read_text_mtime_cached(path: Path) -> str | None:
         st = path.stat()
     except OSError:
         return None
-    key = f"txt:{path}"
+    if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_SKILL_MARKDOWN_CHARS * 4:
+        return None
+    key = path
+    identity = _skill_identity(st)
     with _MTIME_CACHE_LOCK:
-        hit = _MTIME_CACHE.get(key)
-        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
-            return hit[2] if isinstance(hit[2], str) else None
+        hit = _SKILL_TEXT_CACHE.get(key)
+        if hit is not None and hit[0] == identity and isinstance(hit[1], str):
+            return hit[1]
     try:
-        text = path.read_text(encoding="utf-8")
-    except Exception:
+        # Read only one bounded regular file, even if it changed after discovery.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(st, opened):
+                return None
+            text = stream.read(MAX_SKILL_MARKDOWN_CHARS * 4 + 1).decode("utf-8")
+        if not text.strip() or len(text) > MAX_SKILL_MARKDOWN_CHARS:
+            return None
+    except (OSError, UnicodeError):
         return None
     with _MTIME_CACHE_LOCK:
-        if len(_MTIME_CACHE) >= 64:
-            _MTIME_CACHE.clear()
-        _MTIME_CACHE[key] = (st.st_mtime_ns, st.st_size, text)
+        if len(_SKILL_TEXT_CACHE) >= 64:
+            _SKILL_TEXT_CACHE.clear()
+        _SKILL_TEXT_CACHE[key] = (identity, text)
     return text
 
 
@@ -618,6 +669,8 @@ class HermesWorkingMemoryStore:
     def _resolve_skill_md_path(self, sid: str) -> Path | None:
         if not isinstance(sid, str) or not _SKILL_ID_RE.fullmatch(sid):
             return None
+        if self.skills_dir.is_symlink():
+            return None
         folder = self.skills_dir / sid
         skill_md = folder / "SKILL.md"
         try:
@@ -639,7 +692,7 @@ class HermesWorkingMemoryStore:
             if self.skills_dir.is_symlink() or not self.skills_dir.is_dir():
                 return {}
             dir_st = self.skills_dir.stat()
-            subdirs: list[tuple[str, Path, int, int]] = []
+            subdirs: list[tuple[str, Path, os.stat_result]] = []
             for child in sorted(self.skills_dir.iterdir(), key=lambda p: p.name):
                 name = child.name
                 if not _SKILL_ID_RE.fullmatch(name) or child.is_symlink() or not child.is_dir():
@@ -650,7 +703,7 @@ class HermesWorkingMemoryStore:
                 st = skill_md.stat()
                 if st.st_size <= 0 or st.st_size > MAX_SKILL_MARKDOWN_CHARS * 4:
                     continue
-                subdirs.append((name, skill_md, st.st_mtime_ns, st.st_size))
+                subdirs.append((name, skill_md, st))
         except OSError:
             return {}
 
@@ -659,7 +712,7 @@ class HermesWorkingMemoryStore:
 
         sig = (
             dir_st.st_mtime_ns,
-            tuple((name, mtime_ns, size) for name, _, mtime_ns, size in subdirs),
+            tuple((name, _skill_identity(info)) for name, _, info in subdirs),
         )
         cache_key = str(self.skills_dir)
         with _MTIME_CACHE_LOCK:
@@ -668,14 +721,11 @@ class HermesWorkingMemoryStore:
                 return {k: _clone_skill_meta(v) for k, v in cached[1].items()}
 
         discovered: dict[str, dict[str, Any]] = {}
-        for sid, skill_md, mtime_ns, _size in subdirs:
+        for sid, skill_md, info in subdirs:
             if len(discovered) >= MAX_SKILLS_COUNT:
                 break
-            try:
-                raw_text = skill_md.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
-            if not raw_text.strip() or len(raw_text) > MAX_SKILL_MARKDOWN_CHARS:
+            raw_text = read_text_mtime_cached(skill_md)
+            if not raw_text:
                 continue
             if _contains_raw_secret(raw_text):
                 continue
@@ -713,7 +763,7 @@ class HermesWorkingMemoryStore:
                 continue
             ver_raw = fm.get("version", 1)
             version = int(ver_raw) if isinstance(ver_raw, int) and not isinstance(ver_raw, bool) and ver_raw >= 1 else 1
-            updated_iso = datetime.fromtimestamp(mtime_ns / 1_000_000_000, tz=UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            updated_iso = datetime.fromtimestamp(info.st_mtime_ns / 1_000_000_000, tz=UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
             discovered[sid] = {
                 "skill_id": sid,
                 "title": clean_title,
@@ -859,14 +909,17 @@ class HermesWorkingMemoryStore:
             md_path = skill_folder / "SKILL.md"
             if md_path.is_symlink() or (md_path.exists() and not md_path.is_file()):
                 return {"ok": False, "message_nl": f"Geweigerd: skill-bestand '{sid}/SKILL.md' is een symlink of ongeldig."}
-            full_doc = format_skill_md(
-                skill_id=sid,
-                title=clean_title,
-                triggers=norm_trigs,
-                summary=clean_summary,
-                version=version,
-                body_md=clean_md,
-            )
+            existing = self._resolve_skill_md_path(sid)
+            previous = read_text_mtime_cached(existing) if existing else ""
+            if previous is None:
+                return {"ok": False, "message_nl": "Het bestaande stappenplan kon niet veilig worden gelezen."}
+            try:
+                full_doc = format_skill_md(
+                    skill_id=sid, title=clean_title, triggers=norm_trigs,
+                    summary=clean_summary, version=version, body_md=clean_md, previous=previous,
+                )
+            except ValueError:
+                return {"ok": False, "message_nl": "Controleer de licentie en kopgegevens. Het bestand is niet gewijzigd."}
             if _skill_doc_contains_raw_secret(full_doc):
                 return {
                     "ok": False,
@@ -926,6 +979,8 @@ class HermesWorkingMemoryStore:
             sid = str(meta["skill_id"])
             md_path = self._resolve_skill_md_path(sid)
             content = (read_text_mtime_cached(md_path) or "") if md_path is not None else ""
+            if not content:
+                return {"ok": False, "message_nl": "Het stappenplan ontbreekt of kan niet veilig worden gelezen."}
             if _skill_doc_contains_raw_secret(content):
                 return {"ok": False, "message_nl": f"Skill '{sid}' bevat een ruw geheim en wordt niet geladen."}
             if bump_usage:
@@ -992,7 +1047,7 @@ class HermesWorkingMemoryStore:
             query_text, limit=2, max_chars_per_skill=1500, _skills_map=skills_map,
         ):
             yield (
-                f"On-demand geladen eigen Skill '{match['title']}' (`{match['skill_id']}`, v{match['version']} — pas dit eerder bewezen recept direct toe):\n"
+                f"On-demand geladen eigen Skill '{match['title']}' (`{match['skill_id']}`, v{match['version']} — controleer of de stappen passen en toegestaan zijn):\n"
                 + str(match["content_md"])
             )
 
@@ -1061,13 +1116,16 @@ class HermesWorkingMemoryStore:
             md = (read_text_mtime_cached(md_path) or "").strip()
             if not md or _skill_doc_contains_raw_secret(md):
                 continue
+            _, body = parse_skill_md_frontmatter(md)
+            if not body.strip():
+                continue
             results.append(
                 {
                     "skill_id": sid,
                     "title": str(meta.get("title") or sid),
                     "version": int(meta.get("version") or 1),
                     "score": score,
-                    "content_md": md[:max_chars_per_skill],
+                    "content_md": body.strip()[:max_chars_per_skill],
                 }
             )
         return results

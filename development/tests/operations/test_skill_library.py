@@ -200,3 +200,85 @@ def test_skill_identifiers_survive_tool_import_update_and_reopen(tmp_path):
     assert "green" in invoke("laad_skill", prefix)["content_md"]
     assert "orange" in invoke("laad_skill", prefix + "b")["content_md"]
     assert not (store.skills_dir / (prefix + "c")).exists()
+
+
+def test_skill_update_keeps_file_metadata_without_adding_permissions(tmp_path):
+    from eva.operations.hermes_working_memory import HermesWorkingMemoryStore, parse_skill_md_frontmatter
+    store = HermesWorkingMemoryStore(UniversalIntegrationHub(tmp_path).mp_dir)
+    folder = store.skills_dir / "onderdelen"
+    folder.mkdir()
+    doc = folder / "SKILL.md"
+    doc.write_text("---\nname: onderdelen\ndescription: Check\nlicense: MIT\ncompatibility: offline\n"
+                   "allowed-tools: Read List\nmetadata: {author: Example, version: '1'}\n---\nCheck\n")
+
+    def invoke(action, steps=""):
+        return dispatch_hub_tool(UniversalIntegrationHub(tmp_path), "beheer_werkgeheugen_en_skills",
+                                 {"actie": action, "doel_of_skill_id": "onderdelen", "titel": "Onderdelen",
+                                  "inhoud_of_stappenplan": steps, "zoek_of_vervang_tekst": "Tel de onderdelen."})
+
+    assert invoke("laad_skill")["ok"]
+    assert invoke("bewaar_skill", "Controleer de voorraad.")["ok"]
+    update = invoke("bewaar_skill", "---\nmetadata: {version: '2'}\n---\nTel alles opnieuw.")
+    assert update["ok"] and update["skill"]["version"] == 3
+    reopened = invoke("laad_skill")
+    fields, text = parse_skill_md_frontmatter(reopened["content_md"])
+    assert fields["license"] == "MIT" and fields["compatibility"] == "offline"
+    assert fields["metadata"] == {"author": "Example", "version": "2"}
+    assert fields["allowed-tools"] == "Read List"
+    assert "Tel alles opnieuw." in text
+    assert "allowed-tools" not in reopened["skill"]
+    assert "Read List" not in json.dumps(store.list_skills())
+    for bad in ["metadata: {author: Other}", "license: Proprietary", "compatibility: " + "x"*501, "metadata: {author: [Nested]}",
+                "metadata: {key: " + "x"*2020 + "}", "allowed-tools: [Other]"]:
+        prior = doc.read_bytes()
+        assert not invoke("bewaar_skill", f"---\n{bad}\n---\nLost")["ok"]
+        assert doc.read_bytes() == prior
+
+
+@pytest.mark.parametrize("damage", ["missing", "empty", "large", "changed"])
+def test_skill_reload_validates_current_file_before_counting_use(tmp_path, damage):
+    from eva.operations.hermes_working_memory import HermesWorkingMemoryStore
+    store = HermesWorkingMemoryStore(tmp_path)
+    assert store.save_skill(skill_id="filter", title="Filter", summary="Controleer",
+                            triggers=[], content_md="Eerste stap")["ok"]
+    doc = store.skills_dir / "filter" / "SKILL.md"
+    initial = store.load_skill("filter")
+    assert initial["ok"]
+    if damage == "changed":
+        st = doc.stat()
+        replacement = doc.with_name("new.md")
+        replacement.write_text(initial["content_md"].replace("Eerste", "Tweede"))
+        os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+        replacement.replace(doc)
+        assert "Tweede stap" in store.load_skill("filter")["content_md"]
+        return
+    if damage == "missing":
+        doc.unlink()
+    else:
+        doc.write_text("   " if damage == "empty" else "x"*8001)
+    index = store.skills_index_file.read_bytes()
+    assert not store.load_skill("filter")["ok"]
+    assert not store.match_skills_for_text("gebruik filter")
+    assert store.skills_index_file.read_bytes() == index
+
+
+def test_replaced_dropin_refreshes_triggers_and_keeps_metadata_out_of_prompt(tmp_path):
+    from eva.operations.hermes_working_memory import HermesWorkingMemoryStore
+    store = HermesWorkingMemoryStore(tmp_path)
+    folder = store.skills_dir / "onderdelen"
+    folder.mkdir()
+    doc = folder / "SKILL.md"
+    before = ("---\nname: onderdelen\ntriggers: [paarslicht]\nallowed-tools: Other\n"
+              "metadata: {source: Original, note: " + "x"*1600 + "}\n---\nTel alles.")
+    doc.write_text(before)
+    prompt = "\n".join(store.iter_prompt_skill_lines("Gebruik paarslicht"))
+    assert "Tel alles." in prompt and "Other" not in prompt and "Original" not in prompt
+    st = doc.stat()
+    new = doc.with_name("new.md")
+    new.write_text(before.replace("paarslicht", "groenlicht").replace("Tel", "Rap"))
+    os.utime(new, ns=(st.st_atime_ns, st.st_mtime_ns))
+    new.replace(doc)
+    assert not store.match_skills_for_text("Gebruik paarslicht")
+    assert store.match_skills_for_text("Gebruik groenlicht")[0]["content_md"] == "Rap alles."
+    assert not store.save_skill(skill_id="onderdelen", title="Onderdelen", summary="Controleer",
+                                triggers=[], content_md="---\nmetadata: {source: Other}\n---\nStap")["ok"]
