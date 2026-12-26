@@ -19,7 +19,7 @@ const history = { contract: 'EvaOwnerInitiativeHistory/v1', cards: [], latest_re
 
 (async () => {
   const writes = [], errors = [], external = [];
-  let failPause = true, denied = false, malformed = false;
+  let unconfigured = true, failPause = true, denied = false, malformed = false;
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
     res.setHeader('Cache-Control', 'no-store');
@@ -33,6 +33,8 @@ const history = { contract: 'EvaOwnerInitiativeHistory/v1', cards: [], latest_re
     }
     res.setHeader('Content-Type', 'application/json');
     if (url.pathname === endpoint && req.method === 'GET') {
+      if (unconfigured) return res.end(JSON.stringify({contract:'EvaOwnerHouseholdProvisions/v1',
+        availability:'not_configured', ...(malformed ? {provision_id:'fixture'} : {})}));
       if (denied) { res.writeHead(503); return res.end('{}'); }
       return res.end(JSON.stringify(malformed ? { ...pageState, enrolled_record_missing: true } : pageState));
     }
@@ -62,6 +64,7 @@ const history = { contract: 'EvaOwnerInitiativeHistory/v1', cards: [], latest_re
           in_flight_effect_may_complete: value.action === 'pause' }));
       }); return;
     }
+    if (url.pathname === base + '/privacy') return res.end(JSON.stringify({ state: 'private' }));
     if (url.pathname === base + '/initiatives/history') return res.end(JSON.stringify(history));
     if (url.pathname === base + '/status') return res.end(JSON.stringify({ contract: 'EvaDashboardStatus/v1', read_only: true, runtime: { ready: true, state: 'ready' } }));
     if (url.pathname === base + '/identity') return res.end(JSON.stringify({ contract: 'EvaDashboardIdentity/v1', read_only: true,
@@ -84,6 +87,14 @@ const history = { contract: 'EvaOwnerInitiativeHistory/v1', cards: [], latest_re
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(origin + base + '#/?section=initiative');
     const section = page.getByRole('region', { name: 'Huisvoorzieningen', exact: true });
+    await section.getByText(/geen koppeling voor huisvoorzieningen/).waitFor();
+    assert.equal(await section.getByRole('button').count(), 1);
+    assert.equal(await section.getByRole('alert').count(), 0);
+    malformed = true;
+    await section.getByRole('button', { name: 'Huisvoorzieningen vernieuwen' }).click();
+    await section.getByText(/beschikbaarheid van huisvoorzieningen is onduidelijk/).waitFor();
+    unconfigured = false; malformed = false;
+    await section.getByRole('button', { name: 'Huisvoorzieningen vernieuwen' }).click();
     await section.getByRole('button', { name: 'Als voorstel registreren', exact: true }).waitFor();
     assert.equal(writes.length, 0);
     await section.getByRole('button', { name: 'Als voorstel registreren', exact: true }).click();
@@ -120,7 +131,7 @@ const history = { contract: 'EvaOwnerInitiativeHistory/v1', cards: [], latest_re
     assert.equal(await section.getByRole('button', { name: 'Hervatten', exact: true }).count(), 0);
     assert.equal((await section.innerText()).includes(owner), false);
     await section.getByRole('button', { name: 'Pauzeren', exact: true }).click();
-    await section.getByRole('alert').waitFor();
+    await section.getByRole('alert').filter({hasText:'De wijziging is niet bevestigd.'}).waitFor();
     assert.equal(await section.getByRole('article').count(), 0);
     await section.getByRole('button', { name: 'Huisvoorzieningen vernieuwen', exact: true }).click();
     await section.getByRole('button', { name: 'Pauzeren', exact: true }).click();

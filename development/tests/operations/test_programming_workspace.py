@@ -21,12 +21,7 @@ WORKSPACE = "3" * 64
 REQUEST = "4" * 64
 
 
-class Model:
-    def __init__(self, value):
-        self.value = value
-
-    def model_dump(self, **kwargs):
-        return self.value
+from eva.operations.programming_transport import WorkspaceTransport
 
 
 @pytest.fixture
@@ -35,22 +30,28 @@ def boundary(tmp_path, monkeypatch):
         started=threading.Event(), hold=False, fail=False, pages=False,
         sessions_text="No active sessions", sessions_error=False)
 
-    class Client:
+    class Client(WorkspaceTransport):
         def __init__(self, key, workspace):
             self.key, self.workspace = key, workspace
 
-        async def list_tools(self, cursor=None):
-            page = "second" if cursor else "first"
-            tool = Model({"name": "write_file" if not cursor else "start_process",
-                "description": page, "inputSchema": {"type": "object", "properties": {
-                    "path": {"type": "string"}, "content": {"type": "string"}}}})
-            return SimpleNamespace(tools=[tool],
-                nextCursor="next" if state.pages and cursor is None else None)
+        async def snapshot(self):
+            pass
+
+        async def _container_idle(self):
+            return True
+
+        async def request(self, method, params):
+            assert method == "tools/list"
+            cursor = params.get("cursor")
+            tool = {"name": "write_file" if not cursor else "start_process",
+                "description": "second" if cursor else "first", "inputSchema": {"type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+            return {"tools": [tool], "nextCursor": "next" if state.pages and not cursor else None}
 
         async def call_tool(self, name, arguments):
             if name == "list_sessions":
-                return Model({"content": [{"type": "text", "text": state.sessions_text}],
-                              "isError": state.sessions_error})
+                return {"content": [{"type": "text", "text": state.sessions_text}],
+                        "isError": state.sessions_error}
             state.calls.append((self.key, name, arguments))
             (self.workspace / "authored.py").write_text("print('retained')\n")
             state.started.set()
@@ -58,7 +59,7 @@ def boundary(tmp_path, monkeypatch):
                 raise OSError("simulated lost response after external write")
             if state.hold:
                 await asyncio.Event().wait()
-            return Model({"content": [{"type": "text", "text": "done"}], "isError": False})
+            return {"content": [{"type": "text", "text": "done"}], "isError": False}
 
     @asynccontextmanager
     async def mcp(config, key, workspace):
@@ -76,7 +77,7 @@ def boundary(tmp_path, monkeypatch):
     monkeypatch.setattr(pw, "_prepare_workspace", prepare)
     monkeypatch.setattr(pw, "_reconcile_containers", lambda config: None)
     monkeypatch.setattr(pw, "_mcp_session", mcp)
-    monkeypatch.setattr(pw, "_remove_container", state.removed.append)
+    monkeypatch.setattr(pw, "_remove_container", lambda config, key: state.removed.append(key))
     config = pw.ProgrammingWorkspaceConfig(IMAGE, tmp_path / "workspaces")
     managers = []
 
@@ -203,7 +204,7 @@ def test_public_close_and_actor_teardown_do_not_overlap_container_removal(bounda
     active = peak = calls = 0
     start = threading.Barrier(2)
 
-    def remove(key):
+    def remove(config, key):
         nonlocal active, peak, calls
         assert key == SESSION
         with guard:
@@ -230,22 +231,23 @@ def test_public_close_and_actor_teardown_do_not_overlap_container_removal(bounda
     assert peak == 1
     assert calls == 3  # Two public closes plus the existing actor finally.
     assert state.entered == state.exited
-    monkeypatch.setattr(pw, "_remove_container", state.removed.append)
+    monkeypatch.setattr(pw, "_remove_container", lambda config, key: state.removed.append(key))
 
 
-def test_docker_boundary_mounts_only_task_directory_and_immutable_image(tmp_path):
+def test_docker_boundary_only_tmpfs_and_immutable_image(tmp_path):
     config = pw.ProgrammingWorkspaceConfig(IMAGE, tmp_path / "workspaces")
     path = config.workspace_root / WORKSPACE
-    args = pw._docker_arguments(config, SESSION, path)
+    args = pw._docker_arguments(config, SESSION)
     assert args[-1] == IMAGE
     assert args[args.index("--network") + 1] == "none"
     assert args[args.index("--user") + 1] == "10001:10001"
     assert args[args.index("--cap-drop") + 1] == "ALL"
     assert "--read-only" in args and "no-new-privileges" in args
-    assert args.count("--mount") == 1
-    assert args[args.index("--mount") + 1] == f"type=bind,src={path},dst=/workspace"
+    assert "--mount" not in args and str(path) not in args
+    assert args.count("--tmpfs") == 2
+    assert any(value.startswith("/workspace:") and "size=67108864" in value for value in args)
     assert not any("docker.sock" in value or str(config.receipt_root) in value for value in args)
-    assert args[args.index("--name") + 1] == pw._container_name(SESSION)
+    assert args[args.index("--name") + 1] == pw._container_name(config, SESSION)
 
 
 def test_invalid_image_roots_and_symlinks_are_rejected(tmp_path):
@@ -300,23 +302,25 @@ def test_request_identity_and_non_json_arguments_reject_before_start(boundary):
     assert not state.entered
 
 
-def test_container_removal_uses_exact_name_and_rejects_unconfirmed_failure(monkeypatch):
+def test_container_removal_uses_exact_name_and_rejects_unconfirmed_failure(monkeypatch, tmp_path):
+    config = pw.ProgrammingWorkspaceConfig(IMAGE, tmp_path / "workspaces")
     seen = []
     def run(args, **kwargs):
         seen.append((args, kwargs))
         return SimpleNamespace(returncode=1, stderr=b"No such container: already removed")
     monkeypatch.setattr(pw.subprocess, "run", run)
-    pw._remove_container(SESSION)
-    assert seen[0][0] == ["docker", "rm", "--force", pw._container_name(SESSION)]
-    assert "HOME" not in seen[0][1]["env"]
+    pw._remove_container(config, SESSION)
+    assert seen[0][0] == ["docker", "rm", "--force", pw._container_name(config, SESSION)]
+    assert seen[0][1]["env"]["HOME"] == "/nonexistent"
     monkeypatch.setattr(pw.subprocess, "run",
                         lambda *args, **kwargs: SimpleNamespace(returncode=1, stderr=b"daemon unavailable"))
     with pytest.raises(RuntimeError, match="not confirmed"):
-        pw._remove_container(SESSION)
+        pw._remove_container(config, SESSION)
 
 
-def test_auto_removal_race_observes_absence_without_repeating_removal(monkeypatch):
-    name = pw._container_name(SESSION)
+def test_auto_removal_race_observes_absence_without_repeating_removal(monkeypatch, tmp_path):
+    config = pw.ProgrammingWorkspaceConfig(IMAGE, tmp_path / "workspaces")
+    name = pw._container_name(config, SESSION)
     responses = iter([
         SimpleNamespace(returncode=1, stderr=f"removal of container {name} is already in progress".encode()),
         SimpleNamespace(returncode=0, stdout=b"removing\n", stderr=b""),
@@ -328,26 +332,28 @@ def test_auto_removal_race_observes_absence_without_repeating_removal(monkeypatc
         return next(responses)
     monkeypatch.setattr(pw.subprocess, "run", run)
     monkeypatch.setattr(pw.time, "sleep", lambda seconds: None)
-    pw._remove_container(SESSION)
+    pw._remove_container(config, SESSION)
     assert calls == [["docker", "rm", "--force", name],
                      ["docker", "inspect", "--format", "{{.State.Status}}", name],
                      ["docker", "inspect", "--format", "{{.State.Status}}", name]]
 
 
 @pytest.mark.parametrize("error", [b"daemon unavailable", b"no such object: another-container"])
-def test_auto_removal_race_does_not_claim_absence_without_exact_confirmation(monkeypatch, error):
-    name = pw._container_name(SESSION)
+def test_auto_removal_race_does_not_claim_absence_without_exact_confirmation(monkeypatch, error, tmp_path):
+    config = pw.ProgrammingWorkspaceConfig(IMAGE, tmp_path / "workspaces")
+    name = pw._container_name(config, SESSION)
     responses = iter([
         SimpleNamespace(returncode=1, stderr=f"removal of container {name} is already in progress".encode()),
         SimpleNamespace(returncode=1, stdout=b"", stderr=error),
     ])
     monkeypatch.setattr(pw.subprocess, "run", lambda *args, **kwargs: next(responses))
     with pytest.raises(RuntimeError, match="not confirmed"):
-        pw._remove_container(SESSION)
+        pw._remove_container(config, SESSION)
 
 
-def test_auto_removal_race_cannot_report_a_persistent_container_as_closed(monkeypatch):
-    name = pw._container_name(SESSION)
+def test_auto_removal_race_cannot_report_a_persistent_container_as_closed(monkeypatch, tmp_path):
+    config = pw.ProgrammingWorkspaceConfig(IMAGE, tmp_path / "workspaces")
+    name = pw._container_name(config, SESSION)
     times = iter([0, 0, 10, 10])
     responses = iter([
         SimpleNamespace(returncode=1, stderr=f"removal of container {name} is already in progress".encode()),
@@ -357,7 +363,7 @@ def test_auto_removal_race_cannot_report_a_persistent_container_as_closed(monkey
     monkeypatch.setattr(pw.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(pw.subprocess, "run", lambda *args, **kwargs: next(responses))
     with pytest.raises(RuntimeError, match="not confirmed"):
-        pw._remove_container(SESSION)
+        pw._remove_container(config, SESSION)
 
 
 def test_non_string_json_keys_reject_and_argument_snapshot_matches_receipt(boundary, monkeypatch):
@@ -399,46 +405,29 @@ def test_close_during_startup_closes_actor_and_rejects_future_calls(boundary, mo
     assert SESSION in state.removed
 
 
-def test_sdk_stdio_and_session_contexts_share_one_actor_task(tmp_path, monkeypatch):
-    import sys
-    from types import ModuleType
-    captured, scopes = {}, []
-    mcp, client, stdio = ModuleType("mcp"), ModuleType("mcp.client"), ModuleType("mcp.client.stdio")
-    class Parameters:
-        def __init__(self, **kwargs):
-            captured["parameters"] = kwargs
+def test_stdio_and_session_contexts_share_one_actor_task(tmp_path, monkeypatch):
+    from eva.operations import programming_transport as transport
+    scopes = []
     @asynccontextmanager
-    async def transport(parameters, *, errlog):
+    async def docker(*args, stdin):
+        assert args[0] == "run" and args[-1] == IMAGE and stdin == asyncio.subprocess.PIPE
         scopes.append(("stdio_enter", asyncio.current_task()))
         try:
-            yield ("reader", "writer")
+            yield object()
         finally:
             scopes.append(("stdio_exit", asyncio.current_task()))
-    class Session:
-        def __init__(self, reader, writer, *, read_timeout_seconds):
-            captured["channels"] = (reader, writer)
-            captured["timeout"] = read_timeout_seconds
-        async def __aenter__(self):
-            scopes.append(("session_enter", asyncio.current_task()))
-            return self
-        async def initialize(self):
-            captured["initialized"] = True
-        async def __aexit__(self, *args):
-            scopes.append(("session_exit", asyncio.current_task()))
-    mcp.ClientSession, mcp.StdioServerParameters = Session, Parameters
-    stdio.stdio_client = transport
-    for name, module in (("mcp", mcp), ("mcp.client", client), ("mcp.client.stdio", stdio)):
-        monkeypatch.setitem(sys.modules, name, module)
+    async def initialize(self):
+        scopes.append(("initialize", asyncio.current_task()))
+    monkeypatch.setattr(transport, "_docker", docker)
+    monkeypatch.setattr(WorkspaceTransport, "initialize", initialize)
     config = pw.ProgrammingWorkspaceConfig(IMAGE, tmp_path / "workspaces")
     async def exercise():
         async with pw._mcp_session(config, SESSION, config.workspace_root / WORKSPACE):
-            assert captured["initialized"] is True
+            scopes.append(("session", asyncio.current_task()))
     asyncio.run(exercise())
-    assert [scope[0] for scope in scopes] == ["stdio_enter", "session_enter", "session_exit", "stdio_exit"]
+    assert [scope[0] for scope in scopes] == ["stdio_enter", "initialize", "session", "stdio_exit"]
     assert len({id(scope[1]) for scope in scopes}) == 1
-    assert captured["parameters"]["command"] == "docker"
-    assert captured["parameters"]["env"]["HOME"] == "/nonexistent"
-    assert captured["timeout"].total_seconds() == config.tool_timeout_seconds
+    assert transport._ENV == {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}
 
 
 def test_workspace_root_has_one_host_manager_and_releases_after_shutdown(boundary):
@@ -457,30 +446,25 @@ def test_workspace_root_has_one_host_manager_and_releases_after_shutdown(boundar
 
 def test_restart_reconciliation_removes_only_exact_root_image_and_mount(tmp_path, monkeypatch):
     config = pw.ProgrammingWorkspaceConfig(IMAGE, tmp_path / "workspaces")
-    workspace = config.workspace_root / WORKSPACE
-    workspace.mkdir(parents=True)
-    own, unrelated = pw._container_name(SESSION), pw._container_name(NEXT_SESSION)
-    entries = {
-        own: {"Name": "/" + own, "Image": IMAGE, "Mounts": [
-            {"Type": "bind", "Source": str(workspace), "Destination": "/workspace", "RW": True},
-            {"Type": "tmpfs", "Source": "", "Destination": "/tmp", "RW": True}]},
-        unrelated: {"Name": "/" + unrelated, "Image": IMAGE, "Mounts": [
-            {"Type": "bind", "Source": str(tmp_path / "other" / WORKSPACE),
-             "Destination": "/workspace", "RW": True}]},
-    }
+    own = pw._container_name(config, SESSION)
+    other = pw.ProgrammingWorkspaceConfig(IMAGE, tmp_path / "other")
+    unrelated = pw._container_name(other, NEXT_SESSION)
+    entries = {own: {"Name": "/" + own, "Image": IMAGE, "Mounts": [],
+                     "Config": {"Labels": {"eva.programming": config.namespace}},
+                     "HostConfig": {"Tmpfs": {"/tmp": "", "/workspace": ""}}}}
     removed = []
     def output(args, **kwargs):
         if args[1] == "ps":
-            assert args[-1] == "name=eva-programming-"
+            assert args[-1] == f"label=eva.programming={config.namespace}"
             return "\n".join([own, unrelated, "eva-programming-not-an-identity"])
         return json.dumps([entries[args[-1]]])
     monkeypatch.setattr(pw.subprocess, "check_output", output)
-    monkeypatch.setattr(pw, "_remove_container", removed.append)
+    monkeypatch.setattr(pw, "_remove_container", lambda config, key: removed.append(key))
     pw._reconcile_containers(config)
     assert removed == [SESSION]
     removed.clear()
     entries[own]["Image"] = "sha256:" + "b" * 64
-    with pytest.raises(RuntimeError, match="image or mount"):
+    with pytest.raises(RuntimeError, match="image or namespace"):
         pw._reconcile_containers(config)
     assert removed == []
     entries[own]["Image"] = IMAGE
@@ -525,7 +509,7 @@ def test_restart_reconciliation_does_not_ignore_daemon_inspection_failure(tmp_pa
     config = pw.ProgrammingWorkspaceConfig(IMAGE, tmp_path / "workspaces")
     def output(args, **kwargs):
         if args[1] == "ps":
-            return pw._container_name(SESSION)
+            return pw._container_name(config, SESSION)
         raise pw.subprocess.CalledProcessError(1, args, stderr="daemon unavailable")
     monkeypatch.setattr(pw.subprocess, "check_output", output)
     with pytest.raises(RuntimeError, match="not confirmed"):

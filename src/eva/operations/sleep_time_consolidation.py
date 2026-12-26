@@ -17,7 +17,7 @@ idle guard) at **0 LLM token burn**:
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import os
@@ -207,7 +207,12 @@ class SleepTimeConsolidator:
             "total_runs": 0,
             "last_summary": {},
         }
-        fase5b = _read_json(self.fase5b_file) or self._compute_fase5b_snapshot(ts, pruned_today=0, persist=False)
+        fase5b = _read_json(self.fase5b_file)
+        if fase5b is None:
+            fase5b = self._compute_fase5b_snapshot(ts, pruned_today=0, persist=False)
+        else:
+            # Never trust a cached pre-upgrade streak or one from a previous release.
+            self._verify_streak(fase5b, ts)
         return {
             "ok": True,
             "sleep_consolidation": sleep_state,
@@ -454,6 +459,67 @@ class SleepTimeConsolidator:
                     })
         return removed
 
+    def _verify_streak(self, snap: dict[str, Any], now: datetime, *, recording: bool = False) -> None:
+        """Pair consecutive nightly checks with completed UTC days in the existing Core ledger."""
+        snap.update(consecutive_healthy_days=0, ready_for_owner_signoff=False)
+        configured = os.environ.get("EVA_HOUSEHOLD_OBSERVATION_FILE", "").strip()
+        path = Path(configured) if configured else self.runtime_root / "work/household-observation/ledger-v1.json"
+        ledger = _read_json(path) if not path.parent.is_symlink() else None
+        if not ledger or ledger.get("contract") != "EvaHouseholdObservationLedger/v1":
+            return
+        release = ledger.get("current_release_id")
+        buckets = ledger.get("daily_buckets")
+        if (not isinstance(release, str) or not re.fullmatch(r"rel-[a-f0-9]{16}-[a-f0-9]{16}", release)
+                or not isinstance(buckets, dict) or type(ledger.get("unresolved_critical_errors")) is not int
+                or ledger.get("unresolved_critical_errors") != 0):
+            return
+        try:
+            started = datetime.strptime(str(ledger.get("release_started_at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        except ValueError:
+            return
+        # The Core keeps buckets across upgrades. Exclude a partial first day
+        # because its counts may include turns from the preceding release.
+        history = snap.get("daily_log")
+        if not isinstance(history, list) or not history:
+            return
+        night = self._local_dt(now).date()
+        if not recording and isinstance(history[-1], dict) and history[-1].get("date") != night.isoformat():
+            night -= timedelta(days=1)
+        from collections import Counter
+        dates = Counter(row.get("date") for row in history
+                        if isinstance(row, dict) and isinstance(row.get("date"), str))
+        previous = None
+        for row in reversed(history):
+            if (not isinstance(row, dict) or row.get("date") != night.isoformat()
+                    or dates[night.isoformat()] != 1):
+                break
+            if recording and row is history[-1]:
+                row["release_id"] = release
+            if row.get("release_id") != release or row.get("day_healthy") is not True:
+                break
+            try:
+                at = datetime.strptime(str(row.get("updated_at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+            except ValueError:
+                break
+            day = at.replace(hour=0, minute=0, second=0) - timedelta(days=1)
+            if (at > now or self._local_dt(at).date() != night or day < started
+                    or (previous is not None and day != previous - timedelta(days=1))):
+                break
+            bucket = buckets.get(day.date().isoformat())
+            if not isinstance(bucket, dict) or bucket.get("date") != day.date().isoformat():
+                break
+            from eva.application.household_observation import household_day_used
+            from eva.application.household_usage import complete
+            used = household_day_used(day.date().isoformat(), bucket) and complete(bucket, release)
+            if recording and row is history[-1]:
+                row["usage_observed"] = used
+            if not used or row.get("usage_observed") is not True or bucket.get("runtime_errors_detected") != 0:
+                break
+            snap["consecutive_healthy_days"] += 1
+            previous = day
+            night -= timedelta(days=1)
+        snap["ready_for_owner_signoff"] = snap["consecutive_healthy_days"] >= TARGET_ACCEPTANCE_DAYS
+
     def _compute_fase5b_snapshot(
         self, now_utc: datetime, *, pruned_today: int, persist: bool
     ) -> dict[str, Any]:
@@ -473,7 +539,8 @@ class SleepTimeConsolidator:
             and int(t.get("updated_epoch_ms") or 0) >= cutoff_24h_ms
         )
 
-        pc_facts = len(pc_doc.get("facts") or []) if isinstance(pc_doc.get("facts"), list) else 0
+        items = pc_doc.get("entries" if pc_doc.get("contract") == "EvaOwnerPersonCard/v2" else "facts")
+        pc_facts = len(items) if isinstance(items, list) else 0
         wm_jobs = (
             len(hwm_doc.get("environment_and_active_jobs") or [])
             if isinstance(hwm_doc.get("environment_and_active_jobs"), list)
@@ -487,6 +554,7 @@ class SleepTimeConsolidator:
             "date": local_date,
             "updated_at": _iso(now_utc),
             "day_healthy": failed_24h == 0,
+            "usage_observed": None,
             "person_card_facts": pc_facts,
             "working_memory_jobs": wm_jobs,
             "learned_skills": skills_cnt,
@@ -500,28 +568,23 @@ class SleepTimeConsolidator:
         history_map: dict[str, dict[str, Any]] = {}
         for item in existing.get("daily_log") or []:
             if isinstance(item, dict) and isinstance(item.get("date"), str):
-                history_map[item["date"]] = item
+                key = item["date"]
+                history_map[key] = (item if key not in history_map else
+                                    {"date": key, "day_healthy": False, "duplicate": True})
         if persist or local_date not in history_map:
             prev_pruned = int((history_map.get(local_date) or {}).get("consolidation_pruned") or 0)
             day_entry["consolidation_pruned"] = prev_pruned + pruned_today
             history_map[local_date] = day_entry
 
         ordered_days = [history_map[k] for k in sorted(history_map.keys())][-14:]
-        streak = 0
-        for row in reversed(ordered_days):
-            if row.get("day_healthy"):
-                streak += 1
-            else:
-                break
-
         snap = {
             "contract": "EvaFase5BAcceptance/v1",
             "updated_at": _iso(now_utc),
             "target_days": TARGET_ACCEPTANCE_DAYS,
-            "consecutive_healthy_days": streak,
-            "ready_for_owner_signoff": streak >= TARGET_ACCEPTANCE_DAYS,
             "daily_log": ordered_days,
         }
+        self._verify_streak(snap, now_utc, recording=persist)
+        day_entry["day_healthy"] = bool(snap["consecutive_healthy_days"])
         if persist:
             _atomic_write_json_0600(self.fase5b_file, snap)
         return snap

@@ -618,7 +618,7 @@ def test_eva_voice_js_shared_client_id_peer_bridge_and_webrtc_negotiation() -> N
     })().catch((err) => { console.error(err); process.exitCode = 1; });
     """
     script = f"const VOICE_JS = {voice_js!r};\n" + harness
-    subprocess.run([node, "-e", script], check=True, timeout=15)
+    subprocess.run([node, "-"], input=script, encoding="utf-8", check=True, timeout=15)
 
 
 def test_wand_and_3d_stage_both_wire_unified_voice_client_and_bridge() -> None:

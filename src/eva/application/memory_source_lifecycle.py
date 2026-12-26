@@ -8,6 +8,7 @@ from eva.application.memory_audience import MemoryAudience, memory_audience_from
 from eva.contracts.canonical_json import canonical_sha256
 
 CONTRACT = "EvaPrivateMemorySourceCompaction/v1"
+NON_PRIVATE_DAY_PREFIXES = ("initiative-task:", "telegram:-", "household:")
 _SHA = re.compile(r"[0-9a-f]{64}")
 
 
@@ -99,7 +100,7 @@ class CompactedPrivateMemorySource:
                 or self.retention_mode != "dream" or self.audience.kind != "private_person"
                 or self.audience.principal_id != self.principal_id
                 or self.document_id != f"{self.conversation_id}:exchange:{self.source_ref}"
-                or self.conversation_id.startswith(("initiative-task:", "telegram:-", "household:"))
+                or self.conversation_id.startswith(NON_PRIVATE_DAY_PREFIXES)
                 or self.privacy_class not in {"public", "internal", "confidential", "restricted"}
                 or not isinstance(self.content_compaction, MemorySourceCompactionProof)):
             raise ValueError("compacted source is not an ordinary private dream exchange")

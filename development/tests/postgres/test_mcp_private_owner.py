@@ -40,7 +40,7 @@ def test_factory_registry_invocation_replay_and_fresh_private_authority(project,
     settings = McpAutonomySettings(str(path), McpGatewayConfig("https://gateway.invalid", "gateway-secret"),
         McpRegistrationConfig("https://gateway.invalid", "registration-secret"))
     bundle = McpAutonomyProviderFactory.build(settings, engine)
-    registration_port, discovery_port = bundle.external_tools
+    registration_port, scoped = bundle.external_tools
     registration = registration_port._provider
     authority, registry = registration.authority, registration.registry
     def turn(message, principal=alias, **changes):
@@ -85,6 +85,15 @@ def test_factory_registry_invocation_replay_and_fresh_private_authority(project,
         replace(turn("group"), message_id="telegram:-101:group", conversation_id="telegram:-101", audience=MemoryAudience.telegram_group(principal_id=alias, group_chat_id="-101",
             consent_ref=TelegramGroupConsentReference(alias, "-101", "telegram-group-consent:test")))]
     fresh_turn = turn("prepared-before-revocation")
+    from eva.adapters.postgres.scoped_connector_results import ScopedConnectorResults
+    assert isinstance(scoped, ScopedConnectorResults)
+    guest = replace(active_turn, conversation_id="household:guest:wall")
+    with pytest.raises(ConversationConflict):
+        scoped.execute(guest, use)
+    with pytest.raises(ConversationConflict):
+        scoped.pending(guest)
+    invalid.append(guest)
+    discovery_port = scoped._route(fresh_turn)
     prep = asyncio.run(discovery_port._planner.prepare(fresh_turn, use))
     request = discovery_port._request(fresh_turn, use.name, prep)
     for denied in invalid:

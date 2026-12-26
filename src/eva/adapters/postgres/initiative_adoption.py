@@ -172,16 +172,21 @@ class PostgresOwnerConversationInitiativeAdopter:
     def __call__(self, turn, data, *, now):
         authority, canonical = self.validate(turn)
         owner = authority.owner
+        policy, digest = authority.policy()
         data = {**data, "principal_id": canonical,
             "source_principal_id": turn.principal_id,
             "origin": "eva_initiative", "execution_mode": "autonomous_task",
             "adoption_source": "ordinary_conversation", "unprompted": False,
             "authority": "current_host_costless_mandate_required"}
+        data.pop("draft_mandate_sha256", None)
+        if "save_private_draft" in policy.get("digital_work", {}).get("capability_ids", ()):
+            data["draft_mandate_sha256"] = digest
         with owner._engine.begin() as connection:
             owner._authorize(connection, datetime.now(UTC).replace(microsecond=0))
             def revalidate():
                 current, resolved = self.validate(turn)
                 if (resolved != canonical or current.owner._scope != owner._scope
+                        or current.policy()[1] != digest
                         or current.owner._owner != owner._owner):
                     raise ConversationConflict("initiative authority changed during admission")
                 current.owner._authorize(connection, datetime.now(UTC).replace(microsecond=0))

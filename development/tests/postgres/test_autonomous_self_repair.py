@@ -2,6 +2,8 @@
 from dataclasses import replace
 import json
 import pytest
+from sqlalchemy import event as sql_event
+from sqlalchemy.exc import DBAPIError
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.adapters.postgres.self_repair import PostgresSelfRepair
 from eva.application.conversation import ConversationTurn
@@ -37,7 +39,7 @@ def prepare(fixture, *, stop_previous=True):
 def test_one_durable_goal_across_repeated_failures_uses_real_native_claim(native_digital):
     f,repair,turn,journal,observation=prepare(native_digital)
     first=repair.observe(turn,observation)
-    assert first['created'] and first['admitted']
+    assert first is not None and first['created'] and first['admitted']
     assert repair.observe(turn,observation)==dict(first,created=False,admitted=False)
     another=replace(turn,message_id='another-failed-request');journal.admit(another)
     repair.observe(another,observation)
@@ -56,35 +58,99 @@ def test_one_durable_goal_across_repeated_failures_uses_real_native_claim(native
 def test_busy_lane_keeps_repair_queued_and_later_admits_once(native_digital):
     f,repair,turn,_,observation=prepare(native_digital,stop_previous=False)
     result=repair.observe(turn,observation)
-    assert result['created'] and not result['admitted']
+    assert result is not None and result['created'] and not result['admitted']
     assert repair.run_once()=='waiting'
     f.control.stop(f.claim.intent_id,now=NOW)
     assert repair.run_once()=='admitted'
     assert repair.run_once()=='idle'
 
 
-def test_actual_runtime_failure_wrapper_commits_one_truthful_notice(native_digital):
+@pytest.mark.parametrize('stop_previous', [True, False], ids=['admitted', 'queued'])
+def test_actual_runtime_failure_wrapper_commits_one_truthful_notice(native_digital, stop_previous):
     from contextlib import nullcontext
     from types import SimpleNamespace
+    from typing import Any
+    from eva.bootstrap.self_repair import _ScheduledFailureRepair
+    from eva.application.conversation import ConversationStopped
     from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
     from eva.contracts.timestamps import parse_utc_timestamp
-    f,repair,turn,journal,_=prepare(native_digital)
+
+    f, repair, turn, journal, _ = prepare(native_digital, stop_previous=stop_previous)
+
     def fail(*args):
         # Exercise a genuine packaged Eva error frame, without changing runtime
         # code, calling a model, or replaying an external action.
         parse_utc_timestamp('PRIVATE_INVALID_TIMESTAMP')
-    runtime=SimpleNamespace(_self_repair=repair,_journal=lambda _:journal,
-        _respond_admitted=fail,_cold_path=SimpleNamespace(foreground=nullcontext))
-    reply=PostgresHindsightMemoryRuntime.respond(runtime,turn)
-    assert reply.provider=='runtime:self-repair-admitted'
-    assert 'probleempje' in reply.text and 'herstellen' in reply.text
-    assert journal.committed_reply(turn)==reply
-    assert PostgresHindsightMemoryRuntime.respond(runtime,turn)==reply
-    assert len(f.control.page(now=NOW)['cards'])==2  # old stopped + one new repair
-    assert 'PRIVATE_INVALID_TIMESTAMP' not in str(f.control.page(now=NOW))
-    another=replace(turn,message_id='repeat-real-runtime-failure');journal.admit(another)
-    with pytest.raises(ValueError):PostgresHindsightMemoryRuntime.respond(runtime,another)
-    assert journal.committed_reply(another) is None
+
+    runtime: Any = SimpleNamespace(_self_repair=_ScheduledFailureRepair(repair), _journal=lambda _: journal,
+        admit_turn_audience=lambda _: None,
+        _respond_admitted=fail, _cold_path=SimpleNamespace(foreground=nullcontext))
+
+    def saved_reply(current):
+        reply = PostgresHindsightMemoryRuntime.respond(runtime, current)
+        assert reply.message_id == current.message_id
+        assert journal.committed_reply(current) == reply
+        assert PostgresHindsightMemoryRuntime.respond(runtime, current) == reply
+        events = journal._timeline.events(journal._thread_id(current))
+        assert sum(event.event_type == 'REPLY_COMMITTED' for event in events) == 1
+        assert 'PRIVATE_INVALID_TIMESTAMP' not in reply.text
+        return reply
+
+    first = saved_reply(turn)
+    assert first.provider == 'runtime:self-repair-admitted'
+    assert 'herstel' in first.text.casefold()
+    another = replace(turn, message_id='repeat-real-runtime-failure', text='A different private question')
+    journal.admit(another)
+    repeat = saved_reply(another)
+    assert repeat.provider == 'runtime:self-repair-repeat'
+    assert repeat.text.strip() and repeat.text != first.text
+    assert not any(promise in repeat.text.casefold() for promise in ('ik ga ', 'ik zal ', 'ik pak '))
+    assert journal.committed_reply(turn) == first
+
+    with pytest.raises(ValueError):
+        PostgresHindsightMemoryRuntime.respond(runtime, replace(turn, text="Different input with reused ID"))
+
+    def denied(_):
+        raise PermissionError("revoked")
+    runtime.admit_turn_audience = denied
+    with pytest.raises(ValueError):
+        PostgresHindsightMemoryRuntime.respond(runtime, turn)
+    runtime.admit_turn_audience = lambda _: None
+
+    stopped = replace(turn, message_id='stopped-real-runtime-failure')
+    journal.admit(stopped)
+    journal.request_turn_stop(stopped)
+    with pytest.raises(ValueError):
+        PostgresHindsightMemoryRuntime.respond(runtime, stopped)
+    runtime._respond_admitted = lambda current, _: journal.ensure_running(current)
+    with pytest.raises(ConversationStopped):
+        PostgresHindsightMemoryRuntime.respond(runtime, stopped)
+    assert journal.committed_reply(stopped) is None
+
+    if not stop_previous:
+        assert len(f.control.page(now=NOW)['cards']) == 1
+        assert repair.run_once() == 'waiting'
+        f.control.stop(f.claim.intent_id, now=NOW)
+        assert repair.run_once() == 'admitted'
+    assert repair.run_once() == 'idle'
+    # Batch feedback, artifacts and maintenance for the authorized page.
+    def measured_page(limit: int):
+        queries = []
+        def count_batches(conn, cursor, statement, params, context, many):
+            if "SELECT DISTINCT ON" in statement and "operational_events" in statement:
+                queries.append(statement)
+        sql_event.listen(f.control._engine, "before_cursor_execute", count_batches)
+        try:
+            page = f.control.page(now=NOW, limit=limit)
+        finally:
+            sql_event.remove(f.control._engine, "before_cursor_execute", count_batches)
+        return page, len(queries)
+    page, two = measured_page(2)
+    single, one = measured_page(1)
+    assert two == one == 3 and single["truncated"] and not page["truncated"]
+    assert single["cards"] == page["cards"][:1]
+    assert len(page['cards']) == 2  # old stopped + one repair
+    assert 'PRIVATE_INVALID_TIMESTAMP' not in str(page)
 
 
 def test_stop_revocation_and_source_erasure_do_not_create_a_new_repair(native_digital):
@@ -102,7 +168,7 @@ def test_stop_revocation_and_source_erasure_do_not_create_a_new_repair(native_di
 def test_queued_source_stop_or_erasure_blocks_later_admission(native_digital,event):
     f,repair,turn,journal,observation=prepare(native_digital,stop_previous=False)
     result=repair.observe(turn,observation)
-    assert not result['admitted']
+    assert result is not None and not result['admitted']
     if event=='stop':journal.request_turn_stop(turn)
     else:journal.erase_message_content(principal_id=turn.principal_id,message_id=turn.message_id,
         operation_sha256='d'*64,erased_at=NOW)
@@ -121,7 +187,8 @@ def test_already_stopped_source_does_not_create_repair(native_digital):
 def test_adopted_repair_rechecks_permission_and_source_before_native_work(native_digital,event):
     from eva.adapters.postgres.initiative_execution import InitiativeMandateDenied
     f,repair,turn,journal,observation=prepare(native_digital)
-    assert repair.observe(turn,observation)['admitted']
+    observed = repair.observe(turn, observation)
+    assert observed is not None and observed['admitted']
     claim=f.interests.claim_next(tenant_id=turn.tenant_id,installation_id=turn.installation_id,now=NOW)
     if event=='stop':journal.request_turn_stop(turn)
     else:
@@ -133,7 +200,8 @@ def test_adopted_repair_rechecks_permission_and_source_before_native_work(native
 def test_repair_never_inherits_connector_effect_permission(native_digital):
     from eva.adapters.postgres.initiative_execution import InitiativeMandateDenied
     f,repair,turn,_,observation=prepare(native_digital)
-    assert repair.observe(turn,observation)['admitted']
+    observed = repair.observe(turn, observation)
+    assert observed is not None and observed['admitted']
     claim=f.interests.claim_next(tenant_id=turn.tenant_id,installation_id=turn.installation_id,now=NOW)
     guard,_=f.auth.bind(claim)
     assert guard.action_allowed('use_connector_tool') is False
@@ -147,7 +215,9 @@ def test_assessment_binding_requires_original_source_and_permission(native_digit
     from eva.adapters.postgres.self_repair import current_repair_binding
     from eva.adapters.postgres.initiative_execution import InitiativeMandateDenied
     f,repair,turn,journal,observation=prepare(native_digital)
-    incident=repair.observe(turn,observation)['incident_id']
+    observed = repair.observe(turn, observation)
+    assert observed is not None
+    incident = observed['incident_id']
     binding=current_repair_binding(f.auth,incident,now=NOW)
     assert binding['observation']==observation.to_payload()
     assert turn.text not in str(binding)
@@ -164,7 +234,9 @@ def test_completed_development_can_still_stop_pending_repair_without_install_cap
     from tests.postgres.test_native_initiative_digital_work import started,result
     from eva.adapters.postgres.self_repair import current_repair_binding
     f,repair,turn,_,observation=prepare(native_digital)
-    incident=repair.observe(turn,observation)['incident_id']
+    observed = repair.observe(turn, observation)
+    assert observed is not None
+    incident = observed['incident_id']
     claim=f.interests.claim_next(tenant_id=turn.tenant_id,installation_id=turn.installation_id,now=NOW)
     admitted=admit_native_initiative(f.auth,claim,f.service)
     work=f.store.load(admitted.work_id,**f.service._owner)
@@ -191,23 +263,24 @@ def test_mandate_change_while_waiting_for_initiative_lock_rolls_back_intake(nati
                 for value in (parameters.values() if isinstance(parameters,dict) else parameters)):
             f.policy['self_repair']['enabled']=False
             f.path.write_text(json.dumps(f.policy))
-    sa.event.listen(f.control._engine,'after_cursor_execute',change)
+    sql_event.listen(f.control._engine,'after_cursor_execute',change)
     try:
         with pytest.raises((ValueError,InitiativeMandateDenied)):repair.observe(turn,observation)
-    finally:sa.event.remove(f.control._engine,'after_cursor_execute',change)
+    finally:sql_event.remove(f.control._engine,'after_cursor_execute',change)
 
 
 def test_earlier_mandate_does_not_starve_new_authorized_repair(native_digital):
     from eva.contracts.canonical_json import canonical_sha256
     f,repair,turn,journal,observation=prepare(native_digital,stop_previous=False)
     first=repair.observe(turn,observation)
+    assert first is not None
     _,old=f.auth.policy()
     f.policy['self_repair']['authorization_source']+=' revised'
     f.path.write_text(json.dumps(f.policy))
     f.auth.admit_revision(old,canonical_sha256({k:v for k,v in f.policy.items() if k!='enabled'}))
     newer=replace(turn,message_id='new-authorized-fault');journal.admit(newer)
     second=repair.observe(newer,replace(observation,error_type_sha256='f'*64))
-    assert second['created'] and not second['admitted']
+    assert second is not None and second['created'] and not second['admitted']
     assert repair.run_once()=='mandate_changed'
     assert repair.timeline.load(first['incident_id']).phase=='repair_authority_changed'
     f.control.stop(f.claim.intent_id,now=NOW)
@@ -244,11 +317,11 @@ def test_erasure_waits_for_admission_source_lock_and_blocks_next_native_step(nat
             assert blocked and not pending[0].done()
             return original(connection,*args,**kwargs)
         monkeypatch.setattr(module,'adopt_private_initiative',adopted)
-        sa.event.listen(f.control._engine,'before_cursor_execute',before_update)
+        sql_event.listen(f.control._engine,'before_cursor_execute',before_update)
         try:
             assert repair.run_once()=='admitted'
             pending[0].result(timeout=3)
-        finally:sa.event.remove(f.control._engine,'before_cursor_execute',before_update)
+        finally:sql_event.remove(f.control._engine,'before_cursor_execute',before_update)
     claim=f.interests.claim_next(tenant_id=turn.tenant_id,installation_id=turn.installation_id,now=NOW)
     with pytest.raises(InitiativeMandateDenied):admit_native_initiative(f.auth,claim,f.service)
 
@@ -281,20 +354,20 @@ def test_source_lock_has_exact_scope_type_digest_and_no_mutation_privilege(nativ
             {'id':ingress.event_id,'digest':bytes(ingress.payload_sha256)}) is False
     for event,digest,scope in ((None,b'0'*32,True),(ingress.event_id,None,True),
                               (ingress.event_id,b'0',True),(ingress.event_id,b'0'*32,False)):
-        with pytest.raises(sa.exc.DBAPIError) as rejected:
+        with pytest.raises(DBAPIError) as rejected:
             with f.control._engine.begin() as connection:
                 connection.exec_driver_sql('SET LOCAL ROLE eva_runtime')
                 if scope:set_local_scope(connection,tenant_id=str(f.control._scope.tenant_id),
                                          installation_id=str(f.control._scope.installation_id))
                 connection.execute(sa.text('SELECT eva_core.lock_conversation_source(:id,:digest)'),
                     {'id':event,'digest':digest})
-        assert rejected.value.orig.sqlstate=='42501'
-    with pytest.raises(sa.exc.DBAPIError) as rejected:
+        assert getattr(rejected.value.orig, "sqlstate", None)=='42501'
+    with pytest.raises(DBAPIError) as rejected:
         with f.control._engine.begin() as connection:
             connection.exec_driver_sql('SET LOCAL ROLE eva_backup')
             connection.execute(sa.text('SELECT eva_core.lock_conversation_source(:id,:digest)'),
                 {'id':ingress.event_id,'digest':bytes(ingress.payload_sha256)})
-    assert rejected.value.orig.sqlstate=='42501'
+    assert getattr(rejected.value.orig, "sqlstate", None)=='42501'
     with f.control._engine.connect() as connection:
         # PUBLIC is represented by grantee=0, not a login role.
         assert connection.scalar(sa.text("SELECT count(*) FROM pg_proc p, LATERAL aclexplode(p.proacl) a WHERE p.oid='eva_core.lock_conversation_source(uuid,bytea)'::regprocedure AND a.grantee=0"))==0
@@ -323,7 +396,7 @@ def test_superseded_queued_and_investigating_repairs_close_cleanly_without_preem
 
     # 1. Queued repair whose source is upgraded before adoption closes as repair_superseded.
     queued = repair.observe(turn, obs1)
-    assert queued['created'] and not queued['admitted']
+    assert queued is not None and queued['created'] and not queued['admitted']
     v2 = b'def example():\n    return 2\n'
     target_file.write_bytes(v2)
     f.control.stop(f.claim.intent_id, now=NOW)
@@ -336,7 +409,7 @@ def test_superseded_queued_and_investigating_repairs_close_cleanly_without_preem
     journal.admit(turn2)
     obs2 = RepairObservation('2' * 64, (('application/example.py', 'example:1', hashlib.sha256(v2).hexdigest()),))
     adopted = repair.observe(turn2, obs2)
-    assert adopted['admitted']
+    assert adopted is not None and adopted['admitted']
     claim2 = f.interests.claim_next(tenant_id=turn.tenant_id, installation_id=turn.installation_id, now=NOW)
     admitted2 = admit_native_initiative(f.auth, claim2, f.service)
     call2 = started(f, f.store.load(admitted2.work_id, **f.service._owner))
@@ -357,7 +430,7 @@ def test_superseded_queued_and_investigating_repairs_close_cleanly_without_preem
     journal.admit(turn3a)
     obs3a = RepairObservation('3' * 64, (('application/example.py', 'example:1', hashlib.sha256(v3).hexdigest()),))
     nosubmit = repair.observe(turn3a, obs3a)
-    assert nosubmit['admitted']
+    assert nosubmit is not None and nosubmit['admitted']
     claim3a = f.interests.claim_next(tenant_id=turn.tenant_id, installation_id=turn.installation_id, now=NOW)
     admitted3a = admit_native_initiative(f.auth, claim3a, f.service)
     call3a = started(f, f.store.load(admitted3a.work_id, **f.service._owner))
@@ -381,7 +454,7 @@ def test_superseded_queued_and_investigating_repairs_close_cleanly_without_preem
     journal.admit(turn3)
     obs3 = RepairObservation('4' * 64, (('application/example.py', 'example:1', hashlib.sha256(v4).hexdigest()),))
     submitted = repair.observe(turn3, obs3)
-    assert submitted['admitted']
+    assert submitted is not None and submitted['admitted']
     claim3 = f.interests.claim_next(tenant_id=turn.tenant_id, installation_id=turn.installation_id, now=NOW)
     admitted3 = admit_native_initiative(f.auth, claim3, f.service)
     work3 = f.store.load(admitted3.work_id, **f.service._owner)
@@ -415,6 +488,11 @@ def test_superseded_queued_and_investigating_repairs_close_cleanly_without_preem
     handle_host_repair_request({'action': 'record_waiting', 'incident_id': submitted['incident_id'],
         'scope_sha256': scope_sha, 'outcome': 'blocked', 'reason_code': 'oracle_failed',
         'handoff_sha256': '8' * 64}, authority=f.auth, service=f.service, store=f.store)
+    again = replace(turn3, message_id='same-error-after-oracle')
+    journal.admit(again)
+    observed = repair.observe(again, obs3)
+    assert observed is not None and not observed['created']
+    assert repair.timeline.events(submitted['incident_id'])[-1].event_type == 'SELF_REPAIR_EVIDENCE_ADDED'
     cards_waiting = {c['intent_id']: c for c in f.control.page(now=NOW)['cards']}
     assert cards_waiting[claim3.intent_id]['status'] == 'attention'
     assert cards_waiting[oracle['intent_id']]['status'] == 'attention'

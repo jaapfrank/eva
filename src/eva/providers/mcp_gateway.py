@@ -24,6 +24,7 @@ from eva.adapters.connectors.mcp_gateway import (
 from eva.adapters.postgres.external_conversation_tools import (
     PostgresExternalConversationTools,
 )
+from eva.application.guest_conversation import guest_turn
 from eva.application.conversation import (
     ConversationConflict, ConversationToolDescriptor, ConversationTurn,
 )
@@ -88,7 +89,7 @@ class McpGatewayProviderSettings:
     def authorize_turn(self, turn: ConversationTurn) -> None:
         principal = hashlib.sha256(turn.principal_id.encode("utf-8")).hexdigest()
         if (
-            turn.audience.kind != "private_person"
+            guest_turn(turn) or turn.audience.kind != "private_person"
             or turn.audience.principal_id != turn.principal_id
             or principal not in self.principal_sha256_allowlist
         ):
@@ -279,7 +280,7 @@ class McpGatewayProviderFactory:
     """Load only explicitly selected, hash-bound gateway tools."""
 
     provider_id = "mcp_gateway"
-    execution_sources = ("adapters/connectors/mcp_filesystem_contract.py",)
+    execution_sources = ("adapters/connectors/mcp_filesystem_contract.py", "application/guest_conversation.py")
 
     @staticmethod
     def load_settings() -> McpGatewayProviderSettings | None:

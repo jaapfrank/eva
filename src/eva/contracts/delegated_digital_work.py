@@ -71,6 +71,9 @@ class HouseholdWorkSource(BaseModel):
         return self
 
 
+CODEX_SESSION = "continue_codex_session"
+
+
 class DelegatedDigitalWorkGrant(DelegatedWorkGrant):
     contract: Literal["DelegatedDigitalWorkGrant/v4"]
     schema_version: Literal[4]
@@ -92,9 +95,9 @@ class DelegatedDigitalWorkGrant(DelegatedWorkGrant):
             raise ValueError("digital work uses host tools, not ambient child access")
         # These are host connector meta-actions; discovered tools remain subject
         # to the existing connector mandate and current dispatch authorization.
-        allowed = {"research_current_options", "get_delegated_work", "connect_service", "discover_connector_tools", "manage_connected_services", "use_connector_tool",
+        allowed = {CODEX_SESSION, "research_current_options", "get_delegated_work", "connect_service", "discover_connector_tools", "manage_connected_services", "use_connector_tool",
                    "list_reusable_procedures", "resolve_reusable_procedure",
-                   "designate_reusable_procedure", "save_workspace_document", "save_work_progress",
+                   "designate_reusable_procedure", "save_workspace_document", "save_work_progress", "save_private_draft",
                    "register_own_contribution",
                    "list_telegram_contacts", "send_telegram_message",
                    "list_programming_tools", "use_programming_tool", "write_programming_file", "start_programming_process", "run_tool_program",
@@ -122,6 +125,14 @@ class DelegatedDigitalWorkSpec(DelegatedWorkSpec):
 
     @model_validator(mode="after")
     def _initial_execution_identity(self):
+        if CODEX_SESSION in self.grant.capability_ids and (
+                type(self) is not DelegatedDigitalWorkSpec or self.grant.capability_ids != [CODEX_SESSION]
+                or self.generation != 1):
+            raise ValueError("Codex handoff requires a dedicated first private attempt")
+        if "save_private_draft" in self.grant.capability_ids and (
+                not isinstance(self, DelegatedInitiativeDigitalWorkSpec)
+                or set(self.grant.capability_ids) - {"save_private_draft", "save_work_progress"}):
+            raise ValueError("private draft requires a dedicated native work grant")
         if self.generation == 1 and self.execution_id != self.work_id:
             raise ValueError("first digital attempt must own its execution identity")
         return self
@@ -171,7 +182,7 @@ INITIATIVE_LOCAL_CAPABILITIES = frozenset({
     # This meta-action does not admit a remote connector request: those still
     # require their exact zero-cost tool/configuration/argument profile.
     "use_connector_tool",
-    "save_work_progress", "list_programming_tools", "use_programming_tool",
+    "save_private_draft", "save_work_progress", "list_programming_tools", "use_programming_tool",
     "write_programming_file", "start_programming_process", "run_tool_program",
     "manage_own_runtime_repair", "manage_own_component_update", "read_own_component_source", "draft_own_component_improvement",
     "evaluate_own_component_improvement", "compare_own_component_improvements",

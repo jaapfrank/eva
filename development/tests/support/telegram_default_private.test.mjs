@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   archivedTelegramDialogueRoute, eva2IncomingTelegramPrompt, eva2TelegramPrompt,
-} from '../../deploy/telegram-bridge/src/telegramdialogue.js';
-import { askEva2Canary } from '../../deploy/telegram-bridge/src/integrations/eva2canary.js';
+} from '../../../deploy/telegram-bridge/src/telegramdialogue.js';
+import { askEva2Canary } from '../../../deploy/telegram-bridge/src/integrations/eva2canary.js';
 
 test('default route applies only to selected private text, with explicit commands retained', () => {
   const options = { chatId: 7, fromId: 7, defaultPrivateIds: '7,8' };

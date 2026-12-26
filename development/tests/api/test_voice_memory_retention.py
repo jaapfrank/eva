@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, cast
 
 from fastapi.testclient import TestClient
@@ -33,10 +34,17 @@ def test_new_browsers_send_only_activity_for_legacy_voice_sync() -> None:
 
     for html, name in ((IMMERSIVE_STAGE_HTML, "noteSpokenTurnActivity"),
                        (WALL_DASHBOARD_HTML, "noteWallSpokenTurnActivity")):
-        activity = html.split(f"function {name}()", 1)[1].split(".catch(() => {});", 1)[0]
-        assert "/internal/v1/appliance/living/memory-sync" in activity
-        assert "body: '{}'" in activity
-        assert "user_text" not in activity and "client_id" not in activity
+        assert 'src="/internal/v1/appliance/static/eva-voice.js"' in html
+        wrapper = html.split(f"function {name}()", 1)[1].split("}", 1)[0]
+        assert "window.evaNoteSpokenTurn(" in wrapper
+        assert "user_text" not in wrapper and "client_id" not in wrapper and "fetch(" not in wrapper
+
+    shared = Path(__file__).resolve().parents[3] / "src/eva/adapters/api/dashboard_static/eva-voice.js"
+    activity = shared.read_text(encoding="utf-8").split("window.evaNoteSpokenTurn = function", 1)[1].split("\n  };", 1)[0]
+    assert activity.count("fetch(") == 1
+    assert "/internal/v1/appliance/living/memory-sync" in activity
+    assert "body: '{}'" in activity
+    assert "user_text" not in activity and "client_id" not in activity
 
 
 def test_sleep_uses_activity_not_legacy_transcripts(tmp_path) -> None:

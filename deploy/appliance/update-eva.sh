@@ -388,6 +388,23 @@ case "$EVA_REPO_DIR" in
     planned_before="$BEFORE_SHA"
     check_source
     [ "$BEFORE_SHA" = "$planned_before" ] || update_abort "de lokale versie veranderde tijdens de voorcontrole."
+    # A pinned installation checks the exact base ref before loading its
+    # modules. A fast-forward alone would disable them even for a docs edit.
+    for unit in eva2-local-core.service eva2-local-worker.service eva2-appliance-wizard.service; do
+        settings="$(systemctl show --property=Environment --value "$unit")" ||
+          update_abort "de actieve versie van $unit kon niet worden gecontroleerd."
+        main_pid="$(systemctl show --property=MainPID --value "$unit")" ||
+          update_abort "de actieve service $unit kon niet worden gecontroleerd."
+        if [[ "$settings" == *EVA_CHARACTER_VOICE_OVERLAY=* ]] ||
+           { [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] && grep -zq '^EVA_CHARACTER_VOICE_OVERLAY=' "/proc/$main_pid/environ"; } ||
+           { [ -f /var/lib/eva2-local/runtime.env ] && grep -q '^EVA_CHARACTER_VOICE_OVERLAY=' /var/lib/eva2-local/runtime.env; }; then
+          if [ "$BEFORE_SHA" = "$AFTER_SHA" ]; then
+            echo "De basisversie is actueel. De lokale uitbreidingen blijven actief."
+            exit 0
+          fi
+          update_abort "de lokale uitbreidingen horen bij de huidige versie. Werk de basis en uitbreidingen samen bij."
+        fi
+    done
     eva_git merge --ff-only --no-overwrite-ignore --quiet "$AFTER_SHA" ||
       update_abort "de nieuwe versie kon niet zonder overschrijven worden samengevoegd."
     if [ "$(id -u)" -eq 0 ] && [ "$EVA_USER" != "root" ]; then
@@ -838,7 +855,12 @@ if env_p.is_file():
             kv[k.strip()] = v.strip()
     if kv:
         mdl = kv.get("EVA_CONVERSATION_MODEL", "gpt-6.2-astra")
-        if mdl == "gpt-6.2-astra":
+        if mdl == "gpt-6.3-astra":
+            kv["EVA_CONVERSATION_CONTACT_MODEL"] = mdl
+            kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
+            if kv.get("EVA_CONVERSATION_REASONING_EFFORT") not in ("high", "xhigh", "max"):
+                kv["EVA_CONVERSATION_REASONING_EFFORT"] = "high"
+        elif mdl == "gpt-6.2-astra":
             kv["EVA_CONVERSATION_CONTACT_MODEL"] = "gpt-6.2-sol"
             kv["EVA_CONVERSATION_CONTACT_REASONING_EFFORT"] = "low"
             if kv.get("EVA_CONVERSATION_REASONING_EFFORT") not in ("medium", "high"):

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import threading
 import traceback
@@ -15,7 +16,18 @@ from typing import Any
 PORT = 18089
 TOKEN = "fixture-compose-model-access"
 ACCOUNT = "fixture-compose-account"
-ANSWER = "Dit antwoord komt uit de geïsoleerde modelproef."
+QUESTION = "Kun je de geïsoleerde modelproef bevestigen?"
+FOLLOWUP = "Welke proefcode gaf je mij zojuist?"
+
+
+def fixture_answer(model_input: object, instructions: str) -> str:
+    """The replacement container can only learn the code from the conversation."""
+    if FOLLOWUP in json.dumps(model_input, ensure_ascii=False):
+        codes = set(re.findall(r"Mijn proefcode is ([a-f0-9]{16})", instructions))
+        if QUESTION in instructions and len(codes) == 1:
+            return f"De vorige code was {codes.pop()}."
+        return "De vorige uitwisseling ontbreekt."
+    return f"Mijn proefcode is {secrets.token_hex(8)}."
 
 
 class ProviderFixture(BaseHTTPRequestHandler):
@@ -70,6 +82,7 @@ class ProviderFixture(BaseHTTPRequestHandler):
         if request.get("stream") is not True:
             self.send_error(400)
             return
+        answer = fixture_answer(request["input"], request.get("instructions", ""))
         response = {
             "id": "resp_compose_fixture", "object": "response", "created_at": 1764800000,
             "status": "in_progress", "model": request["model"], "output": [],
@@ -83,10 +96,10 @@ class ProviderFixture(BaseHTTPRequestHandler):
             {"type": "response.created", "response": dict(response)},
             {"type": "response.output_item.added", "output_index": 0, "item": dict(message)},
             {"type": "response.output_text.delta", "item_id": message["id"], "output_index": 0,
-             "content_index": 0, "delta": ANSWER, "logprobs": []},
+             "content_index": 0, "delta": answer, "logprobs": []},
         ]
         message.update(status="completed", content=[
-            {"type": "output_text", "text": ANSWER, "annotations": [], "logprobs": []},
+            {"type": "output_text", "text": answer, "annotations": [], "logprobs": []},
         ])
         response.update(status="completed", output=[message], usage={
             "input_tokens": 17, "output_tokens": 7, "total_tokens": 24,

@@ -81,3 +81,26 @@ def test_prepared_input_keeps_exact_sources_status_origin_stop_and_no_mutation(k
         [r.call.arguments, r.output, r.model_output] for r in receipts])).digest()
     # No earlier person's literal anchors can carry into another request.
     assert PydanticConversationModel._receipt_model_views((receipts[-1],)) == (receipts[-1].output,)
+
+
+def test_ordinary_history_is_rendered_once_with_changed_and_failed_results(monkeypatch):
+    model = PydanticConversationModel
+    receipts = tuple(ConversationActionReceipt(
+        ConversationActionCall(str(i), "existing_tool", {}),
+        {"status": status, "result": {"state": state, "details": "x" * 800}})
+        for i, (status, state) in enumerate((
+            ("verified", "off"), ("verified", "off"), ("verified", "on"), ("failed", "unknown"))))
+    render = model._receipt_model_view
+    seen = []
+
+    def record(output):
+        seen.append(output)
+        return render(output)
+
+    monkeypatch.setattr(model, "_receipt_model_view", staticmethod(record))
+    selected, overview = model._receipt_context_selection(receipts, archive_discovery_reads=True)
+    assert selected == receipts and not overview
+    body = phase_input(model, selected)
+    assert seen == [r.output for r in receipts]
+    views = tuple(json.loads(p["output"]) for p in body["input"] if p["type"] == "function_call_output")
+    assert list(expand_receipt_history(receipts, views)) == seen

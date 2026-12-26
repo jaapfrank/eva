@@ -8,7 +8,13 @@ export EVA_COMPOSE_HTTP_PORT=18765
 export EVA_COMPOSE_HINDSIGHT_URL=http://127.0.0.1:8888
 base=http://127.0.0.1:${EVA_COMPOSE_HTTP_PORT}
 work="$(mktemp -d)"
-trap 'docker compose down --volumes --remove-orphans; rm -rf -- "$work"' EXIT
+recovery_network=""
+cleanup() {
+  docker compose down --volumes --remove-orphans
+  if [[ -n "$recovery_network" ]]; then docker network rm "$recovery_network"; fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
 report_failure() {
   docker compose ps --all || true
   # Only these synthetic CI containers, with even their local secrets filtered.
@@ -18,7 +24,16 @@ report_failure() {
 trap report_failure ERR
 
 docker compose config --quiet
-docker compose up -d --build
+# Exercise a private checkout without changing permissions outside the CI job.
+# The resulting image must run as the unprivileged user with read-only code.
+(
+  source_file=src/eva/adapters/postgres/telegram_ingress.py
+  original_mode=$(stat -c '%a' "$source_file")
+  trap 'chmod "$original_mode" "$source_file"' EXIT
+  chmod 0600 "$source_file"
+  docker compose build core
+)
+docker compose up -d --no-build
 deadline=$((SECONDS + 180))
 until curl --fail --silent --max-time 2 "$base/pair" -o /dev/null &&
   docker compose exec -T core python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:44710/healthz",timeout=2).read()' 2>/dev/null; do
@@ -30,6 +45,11 @@ check_restricted_database() {
   docker compose exec -T core python - <<'PYROLE'
 from pathlib import Path
 import psycopg
+import os
+assert os.geteuid() == 10001
+for directory in ("src", "deploy"):
+    for path in (Path("/opt/eva") / directory).rglob("*"):
+        assert os.access(path, os.R_OK) and not os.access(path, os.W_OK), path
 root = Path("/var/lib/eva")
 assert not Path("/run/eva-schema-admin").exists()
 assert not Path("/run/eva-postgres").exists()
@@ -199,7 +219,7 @@ except HTTPError as error:
     detail = re.sub(r"(?:postgresql|http)[^\s\"]+", "<address-redacted>", detail)
     detail = re.sub(r"[A-Za-z0-9_=-]{24,}", "<id-redacted>", detail)
     raise AssertionError(f"Isolated provider turn returned HTTP {error.code}: {detail[:450]}") from None
-assert response["text"] == "Dit antwoord komt uit de geïsoleerde modelproef."
+assert re.fullmatch(r"Mijn proefcode is [a-f0-9]{16}\.", response["text"])
 scope = external_timeline_scope(instance["tenant_id"], instance["installation_id"], "fixture scope missing")
 with psycopg.connect((secret / "database-dsn").read_text().strip()) as connection:
     connection.execute("SET LOCAL ROLE eva_runtime")
@@ -215,16 +235,56 @@ assert rows == [("INGRESS_COMMITTED", question), ("REPLY_COMMITTED", response["t
 print("Configured synthetic provider replied through Core; ingress and reply recorded in PostgreSQL.")
 PYPROVIDER
 docker compose exec -T wizard python -c 'from pathlib import Path; assert not Path("/run/eva/model-lease").exists()'
+# The fixture is isolated from the wizard. Snapshot the real journal before
+# switching back to the ordinary network. Never echo IDs, text or cookies.
+paired_journal() {
+  docker compose exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d eva2 -v exclude="${1:-}" <<'SQL'
+WITH turns AS (
+  SELECT sequence, event_type, payload->'data'->>'message_id' AS message, to_jsonb(e) AS entry
+  FROM eva_core.operational_events e WHERE event_type IN ('INGRESS_COMMITTED','REPLY_COMMITTED')
+    AND (:'exclude' = '' OR payload->'data'->>'message_id' IS DISTINCT FROM :'exclude')
+), binding AS (
+  SELECT to_jsonb(b) AS entry FROM eva_core.principal_bindings b
+)
+SELECT encode(sha256(convert_to(jsonb_build_array(
+  (SELECT jsonb_agg(entry ORDER BY sequence) FROM turns), (SELECT entry FROM binding)
+)::text, 'UTF8')), 'hex')
+WHERE (SELECT count(*) FROM binding) = 1
+  AND (SELECT count(DISTINCT message) FROM turns) = 1 AND (SELECT count(message) FROM turns) = 2
+  AND (SELECT array_agg(event_type::text ORDER BY sequence) FROM turns)
+    = ARRAY['INGRESS_COMMITTED','REPLY_COMMITTED'];
+SQL
+}
+original_journal="$(paired_journal)"
+[[ "$original_journal" =~ ^[0-9a-f]{64}$ ]]
 docker compose up -d --no-deps --force-recreate core
+
+check_paired_conversation() {
+  local deadline=$((SECONDS + 60))
+  until [[ "$(curl --silent --max-time 5 --cookie "$work/cookies" -o /dev/null \
+    --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 200 ]]; do
+    (( SECONDS < deadline )) || return 1
+    sleep 2
+  done
+  [[ "$(paired_journal "$@")" == "$original_journal" ]]
+}
+check_recovery_page() {
+  [[ "$(curl --silent --show-error --max-time 5 --output /dev/null \
+    --write-out '%{http_code}' "$base/herstel")" == 302 ]]
+  [[ "$(curl --silent --show-error --max-time 5 --cookie "$work/cookies" \
+    --output "$work/recovery" --write-out '%{http_code}' "$base/herstel")" == 200 ]]
+  grep -q 'Lokaal herstel' "$work/recovery"
+}
+check_offline_conversation() {
+  [[ "$(curl --silent --show-error --max-time 10 --cookie "$work/cookies" --header 'Accept: text/html' \
+    --output "$work/offline" --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 503 ]]
+  grep -q 'Eva is tijdelijk niet bereikbaar' "$work/offline"
+}
+check_paired_conversation
+check_recovery_page
 
 # Stop only PostgreSQL while the same Core container/process remains live.
 # A browser should see the local recovery document, not a broken cockpit.
-deadline=$((SECONDS + 60))
-until curl --fail --silent --max-time 5 --cookie "$work/cookies" \
-  "$base/internal/v1/dashboard/conversation" -o /dev/null; do
-  (( SECONDS < deadline )) || exit 1
-  sleep 2
-done
 core_id="$(docker compose ps -q core)"
 core_start="$(docker inspect --format '{{.State.StartedAt}}' "$core_id")"
 docker compose stop postgres
@@ -236,28 +296,94 @@ grep -q 'Eva is tijdelijk niet bereikbaar' "$work/database-offline-html"
   --output "$work/database-offline-json" --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 503 ]]
 grep -q 'Core conversation storage unavailable' "$work/database-offline-json"
 curl --fail --silent --show-error --max-time 5 "$base/pair" -o /dev/null
-curl --fail --silent --show-error --max-time 5 --cookie "$work/cookies" "$base/herstel" -o /dev/null
+check_recovery_page
 docker compose start postgres
-deadline=$((SECONDS + 60))
-until curl --fail --silent --max-time 5 --cookie "$work/cookies" \
-  "$base/internal/v1/dashboard/conversation" -o /dev/null; do
-  (( SECONDS < deadline )) || exit 1
-  sleep 2
-done
+check_paired_conversation
 [[ "$(docker compose ps -q core)" == "$core_id" ]]
 [[ "$(docker inspect --format '{{.State.StartedAt}}' "$core_id")" == "$core_start" ]]
 echo "PostgreSQL-only outage: live Core showed recovery, restored the existing paired session without a Core restart."
 
+# Stop only Core. Keep the paired browser, wizard and database alive.
+postgres_id="$(docker compose ps -q postgres)"
+postgres_start="$(docker inspect --format '{{.State.StartedAt}}' "$postgres_id")"
+docker compose stop core
+check_recovery_page
+check_offline_conversation
+[[ "$(paired_journal)" == "$original_journal" ]]
+docker compose start core
+check_paired_conversation
+[[ "$(docker compose ps -q postgres)" == "$postgres_id" ]]
+[[ "$(docker inspect --format '{{.State.StartedAt}}' "$postgres_id")" == "$postgres_start" ]]
+echo "Core-only outage: recovered the paired session, binding and exact two journal events."
+
+# Start a fresh test provider without a conversation or memory bank. Only
+# Core can supply the prior exchange. The browser sends no code or history.
+provider_compose up -d --no-deps --force-recreate core
+deadline=$((SECONDS + 60))
+until docker compose exec -T core python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:44710/readyz",timeout=3).read()' 2>/dev/null; do
+  (( SECONDS < deadline )) || exit 1
+  sleep 2
+done
+# Keep the fixture off the ordinary application network and the wizard off
+# the database network. The temporary bridge has no external route.
+recovery_network="$(docker network create --internal "$COMPOSE_PROJECT_NAME-recovery")"
+docker network connect --alias core "$recovery_network" "$(docker compose ps -q core)"
+docker network connect "$recovery_network" "$(docker compose ps -q wizard)"
+check_paired_conversation
+followup_url="$base/internal/v1/dashboard/conversation/respond"
+followup_body='{"text":"Welke proefcode gaf je mij zojuist?"}'
+[[ "$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' \
+  --header "Origin: $base" --header 'Content-Type: application/json' --data "$followup_body" "$followup_url")" == 401 ]]
+[[ "$(paired_journal)" == "$original_journal" ]]
+curl --silent --show-error --fail --max-time 35 --cookie "$work/cookies" --header "Origin: $base" \
+  --header 'Content-Type: application/json' --data "$followup_body" "$followup_url" --output "$work/followup"
+docker compose exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d eva2 > "$work/turns" <<'SQL'
+SELECT jsonb_agg(jsonb_build_array(event_type, payload->'data'->>'message_id', payload->'data'->>'text',
+  payload->'data'->>'principal_id', payload->'data'->>'conversation_id') ORDER BY sequence)
+FROM eva_core.operational_events WHERE event_type IN ('INGRESS_COMMITTED','REPLY_COMMITTED');
+SQL
+python3 - "$work" <<'PYRECOVERY'
+import json
+from pathlib import Path
+import re
+import sys
+
+work = Path(sys.argv[1])
+response = json.loads((work / "followup").read_bytes())
+turns = json.loads((work / "turns").read_bytes())
+assert len(turns) == 4
+second = response["message_id"]
+prior = [row for row in turns if row[1] != second]
+current = [row for row in turns if row[1] == second]
+assert len(prior) == len(current) == 2
+first = prior[0][1]
+assert all(prior[0][3:]) and all(row[3:] == prior[0][3:] for row in turns)
+assert first and second and first != second
+proof = re.fullmatch(r"Mijn proefcode is ([a-f0-9]{16})\.", prior[1][2])
+assert proof and response["text"] == f"De vorige code was {proof[1]}."
+assert [row[:3] for row in prior + current] == [
+    ["INGRESS_COMMITTED", first, "Kun je de geïsoleerde modelproef bevestigen?"],
+    ["REPLY_COMMITTED", first, prior[1][2]],
+    ["INGRESS_COMMITTED", second, "Welke proefcode gaf je mij zojuist?"],
+    ["REPLY_COMMITTED", second, response["text"]],
+]
+(work / "second-id").write_text(second)
+PYRECOVERY
+second_id="$(cat "$work/second-id")"
+[[ "$(paired_journal "$second_id")" == "$original_journal" ]]
+echo "After both outages only the paired browser recovered the prior code, with exactly two exchanges."
+
+# Restore the stock topology for the combined outage and update rehearsal.
+docker network disconnect "$recovery_network" "$(docker compose ps -q wizard)"
+docker network disconnect "$recovery_network" "$(docker compose ps -q core)"
+docker network rm "$recovery_network"
+recovery_network=""
+docker compose up -d --no-deps --force-recreate core
+check_paired_conversation "$second_id"
 docker compose stop core postgres
 curl --fail --silent --show-error --max-time 5 "$base/pair" -o /dev/null
-[[ "$(curl --silent --show-error --max-time 5 --output /dev/null \
-  --write-out '%{http_code}' "$base/herstel")" == 302 ]]
-[[ "$(curl --silent --show-error --max-time 5 --cookie "$work/cookies" \
-  --output "$work/recovery" --write-out '%{http_code}' "$base/herstel")" == 200 ]]
-grep -q 'Lokaal herstel' "$work/recovery"
-[[ "$(curl --silent --show-error --max-time 10 --cookie "$work/cookies" --header 'Accept: text/html' \
-  --output "$work/offline" --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 503 ]]
-grep -q 'Eva is tijdelijk niet bereikbaar' "$work/offline"
+check_recovery_page
+check_offline_conversation
 echo "Clean Compose build, database bootstrap, Core liveness, local pairing after restart and offline recovery verified."
 
 # Test the public rehearsal entry point using distinct immutable images.

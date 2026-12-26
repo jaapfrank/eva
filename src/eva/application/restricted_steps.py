@@ -157,6 +157,8 @@ def run_steps(source, *, entry=None, arguments=(), keywords=None, functions=None
                     if all(expr(test, local) for test in gen.ifs):
                         out.append(expr(n.elt, local))
                 return out
+            case ast.Call(func=ast.Name(id="isinstance"), args=[value, types], keywords=[]) if entry:
+                return isinstance(read(value), _instance_types(types))
             case ast.Call():
                 name, args = resolve(n.func, scope)
                 args.extend(map(read, n.args))
@@ -255,6 +257,36 @@ def standard_operations():
     return functions, methods
 
 
+def _instance_types(node):
+    # A type is a literal selector here. Never expose a Python type to the program.
+    allowed = {t.__name__: t for t in (bool, dict, float, int, list, str, tuple)}
+    items = node.elts if isinstance(node, ast.Tuple) else [node]
+    types = []
+    for item in items:
+        if not isinstance(item, ast.Name) or item.id not in allowed:
+            raise ValueError("unsupported type selector")
+        types.append(allowed[item.id])
+    if not types:
+        raise ValueError("empty type selector")
+    return tuple(types)
+
+
+def _calculate():
+    """Pure trials accept data only and cannot request state or service access."""
+    import json
+    import sys
+    request = json.loads(sys.stdin.readline())
+    try:
+        result = run_steps(request["source_code"], entry="run_capability",
+                           arguments=(None, request.get("params") or {}))
+    except (LookupError, ArithmeticError, ValueError, TypeError, AttributeError):
+        print(json.dumps({"rpc": "calculation_error"}), flush=True)
+        return
+    if type(result) is not dict:
+        raise ValueError("JSON-object vereist")
+    print(json.dumps({"rpc": "result", "data": result}, allow_nan=False), flush=True)
+
+
 def runner_source(*, compact=False):
     """Ship the same fixed evaluator to the offline executor, which has no Eva package."""
     from pathlib import Path
@@ -333,6 +365,8 @@ def validate_steps(tree, entry=None):
         match node:
             case ast.Attribute() if node not in targets:
                 raise ValueError("only calls to approved methods are allowed")
+            case ast.Call(func=ast.Name(id="isinstance"), args=[_, types], keywords=[]) if entry:
+                _instance_types(types)
             case ast.Call(func=ast.Name(id=name)):
                 if aliases.get(name, name) not in names and name not in helpers:
                     raise ValueError("unsupported function " + name)
@@ -379,6 +413,9 @@ def _serve(entry):
         resource.setrlimit(resource.RLIMIT_AS, (268435456, 268435456))
         resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
 
+    if entry == "calculation":
+        return _calculate()
+
     def rpc(name, **fields):
         print(json.dumps({"rpc": name, **fields}, allow_nan=False), flush=True)
         reply = json.loads(sys.stdin.readline())
@@ -409,6 +446,6 @@ def _serve(entry):
 
 if __name__ == "__main__":
     import sys
-    if sys.argv[1:] not in (["organ_probe"], ["run_capability"]):
+    if sys.argv[1:] not in (["organ_probe"], ["run_capability"], ["calculation"]):
         raise SystemExit("unknown operation")
     _serve(sys.argv[1])

@@ -20,7 +20,7 @@ from eva.adapters.postgres.household_provisions import PostgresHouseholdProvisio
 from eva.adapters.postgres.memory_outbox import PostgresMemoryOutbox
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.operations.saved_artifact_application import receipt_confirms_application
-from eva.providers.procedure_reference_actions import ProcedureReferenceProviderFactory
+from eva.providers.procedure_reference_actions import ProcedureReferenceActions, ProcedureReferenceProviderFactory
 
 
 def _read(path, maximum):
@@ -102,6 +102,8 @@ class HouseholdProvisionVersions:
             raise ValueError('current private source reference is unavailable')
         route = ProcedureReferenceProviderFactory.build(
             ProcedureReferenceProviderFactory.load_settings(), self.controller.engine).external_tools[0]
+        if not isinstance(route, ProcedureReferenceActions):
+            raise ValueError('private procedure source route is unavailable')
         turn = route.source_loader({'tenant_id': doc.tenant_id, 'installation_id': doc.installation_id,
             'principal_id': doc.principal_id, 'conversation_id': doc.conversation_id,
             'message_id': doc.source_ref,
@@ -299,6 +301,10 @@ class HouseholdProvisionVersions:
                 raise LookupError('provision is not registered')
             pending = state.get('pending_change')
             if pending is None:
+                # A replay can return an old preparation receipt even after rollback.
+                # Only a request for the current revision may start writing files.
+                if state['revision'] != expected_revision:
+                    raise ValueError('provision revision changed; reload before changing source')
                 receipt = store.begin_change(provision_id, version_id, undo=undo,
                     expected_revision=expected_revision, binding_sha256=binding_sha256,
                     request_id=request_id+':prepare', now=now)

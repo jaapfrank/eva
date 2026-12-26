@@ -61,16 +61,17 @@ class DelegatedWorkConversationCommands:
             self._execute("start", turn, task=task)
             return self._reply(turn, "Ik heb één afgeschermde onderzoeker ingepland. "
                               "Je ziet de taak op het werkbord.")
-        if normalized in _STATUS:
-            return self._status(turn)
         if normalized in _LIST:
-            jobs = self._execute("list", turn)["jobs"]
+            jobs = self._service.list_research(turn)
             return self._reply(turn, "\n".join(
                 f"{job['work_id']}: {job['state']} — {job['task_preview']}\n{job['delivery']['description']}" for job in jobs
             ) or "Er staat nog geen onderzoekstaak op je werkbord.")
-        work_id = self._service.latest_work_id(turn)
+        work_id = self._service.research_id(turn)
         if work_id is None:
-            return self._reply(turn, "Er staat nog geen onderzoekstaak op je werkbord.")
+            return self._reply(turn, "Welk onderzoek bedoel je? Bij dit bericht vind ik geen eenduidige taak."
+                               if turn.reply_context else "Er staat nog geen onderzoekstaak op je werkbord.")
+        if normalized in _STATUS:
+            return self._status(turn, work_id)
         if normalized in _RESULT:
             work = self._execute("result", turn, work_id=work_id)["work"]
             if work["result_available"]:
@@ -96,10 +97,7 @@ class DelegatedWorkConversationCommands:
         return self._service.execute(operation, turn,
                                      request_key=self._service.command_key(turn), **values)
 
-    def _status(self, turn: ConversationTurn) -> GroundedReply:
-        work_id = self._service.latest_work_id(turn)
-        if work_id is None:
-            return self._reply(turn, "Er staat nog geen onderzoekstaak op je werkbord.")
+    def _status(self, turn: ConversationTurn, work_id: str) -> GroundedReply:
         work = self._execute("get", turn, work_id=work_id)["work"]
         labels = {
             "admitted": "ingepland",
@@ -115,7 +113,8 @@ class DelegatedWorkConversationCommands:
         state = labels.get(work["state"], work["state"])
         if work["stop_requested"] and work["state"] == "call_started":
             state = "stopopdracht bewaard; het resultaat wordt niet geleverd"
-        return self._reply(turn, f"Je laatste onderzoek is {state}.\n"
+        subject = "Dit onderzoek" if turn.reply_context else "Je laatste onderzoek"
+        return self._reply(turn, f"{subject} is {state}.\n"
                            f"Opdracht: {work['task'][:240]}\n"
                            f"Taaknummer: {work['work_id']} (poging {work['generation']}).\n"
                            + work["delivery"]["description"]

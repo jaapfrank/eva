@@ -83,6 +83,53 @@ def test_terminal_expectation_does_not_become_due_open_work():
     assert result["is_execution_permission"] is False
 
 
+@pytest.mark.parametrize("old_first", [False, True])
+def test_corrected_routine_cancels_only_its_own_due_review_across_recall_paths(old_first):
+    from eva.application.human_understanding import person_context_fact_ids
+
+    old = source("first", "2026-10-18T10:00:00Z", kind="expectation", text="Initial guess")
+    next_day = source("later", "2026-10-19T10:00:00Z", kind="expectation", previous=old, text="Older guess")
+    revised = source("exception", "2026-10-20T10:00:00Z", kind="expectation", previous=next_day,
+                     outcome="refuted", text="Revised plan")
+    unrelated = source("separate", "2026-10-19T11:00:00Z", kind="expectation", text="Other plan")
+    memory = engine([old, next_day, revised, unrelated]).read_contact_context(query())
+    if old_first:
+        memory = replace(memory, confirmed_facts=memory.confirmed_facts[::-1])
+    context = current_person_context(memory)
+    assert {e["text"]: e["review_due"] for e in context["entries"]} == {"Revised plan": False, "Other plan": True}
+    assert context["omitted_by_limit"] == 0 and not context["is_execution_permission"]
+    instructions = object.__new__(PydanticConversationModel)._instructions(IDENTITY, memory, ())
+    assert instructions.count("Revised plan") == 1 and "Initial guess" not in instructions and "Older guess" not in instructions
+    # Even when no entry fits, ordinary recall must not revive obsolete guesses.
+    tiny = current_person_context(memory, maximum_bytes=256)
+    omitted = person_context_fact_ids(memory, tiny)
+    assert {f.source_ref for f in memory.confirmed_facts if f.fact_id in omitted} == {"first", "later"}
+
+
+def test_invalid_revision_with_reused_fact_id_cannot_displace_a_valid_expectation():
+    old = source("before", "2026-10-19T10:00:00Z", kind="expectation")
+    new = source("after", "2026-10-20T10:00:00Z", previous=old, kind="expectation", outcome="refuted")
+    memory = engine([old, new]).read_contact_context(query())
+    revised, original = memory.confirmed_facts
+    invalid = revised.model_copy(deep=True, update={"fact_id": original.fact_id})
+    data = invalid.model_dump()["value"]
+    data["learning_context"]["records"][0]["record"]["interpretation"] = "Broken evidence"
+    invalid = invalid.model_copy(update={"value": data})
+    context = current_person_context(replace(memory, confirmed_facts=(invalid, original)))
+    assert [entry["review_due"] for entry in context["entries"]] == [True]
+
+
+def test_same_references_for_another_person_do_not_cancel_their_expectation():
+    old = source("before", "2026-10-19T10:00:00Z", kind="expectation")
+    new = source("after", "2026-10-20T10:00:00Z", previous=old, kind="expectation", outcome="refuted")
+    memory = engine([old, new]).read_contact_context(query())
+    first = next(f for f in memory.confirmed_facts if f.source_ref == "before")
+    other = first.model_copy(update={"subject": "another", "fact_id": "different-principal"})
+    context = current_person_context(replace(memory, confirmed_facts=(*memory.confirmed_facts, other)))
+    assert [(e["source_refs"][0]["principal_id"], e["review_due"]) for e in context["entries"]] == [
+        ("jaap", False), ("another", True)]
+
+
 def test_context_budget_omits_whole_entries_without_silent_truncation_or_duplicate_heads():
     sources=[source(str(i),f"2026-10-20T10:0{i}:00Z",text="é"*1500) for i in range(8)]
     memory=engine(sources).read_contact_context(query())
@@ -115,7 +162,7 @@ def test_current_projection_excludes_unbound_legacy_facts_and_requires_all_patte
 def test_initiative_gets_one_current_head_with_uncertainty_without_copying_full_history(monkeypatch,tmp_path):
     old=source("before", "2026-10-20T10:00:00Z",text="Obsolete guess")
     new=source("correction", "2026-10-20T10:01:00Z",previous=old,outcome="refuted",text="Revised view")
-    host=engine([new])
+    host=engine([old, new])  # A semantic hit and an exact correction may arrive together.
     memory=host._with_private_sources(query(),replace(host.read_contact_context(query()),
         style_mirror="Obsolete absolute style preference"))
     model=PydanticConversationModel(auth_file=tmp_path/"unused")

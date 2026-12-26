@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: Vier concrete live productie- en kwaliteitsleveringen zijn op 15 november opgelost, onafhankelijk gereviewd (VERDICT: APPROVED), lockstep op eva2-managed-b-slot3 geïnstalleerd (core/worker 4 OCI-lagen, check_delegated_runtime_profiles compatible=true, F2.1 rel-f4d4b55de9093346-4c8e1ed17e1c65e9 intact) en live geverifieerd: (1) HoloStage :44711 local-owner proxy (e7105f3d) laat veilige top-level GET HTML-navigaties door met intacte mutatiebescherming; (2) volledige 3-paden spraakherstel (7cc4b0b6 + f429e31b) voor huishoudspeakers/HA-ingang 10.0.20.46:44714 (vernieuwde HouseholdVoicePolicy/v1, eva2-voice-ingress.service gebonden aan eva2-telegram.service en /rtc/v1), LiveKit-sessies zonder event-loop-starvation of metadata-weigering (sessie-opbouw ~1.1s, _ffi_queue cleanup) en Eva Pocket/PC-dashboard spraaktoelating (allow_owner_voice op telefoon Jaap, fail-closed urlsplit/stream-guards); (3) MCP-gatewayherstel en CPU-gezichtsextractie (87327b69: per-(execute, observe)-isolatie zodat gestopte legacy containers de 6 actieve workspace-tools niet blokkeren, gezonde eva2-mcp-gateway op 172.30.0.2 en local_face_cpu van >30s timeout naar 1.42s HTTP 200); en (4) E4.11 geheugenrestanten-classificatie en verwerkingsoverzicht-waarheid (6337f6bc: memory_chronology_cleanup.py + classify_memory_remnants.py, validate_historical_retain_prefix voorkomt vals-groene up_to_date op onopgeloste memory_needs_help, met behoud van STOP-/wis-/WorkSourceRetention-grenzen; live read-only slot3-controle bevestigt 84/84 valid:up_to_date tijdlijnen, 11/11 voltooide droombatches en 0 ongeldige of corrupte bronnen). Volg nu het volgende echte autonome hersteldoel én de lopende meerdaagse gezinswaarneming (F2.1/F2.2).
+Volgende stap: 26 december · #344 · Het dashboard controleert de eigenaar en privékoppeling opnieuw na het lezen van beide leerrapporten. 31 tests op bron en installatiekandidaat slagen, inclusief intrekking en verandering van privékoppeling tijdens de aanvraag. De beoordeling van werkelijk later gebruik blijft open.
 
 ## Voortgang
 
@@ -14,10 +14,10 @@ Volgende stap: Vier concrete live productie- en kwaliteitsleveringen zijn op 15 
 
 | Uitkomst | Stand | Nog niet bewezen |
 | --- | --- | --- |
-| Persoonlijkheid | Door jou geaccepteerd · M3.3 | M3.3 en HUE1–4 behouden. Samenhangend dagelijks gebruik en finale gezinsacceptatie. |
+| Persoonlijkheid | Gewone gesprekken aangepast · oordeel in dagelijks gebruik open | De eerdere acceptatie gold voor M3.3. Herkenbaarheid, eigen oordeel en toon van deze versie vragen nog praktijkbewijs. |
 | Geheugen | Geheugenbasis geïnstalleerd · E4.11 technische opschoning afgerond | Technische opschoning binnen E4.11 afgerond en live geverifieerd (memory=up_to_date, hindsight=ready). F2.1/F2.2 blijven uitsluitend gezinsacceptatie en meerdaags nut. |
-| Eigen initiatief | Beoordelingsroute vrijgemaakt · gekoppeld aan Bio-Homeostatische Cortex | Afgebroken beoordelingen gesloten via eigenaarroute (unresolved_review=null) en gekoppeld aan actief abonnements-LLM. Dagelijks passend initiatief en meerdaags nut blijven open. |
-| Zelfstandig werk | Werkend en geïnstalleerd · gezinsgebruik open | Bediening en afgebakende onderhoudsfase technisch afgerond. Samenhangend dagelijks gezinsgebruik en jouw acceptatie blijven F2.1/F2.2. |
+| Eigen initiatief | Eenmalig vervolg op een nieuw privégesprek lokaal geïnstalleerd | Het eerste echte vervolg, de timing en het nut over meerdere dagen zijn nog open. |
+| Zelfstandig werk | Een andere bron proberen en voortgang controleren · lokaal geïnstalleerd | Bij nieuwe opdrachten meten hoeveel taken inhoudelijk slagen en hoeveel resultaten de juiste ontvanger bereiken. Gezinsacceptatie blijft open. |
 
 ## Prioriteitsvolgorde (gegenereerd)
 

@@ -12,6 +12,8 @@ const status = { contract: 'EvaModelProviders/v1', scope: 'private_text_conversa
     { kind: 'openai_compatible', label: 'OpenAI-compatible API', installed: true }],
   meaning: 'Alleen jouw gekozen privétekstmodel; bewaren is geen geslaagde verbindingstest.' };
 const mutationLog = [];
+let analyzed = null, privateView = true;
+const stamp = '2026-12-23T12:15:00Z';
 let denied = false, corrupt = false, genericFails = true, reads = 0;
 (async () => {
   let server, origin = process.env.EVA_DASHBOARD_ORIGIN;
@@ -27,6 +29,10 @@ let denied = false, corrupt = false, genericFails = true, reads = 0;
         res.setHeader('content-type', file.endsWith('.js') ? 'text/javascript' : 'text/css'); res.end(fs.readFileSync(file)); return;
       }
       res.setHeader('content-type', 'application/json');
+      if (url.pathname === base + '/cortex/analysis') {
+        if (!privateView) res.writeHead(403);
+        res.end(JSON.stringify({ analyzed_signals: analyzed, analyzed_at: analyzed === null ? null : stamp })); return;
+      }
       if (url.pathname.startsWith(routeBase)) {
         if (denied) { res.writeHead(503); res.end('{}'); return; }
         if (req.method === 'POST') {
@@ -89,22 +95,35 @@ let denied = false, corrupt = false, genericFails = true, reads = 0;
     await panel.getByRole('heading', { name: 'Optionele modelverbindingen', exact: true }).waitFor();
     await panel.getByLabel('Gekozen tekstmodel', { exact: true }).waitFor();
     if (server) {
+      const analysis = page.getByRole('region', { name: 'Signalen uit de gesprekskern' });
+      await analysis.getByText(/nog geen analyse/).waitFor();
+      for (analyzed of [0, 7]) {
+        await analysis.getByRole('button', { name: 'Meting vernieuwen' }).click();
+        await analysis.getByText('Onderzochte signalen uit de gesprekskern · ' + analyzed).waitFor();
+      }
+      privateView = false;
+      await analysis.getByRole('button', { name: 'Meting vernieuwen' }).click();
+      await analysis.getByText('Geen actuele meting beschikbaar.').waitFor();
+      assert.equal(await analysis.getByText(/· 7 ·/).count(), 0);
+      privateView = true;
       assert.equal(mutationLog.length, 0);
       const form = panel.getByRole('form', { name: 'Modelverbinding toevoegen' });
       await form.getByLabel('Naam voor deze verbinding', { exact: true }).fill('Synthetic Claude');
       await form.getByLabel('Model-ID', { exact: true }).fill('synthetic-claude');
       await form.getByLabel('Workspace-ID, indien vereist', { exact: true }).fill('wrkspc_synthetic');
       await form.getByLabel('API-sleutel', { exact: true }).fill(secret);
+      await panel.getByText(/WhatsApp.*gedeelde huisgesprekken.*kosten/).waitFor();
+      await panel.getByText(/Achtergrondopdrachten, onderzoek en eigen initiatief/).waitFor();
       await form.getByRole('button', { name: 'Verbinding privé bewaren', exact: true }).click();
       const claude = panel.getByRole('article', { name: 'Modelverbinding: Synthetic Claude', exact: true });
       await claude.waitFor(); assert.equal(await form.getByLabel('API-sleutel', { exact: true }).inputValue(), '');
-      assert.equal(await claude.getByRole('button', { name: 'Kies voor privétekstgesprekken', exact: true }).isDisabled(), true);
+      assert.equal(await claude.getByRole('button', { name: 'Kies voor gesprekken', exact: true }).isDisabled(), true);
       assert.deepEqual(mutationLog, [{ operation: 'configure', kind: 'anthropic' }]);
       await claude.getByRole('button', { name: 'Controleer met één modelantwoord', exact: true }).click();
       await claude.getByText(/Modelcontrole geslaagd/).waitFor();
-      await claude.getByRole('button', { name: 'Kies voor privétekstgesprekken', exact: true }).click();
+      await claude.getByRole('button', { name: 'Kies voor gesprekken', exact: true }).click();
       await panel.getByLabel('Gekozen tekstmodel', { exact: true }).getByText('Synthetic Claude', { exact: true }).waitFor();
-      await panel.getByRole('button', { name: 'Gebruik bestaande modelroute', exact: true }).click();
+      await panel.getByRole('button', { name: 'Gebruik alleen ChatGPT zonder automatische uitwijk', exact: true }).click();
       await panel.getByLabel('Gekozen tekstmodel', { exact: true }).getByText('Bestaande Eva-modelroute', { exact: true }).waitFor();
       await form.getByLabel('Provider', { exact: true }).selectOption('openai_compatible');
       await form.getByLabel('Naam voor deze verbinding', { exact: true }).fill('Synthetic compatible');
@@ -116,11 +135,11 @@ let denied = false, corrupt = false, genericFails = true, reads = 0;
       await generic.waitFor();
       await generic.getByRole('button', { name: 'Controleer met één modelantwoord', exact: true }).click();
       await generic.getByText(/Modelcontrole niet geslaagd/).waitFor();
-      assert.equal(await generic.getByRole('button', { name: 'Kies voor privétekstgesprekken', exact: true }).isDisabled(), true);
+      assert.equal(await generic.getByRole('button', { name: 'Kies voor gesprekken', exact: true }).isDisabled(), true);
       genericFails = false;
       await generic.getByRole('button', { name: 'Controleer met één modelantwoord', exact: true }).click();
       await generic.getByText(/Modelcontrole geslaagd/).waitFor();
-      await generic.getByRole('button', { name: 'Kies voor privétekstgesprekken', exact: true }).click();
+      await generic.getByRole('button', { name: 'Kies voor gesprekken', exact: true }).click();
       await generic.getByText(/^Gekozen/).waitFor();
       await generic.getByRole('button', { name: 'Verbinding uitschakelen', exact: true }).click();
       await generic.getByText(/^Uitgeschakeld/).waitFor();
@@ -141,6 +160,13 @@ let denied = false, corrupt = false, genericFails = true, reads = 0;
       assert.equal(await page.getByRole('region', { name: 'Optionele modelverbindingen', exact: true }).count(), 0);
       await page.getByRole('navigation', { name: 'Eva beheer' }).getByRole('link', { name: 'Verbindingen', exact: true }).click();
       await claude.waitFor(); assert.equal(await form.getByLabel('API-sleutel', { exact: true }).inputValue(), '');
+      status.connections[0].budget_blocked = true;
+      await panel.getByRole('button', { name: 'Modelstatus vernieuwen', exact: true }).click();
+      await claude.getByText('Geblokkeerd door het maandplafond van €0').waitFor();
+      for (const name of ['Controleer met één modelantwoord', 'Kies voor gesprekken']) {
+        assert.equal(await claude.getByRole('button', { name, exact: true }).isDisabled(), true);
+      }
+      assert.equal(await claude.getByRole('button', { name: 'Verbinding uitschakelen' }).isEnabled(), true);
       corrupt = true;
       await panel.getByRole('button', { name: 'Modelstatus vernieuwen', exact: true }).click();
       await panel.getByRole('alert').waitFor(); assert.equal(await panel.getByRole('article').count(), 0);

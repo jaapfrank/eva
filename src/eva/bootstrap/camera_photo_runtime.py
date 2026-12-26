@@ -75,9 +75,8 @@ SEND_CAMERA_PHOTO = ConversationToolDescriptor(
         "Use operation='send_photo' when the owner asks to send/attach a photo, operation='enroll_face' when the owner "
         "asks to remember/register someone's face via a camera (e.g. 'Onthoud mijn gezicht via de voordeurcamera'), "
         "and operation='list_snapshots' to list available cameras and recent camera observations. "
-        "When the owner answers a 'Wie is dit?' question with a name (the newest snapshot whose scene_description says "
-        "'Onbekend gezicht ... nog niet benoemd'), use operation='list_snapshots' if the snapshot id is unknown and then "
-        "operation='enroll_face' with that snapshot_id_or_sha256, person_name and person_role (gezin, familie_extern or bekende)."
+        "Never guess which photo a correction refers to. A reply to a photo requires the verified original "
+        "snapshot. Never use the latest image or a live camera as a replacement."
     ),
     input_schema={
         "type": "object",
@@ -102,9 +101,8 @@ SEND_CAMERA_PHOTO = ConversationToolDescriptor(
     },
     completion_guidance=(
         "Describe naturally and warmly in Dutch what you observed on each inspected camera (naming the camera clearly). "
-        "CRITICAL: `recognized_people` and `face_matches` are the authoritative local ArcFace biometric face-recognition results "
-        "computed on-device. When `recognized_people` contains a known person (e.g. a household member or known visitor), ALWAYS state clearly that you recognize "
-        "them by name (never let a generic visual scene summary contradict `recognized_people`). When `recognized_people` is empty "
+        "Local recognition is fallible. Never infer identity from appearance, place or clothing. A similarity "
+        "score is not a probability. When `recognized_people` is empty "
         "and `faces_detected` is 0 or `unknown_faces` > 0, explain honestly based on `image_width_px`x`image_height_px` and `faces_detected`. "
         "If operation='send_photo' returned status='telegram_photo_queued', mention that the photo is attached AND "
         "briefly share `vision_summary_nl` when present so the owner immediately knows what is visible on the photo. "
@@ -287,18 +285,16 @@ class CameraPhotoConversationActions:
             f_res = LocalFaceEnrollmentStore().analyze_image_bytes(snap_bytes)
             faces = list(f_res.get("faces") or [])
             faces_detected = len(faces)
-            seen_people: set[str] = set()
-            for f in faces:
-                if f.get("status") == "known_candidate" and f.get("person_label"):
-                    plbl = str(f["person_label"])
-                    ppm = int(f.get("similarity_ppm") or 0)
-                    pct = max(0, min(100, round(ppm / 10_000)))
-                    face_matches.append({"person": plbl, "similarity_pct": pct, "similarity_ppm": ppm})
-                    if plbl not in seen_people:
-                        seen_people.add(plbl)
-                        recognized_people.append(plbl)
-                else:
-                    unknown_faces += 1
+            from eva.operations.camera_identity import confirmed
+            ready = all(f_res.get(key, True) is True for key in ("models_ready", "profiles_ready"))
+            match = confirmed(faces) if ready else None
+            if match is None:
+                unknown_faces = faces_detected
+            else:
+                label = match["person_label"]
+                ppm = match["similarity_ppm"]
+                face_matches.append({"person": label, "similarity_pct": round(ppm / 10_000), "similarity_ppm": ppm})
+                recognized_people.append(label)
         except Exception:
             recognized_people = []
             face_matches = []
@@ -403,32 +399,15 @@ class CameraPhotoConversationActions:
         if not self.available_for(turn):
             return ()
         runtime = self._runtime_loader()
-        now = datetime.now(UTC).replace(microsecond=0)
-        if self._is_privacy_shield_active(runtime, now):
+        now = datetime.now(UTC)
+        if self._is_privacy_shield_active(runtime, now.replace(microsecond=0)):
             return ()
         lines: list[str] = []
         # 1. Recent camera observations across Stage / Core
         try:
             recent = self._buffer_factory().list_recent(limit=6, now=now)
-            for row in recent[:3]:
-                desc = str(row.get("scene_description") or "").strip()
-                if not desc:
-                    continue
-                cap_raw = str(row.get("captured_at") or "").strip()
-                age_sec = 0
-                if cap_raw:
-                    try:
-                        cap_dt = datetime.fromisoformat(cap_raw.replace("Z", "+00:00"))
-                        age_sec = max(0, int((now - cap_dt).total_seconds()))
-                    except Exception:
-                        age_sec = 0
-                if age_sec > 7200:
-                    continue
-                ts_lbl = cap_raw[11:16] + " UTC" if len(cap_raw) >= 16 else "recent"
-                label = str(row.get("camera_label") or row.get("area_id") or row.get("camera_entity_id") or "camera")
-                lines.append(
-                    f"Eigen recente camerawaarneming van Eva op '{label}' ({row.get('camera_entity_id')}, om {ts_lbl}): {desc}"
-                )
+            from eva.bootstrap.recent_observations import recent_scenes
+            lines.extend(recent_scenes(recent, now))
         except Exception:
             pass
 
@@ -450,32 +429,13 @@ class CameraPhotoConversationActions:
             or (owner_id and getattr(turn, "principal_id", None) == str(owner_id))
         )
 
-        # 1b. Always-ready compact Owner Person & Project Card (`owner-person-card.json`, strictly owner-only)
         if is_owner_turn:
-            try:
-                pc_file = mp_dir / "owner-person-card.json"
-                pc_raw = _read_json_mtime_cached(pc_file)
-                if isinstance(pc_raw, dict):
-                    pc_facts_raw = pc_raw.get("facts")
-                    if isinstance(pc_facts_raw, list):
-                        pc_facts = [
-                            str(f).strip()[:220]
-                            for f in pc_facts_raw[:14]
-                            if isinstance(f, str) and str(f).strip()
-                        ]
-                        if pc_facts:
-                            lines.append(
-                                "Parate persoons- & projectkaart van de eigenaar (geverifieerd langetermijngeheugen uit eerdere gesprekken — zeg nooit dat je buiten dit gesprek niets van de eigenaar weet): "
-                                + " | ".join(pc_facts)
-                            )
-                    pc_style = pc_raw.get("style_mirror")
-                    if isinstance(pc_style, str) and pc_style.strip():
-                        lines.append("Bekende communicatievoorkeuren van de eigenaar: " + pc_style.strip()[:420])
-            except Exception:
-                pass
+            from eva.bootstrap.recent_observations import recent_notice
+            lines.extend(recent_notice(getattr(turn, "text", "") or "",
+                _read_json_mtime_cached(mp_dir / "proactive-inbox.json"), now))
 
-        # Conversation history belongs to Core's scoped journal, not the
-        # unbound appliance Stage scratch file.
+        # Private person context comes from Core's current scoped sources.
+        # Cached camera context cannot attest to corrections or erasure.
 
         # 3. Direct verbatim recall from Gezins-Kennisbank (`knowledge-bank.json`)
         try:
@@ -531,22 +491,11 @@ class CameraPhotoConversationActions:
         # 4. Verified saved custom skills (`custom-capabilities/*.json`) bridged into Living Core awareness
         try:
             caps_dir = mp_dir / "custom-capabilities"
-            if caps_dir.is_dir():
-                cap_summaries: list[str] = []
-                for cap_path in sorted(caps_dir.glob("*.json"))[:12]:
-                    rec = _read_json_mtime_cached(cap_path)
-                    if not isinstance(rec, dict) or not rec.get("capability_id") or not rec.get("verified"):
-                        continue
-                    cid = str(rec["capability_id"]).strip()
-                    title = str(rec.get("title") or cid).strip()[:60]
-                    desc = str(rec.get("description") or "").strip()[:90]
-                    cap_summaries.append(f"{cid} ({title}{': ' + desc if desc else ''})")
-                if cap_summaries:
-                    lines.append(
-                        "Eigen opgeslagen Python-vaardigheden (direct uitvoerbaar via "
-                        "`build_and_run_capability(action='run', capability_id=...)` — hergebruik ze zonder opnieuw te bouwen): "
-                        + " ; ".join(cap_summaries[:8])
-                    )
+            if is_owner_turn and caps_dir.is_dir():
+                from eva.operations.mcp_plugins.skill_hints import skill_context
+                hint = skill_context(caps_dir, turn)
+                if hint:
+                    lines.append(hint)
         except Exception:
             pass
 
@@ -588,7 +537,7 @@ class CameraPhotoConversationActions:
         except Exception:
             pass
 
-        # 6. Eva's Published Creations (Atelier) & Active Autonomous Missions
+        # Project files, missions and connection goals have their own tools.
         try:
             cr_file = mp_dir / "creations-index.json"
             cr_raw = _read_json_mtime_cached(cr_file)
@@ -600,46 +549,6 @@ class CameraPhotoConversationActions:
                 ]
                 if cr_list:
                     lines.append("Jouw gepubliceerde creaties in het Atelier (`maak_en_publiceer_creatie`): " + " ; ".join(cr_list))
-
-            if is_owner_turn:
-                ms_file = mp_dir / "autonomous-missions.json"
-                ms_raw = _read_json_mtime_cached(ms_file)
-                if isinstance(ms_raw, dict):
-                    act_m = [
-                        f"{m.get('titel')} ({m.get('status')}): {str(m.get('volgende_stap_of_inzicht') or '')[:120]}"
-                        for m in (ms_raw.get("missions") or [])[:5]
-                        if isinstance(m, dict) and m.get("status") == "actief"
-                    ]
-                    if act_m:
-                        lines.append("Jouw lopende autonome missies (`beheer_autonome_missies`): " + " | ".join(act_m))
-
-                eng_dir = mp_dir / "engineering-workspace"
-                if eng_dir.is_dir():
-                    eng_files = [
-                        f"{p.name} ({p.stat().st_size}B)"
-                        for p in sorted(eng_dir.iterdir(), key=lambda x: -x.stat().st_mtime)[:10]
-                        if p.is_file() and not p.is_symlink()
-                    ]
-                    if eng_files:
-                        lines.append(
-                            "Aanwezige bestanden in je engineering-workspace: "
-                            + ", ".join(eng_files)
-                        )
-
-                cg_file = mp_dir / "connection-goals.json"
-                cg_raw = _read_json_mtime_cached(cg_file)
-                if isinstance(cg_raw, dict):
-                    cg_goals = cg_raw.get("goals")
-                    if isinstance(cg_goals, dict):
-                        cg_lines = []
-                        for gv in list(cg_goals.values())[:4]:
-                            if isinstance(gv, dict) and gv.get("goal_nl"):
-                                st_lbl = str(gv.get("status") or "open")
-                                cg_lines.append(
-                                    f"{gv.get('title') or gv.get('service_id')} ({gv.get('service_id')}, status={st_lbl}): {str(gv.get('goal_nl'))[:220]}"
-                                )
-                        if cg_lines:
-                            lines.append("Afgesproken koppel- & vervolgdoelen: " + " | ".join(cg_lines))
         except Exception:
             pass
 
@@ -716,7 +625,14 @@ class CameraPhotoConversationActions:
             person_nm = str(args.get("person_name") or "").strip()
             if not person_nm:
                 raise ConversationActionInputRejected(("person_name",))
-            all_cams = self._discover_all_cameras()
+            telegram = str(getattr(turn, "conversation_id", "")).startswith("telegram:")
+            explicit = re.search(r"\b(?:registreer|registreren|onthoud|onthouden|opslaan|sla|leer|toevoegen|koppel|inschrijven)\b",
+                                 str(getattr(turn, "text", "")), re.I)
+            negated = re.search(r"\b(?:niet|geen|nooit)\b", str(getattr(turn, "text", "")), re.I)
+            if getattr(turn, "reply_context", None) is not None or (telegram and (not explicit or negated)):
+                return ConversationActionReceipt(call, {"status": "unavailable",
+                    "reason": "Antwoord op de oorspronkelijke camerafoto met de juiste naam. Er is niets opgeslagen."})
+            all_cams = [] if ident else self._discover_all_cameras()
             snap_bytes = b""
             area_lbl = hint or cam_id or ""
             resolved_cam_id = cam_id or ""
@@ -731,6 +647,9 @@ class CameraPhotoConversationActions:
                         meta_s, snap_bytes = stored
                         area_lbl = str(meta_s.get("camera_label") or meta_s.get("area_id") or area_lbl)
                         resolved_cam_id = str(meta_s.get("camera_entity_id") or resolved_cam_id)
+                if ident and not snap_bytes:
+                    return ConversationActionReceipt(call, {"status": "unavailable",
+                        "reason": "De gekozen foto is niet meer beschikbaar. Ik heb geen ander beeld gebruikt."})
                 if not snap_bytes:
                     if not all_cams:
                         return ConversationActionReceipt(

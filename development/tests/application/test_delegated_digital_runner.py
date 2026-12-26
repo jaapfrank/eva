@@ -19,7 +19,7 @@ from eva.adapters.postgres.delegated_work import _validate_usage
 from eva.bootstrap.delegated_digital_profile import DelegatedDigitalProfile
 from eva.bootstrap.delegated_digital_runner import DelegatedDigitalRunner
 from eva.contracts.canonical_json import canonical_sha256
-from test_conversation import _Memory
+from tests.application.test_conversation import _Memory
 
 NOW = datetime(2026, 9, 23, 12, tzinfo=UTC)
 
@@ -552,7 +552,10 @@ def test_exhausted_attempt_is_budget_failure_with_preserved_usage(monkeypatch, l
             raise AssertionError("exhausted checkpoint must not continue")
 
     monkeypatch.setattr(module, "LivingConversation", ControlledConversation)
+    repairs = []
+    runner.failure_observer = lambda *args: repairs.append(type(args[-1]).__name__)
     outcome = asyncio.run(runner.run(spec, call_id="call:budget"))
+    assert repairs == []
     assert outcome.status == "budget_exceeded"
     assert outcome.result is None and outcome.retryable is False
     assert outcome.usage.completed_model_responses == actual.model_attempts
@@ -725,7 +728,10 @@ def test_budget_failure_keeps_only_a_returned_final_reply(overrun_on_final):
                     input_tokens=spec.grant.maximum_input_tokens + 1, output_tokens=10))
             return result
     runner.model = OverrunModel()
+    repairs = []
+    runner.failure_observer = lambda *args: repairs.append(type(args[-1]).__name__)
     outcome = asyncio.run(runner.run(spec, call_id="call:budget-report"))
+    assert repairs == []
     assert outcome.status == "budget_exceeded" and outcome.result is None
     assert outcome.failure_report == ("The comparison was stored and read back."
                                       if overrun_on_final else None)
@@ -741,7 +747,10 @@ def test_local_input_budget_refusal_is_bounded_failure_without_new_model_or_tool
         def generate(self, *args, **kwargs):
             raise _InputBudgetError("conversation request exceeds the runtime input budget")
     runner.model = RefusedModel()
+    repairs = []
+    runner.failure_observer = lambda *args: repairs.append(type(args[-1]).__name__)
     outcome = asyncio.run(runner.run(spec, call_id="call:input-budget"))
+    assert repairs == []
     assert outcome.status == "budget_exceeded" and outcome.result is None
     assert outcome.failure_report.startswith("input_budget_exceeded:")
     assert outcome.error_fingerprint == hashlib.sha256(
@@ -2354,6 +2363,26 @@ def test_repeated_internal_tool_rejection_never_marks_task_succeeded() -> None:
 
 
 
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("vault", [True, False])
+def test_worker_supplies_skill_and_connection_instructions_once(direct, vault):
+    from eva.application.skill_guidance import DEVELOPMENT_GUIDANCE, PUBLIC_CONNECTION_GUIDANCE, skill_instructions
+    from eva.bootstrap.delegated_digital_runner import _TaskModel
+
+    class Capture:
+        def generate(self, *args, self_context=(), **kwargs):
+            return "\n".join(self_context)
+
+    names = ("use_connector_tool", "manage_connected_services", "discover_connector_tools")
+    names += ("build_and_run_capability",) if direct else ()
+    names += ("use_vault_service",) if vault else ()
+    context = skill_instructions((PUBLIC_CONNECTION_GUIDANCE,) if vault else (), names, voice=False)
+    prompt = _TaskModel(Capture(), "Compare two tables.").generate(self_context=context, available_actions=names)
+    assert prompt.count(DEVELOPMENT_GUIDANCE) == prompt.count(PUBLIC_CONNECTION_GUIDANCE) == 1
+    if not vault:
+        assert all(term in prompt for term in ("tool_id", "arguments_json", "discover_connector_tools"))
+
+
 def test_diagnostic_worker_context_distinguishes_evidence_from_speedup() -> None:
     from eva.bootstrap.delegated_digital_runner import _TaskModel
 
@@ -2385,10 +2414,15 @@ def test_prior_model_timing_context_is_scoped_read_only_and_projects_no_content(
     monkeypatch.setattr(PostgresOperationalTimeline, "_scope", scoped)
     stamp = datetime(2026, 12, 4, 14, 35, tzinfo=UTC)
     conn = Mock()
+    usage = {"measurement": "measured", "model_attempts": 2, "tool_calls": 1,
+             "input_tokens": 400, "output_tokens": 20}
+    action = {"completed_at": stamp.isoformat(), "fractions": {"private-request": 120},
+              "completions": [{"at": stamp.isoformat(), "index": 1, "elapsed_ms": 32,
+                               "status": "proof_recorded", "action_sha256": "a" * 64}]}
     conn.execute.return_value.all.return_value = [
-        (stamp, {"first_content_ms": 240, "completed_ms": 580}),
-        (stamp, {"first_content_ms": None, "completed_ms": None}),
-        (stamp, {"first_content_ms": 500, "completed_ms": 100}),
+        (stamp, {"first_content_ms": 240, "completed_ms": 580}, usage, action),
+        (stamp, {"first_content_ms": None, "completed_ms": None}, None, None),
+        (stamp, {"first_content_ms": 500, "completed_ms": 100}, usage, action),
     ]
     engine = SimpleNamespace(begin=lambda: nullcontext(conn),
                              url=SimpleNamespace(get_backend_name=lambda: "postgresql"))
@@ -2398,6 +2432,9 @@ def test_prior_model_timing_context_is_scoped_read_only_and_projects_no_content(
     context = _prior_model_timing_context(engine, source)
     assert len(context) == 1
     assert '"completed_ms":580' in context[0]
+    assert '"model_attempts":2' in context[0] and '"step_ms":32' in context[0]
+    assert '"recorded_steps":1' in context[0] and '"input_tokens":400' in context[0]
+    assert "private-request" not in context[0] and "a" * 64 not in context[0]
     assert '"completed_ms":100' not in context[0]
     assert "niet de totale tijd" in context[0]
     assert all(value not in context[0] for value in ("private-chat", "diagnostic-request", "This is not"))
@@ -2409,6 +2446,13 @@ def test_prior_model_timing_context_is_scoped_read_only_and_projects_no_content(
         "owner", "private-chat", "diagnostic-request", "REPLY_COMMITTED", "model_timing",
         "content_compaction", "content_erasure", 3,
     }
+    # Missing and invalid step evidence must never be reported as zero latency.
+    for bad in (None, {}, {**action, "completed_at": "2027-01-01T10:00:00Z"},
+                {**action, "completions": [{**action["completions"][0], "elapsed_ms": True}]}):
+        conn.execute.return_value.all.return_value = [
+            (stamp, {"first_content_ms": 240, "completed_ms": 580}, {"private": "hidden"}, bad)]
+        projected, = _prior_model_timing_context(engine, source)
+        assert '"step_ms"' not in projected and "model_attempts" not in projected and "hidden" not in projected
     conn.reset_mock()
     denied = SimpleNamespace(audience=SimpleNamespace(kind="household", principal_id=source.principal_id),
                              principal_id=source.principal_id)
@@ -2447,3 +2491,217 @@ def test_worker_keeps_private_content_out_of_the_legacy_status_file(tmp_path, mo
     assert row["steps"] == [] and "outcome" not in row
     for private_text in (spec.task, "discover_connector_tools", "use_connector_tool", "comparison was stored", "read back"):
         assert private_text not in raw
+
+
+def _validate_progress(call):
+    from eva.adapters.postgres.background_work_progress import progress_descriptor
+    from eva.application.schema_validation import validate_schema_value
+    validate_schema_value(call.arguments, progress_descriptor().input_schema, "work_progress")
+
+
+@pytest.mark.parametrize("mode", ["verified", "stuck", "skip_blocker", "duplicate", "unrelated"])
+def test_split_blocker_allows_only_a_fresh_scoped_check(monkeypatch, mode):
+    from eva.contracts.base import JsonValue
+    import eva.bootstrap.delegated_digital_runner as module
+
+    monkeypatch.setattr(Tools, "action_names",
+                        (*Tools.action_names, "read_home_assistant_inventory", "save_work_progress"))
+    _, spec, _, tools, _, runner, _ = fixture()
+    tools.release.set()
+    blocked: dict[str, JsonValue] = {"id": "install", "state": "blocked", "title": "Install", "evidence": "Physical visit needed"}
+    plan = {"work_id": spec.work_id, "revision": 1, "steps": [
+        blocked, {"id": "inspect", "state": "pending", "title": "Check the room list", "evidence": ""}]}
+    monkeypatch.setattr(module, "load_work_progress", lambda *args: plan)
+    original_execute = tools.execute
+    calls = []
+    first = ("use_connector_tool" if mode == "unrelated" else "read_home_assistant_inventory")
+    saved = {0: ConversationActionReceipt(ConversationActionCall("old", first, {"section": "entities"}),
+                                          {"status": "verified"})}
+    monkeypatch.setattr(tools, "pending", lambda turn, *, step_index: saved.get(step_index))
+
+    def execute(turn, call, *, step_index):
+        receipt = original_execute(turn, call, step_index=step_index)
+        if call.name == "save_work_progress":
+            _validate_progress(call)
+            plan.update(revision=2, steps=call.arguments["steps"])
+        return receipt
+
+    tools.execute = execute
+
+    class CheckOtherSource:
+        def generate(self, *args, **kwargs):
+            calls.append(kwargs["available_actions"])
+            check = any("Eén laatste controle" in item for item in kwargs["self_context"])
+            action = None
+            if check:
+                n = len(calls)
+                if n == 2:
+                    assert calls[-1] == ("read_home_assistant_inventory",)
+                    if mode != "stuck":
+                        action = ConversationActionCall("inspect", "read_home_assistant_inventory",
+                            {"section": "entities" if mode == "duplicate" else "areas"})
+                elif n == 3:
+                    assert calls[-1] == ("save_work_progress",)
+                    action = ConversationActionCall("save", "save_work_progress", {"steps": [
+                        {**blocked, "state": "skipped"} if mode == "skip_blocker" else blocked,
+                        {"id": "inspect", "title": "Check the room list", "state": "done",
+                         "evidence": "Room list checked"}], "handoff": "Physical visit still needed"})
+                else:
+                    assert not calls[-1]
+            return ConversationModelResult(None if action else "A physical visit is still needed.",
+                "controlled", action, usage=ConversationModelUsage.measured(
+                    tool_calls=int(action is not None), input_tokens=30, output_tokens=10))
+
+    monkeypatch.setattr(runner, "model", CheckOtherSource())
+    outcome = asyncio.run(runner.run(spec, call_id="call:partial"))
+    assert outcome.status == "incomplete_work" and outcome.result is None, outcome
+    assert plan["steps"][0] == blocked
+    if mode == "verified":
+        assert [item[1] for item in tools.calls] == ["read_home_assistant_inventory", "save_work_progress"]
+        assert plan["steps"][1]["state"] == "done" and len(calls) == 4
+    else:
+        assert plan["revision"] == 1
+        assert len(tools.calls) == int(mode == "skip_blocker")
+        assert len(calls) == {"unrelated": 1, "duplicate": 2, "stuck": 2, "skip_blocker": 3}[mode]
+
+
+def test_saved_blocker_can_be_resolved_inside_existing_attempt(monkeypatch):
+    import eva.bootstrap.delegated_digital_runner as module
+
+    monkeypatch.setattr(Tools, "action_names", (*Tools.action_names, "save_work_progress"))
+    _, spec, _, tools, _, runner, _ = fixture()
+    tools.release.set()
+    plan = {"work_id": spec.work_id, "revision": 0, "steps": []}
+    monkeypatch.setattr(module, "load_work_progress", lambda *args: plan)
+    original_execute = tools.execute
+
+    def execute(turn, call, *, step_index):
+        receipt = original_execute(turn, call, step_index=step_index)
+        if call.name == "save_work_progress":
+            _validate_progress(call)
+            plan.update(revision=step_index+1, steps=call.arguments["steps"])
+        return receipt
+
+    tools.execute = execute
+
+    class Alternative:
+        def generate(self, *args, **kwargs):
+            last = kwargs.get("completed_action")
+            action = None
+            if last is None:
+                action = ConversationActionCall("block", "save_work_progress", {"steps": [
+                    {"state": "blocked", "id": "compare", "title": "Compare documents",
+                     "evidence": "First source offline"}], "handoff": "Check retained copies"})
+            elif any("Je hebt een blokkade genoteerd" in line for line in kwargs["self_context"]):
+                action = ConversationActionCall("compare-copies", "use_connector_tool", {"operation": "compare_copies"})
+            elif last.call.call_id == "compare-copies":
+                action = ConversationActionCall("finish", "save_work_progress", {"steps": [
+                    {"state": "done", "id": "compare", "title": "Compare documents",
+                     "evidence": "Compared both retained copies"}], "handoff": ""})
+            return ConversationModelResult(None if action else "The retained documents agree.",
+                "controlled", action, usage=ConversationModelUsage.measured(
+                    tool_calls=int(action is not None), input_tokens=30, output_tokens=10))
+
+    monkeypatch.setattr(runner, "model", Alternative())
+    outcome = asyncio.run(runner.run(spec, call_id="call:recover"))
+    assert outcome.status == "succeeded", outcome
+    assert [item[1] for item in tools.calls] == ["save_work_progress", "use_connector_tool", "save_work_progress"]
+    assert plan["steps"][0]["state"] == "done"
+
+
+@pytest.mark.parametrize("terminal", ["done", "skipped"])
+def test_progress_note_cannot_clear_a_blocker_with_only_older_evidence(terminal, monkeypatch):
+    from eva.application.conversation import ConversationActionInputRejected
+    from eva.bootstrap.delegated_digital_runner import BackgroundConnectorActions
+
+    source, _, _, tools, _, _, _ = fixture()
+    monkeypatch.setattr(tools, "action_names", (*tools.action_names, "save_work_progress"))
+    actions = BackgroundConnectorActions([tools], tools.action_names, lambda _: None, 6)
+    tools.release.set()
+    def note(state):
+        return ConversationActionCall(state, "save_work_progress", {"steps": [{"id": "check", "state": state}]})
+
+    actions.execute_step(source, ConversationActionCall("old", "use_connector_tool", {}), step_index=0)
+    actions.execute_step(source, note("blocked"), step_index=1)
+    actions.execute_step(source, note("working"), step_index=2)
+    actions.execute_step(source, ConversationActionCall("catalog", "discover_connector_tools", {}), step_index=3)
+    with pytest.raises(ConversationActionInputRejected, match="nieuwe controle"):
+        actions.execute_step(source, note(terminal), step_index=4)
+    assert len(tools.calls) == 4
+    actions.execute_step(source, ConversationActionCall("new", "use_connector_tool", {}), step_index=4)
+    actions.execute_step(source, note(terminal), step_index=5)
+    assert len(tools.calls) == 6
+
+
+def test_worker_budgets_for_proof_and_progress_before_the_final_turn():
+    from eva.bootstrap.delegated_digital_runner import _remaining_budget_context
+    _, spec, *_ = fixture()
+    grant = spec.grant.model_copy(update={"maximum_model_runs":32, "maximum_completed_model_responses":32,
+                                         "maximum_tool_calls":31})
+    def status(*states):
+        call = ConversationActionCall("id", "save_work_progress",
+            {"steps":[{"state":s, "evidence":"PRIVATE"} for s in states]})
+        return ConversationActionReceipt(call, {"status":"verified"})
+    progress = [status("working", "blocked", "done"), status("done","working","blocked","pending")]
+    def current(n):
+        actual = ConversationModelUsage.measured(model_attempts=n, tool_calls=n-1, input_tokens=100, output_tokens=10)
+        value = _remaining_budget_context(grant, actual, calls=n-1, dispatches=n, receipts=progress, observed_at=NOW)
+        assert "PRIVATE" not in value
+        return _budget_snapshot((value,))["completion"], value
+    snapshot, message = current(26)
+    assert snapshot == dict(action_turns_before_reply=5, open_steps=3, blocked_steps=1,
+                            progress_update_needed=True, spare_turns_after_check_and_progress=3)
+    assert "Reserveer één actie" in message
+    assert current(29)[0]["spare_turns_after_check_and_progress"] == 0
+    assert current(31)[0]["action_turns_before_reply"] == 0
+    assert "geen ruimte meer" in current(31)[1]
+    progress.append(status("done","skipped","done","done"))
+    assert not current(30)[0]["progress_update_needed"]
+    assert "Reserveer één actie" not in current(30)[1]
+    grant = grant.model_copy(update={"maximum_completed_model_responses":28})
+    assert current(26)[0]["action_turns_before_reply"] == 1
+
+
+def test_no_repair_task_after_exact_grant_exhaustion_on_unverified_reply():
+    _, spec, _, tools, journal, runner, _ = fixture()
+    repairs = []
+    runner.failure_observer = lambda *args: repairs.append(type(args[-1]).__name__)
+
+    class LastReply(Model):
+        def generate(self, *args, **kwargs):
+            return ConversationModelResult("Ik heb nog geen bevestiging.", "controlled",
+                usage=ConversationModelUsage.measured(input_tokens=spec.grant.maximum_input_tokens,
+                                                      output_tokens=8, tool_calls=0))
+
+    runner.model = LastReply()
+    outcome = asyncio.run(runner.run(spec, call_id="call:last-reply"))
+    assert outcome.status == "budget_exceeded" and outcome.result is None and not outcome.retryable
+    assert outcome.failure_report == "Ik heb nog geen bevestiging."
+    assert outcome.usage.input_tokens == spec.grant.maximum_input_tokens
+    assert len(journal.usages) == 1 and not tools.calls
+    assert repairs == []
+
+
+def test_unconfirmed_external_result_does_not_start_code_repair(monkeypatch):
+    import eva.bootstrap.delegated_digital_runner as module
+
+    _, spec, _, tools, journal, runner, _ = fixture()
+    tools.release.set()
+    repairs = []
+    runner.failure_observer = lambda *args: repairs.append(args)
+    # A verified part does not establish that the combination was successful.
+    monkeypatch.setattr(module, "_has_completed_tool_evidence", lambda receipts: len(receipts) == 1)
+
+    class PartialResult(Model):
+        def generate(self, *args, **kwargs):
+            if any("geen gecontroleerde taakresultaten" in item for item in kwargs["self_context"]):
+                return ConversationModelResult("One document was checked. The comparison is incomplete.",
+                    "controlled", usage=ConversationModelUsage.measured(input_tokens=30, output_tokens=10, tool_calls=0))
+            return super().generate(*args, **kwargs)
+
+    runner.model = PartialResult()
+    outcome = asyncio.run(runner.run(spec, call_id="call:missing-comparison"))
+    assert outcome.status == "incomplete_work" and outcome.result is None and not outcome.retryable
+    assert outcome.failure_report == "One document was checked. The comparison is incomplete."
+    assert len(journal.usages) == 4 and len(tools.calls) == outcome.usage.tool_calls == 2
+    assert repairs == []

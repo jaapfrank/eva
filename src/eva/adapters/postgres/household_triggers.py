@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import wraps
+from threading import RLock
 from typing import Any, Callable, Protocol
 from uuid import UUID, uuid4
 
@@ -11,6 +13,9 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Connection, Engine
 
+from eva.adapters.postgres.heartbeat_claim import (
+    CLAIM_TIMEOUT, can_reclaim, cancel_pending, latest_outcome, reserve, spent_once, transition,
+)
 from eva.adapters.postgres.scope import set_local_scope
 
 VALID_TRIGGER_KINDS = frozenset(
@@ -99,6 +104,8 @@ class HouseholdTriggerStore(Protocol):
 
     def get_trigger(self, trigger_id: str) -> HouseholdTrigger | None: ...
 
+    def advance_fire(self, claim: HouseholdTrigger, expected: str, outcome: str, *, now: datetime) -> bool: ...
+
     def list_triggers(
         self, *, principal_id: str | None = None, status: str | None = None, trigger_kind: str | None = None
     ) -> list[HouseholdTrigger]: ...
@@ -115,11 +122,13 @@ class HouseholdTriggerStore(Protocol):
     ) -> list[HouseholdTrigger]: ...
 
     def record_event_fire(
-        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False
+        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False,
+        expected: HouseholdTrigger | None = None
     ) -> HouseholdTrigger | None: ...
 
     def update_pending_since(
-        self, trigger_id: str, *, pending_since: datetime | None, now: datetime
+        self, trigger_id: str, *, pending_since: datetime | None, now: datetime,
+        expected: HouseholdTrigger, observation: dict[str, Any]
     ) -> HouseholdTrigger | None: ...
 
 
@@ -157,6 +166,27 @@ def _append_seen(match_config: dict[str, Any], fp: str) -> dict[str, Any]:
     return cfg
 
 
+def _time_claim(trig: HouseholdTrigger, now: datetime, compute_next_fire: Callable) -> dict[str, Any] | None:
+    if can_reclaim(trig, now):
+        cfg = reserve(trig.match_config, trig.status == "paused", reclaim=True)
+        # Coalesce elapsed cron slots as on a normal late tick. Never send
+        # two reminders back-to-back while recovering the old reservation.
+        fire_at = trig.fire_at
+        if trig.trigger_kind == "cron" and fire_at and fire_at <= now:
+            fire_at = compute_next_fire(trig, now)
+        return {"match_config": cfg, "last_fired_at": now, "updated_at": now, "fire_at": fire_at}
+    slot_fp = f"time:{(trig.fire_at or now).isoformat()}"
+    if trig.last_event_fingerprint == slot_fp:
+        return None
+    next_fire = compute_next_fire(trig, now) if trig.trigger_kind == "cron" else None
+    return dict(
+        status="paused" if next_fire is None else "active", fire_at=next_fire,
+        match_config=reserve(trig.match_config, next_fire is None),
+        last_event_fingerprint=slot_fp, last_fired_at=now,
+        fire_count=trig.fire_count + 1, updated_at=now,
+    )
+
+
 def _row_to_trigger(row: Any) -> HouseholdTrigger:
     return HouseholdTrigger(
         tenant_id=str(row["tenant_id"]), installation_id=str(row["installation_id"]),
@@ -169,6 +199,16 @@ def _row_to_trigger(row: Any) -> HouseholdTrigger:
         last_event_fingerprint=row["last_event_fingerprint"], last_fired_at=row["last_fired_at"],
         fire_count=int(row["fire_count"] or 0), created_at=row["created_at"], updated_at=row["updated_at"],
     )
+
+
+def _reset_condition(config: dict[str, Any], status: str, now: datetime) -> dict[str, Any]:
+    if status == "active" and config.get("for_seconds"):
+        config = {**config, "_condition_after": now.isoformat()}
+    if status == "paused":
+        config = cancel_pending(config)
+    if config.get("_condition", {}).get("status") in ("waiting", "uncertain"):
+        return {**config, "_condition": {"status": "cancelled", "checked_at": now.isoformat()}}
+    return config
 
 
 class PostgresHouseholdTriggerStore:
@@ -256,6 +296,12 @@ class PostgresHouseholdTriggerStore:
             vals["fire_at"] = fire_at
         with self.engine.begin() as conn:
             self._apply(conn)
+            row = conn.execute(sa.select(_triggers).where(*clauses).with_for_update()).mappings().one_or_none()
+            if row is None:
+                return None
+            if status == "active" and spent_once(_row_to_trigger(row)):
+                return None
+            vals["match_config"] = _reset_condition(row["match_config"], status, vals["updated_at"])
             res = conn.execute(_triggers.update().where(*clauses).values(**vals).returning(_triggers)).mappings().one_or_none()
             return None if res is None else _row_to_trigger(res)
 
@@ -279,45 +325,42 @@ class PostgresHouseholdTriggerStore:
         claimed: list[HouseholdTrigger] = []
         with self.engine.begin() as conn:
             self._apply(conn)
+            last_state = _triggers.c.match_config["_fires"][-1]["state"].astext
             stmt = (
                 sa.select(_triggers)
                 .where(
-                    self._where, _triggers.c.status == "active",
-                    _triggers.c.trigger_kind.in_(("cron", "one_shot")),
-                    _triggers.c.fire_at.is_not(None), _triggers.c.fire_at <= now,
+                    self._where, _triggers.c.trigger_kind.in_(("cron", "one_shot")),
+                    sa.or_(
+                        sa.and_(
+                            _triggers.c.status == "active", _triggers.c.fire_at <= now,
+                            last_state.is_distinct_from("claimed"),
+                        ),
+                        sa.and_(
+                            _triggers.c.status.in_(("active", "paused")),
+                            _triggers.c.last_fired_at <= now - CLAIM_TIMEOUT,
+                            last_state == "claimed",
+                        ),
+                    ),
                 )
                 .order_by(_triggers.c.fire_at.asc()).limit(limit).with_for_update(skip_locked=True)
             )
             for row in conn.execute(stmt).mappings().all():
                 trig = _row_to_trigger(row)
-                slot_fp = f"time:{(trig.fire_at or now).isoformat()}"
-                if trig.last_event_fingerprint == slot_fp:
-                    continue
+                update = _triggers.update().where(self._where, _triggers.c.trigger_id == UUID(trig.trigger_id))
                 try:
-                    next_fire = compute_next_fire(trig, now) if trig.trigger_kind == "cron" else None
+                    values = _time_claim(trig, now, compute_next_fire)
                 except ValueError:
-                    # Isolate poison-pill corrupted cron rows without rolling back valid triggers
-                    conn.execute(
-                        _triggers.update()
-                        .where(self._where, _triggers.c.trigger_id == UUID(trig.trigger_id))
-                        .values(status="paused", updated_at=now)
-                    )
+                    conn.execute(update.values(status="paused", updated_at=now))
                     continue
-                new_status = "completed" if trig.trigger_kind == "one_shot" or next_fire is None else "active"
-                updated = conn.execute(
-                    _triggers.update()
-                    .where(self._where, _triggers.c.trigger_id == UUID(trig.trigger_id))
-                    .values(
-                        status=new_status, fire_at=next_fire, last_event_fingerprint=slot_fp,
-                        last_fired_at=now, fire_count=_triggers.c.fire_count + 1, updated_at=now,
-                    )
-                    .returning(_triggers)
-                ).mappings().one()
+                if values is None:
+                    continue
+                updated = conn.execute(update.values(**values).returning(_triggers)).mappings().one()
                 claimed.append(_row_to_trigger(updated))
         return claimed
 
     def record_event_fire(
-        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False
+        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False,
+        expected: HouseholdTrigger | None = None
     ) -> HouseholdTrigger | None:
         tid = _parse_uuid(trigger_id)
         if tid is None:
@@ -333,14 +376,18 @@ class PostgresHouseholdTriggerStore:
             if row is None:
                 return None
             trig = _row_to_trigger(row)
+            if expected is not None and trig != expected:
+                return None
             if fp in _seen_ring(trig.match_config, trig.last_event_fingerprint):
                 return None
-            new_cfg = _append_seen(trig.match_config, fp)
+            new_cfg = reserve(_append_seen(trig.match_config, fp), complete)
+            if expected is not None:
+                new_cfg["_condition"] = {"status": "confirmed", "checked_at": now.isoformat()}
             updated = conn.execute(
                 _triggers.update()
                 .where(self._where, _triggers.c.trigger_id == tid, _triggers.c.status == "active")
                 .values(
-                    status="completed" if complete else "active", pending_since=None,
+                    status="paused" if complete else "active", pending_since=None,
                     match_config=new_cfg, last_event_fingerprint=fp, last_fired_at=now,
                     fire_count=_triggers.c.fire_count + 1, updated_at=now,
                 )
@@ -349,7 +396,8 @@ class PostgresHouseholdTriggerStore:
             return None if updated is None else _row_to_trigger(updated)
 
     def update_pending_since(
-        self, trigger_id: str, *, pending_since: datetime | None, now: datetime
+        self, trigger_id: str, *, pending_since: datetime | None, now: datetime,
+        expected: HouseholdTrigger, observation: dict[str, Any]
     ) -> HouseholdTrigger | None:
         tid = _parse_uuid(trigger_id)
         if tid is None:
@@ -359,10 +407,33 @@ class PostgresHouseholdTriggerStore:
             row = conn.execute(
                 _triggers.update()
                 .where(self._where, _triggers.c.trigger_id == tid, _triggers.c.status == "active")
-                .values(pending_since=pending_since, updated_at=now)
+                .where(_triggers.c.match_config == expected.match_config,
+                       _triggers.c.pending_since.is_not_distinct_from(expected.pending_since),
+                       _triggers.c.updated_at == expected.updated_at)
+                .values(pending_since=pending_since, updated_at=now,
+                        match_config={**expected.match_config, "_condition": observation})
                 .returning(_triggers)
             ).mappings().one_or_none()
             return None if row is None else _row_to_trigger(row)
+
+    def advance_fire(self, claim: HouseholdTrigger, expected: str, outcome: str, *, now: datetime) -> bool:
+        with self.engine.begin() as conn:
+            self._apply(conn)
+            where = sa.and_(self._where, _triggers.c.trigger_id == UUID(claim.trigger_id))
+            row = conn.execute(sa.select(_triggers).where(where).with_for_update()).mappings().one_or_none()
+            values = transition(_row_to_trigger(row), claim, expected, outcome, now) if row else None
+            if values is None:
+                return False
+            conn.execute(_triggers.update().where(where).values(**values))
+            return True
+
+
+def _locked(method: Callable) -> Callable:
+    @wraps(method)
+    def locked(self: InMemoryHouseholdTriggerStore, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 class InMemoryHouseholdTriggerStore:
@@ -373,8 +444,10 @@ class InMemoryHouseholdTriggerStore:
             tenant_id="00000000-0000-0000-0000-000000000001",
             installation_id="00000000-0000-0000-0000-000000000002",
         )
+        self._lock = RLock()
         self._rows: dict[str, HouseholdTrigger] = {}
 
+    @_locked
     def add_trigger(
         self, *, principal_id: str, name: str, trigger_kind: str, execution_mode: str = "deterministic",
         timezone_name: str = "Europe/Amsterdam", cron_expr: str | None = None, fire_at: datetime | None = None,
@@ -396,9 +469,11 @@ class InMemoryHouseholdTriggerStore:
         self._rows[tid] = item
         return item
 
+    @_locked
     def get_trigger(self, trigger_id: str) -> HouseholdTrigger | None:
         return self._rows.get(trigger_id)
 
+    @_locked
     def list_triggers(
         self, *, principal_id: str | None = None, status: str | None = None, trigger_kind: str | None = None
     ) -> list[HouseholdTrigger]:
@@ -411,6 +486,7 @@ class InMemoryHouseholdTriggerStore:
             items = [i for i in items if i.trigger_kind == trigger_kind]
         return sorted(items, key=lambda i: i.created_at)
 
+    @_locked
     def set_status(
         self, trigger_id: str, status: str, *, principal_id: str | None = None, now: datetime | None = None,
         fire_at: datetime | None = None, update_fire_at: bool = False,
@@ -419,14 +495,19 @@ class InMemoryHouseholdTriggerStore:
         item = self._rows.get(trigger_id)
         if item is None or (principal_id is not None and item.principal_id != str(principal_id)):
             return None
+        if status == "active" and spent_once(item):
+            return None
+        at = now or datetime.now(timezone.utc)
         updated = replace(
             item, status=status, pending_since=None,
+            match_config=_reset_condition(item.match_config, status, at),
             fire_at=fire_at if update_fire_at else item.fire_at,
-            updated_at=now or datetime.now(timezone.utc),
+            updated_at=at,
         )
         self._rows[trigger_id] = updated
         return updated
 
+    @_locked
     def remove_trigger(self, trigger_id: str, *, principal_id: str | None = None) -> bool:
         item = self._rows.get(trigger_id)
         if item is None or (principal_id is not None and item.principal_id != str(principal_id)):
@@ -434,56 +515,76 @@ class InMemoryHouseholdTriggerStore:
         del self._rows[trigger_id]
         return True
 
+    @_locked
     def claim_due_time_triggers(
         self, now: datetime, compute_next_fire: Callable[[HouseholdTrigger, datetime], datetime | None], *, limit: int = 32
     ) -> list[HouseholdTrigger]:
         due = sorted(
-            [i for i in self._rows.values() if i.status == "active" and i.trigger_kind in ("cron", "one_shot") and i.fire_at is not None and i.fire_at <= now],
+            [i for i in self._rows.values() if i.trigger_kind in ("cron", "one_shot") and (
+                (i.status == "active" and i.fire_at is not None and i.fire_at <= now
+                 and latest_outcome(i, now) != "claimed") or can_reclaim(i, now)
+            )],
             key=lambda i: i.fire_at or now,
         )
         claimed: list[HouseholdTrigger] = []
         for trig in due[:limit]:
-            slot_fp = f"time:{(trig.fire_at or now).isoformat()}"
-            if trig.last_event_fingerprint == slot_fp:
-                continue
             try:
-                next_fire = compute_next_fire(trig, now) if trig.trigger_kind == "cron" else None
+                values = _time_claim(trig, now, compute_next_fire)
             except ValueError:
                 self._rows[trig.trigger_id] = replace(trig, status="paused", updated_at=now)
                 continue
-            new_status = "completed" if trig.trigger_kind == "one_shot" or next_fire is None else "active"
-            updated = replace(
-                trig, status=new_status, fire_at=next_fire, last_event_fingerprint=slot_fp,
-                last_fired_at=now, fire_count=trig.fire_count + 1, updated_at=now,
-            )
+            if values is None:
+                continue
+            updated = replace(trig, **values)
             self._rows[trig.trigger_id] = updated
             claimed.append(updated)
         return claimed
 
+    @_locked
     def record_event_fire(
-        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False
+        self, trigger_id: str, *, fingerprint: str, now: datetime, complete: bool = False,
+        expected: HouseholdTrigger | None = None
     ) -> HouseholdTrigger | None:
         item = self._rows.get(trigger_id)
         fp = fingerprint.strip()[:128]
         if item is None or item.status != "active" or fp in _seen_ring(item.match_config, item.last_event_fingerprint):
             return None
+        if expected is not None and item != expected:
+            return None
+        new_cfg = reserve(_append_seen(item.match_config, fp), complete)
+        if expected is not None:
+            new_cfg["_condition"] = {"status": "confirmed", "checked_at": now.isoformat()}
         updated = replace(
-            item, status="completed" if complete else "active", pending_since=None,
-            match_config=_append_seen(item.match_config, fp), last_event_fingerprint=fp,
+            item, status="paused" if complete else "active", pending_since=None,
+            match_config=new_cfg, last_event_fingerprint=fp,
             last_fired_at=now, fire_count=item.fire_count + 1, updated_at=now,
         )
         self._rows[trigger_id] = updated
         return updated
 
+    @_locked
     def update_pending_since(
-        self, trigger_id: str, *, pending_since: datetime | None, now: datetime
+        self, trigger_id: str, *, pending_since: datetime | None, now: datetime,
+        expected: HouseholdTrigger, observation: dict[str, Any]
     ) -> HouseholdTrigger | None:
         item = self._rows.get(trigger_id)
         if item is None or item.status != "active":
             return None
-        updated = replace(item, pending_since=pending_since, updated_at=now)
+        if item != expected:
+            return None
+        updated = replace(item, pending_since=pending_since, updated_at=now,
+                          match_config={**item.match_config, "_condition": observation})
         self._rows[trigger_id] = updated
         return updated
+
+    @_locked
+    def advance_fire(self, claim: HouseholdTrigger, expected: str, outcome: str, *, now: datetime) -> bool:
+        row = self._rows.get(claim.trigger_id)
+        values = transition(row, claim, expected, outcome, now) if row else None
+        if values is None or row is None:
+            return False
+        self._rows[claim.trigger_id] = replace(row, **values)
+        return True
 
 
 __all__ = [

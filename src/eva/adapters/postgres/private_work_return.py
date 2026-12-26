@@ -47,6 +47,48 @@ class PrivateWorkReturnStore:
             raise ValueError("return journal integrity differs")
         return row['payload']['data']
 
+    def _route(self, turn):
+        return {"owner": str(self.service.owner_principal_id),
+                "binding": str(self.service.principal_binding_id),
+                "conversation": turn.conversation_id, "episode": private_episode(turn)}
+
+    @staticmethod
+    def _identity(route, work_id, generation, result):
+        return canonical_sha256({"route": route, "work_id": work_id, "generation": generation,
+                                 "result": canonical_sha256(result.to_payload())})
+
+    def website_transfer(self, turn, work):
+        """Read an existing website handoff. This must never poll, claim or acknowledge."""
+        from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, TimelineNotFound
+        route = self._route(turn)
+        spec, result = work.spec, delivery_outcome(work)
+        if (not self.service.available_for(turn) or turn.conversation_id != "dashboard:" + route["binding"]
+                or spec.audience != "private"
+                or spec.owner_principal_id != route["owner"] or spec.principal_binding_id != route["binding"]
+                or spec.episode_id != route["episode"] or work.retention_until <= self.service.now()
+                or result is None):
+            return "unknown"
+        identity = self._identity(route, spec.work_id, spec.generation, result)
+        thread = "private-work-return:" + canonical_sha256(route) + ":" + spec.work_id
+        timeline = PostgresOperationalTimeline(self.work._engine, self.work.scope)
+        try:
+            state, events = timeline.load_with_events(thread)
+        except TimelineNotFound:
+            return "unconfirmed"
+        if (state.operation_id != identity or events[0].event_type != "PRIVATE_WORK_RETURN_CLAIMED"
+                or events[0].payload.get("data") != {"route": route, "work_id": spec.work_id, "operation_id": identity}
+                or any(event.operation_id != identity for event in events)):
+            return "unknown"
+        if state.phase == "claimed":
+            return "unconfirmed"
+        if (state.phase != "acknowledged" or state.status != "completed"
+                or events[-1].event_type != "PRIVATE_WORK_RETURN_ACKNOWLEDGED"
+                or events[-1].payload.get("data") != {"operation_id": identity, "disposition": "offered_not_proven_heard"}
+                or any(event.event_type != "PRIVATE_WORK_RETURN_TRANSFER_RETRIED"
+                       or event.payload.get("data") != {"operation_id": identity} for event in events[1:-1])):
+            return "unknown"
+        return "acknowledged"
+
     def execute(self, turn, operation, *, work_id=None, operation_id=None):
         self.service.validate_authority(turn)
         if not self.service.available_for(turn):
@@ -62,10 +104,7 @@ class PrivateWorkReturnStore:
             raise ValueError("speech results cannot be replayed")
         if not voice and operation in {'open', 'ensure_open', 'close'}:
             raise ValueError("dashboard has no speech session")
-        route = {'owner': str(self.service.owner_principal_id),
-                 'binding': str(self.service.principal_binding_id),
-                 'conversation': turn.conversation_id,
-                 'episode': private_episode(turn)}
+        route = self._route(turn)
         route_hash = canonical_sha256(route)
         session_thread = 'private-return-session:' + route_hash
         now = self.service.now()
@@ -121,12 +160,17 @@ class PrivateWorkReturnStore:
             if operation == 'poll':
                 # Query the origin episode directly; the owner's twenty-card UI is
                 # not the queue and cannot starve an older, followed completion.
-                claimed = sa.exists(sa.select(checkpoints.c.thread_id).where(
+                transfer = sa.select(checkpoints.c.thread_id).where(
                     checkpoints.c.tenant_id == runs.c.tenant_id,
                     checkpoints.c.installation_id == runs.c.installation_id,
-                    checkpoints.c.thread_id == delivery_prefix + runs.c.work_id,
-                    # Text can retry an unacknowledged transfer without replaying work.
-                    sa.true() if voice else checkpoints.c.phase != 'claimed'))
+                    checkpoints.c.thread_id == delivery_prefix + runs.c.work_id)
+                claimed = sa.exists(transfer.where(
+                    # A second poll waits for the route lock, then sees the first
+                    # poll's claim. Only expired text transfers may be reclaimed.
+                    sa.true() if voice else sa.or_(
+                        checkpoints.c.phase != 'claimed',
+                        checkpoints.c.deadline.is_(None),
+                        checkpoints.c.deadline > now)))
                 cutoff = failure_notice_cutoff(connection, self.work, now)
                 query = sa.select(runs).where(
                     runs.c.tenant_id == self.work.scope.tenant_id,
@@ -137,6 +181,9 @@ class PrivateWorkReturnStore:
                     deliverable_states(runs, cutoff),
                     runs.c.stop_requested_at.is_(None),
                     runs.c.retention_until > now, ~claimed)
+                if turn.conversation_id.startswith("dashboard:"):
+                    from eva.adapters.postgres.scheduled_join import bundled_input
+                    query = query.where(sa.or_(sa.exists(transfer), ~bundled_input(runs, now)))
                 if voice:
                     query = query.where(runs.c.created_at >= datetime.fromisoformat(opened['opened_at']))
                 row = connection.execute(query.order_by(runs.c.created_at, runs.c.work_id)
@@ -168,8 +215,7 @@ class PrivateWorkReturnStore:
                         or delivery_outcome(work) is None):
                     raise ValueError("private result unavailable")
                 result, returned_id, generation = delivery_outcome(work), work.spec.work_id, work.spec.generation
-            identity = canonical_sha256({'route': route, 'work_id': returned_id,
-                'generation': generation, 'result': canonical_sha256(result.to_payload())})
+            identity = self._identity(route, returned_id, generation, result)
             thread = delivery_prefix + returned_id
             state = self._state(connection, thread)
             if operation == 'poll':

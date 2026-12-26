@@ -380,7 +380,18 @@ def test_status_does_not_infer_live_worker_activity_from_persisted_call(lease_ex
     ("delivery_ambiguous", "onzeker; ik stuur niet automatisch opnieuw"),
     ("unbound", "Geen automatische Telegram-terugmelding gekoppeld"),
 ])
-def test_shared_owner_view_and_telegram_show_delivery_separately_from_result(state,phrase):
+def test_shared_owner_view_and_telegram_show_delivery_separately_from_result(state,phrase,monkeypatch):
+    from eva.adapters.postgres import scheduled_work
+
+    class EmptyPlanning:
+        """The unit store has one finished job and no scheduled jobs."""
+        def __init__(self, service):
+            assert service.store is store
+
+        def list(self):
+            return {"schedules": [], "truncated": False}
+
+    monkeypatch.setattr(scheduled_work, "ScheduledOwnerWork", EmptyPlanning)
     from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
     store = FakeStore()
     result = SimpleNamespace(output="Het opgeslagen resultaat met bron.",output_sha256="hash",

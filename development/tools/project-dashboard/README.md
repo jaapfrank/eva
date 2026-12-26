@@ -120,6 +120,106 @@ privacy clearing and390px layout. It takes `EVA_CONVERSATION_FIXTURE` with the
 exported current conversation HTML. Installed mode uses `EVA_DASHBOARD_ORIGIN`
 and only reads existing own work; it never starts, stops or resumes household work.
 
+## Personal projects in the owner work view
+
+The **Mijn projecten** section uses the same local selection as a private
+project question. The owner profile in `EVA_FAMILY_LIFE_FILE` already contains
+the person and current binding. Merge these example fields into that local
+profile, preserving the other settings. Keep the actual profile outside Git.
+
+```json
+{
+  "project": {
+    "project_id": "garden", "name": "Moestuin",
+    "path": "/srv/example/garden", "branch": "main"
+  },
+  "projects": [
+    {"project_id": "maps", "name": "Kaarten", "path": "/srv/example/maps", "branch": "dev"},
+    {"project_id": "prints", "name": "Prenten", "kind": "outputs", "path": "/srv/example/prints/outputs"}
+  ]
+}
+```
+
+Choose up to six additional sources with unique, stable lowercase identifiers.
+Use a checkout with a real local `.git` directory and the exact local branch.
+Git reads use local history only. A result directory reports the count and
+latest modification of visible, nonempty regular files. It excludes symlinks,
+subdirectories and file contents. A directory with more than 128 entries
+reports an unknown state. Changes to a source do not authorize actions or
+establish completion. A search by project name searches retained text and
+can include unrelated matches.
+
+The host owner proxy signs `POST /internal/v1/dashboard/work/projects` with
+an empty JSON object. The view refreshes project data once per minute while
+open and clears private data when hidden. The endpoint accepts no path, ref
+or person from a browser. The bound owner and guest mode are checked again
+after the read. The project cards are private to the local owner dashboard.
+
+## Concurrent background work
+
+The service accepts `EVA_DELEGATED_WORK_CONCURRENCY` from 1 through 8.
+A missing setting retains the single-worker default. Choose a value that the
+provider and database can support. Waiting tasks stay in PostgreSQL. One idle
+worker checks for work, then hands off the queue check as soon as it has a claim.
+Every execution has its own identity, budget, cancellation watcher and result.
+A successful admission means queued. It does not establish a successful action.
+
+Independent requests can overlap. A private dashboard or Telegram message
+can also contain two to six separate research tasks. Eva can choose to split
+a clear numbered list such as the following.
+
+```text
+1. Onderzoek de levensduur van kurk.
+2. Vergelijk de isolatiewaarden van wol en glaswol.
+```
+
+The model must select the whole group. The service records one admission per
+item and validates it before admitting the next one. This route excludes shared
+writes and dependent steps. Select an individual job in **Mijn opdrachten**
+to stop or resume just that item.
+
+For a service on the owner computer, set worker variables
+`EVA_DELEGATED_WORK_HEALTH_HOST=127.0.0.1` and
+`EVA_DELEGATED_WORK_HEALTH_PORT` to an available local port. Point the core's
+`EVA_DELEGATED_WORK_HEALTH_URL` at that port with path `/health`.
+The response's `active_lanes` counts running worker loops, including idle ones.
+Use the separate work overview to see the number of open tasks.
+
+## Existing Codex sessions
+
+Eva can look up existing local Codex sessions on the Windows host of a WSL
+installation. Set `EVA_CODEX_LOCAL_SESSIONS=1` on both core and worker when
+the signed-in local Codex app-server is available to the runtime. No project
+mapping, saved thread list, or family profile edit is needed. A project activity
+card is an independent, read-only view of its Git source.
+
+In the owner's private dashboard or Telegram conversation, ask e.g.
+“Welke gesprekken heb ik in Codex?” Eva can use `find_codex_sessions`
+to read the current account's thread index, including new projects. This
+does not resume sessions or retrieve their messages. The model sees at most
+20 relevant labels, folder names, titles and short references. No path,
+thread ID or transcript is needed for selection. A lookup is scoped to the
+turn. An incomplete index, duplicate matches or several choices in one
+folder cannot authorize an automatic pick.
+
+For an explicit instruction like “Ga in Codex verder met Tuinplan en Atlas”,
+`continue_codex_sessions` is available only after lookup. The owner's
+original text and the selected targets must agree. When a project has
+several chats, specify the conversation title or a short reference in a new
+instruction. A reference is checked against the current account each time.
+Only a direct, unquoted owner message can authorize work. Guest presence,
+a forwarded request, a capability question, or a request to resume every
+session cannot start a Codex task.
+
+Each requested conversation gets an independent background task. Up to
+six distinct folders can be selected in a single request. Before dispatch
+the worker revalidates the owner, the local index and the task's selection
+digest. It uses Codex's own turn queue and does not take over a busy writer.
+Eva never grants additional approvals. A completed turn is evidence of a
+reply, not evidence that the whole project is done. Stopping Eva's wait
+does not guarantee an already-running turn in another Codex client has
+stopped. Check that client for work already accepted there.
+
 ## Reproduce the product build
 
 Run from the repository root with the existing locked development dependencies:
@@ -225,12 +325,19 @@ under a private `model-providers` directory. Credentials use InstallerSecretStor
 GET responses never return them. Reading status or saving configuration makes no
 provider call. Checks may incur provider usage and are never automatically retried.
 
-Selection applies to private website/Telegram model generations through the same
-conversation, memory, journal and action contracts. Durable background work, native
-research and initiative retain their configured Astra subscription route. Voice
-uses the existing connection unchanged. A failed selected provider does not resend
-family context to a fallback provider. Disable blocks the next admission; already
-dispatched work may finish. Remote endpoints require HTTPS.
+An installed zero external spend cap blocks remote connection checks, selection,
+interactive dispatch and backup use. Existing subscriptions and local compatible
+endpoints remain available. A positive cap is not a running euro ledger. Set a
+hard billing limit with the provider. Local proxies can have their own upstream costs.
+
+Selection covers interactive model turns on the dashboard, private Telegram and
+WhatsApp, voice through the conversation core and shared household conversations.
+The separate realtime voice connection and Telegram groups retain their own routes.
+Durable digital work uses the worker model sealed in the task profile. Native
+research, initiative and memory extraction have separate configurations. The
+optional conversation selector does not authorize sending those jobs to a new
+provider. Automatic failover requires explicit opt-in. Disable blocks the next
+admission. Already dispatched work may finish. Remote endpoints require HTTPS.
 
 For packaged installs use the `optional-models` project extra. Reproducible Docker
 builds accept `--build-arg INSTALL_OPTIONAL_MODELS=1` with the two extra wheels from

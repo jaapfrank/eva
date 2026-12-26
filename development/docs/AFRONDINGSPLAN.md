@@ -2,6 +2,19 @@
 
 **Eén bron voor actuele uitvoering en bewezen voortgang:** [execution-workboard-v1.json](../design/product/execution-workboard-v1.json), met `currentWork` en `audit.deliveryPlan`. [WERKBORD.md](WERKBORD.md) is een projectie, geen tweede status. Op instructie van de eigenaar (13 november 2026) zijn de losse P0/P1/P2-stappen en de out-of-the-box producteisen samengevoegd tot **vijf gecombineerde afrondingsfasen (Fase 1 t/m Fase 5)**, met volledig behoud van alle 103 geregistreerde deeltaken, veiligheidscriteria en oorspronkelijke bewijseisen.
 
+## Praktijkvolgorde binnen de bestaande fasen
+
+De eigenaar wil op termijn Eva zelf om verbetering kunnen vragen. Meet daarom per opdracht welk werk het gezin nog moet overnemen. Gebruik de bestaande opdrachten, controles en gebeurtenisnummers. Houd normaal gebruik, technische proeven en eigen initiatieven apart. Sluit een taak pas met de oorspronkelijke bewijseisen.
+
+| Eerstvolgende vergelijking | Behoud | Weg zodra bewezen | Doorslaggevend bewijs |
+| --- | --- | --- | --- |
+| 1. Eén antwoord en één taak (#73, #342, #184, #340) | Bestaande gespreksidentiteit, PostgreSQL, persoonscontrole en afleverbevestiging | Een lokale eindstatus die de duurzame taak tegenspreekt, opnieuw uitvoeren bij alleen een gemiste melding | Onderbreek na schrijven, wissel van kanaal, herstart en lees terug. Precies één juiste wijziging, één bezorging, geen toegang voor een andere persoon. Herhaal met een tweede dienst. |
+| 2. Minder modelrondes (#73, #209, #365) | Eerdere geverifieerde werkwijze, actuele bron, intrekking en controles | Herhaald zoeken naar dezelfde geldige tool, brede beschrijvingen na selectie, extra modelronde voor een al gecontroleerd resultaat waar geen interpretatie meer nodig is | Vergelijk dezelfde vraag, een andere formulering en een gewijzigde bron. Meet eerste inhoud, eerste werkelijk hoorbare antwoord, tijd tot klaar, stappen, tokens en kosten. Bij dezelfde juistheid en minder werk pas de oude route schrappen. |
+| 3. Herstel en leren (#364–367) | SKILL.md, AIDE², aparte werkmap, Lean, uitrolproef en herstelversie | Herhaling van dezelfde afwijzing zonder nieuwe informatie | Gecontroleerde opbouw, onafhankelijke tegenproef en later hergebruik zonder begeleiding. Regressies, onzekere uitkomsten en ontbrekend praktijkbewijs blijven zichtbaar. |
+| 4. Eigen initiatief, gezin en projecten (#341, #343, #363, #16) | Eén karakter en geautoriseerde herinneringen per persoon en project | Opnieuw vertellen, onnodig navragen, berichten zonder relevant gevolg | Zeven dagen op één versie, twee gelijktijdige projecten en een privévraag. Controleer gemiste afspraken, verkeerde ontvangers, hulp op een verkeerd moment en het aantal benodigde correcties. |
+
+Vergelijk per uitkomst met de sterkste passende andere oplossing. Gebruik dezelfde fictieve gegevens, beginrechten, onderbrekingen, hardware en waar mogelijk hetzelfde model. Noteer versie, instellingen en verschillen in opzet. Veiligheid en correctheid zijn harde voorwaarden. Vergelijk daarna menselijke tussenkomsten, snelheid en kosten per bewezen resultaat. Ontbrekend bewijs laat de vergelijking open.
+
 ## Uitgangspositie — GitHub, 5 november 2026 (exact behouden ijkpunt)
 
 - **83/103** kleine taken technisch afgerond; **20 open**: 9 bezig, 10 gepland, 1 geblokkeerd (waarvan `E2.6` door eigenaar ingetrokken → 19 open). Slechts **4/24** oorspronkelijke uitkomsten afgesloten. Getelde deeltaken zijn geen percentage productgereedheid.

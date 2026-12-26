@@ -121,14 +121,12 @@ class PresenceMemory:
     recall: MemoryRecall
     confirmed_facts: tuple[ConfirmedFact, ...]
     style_mirror: str | None = None
+    preference_hint: str | None = None
 
     def __post_init__(self) -> None:
-        if self.style_mirror is not None and (
-            not isinstance(self.style_mirror, str)
-            or not self.style_mirror.strip()
-            or len(self.style_mirror) > 4096
-        ):
-            raise ValueError("memory style mirror is invalid")
+        for value, limit in ((self.style_mirror, 4096), (self.preference_hint, 768)):
+            if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > limit):
+                raise ValueError("memory style mirror is invalid" if limit == 4096 else "invalid preference hint")
 
 
 @dataclass(frozen=True, slots=True)

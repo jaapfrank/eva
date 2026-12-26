@@ -191,6 +191,9 @@ def build_core_embedded_lifespan(
     @asynccontextmanager
     async def _lifespan() -> AsyncIterator[None]:
         gw_server = build_embedded_gateway_server_from_env()
+        if gw_server is not None and os.environ.get("EVA_MCP_AUTONOMY_MANDATE_FILE"):
+            from eva.bootstrap.public_connectors import bind_connector_authority
+            bind_connector_authority(gw_server.hub, engine)
         gw_task = (
             asyncio.create_task(gw_server.serve_async(), name="eva-embedded-mcp-gateway")
             if gw_server is not None

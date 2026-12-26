@@ -20,7 +20,9 @@ from eva.operations.migration_admission import (
 
 
 config = context.config
-if config.config_file_name is not None:
+# An embedded upgrade shares the caller's root logger, filters and open handlers.
+# Only Alembic's command-line entry point owns process-wide logging.
+if config.config_file_name is not None and config.cmd_opts is not None:
     fileConfig(config.config_file_name)
 
 target_metadata = (metadata, living_metadata)

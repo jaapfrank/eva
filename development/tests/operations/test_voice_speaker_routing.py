@@ -368,3 +368,16 @@ def test_smart_home_calendar_instructions_authorize_verified_owner_and_restrict_
     non_owner_instr = "\n".join(actions.conversation_instructions(non_owner_turn, (SMART_HOME_LIVE.name,)))
     assert "read_calendars" not in non_owner_instr
     assert "read_family_calendar" in non_owner_instr
+
+
+def test_other_display_stop_does_not_remove_current_bound_match(tmp_path: Path):
+    svc = _StubService(tmp_path)
+    for sid in ("old", "new"):
+        bind_live_call_client(svc, session_id=sid, client_id=f"display_{sid}")
+    assert record_live_speaker_match(svc, {"status": "household_voice_candidate", "member_id": "owner-test"},
+                                     started_at=time.monotonic(), client_id="display_new", speaker_turn="new:one")
+    clear_live_speaker_match(svc, session_id="old")
+    assert svc._voice_call_client_bindings == {"new": "display_new"}
+    assert prepare_shared_voice_core_turn(svc, "test", session_id="new", speaker_turn="new:one")[1] == "owner"
+    clear_live_speaker_match(svc, session_id="new")
+    assert svc._latest_live_speaker_match is None

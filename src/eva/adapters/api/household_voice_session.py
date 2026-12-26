@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from eva.adapters.api.native_voice import VoiceRequest as NativeRequest
 from eva.adapters.api.voice_turns import VoiceRequest, stream_voice_turn
 from eva.bootstrap.native_voice import NativeHouseholdResponder
+from eva.application.voice_origin import resolve
 
 
 class HouseholdDevice(BaseModel):
@@ -33,6 +34,9 @@ def install_household_voice_session(app: FastAPI, *, runtime, authority, work_se
         except (ValueError, RuntimeError, OSError):
             raise HTTPException(403, "Household voice authority unavailable") from None
 
+    def origin(payload):
+        return resolve(getattr(runtime, "_voice_room", None), payload.satellite_id, payload.device_id)
+
     from eva.adapters.api.household_work import install_household_work
     verification=getattr(runtime,"_voice_identity",None)
     install_household_work(app, admit=admit, server=work_server, verification=verification)
@@ -41,11 +45,12 @@ def install_household_voice_session(app: FastAPI, *, runtime, authority, work_se
     def ready(request: Request, payload: HouseholdDevice):
         admit(request, payload)
         return {"contract": "EvaHouseholdVoiceSessionReady/v1",
-                "household_work_returns": work_server is not None}
+                "household_work_returns": work_server is not None, "room": origin(payload).room}
 
     @app.post("/internal/v1/ha-voice/session/respond")
     def respond(request: Request, payload: HouseholdSessionRequest):
         admit(request, payload)
+        station = origin(payload)
         service = None
         try:
             if work_server is None:
@@ -84,7 +89,7 @@ def install_household_voice_session(app: FastAPI, *, runtime, authority, work_se
                     raise ValueError("Personal voice authority changed")
             runtime.admit_turn_audience(turn)
         return stream_voice_turn(runtime=runtime, payload=payload, turn=turn,
-                                 message_id=message_id, check=check, user_label="Spreker",
+                                 message_id=message_id, check=check, user_label="Spreker", origin=station,
                                  admit=runtime.admit_voice_turn if personal is not None else None,
                                  check_private_effect=check if personal is not None else None,
                                  request_identity=(lambda:verification.request(service.binding))

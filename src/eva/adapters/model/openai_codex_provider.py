@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -22,6 +22,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 
 import httpx2
+from eva.application.request_measurement import RequestMeasurement
 from pydantic_ai import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
@@ -225,6 +226,18 @@ class RawUsageAttestation:
         if self.total_tokens != self.input_tokens + self.output_tokens:
             raise ValueError("raw provider usage total is incoherent")
 
+    @classmethod
+    def read(cls, usage: Any) -> tuple[RawUsageAttestation, int | None]:
+        if not isinstance(usage, dict):
+            raise ValueError("provider usage is missing")
+        incoming, outgoing, total = usage.get("input_tokens"), usage.get("output_tokens"), usage.get("total_tokens")
+        if type(incoming) is not int or type(outgoing) is not int or type(total) is not int:
+            raise ValueError("provider usage is invalid")
+        receipt = cls(incoming, outgoing, total)
+        details = usage.get("input_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
+        return receipt, cached if type(cached) is int and 0 <= cached <= receipt.input_tokens else None
+
 
 @dataclass(frozen=True, slots=True)
 class OpenAICodexProviderSettings:
@@ -233,7 +246,7 @@ class OpenAICodexProviderSettings:
     endpoint: str
     model_name: str
     timeout_seconds: float = 30.0
-    reasoning_effort: Literal["none", "low", "medium", "high"] = "medium"
+    reasoning_effort: Literal["none", "low", "medium", "high", "xhigh", "max"] = "medium"
     maximum_request_bytes: int = 8 * 1024 * 1024
     maximum_response_bytes: int = 8 * 1024 * 1024
     namespace_functions: bool = False
@@ -251,7 +264,7 @@ class OpenAICodexProviderSettings:
                 or not isinstance(self.timeout_seconds, (int, float))
                 or not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0):
             raise ValueError("Codex phase timeout must be positive and finite")
-        if self.reasoning_effort not in {"none", "low", "medium", "high"}:
+        if self.reasoning_effort not in {"none", "low", "medium", "high", "xhigh", "max"}:
             raise ValueError("Codex reasoning effort is invalid")
         for value in (self.maximum_request_bytes, self.maximum_response_bytes):
             if not 4_096 <= value <= 8 * 1024 * 1024:
@@ -327,6 +340,7 @@ class _RawSseUsageAttestor:
         if payload == b"[DONE]":
             return
         if self._completed:
+            self._terminal = None
             raise CodexProviderError("protocol")
         try:
             event = json.loads(payload)
@@ -367,17 +381,9 @@ class _RawSseUsageAttestor:
         ):
             raise CodexProviderError("protocol")
         try:
-            self._terminal = RawUsageAttestation(
-                input_tokens=usage.get("input_tokens"),
-                output_tokens=usage.get("output_tokens"),
-                total_tokens=usage.get("total_tokens"),
-            )
+            self._terminal, self.cached_tokens = RawUsageAttestation.read(usage)
         except (TypeError, ValueError) as error:
             raise CodexProviderError("protocol") from error
-        details = usage.get("input_tokens_details")
-        cached = details.get("cached_tokens") if isinstance(details, dict) else None
-        if type(cached) is int and 0 <= cached <= self._terminal.input_tokens:
-            self.cached_tokens = cached
         self._completed = True
 
 
@@ -473,6 +479,7 @@ class _CodexTransport(httpx2.AsyncBaseTransport):
         self._maximum_request_bytes = maximum_request_bytes
         self._maximum_response_bytes = maximum_response_bytes
         self._network = network or httpx2.AsyncHTTPTransport(retries=0)
+        self.measurement: RequestMeasurement | None = None
         self._model_requests = 0
         self._local_count_requests = 0
         self._attestation: RawUsageAttestation | None = None
@@ -500,14 +507,21 @@ class _CodexTransport(httpx2.AsyncBaseTransport):
         """Expose bounded transport metadata without content or credentials."""
         failure = next((body._attestor.failure for body in self._streams
                         if body._attestor is not None and body._attestor.failure is not None), None)
+        completed = next((body._attestor for body in self._streams if body._attestor is not None
+                          and body._attestor.terminal is not None), None)
+        if self.measurement is not None:
+            if completed is not None and self._attestation is not None:
+                self.measurement.usage(self._attestation.input_tokens, self._attestation.output_tokens,
+                                       completed.cached_tokens)
+            else:
+                self.measurement.fields.update(input_tokens=None, output_tokens=None, cached_input_tokens=None)
         return {
+            **(self.measurement.observation() if self.measurement is not None else {}),
             "network_started_ms": self._network_started_ms,
             "headers_received_ms": self._headers_received_ms,
             "response_status": self._response_status,
             "received_bytes": sum(body.received_bytes for body in self._streams),
             "received_chunks": sum(body.received_chunks for body in self._streams),
-            "cached_input_tokens": next((body._attestor.cached_tokens for body in self._streams
-                if body._attestor is not None and body._attestor.terminal is not None), None),
             **{key: sum(body._attestor.event_counts[key] for body in self._streams
                         if body._attestor is not None)
                for key in ("sse_events", "text_deltas", "tool_argument_deltas",
@@ -524,7 +538,9 @@ class _CodexTransport(httpx2.AsyncBaseTransport):
         return self._local_count_requests
 
     def consume_attestation(self) -> RawUsageAttestation:
-        if self._consumed or self._model_requests != 1 or self._attestation is None:
+        if (self._consumed or self._model_requests != 1 or self._attestation is None
+                or not any(body._attestor is not None and body._attestor.terminal is self._attestation
+                           for body in self._streams)):
             raise CodexProviderError("protocol")
         self._consumed = True
         return self._attestation
@@ -557,11 +573,14 @@ class _CodexTransport(httpx2.AsyncBaseTransport):
             self._model_requests += 1
             if self._model_requests != 1:
                 raise CodexProviderError("protocol")
+            projected: dict[str, Any] = {}
             request = _codex_compatible_request(
-                request, namespace_functions=self._namespace_functions
+                request, namespace_functions=self._namespace_functions, projected=projected
             )
             if len(request.content) > self._maximum_request_bytes:
                 raise CodexProviderError("request_too_large")
+            self.measurement = RequestMeasurement(projected, route="sdk")
+            del projected
         try:
             async with asyncio.timeout(_remaining(self._deadline)):
                 self._network_started_ms = round((monotonic() - self._started_at) * 1000)
@@ -616,7 +635,7 @@ class _CodexTransport(httpx2.AsyncBaseTransport):
 
 
 def _codex_compatible_request(
-    request: httpx2.Request, *, namespace_functions: bool = False,
+    request: httpx2.Request, *, namespace_functions: bool = False, projected: dict[str, Any] | None = None,
 ) -> httpx2.Request:
     """Project Pydantic's public Responses request onto the Codex endpoint."""
 
@@ -714,6 +733,8 @@ def _codex_compatible_request(
                         item["namespace"] = namespaces[item["name"]]
                     else:
                         item.pop("namespace", None)
+    if projected is not None:
+        projected.update(model=body.get("model"), tools=body["tools"])
     encoded = canonical_json_bytes(body)
     headers = dict(request.headers)
     headers.pop("content-length", None)
@@ -963,6 +984,7 @@ class OpenAICodexProvider:
                 "gpt-6-astra",
                 "gpt-6-sol",
                 "gpt-6-luna",
+                "gpt-6.3-astra",
                 "gpt-6.2-astra",
                 "gpt-6.2-sol",
                 "gpt-6.2-luna",
@@ -1013,14 +1035,17 @@ class OpenAICodexProvider:
         self._session = None
         self._sdk_client = None
         self._http_client = None
-        if sdk_client is not None:
-            await sdk_client.close()
-        if http_client is not None and not http_client.is_closed:
-            await http_client.aclose()
-        if session is not None:
-            session._transport.provider_scope_closed = True
-            # Bounded counters/timing only; neither prompts nor headers are logged.
-            print(json.dumps({"event": "eva_model_transport", **session.observation}), flush=True)
+        try:
+            if sdk_client is not None:
+                await sdk_client.close()
+            if http_client is not None and not http_client.is_closed:
+                await http_client.aclose()
+            if session is not None:
+                session._transport.provider_scope_closed = True
+        finally:
+            if session is not None and session._transport.measurement is not None:
+                session._transport.measurement.finish()
+                emit_transport(session.observation)
 
 
 def _load_credentials(loader: CredentialLoader) -> tuple[str, str]:
@@ -1109,3 +1134,21 @@ __all__ = [
     "OpenAICodexSession",
     "RawUsageAttestation",
 ]
+
+
+def emit_transport(fields: dict[str, Any]) -> None:
+    try:
+        print(json.dumps({"event": "eva_model_transport", **fields}), flush=True)
+    except (OSError, ValueError):
+        # A closed diagnostics pipe must not turn a completed request into a retry.
+        pass
+
+
+@contextmanager
+def direct_attempt(body: dict[str, Any], *, research: bool):
+    measurement = RequestMeasurement(body, route="research" if research else "direct")
+    try:
+        yield measurement
+    finally:
+        measurement.finish()
+        emit_transport(measurement.observation())

@@ -14,6 +14,11 @@ from eva.bootstrap.dashboard_learning import initiative_history
 from eva.contracts.canonical_json import canonical_sha256
 
 
+@pytest.fixture(autouse=True)
+def isolated_learning_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+
+
 def prepared(engine, label, monkeypatch):
     import eva.bootstrap.dashboard_learning as module
     from datetime import datetime
@@ -63,7 +68,9 @@ def test_reflection_and_later_context_are_same_owner_and_exact_digest(context_en
 def test_component_request_is_not_application_and_no_raw_patch_is_exposed(context_engine, monkeypatch):
     r, service, turn, owner = prepared(context_engine, 'learning-component', monkeypatch)
     wid, _ = digital(service, turn)
+    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
     spec = service.store.load(wid, **service._owner).spec
+    assert isinstance(spec, DelegatedDigitalWorkSpec)
     for step, (name, result) in enumerate([
         ('compare_own_component_improvements', {'state':'baseline_retained'}),
         ('apply_reviewed_component_improvement', {'state':'completed','installed':True}),
@@ -83,3 +90,98 @@ def test_component_request_is_not_application_and_no_raw_patch_is_exposed(contex
     assert 'PRIVATE RAW PATCH' not in json.dumps(result)
     other, _, _, _=prepared(context_engine, 'learning-component-other', monkeypatch)
     assert initiative_history(other)['learning']['components']==[]
+
+
+def test_decision_measurements_are_owner_scoped_after_restart(context_engine, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+    from eva.application.outcome_learning import Case
+    from eva.bootstrap.dashboard_learning import _principals
+    from eva.operations.aide2_decisions import scope_key, update
+
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    runtime, service, source, _ = prepared(context_engine, "decision-scope", monkeypatch)
+    assert not initiative_history(runtime)["learning"]["core_learning"]
+    scopes = [scope_key(source.tenant_id, source.installation_id, who) for who in _principals(service)]
+    cases = [Case("service", True, ("ok",), group=n) for n in range(4)]
+    update(Mock(), tmp_path, scopes, cases, 0, NOW)
+    report = initiative_history(runtime)["learning"]["core_learning"]
+    assert report["holdout_after"] == 2 and report["impact"][0]["opportunities"] == 0
+    assert "scopes" not in report and "program" not in report
+    other, _, _, _ = prepared(context_engine, "decision-other", monkeypatch)
+    assert not initiative_history(other)["learning"]["core_learning"]
+
+
+def test_dashboard_links_only_the_original_private_job_and_reports_stop(context_engine, monkeypatch, tmp_path):
+    from eva.bootstrap.dashboard_learning import _work_steps
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    runtime, service, source, owner = prepared(context_engine, "trace-private", monkeypatch)
+    wid, _ = digital(service, source)
+    digest = canonical_sha256([source.tenant_id, source.installation_id, source.principal_id,
+                               source.conversation_id, source.message_id])
+    def read(now):
+        rows: list[dict] = [dict(id=digest, steps=[]), dict(id="a"*64, steps=[])]
+        works = service.store.list_owned(**service._owner, limit=65)
+        with owner._engine.begin() as conn:
+            owner._authorize(conn, NOW)
+            _work_steps(conn, owner, works, rows, now)
+        assert not rows[1]["steps"] and wid not in repr(rows) and source.text not in repr(rows)
+        return [s["status"] for s in rows[0]["steps"]]
+
+    assert read(NOW) == ["admitted"]
+    service.execute("stop", source, work_id=wid, request_key="stop")
+    assert read(NOW + timedelta(seconds=2)) == ["admitted", "stopped"]
+    assert read(NOW + timedelta(days=366)) == []
+    from eva.bootstrap.dashboard_learning import conversation_history
+    assert "traces" not in initiative_history(runtime)["learning"]
+    assert conversation_history(runtime)["traces"] == []
+
+
+@pytest.mark.parametrize("report", ["eva.operations.aide2_decisions", "eva.operations.mcp_plugins.skill_maintenance"])
+def test_history_rechecks_binding_after_reading_reports(context_engine, monkeypatch, report):
+    from importlib import import_module
+
+    runtime, service, _, _ = prepared(context_engine, "report-" + report.split(".")[-1], monkeypatch)
+    reader = import_module(report)
+    original = reader.owner_report
+    calls = []
+
+    def revoke_during_read(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with context_engine.begin() as conn:
+            changed = conn.execute(principal_bindings.update().where(
+                principal_bindings.c.principal_binding_id == service.principal_binding_id
+            ).values(status="revoked"))
+            assert changed.rowcount == 1
+        calls.append(True)
+        return result
+
+    monkeypatch.setattr(reader, "owner_report", revoke_during_read)
+    with pytest.raises(RuntimeError, match="initiative owner binding is not current"):
+        initiative_history(runtime)
+    assert calls == [True]
+
+
+def test_changed_private_alias_during_last_report_withholds_entire_history(context_engine, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from eva.adapters.api.dashboard_access import DashboardAccess
+    from eva.adapters.api.dashboard_initiatives import install_dashboard_initiatives
+    from eva.operations.mcp_plugins import skill_maintenance
+
+    runtime, service, _, _ = prepared(context_engine, "report-alias", monkeypatch)
+    app = FastAPI()
+    install_dashboard_initiatives(app, access=DashboardAccess("t" * 32), runtime=runtime)
+    client = TestClient(app)
+    path = "/internal/v1/dashboard/initiatives/history"
+    headers = {"authorization": "Bearer " + "t" * 32}
+    first = client.get(path, headers=headers)
+    assert first.status_code == 200 and "Owned derived style" in first.text
+
+    def change_alias(directory):
+        monkeypatch.setattr(service, "_private_bridge_principal_loader", lambda: "different-alias")
+        return {"source": "synthetic-private-report"}
+
+    monkeypatch.setattr(skill_maintenance, "owner_report", change_alias)
+    response = client.get(path, headers=headers)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "initiative history unavailable"}

@@ -70,6 +70,37 @@ def test_registration_adoption_and_verified_resume_are_distinct(provision):
     assert build().inspect('fixture-provision', now=NOW)['revision'] == 4
 
 
+def test_repeat_adoption_cannot_overwrite_pause_or_owner_decision_after_restart(provision):
+    store, _, build = provision
+    initial = active(provision)
+    command(store, 'pause', 2)
+    restarted = build()
+    assert command(restarted, 'adopt', 1) == initial
+    with pytest.raises(CheckpointConflict, match='already adopted'):
+        command(restarted, 'adopt', 3, 'second-adoption')
+    assert restarted.inspect('fixture-provision', now=NOW)['status'] == 'paused'
+    resumed = command(restarted, 'resume', 3)
+    assert resumed['status'] == 'active' and resumed['adoption'] == initial['adoption']
+
+
+def test_stop_keeps_in_flight_and_uncertain_effect_visible_until_readback(provision):
+    store, _, build = provision
+    active(provision)
+    admission = admit(store, 2)['receipt']['admission_id']
+    command(store, 'stop', 3)
+    restarted = build()
+    state = restarted.inspect('fixture-provision', now=NOW)
+    assert state['stopped'] and state['effect_status'] == 'in_flight'
+    restarted.settle_effect('fixture-provision', admission_id=admission,
+        outcome='unknown', proof_sha256='f' * 64, request_id='uncertain', now=NOW)
+    assert restarted.inspect('fixture-provision', now=NOW)['effect_status'] == 'unknown'
+    completed = restarted.settle_effect('fixture-provision', admission_id=admission,
+        outcome='completed', proof_sha256='1' * 64, request_id='readback', now=NOW)
+    assert restarted.inspect('fixture-provision', now=NOW)['effect_status'] == 'stopped'
+    with pytest.raises(CheckpointConflict, match='stopped'):
+        command(restarted, 'resume', completed['revision'])
+
+
 def test_absent_realization_is_proposed_and_cannot_resume_without_real_proof(provision):
     store, _, _ = provision
     evidence = {**EVIDENCE, 'realization_receipt_sha256': None}
@@ -393,13 +424,14 @@ def test_negative_real_owner_feedback_is_retained_without_implicit_adoption(tria
     assert result['trial']['notice'] is None
 
 
-@pytest.mark.parametrize('fault',['guard','proof','unknown','pause','stop','expiry','owner'])
+@pytest.mark.parametrize('fault',['guard','proof','verifier','unknown','pause','stop','expiry','owner'])
 def test_trial_notice_never_activates_after_authority_uncertainty_or_owner_pause(trial_control,fault):
     from datetime import timedelta
     store,control=trial_control; evaluated=_evaluated_trial(trial_control)
     notice=evaluated['trial']['notice'];revision=evaluated['revision'];now=NOW
     if fault=='guard':control['guard']='6'*64
     elif fault=='proof':control['trial_proof']=None
+    elif fault=='verifier':store.verify_trial_realization=None
     elif fault=='unknown':control['effect']='unknown'
     elif fault in {'pause','stop'}:revision=command(store,fault,revision,'owner-after-evaluation')['revision']
     elif fault=='expiry':now=NOW+timedelta(seconds=3601)

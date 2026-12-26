@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body,#player,iframe{width:100%;height:100%;margin:0;padding:0;border:0;overflow:hidden;background:#000;display:block}
+</style>
+</head>
+<body>
+<div id="player"></div>
+<script>
+window.evaState="loading";
+var clip="__CLIP__",muted=__MUTED__,player,failed=false;
+function fail(code){
+  failed=true;
+  window.evaState="error-"+code;
+}
+function onYouTubeIframeAPIReady(){
+  if(!/^[A-Za-z0-9_-]{11}$/.test(clip)){
+    fail(2);
+    return;
+  }
+  try{
+    player=new YT.Player("player",{
+      host:"https://www.youtube-nocookie.com",
+      width:"100%",
+      height:"100%",
+      videoId:clip,
+      playerVars:{
+        autoplay:1,
+        controls:1,
+        playsinline:1,
+        enablejsapi:1,
+        mute:muted?1:0,
+        origin:"https://nl.jaapfrank.eva.display.voice"
+      },
+      events:{
+        onReady:function(e){
+          if(failed)return;
+          if(muted)e.target.mute();
+          else e.target.unMute();
+          e.target.playVideo();
+        },
+        onStateChange:function(e){
+          if(failed)return;
+          switch(e.data){
+            case YT.PlayerState.PLAYING:
+              window.evaState="playing";
+              break;
+            case YT.PlayerState.PAUSED:
+              if(window.evaState!=="blocked")
+                window.evaState="paused";
+              break;
+            case YT.PlayerState.ENDED:
+              window.evaState="ended";
+              break;
+            case YT.PlayerState.BUFFERING:
+              if(window.evaState!=="blocked")
+                window.evaState="loading";
+              break;
+          }
+        },
+        onAutoplayBlocked:function(){
+          if(!failed&&window.evaState!=="playing")
+            window.evaState="blocked";
+        },
+        onError:function(e){
+          fail(Number(e.data)||0);
+        }
+      }
+    });
+  }catch(e){fail(0);}
+}
+function evaPlayback() {
+  var f=evaPlayback,s=window.evaState,l="loading",id,t,p=f.t;
+  f.t=null;
+  if(s!=="playing")return s||l;
+  try{
+    if(!player)return l;
+    id=player.getVideoData().video_id;
+    if(!id)return l;
+    if(id!==clip)return "error-2";
+    if(player.getPlayerState&&player.getPlayerState()!==1)return l;
+    t=player.getCurrentTime();
+    if(typeof t!=="number"||!isFinite(t)||t<0)return l;
+    if(f.clip!==clip||f.player!==player)p=null;
+    f.clip=clip;
+    f.player=player;
+    f.t=t;
+    if(typeof p!=="number"||t<=p)return l;
+    return t-p>0.001?"playing":l;
+  }catch(e){return l;}
+}
+</script>
+<script src="https://www.youtube.com/iframe_api" onerror="fail(0)"></script>
+</body>
+</html>

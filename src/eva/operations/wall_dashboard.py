@@ -23,6 +23,7 @@ from typing import Any
 
 from eva.adapters.connectors.home_assistant_family_calendar import configured_family_calendar_entity
 from eva.operations.installer_identity_storage import atomic_write_private
+from eva.operations.widget_presentation import guide, parse_style, receipts, valid_style
 
 WALL_DASHBOARD_CONTRACT = "EvaWallDashboardConfig/v1"
 
@@ -198,6 +199,8 @@ def _sanitize_widget(raw: Mapping[str, Any], default_map: Mapping[str, dict[str,
     enabled = bool(raw.get("enabled", base.get("enabled", True)))
     return {
         "id": wid,
+        **({"presentation_id": raw["presentation_id"]} if re.fullmatch(r"[a-f0-9]{24}", str(raw.get("presentation_id"))) else {}),
+        **({"presentation": raw["presentation"]} if raw.get("presentation") and valid_style(raw["presentation"]) else {}),
         "type": wtype,
         "title": title,
         "enabled": enabled,
@@ -458,6 +461,8 @@ class WallDashboardStore:
                 "beschikbare_themas": list(ALLOWED_THEMES),
                 "beschikbare_indelingen": list(ALLOWED_LAYOUTS),
                 "beschikbare_widgets": list(ALLOWED_WIDGET_TYPES),
+                "kaartopmaak": guide(),
+                "schermcontrole": receipts(self.config_path, cfg["widgets"]),
             }
 
         _THEME_ALIASES = {
@@ -556,6 +561,18 @@ class WallDashboardStore:
                 if target_idx < 0:
                     return {"ok": False, "fout": f"Widget '{wtype}' niet gevonden."}
                 w = dict(widgets[target_idx])
+                raw_style = str(args.get("stijl_json") or "").strip()
+                previous = w.get("presentation", {})
+                if raw_style:
+                    try:
+                        style = parse_style(raw_style)
+                    except ValueError as exc:
+                        return {"ok": False, "fout": str(exc), "kaartopmaak": guide()}
+                    w["presentation_id"] = secrets.token_hex(12)
+                    if style:
+                        w["presentation"] = style
+                    else:
+                        w.pop("presentation", None)
                 zb = _opt_bool(args.get("zichtbaar"))
                 if zb is not None:
                     w["enabled"] = zb
@@ -575,6 +592,13 @@ class WallDashboardStore:
                     widgets.insert(positie, moved)
                 cfg["widgets"] = widgets
                 saved = self._save_unlocked(cfg, updated_by="eva")
+                if raw_style:
+                    actual = self._load_unlocked()
+                    stored = next((item for item in actual["widgets"] if item["id"] == w["id"]), {})
+                    if not stored or stored.get("presentation", {}) != w.get("presentation", {}):
+                        return {"ok": False, "fout": "Opmaak na opslaan niet teruggevonden."}
+                    return {"ok": True, "actie": action, "widget": stored, "wandscherm": actual,
+                            "vorige_opmaak": previous, "opgeslagen": True, "weergave_bevestigd": False}
             return {"ok": True, "actie": action, "widget": w, "wandscherm": saved}
 
         if action == "beheer_gezinslid":
@@ -695,15 +719,19 @@ def build_wall_dashboard_snapshot(
     ha_requester: Callable[[str, str, float], tuple[int, bytes]] | None = None,
     installation_name: str = "Eva thuis",
     now_local: datetime | None = None,
+    calendar_from: str | None = None,
     family_calendar_entity: str | None = None,
     loaded_config: dict[str, Any] | None = None,
+    lighting_registry: Callable[[], dict[str, Any] | None] | None = None,
+    allow_effects: bool = False,
 ) -> dict[str, Any]:
     """Aggregate config, family board, and live Home Assistant calendar/weather/home widgets."""
     cfg = store.load() if loaded_config is None else loaded_config
     now_dt = now_local or datetime.now()
     today_str = now_dt.strftime("%Y-%m-%d")
-    window_start = (now_dt - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")
-    window_end = (now_dt + timedelta(days=14)).strftime("%Y-%m-%dT23:59:59")
+    anchor = datetime.strptime(calendar_from, "%Y-%m-%d") if calendar_from else now_dt
+    window_start = (anchor - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")
+    window_end = (anchor + timedelta(days=14)).strftime("%Y-%m-%dT23:59:59")
 
     members = list(cfg.get("members") or [])
     member_by_id = {str(m["id"]): m for m in members}
@@ -715,8 +743,8 @@ def build_wall_dashboard_snapshot(
     default_member = members[0] if members else {"id": "gezin", "name": "Gezin", "color": "#38BDF8"}
 
     # Start with local custom events inside the 15-day window
-    min_date = (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")
-    max_date = (now_dt + timedelta(days=14)).strftime("%Y-%m-%d")
+    min_date = (anchor - timedelta(days=1)).strftime("%Y-%m-%d")
+    max_date = (anchor + timedelta(days=14)).strftime("%Y-%m-%d")
     events: list[dict[str, Any]] = []
     for ev in cfg.get("custom_events") or []:
         if not isinstance(ev, Mapping):
@@ -748,6 +776,7 @@ def build_wall_dashboard_snapshot(
     ha_media_players: list[dict[str, Any]] = []
     ha_presence: list[dict[str, str]] = []
     ha_connected = False
+    lighting: dict[str, Any] = {}
 
     if ha_requester is not None:
         try:
@@ -756,6 +785,11 @@ def build_wall_dashboard_snapshot(
                 states = json.loads(raw.decode("utf-8", errors="replace"))
                 if isinstance(states, list):
                     ha_connected = True
+                    if lighting_registry is not None:
+                        from eva.operations.wall_light_rooms import project_rooms
+                        registry = lighting_registry()
+                        lighting = {"rooms": project_rooms(states, registry), "registry_available": registry is not None,
+                                    "allow_effects": allow_effects}
                     pinned_set = set(cfg.get("ha_pinned_entities") or [])
                     fallback_lights: list[tuple[str, str, Mapping[str, Any]]] = []
                     for row in states:
@@ -859,7 +893,7 @@ def build_wall_dashboard_snapshot(
                                 if not isinstance(c_ev, Mapping):
                                     continue
                                 ev_date, start_t, all_day = _parse_ha_calendar_time(c_ev.get("start"))
-                                _, end_t, _ = _parse_ha_calendar_time(c_ev.get("end"))
+                                end_date, end_t, _ = _parse_ha_calendar_time(c_ev.get("end"))
                                 summary = str(c_ev.get("summary") or "").strip()
                                 if not ev_date or not summary:
                                     continue
@@ -869,6 +903,7 @@ def build_wall_dashboard_snapshot(
                                         "title": summary[:120],
                                         "date": ev_date,
                                         "start_time": start_t,
+                                        "end_exclusive": end_date if all_day and end_date > ev_date else "",
                                         "end_time": end_t,
                                         "all_day": all_day,
                                         "member_id": m_id,
@@ -889,6 +924,7 @@ def build_wall_dashboard_snapshot(
         "contract": "EvaWallDashboardSnapshot/v1",
         "installation_name": installation_name,
         "today": today_str,
+        "calendar_from": calendar_from or today_str,
         "server_time": now_dt.strftime("%H:%M"),
         "config": cfg,
         "events": events,
@@ -896,6 +932,7 @@ def build_wall_dashboard_snapshot(
         "weather": weather,
         "home_assistant": {
             "connected": ha_connected,
+            **lighting,
             "calendars": ha_calendars,
             "controls": ha_controls,
             "timers": ha_timers,
@@ -903,3 +940,100 @@ def build_wall_dashboard_snapshot(
             "presence": ha_presence,
         },
     }
+
+
+def wall_guest(service, state) -> bool:
+    from eva.bootstrap.calm_escalation_runtime import is_guest_mode_active
+
+    return bool(state.get("guest_mode_active")) or is_guest_mode_active(
+        service._model_providers_dir(), service.runtime_root)
+
+
+def change_wall_control(service, payload, request, error):
+    """Reconstruct membership locally. Neither labels nor client-provided entity lists are authority."""
+    from eva.operations.wall_light_rooms import project_rooms, room_registry
+
+    board = str(payload.get("board") or "").strip() or None
+    room_key = payload.get("room_key")
+    entity = payload.get("entity_id")
+    desired = payload.get("desired")
+    if set(payload) - {"board", "room_key", "entity_id", "desired"} or ("entity_id" in payload) == ("room_key" in payload):
+        raise error("Kies één kamer of apparaat.")
+    if "room_key" in payload:
+        if not isinstance(room_key, str) or not re.fullmatch("[a-f0-9]{64}", room_key) or desired not in ("on", "off"):
+            raise error("Kies een kamer en de gewenste stand.")
+    elif not isinstance(entity, str) or not re.fullmatch(r"(light|switch|scene)\.[a-z0-9_]+", entity):
+        raise error("Kies een lamp of een vastgezet apparaat.")
+
+    def connection():
+        state = service._load_state()
+        cfg = state["modules"]["smart_home"]
+        if (service.dry_run_apply or wall_guest(service, state)
+                or cfg.get("enabled") is not True or cfg.get("allow_effects") is not True):
+            raise error("Bediening via het gezinsbord staat uit.", status_code=403)
+        url = str(cfg.get("url") or "").strip().rstrip("/")
+        path = service._secrets_dir() / "home-assistant-token"
+        token = path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+        if not url or not token:
+            raise error("Home Assistant is niet gekoppeld.")
+        return url, token
+
+    url, token = connection()
+    domain = "light" if room_key else entity.partition(".")[0]
+    if domain != "light" and entity not in service._wall_dashboard_store(board).load()["ha_pinned_entities"]:
+        raise error("Dit apparaat staat niet op het bord.", status_code=403)
+    registry = room_registry(url, token, fresh=True) if domain == "light" else None
+    if domain == "light" and not registry:
+        raise error("Ik kon de kamerindeling niet controleren. Er is niets geschakeld.", status_code=503)
+    status, _, raw = request(url, token, "GET", "/api/states", timeout=2.5)
+    try:
+        states = json.loads(raw) if status == 200 else None
+    except ValueError:
+        states = None
+    if not isinstance(states, list):
+        raise error("De actuele stand ontbreekt. Er is niets geschakeld.", status_code=503)
+    if domain == "light":
+        rooms = project_rooms(states, registry)
+        lamps = [lamp for room in rooms for lamp in room["lights"]
+                 if (room["room_key"] == room_key if room_key else lamp["entity_id"] == entity)]
+        current = {lamp["entity_id"]: lamp["state"] for lamp in lamps}
+    else:
+        current = {entity: row.get("state") for row in states if isinstance(row, dict) and row.get("entity_id") == entity}
+    if not current:
+        raise error("De indeling is veranderd. Vernieuw het bord.", status_code=409)
+    if domain == "scene":
+        desired = "on"
+    if not room_key and desired is None and current[entity] in ("on", "off"):
+        desired = "off" if current[entity] == "on" else "on"
+    if desired not in ("on", "off"):
+        raise error("De gevraagde stand is niet beschikbaar.")
+    reachable = [eid for eid, value in current.items() if value in ("on", "off") or domain == "scene"]
+    if not reachable:
+        raise error("Geen bereikbaar apparaat. Er is niets geschakeld.", status_code=409)
+    targets = [eid for eid in reachable if domain == "scene" or current[eid] != desired]
+    if targets:
+        if connection() != (url, token):
+            raise error("De koppeling is veranderd. Er is niets geschakeld.", status_code=409)
+        try:
+            code, _, _ = request(url, token, "POST", f"/api/services/{domain}/turn_{desired}",
+                                 body={"entity_id": targets if room_key else entity}, timeout=3.5)
+        except OSError:
+            code = 0
+        if not 200 <= code < 300:
+            raise error("Het resultaat is onzeker. Controleer de stand voordat je opnieuw schakelt.", status_code=502)
+    try:
+        snap = service.wall_dashboard_snapshot(board_slug=board)
+        ha = snap["home_assistant"]
+    except Exception as exc:
+        raise error("Ik kon de stand niet controleren. De opdracht is niet herhaald.", status_code=502) from exc
+    readings = ([lamp for room in ha.get("rooms", []) for lamp in room["lights"]
+                 if not room_key or room["room_key"] == room_key] if domain == "light" else ha.get("controls", []))
+    confirmed = {r["entity_id"] for r in readings if r["entity_id"] in reachable and r["state"] == desired}
+    verified = len(confirmed) == len(current) and domain != "scene"
+    if domain == "scene":
+        note = "Home Assistant heeft de scène geaccepteerd. De stand is niet gecontroleerd."
+    elif verified:
+        note = f"{len(current)} van {len(current)} bevestigd {'aan' if desired == 'on' else 'uit'}."
+    else:
+        note = f"{len(confirmed)} van {len(current)} bevestigd. {len(current) - len(confirmed)} niet bevestigd."
+    return {"ok": verified, "verified": verified, "notice": note, "snapshot": snap}

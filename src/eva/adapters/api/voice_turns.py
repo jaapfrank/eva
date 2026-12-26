@@ -20,6 +20,7 @@ from eva.adapters.api.dashboard_voice import DashboardVoice
 from eva.adapters.api.dashboard_conversation import grounded_reply_wire, _record_stream_failure
 from eva.application.conversation import ConversationTurn, RecentConversationMessage, stream_conversation_text, silent_completion_scope
 from eva.application.voice_context import VoiceContext, voice_context
+from eva.application.voice_origin import VoiceOrigin, origin_scope
 
 class HeardMessage(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -115,7 +116,7 @@ def install_voice_turns(app: FastAPI, *, access: DashboardAccess,
 
 def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
                       message_id, check, user_label: str = "Jaap", admit=None, request_identity=None,
-                      check_private_effect: Callable[[], None] | None = None):
+                      check_private_effect: Callable[[], None] | None = None, origin: VoiceOrigin | None = None):
     """Shared task/context stream; callers must supply a server-admitted turn."""
     obs_ledger = getattr(runtime, "_household_observation", None)
     try:
@@ -153,7 +154,7 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
         active_work=tuple((message_id(item.message_id), item.text) for item in payload.active_work),
         stop=stop, event=event,
         known_results=tuple((message_id(item.message_id), item.text) for item in payload.work_results),
-        allow_interim_speech=False)
+        allow_interim_speech=False, literal_speech=not payload.stream_deltas)
     def current_private_effect() -> None:
         if stream_closed.is_set() or delivery_closed or check_private_effect is None:
             raise ValueError("Private voice stream ended")
@@ -188,7 +189,7 @@ def stream_voice_turn(*, runtime, payload: VoiceRequest, turn: ConversationTurn,
             from eva.application.private_voice_effects import private_voice_effect_scope
             private_effect = (private_voice_effect_scope(turn, current_private_effect)
                               if check_private_effect is not None else nullcontext())
-            with silent_completion_scope(), voice_context(context), text_stream, private_effect:
+            with silent_completion_scope(), voice_context(context), text_stream, private_effect, origin_scope(turn, origin):
                 reply = runtime.respond(turn)
             if reply.conversation_id != turn.conversation_id or reply.message_id != turn.message_id:
                 raise ValueError("Voice reply crossed its request binding")

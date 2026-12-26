@@ -15,8 +15,8 @@ from tests.postgres.test_delegated_work_store import delegated_engine, _seed_aut
 from tests.postgres.test_delegated_delivery_store import NOW, succeed
 
 
-def setup(engine, label, voice=True):
-    scope, _, binding = _seed_authority(engine, label)
+def setup(engine, label, voice=True, *, authority_days=7):
+    scope, _, binding = _seed_authority(engine, label, authority_days=authority_days)
     owner = _id(label, 'principal')
     work = PostgresDelegatedWorkStore(engine, scope)
     at = [NOW]
@@ -62,6 +62,25 @@ def test_late_result_preserves_bytes_claim_and_ack_without_duplicate(delegated_e
     assert service.private_return(turn, 'authorize', **identity)['output_sha256'] == saved.output_sha256
     assert service.private_return(turn, 'poll')['result'] is None
     assert service.execute('result', turn, work_id=spec.work_id, request_key='read')['work']['result']['output'] == saved.output
+
+
+def test_text_transfer_retries_once_at_deadline_without_restarting_work(delegated_engine):
+    service, turn, at = setup(delegated_engine, 'return-text-expiry', False)
+    spec = start(service, turn)
+    succeed(service.store, spec)
+    at[0] += timedelta(seconds=4)
+    first = service.private_return(turn, 'poll')['result']
+    assert first['work_id'] == spec.work_id
+    at[0] += timedelta(minutes=10, seconds=-1)
+    assert service.private_return(turn, 'poll')['result'] is None
+    at[0] += timedelta(seconds=1)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        replies = list(executor.map(lambda _: service.private_return(turn, 'poll'), range(2)))
+    assert [r['result'] for r in replies if r['result']] == [first]
+    identity = {k: first[k] for k in ('work_id', 'operation_id')}
+    assert service.private_return(turn, 'ack', **identity)['status'] == 'acknowledged'
+    at[0] += timedelta(minutes=10)
+    assert service.private_return(turn, 'poll')['result'] is None
 
 
 @pytest.mark.parametrize('ending', ['close', 'expiry', 'crash'])
@@ -214,3 +233,65 @@ def test_ensure_open_is_idempotent_but_never_reopens_a_closed_session(delegated_
     assert service.private_return(new,'ensure_open') == {'status':'open'}
     at[0]+=timedelta(seconds=16)
     with pytest.raises(ValueError):service.private_return(new,'ensure_open')
+
+
+def test_dashboard_result_detail_requires_exact_receipt_without_claiming(delegated_engine):
+    service, turn, at = setup(delegated_engine, "website-receipt", voice=False)
+    service._delivery_status_loader = lambda _: "unbound"
+    spec = start(service, turn)
+    succeed(service.store, spec)
+    at[0] += timedelta(seconds=5)
+
+    def detail():
+        return service.execute("get", turn, work_id=spec.work_id, request_key="read")["work"]["delivery"]
+
+    assert detail()["website_transfer"] == "unconfirmed"
+    result = service.private_return(turn, "poll")["result"]
+    identity = {k: result[k] for k in ("work_id", "operation_id")}
+    assert detail()["website_transfer"] == "unconfirmed"
+    assert service.private_return(turn, "poll")["result"] is None
+    with pytest.raises(ValueError):
+        service.private_return(turn, "ack", work_id=spec.work_id, operation_id="0" * 64)
+    assert detail()["website_transfer"] == "unconfirmed"
+    assert service.private_return(turn, "ack", **identity)["status"] == "acknowledged"
+    assert detail()["website_transfer"] == "acknowledged"
+    assert detail()["state"] == "private_route_available"
+    service._delivery_status_loader = None
+    assert detail()["website_transfer"] == "acknowledged"
+    assert service.private_return(turn, "poll")["result"] is None
+    service._delivery_status_loader = lambda _: "delivery_ambiguous"
+    assert "website_transfer" not in detail()
+
+
+def test_website_transfer_validates_result_generation_and_unavailable_history(delegated_engine, monkeypatch):
+    from eva.adapters.postgres.private_work_return import PrivateWorkReturnStore
+    from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline
+
+    service, turn, at = setup(delegated_engine, "website-retry", voice=False)
+    service._delivery_status_loader = lambda _: "unbound"
+    spec = start(service, turn)
+    succeed(service.store, spec)
+    at[0] += timedelta(seconds=5)
+    result = service.private_return(turn, "poll")["result"]
+    at[0] += timedelta(minutes=11)
+    assert service.private_return(turn, "poll")["result"] == result
+    assert service.private_return(turn, "ack", work_id=spec.work_id,
+                                  operation_id=result["operation_id"])["status"] == "acknowledged"
+    view = PrivateWorkReturnStore(service)
+    work = service.store.load(spec.work_id, **service._owner)
+    assert view.website_transfer(turn, work) == "acknowledged"
+    assert work.result is not None
+    changed = work.result.model_copy(update={"output": "Another result"})
+    assert view.website_transfer(turn, replace(work, result=changed)) == "unknown"
+    assert view.website_transfer(turn, replace(work, spec=spec.model_copy(update={"generation": 2}))) == "unknown"
+    assert view.website_transfer(replace(turn, principal_id="other", audience=MemoryAudience.private_person(principal_id="other")), work) == "unknown"
+    assert view.website_transfer(replace(turn, conversation_id="voice:elsewhere"), work) == "unknown"
+    assert view.website_transfer(turn, replace(work, stop_requested_at=at[0])) == "unknown"
+
+    def unreadable(*args):
+        raise RuntimeError("PRIVATE_DIAGNOSTIC")
+
+    monkeypatch.setattr(PostgresOperationalTimeline, "load_with_events", unreadable)
+    detail = service.execute("get", turn, work_id=spec.work_id, request_key="read")["work"]
+    assert detail["delivery"]["website_transfer"] == "unknown"
+    assert detail["result_available"] and "PRIVATE_DIAGNOSTIC" not in str(detail)

@@ -5,49 +5,19 @@
 
 $ErrorActionPreference = "Stop"
 
-function Resolve-WslDistro {
-    param([string]$WslExe, [string]$Preferred)
-    if ($Preferred) { return $Preferred }
-    try {
-        $raw = & $WslExe --list --quiet 2>$null
-        if ($LASTEXITCODE -eq 0 -and $raw) {
-            $distros = @($raw | ForEach-Object { ($_ -replace "`0", "").Trim() } | Where-Object { $_ -ne "" -and $_ -notmatch "^docker-desktop" })
-            $ub = $distros | Where-Object { $_ -match "^Ubuntu" } | Select-Object -First 1
-            if ($ub) { return $ub }
-            if ($distros.Count -gt 0) { return $distros[0] }
-        }
-    } catch {}
-    return ""
-}
-
-function Ensure-WslKeepalive {
-    param([string]$WslExe, [string]$Distro, [string]$ScriptPath)
-    $running = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match "sleep\s+infinity" }
-    if (-not $running) {
-        $wslArgs = if ($Distro) { @("-d", $Distro, "-u", "root", "--", "sleep", "infinity") } else { @("-u", "root", "--", "sleep", "infinity") }
-        Start-Process -WindowStyle Hidden -FilePath $WslExe -ArgumentList $wslArgs | Out-Null
-    }
-    try {
-        $startupDir = [Environment]::GetFolderPath("Startup")
-        if ($startupDir -and (Test-Path $startupDir) -and $ScriptPath) {
-            $startupCmd = Join-Path $startupDir "Start-Eva-Always-On.cmd"
-            $content = "@echo off`r`npowershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`" -NoBrowser`r`n"
-            Set-Content -Path $startupCmd -Value $content -Encoding Ascii -Force
-        }
-    } catch {}
-}
-
 $wslExe = Join-Path $env:SystemRoot "System32\wsl.exe"
 if (-not (Test-Path $wslExe)) {
     throw "wsl.exe niet gevonden. Installeer eerst WSL2 via Installeer-Eva-Op-Nieuwe-Laptop.cmd."
 }
 
-$distro = Resolve-WslDistro -WslExe $wslExe -Preferred $DistroName
-$wslPrefix = if ($distro) { @("-d", $distro, "-u", "root", "--") } else { @("-u", "root", "--") }
+. (Join-Path $PSScriptRoot 'eva-wsl-runtime.ps1')
+$selectionPath = Join-Path $env:LOCALAPPDATA 'Eva\wsl-distro.txt'
+$installedDistros = @(Get-EvaWslDistributions -WslExe $wslExe)
+$distro = Resolve-EvaWslDistro -Installed $installedDistros -Preferred $DistroName -SelectionPath $selectionPath
+$wslPrefix = @("-d", $distro, "-u", "root", "--")
 
 Write-Host "Eva achtergrondomgeving wakker maken en openhouden..." -ForegroundColor Cyan
-Ensure-WslKeepalive -WslExe $WslExe -Distro $distro -ScriptPath $PSCommandPath
+Start-EvaWslKeepalive -WslExe $wslExe -Distro $distro
 
 Write-Host "Eva-services controleren en starten..." -ForegroundColor Cyan
 $startSh = @'
@@ -82,6 +52,7 @@ systemctl is-active eva2-appliance-wizard.service || systemctl restart eva2-appl
 '@ -replace "`r`n", "`n"
 $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($startSh))
 & $wslExe @wslPrefix bash -lc "echo $b64 | base64 -d | bash" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Eva kon niet starten in $distro (code $LASTEXITCODE)." }
 
 Write-Host "Wachten tot Eva op poort 8765 gereed is..." -ForegroundColor Cyan
 $workingHost = ""
@@ -93,7 +64,7 @@ for ($i = 0; $i -lt 30; $i++) {
     foreach ($h in $candidates) {
         try {
             $ping = Invoke-RestMethod -Uri "http://${h}:8765/internal/v1/appliance/ping" -TimeoutSec 2
-            if ($ping.eva_appliance -eq $true) {
+            if ($ping.eva_appliance -eq $true -and $ping.phase -ne "bootstrapping") {
                 $workingHost = $h
                 break
             }
@@ -109,6 +80,15 @@ if (-not $workingHost) {
     exit 1
 }
 
+Save-EvaWslDistro -Distro $distro -SelectionPath $selectionPath
+try {
+    $startupDir = [Environment]::GetFolderPath("Startup")
+    if ($startupDir -and (Test-Path $startupDir) -and $PSCommandPath) {
+        $startupCmd = Join-Path $startupDir "Start-Eva-Always-On.cmd"
+        $content = "@echo off`r`npowershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -NoBrowser`r`n"
+        Set-Content -Path $startupCmd -Value $content -Encoding Ascii -Force
+    }
+} catch {}
 $openUrl = "http://${workingHost}:8765/"
 try {
     $pairUrl = (& $wslExe @wslPrefix python3 -c "import pathlib; p=pathlib.Path('/var/lib/eva2-appliance/pairing-link.private.txt'); lines=p.read_text(encoding='utf-8').splitlines() if p.is_file() else []; hits=[l.split('=',1)[1].strip() for l in lines if l.startswith('local_url=')] + [l.strip() for l in lines if l.startswith('http')]; print(hits[0] if hits else '')" 2>$null | Select-Object -First 1)

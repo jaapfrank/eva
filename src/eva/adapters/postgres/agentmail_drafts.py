@@ -136,6 +136,15 @@ class PostgresAgentMailDrafts:
             ).values(state="submitting").returning(*_drafts.c)).mappings().one_or_none()
             return None if row is None else dict(row)
 
+    def release_unsent(self, draft_id: UUID, review_id: UUID, binding_sha256: str) -> None:
+        """Only for the claimant before provider I/O. Require a fresh recipient check."""
+        with self.engine.begin() as conn:
+            self._apply(conn)
+            conn.execute(_drafts.update().where(
+                self.where, _drafts.c.draft_id == draft_id, _drafts.c.state == "submitting",
+                _drafts.c.binding_sha256 == binding_sha256, _drafts.c.review_id == review_id,
+            ).values(state="draft", recipient=None, review_id=None))
+
     def cancel(self, draft_id: UUID, review_id: UUID | None) -> bool:
         with self.engine.begin() as conn:
             self._apply(conn)
@@ -146,10 +155,13 @@ class PostgresAgentMailDrafts:
                      recipient=None, review_id=None).returning(_drafts.c.draft_id)).scalar_one_or_none()
             return row is not None
 
-    def finish(self, draft_id: UUID, message_id: str | None) -> None:
+    def finish(self, draft_id: UUID, message_id: str | None, *, rejected: bool = False) -> None:
+        if rejected and message_id is not None:
+            raise ValueError("A rejected message cannot have an acceptance receipt")
+        state = "cancelled" if rejected else "accepted" if message_id else "uncertain"
         with self.engine.begin() as conn:
             self._apply(conn)
             conn.execute(_drafts.update().where(
                 self.where, _drafts.c.draft_id == draft_id, _drafts.c.state == "submitting",
-            ).values(state="accepted" if message_id else "uncertain", provider_message_id=message_id,
+            ).values(state=state, provider_message_id=message_id,
                      body_text=None, subject=None, recipient=None, review_id=None))

@@ -18,7 +18,7 @@ from eva.application.memory import PresenceMemory
 from eva.application.sensory import SensoryEvent
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.memory import MemoryRecall
-from tests.postgres.test_owner_initiatives import costless_native, NOW
+from tests.support.native_initiative import costless_native, NOW
 
 
 def _binding(tenant, device="a" * 32):
@@ -503,3 +503,45 @@ def test_existing_cooldowns_include_offered_shared_expression(postgres_engine, m
     data = store._timeline.events(current.thread_id)[-1].payload["data"]
     assert data["entity_id"] == next_signal.payload["entity_id"]
     assert (data["provider"] == "eva:proactive-cooldown") is quiet
+
+
+def test_restarted_household_keeps_model_interval_without_extending_signal_freshness(postgres_engine):
+    tenant = "household-restart-interval"
+    binding = _binding(tenant)
+    originals = PostgresSensoryEventStore(postgres_engine, tenant_id=tenant, installation_id="home")
+    store = _shared(postgres_engine, tenant, binding)
+    interval = timedelta(minutes=45)
+    assert store.resume_household_interval(now=NOW, interval=interval) is None
+    assert store.schedule_context_review(now=NOW) == "scheduled"
+
+    class Model:
+        def evaluate_sensory_event(self, *args, **kwargs):
+            return FreeWillDecision("silence", "Nothing else needed", 0, "synthetic",
+                usage=ConversationModelUsage.measured(model_attempts=1, tool_calls=0, input_tokens=40, output_tokens=20))
+
+    class Memory:
+        def recall_for_presence(self, query):
+            return _empty_shared_memory(query)
+
+    worker = SensoryDecisionWorker(store, Model(), Memory(),
+        IdentityProfile("Eva", "Family companion", ("Be honest",), 80),
+        tenant_id=tenant, installation_id="home", principal_id="owner",
+        household_context=HouseholdInitiativeContext(binding, lambda: None), context_review_authorizer=lambda: None,
+        context_review_admission=lambda *args, **kwargs: SimpleNamespace(admitted=True))
+    assert worker.run_once(now=NOW) == "silence"
+    later = NOW + timedelta(minutes=6)
+    restarted = _shared(postgres_engine, tenant, _binding(tenant, "c" * 32))
+    assert restarted.resume_household_interval(now=later, interval=interval) == NOW
+    other = _shared(postgres_engine, tenant + "-other")
+    assert other.resume_household_interval(now=later, interval=interval) is None
+    stale = _signal("no-replay", at=later)
+    originals.retain(stale)
+    assert restarted.next_household_observation(now=later) is None
+    assert restarted.schedule_household_observation(stale, now=later) == "window_pending"
+    assert restarted.schedule_context_review(now=NOW + interval - timedelta(seconds=1)) == "idle"
+    assert restarted.next_household_observation(now=NOW + interval) is None
+    fresh = _signal("new-after-interval", at=NOW + interval)
+    originals.retain(fresh)
+    assert restarted.next_household_observation(now=NOW + interval) == fresh
+    assert restarted.schedule_household_observation(fresh, now=NOW + interval) == "scheduled"
+    assert restarted.resume_household_interval(now=NOW - timedelta(seconds=1), interval=interval) is None

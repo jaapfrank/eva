@@ -13,6 +13,14 @@ class CoreReply:
     error_code: object = None
 
 
+class PublicFact(str):
+    """Only the fixed public computation in Core may issue this marker."""
+
+
+def spoken_result(text: str, provider: object) -> str:
+    return PublicFact(text) if provider == "core:public-computation" else text
+
+
 PROVIDER_RATE_LIMITED = "provider_rate_limited"
 
 

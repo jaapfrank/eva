@@ -5,6 +5,7 @@ Zero-UI Headless Home Assistant Pairing, Active-Screen Encrypted Vault Modal,
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 import json
 from pathlib import Path
@@ -19,6 +20,7 @@ from eva.application.memory_audience import MemoryAudience
 from eva.application.telegram_ingress import (
     TelegramCoreReply,
     TelegramInboundMessage,
+    TelegramIngressJob,
     TelegramIngressWorker,
     TelegramPrincipalBinding,
     TelegramPrincipalBindings,
@@ -331,9 +333,36 @@ def test_active_screen_modal_one_time_lan_link_pinning_and_telegram_redaction(tm
     assert stage_guest["integrations"]["knowledge_bank"] == []
 
 
+class _VaultIngressStore:
+    def __init__(self) -> None:
+        self.offset = 0
+        self.admitted_texts: list[str] = []
+        self.stored_replies: list[str] = []
+
+    def next_offset(self) -> int:
+        return self.offset
+
+    def admit(self, msg: TelegramInboundMessage, *, principal_id: str, **_kw: Any) -> TelegramIngressJob:
+        self.offset = msg.update_id + 1
+        self.admitted_texts.append(msg.text or "")
+        return TelegramIngressJob(msg, principal_id, "ingress_admitted", 1)
+
+    def prepare_reply(self, job: TelegramIngressJob, reply: TelegramCoreReply, **_kw: Any) -> TelegramIngressJob:
+        assert job.phase == "ingress_admitted"
+        self.stored_replies.append(reply.text)
+        return replace(job, phase="reply_prepared", revision=2, reply=reply)
+
+    def claim_delivery(self, job: TelegramIngressJob, **_kw: Any) -> TelegramIngressJob:
+        assert job.phase == "reply_prepared"
+        return replace(job, phase="delivery_claimed", revision=3)
+
+    def acknowledge_delivery(self, job: TelegramIngressJob, provider_message_id: str, *, now: datetime) -> None:
+        assert job.phase == "delivery_claimed" and provider_message_id
+
+
 def test_telegram_owner_dm_appends_vault_link_only_to_outgoing_not_store() -> None:
     delivered: list[str] = []
-    stored_replies: list[str] = []
+    store = _VaultIngressStore()
 
     class FakeProvider:
         def poll(self, *, offset: int) -> list[TelegramInboundMessage]:
@@ -345,47 +374,19 @@ def test_telegram_owner_dm_appends_vault_link_only_to_outgoing_not_store() -> No
                 )
             ] if offset == 0 else []
 
-        def send_reply(self, _msg: TelegramInboundMessage, text: str) -> int:
+        def send_reply(self, _msg: TelegramInboundMessage, text: str) -> str:
             delivered.append(text)
-            return 55
+            return "55"
 
     class FakeCore:
         def respond(self, _msg: TelegramInboundMessage, *, principal_id: str, audience: MemoryAudience) -> TelegramCoreReply:
             return TelegramCoreReply("tg:1001", "tg:1001:10", "Ik heb het koppelvak klaargezet.", "h" * 64)
 
-    class FakeJob:
-        def __init__(self, reply: TelegramCoreReply | None = None) -> None:
-            self.reply = reply
-
-    class FakeStore:
-        def __init__(self) -> None:
-            self._off = 0
-
-        def next_offset(self) -> int:
-            return self._off
-
-        def reject(self, *_a: Any, **_kw: Any) -> None:
-            self._off = 2
-
-        def admit(self, *_a: Any, **_kw: Any) -> FakeJob:
-            self._off = 2
-            return FakeJob()
-
-        def prepare_reply(self, _job: FakeJob, reply: TelegramCoreReply, **_kw: Any) -> FakeJob:
-            stored_replies.append(reply.text)
-            return FakeJob(reply)
-
-        def claim_delivery(self, job: FakeJob, **_kw: Any) -> FakeJob:
-            return job
-
-        def acknowledge_delivery(self, *_a: Any, **_kw: Any) -> None:
-            pass
-
     bindings = TelegramPrincipalBindings((TelegramPrincipalBinding(1001, "owner", ("1001",)),))
     worker = TelegramIngressWorker(
         FakeProvider(),  # type: ignore[arg-type]
         FakeCore(),  # type: ignore[arg-type]
-        FakeStore(),  # type: ignore[arg-type]
+        store,  # type: ignore[arg-type]
         bindings,
         pending_vault_marker_reader=lambda: "before:0",
         pending_vault_link_provider=lambda pid, before: (
@@ -396,7 +397,7 @@ def test_telegram_owner_dm_appends_vault_link_only_to_outgoing_not_store() -> No
     )
     assert worker.run_once() == "processed"
     assert len(delivered) == 1 and "vlt_abcdefghijklmnopqrstuvwxyz123456" in delivered[0]
-    assert len(stored_replies) == 1 and "vlt_" not in stored_replies[0]
+    assert len(store.stored_replies) == 1 and "vlt_" not in store.stored_replies[0]
 
 
 def test_first_boot_language_picker_syncs_ui_character_and_voice(tmp_path: Path) -> None:
@@ -549,36 +550,10 @@ def test_reviewer_security_regressions_195(tmp_path: Path) -> None:
                 )
             ] if offset == 0 else []
 
-        def send_reply(self, *_a: Any) -> int:
-            return 1
+        def send_reply(self, *_a: Any) -> str:
+            return "1"
 
-    class MemJob:
-        reply: TelegramCoreReply | None = None
-
-    class MemStore:
-        _o = 0
-        admitted_texts: list[str] = []
-
-        def next_offset(self) -> int:
-            return self._o
-
-        def admit(self, msg: TelegramInboundMessage, **_kw: Any) -> MemJob:
-            self._o = 10
-            self.admitted_texts.append(msg.text or "")
-            return MemJob()
-
-        def prepare_reply(self, _j: MemJob, r: TelegramCoreReply, **_kw: Any) -> MemJob:
-            j = MemJob()
-            j.reply = r
-            return j
-
-        def claim_delivery(self, j: MemJob, **_kw: Any) -> MemJob:
-            return j
-
-        def acknowledge_delivery(self, *_a: Any, **_kw: Any) -> None:
-            pass
-
-    ms = MemStore()
+    ms = _VaultIngressStore()
     w = TelegramIngressWorker(
         SingleMsgProvider(),  # type: ignore[arg-type]
         CheckInCore(),  # type: ignore[arg-type]

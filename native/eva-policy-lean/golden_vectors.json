@@ -59,5 +59,12 @@
     {"name":"paid_failover_allowed_with_explicit_owner_override","auto_fallback_enabled":false,"primary_on_cooldown":false,"is_target_paid_api":true,"target_ready":true,"explicit_owner_override":true,"expected":"allow"},
     {"name":"free_failover_allowed_when_primary_cooling","auto_fallback_enabled":false,"primary_on_cooldown":true,"is_target_paid_api":false,"target_ready":true,"explicit_owner_override":false,"expected":"allow"},
     {"name":"free_failover_denied_when_primary_healthy","auto_fallback_enabled":false,"primary_on_cooldown":false,"is_target_paid_api":false,"target_ready":true,"explicit_owner_override":false,"expected":"deny"}
+  ],
+  "preference_vectors": [
+    {"accepted_count":0,"allowed_masks":[]},
+    {"accepted_count":1,"allowed_masks":[]},
+    {"accepted_count":2,"allowed_masks":[15]},
+    {"accepted_count":3,"allowed_masks":[15]},
+    {"accepted_count":64,"allowed_masks":[15]}
   ]
 }

@@ -10,6 +10,64 @@ from pathlib import Path
 import json
 import subprocess
 
+# Run inside the installed environment. Never call policy() here, as it
+# can admit or revoke a mandate. Identical workers can BOTH be stale.
+INITIATIVE_CHECK = """
+import os
+import sys
+data = {}
+from eva.adapters.credentials.runtime_files import read_runtime_secret_file
+path = os.environ.get("EVA_INITIATIVE_MANDATE_FILE")
+base = os.environ.get("EVA_MCP_AUTONOMY_MANDATE_FILE")
+if not path and base:
+    sibling = Path(base).with_name("initiative-mandate.json")
+    if sibling.exists() or sibling.is_symlink():
+        path = str(sibling)
+if path:
+    data = json.loads(read_runtime_secret_file(path, setting_name="EVA_INITIATIVE_MANDATE_FILE"))
+    if data.get("enabled") is True and "digital_work" in data:
+        digital = data["digital_work"]
+        if (not isinstance(digital, dict)
+                or digital.get("worker_profile_release_sha256") != digital_release["worker_profile_release_sha256"]):
+            report["initiative_profile_mismatch"] = True
+if "--require-self-repair" in sys.argv:
+    # Necessary configuration only. No policy() call, incident or grant change.
+    digital = data.get("digital_work", {})
+    allowed = digital.get("capability_ids") if isinstance(digital, dict) else None
+    required = {"manage_own_runtime_repair", "write_programming_file"}
+    repair = data.get("self_repair")
+    if data.get("enabled") is not True:
+        reason = "disabled"
+    elif (not isinstance(repair, dict) or repair.get("enabled") is not True
+          or set(repair) - {"digital_work"} != {"enabled", "authorization_source"}
+          or not isinstance(repair.get("authorization_source"), str)
+          or not repair["authorization_source"].strip() or len(repair["authorization_source"]) > 1000):
+        reason = "no_repair_authorization"
+    elif "digital_work" in repair:
+        from eva.adapters.postgres.initiative_execution import valid_repair_profile
+        separate = repair["digital_work"]
+        if (data.get("capabilities") != [] or "component_maintenance" in data
+                or not valid_repair_profile(digital, separate)
+                or set(digital) != {"worker_profile_release_sha256", "capability_ids"}
+                or allowed not in (["save_private_draft", "save_work_progress"],
+                                   ["save_work_progress", "save_private_draft"])):
+            reason = "invalid_repair_profile"
+        elif not set(separate["capability_ids"]).issubset(digital_profile.grant().capability_ids):
+            reason = "missing_tools"
+        else:
+            from eva.contracts.canonical_json import canonical_sha256
+            report["repair_profile"] = canonical_sha256(sorted(separate["capability_ids"]))
+            reason = "configured"
+    elif isinstance(allowed, list) and "save_private_draft" in allowed:
+        reason = "isolated_drafts"
+    elif (not isinstance(allowed, list) or not all(isinstance(tool, str) for tool in allowed)
+          or not required.issubset(allowed) or not required.issubset(digital_profile.grant().capability_ids)):
+        reason = "missing_tools"
+    else:
+        reason = "configured"
+    report["repair_config"] = reason
+"""
+
 PROBE = """
 from dataclasses import asdict
 from pathlib import Path
@@ -50,6 +108,14 @@ if sys.argv[1] == 'worker':
         raise RuntimeError('The installed worker has digital work disabled')
     if TimelineScope(UUID(runtime.dashboard_tenant_id), UUID(runtime.dashboard_installation_id)) != settings.service.scope:
         raise RuntimeError('The installed digital worker scope differs')
+if runtime.household_work_config_file is not None:
+    from uuid import UUID
+    from eva.adapters.postgres.operational_timeline import TimelineScope
+    from eva.bootstrap.household_work_composition import load_household_work_authority
+    load_household_work_authority(
+        runtime.household_work_config_file,
+        scope=TimelineScope(UUID(runtime.dashboard_tenant_id), UUID(runtime.dashboard_installation_id)),
+        profile=profile, model_lease_file=Path(runtime.conversation_auth_file))
 if not runtime.delegated_digital_enabled:
     raise RuntimeError('The installed runtime has digital work disabled')
 engine = sa.create_engine(sqlalchemy_postgres_dsn(runtime.database_dsn))
@@ -58,21 +124,22 @@ try:
                                               if _digital_provider(p)))
     bundle = with_completed_contributions(runtime, engine,
         build_external_provider_bundle(providers, engine))
-    digital_release = asdict(build_digital_profile(runtime, bundle).release)
+    digital_profile = build_digital_profile(runtime, bundle)
+    digital_release = asdict(digital_profile.release)
 finally:
     engine.dispose()
-print(json.dumps({
+report = {
     'digital_work': digital_release,
     'shared_provider': asdict(_provider_release()),
     'public_research': asdict(profile.release),
     'household_research': asdict(HouseholdResearchProfile(**asdict(profile)).release),
-}))
-"""
+}
+""" + INITIATIVE_CHECK + "\nprint(json.dumps(report))\n"
 
 
-def installed_profiles(container: str, role: str) -> dict:
+def installed_profiles(container: str, role: str, *flags: str) -> dict:
     result = subprocess.run(
-        ["docker", "exec", "-i", container, "python", "-", role],
+        ["docker", "exec", "-i", container, "python", "-", role, *flags],
         input=PROBE, text=True, capture_output=True, check=True, timeout=30,
     )
     return json.loads(result.stdout)
@@ -83,10 +150,24 @@ def main() -> int:
     parser.add_argument("--core", default="eva2-managed-b-slot3-core")
     parser.add_argument("--worker", default="eva2-managed-b-slot3-delegated-work-worker-1")
     parser.add_argument("--write", type=Path)
+    parser.add_argument("--require-self-repair", action="store_true",
+                        help="Require repair configuration on both roles. Does not authorize or execute work.")
     args = parser.parse_args()
-    core, worker = installed_profiles(args.core, "core"), installed_profiles(args.worker, "worker")
+    flags = ["--require-self-repair"] if args.require_self_repair else []
+    core, worker = installed_profiles(args.core, "core", *flags), installed_profiles(args.worker, "worker", *flags)
+    stale = [value.pop("initiative_profile_mismatch", False) for value in (core, worker)]
     mismatches = [name for name in sorted(core.keys() | worker.keys())
                   if core.get(name) != worker.get(name)]
+    if any(stale):
+        mismatches.append("initiative_worker_profile")
+    if args.require_self_repair:
+        for role, value in (("core", core), ("worker", worker)):
+            reason = value.get("repair_config")
+            if reason != "configured":
+                if reason not in ("disabled", "isolated_drafts", "no_repair_authorization",
+                                  "missing_tools", "invalid_repair_profile"):
+                    reason = "unknown"
+                mismatches.append(f"{role}_repair_{reason}")
     report = {"contract": "EvaInstalledResearchCompatibility/v1",
               "compatible": not mismatches, "mismatched_profiles": mismatches,
               "core": core, "worker": worker,

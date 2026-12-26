@@ -15,10 +15,13 @@ RUN python -m pip install --no-index --find-links=/wheels /wheels/eva2_living_co
     && cp /wheels/eva-release.sha256 /opt/eva/eva-release.sha256 \
     && rm -rf /wheels
 # Source-backed static assets include the on-disk wizard models and client files.
-COPY src src
-COPY deploy/alembic.ini deploy/alembic.ini
-COPY deploy/migrations deploy/migrations
-COPY deploy/schemas deploy/schemas
+COPY --chown=0:10001 src src
+COPY --chown=0:10001 deploy/alembic.ini deploy/alembic.ini
+COPY --chown=0:10001 deploy/migrations deploy/migrations
+COPY --chown=0:10001 deploy/schemas deploy/schemas
+# A restricted checkout can contain 0600 files. Keep the sources root-owned
+# and readable by the runtime group even with a private host umask.
+RUN chmod -R g=rX,o-w src deploy
 ENV PYTHONPATH=/opt/eva/src HOME=/var/lib/eva
 USER 10001:10001
 ENTRYPOINT ["python", "-m", "eva.bootstrap.compose_appliance"]

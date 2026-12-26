@@ -14,7 +14,7 @@ from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
 from eva.application.conversation import ConversationModelUsage, IdentityProfile
 from eva.application.free_will import FreeWillDecision, SensoryDecisionWorker
 from eva.bootstrap.native_initiative_work import admit_initiative_review
-from tests.postgres.test_owner_initiatives import costless_native, NOW
+from tests.support.native_initiative import costless_native, NOW
 from tests.postgres.test_runtime_resource_usage import _budget
 
 
@@ -155,3 +155,56 @@ def test_subscription_read_keeps_legacy_budget_source_pin(review_setup):
         budget.read_usage_counts(principal_id=old.principal_id, now=NOW)
     budget._source_budget_sha256 = original
     _assert_old_ledger_unchanged(review_setup)
+
+
+@pytest.mark.parametrize("with_day", [False, True])
+def test_contact_regranted_during_model_preserves_measured_rejection(costless_native, with_day):
+    import json
+    from unittest.mock import Mock
+    from eva.contracts.canonical_json import canonical_sha256
+
+    auth, old, _, control, _, path, policy = costless_native
+    control.stop(old.intent_id, now=NOW)
+    policy["private_contact"] = {"enabled": True, "channel": "telegram", "owner_principal_id": old.principal_id}
+    path.write_text(json.dumps(policy))
+    store = PostgresSensoryEventStore(control._engine, tenant_id=old.tenant_id,
+        installation_id=old.installation_id, initiative_principal_id=old.principal_id,
+        initiative_authorizer=auth.policy, context_reviews_only=True)
+    assert store.schedule_context_review(now=NOW) == "scheduled"
+    calls = []
+
+    def decide(event, *args, **kwargs):
+        calls.append(event)
+        assert kwargs["private_contact_allowed"] is True
+        assert (kwargs.get("private_day_context") is not None) is with_day
+        for enabled in (False, True):
+            previous = auth.policy()[1]
+            policy["private_contact"]["enabled"] = enabled
+            path.write_text(json.dumps(policy))
+            candidate = canonical_sha256({k: v for k, v in policy.items() if k != "enabled"})
+            assert auth.admit_revision(previous, candidate)["status"] == "revised"
+        return FreeWillDecision("respond", "previous grant", 1, "fixture", expression="Do not deliver",
+            usage=ConversationModelUsage.measured(model_attempts=1, tool_calls=0, input_tokens=100, output_tokens=20))
+
+    model = Mock(spec=["existing_subscription_autonomy", "evaluate_sensory_event"],
+                 existing_subscription_autonomy=lambda **_: True, evaluate_sensory_event=decide,
+                 supports_private_context_search=False)
+    budget = SimpleNamespace(read_usage_counts=lambda **_: (0, 0), _day=lambda now: now.date())
+    worker = SensoryDecisionWorker(store, model, Mock(spec=["recall_for_presence"], recall_for_presence=lambda query: object()),
+        IdentityProfile("Eva", "Fixture", ("Honest",), 80), tenant_id=old.tenant_id,
+        installation_id=old.installation_id, principal_id=old.principal_id,
+        context_review_budget=budget, context_review_authorizer=auth.policy,
+        context_review_admission=lambda claim, now: admit_initiative_review(auth, model, budget, claim, now=now),
+        private_day_context_reader=(lambda now: {"available": True, "sources": [], "as_of": now.isoformat()}) if with_day else None,
+        private_day_context_revalidator=(lambda *a, **kw: True) if with_day else None, clock=lambda: NOW)
+    assert worker.run_once(now=NOW) == "failed"
+    assert len(calls) == 1
+    events = store._timeline.events("sensory:" + calls[0].source_event_id)
+    assert events[-1].event_type == "WILL_DECISION_REJECTED"
+    assert not any(e.event_type == "WILL_ATTENTION_CANCELLED" for e in events)
+    data = events[-1].payload["data"]
+    assert isinstance(data, dict) and isinstance(data["usage"], dict)
+    assert data["usage"]["input_tokens"] == 100 and data["usage"]["output_tokens"] == 20
+    assert data["effects_applied"] is data["automatic_retry"] is False
+    assert store.claim_next_expression(now=NOW) is None
+    assert worker.run_once(now=NOW) == "idle" and len(calls) == 1

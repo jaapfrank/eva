@@ -13,7 +13,7 @@ from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
 from eva.application.conversation import IdentityProfile
 from eva.application.free_will import FreeWillDecision, ProactiveExpressionWorker, SensoryDecisionWorker
 from eva.contracts.canonical_json import canonical_sha256
-from tests.postgres.test_owner_initiatives import costless_native, NOW
+from tests.support.native_initiative import costless_native, NOW
 from tests.postgres.test_household_observation_initiative import _binding, _shared
 
 
@@ -184,6 +184,12 @@ def test_transport_ambiguity_blocks_replay_and_scheduler(costless_native):
         before_send=lambda claim: store.authorize_private_expression(claim, now=NOW))
     assert worker.run_once(now=NOW) == "failed"
     assert store._timeline.load(original.thread_id).phase == "expression_ambiguous"
+    assert original is not None
+    terminal = store._timeline.events(original.thread_id)[-1].payload["data"]
+    assert isinstance(terminal, dict)
+    assert "synthetic ambiguous acceptance" not in repr(terminal)
+    assert terminal["source_event_id"] == sent[0].source_event_id
+    assert "provider_dispatched" not in terminal
     assert worker.run_once(now=NOW + timedelta(days=1)) == "idle"
     assert store.schedule_context_review(now=NOW + timedelta(days=1)) == "idle"
     assert len(sent) == 1

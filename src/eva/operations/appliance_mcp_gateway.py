@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import inspect
 import json
 import socket
@@ -19,6 +18,7 @@ from eva.operations.mcp_plugins import UniversalIntegrationHub
 from eva.operations.mcp_plugins.atelier_and_missions import validate_capability_python_ast
 from eva.operations.mcp_plugins.catalog import BUILTIN_TOOL_DEFINITIONS, build_appliance_gateway_catalog, gateway_tool_rows
 from eva.operations.mcp_plugins.common import canonical_safe_value, detect_local_unifi_console, ensure_gateway_runtime_files
+from eva.operations.mcp_plugins.http_access import GatewayAccess
 
 _HANDLERS = {item["name"]: item["handler"] for item in BUILTIN_TOOL_DEFINITIONS}
 
@@ -86,7 +86,7 @@ def _make_tool_fn(hub: UniversalIntegrationHub, name: str) -> Any:
 
 async def _send_json(send: Any, status: int, payload: Any) -> None:
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json; charset=utf-8"), (b"content-length", str(len(raw)).encode("ascii")), (b"cache-control", b"no-store")]})
+    await send({"type": "http.response.start", "status": status, "headers": ([(b"retry-after", b"1")] if status == 429 else []) + [(b"content-type", b"application/json; charset=utf-8"), (b"content-length", str(len(raw)).encode("ascii")), (b"cache-control", b"no-store")]})
     await send({"type": "http.response.body", "body": raw})
 
 
@@ -105,6 +105,7 @@ class ApplianceMcpGatewayServer:
     """Authenticated StreamableHTTP (`/mcp`) + ContextForge (`/tools`, `/gateways`, `/rpc`) ASGI server."""
 
     def __init__(self, address: tuple[str, int], *, hub: UniversalIntegrationHub, gateway_token: str, registration_token: str) -> None:
+        self._access = GatewayAccess()
         self.hub = hub
         self.gateway_token = gateway_token
         self.registration_token = registration_token
@@ -121,13 +122,6 @@ class ApplianceMcpGatewayServer:
 
         self._uvicorn = uvicorn.Server(uvicorn.Config(_entry, interface="asgi3", log_level="error", lifespan="on"))
 
-    def _check_bearer(self, headers: dict[bytes, bytes], *, allow_registration: bool = False) -> bool:
-        hdr = headers.get(b"authorization", b"").decode("latin1").strip()
-        if not hdr.startswith("Bearer "):
-            return False
-        cand = hdr[7:].strip()
-        return hmac.compare_digest(cand, self.gateway_token) or (allow_registration and hmac.compare_digest(cand, self.registration_token))
-
     async def _asgi_app(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self._mcp_app(scope, receive, send)
@@ -136,17 +130,17 @@ class ApplianceMcpGatewayServer:
         if path == "/health" and method == "GET":
             await _send_json(send, 200, {"status": "healthy", "transport": "mcp_streamable_http"})
             return
-        hdrs = {k.lower(): v for k, v in scope.get("headers", [])}
-        if path.startswith("/mcp"):
-            if not self._check_bearer(hdrs, allow_registration=False):
-                await _send_json(send, 401, {"error": "unauthorized"})
+        registry = path == "/gateways" or (path == "/tools" and method == "GET")
+        if registry or path.startswith("/mcp") or (path == "/rpc" and method == "POST"):
+            status = self._access.check(scope.get("headers", []), gateway=self.gateway_token,
+                                        registration=self.registration_token, allow_registration=registry)
+            if status != 200:
+                await _send_json(send, status, {"error": "unauthorized" if status == 401 else "rate_limited"})
                 return
+        if path.startswith("/mcp"):
             await self._mcp_app(scope, receive, send)
             return
         if path == "/tools" and method == "GET":
-            if not self._check_bearer(hdrs, allow_registration=True):
-                await _send_json(send, 401, {"error": "unauthorized"})
-                return
             gw_id = (parse_qs(scope.get("query_string", b"").decode("latin1")).get("gateway_id") or [""])[0]
             rows = (
                 await asyncio.to_thread(self.hub.discover_upstream_tools, gw_id)
@@ -156,9 +150,6 @@ class ApplianceMcpGatewayServer:
             await _send_json(send, 200, {"tools": rows, "nextCursor": None})
             return
         if path == "/gateways":
-            if not self._check_bearer(hdrs, allow_registration=True):
-                await _send_json(send, 401, {"error": "unauthorized"})
-                return
             if method == "GET":
                 await _send_json(send, 200, {"gateways": await asyncio.to_thread(self.hub.list_registered_gateways)})
                 return
@@ -166,13 +157,10 @@ class ApplianceMcpGatewayServer:
                 try:
                     req_body = await _read_json(receive)
                     await _send_json(send, 200, await asyncio.to_thread(self.hub.register_gateway, req_body))
-                except Exception as exc:
-                    await _send_json(send, 400, {"error": str(exc)[:180]})
+                except Exception:
+                    await _send_json(send, 400, {"error": "invalid_registration"})
                 return
         if path == "/rpc" and method == "POST":
-            if not self._check_bearer(hdrs, allow_registration=False):
-                await _send_json(send, 401, {"error": "unauthorized"})
-                return
             req = await _read_json(receive)
             rpc_id, m = req.get("id"), req.get("method")
             raw_p = req.get("params")

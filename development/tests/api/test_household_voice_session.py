@@ -98,3 +98,20 @@ def test_household_work_transport_stays_disabled_without_explicit_composition():
     assert client.post(PATH + "/work/open", json=DEVICE).status_code == 401
     assert client.post(PATH + "/work/open", headers=HEADERS, json={**DEVICE, "device_id": "b"*32}).status_code == 403
     assert runtime.turns == []
+
+
+def test_room_comes_only_from_admitted_pair_and_stays_out_of_the_transcript():
+    from eva.application.voice_origin import current_origin
+    client, runtime, _ = setup()
+    setattr(runtime, "_voice_room", lambda satellite, device: "Room A" if device == DEVICE["device_id"] else None)
+    original = runtime.respond
+    def respond(turn):
+        station = current_origin(turn)
+        assert station and station.room == "Room A"
+        return original(turn)
+    runtime.respond = respond
+    data = {**payload(), **DEVICE}
+    assert client.post(PATH+"/ready", headers=HEADERS, json=DEVICE).json()["room"] == "Room A"
+    assert client.post(PATH+"/respond", headers=HEADERS, json={**data,"room":"Room B"}).status_code == 422
+    assert '"final"' in client.post(PATH+"/respond", headers=HEADERS, json=data).text
+    assert runtime.turns[0].text == data["text"] and current_origin(runtime.turns[0]) is None

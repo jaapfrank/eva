@@ -140,7 +140,7 @@ def _stage_code(begin: str, end: str) -> str:
 POCKET_DROP_CODE = (
     _stage_code("    function syncLiveCallUi(", "    window.addEventListener('online'")
     + _stage_code("    function admitPocketVoiceUi(", "    async function toggleRealtimeLiveCall(")
-    + _stage_code("    function startHybridContinuousVoiceSession(", "    async function startOpenAiOrCodexWebrtcSession(")
+    + _stage_code("    function startHybridContinuousVoiceSession(", "    async function startUnifiedLiveSession(")
 )
 
 POCKET_DROP = r"""

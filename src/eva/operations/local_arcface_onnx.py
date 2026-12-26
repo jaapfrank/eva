@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import threading
 import time
+import weakref
 from typing import Any
 
 from eva.data_paths import runtime_data_dir
@@ -28,6 +29,7 @@ _ARCFACE_DST_5PTS = (
 MAX_IMAGE_BYTES = 6 * 1024 * 1024
 MAX_PIXELS = 20_000_000
 _VERIFIED_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_RECOGNIZER_IDLE_SECONDS = 5.0
 _ENGINE_LOCK = threading.Lock()
 _SHARED_ENGINE: LocalArcFaceEngine | None = None
 _SHARED_ENGINE_KEY: str = ""
@@ -122,11 +124,16 @@ def _bbox_iou(box_a: Any, box_b: Any) -> float:
     return inter / max(1e-6, area_a + area_b - inter)
 
 
+class RecognitionUnavailable(RuntimeError):
+    """The pinned recognizer could not be loaded."""
+
+
 class LocalArcFaceEngine:
     """Pure `onnxruntime` + `numpy` + `Pillow` CPU SCRFD + ArcFace extractor."""
 
     busy: int = 0
     last_used: float = 0.0
+    _rec_timer: threading.Timer | None = None
 
     def __init__(self, models: dict[str, Path]) -> None:
         import onnxruntime as ort  # type: ignore[import-not-found]
@@ -142,15 +149,50 @@ class LocalArcFaceEngine:
         self._det = ort.InferenceSession(
             str(models["det_10g.onnx"]), sess_options=opts, providers=["CPUExecutionProvider"]
         )
-        self._rec = ort.InferenceSession(
-            str(models["w600k_r50.onnx"]), sess_options=opts, providers=["CPUExecutionProvider"]
-        )
+        # Counting and frames without usable landmarks need only the detector.
+        self._rec_path = models["w600k_r50.onnx"]
+        self._options = opts
+        self._ort = ort
+        self._rec: Any = None
         self._det_in = self._det.get_inputs()[0].name
         self._det_outs = [o.name for o in self._det.get_outputs()]
-        self._rec_in = self._rec.get_inputs()[0].name
+        self._rec_in = ""
         self._infer_lock = threading.Lock()
         self.busy = 0
         self.last_used = time.monotonic()
+
+    def _schedule_recognizer_release(self, delay: float) -> None:
+        timer = threading.Timer(delay, _release_recognizer, args=(weakref.ref(self),))
+        timer.daemon = True
+        timer.start()
+        self._rec_timer = timer
+
+    def _recognize(self, blob: Any) -> Any:
+        with self._infer_lock:
+            if self._rec is None:
+                try:
+                    def identity():
+                        info = self._rec_path.stat()
+                        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+                    before = identity()
+                    if _sha256_file(self._rec_path) != PINNED_MODEL_HASHES["w600k_r50.onnx"]:
+                        raise ValueError()
+                    session = self._ort.InferenceSession(
+                        str(self._rec_path), sess_options=self._options, providers=["CPUExecutionProvider"]
+                    )
+                    if before != identity():
+                        raise ValueError()
+                    self._rec_in = session.get_inputs()[0].name
+                except Exception:
+                    raise RecognitionUnavailable("Lokale gezichtsherkenning is niet beschikbaar.") from None
+                self._rec = session
+            try:
+                return self._rec.run(None, {self._rec_in: blob})[0]
+            finally:
+                self._rec_used = time.monotonic()
+                if self._rec_timer is None:
+                    self._schedule_recognizer_release(_RECOGNIZER_IDLE_SECONDS)
 
     def _detect_on_pil(
         self,
@@ -238,10 +280,12 @@ class LocalArcFaceEngine:
             with _ENGINE_LOCK:
                 self.busy -= 1
                 self.last_used = time.monotonic()
+                idle = self.busy == 0
+            if idle:
+                _trim_native_heap()
 
-    def _extract_faces_impl(
-        self, image_bytes: bytes, *, det_thresh: float = 0.50, max_faces: int = 8
-    ) -> list[dict[str, Any]]:
+    @staticmethod
+    def _decode(image_bytes: bytes, *, still_format: str | None = None):
         if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
             raise ValueError("Afbeelding ontbreekt of is groter dan 6 MB")
         import numpy as _np  # type: ignore[import-not-found]
@@ -250,18 +294,26 @@ class LocalArcFaceEngine:
         np: Any = _np
 
         try:
-            opened_ctx = Image.open(io.BytesIO(image_bytes))
+            opened_ctx = Image.open(io.BytesIO(image_bytes), formats=[still_format] if still_format else None)
         except Exception as exc:
             raise ValueError("Ongeldig of onleesbaar afbeeldingsbestand") from exc
         with opened_ctx as opened:
+            if still_format and getattr(opened, "is_animated", False):
+                raise ValueError("A single frame is required")
             if opened.width * opened.height > MAX_PIXELS:
                 raise ValueError("Afbeeldingsresolutie overschrijdt limiet")
             try:
                 pil_rgb = ImageOps.exif_transpose(opened).convert("RGB")
             except Exception as exc:
                 raise ValueError("Afbeelding kon niet worden gedecodeerd") from exc
-            orig_w, orig_h = pil_rgb.size
-            full_arr = np.asarray(pil_rgb)  # uint8: a 4K float32 copy would cost ~100 MB
+            return pil_rgb, np, Image
+
+    def _extract_faces_impl(
+        self, image_bytes: bytes, *, det_thresh: float = 0.50, max_faces: int = 8
+    ) -> list[dict[str, Any]]:
+        pil_rgb, np, Image = self._decode(image_bytes)
+        orig_w, orig_h = pil_rgb.size
+        full_arr = np.asarray(pil_rgb)  # uint8: a 4K float32 copy would cost ~100 MB
 
         highres = max(orig_w, orig_h) >= 1600
         detections = self._detect_on_pil(pil_rgb, det_thresh=det_thresh, max_faces=max_faces, np=np, image_cls=Image)
@@ -345,8 +397,7 @@ class LocalArcFaceEngine:
                 resample=Image.Resampling.BILINEAR,
             )
             rec_blob = ((np.asarray(aligned_pil, dtype=np.float32) - 127.5) / 127.5).transpose(2, 0, 1)[None, ...]
-            with self._infer_lock:
-                rec_out: Any = self._rec.run(None, {self._rec_in: rec_blob})[0]
+            rec_out: Any = self._recognize(rec_blob)
             emb_raw = rec_out.reshape(-1)
             norm = float(np.linalg.norm(emb_raw))
             if not math.isfinite(norm) or norm <= 1e-6 or emb_raw.shape[0] != 512:
@@ -370,6 +421,21 @@ class LocalArcFaceEngine:
                 }
             )
         return out_faces
+
+
+def _release_recognizer(reference: weakref.ReferenceType[LocalArcFaceEngine]) -> None:
+    engine = reference()
+    if engine is None:
+        return
+    with engine._infer_lock:
+        engine._rec_timer = None
+        remaining = _RECOGNIZER_IDLE_SECONDS - (time.monotonic() - engine._rec_used)
+        if remaining > 0:
+            engine._schedule_recognizer_release(remaining)
+            return
+        engine._rec = None
+        engine._rec_in = ""
+    _trim_native_heap()
 
 
 def _release_if_idle() -> None:
@@ -422,8 +488,34 @@ def get_shared_arcface_engine(model_root: Path | str | None = None) -> LocalArcF
         return _SHARED_ENGINE
 
 
+def count_visible_faces(image_bytes: bytes, media_type: str) -> int | None:
+    """Count up to eight local detections. No recognition, vectors or profiles."""
+    formats = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}
+    if media_type not in formats:
+        raise ValueError("Unsupported still image")
+    frame, np, image_cls = LocalArcFaceEngine._decode(image_bytes, still_format=formats[media_type])
+    engine = get_shared_arcface_engine()
+    if engine is None:
+        return None
+    with _ENGINE_LOCK:
+        engine.busy += 1
+    try:
+        candidates = engine._detect_on_pil(frame, det_thresh=0.60, max_faces=8, np=np, image_cls=image_cls)
+        return sum(1 for score, box, _ in candidates if math.isfinite(score) and 0.60 <= score <= 1
+                   and all(math.isfinite(float(v)) for v in box)
+                   and 0 <= box[0] < box[2] <= frame.width and 0 <= box[1] < box[3] <= frame.height)
+    finally:
+        with _ENGINE_LOCK:
+            engine.busy -= 1
+            engine.last_used = time.monotonic()
+            idle = engine.busy == 0
+        if idle:
+            _trim_native_heap()
+
+
 __all__ = [
     "LocalArcFaceEngine",
+    "count_visible_faces",
     "PINNED_MODEL_HASHES",
     "get_shared_arcface_engine",
     "resolve_pinned_buffalo_models",

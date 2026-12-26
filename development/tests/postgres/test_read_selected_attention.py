@@ -1,4 +1,5 @@
 """Native read receipts select a real retained source outside the newest events."""
+from dataclasses import replace
 from datetime import timedelta
 import pytest
 from eva.adapters.connectors.home_assistant_events import HomeAssistantEventStream
@@ -13,7 +14,7 @@ from tests.postgres.test_initiative_source_outcomes import _read,_finish
 from tests.postgres.test_source_attention import signal
 
 
-@pytest.mark.parametrize("state",["covered","absent","revoked","write"])
+@pytest.mark.parametrize("state",["covered","absent","revoked","write","ordered","ambiguous"])
 def test_exact_native_read_source_is_offered_then_watch_survives(state,native_digital):
     f=native_digital;_,work=admitted(f);call=started(f,work)
     observation={"success":True,"http_status":200,"truncated":False,"response_json":'{"entity_id":"sensor.target","state":"1"}'}
@@ -23,7 +24,13 @@ def test_exact_native_read_source_is_offered_then_watch_survives(state,native_di
     else: assert outcomes[0]["verified_reads"][0]["attention_selectors"][0]["selector_value"]=="sensor.target"
     receipt_hashes=[(e.sequence,e.payload_sha256) for e in timeline.events(thread)]
     target=signal("read-selected-target",NOW-timedelta(minutes=20),"sensor.target")
-    if state!="absent": f.sensory.retain(target)
+    if state in ("ordered", "ambiguous"):
+        previous = signal("read-selected-previous", target.occurred_at, "sensor.target", old="2", new="0")
+        for value, micros in ((target, 850000), (previous, 850000 if state == "ambiguous" else 350000)):
+            stamp = (value.occurred_at + timedelta(microseconds=micros)).isoformat()
+            f.sensory.retain(replace(value, payload={**value.payload, "time_fired": stamp}))
+    elif state!="absent":
+        f.sensory.retain(target)
     for i in range(12):f.sensory.retain(signal("noisy-source-"+str(i),NOW-timedelta(seconds=10),"sensor.noise_"+str(i)))
     stream=HomeAssistantEventStream(base_url="http://synthetic.invalid",token="synthetic-only",admitted_domains=("light",) if state=="revoked" else ("sensor",))
     store=PostgresSensoryEventStore(f.control._engine,tenant_id=f.claim.tenant_id,installation_id=f.claim.installation_id,
@@ -32,7 +39,10 @@ def test_exact_native_read_source_is_offered_then_watch_survives(state,native_di
     assert store.schedule_context_review(now=NOW,source_outcomes=outcomes)=="scheduled"
     claim=store.claim_next(now=NOW);values=claim.event.payload["life_context"]["observations"]
     selected=[v for v in values if v["source_event_id"]==target.source_event_id]
-    if state!="covered":
+    if state == "ambiguous":
+        assert isinstance(values, list)
+        assert all(isinstance(v, dict) and v.get("entity_id") != "sensor.target" for v in values)
+    if state not in ("covered", "ordered"):
         assert selected==[]
         assert [(e.sequence,e.payload_sha256) for e in timeline.events(thread)]==receipt_hashes
         return
