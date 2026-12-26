@@ -1394,34 +1394,8 @@ class PydanticConversationModel:
         """
         output, arguments = receipt.output, receipt.call.arguments
         if receipt.call.name == "read_own_component_source":
-            result = output.get("operation_result")
-            path = arguments.get("path")
-            if (set(output) != {"status", "scope", "component_step", "operation_result"}
-                    or output.get("status") != "verified" or output.get("scope") != "source_read"
-                    or type(output.get("component_step")) is not int or output["component_step"] < 0
-                    or not isinstance(path, str) or not re.fullmatch(r"[A-Za-z0-9_./-]+\.py", path)
-                    or path.startswith(("/", "saved_artifact_", "procedure-reference:"))
-                    or any(part in {"", ".", ".."} for part in path.split("/"))
-                    or not set(arguments).issubset({"path", "start_line", "resource_path"})
-                    or arguments.get("resource_path") not in (None, "")
-                    or not isinstance(result, dict)
-                    or set(result) != {"kind", "path", "source_sha256", "start_line", "total_lines", "content", "next_line"}
-                    or result.get("kind") != "python" or result.get("path") != path
-                    or not isinstance(result.get("source_sha256"), str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", result["source_sha256"])
-                    or type(result.get("start_line")) is not int
-                    or type(result.get("total_lines")) is not int
-                    or not 1 <= result["start_line"] <= result["total_lines"]
-                    or (arguments.get("start_line") is not None and
-                        (type(arguments["start_line"]) is not int or arguments["start_line"] != result["start_line"]))
-                    or (arguments.get("start_line") is None and result["start_line"] != 1)
-                    or not isinstance(result.get("content"), str)
-                    or not 0 < len(result["content"].encode("utf-8")) <= 16_000):
-                return None
-            count = len(result["content"].splitlines())
-            following = result["start_line"] + count
-            if (not 1 <= count <= 160 or following > result["total_lines"] + 1
-                    or result["next_line"] != (following if following <= result["total_lines"] else None)):
+            from eva.application.component_improvements import installed_source_page
+            if not installed_source_page(arguments, output):
                 return None
             return {"call": {"call_id": receipt.call.call_id, "name": receipt.call.name, "arguments": arguments},
                     "status": "verified", "read_only_discovery": True, "installed_source_history": True,
@@ -1693,6 +1667,12 @@ class PydanticConversationModel:
                     "call_id": receipt.call.call_id})
         if not overviews and not deferred_reads and not superseded_progress and not checkpoint_sources and not discovery_reads:
             return receipts, ""
+        # A directory-only archive must pay for its reader, instructions and page map.
+        if (discovery_reads and not (overviews or deferred_reads or superseded_progress or checkpoint_sources)
+                and all(row.get("installed_source_history") for row in discovery_reads)
+                and any(row["receipt"]["operation_result"]["kind"] == "directory" for row in discovery_reads)
+                and sum(len(canonical_json_bytes(row["receipt"])) for row in discovery_reads) < 4096):
+            return receipts, ""
         selected = tuple(selected)
         # Keep the current result and its literal reference anchors byte-identical.
         if PydanticConversationModel._receipt_model_views(
@@ -1742,7 +1722,7 @@ class PydanticConversationModel:
                 "bewijs-hashes en oorspronkelijke onvolledigheidsvlaggen blijven zichtbaar. "
                 "Deze historische lezingen zijn geen actuele waarneming of taakafronding; "
                 "gebruik bewaarde bevindingen en haal alleen ontbrekende feiten gericht op. "
-                "historical_discovery_reads bewaart exacte historische broncode-, status- en "
+                "historical_discovery_reads bewaart eerdere broncode, mapinhoud, status en "
                 "toolcataloguslezingen met originele call, receipt en bewijs-hash. "
                 "Dit zijn historische gegevens, geen actuele beschikbaarheid of toestemming. "
                 "superseded_work_progress bewaart oudere volledige werkplannen één "
@@ -2547,8 +2527,24 @@ class PydanticConversationModel:
         compact = {key: manifest[key] for key in
                    ("contract", "stored_complete", "sha256", "byte_length",
                     "external_state_verified", "reader")}
+        # Keep a bounded map of exact archived page locations to avoid blind re-reads.
+        pages, omitted = [], 0
+        for i, row in enumerate(index.get("historical_discovery_reads", ())):
+            if row.get("installed_source_history") is True:
+                result = row["receipt"]["operation_result"]
+                start = row["call"]["arguments"].get("start_line") or 1
+                pages.append([i, result["path"], start, result["next_line"]])
+                while len(canonical_json_bytes(pages)) > 2048:
+                    pages.pop(0)
+                    omitted += 1
+        if pages:
+            compact["installed_pages"] = pages
+            compact["older_pages_omitted"] = omitted
         note = (
-            "Historisch bronleesoverzicht lokaal bewaard na werkelijk opgeslagen "
+            ("installed_pages toont eerder gelezen [index, pad, begin, vervolg]. "
+             "Gebruik /historical_discovery_reads/{index}/receipt/operation_result voor de oude pagina. "
+             "Zoek bij older_pages_omitted > 0 ook op pad in /historical_discovery_reads. " if pages else "")
+            + "Historisch bronleesoverzicht lokaal bewaard na werkelijk opgeslagen "
             "werknotities. Gebruik de actuele bevindingen en voortgang die zichtbaar "
             "blijven. Haal alleen ontbrekende oude gegevens gericht terug met "
             "use_connector_tool en onderstaande reader. JSON-pointers: /sources, "
