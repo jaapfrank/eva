@@ -613,20 +613,18 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
         except (OSError, RuntimeError, ValueError):
             return "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
 
-    # The outer SSE transport sends keepalives while Core is working. Its
-    # caller may disconnect, so never enqueue or broadcast a late result.
+    # Never enqueue or broadcast a late result after the SSE caller disconnects.
     if speaker_turn := getattr(call, "speaker_turn", None):
         from functools import partial
         prepare = partial(prepare, speaker_turn=speaker_turn)
     done = threading.Event()
-    from eva.operations.spoken_continuation import DISCONNECTED, Superseded, deliver_once
+    from eva.operations.spoken_continuation import DISCONNECTED, Superseded, deliver_once, note_guest_turn
     closed = DISCONNECTED.get()
     deadline = time.monotonic() + timeout
     from eva.operations.wall_request import destination
     target = destination.get()
     expired = "Ik kreeg niet op tijd antwoord. Ik kan niet bevestigen wat er is gelukt."
     result = expired
-
     def work():
         nonlocal result
         handle = service._foreground_work.begin()
@@ -635,6 +633,8 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             # Only negotiated shared calls have a server-side sample gate.
             gated = sid in getattr(service, "_voice_sample_gates", {})
             prompt, audience, member = prepare(service, clean, session_id=sid, **({"claim": True} if gated else {}))
+            if audience == "guest":
+                note_guest_turn(call)
             if not prompt or len(prompt.encode("utf-8")) > 4096:
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"
                 return

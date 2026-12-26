@@ -355,9 +355,12 @@ def test_requested_wall_document_requires_current_speaker_and_only_reads_heading
     who[0] = "owner"
     service._try_core_conversation_turn.return_value = ("Het staat op het scherm.", None)
     refusal = submit_voice_turn(service, dict(first, turn_id="third"))
+    from eva.application.direct_contact import after_unbound_turn
+    assert after_unbound_turn(service._try_core_conversation_turn.call_args.args[0])
     assert "screen_text" not in refusal and "staat op" not in refusal["text"]
     service._try_core_conversation_turn.return_value = ("De bibliotheek sluit om vijf uur.", None)
     compact = submit_voice_turn(service, dict(first, turn_id="compact"))
+    assert not after_unbound_turn(service._try_core_conversation_turn.call_args.args[0])
     assert compact["screen_text"] == "De bibliotheek sluit om vijf uur."
     assert compact["text"] != compact["screen_text"]
     for tid, status in (("ready", "De muziek speelt."), ("missing", "Ik zoek nog een geschikte bediening.")):

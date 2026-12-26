@@ -9,7 +9,7 @@ from typing import Any
 from eva.application.background_execution import has_background_execution
 from eva.application.character_style import public_style
 from eva.application.conversation import IdentityProfile, RecentConversationMessage
-from eva.application.direct_contact import after_unbound_turn, contact_text
+from eva.application.direct_contact import after_unbound_turn, contact_text, split_device
 from eva.application.outcome_learning import clarification_signal
 
 DIRECT_REPLY = (
@@ -72,7 +72,8 @@ _VOICE_SCORE = re.compile(
 
 def spoken_message(text: str) -> str:
     """Hide the recognition score in model input only. Never change audience or evidence."""
-    return _VOICE_SCORE.sub(r"\1]", text, count=1)
+    device, rest = split_device(text)
+    return device + _VOICE_SCORE.sub(r"\1]", rest, count=1)
 
 
 def conversation_prompt(turn) -> str:

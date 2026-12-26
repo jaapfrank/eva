@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from eva.application.direct_contact import UNBOUND_TURN
 from eva.operations import spoken_continuation as growing
 from eva.operations.appliance_realtime_voice import CodexVoiceCall, _LoopbackEvaVoiceBridge
 from eva.operations.voice_speaker_routing import live_codex_reply
@@ -90,8 +91,11 @@ def test_other_calls_members_and_guests_are_never_combined():
     t.start()
     try:
         assert entered.wait(1)
-        for args in [(a, "guest", None), (b, "household_member", "p"), (a, "household_member", "q")]:
-            assert run(args[0], args[1], args[2], MID) == (MID, None)
+        growing.note_guest_turn(a)
+        assert run(a, "guest", None, MID) == (MID, None)
+        assert run(b, "household_member", "p", MID) == (MID, None)
+        # The same session crossed a speaker boundary, even without a display name.
+        assert run(a, "household_member", "q", MID) == (UNBOUND_TURN + MID, None)
     finally:
         finish.set()
         t.join(3)

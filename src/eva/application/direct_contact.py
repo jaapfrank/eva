@@ -9,6 +9,21 @@ if TYPE_CHECKING:
 # This prefix is presentation metadata, never a source of authority.
 UNBOUND_TURN = "[Vorige zin niet gekoppeld aan deze spreker] "
 _SPEAKER = re.compile(r"^\[Stemherkenning: geverifieerde spreker is [^\[\]\n]{1,120} \(\d{1,3}% stemmatch\)\]\s*")
+_DEVICE = re.compile(r"^\[Apparaat voor dit gesprek\. [^\[\]\r\n]{1,1024}\] ")
+
+
+def split_device(text: str) -> tuple[str, str]:
+    """Separate one presentation prefix. Never use it to authorize actions."""
+    device = _DEVICE.match(text)
+    return (device[0], text[device.end():]) if device else ("", text)
+
+
+def mark_unbound_turn(prompt: str, heard: str) -> str:
+    """Keep the break before optional display instructions and outside the spoken words."""
+    device, rest = split_device(prompt[:-len(heard)])
+    speaker = _SPEAKER.match(rest)
+    end = speaker.end() if speaker else 0
+    return device + rest[:end] + UNBOUND_TURN + rest[end:] + heard
 
 
 def current_utterance(text: str) -> str:
@@ -17,7 +32,8 @@ def current_utterance(text: str) -> str:
 
 def after_unbound_turn(text: str) -> bool:
     """A negative hint about continuity only. Never an identity or permission."""
-    return _SPEAKER.sub("", text.strip()).startswith(UNBOUND_TURN)
+    _, rest = split_device(text.strip())
+    return _SPEAKER.sub("", rest).startswith(UNBOUND_TURN)
 
 
 # A full utterance only. Assent, corrections, status and references to prior

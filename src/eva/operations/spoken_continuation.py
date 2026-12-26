@@ -34,6 +34,14 @@ def _extends(short: str, long: str):
             or len(extra) > 2 and extra[0] in ".!?" and extra[1].isspace())
 
 
+def note_guest_turn(call):
+    """Record the boundary even when a guest request never reaches Core."""
+    extensions = getattr(call, "extensions", None)
+    if isinstance(extensions, dict):
+        with _CHANGED:
+            extensions[_UNBOUND] = True
+
+
 def deliver_once(service, call, prompt, audience, member, heard, deadline, verify, submit):
     """Never debounce ordinary speech. Keep one waiting tail per active prefix.
 
@@ -55,18 +63,16 @@ def deliver_once(service, call, prompt, audience, member, heard, deadline, verif
     # Keep one bit on this call only. Never copy a guest utterance into
     # someone's private journal or treat a later match as retrospective consent.
     extensions = getattr(call, "extensions", None)
-    if isinstance(extensions, dict):
+    if isinstance(extensions, dict) and audience in {"owner", "household_member"}:
         with _CHANGED:
-            if audience == "guest":
-                extensions[_UNBOUND] = True
-            elif audience in {"owner", "household_member"} and extensions.pop(_UNBOUND, False):
-                from eva.application.direct_contact import UNBOUND_TURN
-                if heard and prompt.startswith("[Stemherkenning:") and prompt.endswith(heard):
-                    prompt = prompt[:-len(heard)] + UNBOUND_TURN + heard
+            if extensions.get(_UNBOUND) and heard and prompt.endswith(heard):
+                from eva.application.direct_contact import UNBOUND_TURN, mark_unbound_turn
+                prompt = mark_unbound_turn(prompt, heard)
+                if len(prompt.encode("utf-8")) > 4096:
+                    prompt = UNBOUND_TURN + heard
                     if len(prompt.encode("utf-8")) > 4096:
-                        prompt = UNBOUND_TURN + heard
-                        if len(prompt.encode("utf-8")) > 4096:
-                            return None, "message_too_long"
+                        return None, "message_too_long"
+                del extensions[_UNBOUND]
 
     if (completed or audience not in {"owner", "household_member"} or (audience != "owner" and not member)
             or not heard or not prompt.endswith(heard) or len(heard) < 48 or len(heard.split()) < 7):

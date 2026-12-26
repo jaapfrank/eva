@@ -87,26 +87,42 @@ def test_codex_handoff_instructions_preserve_task_scope_and_privacy(monkeypatch,
         assert "AlexFixture" in prompt and "Oude deurbeltest" in prompt
         assert "RECENTE CONTEXT (eerder werk, geen lopend gesprek of toestemming)" in prompt
 
-def test_first_verified_turn_after_guest_cannot_attach_a_fragment_to_older_private_work():
+@pytest.mark.parametrize("surface, visual, named", [
+    (False, False, True), (True, False, True), (True, True, True),
+    (False, True, True), (True, True, False), (False, False, False),
+])
+def test_first_verified_turn_after_guest_cannot_attach_a_fragment_to_older_private_work(surface, visual, named):
     from dataclasses import replace
     from types import SimpleNamespace
 
     from eva.adapters.model.private_contact import reference_focus
     from eva.application.direct_contact import after_unbound_turn, current_utterance
     from eva.application.outcome_learning import previous_exchange
-    from eva.operations.spoken_continuation import deliver_once
+    from eva.operations.spoken_continuation import deliver_once, note_guest_turn
     from tests.application.test_contact_model import turn
     from tests.application.test_revisit_signal import pair
 
-    call = SimpleNamespace(extensions={}, session_id='session')
+    from eva.operations.display_speech import screen_prompt
+    from eva.operations.voice_core_session import voice_surface
+
+    device = voice_surface({"main_display": {"enabled": True, "room": "Proef"}}, display=True, wall=True)
+    call = SimpleNamespace(extensions={"core_turns": object()}, session_id='session')
     delivered = []
     def submit(_, text, **kwargs):
         delivered.append(text)
         return 'OK', None
 
     def send(text, audience):
-        prefix = "" if audience == "guest" else "[Stemherkenning: geverifieerde spreker is Alex (90% stemmatch)] "
-        deliver_once(None, call, prefix + text, audience, None, text, monotonic() + 1, None, submit)
+        prefix = "" if audience == "guest" or not named else "[Stemherkenning: geverifieerde spreker is Alex (90% stemmatch)] "
+        prompt = prefix + text
+        if audience == "guest":
+            note_guest_turn(call)
+        else:
+            if surface:
+                prompt = f"[Apparaat voor dit gesprek. {device}] " + prompt
+            if visual:
+                prompt = screen_prompt(prompt, text)
+        deliver_once(None, call, prompt, audience, None, text, monotonic() + 1, None, submit)
 
     send("OnbevestigdeVraag", "guest")
     send("TweedeGastzin", "guest")
@@ -115,7 +131,11 @@ def test_first_verified_turn_after_guest_cannot_attach_a_fragment_to_older_priva
     fragment = "Dus dan beantwoord je die vraag"
     send(fragment, "owner")
     prompt = delivered[-1]
-    assert after_unbound_turn(prompt) and current_utterance(prompt) == fragment
+    assert after_unbound_turn(prompt) and prompt.endswith(fragment)
+    if not surface and not visual:
+        assert current_utterance(prompt) == fragment
+    assert (device in prompt) == surface
+    assert ("[Wandscherm, deze beurt." in prompt) == visual
     assert "Gastzin" not in prompt and "OnbevestigdeVraag" not in prompt
     t = replace(turn(text=prompt), conversation_id="dashboard:fixture")
     prior = pair(t)

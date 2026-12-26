@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #209 · Het bevoegde scherm meldt nu een geblokkeerde schoolbron. Bij intrekking tijdens het lezen blijft de inhoud afgeschermd. 63 controles en vier browserproeven slagen op bron en installatie. De werkelijke verversing is een apart controlepunt.
+Volgende stap: 26 december · #340 · De schermroute bewaart de onderbreking ook na een geweigerde gastvraag en verbergt technische stemscores voor het model. 330 tests en twaalf overdrachten tussen de installatieversies slagen. Controleer het vervolg in gewoon gebruik na een echte onderbreking.
 
 ## Voortgang
 
