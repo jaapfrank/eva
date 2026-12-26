@@ -7,6 +7,64 @@
     voice:rt?.selected_voice || rt?.voice || '',
     gemini:(rt?.selected_model || rt?.model || '').startsWith('gemini')
   });
+  // A cold tap has no wake pre-roll. Start the existing capture immediately,
+  // then move to the audio thread only during overlapping startup silence.
+  // Never splice into a word, delay the microphone or feed both paths.
+  window.evaColdTapCapture = (ctx, src, muted, legacy, receive) => {
+    let node, closed=false, active=false, quiet=0, callbacks=0;
+    function detach() {
+      if (!node) return;
+      node.port.onmessage=node.onprocessorerror=null;
+      try { src.disconnect(node); } catch {}
+      try { node.disconnect(); } catch {}
+      node=null;
+    }
+    function stop() {
+      if (closed) return;
+      closed=true;
+      if (!active) legacy.onaudioprocess=original;
+      detach();
+    }
+    const original=legacy.onaudioprocess;
+    legacy.onaudioprocess=event=>{
+      if (active || closed) return;
+      if (quiet) callbacks++;
+      if (event.inputBuffer.getChannelData(0).some(x=>Math.abs(x)>.001)) {
+        stop();
+      }
+      original(event);
+    };
+    void (async()=>{
+      await ctx.audioWorklet.addModule('/internal/v1/appliance/static/vad-worklet.js');
+      if (closed || ctx.currentTime > .18) return stop();
+      node=new AudioWorkletNode(ctx,'eva-vad-worklet');
+      node.onprocessorerror=()=>{
+        if (closed) return;
+        stop();
+        if (active) {
+          legacy.onaudioprocess=original;
+          legacy.connect(muted);
+          src.connect(legacy);
+        }
+      };
+      node.port.onmessage=({data:{pcm16,rms}})=>{
+        if (closed) return;
+        if (!active) {
+          if (pcm16.some(x=>Math.abs(x)>32) || ctx.currentTime > .28) { stop(); return; }
+          // Silent 20 ms frames overlap two 1024-sample callbacks.
+          if (++quiet < Math.ceil(2048 / (ctx.sampleRate * .02)) || callbacks < 2) return;
+          active=true;
+          legacy.onaudioprocess=null;
+          legacy.disconnect();
+          src.disconnect(legacy);
+        }
+        receive(pcm16,rms);
+      };
+      node.connect(muted);
+      src.connect(node);
+    })().catch(stop);
+    return stop;
+  };
   let shown='';
   window.evaWallVoiceSettings=(snapshot,active,force=false)=>{
     const rt=snapshot?.realtime_voice;

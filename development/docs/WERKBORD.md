@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · RAM · Lokale tokentellers na één minuut rust vrijgegeven en opnieuw offline gecontroleerd. Volg het verbruik na nieuw werk en controleer de integratie op GitHub.
+Volgende stap: 26 december · #353 en #456 · Koude tik bij drukke hoofdthread opgevangen en geïnstalleerd. Drie tikken en twee wekwoorden gecontroleerd met geïsoleerde WebRTC.
 
 ## Voortgang
 
