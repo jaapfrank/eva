@@ -16,3 +16,16 @@ Maak als beheerder van de installatie een leeg regulier bestand `postgres-cache-
 Met PostgreSQL 16.13 en pgbench-schaal 20 op een tijdelijke database gaven 512, 96 en 64 MB elk nul fouten bij twee series van 40.000 leestransacties met vier clients. De gemiddelde responstijd per serie lag tussen 0,092 en 0,101 ms. Deze synthetische proef zegt niets over langlopende schrijfbelasting.
 
 De lokale controle mat vóór de aanpassing 2.814–2.817 MB. Tijdens de herstart was dat 2.823 MB en in rust daarna 2.434–2.447 MB. De bestaande grens is 2.600 MB. Dit zijn korte metingen na een herstart. Herhaal de controle na langdurig gebruik.
+
+## Aanvullende meting van de schermservice op 26 december
+
+Na twee dagen stond PostgreSQL nog op 64 MB en gebruikte Eva samen 2.919 MB. Hiervan zat 708 MB in de schermservice. De threads die onder meer de gegevens voor de wand verwerken, kunnen ieder een eigen geheugenpool van glibc vasthouden. De optionele instelling in `deploy/appliance/wizard-memory.conf` beperkt het aantal van die pools tot twee. De hoeveelheid geheugen per pool blijft variabel. De instelling verandert geen threadlimiet, datavolume of meetgrens.
+
+Vergelijk onder Linux met glibc vanuit de repository in de Eva-omgeving. De proef gebruikt zestien threads en synthetische huisgegevens onder de bestaande grens van 2 MiB. Ze controleert 160 antwoorden en meet met de threads nog in leven.
+
+```sh
+env -u MALLOC_ARENA_MAX PYTHONPATH=src python development/tools/measure_wall_memory.py
+MALLOC_ARENA_MAX=2 PYTHONPATH=src python development/tools/measure_wall_memory.py
+```
+
+Pas het profiel alleen toe als de meting dat rechtvaardigt. Controleer eerst bestaande instellingen en actieve gebruikers. Maak als beheerder de map `/etc/systemd/system/eva2-appliance-wizard.service.d` zo nodig aan en plaats het bestand daar als `80-wizard-memory.conf` zonder een bestaande instelling te overschrijven. Voer `systemctl daemon-reload` uit en herstart alleen `eva2-appliance-wizard.service` in een rustig venster. Een gekoppeld scherm kan kort opnieuw verbinden. Controleer de procesomgeving, de poorten van de installatie, de toegang tot de wand en de totale rustmeting. Bij achteruitgang verwijder je alleen het toegevoegde bestand en herhaal je de herlaad- en startstappen. Meet opnieuw na langdurig gebruik.
