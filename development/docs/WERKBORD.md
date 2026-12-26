@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #67 Twee weken per route gecontroleerd. Beide beoordelingen hervat voor nieuwe aanleidingen. Bij een onzekere uitkomst blijft de fouttekst privé. Controleer vervolgens onder #209 één terugmelding na een trage bron.
+Volgende stap: 26 december · #209 De dubbele late bronuitkomst gaf één afspeelbeurt in dezelfde open WebRTC-sessie. Fysieke hoorbaarheid blijft open. Vergelijk bij #100 de verwerking van één bericht op gekoppelde en onbevoegde kanalen.
 
 ## Voortgang
 

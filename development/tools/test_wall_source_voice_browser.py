@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Event, Thread, local
 from urllib.request import Request, urlopen
 import wave
 
@@ -80,6 +80,14 @@ def main() -> None:
     release_tail = {question: Event() for question in (WEATHER, INBOX)}
     tail_finished = {question: Event() for question in release_tail}
     browser_spoke = []
+    completed = local()
+
+    class SourceServer(ThreadingHTTPServer):
+        def shutdown_request(self, request):
+            super().shutdown_request(request)
+            question = getattr(completed, "question", None)
+            if question in tail_finished:
+                tail_finished[question].set()
 
     class CoreSource(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -105,16 +113,18 @@ def main() -> None:
                 final = {"contract": "EvaTextStreamError/v1", "code": "provider_rate_limited"}
             else:
                 return
-            self.wfile.write(json.dumps(final).encode() + b"\n")
+            # A duplicate late terminal record must not become a second reply.
+            record = json.dumps(final).encode() + b"\n"
+            self.wfile.write(record * (2 if question == WEATHER else 1))
             self.wfile.flush()
             release_tail[question].wait(3.0)
-            tail_finished[question].set()
+            completed.question = question
 
     with ExitStack() as cleanup:
         for gate in release_tail.values():
             cleanup.callback(gate.set)
         root = Path(cleanup.enter_context(TemporaryDirectory()))
-        source = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), CoreSource))
+        source = cleanup.enter_context(SourceServer(("127.0.0.1", 0), CoreSource))
         source_thread = Thread(target=source.serve_forever, daemon=True)
         source_thread.start()
         cleanup.callback(source.shutdown)
@@ -174,15 +184,33 @@ def main() -> None:
         for question, answer in CASES.items():
             page.goto(origin + "/wand")
             played = page.evaluate("""async question => {
+              const push = fake.prompts.push.bind(fake.prompts);
+              fake.prompts.push = (...values) => {
+                if (!fake.prompts.length) window.firstChannel = fake.rtc;
+                return push(...values);
+              };
               const heard = monitorReply(12500);
               wallFixture.start({wokenByVoice:true,initialPrompt:question});
               const sample = await heard;
-              return {...sample, prompts:fake.prompts, sends:fake.replies.length};
+              return {...sample, prompts:[...fake.prompts], sends:fake.replies.length,
+                      offers:fake.offers, open:fake.rtc === window.firstChannel && fake.rtc.readyState === 'open'};
             }""", question)
             assert played["prompts"] == [question] and played["sends"] == 1 and browser_spoke[-1] == answer, played
+            assert played["offers"] == 1 and played["open"] is True, played
             if question in release_tail:
                 assert not tail_finished[question].is_set(), "Playback waited for Core HTTP closure after a final outcome"
                 release_tail[question].set()
+            if question == WEATHER:
+                assert played["firstAudioMs"] >= 4650
+                assert tail_finished[question].wait(2)
+                # Keep the actual page alive past another former handoff period.
+                after = page.evaluate("""async () => {
+                  await new Promise(resolve => setTimeout(resolve, 5000));
+                  return {sameChannel:fake.rtc === window.firstChannel && fake.rtc.readyState === 'open', offers:fake.offers,
+                          prompts:fake.prompts.length, sends:fake.replies.length};
+                }""")
+                assert after == {"sameChannel": True, "offers": 1, "prompts": 1, "sends": 1}, after
+                played["afterTail"] = after
             print(json.dumps({"case": CASE_NAMES[question], **played},
                              ensure_ascii=False), flush=True)
             page.evaluate("wallFixture.stop('test only')")
