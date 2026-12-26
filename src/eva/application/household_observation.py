@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import fcntl
 import json
 import math
@@ -94,6 +94,21 @@ def _empty_day_bucket(day_key: str) -> dict[str, Any]:
         "unpriced_model_calls": 0,
         "known_cost_eur": 0.0,
     }
+
+
+def household_day_used(day: str, bucket: Any) -> bool:
+    """One dated, internally consistent household turn. Idle work alone is not use."""
+    if not isinstance(bucket, dict) or bucket.get("date") != day:
+        return False
+    channels = bucket.get("channel_turns")
+    if not isinstance(channels, dict) or set(channels) != _VALID_CHANNELS:
+        return False
+    members: list[Any] = [bucket.get(key) for key in ("turns_jaap", "turns_lola", "turns_shared_household")]
+    if any(type(n) is not int or n < 0 for n in [
+        *members, *channels.values(), bucket.get("runtime_errors_detected"),
+    ]):
+        return False
+    return sum(channels.values()) == sum(members) > 0
 
 
 def observation_file(runtime_root: Path | None = None) -> Path:
@@ -219,7 +234,7 @@ class HouseholdObservationLedger:
         except Exception:
             started_dt = current
         elapsed_hours = max(0.0, (current - started_dt).total_seconds() / 3600.0)
-        active_days = self._count_active_days_since(state.get("daily_buckets") or {}, started_dt)
+        active_days = len(self._active_dates(state.get("daily_buckets") or {}, started_dt, current))
         prior = list(state.get("prior_release_windows") or [])
         prior.append(
             {
@@ -234,6 +249,10 @@ class HouseholdObservationLedger:
         last_day = state.get("daily_buckets", {}).pop(current.date().isoformat(), None)
         if last_day is not None:
             prior[-1]["last_day_bucket"] = last_day
+        buckets = state.get("daily_buckets", {})
+        future = {key: buckets.pop(key) for key in list(buckets) if key > current.date().isoformat()}
+        if future:
+            prior[-1]["future_buckets"] = future
         state["prior_release_windows"] = prior[-MAX_PRIOR_WINDOWS:]
         state["current_release_id"] = self._release_id
         state["release_started_at"] = _iso(current)
@@ -278,24 +297,10 @@ class HouseholdObservationLedger:
         return bucket
 
     @staticmethod
-    def _count_active_days_since(buckets: dict[str, Any], started_dt: datetime) -> int:
-        start_day = started_dt.strftime("%Y-%m-%d")
-        active = 0
-        for day_key, bucket in buckets.items():
-            if not isinstance(bucket, dict) or day_key < start_day:
-                continue
-            turns = (
-                int(bucket.get("turns_jaap", 0))
-                + int(bucket.get("turns_lola", 0))
-                + int(bucket.get("turns_shared_household", 0))
-            )
-            reflexes = int(bucket.get("reflex_organogenesis_hits", 0))
-            proactive = int(bucket.get("proactive_staged_accepted", 0)) + int(
-                bucket.get("proactive_staged_dismissed", 0)
-            )
-            if turns + reflexes + proactive > 0:
-                active += 1
-        return active
+    def _active_dates(buckets: dict[str, Any], started: datetime, current: datetime) -> set[str]:
+        return {day for day, bucket in buckets.items()
+                if started.date().isoformat() <= day <= current.date().isoformat()
+                and household_day_used(day, bucket)}
 
     def record_turn(
         self,
@@ -419,7 +424,7 @@ class HouseholdObservationLedger:
         buckets: dict[str, Any] = state.get("daily_buckets") or {}
         start_day = started_dt.strftime("%Y-%m-%d")
         window_buckets = [
-            b for day, b in sorted(buckets.items()) if isinstance(b, dict) and day >= start_day
+            b for day, b in sorted(buckets.items()) if isinstance(b, dict) and start_day <= day <= current.date().isoformat()
         ]
 
         turns_jaap = sum(int(b.get("turns_jaap", 0)) for b in window_buckets)
@@ -471,11 +476,22 @@ class HouseholdObservationLedger:
             estimated_cost_eur = round(known_cost, 4)
             cost_status = "measured_exact"
 
-        active_days = self._count_active_days_since(buckets, started_dt)
-        unresolved_critical = int(state.get("unresolved_critical_errors", 0))
+        active = self._active_dates(buckets, started_dt, current)
+        active_days = len(active)
+        # Today's unfinished UTC day need not have a conversation yet.
+        cursor = current.date()
+        if cursor.isoformat() not in active:
+            cursor -= timedelta(days=1)
+        streak = 0
+        while cursor.isoformat() in active:
+            streak += 1
+            cursor -= timedelta(days=1)
+        unresolved_critical = state.get("unresolved_critical_errors")
+        if type(unresolved_critical) is not int or unresolved_critical < 0:
+            unresolved_critical = None
         seven_day_met = (
             elapsed_hours >= SEVEN_DAYS_HOURS
-            and active_days >= REQUIRED_ACTIVE_DAYS
+            and streak >= REQUIRED_ACTIVE_DAYS
             and unresolved_critical == 0
         )
         acceptance = state.get("owner_acceptance") or {}
@@ -509,6 +525,7 @@ class HouseholdObservationLedger:
                 "contiguous_days": contiguous_days,
                 "required_contiguous_hours": SEVEN_DAYS_HOURS,
                 "distinct_active_days": active_days,
+                "consecutive_active_days": streak,
                 "required_active_days": REQUIRED_ACTIVE_DAYS,
                 "unresolved_critical_errors": unresolved_critical,
                 "seven_day_gate_met": seven_day_met,

@@ -1816,10 +1816,10 @@ def create_runtime_app() -> FastAPI:
         from eva.bootstrap.delegated_work_service import _provider_release
         if settings.dashboard_tenant_id is None or settings.dashboard_installation_id is None:
             raise ValueError("household observation requires dashboard scope")
-        _rel_sel = _provider_release()
+        from eva.bootstrap.household_release import household_release_id
         runtime._household_observation = HouseholdObservationLedger(
             state_file=observation_file(observation_root),
-            release_id=f"rel-{_rel_sel.worker_program_sha256[:16]}-{_rel_sel.engine_release_sha256[:16]}",
+            release_id=household_release_id(_provider_release()),
             runtime_metrics_probe=PostgresHouseholdObservationProbe(
                 engine,
                 conversation_scope=external_timeline_scope(

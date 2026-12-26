@@ -470,7 +470,8 @@ class SleepTimeConsolidator:
         release = ledger.get("current_release_id")
         buckets = ledger.get("daily_buckets")
         if (not isinstance(release, str) or not re.fullmatch(r"rel-[a-f0-9]{16}-[a-f0-9]{16}", release)
-                or not isinstance(buckets, dict) or ledger.get("unresolved_critical_errors") != 0):
+                or not isinstance(buckets, dict) or type(ledger.get("unresolved_critical_errors")) is not int
+                or ledger.get("unresolved_critical_errors") != 0):
             return
         try:
             started = datetime.strptime(str(ledger.get("release_started_at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
@@ -484,9 +485,13 @@ class SleepTimeConsolidator:
         night = self._local_dt(now).date()
         if not recording and isinstance(history[-1], dict) and history[-1].get("date") != night.isoformat():
             night -= timedelta(days=1)
+        from collections import Counter
+        dates = Counter(row.get("date") for row in history
+                        if isinstance(row, dict) and isinstance(row.get("date"), str))
         previous = None
         for row in reversed(history):
-            if not isinstance(row, dict) or row.get("date") != night.isoformat():
+            if (not isinstance(row, dict) or row.get("date") != night.isoformat()
+                    or dates[night.isoformat()] != 1):
                 break
             if recording and row is history[-1]:
                 row["release_id"] = release
@@ -503,10 +508,8 @@ class SleepTimeConsolidator:
             bucket = buckets.get(day.date().isoformat())
             if not isinstance(bucket, dict) or bucket.get("date") != day.date().isoformat():
                 break
-            turns = bucket.get("channel_turns")
-            if not isinstance(turns, dict) or not turns or any(type(n) is not int or n < 0 for n in turns.values()):
-                break
-            used = any(turns.values())
+            from eva.application.household_observation import household_day_used
+            used = household_day_used(day.date().isoformat(), bucket)
             if recording and row is history[-1]:
                 row["usage_observed"] = used
             if not used or row.get("usage_observed") is not True or bucket.get("runtime_errors_detected") != 0:
@@ -564,7 +567,9 @@ class SleepTimeConsolidator:
         history_map: dict[str, dict[str, Any]] = {}
         for item in existing.get("daily_log") or []:
             if isinstance(item, dict) and isinstance(item.get("date"), str):
-                history_map[item["date"]] = item
+                key = item["date"]
+                history_map[key] = (item if key not in history_map else
+                                    {"date": key, "day_healthy": False, "duplicate": True})
         if persist or local_date not in history_map:
             prev_pruned = int((history_map.get(local_date) or {}).get("consolidation_pruned") or 0)
             day_entry["consolidation_pruned"] = prev_pruned + pruned_today

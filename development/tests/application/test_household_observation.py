@@ -298,7 +298,7 @@ def test_household_observation_api_requires_owner_auth_csrf_guards_and_7_day_gat
 
     # Satisfy 7-day contiguous window and verify 200 owner acceptance via API
     now_utc = datetime.now(UTC)
-    start_7d_ago = now_utc - timedelta(hours=170)
+    start_7d_ago = now_utc.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=7)
     with ledger._locked_state(write=True, now=now_utc) as st:
         st["release_started_at"] = start_7d_ago.strftime("%Y-%m-%dT%H:%M:%SZ")
     for d in range(7):
@@ -330,3 +330,56 @@ def test_reserve_dashboard_cannot_create_or_replace_the_active_window(tmp_path: 
             _resolve_ledger(SimpleNamespace(_background_work_enabled=False, _household_observation=ledger))
         assert refusal.value.status_code == 503
         assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("reason", ["gap", "future", "no_turn", "duplicate_date", "missing", "stale"])
+def test_elapsed_time_and_distinct_dates_cannot_certify_a_broken_week(tmp_path, reason):
+    start = datetime(2026, 9, 1, 0, tzinfo=UTC)
+    ledger = HouseholdObservationLedger(state_file=tmp_path / "use.json", release_id="v1", now=start)
+    dates = range(0, 13, 2) if reason == "gap" else range(7)
+    for day in dates:
+        when = start + timedelta(days=day)
+        if day == 3 and reason == "no_turn":
+            ledger.record_reflex_hit(latency_ms=1, now=when)
+        else:
+            if day == 3 and reason == "future":
+                when += timedelta(days=10)
+            ledger.record_turn(principal_id="owner", channel="telegram", now=when)
+    now = start + timedelta(days=13 if reason == "gap" else 9 if reason == "stale" else 7)
+    if reason in ("duplicate_date", "missing"):
+        with ledger._locked_state(write=True, now=now) as state:
+            bucket = state["daily_buckets"]["2026-09-04"]
+            if reason == "duplicate_date":
+                bucket["date"] = "2026-09-03"
+            else:
+                del bucket["channel_turns"]
+    snapshot = ledger.snapshot(now=now)
+    assert not snapshot["release_window"]["seven_day_gate_met"]
+    with pytest.raises(ValueError, match="7 contiguous days"):
+        ledger.record_owner_acceptance(note="Te vroeg", now=now)
+    if reason == "future":
+        assert snapshot["symbiotic_metrics"]["turns_jaap"] == 6
+        assert snapshot["release_window"]["distinct_active_days"] == 6
+
+
+def test_clock_rollback_never_inherits_a_future_week_on_upgrade(tmp_path):
+    start = datetime(2026, 9, 1, tzinfo=UTC)
+    file = tmp_path / "use.json"
+    old = HouseholdObservationLedger(state_file=file, release_id="old", now=start)
+    for i in range(1, 8):
+        old.record_turn(principal_id="owner", channel="telegram", now=start + timedelta(days=i))
+    new = HouseholdObservationLedger(state_file=file, release_id="new", now=start)
+    window = new.snapshot(now=start + timedelta(days=8))["release_window"]
+    assert not window["seven_day_gate_met"] and window["distinct_active_days"] == 0
+
+
+@pytest.mark.parametrize("critical", [None, "0", False])
+def test_malformed_critical_counter_blocks_signoff(tmp_path, critical):
+    start = datetime(2026, 9, 1, tzinfo=UTC)
+    ledger = HouseholdObservationLedger(state_file=tmp_path / "use.json", release_id="v1", now=start)
+    for i in range(7):
+        ledger.record_turn(principal_id="owner", channel="telegram", now=start + timedelta(days=i))
+    now = start + timedelta(days=7)
+    with ledger._locked_state(write=True, now=now) as state:
+        state["unresolved_critical_errors"] = critical
+    assert not ledger.snapshot(now=now)["release_window"]["seven_day_gate_met"]
