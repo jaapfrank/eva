@@ -2680,3 +2680,28 @@ def test_no_repair_task_after_exact_grant_exhaustion_on_unverified_reply():
     assert outcome.usage.input_tokens == spec.grant.maximum_input_tokens
     assert len(journal.usages) == 1 and not tools.calls
     assert repairs == []
+
+
+def test_unconfirmed_external_result_does_not_start_code_repair(monkeypatch):
+    import eva.bootstrap.delegated_digital_runner as module
+
+    _, spec, _, tools, journal, runner, _ = fixture()
+    tools.release.set()
+    repairs = []
+    runner.failure_observer = lambda *args: repairs.append(args)
+    # A verified part does not establish that the combination was successful.
+    monkeypatch.setattr(module, "_has_completed_tool_evidence", lambda receipts: len(receipts) == 1)
+
+    class PartialResult(Model):
+        def generate(self, *args, **kwargs):
+            if any("geen gecontroleerde taakresultaten" in item for item in kwargs["self_context"]):
+                return ConversationModelResult("One document was checked. The comparison is incomplete.",
+                    "controlled", usage=ConversationModelUsage.measured(input_tokens=30, output_tokens=10, tool_calls=0))
+            return super().generate(*args, **kwargs)
+
+    runner.model = PartialResult()
+    outcome = asyncio.run(runner.run(spec, call_id="call:missing-comparison"))
+    assert outcome.status == "incomplete_work" and outcome.result is None and not outcome.retryable
+    assert outcome.failure_report == "One document was checked. The comparison is incomplete."
+    assert len(journal.usages) == 4 and len(tools.calls) == outcome.usage.tool_calls == 2
+    assert repairs == []
