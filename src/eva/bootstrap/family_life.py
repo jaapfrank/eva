@@ -266,6 +266,11 @@ def with_family_context(runtime, turn, recent):
                     fragments.append({"at": local_time(when).isoformat(), "text": doc.content, "partial": False})
             if fragments:
                 facts["earlier_private"] = fragments[:2] if topic_doc else fragments
+        if len(ids) == 1 and not guest_present():
+            from eva.bootstrap.project_commitment import project_commitment
+            decision = project_commitment(runtime, turn, prefs, next(iter(ids)), now)
+            if decision:
+                facts["project_commitment"] = decision
         # Day lookups can outlive the selection or the audience. Never keep
         # a proposal already appended to recent if authority changed.
         if (guest_present() or prefs != _preferences(member)

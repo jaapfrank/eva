@@ -34,7 +34,7 @@ def _view(service):
 
 def test_stop_series_cancels_pending_iteration_and_releases_retained_source(database):
     from eva.adapters.postgres.work_source_retention import WorkSourceRetention
-    service, turn, clock = configured(database, "private-recurrence-stop")
+    service, turn, clock = configured(database, "private-recurrence-stop", authority_days=45)
     scheduler = ScheduledOwnerWork(service)
     first = scheduler.schedule(turn, request_key="series", request=_request(clock[0] + _STEP))
     clock[0] += timedelta(days=40)

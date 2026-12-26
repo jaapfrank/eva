@@ -2,31 +2,33 @@
 from dataclasses import replace
 from datetime import timedelta
 import hashlib
-from pathlib import Path
+from types import SimpleNamespace
+
+from eva.adapters.postgres.memory_outbox import PostgresMemoryOutbox
+from eva.adapters.postgres.people_memory_overview import PostgresOwnerMemorySources
+from eva.bootstrap.project_commitment import project_commitment
 
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.adapters.postgres.scheduled_work import ScheduledOwnerWork
 from eva.adapters.projection.hindsight import HindsightMemoryEngine, HindsightProjectionConfig
 from eva.application.memory import ConversationMemoryDocument, RecallCurrentFacts
-from eva.bootstrap.delegated_digital_profile import DelegatedDigitalProfile
 from eva.bootstrap.family_projects import requested_projects
 from eva.contracts.delegated_digital_work import DelegatedDigitalWorkResult
 from tests.postgres.test_delegated_work_store import _usage
-from tests.postgres.test_private_work_return import setup
+from tests.postgres.test_scheduled_tool_nullability import configured
 from tests.postgres.test_scheduled_failure_return import database as database
 from tests.postgres.test_scheduled_work_corrections import _run_scheduler_process
 from tests.projection.test_hindsight import hindsight_server as hindsight_server
 
 
 def test_move_review_and_withdraw_other_project_before_restart(database, tmp_path, hindsight_server):
-    service, turn, clock = setup(database, "private-weeks", voice=False)
-    root = Path(__file__).resolve().parents[3] / "src/eva"
-    source = "bootstrap/delegated_digital_runner.py"
-    service.digital_profile = DelegatedDigitalProfile(
-        "model:controlled", "a" * 64, "b" * 64, ("discover_connector_tools", "use_connector_tool"),
-        ((source, hashlib.sha256((root / source).read_bytes()).hexdigest()),))
+    service, turn, clock = configured(database, "private-weeks", authority_days=28)
     url, backend = hindsight_server
     memory = HindsightMemoryEngine(HindsightProjectionConfig(url))
+    outbox = PostgresMemoryOutbox(database, tenant_id=turn.tenant_id, installation_id=turn.installation_id)
+    reader = PostgresOwnerMemorySources(database, tenant_id=turn.tenant_id, installation_id=turn.installation_id,
+        owner=service.owner_principal_id, binding=service.principal_binding_id, authority_scope=service.store.scope)
+    runtime = SimpleNamespace(_delegated_work_owner_service=service, private_person_memory_sources=lambda _: reader)
     start = clock[0]
     scheduler = ScheduledOwnerWork(service)
     prefs = {"projects": [
@@ -39,6 +41,13 @@ def test_move_review_and_withdraw_other_project_before_restart(database, tmp_pat
     def book(key, task, day):
         message = replace(turn, message_id=key, text=task, occurred_at=stamp((clock[0] - start).days))
         PostgresConversationJournal(database, service.conversation_scope).admit(message)
+        outbox.enqueue(ConversationMemoryDocument(
+            tenant_id=message.tenant_id, installation_id=message.installation_id,
+            principal_id=message.principal_id, audience=message.audience,
+            conversation_id=message.conversation_id, content="Gebruiker (directe bron): " + task,
+            occurred_at=message.occurred_at, document_id=message.conversation_id + ":exchange:" + key,
+            source_ref=key, evidence_ref="conversation-reply:" + key, privacy_class="internal",
+            trust="direct_user", retention_mode="dream"))
         selection = requested_projects(prefs, task, ())
         assert selection
         project, = selection
@@ -60,6 +69,22 @@ def test_move_review_and_withdraw_other_project_before_restart(database, tmp_pat
     clock[0] = start + timedelta(days=12)
     assert scheduler.cancel(other)["status"] == "cancelled"
 
+    def recall(day, project, **changes):
+        followup = replace(turn, message_id="next", text="Ga door", occurred_at=stamp(day), **changes)
+        return project_commitment(runtime, followup, prefs, project, clock[0])
+
+    assert recall(12, "base") is None
+    decision = recall(12, "north")
+    assert decision is not None
+    assert decision["principal_id"] == turn.principal_id
+    assert decision["goal"] == revision and decision["source_ref"] == "revised"
+    assert decision["question_at_request"] == "Is de breedte bevestigd?"
+    assert decision["last_decision"]["schedule_id"] == moved
+    assert decision["last_decision"]["scheduled_start"] == stamp(21)
+    assert decision["last_decision"]["state"] == "scheduled"
+    assert decision["uncertainty"] and not decision["is_execution_permission"]
+    assert recall(12, "north", conversation_id="telegram:101") is None
+    assert recall(12, "north", principal_id="other", audience=turn.audience.private_person(principal_id="other")) is None
     for day in (14, 15):
         assert _run_scheduler_process(service, start + timedelta(days=day)) == "idle"
     clock[0] = start + timedelta(days=21)
@@ -135,3 +160,79 @@ def test_move_review_and_withdraw_other_project_before_restart(database, tmp_pat
     assert saved["output"] == ("Breedte onbevestigd. Controleer het verschil van 20 mm tussen "
                                "tekening B (1220 mm) en het meetrapport (1200 mm).")
     assert claim_next() is None
+
+    after = recall(21, chosen)
+    assert after is not None and after["last_decision"]["state"] == "dispatched"
+    assert output not in repr(after)
+    outbox.erase_content(principal_sha256=hashlib.sha256(turn.principal_id.encode()).hexdigest(),
+        document_id=turn.conversation_id + ":exchange:revised", operation_sha256="ab"*32, erased_at=clock[0])
+    assert recall(21, chosen) is None
+
+
+def test_due_project_cannot_start_when_the_owner_binding_has_expired(database):
+    service, turn, clock = configured(database, "expired-project")
+    due = clock[0] + timedelta(days=7)
+    scheduler = ScheduledOwnerWork(service)
+    scheduler.schedule(turn, request_key="later", request={"task": "Controleer Brug Noord",
+        "run_at": due.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    clock[0] = due
+    assert scheduler.original_owner({"source": {"conversation_id": turn.conversation_id}})
+    for channel in ("voice:previous", "telegram:101", "dashboard:old"):
+        assert not scheduler.original_owner({"source": {"conversation_id": channel}})
+    assert scheduler.run_once() == "blocked"
+    assert scheduler.run_once() == "idle"
+    assert not service.store.list_owned(**service._owner, limit=10)
+
+
+def test_conflicting_task_and_simultaneous_bookings_are_not_project_evidence(database):
+    from eva.bootstrap.project_commitment import _latest
+
+    service, turn, clock = configured(database, "parallel-project")
+    scheduler = ScheduledOwnerWork(service)
+    prefs = {"projects": [
+        {"name": name, "project_id": key, "path": "/unused", "branch": "main"}
+        for name, key in (("Brug", "base"), ("Brug Noord", "north"))]}
+    due = (clock[0] + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for key, task in (("conflict", "Controleer Brug"), ("one", "Lees Brug Noord"), ("two", "Meet Brug Noord")):
+        if key == "one":
+            clock[0] += timedelta(seconds=1)
+        message = replace(turn, message_id=key, text="Controleer Brug Noord",
+                          occurred_at=clock[0].strftime("%Y-%m-%dT%H:%M:%SZ"))
+        PostgresConversationJournal(database, service.conversation_scope).admit(message)
+        scheduler.schedule(message, request_key=key, request={"task": task, "run_at": due})
+        assert (_latest(scheduler, message, prefs, "north") is not None) == (key == "one")
+        assert _latest(scheduler, message, prefs, "base") is None
+
+    previous = None
+    for key in ("third", "replacement"):
+        clock[0] += timedelta(seconds=1)
+        later = replace(turn, message_id=key, text="Lees Brug Noord",
+                        occurred_at=clock[0].strftime("%Y-%m-%dT%H:%M:%SZ"))
+        PostgresConversationJournal(database, service.conversation_scope).admit(later)
+        scheduler.schedule(later, request_key=key, request={"task": later.text, "run_at": due})
+        assert _latest(scheduler, later, prefs, "north") is not None
+        if previous is not None:
+            assert _latest(scheduler, previous, prefs, "north") is None
+        previous = later
+
+
+def test_new_verified_binding_does_not_inherit_the_previous_schedule(database):
+    from uuid import uuid4
+
+    import sqlalchemy as sa
+    from tests.postgres.test_delegated_work_store import principal_bindings
+
+    service, turn, clock = configured(database, "rebound-project")
+    scheduler = ScheduledOwnerWork(service)
+    due = clock[0] + timedelta(minutes=5)
+    scheduler.schedule(turn, request_key="later", request={"task": "Controleer Brug Noord",
+        "run_at": due.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    replacement = uuid4()
+    with database.begin() as conn:
+        old = principal_bindings.c.principal_binding_id == service.principal_binding_id
+        conn.execute(sa.update(principal_bindings).where(old).values(principal_binding_id=replacement))
+    service.principal_binding_id = replacement
+    clock[0] = due
+    service.validate_authority(replace(turn, conversation_id="dashboard:" + str(replacement)))
+    assert ScheduledOwnerWork(service).run_once() == "blocked"
+    assert not service.store.list_owned(**service._owner, limit=10)

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #363 · Een gast, gewijzigde koppeling of vervallen projectselectie blokkeert ook een eerder voorstel. In 100 paren bleef de begroeting even lang. Controleer nu de onderbouwing van besluiten en open vragen per project.
+Volgende stap: 26 december · #363 · Een geplande projectvraag verwijst naar de geldige privébron en het laatste startbesluit. Een verlopen of vervangen koppeling blokkeert de start. De drie gesimuleerde weken en de afscherming zijn getoetst. Controleer verder de begroeting met karakter en privéstijl onder #73.
 
 ## Voortgang
 

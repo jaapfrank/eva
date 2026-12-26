@@ -17,8 +17,8 @@ from tests.postgres.test_scheduled_failure_return import database
 from tests.postgres.test_private_work_return import setup
 
 
-def configured(database, label):
-    service, turn, clock = setup(database, label, False)
+def configured(database, label, *, authority_days=7):
+    service, turn, clock = setup(database, label, False, authority_days=authority_days)
     root = Path(__file__).resolve().parents[3] / "src/eva"
     source = "bootstrap/delegated_digital_runner.py"
     service.digital_profile = DelegatedDigitalProfile("model:controlled", "a" * 64, "b" * 64,

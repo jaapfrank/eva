@@ -792,6 +792,30 @@ class ScheduledOwnerWork:
             **self.service._delivery_arguments(turn))
         return {"work": {"work_id": admission.work.spec.work_id}}
 
+    def original_owner(self, request):
+        binding = request.get("return_binding")
+        if self.audience_adapter is not None:
+            return True
+        if binding is None:
+            # Legacy schedules had no separate return address. A dashboard
+            # identity still names its original private binding explicitly.
+            channel = request.get("source", {}).get("conversation_id", "")
+            return channel == "dashboard:" + str(self.service.principal_binding_id)
+        return (binding.get("owner_principal_id") == str(self.service.owner_principal_id)
+                and binding.get("principal_binding_id") == str(self.service.principal_binding_id))
+
+    def _expired(self, conn):
+        if self.audience_adapter is not None:
+            return False  # The household adapter validates its own authority.
+        from eva.adapters.postgres.people_memory_overview import require_private_owner_binding
+        from eva.application.people_memory_overview import PeopleMemoryOverviewError
+        try:
+            require_private_owner_binding(conn, scope=self.scope, owner=self.service.owner_principal_id,
+                binding=self.service.principal_binding_id, now=self.service.now())
+        except PeopleMemoryOverviewError:
+            return True
+        return False
+
     def _block_dependency(self, conn, row, reason):
         transition_timeline_thread(conn, self.scope, thread_id=row.thread_id,
             expected_revision=row.revision, checkpoint_id=row.thread_id + ":dependency-blocked",
@@ -837,6 +861,8 @@ class ScheduledOwnerWork:
                     or row.revision != original.revision or row.deadline != original.deadline
                     or row.operation_id != original.operation_id or row.deadline > self.service.now()):
                 return "cancelled" if row is not None and row.phase == "cancelled" else "idle"
+            if self._expired(conn) or not self.original_owner(request):
+                return self._block_dependency(conn, row, "De privékoppeling is niet meer geldig.")
             if self._request(conn, row.thread_id) != request:
                 raise ValueError("watch source changed during observation")
             try:
@@ -889,11 +915,15 @@ class ScheduledOwnerWork:
             ).order_by(c.deadline).with_for_update(skip_locked=True).limit(64)).all()
             row = None
             dependency = {"state": "none"}
+            if rows and self._expired(conn):
+                return self._block_dependency(conn, rows[0], "De privékoppeling is niet meer geldig.")
             for candidate in rows:
+                request = self._request(conn, candidate.thread_id)
+                if not self.original_owner(request):
+                    return self._block_dependency(conn, candidate, "De oorspronkelijke privékoppeling is gewijzigd.")
                 if candidate.phase == "launching":
                     row = candidate
                     break
-                request = self._request(conn, candidate.thread_id)
                 try:
                     if request.get("wait_for_stop"):
                         previous = self._load_work(request["work_id"], request)
@@ -944,6 +974,8 @@ class ScheduledOwnerWork:
             if row.phase != "launching" or row.revision != reservation:
                 return row.phase
             request = self._request(conn, thread_id)
+            if self._expired(conn) or not self.original_owner(request):
+                return self._block_dependency(conn, row, "De privékoppeling is niet meer geldig.")
             reserved = watch.current_event(conn, self.scope, row, "SCHEDULED_WORK_LAUNCH_RESERVED")
             if "website" in request and (website.status(self, request)["state"] != "none"
                     or not website.confirm(self, row, request, launching=True)):
