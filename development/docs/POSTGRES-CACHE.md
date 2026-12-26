@@ -42,3 +42,17 @@ MALLOC_ARENA_MAX=2 PYTHONPATH=src python development/tools/measure_core_memory.p
 Op 26 december verwerkten twaalf threads per proces zestig synthetische inventarisvragen over 2.400 entiteiten. Alle zes processen leverden dezelfde controlewaarde voor het tijdonafhankelijke antwoord. Na het lezen bleef met de standaardinstelling 131,3–135,8 MiB in het proces aanwezig. Met twee glibc-geheugenpools was dat 94,8–101,8 MiB. De drie reeksen duurden respectievelijk 0,67–0,68 en 0,63–0,71 seconden. Deze proef meet de inventariscode en telt de overige onderdelen van een draaiende installatie niet mee.
 
 De optionele instelling staat in `deploy/appliance/core-memory.conf`. Controleer dat de kern geen eigen waarde gebruikt. Plaats de instelling als beheerder in `/etc/systemd/system/eva2-local-core.service.d/80-core-memory.conf` zonder een bestaand bestand te vervangen. Herlaad systemd en herstart de kern zodra gesprekken, beoordelingen, werkclaims en actieve geheugenverwerking klaar zijn. Laat de worker, spraak en databases ongemoeid bij een losse geheugenaanpassing. Controleer de procesomgeving en volg de totale meting ook na langdurig gebruik. Verwijder bij achteruitgang alleen deze toevoeging en herhaal de herlaad- en startstappen.
+
+## Eenmalig bestandscache vrijmaken
+
+Bij een meting na langdurig gebruik stond PostgreSQL nog op 64 MB gedeelde buffers en bevatte de Linux-geheugengroep van die container ruim 400 MiB actieve bestandscache. Voor deze situatie is er een handmatige optie. Gebruik die alleen bij hoge geheugendruk. Na nieuwe leesvragen kan de cache weer groeien.
+
+```sh
+python3 -I -S src/tools/reclaim_postgres_cache.py
+```
+
+Standaard toont het programma uitsluitend de huidige omvang, het swapgebruik en de mogelijke aanvraag. Het ondersteunt de lokale Docker-installatie met systemd, cgroup v2 en de optie `swappiness` voor [memory.reclaim](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files). De omvang van de hele geheugengroep is een andere meting dan het containerverbruik in de rustcontrole.
+
+Tijdens een rustig venster kan de beheerder dezelfde opdracht als root met `--apply` uitvoeren. Het programma controleert de containeridentiteit, gezondheid, lokale procesgroep, databaseactiviteit en actieve Eva-opdrachten. Het weigert bij swapgebruik en laat ruimte voor gedeelde, gekoppelde en nog te schrijven pagina’s plus 128 MiB. Bij ten minste 64 MiB speelruimte vraagt het één keer maximaal 320 MiB terug met `swappiness=0`. Het werkelijke bedrag kan afwijken. Een gedeeltelijke vrijgave wordt niet herhaald. De controle is een momentopname. Er komt geen timer, vaste geheugenlimiet of systeemwijde ingreep bij. Controleer daarna de responstijd, het swapgebruik en de rustmeting.
+
+Op een tijdelijke PostgreSQL 16.13 met 307 MB proefgegevens, 64 MB gedeelde buffers en vier clients bedroeg de gemiddelde leestijd vóór de aanvraag 0,074 en 0,082 ms. Na een aanvraag van 200 MiB was dit 0,087 en 0,093 ms zonder swap. Een afzonderlijke proef met `memory.high` op 256 MiB gaf 0,222 en 0,221 ms en gebruikte swap. Alle zes reeksen van 40.000 transacties verliepen zonder fouten. Die vaste drempel is niet overgenomen.
