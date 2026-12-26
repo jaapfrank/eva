@@ -689,6 +689,13 @@ def test_runtime_reads_stripe_secret_from_file_and_binds_mode(
     assert settings.stripe_webhook_secret == "whsec_test_signing_secret_12345678"
     assert settings.commerce_public_base_url == "https://eva.example"
     assert settings.stripe_live_mode is False
+    assert "sk_test_private" not in repr(settings)
+    assert "whsec_test_signing_secret" not in repr(settings)
+
+    monkeypatch.setenv("EVA_STRIPE_LIVE_MODE", "true")
+    with pytest.raises(RuntimeError, match="does not match EVA_STRIPE_LIVE_MODE") as error:
+        RuntimeSettings.from_environment()
+    assert "sk_test_private" not in str(error.value)
 
 
 def test_runtime_rejects_partial_or_invalid_stripe_configuration(

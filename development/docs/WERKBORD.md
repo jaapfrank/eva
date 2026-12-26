@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · Automatische cachecontrole bij langdurig gebruik actief na 28 controles. Eerste cyclus zonder vrijgave. Volg het totaal na nieuwe opdrachten en controleer de onafhankelijke afhandeling van bezette kanalen onder #184.
+Volgende stap: 26 december · Zes bestaande fouten in de configuratiecontrole opgelost. 58 controles slagen ook met de installatiemodules. Hervat #184 met de gezamenlijke achtergrondlus en een wegvallende Telegram-verbinding.
 
 ## Voortgang
 
