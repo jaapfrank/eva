@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #339 · De letterlijke voorlezer krijgt de openbare keuze voor droge timing, zonder privéprofiel of extra tekst. 72 controles slagen met de aparte kern en schermdienst. Neem de gecontroleerde versie mee bij de eerstvolgende rustige schermherstart.
+Volgende stap: 26 december · #340 · Bij een late eindtekst behoudt de native herkenning in de proef 520 ms meer spraak. De controle ontvangt maximaal vier seconden per beurt. 197 browserproeven slagen. De kandidaat wacht met #353 en #339 op rust.
 
 ## Voortgang
 

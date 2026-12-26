@@ -384,3 +384,38 @@ test('native words survive delayed final and a later room sound, only within the
   assert.equal(Buffer.from(f.requests[1].audio_pcm_b64,'base64').length,54*640);
   f.mon.stop();
 });
+
+test('late text keeps the voiced part of a full native window, never an older turn', async () => {
+  let key='session:first';
+  const f=monitor(undefined,{native:true,speakerTurn:()=>key});
+  const feed=(count, value)=> {
+    for(let i=0;i<count;i++)
+      f.mon.feed(new Int16Array(320).fill(value),value ? (i%2 ? .012 : .026) : 0,.004);
+  };
+  const submit=async id=>{
+    f.event({type:'turn.done',turn:{role:'user',id,transcript:'Een vraag'}});
+    await f.mon.getPendingPromise();
+    const pcm=Buffer.from(f.requests.at(-1).audio_pcm_b64,'base64');
+    f.mon.finishTurn();
+    return Array.from({length:pcm.length/640},(_,i)=>pcm.readInt16LE(i*640));
+  };
+  const start=id=>{
+    key='session:'+id;
+    f.event({type:'turn.created',turn:{role:'user',id}});
+    feed(200,id==='first'?100:400);
+    f.event({type:'input_transcript.added',turn_id:id,delta:'Een'});
+  };
+  try {
+    start('first');
+    feed(35,0);
+    feed(45,300);
+    const first=await submit('first');
+    assert.deepEqual(first,Array(191).fill(100).concat(Array(9).fill(0)));
+    start('second');
+    feed(32,0);
+    feed(55,200);
+    const second=await submit('second');
+    assert.deepEqual(second,Array(113).fill(400).concat(Array(32).fill(0),Array(55).fill(200)));
+    assert.deepEqual(f.requests.map(r=>r.speaker_turn),['session:first','session:second']);
+  } finally { f.mon.stop(); }
+});

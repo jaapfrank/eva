@@ -1243,7 +1243,10 @@
         }
         if (wall) activeAbort?.abort();
         sampleStatus = 'submitted';
-        const b64 = pcm16ChunksToBase64(chunks, totalSamples);
+        // Extra trailing quiet frames only bridge a possible pause. The server
+        // still receives at most four seconds from the current native turn.
+        const clip = totalSamples > windowSamples ? chunks.slice(0, windowSamples / 320) : chunks;
+        const b64 = pcm16ChunksToBase64(clip, Math.min(totalSamples, windowSamples));
         const sentPeakRms = burstPeakRms;
         const prevLastSentAt = lastSentAt;
         resetWindow();
@@ -1330,7 +1333,12 @@
             }
             lead.length = 0;
           }
-          if (wall && totalSamples >= windowSamples) {
+          // A delayed transcript can cost 700 ms of voiced input. Keep 180 ms
+          // of tail and defer eviction through the rest of this short pause.
+          // If speech resumes, slide back to the latest contiguous window.
+          const slack = nativeMic && gateRms <= threshold ? Math.max(0, silenceFrames + 1 - 9) : 0;
+          const capacity = windowSamples + slack * 320;
+          while (wall && totalSamples >= capacity) {
             // Slide through long sentences. Only keep levels for the frames still present.
             chunks.shift();
             totalSamples -= 320;
@@ -1347,7 +1355,7 @@
             lowActive = Math.min(lowActive, gateRms);
             silenceFrames = 0;
             if (gateRms > burstPeakRms) burstPeakRms = gateRms;
-            if (totalSamples < windowSamples) { chunks.push(frame); totalSamples += 320; }
+            if (totalSamples < capacity) { chunks.push(frame); totalSamples += 320; }
           } else {
             // Only track quiet room floor below 0.025 so sustained speech can never latch noiseFloor upward.
             if (gateRms <= 0.025) {
@@ -1355,7 +1363,7 @@
             }
             if (totalSamples > 0) {
               silenceFrames++;
-              if (totalSamples < windowSamples) { chunks.push(frame); totalSamples += 320; }
+              if (totalSamples < capacity) { chunks.push(frame); totalSamples += 320; }
             }
           }
         } else resetWindow();
