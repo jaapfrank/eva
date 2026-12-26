@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #100 Stop-Eva controleert de opgeslagen keuze en de Eva-dienst vóór pauzeren. De Windows-proef toetst tweemaal stoppen en herstel met dezelfde koppeling. Controleer het resultaat via #456.
+Volgende stap: 26 december · #73 Meet de eerste vervolgstap per herkenbaar model en route. Twee fouten gereproduceerd en hersteld. 48 controles geslaagd. Voor de besparing zijn gewone vervolgmetingen nodig.
 
 ## Voortgang
 
