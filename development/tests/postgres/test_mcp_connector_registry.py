@@ -156,3 +156,57 @@ def test_registration_restart_owner_scope_and_revoke_preserve_exact_readback(
         assert "registration-retry" in seen_sources
     finally:
         restarted_engine.dispose()
+
+
+@pytest.mark.parametrize("lookup", ["inventory", "discover"])
+@pytest.mark.parametrize("change", ["owner", "pause", "revoke", "refresh", "late_revoke"])
+def test_catalogue_is_rechecked_before_exposing_it(timeline_engine, monkeypatch, lookup, change):
+    turn = ConversationTurn.private("late-catalog-" + lookup + "-" + change, "home",
+        "person:owner", "private:owner", "source", "Inspect my tools.", "2026-09-09T12:00:00Z")
+    scope = external_timeline_scope(turn.tenant_id, turn.installation_id, "scope required")
+    current = {"active": True, "owner": True}
+
+    def open_store():
+        return PostgresMcpConnectorRegistry(engine=timeline_engine, scope=scope,
+            owner_principal_id=turn.principal_id,
+            gateway_config=McpGatewayConfig("https://gateway.example.test", "fixture-token"),
+            authorize_turn=lambda _: current["owner"], authorize_current=lambda **_: current["active"])
+
+    reader, writer = open_store(), open_store()
+    endpoint = "https://documents.example.test/mcp"
+    writer.register(turn, "documents", endpoint, "gateway-1", _catalog(), {"source": "fixture"})
+    snapshot = reader._snapshot
+    changed = False
+
+    def change_after_snapshot():
+        nonlocal changed
+        result = snapshot()
+        if not changed:
+            changed = True
+            if change == "owner":
+                current["owner"] = False
+            elif change == "pause":
+                current["active"] = False
+            elif change == "revoke":
+                writer.revoke(turn, "documents")
+            elif change == "refresh":
+                catalog = _catalog()
+                catalog["tools"][0]["description"] = "New description"
+                writer.refresh(turn, "documents", endpoint, "gateway-1", catalog, {"source": "updated"})
+        return result
+
+    def late_revoke(*, phase, operation_kind):
+        if phase == "observe" and operation_kind == "read":
+            writer.revoke(turn, "documents")
+        return True
+
+    if change == "late_revoke":
+        monkeypatch.setattr(reader, "_authorize_current", late_revoke)
+    monkeypatch.setattr(reader, "_snapshot", change_after_snapshot)
+    with pytest.raises(ConversationConflict, match="authorization|mandate|changed"):
+        reader.inventory(turn) if lookup == "inventory" else reader.discover(turn, "documents")
+    assert changed
+    if change in {"revoke", "late_revoke"}:
+        assert reader.inventory(turn) == []
+    elif change == "refresh":
+        assert reader.discover(turn, "documents")["tools"][0]["description"] == "New description"
