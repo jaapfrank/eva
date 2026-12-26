@@ -90,7 +90,7 @@ def test_reality_check_counts_rust_wake_worker_resources() -> None:
         "  102  0.2  2300 /usr/local/bin/eva-edge-rs owner-proxy\n"
     )
     with (
-        mock.patch.object(check_live_eva_reality, "_run", side_effect=[(0, ps_output, ""), (0, "", "")]),
+        mock.patch.object(check_live_eva_reality, "_run", side_effect=[(0, ps_output, ""), (0, "", ""), (0, "", "")]),
     ):
         res = check_live_eva_reality.check_resources_idle_budget(max_total_rss_mb=2600)
     assert res["ok"] is True
