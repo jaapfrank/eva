@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #209 Gasttoegang vóór de bronaanroep geweigerd. Agenda, mail en weer met zes bronuitkomsten en één opgeslagen antwoord beproefd in een tijdelijke database. Kern en werker bijgewerkt. Fysieke schermtijd en hoorbaarheid blijven open.
+Volgende stap: 26 december · #100 De schone Compose-kern leest afgeschermde bronbestanden. Herstelvenster, koppeling en twee journaalgebeurtenissen bleven intact bij afzonderlijke uitval van kern en database. WSL na afloop zes van zes groen. Volledige gelijkwaardigheid en fysiek Windows-herstel blijven open.
 
 ## Voortgang
 
