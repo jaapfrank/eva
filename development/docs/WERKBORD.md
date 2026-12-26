@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #73 Meet de eerste vervolgstap per herkenbaar model en route. Twee fouten gereproduceerd en hersteld. 48 controles geslaagd. Voor de besparing zijn gewone vervolgmetingen nodig.
+Volgende stap: 26 december · #344 Ongeldige cijfers leveren geen fictieve nulmeting meer op. Een ongeldige meettijd stelt de achtergrondcontrole uit. 206 proeven geslaagd in bron en installatie, beide diensten actief en zes lokale controles groen.
 
 ## Voortgang
 
