@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #209 · Wacht in de bronproef op de echte modelkeuze. Alle drie de gesproken uitkomsten slagen ook bij 700 ms extra laadtijd in bron en geïnstalleerde schermversie.
+Volgende stap: 26 december · #73 · Gezamenlijke cachetreffer en beperkte invoergroei per faseovergang gemeten in het lokale rapport. 24 controles geslaagd. Er is nog geen gewone vervolgfase gemeten sinds de installatie.
 
 ## Voortgang
 
