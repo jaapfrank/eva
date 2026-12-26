@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #67 · Voorbereiding en beoordeling van privéconcepten krijgen alleen de eigen gegevens en beslisruimte. Meet het uurverbruik na nieuw gebruik.
+Volgende stap: 26 december · #184 · Een geweigerde of vastgelopen toegang schermt beide werkweergaven in het gesprek af. Drie browserproeven en controle op de host geslaagd.
 
 ## Voortgang
 
