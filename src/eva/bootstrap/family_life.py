@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, UTC
-import hashlib
 import json
 import logging
 import os
@@ -11,7 +10,7 @@ from pathlib import Path
 
 from eva.adapters.connectors.project_progress import project_progress
 from eva.application.conversation import RecentConversationMessage
-from eva.application.household_head_settings import HouseholdHeadSettings
+from eva.bootstrap.family_sources import _member, _preferences, _private_snapshot_key, _source_ids, exchange_hash as exchange_hash
 from eva.bootstrap.private_continuity import private_initiative_day_context, private_day_exchange_reply
 from eva.contracts.canonical_json import canonical_sha256, canonical_json_bytes
 from eva.contracts.timestamps import parse_utc_timestamp
@@ -26,39 +25,6 @@ _ROLE = "Gezinscontext"
 _SENT = "Eva via privé-Telegram"
 
 
-def _member(runtime, principal, now, turn=None):
-    """Match the current chat, binding and household record. Never route by display name."""
-    root = Path(os.environ["EVA_MODEL_PROVIDER_DIRECTORY"])
-    reader = runtime.private_person_memory_sources(principal)
-    if turn is not None and not reader._private_channels(turn):
-        return None
-    owner = str(reader._owner)
-    alias = reader._bindings.private_bridge_principal(principal_id=owner, principal_binding_id=reader._binding)
-    if not alias or principal not in (owner, alias):
-        return None
-    rows = HouseholdHeadSettings(root).status(now=now)["members"]
-    matches = [m for m in rows if m.get("status") == "active" and m.get("role") in ("gezin", "gezinshoofd")
-               and m.get("principal_id") == owner and m.get("principal_binding_id") == str(reader._binding)
-               and "telegram:" + str(m.get("telegram_user_id")) == alias]
-    if len(matches) != 1:
-        return None
-    reader.owner_identity(now=now)
-    member = matches[0]
-    name = member["display_name"].strip()
-    if not name or sum(m.get("display_name", "").strip().casefold() == name.casefold() for m in rows) != 1:
-        return None
-    return root, owner, name, alias, str(reader._binding)
-
-
-def _preferences(member):
-    config = os.environ.get("EVA_FAMILY_LIFE_FILE")
-    if config:
-        profile = json.loads(Path(config).read_bytes())
-        if profile.get("principal") == member[1] and profile.get("binding") == member[4]:
-            return profile
-    return {}
-
-
 def _facts(member, now, prefs=None, *, ids=None):
     root, _, name, _, _ = member
     facts = board_facts(root, name, now)
@@ -68,10 +34,6 @@ def _facts(member, now, prefs=None, *, ids=None):
         facts["interests"] = prefs["interests"][:5]
     attach_projects(facts, prefs, now, project_progress, ids)
     return facts, openings_for(prefs)
-
-
-def _source_ids(sources):
-    return [canonical_sha256([s["principal_id"], s["document_id"], s["content_sha256"]]) for s in sources]
 
 
 def _related(runtime, now, option, owner, *, through=None):
@@ -195,12 +157,6 @@ def _previous(runtime, member, now, turn, facts, openings, *, allow_resume=False
         else:
             return None
     return RecentConversationMessage(_SENT, text, at.strftime("%Y-%m-%dT%H:%M:%SZ"))
-
-
-def exchange_hash(item, reply):
-    identity = {key: item[key] for key in ("document_id", "principal_id", "source_ref",
-                                          "evidence_ref", "occurred_at", "content_sha256")}
-    return canonical_sha256({**identity, "reply_at": reply.generated_at, "reply_sha256": reply.text_sha256})
 
 
 def with_family_context(runtime, turn, recent):
@@ -434,14 +390,6 @@ def _read(runtime, owner, now) -> tuple:
         key["answers"] = [s.get("exchange_hash") for s in context["sources"]]
         result.append((key, context))
     return tuple(result)
-
-
-def _private_snapshot_key():
-    from eva.bootstrap.private_followup import guest_present
-    if guest_present():
-        return None
-    path = os.environ.get("EVA_FAMILY_LIFE_FILE")
-    return hashlib.sha256(Path(path).read_bytes()).digest() if path else b""
 
 
 class FamilyMoments:

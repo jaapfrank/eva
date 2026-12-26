@@ -37,7 +37,8 @@ def project(opening, tmp_path, monkeypatch):
     monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
     state.member = {"display_name": "A", "status": "active", "role": "gezin",
                     "principal_id": owner, "principal_binding_id": binding, "telegram_user_id": 101}
-    monkeypatch.setattr(family_life.HouseholdHeadSettings, "status", lambda *a, **kw: {"members": [state.member]})
+    from eva.application.household_head_settings import HouseholdHeadSettings
+    monkeypatch.setattr(HouseholdHeadSettings, "status", lambda *a, **kw: {"members": [state.member]})
     state.runtime._owner_memory_sources()._bindings = TelegramPrincipalBindings((
         TelegramPrincipalBinding(101, owner, ("101",), binding),
     ))
