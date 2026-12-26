@@ -29,3 +29,16 @@ MALLOC_ARENA_MAX=2 PYTHONPATH=src python development/tools/measure_wall_memory.p
 ```
 
 Pas het profiel alleen toe als de meting dat rechtvaardigt. Controleer eerst bestaande instellingen en actieve gebruikers. Maak als beheerder de map `/etc/systemd/system/eva2-appliance-wizard.service.d` zo nodig aan en plaats het bestand daar als `80-wizard-memory.conf` zonder een bestaande instelling te overschrijven. Voer `systemctl daemon-reload` uit en herstart alleen `eva2-appliance-wizard.service` in een rustig venster. Een gekoppeld scherm kan kort opnieuw verbinden. Controleer de procesomgeving, de poorten van de installatie, de toegang tot de wand en de totale rustmeting. Bij achteruitgang verwijder je alleen het toegevoegde bestand en herhaal je de herlaad- en startstappen. Meet opnieuw na langdurig gebruik.
+
+## Geheugen van de kern bij gelijktijdige huisvragen
+
+De kern verwerkt ook huisgegevens buiten de schermservice om. Vergelijk op Linux met glibc vanuit de repository in de Eva-omgeving met dezelfde versie van de kern.
+
+```sh
+env -u MALLOC_ARENA_MAX PYTHONPATH=src python development/tools/measure_core_memory.py
+MALLOC_ARENA_MAX=2 PYTHONPATH=src python development/tools/measure_core_memory.py
+```
+
+Op 26 december verwerkten twaalf threads per proces zestig synthetische inventarisvragen over 2.400 entiteiten. Alle zes processen leverden dezelfde controlewaarde voor het tijdonafhankelijke antwoord. Na het lezen bleef met de standaardinstelling 131,3–135,8 MiB in het proces aanwezig. Met twee glibc-geheugenpools was dat 94,8–101,8 MiB. De drie reeksen duurden respectievelijk 0,67–0,68 en 0,63–0,71 seconden. Deze proef meet de inventariscode en telt de overige onderdelen van een draaiende installatie niet mee.
+
+De optionele instelling staat in `deploy/appliance/core-memory.conf`. Controleer dat de kern geen eigen waarde gebruikt. Plaats de instelling als beheerder in `/etc/systemd/system/eva2-local-core.service.d/80-core-memory.conf` zonder een bestaand bestand te vervangen. Herlaad systemd en herstart de kern zodra gesprekken, beoordelingen, werkclaims en actieve geheugenverwerking klaar zijn. Laat de worker, spraak en databases ongemoeid bij een losse geheugenaanpassing. Controleer de procesomgeving en volg de totale meting ook na langdurig gebruik. Verwijder bij achteruitgang alleen deze toevoeging en herhaal de herlaad- en startstappen.
