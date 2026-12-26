@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · 360 gelijke controles. Kernproef met twee glibc-pools gebruikt na aanvragen 95–102 MiB. Actief werk eerst laten eindigen. Toets PostgreSQL-bestandscache zonder databaseherstart.
+Volgende stap: 26 december · 240.000 PostgreSQL-proeflezingen zonder fouten. Gerichte cachevrijgave getest zonder swap. Controleer in #342 herhaalde broncontext na de echte uitval op de staplimiet.
 
 ## Voortgang
 
