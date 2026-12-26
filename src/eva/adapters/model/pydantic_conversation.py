@@ -3134,7 +3134,6 @@ class PydanticConversationModel:
         return (text, call), ConversationModelUsage.aggregate((first_usage, final_usage))
 
     def _private_opportunity_instructions(self, identity: IdentityProfile, *, private_contact_allowed: bool = False) -> str:
-        """Plan private useful work independently from household notification triage."""
         return (
             f"Je bent {identity.name}. {identity.description} "
             f"{self._identity_instructions(identity)}{shared_tone(_read_live_json_cached, 'initiative')}"
@@ -3295,8 +3294,6 @@ class PydanticConversationModel:
         private_day_context: dict | None = None,
         household_proposal_context: dict | None = None,
     ) -> FreeWillDecision:
-        """Evaluate a household event or plan useful private work through one protocol."""
-
         if type(private_contact_allowed) is not bool or (private_contact_allowed and (
                 event.source != "initiative-review" or event.event_type != "private_opportunity_review")):
             raise ValueError("private contact requires its host-authorized private opportunity review")
@@ -3305,7 +3302,6 @@ class PydanticConversationModel:
         if private_context_search is not None and (not callable(private_context_search)
                 or event.source != "initiative-review" or event.event_type != "private_opportunity_review"):
             raise ValueError("private context search requires its private opportunity review")
-
         if private_day_context is not None:
             from eva.contracts.canonical_json import canonical_json_bytes
             if (event.source != "initiative-review" or event.event_type != "private_opportunity_review"
@@ -3314,16 +3310,12 @@ class PydanticConversationModel:
                     or private_day_context.get("is_execution_permission") is not False
                     or len(canonical_json_bytes(private_day_context)) > 4096):
                 raise ValueError("private day context requires its bounded private review")
-
         if household_proposal_context is not None:
             from eva.contracts.canonical_json import canonical_json_bytes
             if (event.source != "household-initiative" or event.event_type != "household_observation_review"
                     or household_proposal_context.get("is_execution_permission") is not False
                     or len(canonical_json_bytes(household_proposal_context)) > 4096):
                 raise ValueError("extension proposal requires bounded household observation context")
-
-        # Keep the existing recall selection and its provenance. A past test
-        # statement must not look like a current, unqualified owner preference.
         from eva.application.human_understanding import current_person_context, person_context_fact_ids
         person_context = current_person_context(memory) if event.source == "initiative-review" else None
         projected_ids = person_context_fact_ids(memory, person_context) if person_context else set()
@@ -3567,6 +3559,11 @@ class PydanticConversationModel:
             "tool_choice": {"name": _FREE_WILL_ACTION, "type": "function"},
             "tools": [_private_opportunity_tool() if event.source == "initiative-review" else _FREE_WILL_TOOL],
         }
+        from eva.adapters.model.private_draft_review import draft_choice_allowed, prepare_draft_review
+        draft_mode = None
+        if event.source == "initiative-review" and "private_capability_context" in event.payload:
+            draft_mode = prepare_draft_review(body, f"Je bent {identity.name}. {identity.description} "
+                f"{self._identity_instructions(identity)}{shared_tone(_read_live_json_cached, 'initiative')}", private_contact_allowed)
         exchange = event.source == "initiative-review" and event.payload.get("review_cause") == "recent_private_exchange"
         family = event.source == "initiative-review" and event.payload.get("review_cause") == "private_family_moment"
         if exchange or family:
@@ -3580,7 +3577,7 @@ class PydanticConversationModel:
                                  revisit=event.payload.get("exchange_revisit") is True)
             private_context_search = None  # The host already selected the single current source.
         try:
-            if private_context_search is None:
+            if draft_mode is not None or private_context_search is None:
                 (text, action_call), usage = self._request_using(
                     body, self._parse_sse, autonomous=True, include_usage=True)
             else:
@@ -3613,6 +3610,8 @@ class PydanticConversationModel:
             or (expression is not None and not isinstance(expression, str))
         ):
             raise rejected("sensory decision values are invalid", "invalid_values")
+        if not draft_choice_allowed(draft_mode, arguments, private_contact_allowed):
+            raise rejected("draft review exceeds its scope", "invalid_private_draft_review")
         if (family or exchange) and not allowed_followup(arguments, private_contact_allowed, context=private_day_context,
                                               revisit=event.payload.get("exchange_revisit") is True):
             raise rejected("private follow-up exceeds its scope", "invalid_private_followup")
