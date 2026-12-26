@@ -600,13 +600,16 @@ class HindsightMemoryEngine:
             )
         if query.audience.kind != "private_person":
             return None
+        shield = self._private_shield
+        if self._private_source_resolver is not None or (shield and shield()):
+            return None
         self._require_private_recall_audience(query)
         principals = self._private_recall_principals(query)
         bank_id = self.ensure_bank(query.tenant_id, query.installation_id)
         style = self._recall_style_mirror(bank_id, query.principal_id)
         if principals != self._private_recall_principals(query):
             return None
-        return style
+        return None if shield and shield() else style
 
     def refresh_owner_person_card(
         self,
@@ -772,6 +775,8 @@ class HindsightMemoryEngine:
         if (not query.subject_ids or query.principal_id not in query.subject_ids
                 or "observation_binding_sha256" in query.scope):
             return self.recall_for_presence(query)
+        if self._private_shield and self._private_shield():
+            return self._empty_presence(query)
         principals = self._private_recall_principals(query)
         key = self._fast_presence_key(query) + ":" + canonical_sha256(list(principals))
         cached_memory = None
@@ -785,7 +790,7 @@ class HindsightMemoryEngine:
             # a semantic-recall cache. Resolve exact source authority again.
             return self._with_private_sources(query, cached_memory)
         memory = self.recall_for_presence(query)
-        if principals != self._private_recall_principals(query):
+        if (self._private_shield and self._private_shield()) or principals != self._private_recall_principals(query):
             return self._empty_presence(query)
         with self._cache_lock:
             if generation == self._fast_presence_generation:
@@ -1704,6 +1709,9 @@ class HindsightMemoryEngine:
         )
 
     def _recall_style_mirror(self, bank_id: str, principal_id: str) -> str | None:
+        # Access may have changed during bank creation or semantic retrieval.
+        if self._private_shield and self._private_shield():
+            return None
         mental_model_id = self._style_mirror_id(principal_id)
         status, response = self._request(
             "GET",
@@ -2380,6 +2388,8 @@ class HindsightMemoryEngine:
             audience_tag = self._group_tag(query.audience.group_chat_id)
         else:
             self._require_private_recall_audience(query)
+            if self._private_shield and self._private_shield():
+                return self._empty_presence(query)
             audience_tag = (tuple(self._person_tag(p) for p in private_principals)
                             if len(private_principals) > 1
                             else self._person_tag(query.principal_id))
@@ -2814,7 +2824,8 @@ class HindsightMemoryEngine:
             confirmed_facts=tuple(confirmed),
             style_mirror=(
                 None
-                if group_recall or household_recall
+                # Journal-backed turns accept only current, source-checked revisions.
+                if group_recall or household_recall or self._private_source_resolver is not None
                 else self._recall_style_mirror(global_bank_id, query.principal_id)
             ),
         )

@@ -54,3 +54,53 @@ def test_style_read_requires_the_admitted_subject(hindsight_server):
     with pytest.raises(HindsightMemoryScopeError):
         engine.read_style_context(replace(_query(), subject_ids=("someone-else",)))
     assert state.requests == []
+
+
+def test_journal_recall_never_fetches_discarded_style(hindsight_server):
+    url, state = hindsight_server
+    seen = []
+
+    def sources(query, refs):
+        seen.append(query.principal_id)
+        return ()
+
+    engine = HindsightMemoryEngine(HindsightProjectionConfig(url), private_source_resolver=sources)
+    engine.maintain_person_scope(TENANT, INSTALLATION, PRINCIPAL)
+    state.requests.clear()
+    first = engine.recall_for_presence_fast(_query())
+    second = engine.recall_for_presence_fast(_query())
+    assert first.style_mirror is second.style_mirror is None
+    assert seen == [PRINCIPAL, PRINCIPAL]
+    assert any(path.endswith("/recall") for _, path, _ in state.requests)
+    assert engine.read_style_context(_query()) is None
+    assert not any("/mental-models/" in path for _, path, _ in state.requests)
+
+
+def test_private_shield_blocks_recall_before_any_remote_read(hindsight_server):
+    url, state = hindsight_server
+    engine = HindsightMemoryEngine(HindsightProjectionConfig(url), private_shield=lambda: True)
+    assert engine.recall_for_presence_fast(_query()).confirmed_facts == ()
+    assert engine.read_style_context(_query()) is None
+    assert state.requests == []
+
+
+def test_style_read_drops_result_when_guest_mode_starts(hindsight_server):
+    url, state = hindsight_server
+    engine = HindsightMemoryEngine(HindsightProjectionConfig(url),
+        private_shield=lambda: any("/mental-models/" in path for _, path, _ in state.requests))
+    engine.maintain_person_scope(TENANT, INSTALLATION, PRINCIPAL)
+    state.requests.clear()
+    assert engine.read_style_context(_query()) is None
+    assert len(state.requests) == 1 and "/mental-models/" in state.requests[0][1]
+
+
+def test_guest_switch_during_semantic_recall_prevents_style_read_and_cache_fill(hindsight_server):
+    url, state = hindsight_server
+    engine = HindsightMemoryEngine(HindsightProjectionConfig(url),
+        private_shield=lambda: any(path.endswith("/recall") for _, path, _ in state.requests))
+    assert engine.recall_for_presence_fast(_query()).confirmed_facts == ()
+    assert any(path.endswith("/recall") for _, path, _ in state.requests)
+    assert not any("/mental-models/" in path for _, path, _ in state.requests)
+    state.requests.clear()
+    engine.recall_for_presence_fast(_query())
+    assert any(path.endswith("/recall") for _, path, _ in state.requests)

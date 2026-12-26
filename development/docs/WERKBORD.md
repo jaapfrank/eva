@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #456 · Zes typemeldingen hersteld. Bij 6.859 combinaties bleef de beeldscore gelijk. Koppeling en gesprek overleefden een proefherstel. De beeldmodules zijn geïnstalleerd en de vier profielen komen overeen. Controleer de nieuwe versie op GitHub.
+Volgende stap: 26 december · #73 en #340 · Bij gastmodus daalde het aantal verzoeken in de proef van zeven naar nul. Wisselen tijdens ophalen blokkeert de verouderde stijltekst. 246 controles geslaagd op beide versies. Kern en werker gecontroleerd. De cachetreffer bij de modelaanbieder blijft open.
 
 ## Voortgang
 
