@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #100 · GitHub-proef controleert een onderbroken WSL-gast, twee Windows-starts, één proces met vergrendeling en behoud van de gekoppelde sessie. Alleen voor de wegwerpinstallatie.
+Volgende stap: 26 december · #364 · Intrekking tijdens het opvragen van een gereedschapslijst blokkeert ook het oude resultaat. 11 PostgreSQL-proeven en 39 registratiecontroles slagen in bron en installatie. Kern en werkservice bijgewerkt.
 
 ## Voortgang
 
