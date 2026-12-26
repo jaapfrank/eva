@@ -85,7 +85,10 @@ def live(tmp_path, monkeypatch) -> Iterator[tuple[str, str, list, AgentMailDraft
             calls.append((self.path, self.headers["Idempotency-Key"],
                           json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
             data = b'{"message_id":"fixture-message","thread_id":"fixture-thread"}'
-            self.send_response(200)
+            rejected = calls[-1][2]["subject"] == "Weigering"
+            if rejected:
+                data = b'{"name":"MessageRejectedError","code":"message_rejected","message":"suppressed by AgentMail"}'
+            self.send_response(403 if rejected else 200)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -282,3 +285,91 @@ def test_stale_review_and_double_claim_do_not_authorize_another_message(live):
     assert captures[0][2]["to"] == [RECIPIENT]
     row = tool.ledger.current(draft_id)
     assert row is not None and row["body_text"] is None
+
+
+@pytest.mark.parametrize("scenario", ["lost_response", "changed_recipient", "missing_receipt", "other_receipt",
+                                        "reopened", "rejected"])
+def test_confirmation_outcome_stays_with_reviewed_draft(live, monkeypatch, scenario):
+    """Two private drafts, one deliberate approval and an independent journal read."""
+    from eva.bootstrap import private_followup
+    monkeypatch.setattr(private_followup, "guest_present", lambda: False)
+    edge, _, captures, tool, owner = live
+    service = OwnerAgentMailReview(tool.ledger, tool.config)
+
+    def prepare(body):
+        at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        turn = ConversationTurn.private(owner.tenant_id, owner.installation_id,
+            owner.principal_id, "dashboard:owner-fixture", "dashboard:" + str(uuid4()), "Mail mij", at)
+        result = tool.execute(turn, ConversationActionCall("fixture", DRAFT_ACTION,
+            {"request_quote": "Mail mij", "subject": "Weigering" if scenario == "rejected" else SUBJECT, "text": body}))
+        return UUID(str(result.output["review_path"]).split("#eva-email-review-")[1])
+
+    first = prepare(BODY)
+    with import_module("playwright.sync_api").sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv("EVA_TEST_CHROMIUM"),
+                                     args=["--no-sandbox", "--disable-dev-shm-usage"])
+        page = browser.new_page()
+        page.set_default_timeout(6500)
+        page.goto(edge + "/internal/v1/dashboard/conversation")
+        page.get_by_text("Eva’s e-mailconcept").click()
+        page.get_by_text(BODY, exact=True).wait_for()
+        page.get_by_text("Concept klaar. Controleer eerst het adres. Er is nog niets verstuurd.", exact=True).wait_for()
+        page.get_by_label("Aan (typ je exacte e-mailadres):").fill(RECIPIENT)
+        page.get_by_role("button", name="Adres controleren").click()
+        page.get_by_text("Aan: " + RECIPIENT, exact=True).wait_for()
+        confirm = page.get_by_role("button", name="Bevestigen en versturen")
+        confirm.wait_for()
+        page.get_by_text("Eva wacht op je bevestiging. Controleer het adres en de inhoud.", exact=True).wait_for()
+        assert not captures
+        if scenario == "changed_recipient":
+            service.select_recipient(first, "changed@example.test")
+        elif scenario != "rejected":
+            # Damage only the response after the real proxy and local HTTP sink handled it.
+            page.evaluate("""scenario => {
+              const send = window.fetch;
+              window.fetch = async (url, init) => {
+                const response = await send(url, init);
+                if (String(url).endsWith('/mail_review') && JSON.parse(init.body).operation === 'approve') {
+                  const result = await response.json();
+                  if (scenario === 'missing_receipt') return Response.json({...result, message_id: null});
+                  if (scenario === 'other_receipt') return Response.json({...result, draft_id: crypto.randomUUID()});
+                  throw new TypeError('simulated lost response');
+                }
+                return response;
+              };
+            }""", scenario)
+        confirm.click()
+        if scenario == "changed_recipient":
+            page.get_by_text("Het concept of adres is gewijzigd. Deze bevestiging is vervallen.", exact=True).wait_for()
+            assert not confirm.count() and not captures
+            assert not page.get_by_text("Aan: changed@example.test", exact=True).count()
+            page.get_by_role("button", name="Actueel concept bekijken").click()
+            page.get_by_text("Aan: changed@example.test", exact=True).wait_for()
+            assert service.status(first)["state"] == "draft" and not captures
+        elif scenario == "rejected":
+            page.get_by_text("AgentMail blokkeert dit adres.", exact=False).wait_for()
+            assert not confirm.count() and len(captures) == 1
+            assert service.status(first)["state"] == "cancelled"
+            assert "message_id" not in service.status(first)
+            assert not page.get_by_text("AgentMail heeft het bericht geaccepteerd.", exact=False).count()
+        else:
+            status = page.get_by_role("button", name="Status opvragen")
+            status.wait_for()
+            newer = prepare("Ander concept")
+            assert service.latest()["draft_id"] == str(newer)
+            if scenario == "reopened":
+                page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+                assert not status.count()
+            with page.expect_request(lambda r: r.url.endswith(PATH)) as request:
+                if scenario == "reopened":
+                    page.get_by_text("Eva’s e-mailconcept").click()
+                else:
+                    status.click()
+            assert request.value.post_data_json == {"operation": "status", "draft_id": str(first)}
+            page.get_by_text("AgentMail heeft het bericht geaccepteerd. Bezorging is nog niet bevestigd.").wait_for()
+            assert not page.get_by_text("Ander concept", exact=True).count()
+            assert service.status(first)["message_id"] == "fixture-message"
+            assert service.status(newer)["state"] == "draft"
+            assert captures == [(f"/v0/inboxes/{INBOX}/messages/send", str(first),
+                                 {"to": [RECIPIENT], "subject": SUBJECT, "text": BODY})]
+        browser.close()
