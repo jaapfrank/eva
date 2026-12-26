@@ -1374,7 +1374,8 @@ class DelegatedDigitalRunner:
                 else "internal_error")
             from eva.adapters.postgres.work_source_retention import WorkSourceUnavailable
             if (self.failure_observer is not None and native_guard is None and source is not None
-                    and status in {'internal_error','incomplete_work','budget_exceeded'}
+                    # A spent grant is an enforced stop, not evidence for a new repair job.
+                    and status in {"internal_error", "incomplete_work"}
                     and not isinstance(error, (_BlockedWorkPlan, WorkSourceUnavailable, DelegatedWorkConflict))):
                 with suppress(Exception):
                     await asyncio.to_thread(self.failure_observer,source,spec,error)
