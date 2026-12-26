@@ -170,6 +170,7 @@ class PostgresSensoryEventStore:
         self.private_check_outcome: str | None = None
         self._draft_unavailable = False
         self._household_binding = household_binding
+        self._household_interval = self._observation_freshness
         if household_binding is not None:
             from eva.application.household_initiative import HouseholdInitiativeBinding
             if (not isinstance(household_binding, HouseholdInitiativeBinding)
@@ -1025,13 +1026,28 @@ class PostgresSensoryEventStore:
         """Called only after the worker's concrete synchronous invocation ends."""
         self.fail(claim, error, now=now, _local_model_returned=True)
 
-    def _household_window_active(self, connection, *, now: datetime, excluding_thread: str | None = None, allow_prospective: bool = False) -> bool:
-        """One joint household review per existing observation-freshness window."""
+    def _recent_household_starts(self, now: datetime, interval: timedelta):
         scope, e = self._timeline._scope_value, operational_events.c
-        query = sa.select(e.thread_id).where(e.tenant_id == scope.tenant_id,
+        return sa.select(e.occurred_at).where(e.tenant_id == scope.tenant_id,
             e.installation_id == scope.installation_id, e.thread_id.startswith("sensory:household-initiative:"),
-            e.event_type == "WILL_MODEL_STARTED", e.occurred_at > now - self._observation_freshness,
-            e.occurred_at <= now)
+            e.event_type == "WILL_MODEL_STARTED", e.occurred_at > now - interval, e.occurred_at <= now)
+
+    def resume_household_interval(self, *, now: datetime, interval: timedelta) -> datetime | None:
+        """Restore pacing across devices. Never extend the lifetime of an observation."""
+        if self._household_binding is None or interval < timedelta(0):
+            raise ValueError("invalid household review interval")
+        window = max(self._observation_freshness, interval)
+        with self._timeline._engine.begin() as connection:
+            self._timeline._scope(connection)
+            query = self._recent_household_starts(now, window)
+            latest = connection.scalar(query.order_by(operational_events.c.occurred_at.desc()).limit(1))
+        self._household_interval = window
+        return latest
+
+    def _household_window_active(self, connection, *, now: datetime, excluding_thread: str | None = None, allow_prospective: bool = False) -> bool:
+        """Check again under the shared lock, including work queued before a restart."""
+        e = operational_events.c
+        query = self._recent_household_starts(now, self._household_interval)
         if excluding_thread is not None:
             query = query.where(e.thread_id != excluding_thread)
         if connection.execute(query.limit(1)).first() is not None:
