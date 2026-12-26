@@ -301,3 +301,57 @@ def test_guest_switch_blocks_private_views_before_read_and_before_response(monke
         assert response.status_code == 403 and response.headers["cache-control"] == "no-store"
         assert "PrivateMarker" not in response.text and "private.md" not in response.headers.get("content-disposition", "")
     assert len(calls) == len(urls)
+
+
+def test_review_recovery_denied_without_owner_or_private_view(monkeypatch):
+    from eva.bootstrap import private_followup
+
+    class Runtime:
+        calls = 0
+
+        def dashboard_abandon_private_review(self, *args):
+            self.calls += 1
+            return {"disposition": "abandoned"}
+
+    runtime = Runtime()
+    url = "/internal/v1/dashboard/initiatives/review/abandon"
+    payload = {"thread_id": "review", "expected_revision": 4}
+    for owner, guest in ((False, False), (True, True), (True, None)):
+        def active():
+            if guest is None:
+                raise OSError("state unavailable")
+            return guest
+
+        monkeypatch.setattr(private_followup, "guest_present", active)
+        app = FastAPI()
+        access = DashboardAccess("t"*32 if owner else None)
+        install_dashboard_initiatives(app, access=access, runtime=runtime)
+        client = TestClient(app, headers={"authorization": "Bearer " + "t"*32})
+        response = client.post(url, json=payload)
+        assert response.status_code == 403 and response.headers["cache-control"] == "no-store"
+    assert runtime.calls == 0
+
+
+def test_recovery_respects_persisted_guest_switch_and_invalid_wizard_state(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    root = tmp_path / "runtime"
+    monkeypatch.setenv("EVA_DATA_DIR", str(root))
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(root / "work" / "model-providers"))
+    state = root / "wizard" / "appliance-state.json"
+    state.parent.mkdir(parents=True)
+    runtime = Mock()
+    runtime.dashboard_abandon_private_review.return_value = {"disposition": "abandoned"}
+    app = FastAPI()
+    install_dashboard_initiatives(app, access=DashboardAccess("t"*32), runtime=runtime)
+    client = TestClient(app, headers={"authorization": "Bearer " + "t"*32})
+    url = "/internal/v1/dashboard/initiatives/review/abandon"
+    payload = {"thread_id": "review", "expected_revision": 4}
+    for contents in ('{"guest_mode_active":true}', '{'):
+        state.write_text(contents, encoding="utf-8")
+        assert client.post(url, json=payload).status_code == 403
+    state.write_text('{"guest_mode_active":false}', encoding="utf-8")
+    assert client.post(url, json={**payload, "expected_revision": True}).status_code == 422
+    runtime.dashboard_abandon_private_review.assert_not_called()
+    assert client.post(url, json=payload).status_code == 200
+    runtime.dashboard_abandon_private_review.assert_called_once_with("review", 4)

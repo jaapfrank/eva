@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #67 twee weken gemeten. In de eerste week 22 Telegram-bewijzen. Na de onzekere uitkomst op 19 december geen nieuwe beoordeling. Laat onbekend verbruik open en beveilig de bestaande herstelkeuze voor de eigenaar onder #344.
+Volgende stap: 26 december · #344 herstelkeuze geïnstalleerd en in beide routes zichtbaar. Annuleren schrijft niets. Geen echte beoordeling afgesloten. De browser constateerde een fout 503 bij gedeelde huisvoorzieningen. Onderzoek die bron als volgende stap.
 
 ## Voortgang
 

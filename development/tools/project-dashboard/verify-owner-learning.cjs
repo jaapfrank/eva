@@ -239,6 +239,48 @@ if (server) {
   await lane.getByText('Bewust geen actie', {exact:true}).waitFor();
   assert.doesNotMatch(await page.innerText('body'), /Geen passende actie|Geheugenvoorbereiding niet afgerond/);
   const refresh = () => page.getByRole('button',{name:'Vernieuwen',exact:true}).click();
+  const household = page.getByRole('article', {name:'Gedeeld huisinitiatief', exact:true});
+  const close = household.getByRole('button', {name:'Beoordeling afsluiten'});
+  const confirm = household.getByRole('button', {name:'Ja, afsluiten zonder herhaling'});
+  assert.equal(await close.count(), 0);
+  const old = history.review_lanes.household;
+  const stuck = {...stuckReview, thread_id:'private-fixture', revision:4};
+  history.review_lanes.household = {latest_review:stuck, unresolved_review:stuck};
+  const attempts = [];
+  let release, entered;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('**/initiatives/review/abandon', async route => {
+    assert.equal(route.request().method(), 'POST');
+    attempts.push(route.request().postDataJSON());
+    const success = attempts.length === 2;
+    if (success) { entered(); await held; }
+    if (success) history.review_lanes.household = {unresolved_review:null,
+      latest_review:{...stuck, phase:'will_abandoned', state:'abandoned', blocker:null}};
+    await route.fulfill({status:200, json:{contract:'EvaPrivateReviewRecovery/v1',
+      usage:'unknown', disposition:'abandoned', replayed:!success}});
+  });
+  await refresh();
+  await close.click();
+  await household.getByRole('button', {name:'Annuleren'}).click();
+  assert.equal(attempts.length, 0);
+  await close.click();
+  await confirm.click();
+  await page.getByText(/Afsluiten is niet bevestigd/).waitFor();
+  assert.equal(await household.count(), 0);
+  await refresh();
+  await close.click();
+  await confirm.click();
+  await waiting;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  release();
+  await household.getByText('Afgesloten · verbruik onbekend', {exact:true}).waitFor();
+  await page.getByText(/Beoordeling afgesloten zonder herhaling/).waitFor();
+  assert.equal(await close.count(), 0);
+  assert.deepEqual(attempts, Array(2).fill({thread_id:'private-fixture', expected_revision:4}));
+  history.review_lanes.household = old;
+  await refresh();
+  await lane.getByText('Bewust geen actie', {exact:true}).waitFor();
   const check = page.getByRole('article', {name:'Controle van privémomenten'});
   await check.getByText(/Geen meting beschikbaar/).waitFor();
   history.private_check = {state:'queued', at:null};
