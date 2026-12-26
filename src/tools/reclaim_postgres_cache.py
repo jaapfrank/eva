@@ -62,21 +62,54 @@ def _rss(scope: Path, comm: str | None = None) -> int:
         raise RuntimeError("unit not ready")
     if comm:
         pids = [pid for pid in pids if (_PROC / pid / "comm").read_text().strip() == comm]
-    if len(pids) != 1:
-        raise RuntimeError("expected one stable process per service")
-    proc = _PROC / pids[0]
-    if (proc / "cgroup").read_text().strip() != "0::/system.slice/" + scope.name:
-        raise RuntimeError("process changed group")
-    line = re.search(r"^VmRSS:\s+([0-9]+) kB$", (proc / "status").read_text(), re.M)
-    if not line:
-        raise RuntimeError("process memory unavailable")
-    return int(line[1]) * 1024
+    if comm and len(pids) != 1:
+        raise RuntimeError("expected one Hindsight API process")
+    if len(set(pids)) != len(pids):
+        raise RuntimeError("duplicate service process")
+    total = 0
+    parents = {}
+    for pid in pids:
+        proc = _PROC / pid
+        if (proc / "cgroup").read_text().strip() != "0::/system.slice/" + scope.name:
+            raise RuntimeError("process changed group")
+        status = (proc / "status").read_text()
+        line = re.search(r"^VmRSS:\s+([0-9]+) kB$", status, re.M)
+        if not line:
+            raise RuntimeError("process memory unavailable")
+        total += int(line[1]) * 1024
+        if len(pids) > 1:
+            parent = re.search(r"^PPid:\s+([0-9]+)$", status, re.M)
+            if not parent:
+                raise RuntimeError("unknown service parent")
+            parents[pid] = parent[1]
+    if parents:
+        roots = [pid for pid in pids if parents[pid] == "1"]
+        if len(roots) != 1 or any(parents[pid] != roots[0] for pid in pids if pid != roots[0]):
+            raise RuntimeError("unexpected service process tree")
+        if scope.name != "eva2-appliance-wizard.service" or len(pids) != 2:
+            raise RuntimeError("unexpected service helper")
+        child = next(pid for pid in pids if pid != roots[0])
+        if (_PROC / child / "comm").read_text().strip() != "codex":
+            raise RuntimeError("unexpected wizard helper")
+        # The main thread can sleep while another thread is doing work.
+        tasks = _PROC / child / "task"
+        threads = set(tasks.iterdir())
+        if not threads or not all(re.search(r"^State:\s+S\s", (thread / "status").read_text(), re.M)
+                                  for thread in threads) or threads != set(tasks.iterdir()):
+            raise BlockingIOError("wizard helper busy")
+    if not comm and sorted((scope / "cgroup.procs").read_text().split()) != sorted(pids):
+        raise RuntimeError("service processes changed during measurement")
+    return total
 
 
 def pressure(scope: Path) -> bool:
     # Underestimate the operator total by ignoring the tiny edge processes.
     _, hindsight = _container("hindsight")
-    rss = sum(_rss(_SYSTEM / (name + ".service")) for name in _UNITS)
+    try:
+        rss = sum(_rss(_SYSTEM / (name + ".service")) for name in _UNITS)
+    except BlockingIOError:
+        print("Eva helper busy, skipped")
+        return False
     rss += _rss(hindsight, "hindsight-api")
     stats = dict(line.split() for line in (scope / "memory.stat").read_text().splitlines())
     database = int((scope / "memory.current").read_text()) - int(stats["inactive_file"])
