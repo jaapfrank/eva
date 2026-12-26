@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #16 Acht onterechte weekbevestigingen afgevangen. 65 proeven in bron en op beide gecontroleerde installatiemodules geslaagd. Voor acceptatie blijft een volledige gebruiksweek op één versie nodig.
+Volgende stap: 26 december · #344 Meetmodule afgesplitst na de regelfout van 403a320e. 213 controles geslaagd in bron en installatiekandidaat. De volledige controle loopt via #456.
 
 ## Voortgang
 
