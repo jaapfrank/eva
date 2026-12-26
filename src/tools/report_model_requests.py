@@ -5,13 +5,17 @@ journalctl -u eva2-local-core -u eva2-local-worker -o cat --since today \
 
 Each known cache ratio uses only requests with both measurements. Growth pairs
 the last phase-zero request with the immediately following phase-one request
-of the same run and model. A missing first phase-one measurement is not replaced
+of the same run, recognized model and route. A missing first phase-one measurement is not replaced
 by a later retry. Use one chronological export without overlapping windows.
 phase_one_by_catalog measures cache hits and input growth on that same request.
 Read the joint hit count against cache_known_below_1500. Without eligible cache data
 it stays unknown, even when other requests report a hit.
 Changes to membership or order may coincide with definition changes. A definition
 change means the body differed while membership and order stayed the same.
+by_model_route separates initial and follow-up dispatches. Durations measure
+the complete transport request, not first output or wall-clock time per task.
+phase_one_exclusions counts adjacent transitions with known usage excluded
+by identity. A model change takes precedence when both dimensions change.
 Only the 1,024 most recent groups are retained for pairing and deduplication.
 """
 from collections import OrderedDict
@@ -19,6 +23,19 @@ from collections.abc import Iterable
 import json
 import sys
 from typing import Any, TypeGuard
+
+
+# Standalone journal reader. Never echo log strings or create unbounded labels.
+_MODELS = ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "gpt-6-sol",
+           "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-luna", "gpt-5.4-mini")
+_ROUTES = ("sdk", "direct", "research")
+
+
+def _identity(row: dict[str, Any]) -> tuple[str, str] | None:
+    model, route = row.get("model"), row.get("route")
+    if model in _MODELS and route in _ROUTES:
+        return model, route
+    return None
 
 
 def _count(value: Any) -> TypeGuard[int]:
@@ -80,14 +97,21 @@ def _add_pair(row: dict[str, Any], bucket: dict[str, Any], growth: int) -> None:
         bucket["cache_hit_and_growth_below_1500"] += bucket["cache_hits"] - hits
 
 
+def _pair_bucket() -> dict[str, Any]:
+    return dict(_bucket(), maximum_growth_tokens=None, growth_below_1500=0,
+                cache_known_below_1500=0, cache_hit_and_growth_below_1500=0)
+
+
 def summarize(lines: Iterable[str]) -> dict[str, Any]:
     buckets = {key: _bucket() for key in ("all", "initial", "follow_up")}
     by_catalog = {
-        key: dict(_bucket(), maximum_growth_tokens=None, growth_below_1500=0,
-                  cache_known_below_1500=0, cache_hit_and_growth_below_1500=0)
+        key: _pair_bucket()
         for key in ("unchanged", "membership_changed", "order_changed", "definition_changed", "unknown")
     }
-    recent: OrderedDict[int, tuple[int, int, int | None, str | None]] = OrderedDict()
+    groups: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    exclusions = dict(route_change=0, model_change=0, unknown=0)
+    unclassified = 0
+    recent: OrderedDict[int, tuple[int, int, int | None, tuple[str, str] | None]] = OrderedDict()
     pairs = passed = skipped = duplicates = evictions = 0
     peak = None
     for line in lines:
@@ -110,24 +134,39 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
         incoming = row.get("input_tokens")
         if not _count(incoming) or not _count(row.get("output_tokens")):
             incoming = None
-        model = row.get("model")
-        if not isinstance(model, str) or not 1 <= len(model) <= 64:
-            model = None
+        identity = _identity(row)
+        stage = "initial" if phase == 0 else "follow_up"
+        if identity is None:
+            unclassified += 1
+        else:
+            if identity not in groups:
+                groups[identity] = dict(initial=_bucket(), follow_up=_bucket(), phase_one=_pair_bucket())
+            _add(row, groups[identity][stage])
         if (phase == 1 and previous is not None and previous[0] + 1 == index and previous[1] == 0
-                and previous[2] is not None and incoming is not None and model and previous[3] == model):
-            growth = incoming - previous[2]
-            peak = growth if peak is None else max(peak, growth)
-            pairs += 1
-            passed += int(growth < 1500)
-            _add_pair(row, by_catalog[_catalog_change(row)], growth)
-        recent[group] = index, phase, incoming, model
+                and previous[2] is not None and incoming is not None):
+            prior = previous[3]
+            if identity is None or prior is None:
+                exclusions["unknown"] += 1
+            elif prior[0] != identity[0]:
+                exclusions["model_change"] += 1
+            elif prior[1] != identity[1]:
+                exclusions["route_change"] += 1
+            else:
+                growth = incoming - previous[2]
+                peak = growth if peak is None else max(peak, growth)
+                pairs += 1
+                passed += int(growth < 1500)
+                _add_pair(row, by_catalog[_catalog_change(row)], growth)
+                _add_pair(row, groups[identity]["phase_one"], growth)
+        recent[group] = index, phase, incoming, identity
         recent.move_to_end(group)
         if len(recent) > 1024:
             recent.popitem(last=False)
             evictions += 1
         _add(row, buckets["all"])
-        _add(row, buckets["initial" if phase == 0 else "follow_up"])
-    for counts in (*buckets.values(), *by_catalog.values()):
+        _add(row, buckets[stage])
+    grouped = (bucket for part in groups.values() for bucket in part.values())
+    for counts in (*buckets.values(), *by_catalog.values(), *grouped):
         if "cache_known_below_1500" in counts and not counts["cache_known_below_1500"]:
             counts["cache_hit_and_growth_below_1500"] = None
         denominator = counts["cache_measured_input_tokens"]
@@ -138,7 +177,10 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
                         else "catalog_compared" if field.startswith("catalog") else "usage_known")
             if not counts[coverage]:
                 counts[field] = None
-    return {**buckets, "phase_one_by_catalog": by_catalog, "groups_evicted": evictions, "unscoped_records": skipped, "duplicate_or_out_of_order": duplicates,
+    parts = [dict(model=m, route=r, **groups[m, r]) for m, r in sorted(groups)]
+    return {**buckets, "phase_one_by_catalog": by_catalog, "by_model_route": parts,
+            "phase_one_exclusions": exclusions, "unclassified_requests": unclassified,
+            "groups_evicted": evictions, "unscoped_records": skipped, "duplicate_or_out_of_order": duplicates,
             "phase_one_pairs": pairs, "growth_below_1500": passed, "maximum_growth_tokens": peak}
 
 

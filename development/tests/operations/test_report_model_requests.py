@@ -5,7 +5,7 @@ from tools.report_model_requests import summarize
 
 def row(group=1, index=1, phase=0, **changes):
     return json.dumps(dict(dict(event="eva_model_transport", request_group=group, request_index=index,
-                                 phase_index=phase, model="test", input_tokens=100, output_tokens=5,
+                                 phase_index=phase, model="gpt-6.3-astra", route="sdk", input_tokens=100, output_tokens=5,
                                  cached_input_tokens=20, duration_ms=10, content="CANARY"), **changes))
 
 
@@ -71,7 +71,7 @@ def test_growth_and_hit_must_apply_to_the_same_first_follow_up_not_to_a_retry():
 
 
 def test_catalog_comparison_partition_and_content_free_unknowns():
-    lines = [row(i, model="CANARY") for i in range(9)]
+    lines = [row(i, model="gpt-6-sol") for i in range(9)]
     flags = [
         {"tools_changed": 1, "tool_set_changed": 0, "tool_order_changed": 1},
         {"tools_changed": 1, "tool_set_changed": 0, "tool_order_changed": 0},
@@ -79,8 +79,8 @@ def test_catalog_comparison_partition_and_content_free_unknowns():
         {"tools_changed": 0, "tool_set_changed": 1}, {"tools_changed": 1, "tool_set_changed": "CANARY"},
         {"tools_changed": 1, "tool_set_changed": 1, "tool_order_changed": 1},
     ]
-    lines.extend(row(i, 2, 1, model="CANARY", cached_input_tokens=None, **change) for i, change in enumerate(flags))
-    lines.extend([row(7, 3, 1, model="CANARY"), row(8, 2, 1)])
+    lines.extend(row(i, 2, 1, model="gpt-6-sol", cached_input_tokens=None, **change) for i, change in enumerate(flags))
+    lines.extend([row(7, 3, 1, model="gpt-6-sol"), row(8, 2, 1)])
     report = summarize(lines)
     by = report["phase_one_by_catalog"]
     assert by["order_changed"]["requests"] == by["definition_changed"]["requests"] == 1
@@ -104,3 +104,62 @@ def test_a_phase_regression_cannot_generate_another_first_transition():
     assert result["phase_one_pairs"] == 1
     assert result["duplicate_or_out_of_order"] == 1
     assert result["initial"]["requests"] == 1 and result["follow_up"]["requests"] == 2
+
+
+def test_route_change_does_not_count_as_a_cache_result_for_the_same_route():
+    records = [
+        row(), row(index=2, phase=1, route="research", tools_changed=0),
+        row(2), row(2, 2, 1, model="gpt-6-sol"),
+        row(3), row(3, 2, 1, tools_changed=0, input_tokens=1300),
+        row(4, route="direct"), row(4, 2, 1, route="direct", tools_changed=0, input_tokens=1700),
+        row(5, route="sdk", model="gpt-6-sol"),
+    ]
+    report = summarize(records)
+    assert report["phase_one_pairs"] == 2 and report["growth_below_1500"] == 1
+    assert report["phase_one_exclusions"] == {"route_change": 1, "model_change": 1, "unknown": 0}
+    assert report["all"]["requests"] == 9
+    parts = {(part["model"], part["route"]): part for part in report["by_model_route"]}
+    sdk = parts["gpt-6.3-astra", "sdk"]
+    assert sdk["initial"]["requests"] == 3 and sdk["follow_up"]["requests"] == 1
+    assert sdk["initial"]["duration_ms_sum"] == 30
+    assert sdk["phase_one"]["cache_hit_and_growth_below_1500"] == 1
+    assert parts["gpt-6.3-astra", "direct"]["phase_one"]["maximum_growth_tokens"] == 1600
+    assert parts["gpt-6.3-astra", "research"]["phase_one"]["requests"] == 0
+    assert parts["gpt-6-sol", "sdk"]["follow_up"]["requests"] == 1
+    assert sum(part["phase_one"]["requests"] for part in parts.values()) == report["phase_one_pairs"]
+
+
+def test_unknown_routes_and_models_are_never_printed_or_paired():
+    lines = []
+    for i, patch in enumerate([{"model": "CANARY"}, {"route": "CANARY"}, {"model": None},
+                               {"route": None}, {"model": ["CANARY"]}, {"route": {"CANARY": 3}}]):
+        lines += [row(i, 1, 0, **patch), row(i, 2, 1, **patch)]
+    report = summarize(lines)
+    assert "CANARY" not in json.dumps(report)
+    assert report["phase_one_pairs"] == 0 and report["phase_one_exclusions"]["unknown"] == 6
+    assert report["all"]["requests"] == report["unclassified_requests"] == 12
+    assert not report["by_model_route"]
+
+
+def test_real_measurement_dispatches_do_not_substitute_retry_after_route_change():
+    from eva.application.request_measurement import RequestMeasurement, request_phase, request_series
+
+    records = []
+
+    def dispatch(route):
+        meter = RequestMeasurement({"model": "gpt-6.3-astra", "tools": []}, route=route)
+        meter.usage(100, 8, 75)
+        meter.finish()
+        records.append(json.dumps(dict(event="eva_model_transport", **meter.observation())))
+
+    with request_series():
+        with request_phase():
+            dispatch("sdk")
+        with request_phase():
+            dispatch("research")
+            dispatch("sdk")
+    report = summarize(records)
+    assert report["phase_one_exclusions"]["route_change"] == 1
+    assert report["phase_one_pairs"] == 0
+    assert report["follow_up"]["cache_hits"] == 2
+    assert all(part["phase_one"]["cache_hits"] is None for part in report["by_model_route"])
