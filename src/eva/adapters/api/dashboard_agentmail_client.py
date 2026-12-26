@@ -16,6 +16,8 @@ AGENTMAIL_REVIEW_CLIENT = r"""
     element.addEventListener('click', run); display.append(element); return element;
   };
   let busy = false, generation = 0, timer;
+  // Retain only the opaque reference in this page until the outcome is known.
+  let pending = null;
   function clear() {
     generation++;
     clearTimeout(timer);
@@ -44,8 +46,11 @@ AGENTMAIL_REVIEW_CLIENT = r"""
   }
   async function call(operation, data = {}) {
     if (busy || !panel.open || document.hidden) return;
+    if (operation === 'approve') pending = data.draft_id;
     if (operation === 'approve' || operation === 'cancel') clear();
     const epoch = generation;
+    // A newer draft may have arrived while this response was in flight.
+    const recheck = data.draft_id ? () => call('status', {draft_id: data.draft_id}) : open;
     busy = true;
     [...display.querySelectorAll('button')].forEach(element => { element.disabled = true; });
     try {
@@ -56,25 +61,35 @@ AGENTMAIL_REVIEW_CLIENT = r"""
       });
       if (!result.ok) throw new Error();
       const responseData = await result.json();
+      if (data.draft_id && responseData.draft_id !== data.draft_id && responseData.state !== 'unavailable') throw new Error();
+      if (responseData.state === 'accepted' && !responseData.message_id?.trim()) throw new Error();
       if (epoch !== generation || !panel.open || document.hidden) return;
       clear();
       const current = generation;
+      if (pending && responseData.draft_id === pending
+          && ['accepted', 'rejected', 'recipient_suppressed', 'cancelled', 'expired', 'source_unverified'].includes(responseData.state)) pending = null;
       if (responseData.state === 'draft') {
         if (!await checkPrivacy(current, responseData.draft_id)) return;
+        if (pending === responseData.draft_id) pending = null;
+        if (operation === 'approve' || operation === 'cancel') {
+          message('Het concept of adres is gewijzigd. Deze bevestiging is vervallen.');
+          button('Actueel concept bekijken', recheck);
+          return;
+        }
         monitor(current, responseData.draft_id);
       }
-      render(responseData);
+      render(responseData, recheck);
     } catch {
       if (epoch !== generation || !panel.open || document.hidden) return;
       clear();
-      message('Geen bevestigde status. Controleer het concept opnieuw; verstuur het niet opnieuw als het resultaat onzeker is.');
-      button('Status opvragen', () => open());
+      message('Geen bevestigde status. Vraag de status op voordat je iets anders doet. Verstuur het bericht niet opnieuw.');
+      button('Status opvragen', recheck);
     } finally {
       busy = false;
       if (epoch !== generation && panel.open && !document.hidden && !display.childElementCount) open();
     }
   }
-  function render(draft) {
+  function render(draft, recheck) {
     display.replaceChildren();
     if (draft.state === 'accepted') { message('AgentMail heeft het bericht geaccepteerd. Bezorging is nog niet bevestigd.'); return; }
     if (draft.state === 'submitting' || draft.state === 'uncertain') {
@@ -92,9 +107,13 @@ AGENTMAIL_REVIEW_CLIENT = r"""
       button('Concept bekijken', () => call('status', {draft_id: draft.draft_id})); return;
     }
     if (draft.state !== 'draft') {
-      message(draft.state === 'cancelled' ? 'Concept geannuleerd.' : 'Geen beschikbaar e-mailconcept.');
-      button('Opnieuw kijken', () => call('latest')); return;
+      if (draft.state === 'expired') { message('De tijd voor bevestiging is verstreken. Dit concept is verlopen.'); return; }
+      if (draft.state === 'cancelled') { message('Dit concept is gesloten na annulering of weigering. Er is geen bevestigde verzending.'); return; }
+      message('Geen beschikbaar e-mailconcept. Controleer je toegang en de mailkoppeling.');
+      button('Opnieuw kijken', recheck); return;
     }
+    message(draft.review_id ? 'Eva wacht op je bevestiging. Controleer het adres en de inhoud.'
+                            : 'Concept klaar. Controleer eerst het adres. Er is nog niets verstuurd.');
     message('Van: ' + draft.sender);
     if (draft.reply) {
       message('Antwoord aan alleen ' + draft.reply.sender + ' op het bericht van ' + draft.reply.timestamp);
@@ -132,6 +151,7 @@ AGENTMAIL_REVIEW_CLIENT = r"""
   function open() {
     const match = location.hash.match(/^#eva-email-review-([a-f0-9-]{36})$/);
     if (match) call('status', {draft_id: match[1]});
+    else if (pending) call('status', {draft_id: pending});
     else call('latest');
   }
   panel.addEventListener('toggle', () => { if (panel.open) open(); else clear(); });

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #344 Negen geheugenroutes afgeschermd, geselecteerde bron vervalt ook bij geweigerde overgang. Oorspronkelijke bewijsindex met 232 verwijzingen gecontroleerd.
+Volgende stap: 26 december · #344 Privébevestiging getest met twee concepten, een geweigerde actie en verloren antwoord. Alle 102 proeven in bron en installatie geslaagd. Werkende client gecontroleerd.
 
 ## Voortgang
 
