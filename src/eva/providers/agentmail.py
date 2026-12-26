@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from uuid import UUID
+from eva.application.guest_conversation import guest_turn
 from eva.application.conversation import ConversationConflict, ConversationTurn
 
 import sqlalchemy as sa
@@ -32,7 +33,7 @@ class AgentMailProviderSettings:
     principal_id: str
 
     def authorize_turn(self, turn: ConversationTurn) -> None:
-        if (turn.tenant_id != self.tenant_id or turn.installation_id != self.installation_id
+        if (guest_turn(turn) or turn.tenant_id != self.tenant_id or turn.installation_id != self.installation_id
                 or turn.principal_id != self.principal_id
                 or turn.audience.kind != "private_person"
                 or turn.audience.principal_id != turn.principal_id):

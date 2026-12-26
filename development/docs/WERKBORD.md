@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · RAM Het herkenningsmodel laadt alleen bij bruikbare herkenningspunten en vervalt na vijf seconden. 62 proeven groen in bron en installatie. Drie gepaarde metingen.
+Volgende stap: 26 december · #209 Gasttoegang vóór de bronaanroep geweigerd. Agenda, mail en weer met zes bronuitkomsten en één opgeslagen antwoord beproefd in een tijdelijke database. Kern en werker bijgewerkt. Fysieke schermtijd en hoorbaarheid blijven open.
 
 ## Voortgang
 
