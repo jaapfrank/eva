@@ -187,6 +187,20 @@ class InProcessLivingCoreTurnAdapter:
             vault_request_id=_verified_card_id(self._runtime, turn),
         )
 
+    def _core_reply(self, turn: ConversationTurn, message: TelegramInboundMessage, last: Any) -> TelegramCoreReply:
+        from eva.adapters.model.contracts import ConversationModelRateLimited
+
+        try:
+            reply = self._runtime.respond(turn, recent_local(last))
+        except ConversationModelRateLimited:
+            # The provider refused this attempt. A second turn could repeat an
+            # earlier action. Deliver a notice through the normal recipient fence.
+            text = ("Mijn antwoord is onderbroken doordat de modeldienst tijdelijk te veel "
+                    "verzoeken krijgt. Ik kan de uitkomst van je opdracht nog niet bevestigen.")
+            return TelegramCoreReply(turn.conversation_id, turn.message_id, text,
+                                     hashlib.sha256(text.encode("utf-8")).hexdigest())
+        return self._finish_reply(turn, reply, run_after=True, message=message)
+
     def respond(
         self,
         message: TelegramInboundMessage,
@@ -210,8 +224,7 @@ class InProcessLivingCoreTurnAdapter:
                 )
                 if d_reply is not None:
                     return self._finish_reply(turn, d_reply, run_after=False)
-        reply = self._runtime.respond(turn, recent_local(last))
-        return self._finish_reply(turn, reply, run_after=True, message=message)
+        return self._core_reply(turn, message, last)
 
     def respond_stream(
         self,
@@ -257,8 +270,7 @@ class InProcessLivingCoreTurnAdapter:
                     visible = tg_text
 
         with stream_conversation_text(_emit):
-            reply = self._runtime.respond(turn, recent_local(last))
-        final_reply = self._finish_reply(turn, reply, run_after=True, message=message)
+            final_reply = self._core_reply(turn, message, last)
         if raw_visible and final_reply.text.startswith(visible):
             tail = final_reply.text[len(visible) :]
             if tail:

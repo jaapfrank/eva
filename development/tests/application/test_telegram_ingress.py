@@ -1091,3 +1091,42 @@ def test_draft_worker_failure_still_answers_once(monkeypatch):
         audience=MemoryAudience.private_person(principal_id="person:p")) is core.respond.return_value
     core.respond.assert_called_once()
     core.respond_stream.assert_not_called()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_model_rate_limit_delivers_one_notice_without_repeating_turn(streaming, monkeypatch):
+    from unittest.mock import Mock
+    from eva.adapters.model.contracts import ConversationModelRateLimited
+    from eva.bootstrap.telegram_ingress import InProcessLivingCoreTurnAdapter
+
+    message = _message(81, 101)
+    runtime = Mock()
+    runtime.respond_telegram_delegated_work.return_value = None
+    runtime.respond.side_effect = ConversationModelRateLimited("private provider details")
+    adapter = InProcessLivingCoreTurnAdapter(runtime, tenant_id="tenant", installation_id="installation")
+    monkeypatch.setattr(adapter, "_local_report", lambda *args: None)
+    provider = Mock()
+    provider.poll.return_value = (message,)
+    provider.send_reply.return_value = "telegram:101:901"
+    store = Mock()
+    store.next_offset.return_value = 0
+    store.admit.return_value = TelegramIngressJob(message, "person:owner", "ingress_admitted", 1)
+    store.prepare_reply.side_effect = lambda job, reply, **kw: TelegramIngressJob(
+        job.message, job.principal_id, "reply_prepared", 2, reply)
+    store.claim_delivery.side_effect = lambda job, **kw: job
+    worker = TelegramIngressWorker(
+        provider, adapter, store,
+        TelegramPrincipalBindings((TelegramPrincipalBinding(101, "person:owner", ("101",)),)),
+        reply_drafts=Mock() if streaming else None, streaming_core=adapter if streaming else None,
+    )
+    assert worker.run_once() == "processed"
+    runtime.respond.assert_called_once()
+    runtime.after_response.assert_not_called()
+    store.fail_processing.assert_not_called()
+    store.acknowledge_delivery.assert_called_once()
+    provider.send_reply.assert_called_once()
+    reply = store.prepare_reply.call_args.args[1]
+    assert reply.message_id == "telegram:101:181"
+    assert reply.text_sha256 == hashlib.sha256(reply.text.encode()).hexdigest()
+    assert "private provider details" not in reply.text
+    assert "tijdelijk" in reply.text

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · Eén kandidaat voor alle aantoonbare restfouten. Inventariseer bestaande fouten en alle 19 criteria, herstel gezamenlijke oorzaken, herhaal alle relevante CI-groepen en de afzonderlijke export-/herstelproeven vóór installatie. Controleer actuele rechten, werkclaims, geheugen en continuïteit. De eigenaar laat de gesproken route ongemoeid. Praktijkproef en eigenaarsoordeel blijven onafhankelijk van tests.
+Volgende stap: 26 december · Telegram geeft bij een tijdelijke modelweigering één bericht via de bestaande aflevercontrole. Beide routes zijn op WSL beproefd met een fictieve weigering. De oorspronkelijke onbeantwoorde opdracht blijft zichtbaar. Controleer bij een volgende echte weigering het ontvangstbewijs en de uitkomst van het werk. Nachtcontrole en geheugen zijn actueel. De gezinsproef en zelfstandig hergebruik blijven open.
 
 ## Voortgang
 
