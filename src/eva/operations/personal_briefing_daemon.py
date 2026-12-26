@@ -357,16 +357,25 @@ class PersonalBriefingService:
 
         mid, name, role = str(matched["member_id"]), str(matched.get("display_name") or "daar"), str(matched.get("role") or "gezin")
         prefs = self.get_member_preferences(mid)
-        ha_states, ha_weather, zone_home = self._ha_states_and_weather()
+        norm_kind = (kind or "dagoverzicht").strip().lower()
+        if norm_kind == "weer" and (role == "familie_extern" or str(matched.get("home_location") or "").strip()):
+            ha_states, ha_weather, zone_home = [], None, ""
+        else:
+            ha_states, ha_weather, zone_home = self._ha_states_and_weather()
         home_loc = self.resolve_member_home_location(matched, members, zone_home_fallback=zone_home)
         prefer_ha = role in {"gezinshoofd", "gezin"} and not str(matched.get("home_location") or "").strip()
         weather = self.routes.fetch_weather_for_location(home_loc, ha_weather=ha_weather, prefer_ha=prefer_ha)
 
-        norm_kind = (kind or "dagoverzicht").strip().lower()
-        events = self.collect_member_events(matched, now_local=now_local, days=7 if norm_kind == "weekoverzicht" else 2, ha_states=ha_states)
+        events = [] if norm_kind == "weer" else self.collect_member_events(
+            matched, now_local=now_local, days=7 if norm_kind == "weekoverzicht" else 2, ha_states=ha_states)
         today_iso = now_local.strftime("%Y-%m-%d")
-        first_timed_loc = next((e for e in events if not e["all_day"] and e.get("location") and e["date"] in {today_iso, (now_local + timedelta(days=1)).strftime("%Y-%m-%d")}), None)
-        route_info = self.routes.estimate_route(home_loc, first_timed_loc["location"], mode=prefs["transport_mode"]) if (first_timed_loc and home_loc) else None
+        dates = {today_iso}
+        if norm_kind == "eerste_afspraak_route":
+            dates.add((now_local + timedelta(days=1)).strftime("%Y-%m-%d"))
+        first_timed_loc = None if norm_kind == "weekoverzicht" else next((
+            e for e in events if not e["all_day"] and e.get("location") and e["date"] in dates), None)
+        route_info = (self.routes.estimate_route(home_loc, first_timed_loc["location"], mode=prefs["transport_mode"])
+                      if first_timed_loc and home_loc else None)
         ev_start_dt = _parse_iso_in_zone(first_timed_loc["start_iso"], zone) if first_timed_loc else None
 
         lines: list[str] = []

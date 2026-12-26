@@ -103,7 +103,9 @@ def test_no_shortcut_steals_a_conversation_or_sends_an_unrequested_message(tmp_p
 
 def test_wall_busy_enter_retains_draft_and_only_a_terminal_answer_can_be_spoken():
     send = WALL[WALL.index("async function enqueueClauseSpeech"):WALL.index("function noteWallSpokenTurnActivity")]
-    enter = WALL[WALL.index("$('eva-quick-input').addEventListener('keydown'"):WALL.index("let dismissedWorkTaskId")]
+    start = WALL.index("$('eva-quick-input').addEventListener('keydown'")
+    end = "\n  });"
+    enter = WALL[start:WALL.index(end, start) + len(end)]
     clean = WALL[WALL.index("function sanitizeSpeechClause"):WALL.index("function fetchSpeechBlob")]
     run_js(r"""
     const assert = require('node:assert/strict');
