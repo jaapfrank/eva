@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #363 · Bij hervatting kiest Eva de genoemde projectbron. Dubbele namen openen geen map. Na drie gesimuleerde weken is alleen de verplaatste opdracht gestart en één afwijking bewaard. Controleer nu de afscherming bij wijzigingen en de context voor stil voorwerk.
+Volgende stap: 26 december · #363 · Een gast, gewijzigde koppeling of vervallen projectselectie blokkeert ook een eerder voorstel. In 100 paren bleef de begroeting even lang. Controleer nu de onderbouwing van besluiten en open vragen per project.
 
 ## Voortgang
 

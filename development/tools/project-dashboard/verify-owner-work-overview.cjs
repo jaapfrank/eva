@@ -9,7 +9,7 @@ const full = 'Een bewaard resultaat. ' + 'Toelichting. '.repeat(80) + 'ONLY_FULL
 const states = { 'work:done': 'verified', 'work:failed': 'failed', 'work:uncertain': 'ambiguous', 'work:older': 'verified' };
 const titles = { 'work:done': 'Bewaarde afgeronde taak', 'work:failed': 'Bewaarde mislukte taak',
   'work:uncertain': 'Bewaarde onzekere taak', 'work:older': 'Archiefzoekterm oudere opdracht' };
-let denied = false;
+let denied = false, guest = false;
 const requests = [];
 function work(id, detail = false) {
   return { work_id: id, state: states[id], generation: 1, parent_work_id: null,
@@ -49,7 +49,7 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
       display_name: 'Eva', identity_id: 'synthetic', language: 'nl', pack_sha256: '0'.repeat(64), pack_version: 1,
       state: 'current', temperament: ['warm'], voice_style: { maximum_paragraphs: 3, name: 'warm', qualities: ['helder'] },
     } })); return; }
-    if (resource === 'work/privacy') { assert.equal(req.method, 'POST'); assert.deepEqual(payload, {}); res.end(JSON.stringify({ state: 'private' })); return; }
+    if (resource === 'work/privacy') { assert.equal(req.method, 'POST'); assert.deepEqual(payload, {}); res.end(JSON.stringify({ state: guest ? 'guest' : 'private' })); return; }
     if (resource === 'work/projects') {
       assert.equal(req.method, 'POST');
       assert.deepEqual(payload, {});
@@ -134,6 +134,14 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
     await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
     await projects.waitFor();
     assert.equal(await page.getByRole('searchbox', { name: 'Zoek opdracht' }).inputValue(), '');
+    // The tab stays visible. Only the independent privacy probe changes.
+    guest = true;
+    await page.getByRole('alert').waitFor();
+    assert.equal(await projects.count(), 0);
+    assert.doesNotMatch(await page.locator('body').innerText(), /Archiefzoekterm|1a2b3c4d|Schets|Bewaarde mislukte taak/);
+    guest = false;
+    await page.getByRole('button', { name: 'Toegang opnieuw controleren' }).click();
+    await projects.waitFor();
     await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, value: true }); document.dispatchEvent(new Event('visibilitychange')); });
     await page.waitForFunction(() => !document.querySelector('.work-detail'));
     assert.equal(await page.getByText('Bewaarde mislukte taak', { exact: true }).count(), 0);
@@ -146,7 +154,7 @@ const list = (operation, jobs) => ({ contract: 'EvaDelegatedWorkOwnerResult/v1',
     assert.deepEqual(errors, []); assert.deepEqual(external, []);
     assert.deepEqual(requests.filter(item => /stop|resume|schedule_cancel|revise|codex/.test(item.resource)), []);
     console.log(JSON.stringify({ contract: 'EvaOwnerWorkOverviewBrowserProof/v1', status: 'passed',
-      privateProjects: true, noSessionBindings: true, projectSearch: true, currentZeroOpenCount: true, historyExplicit: true, failedAndUncertainClosed: true,
+      privateProjects: true, guestSwitchClearedProjects: true, noSessionBindings: true, projectSearch: true, currentZeroOpenCount: true, historyExplicit: true, failedAndUncertainClosed: true,
       actualLinkedPlanningState: true, waitingPlanningVisible: true, historicalSearch: true,
       exactSourceAndFullResultPreserved: true, pageCacheCleared: true, hiddenRevocationCleared: true, mobileWidth: 390,
       javascriptErrors: 0, externalRequests: 0, modelCalls: 0, liveWrites: 0 }));
