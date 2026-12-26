@@ -665,7 +665,7 @@ class SensoryDecisionWorker:
                     if principal != private_query.principal_id:
                         raise RuntimeError("private memory search owner binding changed")
                     if (not (model_entered and measured_source)
-                            and callable(cancel_attention) and cancel_attention(claim, now=at)):
+                            and callable(cancel_attention) and cancel_attention(claim, now=at, check_only=model_entered)):
                         raise RuntimeError("private memory search attention was cancelled")
                     if not self._store.context_review_claim_is_current(claim, now=at):
                         raise RuntimeError("private memory search claim is no longer current")
@@ -781,6 +781,16 @@ class SensoryDecisionWorker:
                 raise
             finally:
                 model_returned = True
+            revision_current = getattr(self._store, "contact_revision_current", None)
+            if event.source == "initiative-review" and callable(revision_current):
+                try:
+                    if not revision_current(claim):
+                        raise RuntimeError("private contact revision changed before commit")
+                except Exception as error:
+                    if isinstance(decision.usage, ConversationModelUsage):
+                        vars(error).update(model_usage=decision.usage, validation_failure_stage="sensory_decision",
+                            validation_failure_code="private_contact_changed_before_commit")
+                    raise
             # A changed feedback source after dispatch is a measured rejection,
             # never a pre-dispatch cancellation or permission to replay the call.
             if event.payload.get("feedback_source") is not None:
@@ -807,7 +817,8 @@ class SensoryDecisionWorker:
                 from eva.contracts.canonical_json import canonical_sha256
                 try:
                     self._context_review_authorizer()
-                    if ((not measured_source and callable(cancel_attention) and cancel_attention(claim, now=self._current_time(now)))
+                    if ((not measured_source and callable(cancel_attention)
+                            and cancel_attention(claim, now=self._current_time(now), check_only=True))
                             or not self._store.context_review_claim_is_current(claim, now=self._current_time(now))
                             or (reader is not None and event.payload.get("review_cause") == "private_family_moment"
                                 and reader(event, now=self._current_time(now), live=True) is None)

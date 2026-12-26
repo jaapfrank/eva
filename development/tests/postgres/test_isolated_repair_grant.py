@@ -25,6 +25,7 @@ def isolated(native_digital):
     f.profile = replace(f.profile, capability_ids=tuple(dict.fromkeys(_DRAFT + _REPAIR)))
     f.service.digital_profile = f.profile
     release = f.profile.release.worker_profile_release_sha256
+    f.original_capabilities = f.policy["capabilities"]
     f.policy.update(capabilities=[], digital_work={
         "worker_profile_release_sha256": release, "capability_ids": list(_DRAFT)})
     f.policy["self_repair"]["digital_work"] = {
@@ -253,3 +254,112 @@ def test_local_builder_freezes_candidate_only_in_private_receipt(isolated, monke
     journal.request_turn_stop(turn)
     with pytest.raises(InitiativeMandateDenied):
         step(slot+3, "submit")
+
+
+@pytest.mark.parametrize("contact", ["enabled", "disabled", "withdrawn", "restored", "during_review", "before_admission", "mixed"])
+def test_empty_general_grant_keeps_private_contact_separate(isolated, contact):
+    """The owner can permit contact without granting extra general or household tools."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from eva.application.free_will import FreeWillDecision
+    from eva.bootstrap.native_initiative_work import admit_initiative_review
+    from eva.contracts.canonical_json import canonical_sha256
+    from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
+    from tests.postgres.test_private_initiative_contact import _delivery_worker
+
+    f, *_ = isolated
+    owner = f.claim.principal_id
+    f.policy["private_contact"] = {"enabled": contact != "disabled", "channel": "telegram",
+                                   "owner_principal_id": owner}
+    if contact == "mixed":
+        f.policy["capabilities"] = f.original_capabilities
+    f.path.write_text(json.dumps(f.policy))
+    review = PostgresSensoryEventStore(f.control._engine, tenant_id=f.claim.tenant_id,
+        installation_id=f.claim.installation_id, initiative_principal_id=owner,
+        initiative_authorizer=f.auth.policy, context_reviews_only=True)
+    if contact == "mixed":
+        with pytest.raises(InitiativeMandateDenied, match="isolated private draft profile"):
+            f.auth.policy()
+        assert not review.private_contact_allowed()
+        return
+    assert f.auth.policy()[0]["capabilities"] == []
+    assert set(f.auth.digital_grant(f.profile).capability_ids) == set(_DRAFT)
+    assert review.private_contact_allowed() is (contact != "disabled")
+    assert review.schedule_context_review(now=NOW) == "scheduled"
+
+    def revise(enabled):
+        previous = f.auth.policy()[1]
+        f.policy["private_contact"]["enabled"] = enabled
+        f.path.write_text(json.dumps(f.policy))
+        candidate = canonical_sha256({k: v for k, v in f.policy.items() if k != "enabled"})
+        assert f.auth.admit_revision(previous, candidate)["status"] == "revised"
+
+    started = []
+
+    def admit(now):
+        reserved = review.claim_next(now=now)
+        assert reserved is not None
+        claim = review.mark_model_started(reserved, now=now)
+        assert claim is not None
+        started.append(claim)
+        assert "private_contact_revision" not in claim.event.payload
+        model = SimpleNamespace(existing_subscription_autonomy=lambda **_: True)
+        budget = SimpleNamespace(read_usage_counts=lambda **_: (0, 0), _day=lambda now: now.date())
+        if contact == "before_admission":
+            revise(False)
+            revise(True)
+        assert admit_initiative_review(f.auth, model, budget, claim, now=now).admitted
+        return claim
+
+    if contact == "before_admission":
+        with pytest.raises(InitiativeMandateDenied, match="contact revision") as caught:
+            admit(NOW)
+        review.fail_before_dispatch(started[0], caught.value, now=NOW)
+        retry = review.claim_next(now=NOW)
+        assert retry is not None and review.cancel_superseded_attention(retry, now=NOW)
+        assert review.claim_next(now=NOW) is None
+        assert review.schedule_context_review(now=NOW + timedelta(hours=2)) == "scheduled"
+        return
+    original = admit(NOW)
+    if contact == "during_review":
+        revise(False)
+        revise(True)
+    review.complete(original, FreeWillDecision("respond", "first occasion", 1, "fixture",
+        expression="An earlier private question"), now=NOW)
+    sent = []
+
+    def authorize(claim):
+        if contact in ("withdrawn", "restored"):
+            revise(False)
+            if contact == "restored":
+                revise(True)
+            assert review.private_contact_allowed() is (contact == "restored")
+        review.authorize_private_expression(claim, now=NOW)
+
+    worker = _delivery_worker(review, sent, authorize)
+    outcome = worker.run_once(now=NOW)
+    assert outcome == {"enabled": "delivered", "disabled": "idle", "withdrawn": "failed",
+                       "restored": "failed", "during_review": "idle"}[contact]
+    later = NOW + timedelta(hours=2)
+    assert worker.run_once(now=later) == "idle"
+    final = review._timeline.events(original.thread_id)[-1].payload["data"]
+    assert isinstance(final, dict)
+    if contact == "enabled":
+        assert len(sent) == 1 and sent[0].source_event_id == original.event.source_event_id
+        assert final["provider_message_id"] == "telegram:42:1"
+    else:
+        assert sent == []
+        if contact in ("withdrawn", "restored"):
+            assert final["provider_dispatched"] is False
+        elif contact == "disabled":
+            assert final["disposition"] == "silence" and final["expression"] is None
+    if contact in ("restored", "during_review"):
+        assert review.schedule_context_review(now=later) == "scheduled"
+        fresh = admit(later)
+        assert fresh.thread_id != original.thread_id
+        review.complete(fresh, FreeWillDecision("respond", "new occasion", 1, "fixture",
+            expression="A new private question"), now=later)
+        next_worker = _delivery_worker(review, sent, lambda claim: review.authorize_private_expression(claim, now=later))
+        assert next_worker.run_once(now=later) == "delivered"
+        assert len(sent) == 1 and sent[0].source_event_id == fresh.event.source_event_id
+        assert next_worker.run_once(now=later) == "idle"
