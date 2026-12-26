@@ -11,7 +11,7 @@ from tests.model.test_pydantic_conversation_model import _turn, _identity, _memo
 def configured(tmp_path, kind, handler):
     baseline=PydanticConversationModel(auth_file=tmp_path/'no-subscription-key',conversation_tools=(TOOL,))
     control=OptionalModelProviders(baseline,tmp_path/'connections',transport=httpx2.MockTransport(handler))
-    identifier=control.settings.configure(kind=kind,label='Optional model',model='claude-sonnet-4-5' if kind=='anthropic' else 'test-model',
+    identifier=control.settings.configure(kind=kind,label='Optional model',model='claude-opus-5-5' if kind=='anthropic' else 'test-model',
         endpoint='https://api.anthropic.com' if kind=='anthropic' else 'https://models.example.test/v1',
         api_key='synthetic-test-key-not-real',workspace_id='workspace-test' if kind=='anthropic' else '')
     return baseline,control,identifier
