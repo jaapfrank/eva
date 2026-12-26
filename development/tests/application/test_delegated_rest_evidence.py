@@ -217,3 +217,115 @@ def test_volume_zero_is_distinct_from_false_and_does_not_replace_a_power_request
     assert rest_change_verified([power, level, rest("GET", path, value={**row, "state": "off"})]) is False
     wrong = rest("GET", path, value={**row, "attributes": {"volume_level": False}})
     assert not complete([level, wrong])
+
+
+def calendar_flow():
+    read = "/api/services/calendar/get_events?return_response"
+    calendar = "calendar.maintenance"
+    day = {"start_date_time": "2027-03-02T00:00:00+01:00", "end_date_time": "2027-03-03T00:00:00+01:00"}
+    entry = {"summary": "Filter vervangen", "description": "Ventilatie",
+             "start_date_time": "2027-03-02 09:00:00", "end_date_time": "2027-03-02 09:30:00"}
+    refused = rest("POST", read, body=day, args={"target_query": "*"}, success=False)
+    refused.output["result"] = {"success": False, "error_code": "target_absent_or_ambiguous",
+        "service_request_sent": False, "external_state_verified": False,
+        "discovery": {"service": "calendar.get_events", "candidate_count": 3}}
+    before = rest("POST", read, body={**day, "entity_id": calendar},
+                  value={"service_response": {calendar: {"events": []}}})
+    create = rest("POST", "/api/services/calendar/create_event", body={**entry, "entity_id": calendar})
+    event = {"summary": entry["summary"], "description": entry["description"], "status": "confirmed",
+             "start": "2027-03-02T09:00:00+01:00", "end": "2027-03-02T09:30:00+01:00"}
+    after = rest("POST", read, body=day, args={"target_query": "maintenance"},
+                 value={"service_response": {calendar: {"events": [event]}}},
+                 result={"service_request_sent": True, "discovery": {"service": "calendar.get_events",
+                                                                      "entity_id": calendar}})
+    return refused, before, create, after
+
+
+def test_corrected_calendar_selection_and_verified_event_resolve_pre_dispatch_refusal():
+    refused, before, create, after = calendar_flow()
+    assert complete([refused, before])
+    assert complete([refused, before, create, after])
+    assert not complete([refused, rest("GET", STATE)])
+    assert not complete([refused, before, create])
+    assert not complete([refused, before, create, after, before])
+    assert not complete([refused, before, create, create, after])
+
+
+@pytest.mark.parametrize("change", ["different_period", "already_sent", "unknown_dispatch", "different_service",
+                                    "new_target", "truncated", "projection", "partial", "different_subject",
+                                    "different_time", "missing_details", "duplicate", "cancelled", "other_calendar"])
+def test_other_results_cannot_verify_calendar_recovery(change):
+    refused, before, create, after = calendar_flow()
+    result = after.output["result"]
+    rejection = refused.output["result"]
+    original = refused.call.arguments["body_json"]
+    assert isinstance(original, str) and isinstance(rejection, dict)
+    assert isinstance(result, dict) and isinstance(result["response_json"], str)
+    page = json.loads(result["response_json"])
+    events = page["service_response"]["calendar.maintenance"]["events"]
+    if change == "different_period":
+        refused.call.arguments["body_json"] = original.replace("03-02", "03-01")
+    elif change == "already_sent":
+        rejection["service_request_sent"] = True
+    elif change == "unknown_dispatch":
+        del rejection["service_request_sent"]
+    elif change == "different_service":
+        refused.call.arguments["path"] = "/api/services/calendar/create_event?return_response"
+    elif change == "new_target":
+        refused.call.arguments["target_query"] = "elsewhere"
+    elif change == "truncated":
+        result["truncated"] = True
+    elif change == "projection":
+        after.call.arguments["response_pointer"] = "/service_response"
+    elif change == "partial":
+        result["next_offset"] = 1
+    elif change == "different_subject":
+        events[0]["summary"] = "Ander onderhoud"
+    elif change == "different_time":
+        events[0]["end"] = "2027-03-02T09:31:00+01:00"
+    elif change == "missing_details":
+        del events[0]["description"]
+    elif change == "duplicate":
+        events.append(events[0])
+    elif change == "cancelled":
+        events[0]["status"] = "cancelled"
+    elif change == "other_calendar":
+        page["service_response"]["calendar.other"] = page["service_response"].pop("calendar.maintenance")
+    result["response_json"] = json.dumps(page)
+    assert not complete([refused, before, create, after])
+
+
+def test_calendar_read_can_cover_explicit_group_and_reject_preexisting_result():
+    refused, before, create, after = calendar_flow()
+    args, result = before.call.arguments, before.output["result"]
+    assert isinstance(args["body_json"], str) and isinstance(result, dict)
+    assert isinstance(result["response_json"], str)
+    page = json.loads(result["response_json"])
+    args["body_json"] = json.dumps({**json.loads(args["body_json"]),
+                                    "entity_id": ["calendar.maintenance", "calendar.office"]})
+    assert not complete([refused, before])
+    data = page["service_response"]
+    data["calendar.office"] = {"events": []}
+    result["response_json"] = json.dumps(page)
+    assert complete([refused, before])
+    assert complete([refused, before, create, after])
+    assert not complete([refused, after, create, after])
+
+
+def test_calendar_proof_cannot_change_offset_or_count_one_event_twice():
+    import copy
+
+    refused, before, create, after = calendar_flow()
+    second = copy.deepcopy(create)
+    raw = second.call.arguments["body_json"]
+    assert isinstance(raw, str)
+    second.call.arguments["body_json"] = raw.replace("09:00:00", "09:00")
+    assert not complete([refused, before, create, second, after])
+    result = after.output["result"]
+    assert isinstance(result, dict) and isinstance(result["response_json"], str)
+    result["response_json"] = result["response_json"].replace("+01:00", "+04:00")
+    assert not complete([refused, before, create, after])
+    day = after.call.arguments["body_json"]
+    assert isinstance(day, str)
+    after.call.arguments["body_json"] = day.replace("+01:00", "+04:00")
+    assert not complete([refused, before, create, after])
