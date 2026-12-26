@@ -159,6 +159,26 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path, monke
         assert set(asyncio.run(adapter.verify_catalog())) == set(expected)
         for rows in (tools, hub.discover_tools_catalog()["tools"]):
             assert {row["name"]: row["annotations"] for row in rows} == expected
+        # A previous installation described this card differently. A mixed rollout
+        # must fail verification before either worker is allowed to use the tools.
+        from eva.adapters.connectors.mcp_gateway import mcp_gateway_catalog_binding
+        from eva.contracts.canonical_json import canonical_sha256
+        from eva.operations.mcp_plugins.catalog import gateway_tool_rows
+
+        stale = build_appliance_gateway_catalog()
+        card = next(row for row in gateway_tool_rows() if row["name"] == "toon_interactieve_kaart")
+        card["annotations"]["idempotentHint"] = False
+        digest = canonical_sha256(mcp_gateway_catalog_binding(card, contract=stale["contract"]))
+        entry = next(tool for tool in stale["tools"] if tool["eva_name"] == card["name"])
+        entry.update(execute_catalog_sha256=digest, observe_catalog_sha256=digest)
+        old_adapter = McpGatewayToolAdapter(
+            McpGatewayConfig(base_url=f"http://127.0.0.1:{port}", bearer_token=token, allow_plain_http=True),
+            parse_mcp_gateway_catalog(json.dumps(stale)),
+        )
+        with pytest.raises(RuntimeError, match="differs from the sealed catalog"):
+            asyncio.run(old_adapter.verify_catalog())
+        assert set(asyncio.run(adapter.verify_catalog())) == set(expected)
+
         # A scan can revoke stale device consent. Never rescan during recovery.
         scans = []
         def overview(*, scan_lan):
