@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 23 december · Eén kandidaat voor alle aantoonbare restfouten. Inventariseer bestaande fouten en alle 19 criteria, herstel gezamenlijke oorzaken, herhaal alle relevante CI-groepen en de afzonderlijke export-/herstelproeven vóór installatie. Controleer actuele rechten, werkclaims, geheugen en continuïteit. De eigenaar laat de gesproken route ongemoeid. Praktijkproef en eigenaarsoordeel blijven onafhankelijk van tests.
+Volgende stap: 26 december · Controleer de Telegram-aflevering bij geweigerde modelaanroepen. Geef één eerlijke reactie via de bestaande ontvangercontrole en voorkom directe herhaling. Controleer daarnaast de nachtcyclus, geheugen en open werk. Het gezinsbewijs blijft apart van de technische controle.
 
 ## Voortgang
 
