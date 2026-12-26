@@ -15,9 +15,37 @@ AGENTMAIL_REVIEW_CLIENT = r"""
     const element = document.createElement('button'); element.type = 'button'; element.textContent = text;
     element.addEventListener('click', run); display.append(element); return element;
   };
-  let busy = false;
+  let busy = false, generation = 0, timer;
+  function clear() {
+    generation++;
+    clearTimeout(timer);
+    display.replaceChildren();
+  }
+  function conceal() {
+    clear();
+    panel.open = false;
+  }
+  async function checkPrivacy(epoch, id) {
+    if (epoch !== generation || !panel.open) return;
+    try {
+      const probe = await fetch('/internal/v1/dashboard/work/mail_review', {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+        signal: AbortSignal.timeout(3000), headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({operation: 'privacy', draft_id: id}),
+      });
+      if (!probe.ok || (await probe.json()).state !== 'private') throw new Error();
+      return epoch === generation && panel.open && !document.hidden;
+    } catch { if (epoch === generation) conceal(); }
+  }
+  function monitor(epoch, id) {
+    timer = setTimeout(async () => {
+      if (await checkPrivacy(epoch, id)) monitor(epoch, id);
+    }, 3000);
+  }
   async function call(operation, data = {}) {
-    if (busy) return;
+    if (busy || !panel.open || document.hidden) return;
+    if (operation === 'approve' || operation === 'cancel') clear();
+    const epoch = generation;
     busy = true;
     [...display.querySelectorAll('button')].forEach(element => { element.disabled = true; });
     try {
@@ -27,12 +55,24 @@ AGENTMAIL_REVIEW_CLIENT = r"""
         body: JSON.stringify({operation, ...data}),
       });
       if (!result.ok) throw new Error();
-      render(await result.json());
+      const responseData = await result.json();
+      if (epoch !== generation || !panel.open || document.hidden) return;
+      clear();
+      const current = generation;
+      if (responseData.state === 'draft') {
+        if (!await checkPrivacy(current, responseData.draft_id)) return;
+        monitor(current, responseData.draft_id);
+      }
+      render(responseData);
     } catch {
-      display.replaceChildren();
+      if (epoch !== generation || !panel.open || document.hidden) return;
+      clear();
       message('Geen bevestigde status. Controleer het concept opnieuw; verstuur het niet opnieuw als het resultaat onzeker is.');
       button('Status opvragen', () => open());
-    } finally { busy = false; }
+    } finally {
+      busy = false;
+      if (epoch !== generation && panel.open && !document.hidden && !display.childElementCount) open();
+    }
   }
   function render(draft) {
     display.replaceChildren();
@@ -94,9 +134,12 @@ AGENTMAIL_REVIEW_CLIENT = r"""
     if (match) call('status', {draft_id: match[1]});
     else call('latest');
   }
-  panel.addEventListener('toggle', () => { if (panel.open) open(); else display.replaceChildren(); });
+  panel.addEventListener('toggle', () => { if (panel.open) open(); else clear(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) conceal(); });
+  addEventListener('pagehide', conceal);
   addEventListener('hashchange', () => {
-    if (location.hash.startsWith('#eva-email-review-')) { panel.open = true; open(); }
+    clear();
+    if (location.hash.startsWith('#eva-email-review-')) { panel.open = true; open(); } else panel.open = false;
   });
   if (location.hash.startsWith('#eva-email-review-')) panel.open = true;
 })();

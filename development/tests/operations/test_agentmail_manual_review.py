@@ -3,6 +3,7 @@
 import asyncio
 from base64 import b64decode
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from threading import Thread
@@ -44,7 +45,7 @@ class Ledger:
 
     def stage(self, **args):
         if self.row is None:
-            self.row = dict(args, state="draft", recipient=None, review_id=None)
+            self.row = dict(args, expires_at=datetime.now(timezone.utc) + timedelta(minutes=5), state="draft", recipient=None, review_id=None)
         return self.row.copy()
 
     def current(self, key):
@@ -62,6 +63,11 @@ class Ledger:
         assert self.row["draft_id"] == key and self.row["binding_sha256"] == binding
         self.row["state"] = "submitting"
         return self.row.copy()
+
+    def release_unsent(self, key, review, binding):
+        assert self.row and self.row["draft_id"] == key and self.row["state"] == "submitting"
+        assert self.row["review_id"] == review and self.row["binding_sha256"] == binding
+        self.row.update(state="draft", recipient=None, review_id=None)
 
     def finish(self, key, identifier, *, rejected=False):
         assert self.row is not None and self.row["draft_id"] == key and self.row["state"] == "submitting"
@@ -277,3 +283,68 @@ def test_unusable_source_sender_is_not_a_reply_destination(mail, sender):
     with pytest.raises(ConversationConflict):
         prepare(mail)
     assert not mail.posts and mail.ledger.row is None
+
+@pytest.mark.parametrize("operation", ["latest", "status", "select", "approve", "cancel", "privacy"])
+def test_guest_protects_mail_and_permits_blind_cancellation(mail, monkeypatch, operation):
+    from eva.bootstrap import private_followup
+
+    key = prepare(mail)
+    selected = mail.review.select_recipient(key, SENDER)
+    calls = []
+    app = FastAPI()
+    dashboard_agentmail.install_dashboard_agentmail(
+        app, access=SimpleNamespace(require_local_work=lambda request: None),
+        runtime=SimpleNamespace(_dashboard_principal_binding_id="binding"))
+    monkeypatch.setattr(private_followup, "guest_present", lambda: True)
+    monkeypatch.setattr(dashboard_agentmail, "_current_owner_review", lambda runtime: calls.append(1) or mail.review)
+    monkeypatch.setattr(mail.ledger, "cancel", lambda draft, review: calls.append((draft, review)), raising=False)
+    payload = {"operation": operation}
+    if operation != "latest":
+        payload["draft_id"] = str(key)
+    if operation == "select":
+        payload["recipient"] = SENDER
+    if operation in {"approve", "cancel"}:
+        payload["review_id"] = selected["review_id"]
+    with TestClient(app) as client:
+        reply = client.post("/internal/v1/dashboard/work/mail_review",
+            headers={"origin": "http://testserver", "sec-fetch-site": "same-origin"}, json=payload)
+    assert not mail.posts and reply.headers["cache-control"] == "no-store"
+    if operation == "cancel":
+        assert calls == [1, (key, UUID(selected["review_id"]))]
+        assert reply.status_code == 200 and reply.json() == {"state": "unavailable"}
+    else:
+        assert reply.status_code == 403 and not calls
+    assert SENDER not in reply.text and "Origineel" not in reply.text
+
+
+@pytest.mark.parametrize("stage", ["preview", "source", "submit"])
+def test_guest_transition_while_reviewing_mail(mail, monkeypatch, stage):
+    from eva.bootstrap import private_followup
+
+    key = prepare(mail)
+    selected = mail.review.select_recipient(key, SENDER)
+    app = FastAPI()
+    dashboard_agentmail.install_dashboard_agentmail(
+        app, access=SimpleNamespace(require_local_work=lambda request: None),
+        runtime=SimpleNamespace(_dashboard_principal_binding_id="binding"))
+    calls = []
+    monkeypatch.setattr(dashboard_agentmail, "_current_owner_review", lambda runtime: calls.append(1) or mail.review)
+    monkeypatch.setattr(private_followup, "guest_present", lambda: bool(
+        calls if stage == "preview" else len(mail.reads) > 1 if stage == "source" else mail.posts))
+    data = {"operation": "status", "draft_id": str(key)}
+    if stage != "preview":
+        data.update(operation="approve", review_id=selected["review_id"])
+    with TestClient(app) as client:
+        reply = client.post("/internal/v1/dashboard/work/mail_review",
+            headers={"origin": "http://testserver", "sec-fetch-site": "same-origin"}, json=data)
+    assert reply.status_code == 403 and "Origineel" not in reply.text and "new-1" not in reply.text
+    assert len(mail.posts) == (1 if stage == "submit" else 0)
+    assert mail.ledger.row["state"] == ("accepted" if stage == "submit" else "draft")
+
+
+def test_mail_expired_while_claiming_never_reaches_provider(mail):
+    key = prepare(mail)
+    selected = mail.review.select_recipient(key, SENDER)
+    mail.ledger.row["expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+    assert mail.review.approve(key, UUID(selected["review_id"])) == {"state": "unavailable"}
+    assert not mail.posts and mail.ledger.row["review_id"] is None
