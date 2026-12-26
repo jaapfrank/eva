@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 
 import pytest
+from eva.contracts.base import JsonValue
 import sqlalchemy as sa
 
 import eva.providers.home_assistant as home_assistant_provider
@@ -347,3 +348,40 @@ def test_email_enabled_without_runtime_owner_fails_before_secret_read(monkeypatc
     monkeypatch.setattr(module, 'read_runtime_secret_file', lambda *a, **k: pytest.fail('secret read before owner validation'))
     with pytest.raises(RuntimeError, match='private owner'):
         AgentMailProviderFactory.load_settings()
+
+
+@pytest.mark.parametrize("kind", ["mail", "inventory", "calendar", "weather"])
+@pytest.mark.parametrize("guest", ["session", "principal"])
+def test_guest_boundary_precedes_previously_authorized_identity(kind, guest):
+    from eva.application.conversation import ConversationActionCall, ConversationConflict, ConversationTurn
+    from eva.providers.smart_home_fast_actions import SmartHomeFastActions, SMART_HOME_LIVE
+
+    owner = dict(OWNER)
+    if guest == "principal":
+        owner["principal_id"] = "guest-room-visitor"
+    channel = "household:guest:wall" if guest == "session" else "dashboard:fixture"
+    turn = ConversationTurn.private(owner["tenant_id"], owner["installation_id"], owner["principal_id"],
+        channel, "denied", "Lees de bron", "2026-12-04T16:00:00Z")
+    if kind == "mail":
+        mail = AgentMailProviderSettings(inbox_id="test@example.invalid", credential="secret", **owner)
+        with pytest.raises(ConversationConflict):
+            mail.authorize_turn(turn)
+        return
+    settings = HomeAssistantProviderSettings("http://127.0.0.1:1", "fixture", False, (),
+        (hashlib.sha256(turn.principal_id.encode()).hexdigest(),), ("light",), api_enabled=True)
+    if kind == "inventory":
+        engine = sa.create_engine("sqlite://")
+        try:
+            built = home_assistant_provider.HomeAssistantProviderFactory.build(settings, engine)
+            assert any("read_home_assistant_inventory" in t.action_names for t in built.external_tools)
+            assert any("home_assistant_request" in t.action_names for t in built.external_tools)
+            for provider in built.external_tools:
+                assert not getattr(provider, "available_for")(turn)
+        finally:
+            engine.dispose()
+        return
+    smart = SmartHomeFastActions(settings)
+    assert not smart.available_for(turn)
+    args: dict[str, JsonValue] = {"operation": "read_family_calendar"} if kind == "calendar" else {"operation": "read_status", "domain": "weather"}
+    with pytest.raises(ConversationConflict):
+        smart.execute(turn, ConversationActionCall("denied", SMART_HOME_LIVE.name, args))

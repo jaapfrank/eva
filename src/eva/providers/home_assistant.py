@@ -23,6 +23,7 @@ from eva.adapters.credentials.runtime_files import environment_secret
 from eva.adapters.postgres.external_conversation_tools import (
     PostgresExternalConversationTools,
 )
+from eva.application.guest_conversation import guest_turn
 from eva.application.conversation import ConversationExternalToolPort, ConversationConflict
 from eva.providers.contracts import ProviderContribution
 from eva.adapters.connectors.home_assistant_api import HomeAssistantApiTool
@@ -105,7 +106,7 @@ class HomeAssistantProviderFactory:
     supports_digital_work = True
     supports_household_digital_work = True
     execution_sources = (
-        "providers/home_assistant.py", "providers/home_assistant_policy.py",
+        "providers/home_assistant.py", "providers/home_assistant_policy.py", "application/guest_conversation.py",
         "providers/home_assistant_capabilities.py",
         "providers/home_assistant_command_cache.py", "providers/learned_controls.py",
         "providers/control_intent.py", "providers/reading_intent.py", "providers/local_fact_route.py",
@@ -289,6 +290,8 @@ class HomeAssistantProviderFactory:
         household = HomeAssistantHouseholdTool(inventory_reader)
 
         def authorize_household(turn):
+            if guest_turn(turn):
+                raise ConversationConflict("home control is unavailable for guests")
             from eva.application.initiative_execution import require_initiative_context
             native = require_initiative_context(turn)
             if native is not None and native.action_allowed("read_home_assistant_inventory"):
@@ -304,6 +307,8 @@ class HomeAssistantProviderFactory:
                 raise ConversationConflict("household inventory is unavailable for this audience")
 
         def authorize_ordinary_home_control(turn):
+            if guest_turn(turn):
+                raise ConversationConflict("home control is unavailable for guests")
             if turn.audience.kind != "private_person":
                 authorize_household(turn)
                 return
@@ -313,8 +318,6 @@ class HomeAssistantProviderFactory:
             if effect_principals and pid_sha in effect_principals:
                 return
             conv_id = str(getattr(turn, "conversation_id", ""))
-            if conv_id.startswith("household:guest:"):
-                raise ConversationConflict("home control is unavailable for guests")
             try:
                 from eva.application.household_head_settings import HouseholdHeadSettings
 
@@ -399,6 +402,8 @@ class HomeAssistantProviderFactory:
                     "face_credential_sha256": hashlib.sha256(settings.face_credential.encode()).hexdigest()})
 
             def authorize_api(turn):
+                if guest_turn(turn):
+                    raise ConversationConflict("home control is unavailable for guests")
                 from eva.application.initiative_execution import require_initiative_context
                 native = require_initiative_context(turn)
                 if native is not None and native.action_allowed("home_assistant_request"):

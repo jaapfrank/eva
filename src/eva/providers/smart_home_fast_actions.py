@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from urllib import error, parse
 from zoneinfo import ZoneInfo
 
+from eva.application.guest_conversation import guest_turn
 from eva.application.cancellation import WorkInterrupted
 from eva.providers.home_effects import verify_changes
 from eva.providers import house_lights, learned_controls, private_light_recovery
@@ -238,7 +239,7 @@ class SmartHomeFastActions:
                 and self._principal_in_allowlist(turn))
 
     def _is_authorized(self, turn: Any, *, write_effect: bool = False) -> bool:
-        if self._ha is None or not self._ha.endpoint_url or not self._ha.credential:
+        if guest_turn(turn) or self._ha is None or not self._ha.endpoint_url or not self._ha.credential:
             return False
         if require_initiative_context(turn) is not None or getattr(turn, "project_id", None) is not None:
             return False
@@ -254,8 +255,6 @@ class SmartHomeFastActions:
         if aud_kind != "private_person":
             return False
         conv_id = str(getattr(turn, "conversation_id", ""))
-        if conv_id.startswith("household:guest:"):
-            return False
         try:
             from eva.application.household_head_settings import HouseholdHeadSettings
 
