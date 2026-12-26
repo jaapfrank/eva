@@ -137,7 +137,7 @@ def _delivered_facts_match(member, option, facts, ref, now, delivered_at):
     return bool(previous and matches({**facts, "project": {**facts["project"], **previous}}))
 
 
-def _previous(runtime, member, now, turn, facts, openings):
+def _previous(runtime, member, now, turn, facts, openings, *, allow_resume=False):
     owner = member[1]
     store = getattr(runtime, "_private_followup_store", None)
     if store is None:
@@ -163,7 +163,7 @@ def _previous(runtime, member, now, turn, facts, openings):
         if option.get("project") is True and len(facts.get("projects", [])) + int("project" in facts) > 1:
             return None
         prefs = _preferences(member)
-        view = resume_project(facts, prefs, option, turn.text, now, project_progress)
+        view = resume_project(facts, prefs, option, turn.text, now, project_progress) if allow_resume else facts
         if not _delivered_facts_match(member, option, view, ref, now, at):
             return None
         docs = dict(zip(_source_ids(day["sources"]), day["sources"], strict=True))
@@ -217,9 +217,10 @@ def with_family_context(runtime, turn, recent):
         if not member:
             return recent
         prefs = _preferences(member)
-        ids = requested_projects(prefs, turn.text, recent)
+        selection = requested_projects(prefs, turn.text, recent)
+        ids = selection or set()
         facts, openings = _facts(member, now, prefs, ids=ids)
-        prior = _previous(runtime, member, now, turn, facts, openings)
+        prior = _previous(runtime, member, now, turn, facts, openings, allow_resume=selection is None)
         if "project" in facts or "projects" in facts:
             # A selection, private binding or guest state can change during I/O.
             if (guest_present() or prefs != _preferences(member)

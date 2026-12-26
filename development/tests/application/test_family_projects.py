@@ -256,3 +256,69 @@ def test_overview_never_selects_a_previous_proposal_to_resume(portfolio):
     reply = ask(state, "Welke projecten hebben we?")
     assert "resuming_project" not in repr(reply) and "Voorstel voor" not in repr(reply)
     assert "Nova" in repr(reply) and "Ruby" in repr(reply) and "Ocean" in repr(reply)
+
+
+def test_longer_project_name_does_not_open_the_shorter_checkout(portfolio, monkeypatch):
+    state = portfolio
+    state.cfg["project"]["name"] = "Brug"
+    state.cfg["projects"][0]["name"] = "Brug Noord"
+    state.cfg["projects"][1]["name"] = "Noord"
+    state.save()
+    reads = []
+    original = family.project_progress
+
+    def track(project, now):
+        reads.append(project["project_id"])
+        return original(project, now)
+
+    monkeypatch.setattr(family, "project_progress", track)
+    question = "Hoe loopt Brug Noord?"
+    assert requested_projects(state.cfg, question, ()) == {"red"}
+    assert requested_projects(state.cfg, "Hoe loopt Brug  Noord?", ()) == {"red"}
+    assert requested_projects(state.cfg, "Brug Noord: voortgang?", ()) == {"red"}
+    assert requested_projects(state.cfg, "Brug Noord: toon de laatste commits", ()) == {"red"}
+    assert requested_projects(state.cfg, "Vergelijk Brug Noord met Brug", ()) == {"red", "base"}
+    assert requested_projects(state.cfg, "Vergelijk Noord en Brug Noord", ()) == {"red", "blue"}
+    assert requested_projects(state.cfg, "Hoi Brug Noord!", ()) == set()
+    assert requested_projects(state.cfg, "Brug Noord, hoe gaat het?", ()) == set()
+    assert requested_projects(state.cfg, "Hoi Brug Noord, hoe loopt Brug?", ()) == {"base"}
+    prior = family.RecentConversationMessage("Gebruiker", question, "2026-12-01T10:00:00Z")
+    assert "recent_local_commits" not in repr(ask(state, "Hallo!", recent=(prior,)))
+    assert not reads
+    resumed = json.loads(ask(state, "Ga door", recent=(prior,))[0].text)
+    assert reads == ["red"]
+    assert [row["project_id"] for row in resumed["projects"]] == ["red"]
+    assert "project" not in resumed
+
+
+def test_address_and_ambiguous_names_do_not_select_another_source(portfolio, monkeypatch):
+    cfg = portfolio.cfg
+    cfg["project"]["name"] = "Brug"
+    cfg["projects"][0]["name"] = "Brug Noord"
+    cfg["openings"].append(dict(terms=["Noord"], project=True, project_id="base"))
+    portfolio.save()
+    monkeypatch.setattr(family, "project_progress", lambda *_: pytest.fail("unexpected checkout"))
+    for greeting in ("Hoi, Brug Noord!", "Hallo: Brug Noord", "Hoi Brug Noord!"):
+        assert not requested_projects(cfg, greeting, ())
+        ask(portfolio, greeting)
+    cfg["projects"][1]["name"] = "Brug Noord"
+    portfolio.save()
+    question = "Hoe loopt het project Brug Noord?"
+    assert requested_projects(cfg, question, ()) == set()
+    assert requested_projects(cfg, "Hoe loopt red?", ()) == {"red"}
+    prior = tuple(family.RecentConversationMessage("Gebruiker", text, "2026-12-01T10:00:00Z")
+                  for text in ("Hoe loopt Brug?", question))
+    assert requested_projects(cfg, "Ga door", prior) == set()
+    ask(portfolio, question)
+    ask(portfolio, "Ga door", recent=prior)
+
+
+def test_ambiguous_continuation_does_not_fall_back_to_last_delivery(portfolio, monkeypatch):
+    state = portfolio
+    state.cfg["projects"][1]["name"] = "Ruby"
+    state.save()
+    _, _, (key, _), _ = family._read(state, "B", NOW)
+    state.delivery = NOW, "Voorstel voor het ontwerp", {"private_family_source": key}
+    monkeypatch.setattr(family, "project_progress", lambda *_: pytest.fail("unexpected checkout"))
+    for text in ("Ga door met Ruby", "Ruby: voortgang?", "Ruby, ga door"):
+        assert "Voorstel voor" not in repr(ask(state, text))

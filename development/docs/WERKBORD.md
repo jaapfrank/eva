@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #73 en #340 · Bij gastmodus daalde het aantal verzoeken in de proef van zeven naar nul. Wisselen tijdens ophalen blokkeert de verouderde stijltekst. 246 controles geslaagd op beide versies. Kern en werker gecontroleerd. De cachetreffer bij de modelaanbieder blijft open.
+Volgende stap: 26 december · #363 · Bij hervatting kiest Eva de genoemde projectbron. Dubbele namen openen geen map. Na drie gesimuleerde weken is alleen de verplaatste opdracht gestart en één afwijking bewaard. Controleer nu de afscherming bij wijzigingen en de context voor stil voorwerk.
 
 ## Voortgang
 

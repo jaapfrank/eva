@@ -84,7 +84,10 @@ def attach_projects(facts, prefs, now, read, ids=None):
 
 
 def requested_projects(prefs, text, recent):
-    """Choose from trusted settings before opening any repositories or output folders."""
+    """Return selected IDs, or None only for a continuation without a named source.
+
+    An empty set forbids opening any source, including the last delivered one.
+    """
     # A configured checkout is no evidence about the user's current Codex sessions.
     if mentions_codex(text):
         return set()
@@ -99,30 +102,54 @@ def requested_projects(prefs, text, recent):
                 and isinstance(o.get("terms"), list)):
             terms[key].extend(t for t in o["terms"][:24] if isinstance(t, str) and len(t) >= 3)
 
+    def normalized(value):
+        return " ".join(value.casefold().split())
+
     def matches(message, candidates):
+        message = normalized(message)
         # A project may share the assistant's name. A greeting or vocative is
         # not a reason to run Git or include private subjects in the next turn.
-        found = set()
+        # Match occurrences, not whole labels. "Brug Noord en Brug" names
+        # two projects, while "Brug Noord" alone names just the longer one.
+        spans = {}
         for key, labels in candidates.items():
             for label in labels:
-                if label.casefold() not in message:
+                label = normalized(label)
+                if not label or label not in message:
                     continue
-                token = r"(?<!\w)" + re.escape(label.casefold()) + r"(?!\w)"
-                body = re.sub(r"^\s*(?:hey|hé|hee|hoi|hallo|dag|hi|goede\w+)\s+" + token, "", message)
-                address = r"(?:\s*[,!:]|\s+(?:hoe|wat|welke?|waar|kun|kan|wil|geef|laat|toon|vertel|ga|heb)\b)"
-                body = re.sub(r"^\s*" + token + address, "", body)
-                if re.search(token, body):
-                    found.add(key)
-                    break
-        return found
+                token = r"(?<!\w)" + re.escape(label) + r"(?!\w)"
+                for hit in re.finditer(token, message):
+                    spans.setdefault(hit.span(), set()).add(key)
+        found = set()
+        covered = cut = 0
+        greeting = re.match(r"^\s*(?:hey|hé|hee|hoi|hallo|dag|hi|goede\w+)(?:\s*[,!:]\s*|\s+)", message)
+        address = re.compile(r"\s*[,!:]|\s+(?:hoe|wat|welke?|waar|kun|kan|wil|geef|laat|toon|vertel|ga|heb)\b")
+        for left, right in sorted(spans, key=lambda span: (span[0], -span[1])):
+            if right <= covered:
+                continue
+            covered = right
+            if len(spans[left, right]) != 1:
+                # A shared name cannot select a directory, even via fallback.
+                return None, message
+            suffix = message[right:].lstrip()
+            heading = suffix.startswith(":") and (_PROJECT.search(suffix) or _CONTINUE.search(suffix))
+            if (greeting and left == greeting.end()) or (left == 0 and not heading and address.match(message, right)):
+                cut = right
+                continue
+            found.update(spans[left, right])
+        # Do not let a term inside a salutation select a different project.
+        return found, message[cut:]
 
-    text = text.casefold()
-    direct = matches(text, names)
+    direct, text = matches(text, names)
+    if direct is None:
+        return set()
     if direct:
         return direct
     if _PROJECT.search(text):
         return set(selected)
-    related = matches(text, terms)
+    related, _ = matches(text, terms)
+    if related is None:
+        return set()
     if related:
         return related
     if _CONTINUE.search(text):
@@ -135,11 +162,14 @@ def requested_projects(prefs, text, recent):
                     content = content.partition("geen nieuwe opdracht: ")[2].partition("\nEerdere reactie van ")[0]
                 if mentions_codex(content):
                     return set()
-                prior = matches(content.casefold(), names)
+                prior, _ = matches(content, names)
+                if prior is None:
+                    return set()
                 if prior:
                     return prior if len(prior) == 1 else set()
         if len(selected) == 1:
             return set(selected)
+        return None
     return set()
 
 
