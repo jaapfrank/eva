@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #344 Meetmodule afgesplitst na de regelfout van 403a320e. 213 controles geslaagd in bron en installatiekandidaat. De volledige controle loopt via #456.
+Volgende stap: 26 december · #364 · Herladen bewaart ingetrokken en versmalde toegang. 301 controles op bron en kern, 26 op de gedeelde dienst. Controleer nog de lokale en externe proef via Instellingen met toestemming.
 
 ## Voortgang
 
