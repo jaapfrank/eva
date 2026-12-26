@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #184 Privétaken blijven bij bezoek en beschadigde schakelaars afgeschermd. 27 regressies verholpen in de kern en worker. Open de mailbeoordeling onder dezelfde gastcontrole en blijf de geheugengrens volgen.
+Volgende stap: 26 december · #106 De cockpit schermt concepten bij bezoek af en toetst toestemming en geldigheid opnieuw na een wachttijd. 93 controles met lokale proefserver en Chromium. Echte bezorging blijft open. Volg het geheugengebruik na nieuw werk.
 
 ## Voortgang
 

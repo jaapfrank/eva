@@ -9,6 +9,7 @@ from uuid import UUID
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from eva.adapters.api.dashboard_initiatives import require_private_view
 from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline
 from eva.adapters.postgres.people_memory_overview import require_private_owner_binding
 from eva.providers.agentmail import load_owner_agentmail_review
@@ -52,7 +53,7 @@ def install_dashboard_agentmail(app, *, access, runtime) -> None:
             if action == "latest" and set(payload) == {"operation"}:
                 draft_id = None
                 review_id = None
-            elif action == "status" and set(payload) == {"operation", "draft_id"}:
+            elif action in ("status", "privacy") and set(payload) == {"operation", "draft_id"}:
                 draft_id = UUID(payload["draft_id"])
                 review_id = None
             elif action == "select" and set(payload) == {"operation", "draft_id", "recipient"}:
@@ -67,6 +68,13 @@ def install_dashboard_agentmail(app, *, access, runtime) -> None:
                 raise ValueError()
         except (ValueError, AttributeError, TypeError):
             raise HTTPException(422, "invalid mail review request") from None
+        shielded = False
+        try:
+            require_private_view()
+        except HTTPException:
+            if action != "cancel":
+                raise
+            shielded = True
         try:
             binding = runtime._dashboard_principal_binding_id
             service = _current_owner_review(runtime)
@@ -74,6 +82,10 @@ def install_dashboard_agentmail(app, *, access, runtime) -> None:
                 result = {"state": "unavailable"}
             elif draft_id is None:
                 result = service.latest()
+            elif action == "privacy":
+                row = service.ledger.current(draft_id)
+                visible = row and row["binding_sha256"] == service.binding and row["state"] == "draft"
+                result = {"state": "private" if visible else "unavailable"}
             elif action == "status":
                 result = service.status(draft_id)
             elif action == "select":
@@ -83,6 +95,7 @@ def install_dashboard_agentmail(app, *, access, runtime) -> None:
                     # An original-message read can take time. Recheck the exact
                     # active owner and loaded sender just before the atomic claim.
                     current = _current_owner_review(runtime)
+                    require_private_view()
                     return (current is not None and runtime._dashboard_principal_binding_id == binding
                             and current.ledger.owner == service.ledger.owner
                             and current.binding == service.binding)
@@ -90,8 +103,16 @@ def install_dashboard_agentmail(app, *, access, runtime) -> None:
                 result = service.approve(draft_id, review_id, still_authorized=still_authorized)
             else:
                 result = service.cancel(draft_id, review_id)
+        except HTTPException:
+            raise
         except ValueError:
             raise HTTPException(422, "check the owner e-mail address or current mail configuration") from None
         except Exception:
             raise HTTPException(503, "mail review unavailable; do not resend an uncertain result") from None
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        try:
+            require_private_view()
+        except HTTPException:
+            if action != "cancel":
+                raise
+            shielded = True
+        return JSONResponse({"state": "unavailable"} if shielded else result, headers={"Cache-Control": "no-store"})

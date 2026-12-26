@@ -136,6 +136,15 @@ class PostgresAgentMailDrafts:
             ).values(state="submitting").returning(*_drafts.c)).mappings().one_or_none()
             return None if row is None else dict(row)
 
+    def release_unsent(self, draft_id: UUID, review_id: UUID, binding_sha256: str) -> None:
+        """Only for the claimant before provider I/O. Require a fresh recipient check."""
+        with self.engine.begin() as conn:
+            self._apply(conn)
+            conn.execute(_drafts.update().where(
+                self.where, _drafts.c.draft_id == draft_id, _drafts.c.state == "submitting",
+                _drafts.c.binding_sha256 == binding_sha256, _drafts.c.review_id == review_id,
+            ).values(state="draft", recipient=None, review_id=None))
+
     def cancel(self, draft_id: UUID, review_id: UUID | None) -> bool:
         with self.engine.begin() as conn:
             self._apply(conn)

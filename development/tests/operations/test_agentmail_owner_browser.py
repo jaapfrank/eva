@@ -153,7 +153,10 @@ def live(tmp_path, monkeypatch) -> Iterator[tuple[str, str, list, AgentMailDraft
             engine.dispose()
 
 
-def test_owner_browser_requires_review_and_submits_once(live):
+def test_owner_browser_requires_review_and_submits_once(live, monkeypatch):
+    from eva.bootstrap import private_followup
+    guest = False
+    monkeypatch.setattr(private_followup, "guest_present", lambda: guest)
     # Only the dedicated browser workflow installs Playwright; absence there is an error.
     sync_playwright = import_module("playwright.sync_api").sync_playwright
 
@@ -161,8 +164,10 @@ def test_owner_browser_requires_review_and_submits_once(live):
     headers = {"Authorization": f"Bearer {TOKEN}", "Origin": core, "Sec-Fetch-Site": "same-origin"}
     with httpx.Client(trust_env=False) as http:
         assert http.post(core + PATH, headers=headers, json={"operation": "latest"}).status_code == 403
-        assert http.post(edge + PATH, headers={"Origin": "https://not-eva.example.test",
-            "Sec-Fetch-Site": "cross-site"}, json={"operation": "latest"}).status_code == 403
+        # The edge can close as soon as it rejects the origin, before consuming a request body.
+        with http.stream("POST", edge + PATH, headers={"Origin": "https://not-eva.example.test",
+                "Sec-Fetch-Site": "cross-site"}, json={"operation": "latest"}) as denied:
+            assert denied.status_code == 403
     unknown = ConversationTurn.private(owner.tenant_id, owner.installation_id, owner.principal_id,
         "voice:unverified", "voice:fixture", "Mail mij", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     assert not tool.available_for(unknown)
@@ -181,16 +186,48 @@ def test_owner_browser_requires_review_and_submits_once(live):
         page.get_by_role("button", name="Verstuur", exact=True).click()
         page.get_by_text("E-mailconcept klaar, nog niet verstuurd.").wait_for()
         assert calls == []
+        response_type = dashboard_agentmail.JSONResponse
+
+        def delayed_preview(data, **kwargs):
+            nonlocal guest
+            result = response_type(data, **kwargs)
+            if data.get("text") == BODY:
+                guest = True
+            return result
+
+        page.evaluate("""() => {
+            window.exposed = false;
+            new MutationObserver(records => {
+              if (records.some(r => Array.from(r.addedNodes).some(n => n.nodeName === 'PRE'))) window.exposed = true;
+            }).observe(Array.from(document.querySelectorAll('summary')).find(s => s.textContent === 'Eva’s e-mailconcept').parentNode, {childList:true, subtree:true});
+        }""")
+        with monkeypatch.context() as patch:
+            patch.setattr(dashboard_agentmail, "JSONResponse", delayed_preview)
+            with page.expect_response(lambda r: r.url.endswith(PATH) and r.status == 403, timeout=6000):
+                page.get_by_text("Eva’s e-mailconcept").click()
+        page.wait_for_function("() => !Array.from(document.querySelectorAll('details[open]')).some(d => d.textContent.includes('Eva’s e-mailconcept'))")
+        assert not page.evaluate("window.exposed") and not calls
+        guest = False
         page.get_by_text("Eva’s e-mailconcept").click()
         page.get_by_text("Van: " + INBOX, exact=True).wait_for()
         assert page.get_by_text(BODY, exact=True).count() == 1
         assert page.get_by_text("Letterlijke tekst", exact=True).count() == 0  # not HTML
         assert page.get_by_text("Onderwerp: " + SUBJECT, exact=True).count() == 1
+        guest = True
+        page.get_by_text(BODY, exact=True).wait_for(state="detached", timeout=8000)
+        assert not calls and not page.locator("details[open]").filter(has_text="Eva’s e-mailconcept").count()
+        guest = False
+        page.get_by_text("Eva’s e-mailconcept").click()
+        page.get_by_text(BODY, exact=True).wait_for()
+        page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+        assert not page.get_by_text(BODY, exact=True).count()
+        page.get_by_text("Eva’s e-mailconcept").click()
+        page.get_by_text(BODY, exact=True).wait_for()
         page.get_by_label("Aan (typ je exacte e-mailadres):").fill(RECIPIENT)
         page.get_by_role("button", name="Adres controleren").click()
         page.get_by_text("Aan: " + RECIPIENT, exact=True).wait_for()
         assert calls == []
-        with page.expect_response(lambda response: response.url.endswith(PATH)) as response:
+        with page.expect_response(lambda response: response.url.endswith(PATH) and response.request.post_data_json["operation"] == "approve") as response:
             page.get_by_role("button", name="Bevestigen en versturen").click()
         approve = response.value.request.post_data_json
         assert isinstance(approve, dict)
@@ -228,6 +265,14 @@ def test_stale_review_and_double_claim_do_not_authorize_another_message(live):
         "changed@example.test", "synthetic-token", tool.config.base_url))
     assert changed.approve(draft_id, UUID(selected["review_id"]))["state"] == "unavailable"
     assert captures == []
+
+    checks = iter((True, False))
+    blocked = service.approve(draft_id, UUID(selected["review_id"]), still_authorized=lambda: next(checks))
+    assert blocked == {"state": "unavailable"} and not captures
+    reopened = service.approve(draft_id, UUID(selected["review_id"]))
+    assert reopened["state"] == "draft" and reopened["recipient"] is None and reopened["review_id"] is None
+    assert reopened["text"] == BODY and not captures
+    selected = service.select_recipient(draft_id, RECIPIENT)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: service.approve(draft_id, UUID(selected["review_id"])), range(2)))

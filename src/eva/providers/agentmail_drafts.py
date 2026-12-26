@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
@@ -179,6 +180,16 @@ class OwnerAgentMailReview:
         if row["recipient"] != message.recipient or Draft.from_row(row) != draft:
             self.ledger.finish(draft_id, None)
             return self.status(draft_id)
+        # Waiting for the row lock can outlast the private view or owner binding.
+        allowed = False
+        try:
+            allowed = ((still_authorized is None or still_authorized() is True)
+                       and row["expires_at"] > datetime.now(timezone.utc))
+        finally:
+            if not allowed:
+                self.ledger.release_unsent(draft_id, review_id, self.binding)
+        if not allowed:
+            return {"state": "unavailable"}
         try:
             receipt = self.adapter.submit(message, draft_id)
         except AgentMailRejected as denial:
