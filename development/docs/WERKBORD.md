@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #344 herstelkeuze geïnstalleerd en in beide routes zichtbaar. Annuleren schrijft niets. Geen echte beoordeling afgesloten. De browser constateerde een fout 503 bij gedeelde huisvoorzieningen. Onderzoek die bron als volgende stap.
+Volgende stap: 26 december · #344 dashboard hersteld. Zonder huisvoorziening verschijnt de juiste uitleg. De echte pagina opent zonder foutmeldingen en beide herstelkeuzes zijn zichtbaar. Controleer vervolgens onder #340 de gerichte verduidelijking bij twee verklaringen.
 
 ## Voortgang
 

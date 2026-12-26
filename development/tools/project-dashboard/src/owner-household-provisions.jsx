@@ -9,6 +9,10 @@ const digest = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value
 const identifier = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 160;
 
 function validatePage(value) {
+  if (value?.contract === 'EvaOwnerHouseholdProvisions/v1' && Object.hasOwn(value, 'availability')) {
+    if (value.availability === 'not_configured' && Object.keys(value).length === 2) return value;
+    throw new Error('De beschikbaarheid van huisvoorzieningen is onduidelijk.');
+  }
   if (!value || value.contract !== 'EvaOwnerHouseholdProvisions/v1' || !identifier(value.provision_id)
     || typeof value.enrolled_record_missing !== 'boolean' || typeof value.actual_working_proof_available !== 'boolean') throw new Error('Het overzicht van huisvoorzieningen kon niet worden gelezen.');
   const enrollment = value.enrollment, state = value.provision;
@@ -114,7 +118,9 @@ export default function OwnerHouseholdProvisions() {
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
     {!page && !error && <p>Huisvoorzieningen ophalen…</p>}
-    {page && !error && <article className="card" aria-label="Huidige huisvoorziening" style={{ marginTop: 12, overflowWrap: 'anywhere' }}>
+    {page?.availability === 'not_configured' && !error &&
+      <p>Op deze installatie is geen koppeling voor huisvoorzieningen ingesteld.</p>}
+    {page && !page.availability && !error && <article className="card" aria-label="Huidige huisvoorziening" style={{ marginTop: 12, overflowWrap: 'anywhere' }}>
       {state ? <>
         <p><strong>{page.enrollment === null ? 'Registratie niet gekoppeld' : labels[state.status]}</strong> · revisie {state.revision}</p>
         <p>Door jou aangenomen: {state.adoption ? 'ja' : 'nee'}.</p>

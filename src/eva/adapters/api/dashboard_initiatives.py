@@ -89,30 +89,41 @@ def install_dashboard_initiatives(app, *, access, runtime):
         require_private_view()
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
+    def require_owner(request):
+        access.require(request)
+        if access.token is None:
+            raise HTTPException(403, "owner authentication required", headers={"Cache-Control": "no-store"})
+
+    def private_provision_call(name, *args):
+        require_private_view()
+        result = invoke(name, *args)
+        require_private_view()
+        return result
+
     @app.get("/internal/v1/dashboard/household-provisions")
     def household_provisions(request: Request):
-        access.require(request)
+        require_owner(request)
         if request.query_params:
             raise HTTPException(422, "household provision scope is server-bound")
-        return JSONResponse(invoke("dashboard_household_provisions"),
+        return JSONResponse(private_provision_call("dashboard_household_provisions"),
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/internal/v1/dashboard/household-provisions/register")
     def register_household_provision(request: Request, payload: dict):
-        access.require(request)
+        require_owner(request)
         if (request.query_params or set(payload) != {"request_id"}
                 or not isinstance(payload["request_id"], str)
                 or not 1 <= len(payload["request_id"]) <= 160
                 or not payload["request_id"].strip()):
             raise HTTPException(422, "invalid household provision registration")
         # Source, household, evidence and verifier callbacks belong to the host.
-        return JSONResponse(invoke("dashboard_register_household_provision",
+        return JSONResponse(private_provision_call("dashboard_register_household_provision",
                                    payload["request_id"]),
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/internal/v1/dashboard/household-provisions/command")
     def household_provision_command(request: Request, payload: dict):
-        access.require(request)
+        require_owner(request)
         import re
         fields = {"provision_id", "action", "expected_revision", "binding_sha256", "request_id"}
         if (request.query_params or set(payload) != fields
@@ -126,29 +137,35 @@ def install_dashboard_initiatives(app, *, access, runtime):
                        or not 1 <= len(payload[key]) <= 160 or not payload[key].strip()
                        for key in ("provision_id", "request_id"))):
             raise HTTPException(422, "invalid household provision command")
-        return JSONResponse(invoke("dashboard_household_provision_command",
-            payload["provision_id"], payload["action"], payload["expected_revision"],
-            payload["binding_sha256"], payload["request_id"]),
-            headers={"Cache-Control": "no-store"})
+        # A verified owner can still halt work, even if a guest arrived.
+        # The stored receipt includes private evidence and trial history.
+        call = invoke if payload["action"] in {"stop", "pause"} else private_provision_call
+        result = call("dashboard_household_provision_command", payload["provision_id"],
+            payload["action"], payload["expected_revision"], payload["binding_sha256"], payload["request_id"])
+        if not isinstance(result, dict):
+            raise HTTPException(503, "household provision receipt unavailable")
+        public = ("contract", "provision_id", "revision", "status", "in_flight_effect_may_complete")
+        return JSONResponse({key: result[key] for key in public if key in result},
+                            headers={"Cache-Control": "no-store"})
 
     @app.get("/internal/v1/dashboard/household-provisions/versions")
     def household_provision_versions(request: Request):
-        access.require(request)
+        require_owner(request)
         if request.query_params:
             raise HTTPException(422, "household provision scope is server-bound")
-        return JSONResponse(invoke("dashboard_household_provision_version_choices"),
+        return JSONResponse(private_provision_call("dashboard_household_provision_version_choices"),
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/internal/v1/dashboard/household-provisions/{provision_id}/history")
     def household_provision_history(request: Request, provision_id: str):
-        access.require(request)
+        require_owner(request)
         if request.query_params or not 1 <= len(provision_id) <= 160 or not provision_id.strip():
             raise HTTPException(422, "invalid household provision history request")
-        return JSONResponse(invoke("dashboard_household_provision_version_history", provision_id),
+        return JSONResponse(private_provision_call("dashboard_household_provision_version_history", provision_id),
                             headers={"Cache-Control": "no-store"})
 
     def version_mutation(request, payload, selector, method):
-        access.require(request)
+        require_owner(request)
         import re
         fields = {"provision_id", "expected_revision", "binding_sha256", "request_id"}
         if selector is not None:
@@ -167,7 +184,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         if selector is not None:
             args.append(payload[selector])
         args.extend([payload["expected_revision"], payload["binding_sha256"], payload["request_id"]])
-        return JSONResponse(invoke(method, *args), headers={"Cache-Control": "no-store"})
+        return JSONResponse(private_provision_call(method, *args), headers={"Cache-Control": "no-store"})
 
     @app.post("/internal/v1/dashboard/household-provisions/versions/stage")
     def stage_household_provision_version(request: Request, payload: dict):
@@ -182,7 +199,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         return version_mutation(request, payload, None, "dashboard_undo_household_provision_version")
 
     def trial_mutation(request, payload, action):
-        access.require(request)
+        require_owner(request)
         import re
         extra = {"authorize": ("expires_at_epoch", "max_effects"),
                  "evaluate": ("working", "useful", "feedback"),
@@ -210,7 +227,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
         method = {"authorize": "dashboard_authorize_household_provision_trial",
                   "evaluate": "dashboard_evaluate_household_provision_trial",
                   "acknowledge": "dashboard_acknowledge_household_provision_trial_notice"}[action]
-        return JSONResponse(invoke(method, payload["provision_id"], *(payload[key] for key in extra),
+        return JSONResponse(private_provision_call(method, payload["provision_id"], *(payload[key] for key in extra),
             payload["expected_revision"], payload["binding_sha256"], payload["request_id"]),
             headers={"Cache-Control": "no-store"})
 
@@ -228,9 +245,7 @@ def install_dashboard_initiatives(app, *, access, runtime):
 
     @app.post("/internal/v1/dashboard/initiatives/review/abandon")
     def abandon_review(request: Request, payload: dict):
-        access.require(request)
-        if access.token is None:
-            raise HTTPException(403, "owner authentication required", headers={"Cache-Control": "no-store"})
+        require_owner(request)
         if (request.query_params or set(payload) != {"thread_id", "expected_revision"}
                 or not isinstance(payload["thread_id"], str) or not payload["thread_id"].strip()
                 or len(payload["thread_id"]) > 256 or type(payload["expected_revision"]) is not int

@@ -553,13 +553,13 @@ class PostgresHindsightMemoryRuntime:
         return self._owner_initiatives().page(now=datetime.now(tz=UTC).replace(microsecond=0))
 
     def _household_provision_controls(self):
-        controls = getattr(self, "_household_provision_runtime", None)
-        if controls is None:
+        if (controls := getattr(self, "_household_provision_runtime", None)) is None:
             raise RuntimeError("household provision controls unavailable")
         return controls
 
     def dashboard_household_provisions(self):
-        return self._household_provision_controls().overview()
+        return ({"contract": "EvaOwnerHouseholdProvisions/v1", "availability": "not_configured"}
+                if getattr(self, "_household_provision_runtime", ...) is None else self._household_provision_controls().overview())
 
     def dashboard_register_household_provision(self, request_id):
         return self._household_provision_controls().register(request_id)
