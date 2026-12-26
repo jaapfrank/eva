@@ -181,7 +181,7 @@ function PrivateInitiatives({ onSource }) {
       setBusy(false);
     }
   }
-  async function stop(intent_id) {
+  async function stop(intent_id, followupOnly) {
     setBusy(true);
     setNotice('');
     try {
@@ -190,7 +190,10 @@ function PrivateInitiatives({ onSource }) {
       if (!response.ok) throw new Error('Stoppen is niet bevestigd. Vernieuw het overzicht en probeer opnieuw.');
       const result = await response.json();
       if (result.intent_id !== intent_id || !['stopped', 'already_completed'].includes(result.status)) throw new Error('Stoppen is niet bevestigd.');
-      setNotice(result.status === 'stopped'
+      if (followupOnly && result.followup_stopped !== true) throw new Error('Het stoppen van de terugmelding is niet bevestigd.');
+      setNotice(followupOnly
+        ? 'Terugmelding gestopt. Het resultaat blijft beschikbaar. Een bericht dat al onderweg was, kan nog aankomen.'
+        : result.status === 'stopped'
         ? 'Gestopt. Eva begint geen volgende stap voor dit initiatief. Een al lopende berekening kan nog aflopen.'
         : 'Dit initiatief was al afgerond. Het resultaat blijft beschikbaar.');
       await refresh();
@@ -253,6 +256,7 @@ function InitiativeCard({ card, busy, stop, refresh }) {
     <form onSubmit={submit}><label>Feedback op deze bijdrage<textarea aria-label={'Feedback: ' + card.title} value={feedback} maxLength={800} onChange={e => setFeedback(e.target.value)} /></label>
       <button disabled={sending || !feedback.trim()}>Feedback bewaren</button></form>
     {notice && <p role="status">{notice}</p>}
-    {card.can_stop && <button disabled={busy || sending} onClick={() => stop(card.intent_id)}>Stop dit initiatief</button>}
+    {card.can_stop && <button disabled={busy || sending} onClick={() => stop(card.intent_id, card.status === 'done')}>
+      {card.status === 'done' ? 'Stop terugmelding' : 'Stop dit initiatief'}</button>}
   </article>;
 }

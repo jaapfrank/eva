@@ -133,6 +133,7 @@ def test_move_review_and_withdraw_other_project_before_restart(database, tmp_pat
 
     # A controlled executor compares two fictional sources. The older drawing
     # would have matched the report and caused a false confirmation.
+    assert service.digital_profile is not None
     release = service.digital_profile.release
 
     def claim_next():

@@ -443,7 +443,7 @@ class FamilyMoments:
             self.unavailable = True
             return False
 
-    def draft_signal(self, now, *, live=False):
+    def draft_signal(self, now, *, live=False, required=None):
         """One current, dated owner-selected change. No chat, reminder or pinned note."""
         if live:
             self.refresh(now)
@@ -475,11 +475,19 @@ class FamilyMoments:
                 item = {"source": kind, "item": dict(row), "is_execution_permission": False}
                 if kind == "project":
                     item["project"] = {k: facts["project"][k] for k in ("project_id", "name", "branch")}
-                proof = canonical_sha256([binding["scope"], item])
-                signals.append((at.astimezone(UTC).isoformat(), proof, item))
+                evidence = [binding["scope"], item]
+                if kind == "focus" and facts.get("board_dates"):
+                    evidence.append(facts["board_dates"])
+                proof = canonical_sha256(evidence)
+                if required is None or required == proof:
+                    signals.append((at.astimezone(UTC).isoformat(), proof, item))
         if not signals or not self._current(snapshot, now):
             return None
         return max(signals, key=lambda x: (x[0], x[1]), default=None)
+
+    def result_current(self, ref, now):
+        from eva.bootstrap.native_contact import current_private_result
+        return current_private_result(self._runtime(), self, ref, now)
 
     def context(self, binding, now, *, live=False):
         if live or not self._snapshot:

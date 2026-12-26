@@ -14,6 +14,11 @@ from eva.bootstrap.dashboard_learning import initiative_history
 from eva.contracts.canonical_json import canonical_sha256
 
 
+@pytest.fixture(autouse=True)
+def isolated_learning_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+
+
 def prepared(engine, label, monkeypatch):
     import eva.bootstrap.dashboard_learning as module
     from datetime import datetime

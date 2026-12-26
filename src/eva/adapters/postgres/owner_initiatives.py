@@ -122,11 +122,15 @@ class PostgresOwnerInitiatives:
                             'COMPONENT_MAINTENANCE_INSTALLED':'done'}[maintenance.event_type]
                 artifact = self._checked_artifact(completed.get(row.thread_id))
                 response = feedback.get(row.thread_id)
+                stop_return = False
+                if phase == "initiative_completed" and "draft_mandate_sha256" in data:
+                    from eva.adapters.postgres.initiative_attention import initiative_followup_stopped
+                    stop_return = not initiative_followup_stopped(conn, self._scope, row.thread_id, str(self._owner))
                 cards.append({"intent_id": data["intent_id"], "title": data["title"],
                     "motivation": data["motivation"], "question": data["next_exploration"],
                     "status": status, "phase": phase,
                     "updated_at": row.updated_at.isoformat(),
-                    "can_stop": status not in ("stopped", "done"),
+                    "can_stop": stop_return or status not in ("stopped", "done"),
                     "has_artifact": artifact is not None,
                     "feedback": response.payload["data"]["feedback"] if response is not None else None})
                 if include_result_preview and artifact is not None:
@@ -427,6 +431,10 @@ class PostgresOwnerInitiatives:
                     from eva.application.resident_attention import NextAttention
                     selected = choice.payload["data"]["next_attention"]
                     NextAttention.from_payload({"at": selected["requested_at"], "reason": selected["reason"]})
+                # A completed private draft can still have a queued return
+                # even without a separately scheduled attention.
+                draft = "draft_mandate_sha256" in row.adoption["data"]
+                if not followup_stopped and (choice is not None or draft):
                     transition_timeline_thread(conn, self._scope, thread_id=row.thread_id,
                         expected_revision=row.revision,
                         checkpoint_id=f"{row.thread_id}:followup-stop:{row.revision + 1}",

@@ -1139,13 +1139,16 @@ class PostgresSensoryEventStore:
                 or not claim.thread_id.startswith(self._decision_prefix)):
             raise ValueError("attention source requires its private owner review")
         self._initiative_authorizer()
+        return self._attention_origin(claim.event).payload.get("native_completion_source")
+
+    def _attention_origin(self, event):
         from eva.application.resident_attention import validate_attention_reference
-        reference = claim.event.payload.get("attention_origin")
+        reference = event.payload.get("attention_origin")
         validate_attention_reference(reference, prefix=self._decision_prefix)
         original = self._event_from_thread(reference["origin_thread_id"])
         if original.source != "initiative-review":
             raise ValueError("attention original source differs")
-        return original.payload.get("native_completion_source")
+        return original
 
     def private_exchange_context(self, event, *, now, live=False):
         """Resolve just the selected source. No channel or evidence substitution."""
@@ -1174,7 +1177,14 @@ class PostgresSensoryEventStore:
         draft = claim.event.payload.get("review_cause") == "private_draft_opportunity"
         unsupported = (self.private_followups_only and not exchange and reference is None
             and feedback_source is None and claim.event.payload.get("native_completion_source") is None)
-        if not unsupported and not exchange and reference is None and feedback_source is None and maintenance_source is None:
+        stale_result = False
+        if self.private_followups_only:
+            origin = self._attention_origin(claim.event) if reference is not None else claim.event
+            result = origin.payload.get("native_completion_source")
+            stale_result = ((reference is not None and origin.payload.get("review_cause") == "private_draft_opportunity")
+                            or (result is not None and not self.private_result_current(result, now)))
+        if (not stale_result and not unsupported and not exchange and reference is None
+                and feedback_source is None and maintenance_source is None):
             return False
         if not self._context_reviews_only or not claim.thread_id.startswith(self._decision_prefix):
             raise ValueError("attention claim audience differs")
@@ -1187,7 +1197,9 @@ class PostgresSensoryEventStore:
                                else self._decision_prefix)
             connection.execute(sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                 {"key": schedule_prefix})
-            if exchange:
+            if stale_result:
+                cancellation_reason = "private_result_source_changed"
+            elif exchange:
                 if self.private_exchange_context(claim.event, now=now) is not None:
                     return False
                 cancellation_reason = "private_exchange_changed_or_expired"
@@ -1456,6 +1468,14 @@ class PostgresSensoryEventStore:
                     "source_sha256": self._private_expression_source_sha256(event)}):
             raise ValueError("private expression source or current authority differs")
 
+    def private_result_current(self, ref, now):
+        if self._family_reader is None:
+            return False
+        try:
+            return self._family_reader.result_current(ref, now) is True
+        except Exception:
+            return False
+
     def authorize_private_expression(self, claim, *, now):
         """Recheck the immutable private claim and live owner policy before transport."""
         prepared = self._prepared_expression(claim.thread_id)
@@ -1463,7 +1483,13 @@ class PostgresSensoryEventStore:
         started = monotonic()
         self._validate_private_expression(claim.thread_id, prepared, now=now, live=True)
         event = self._event_from_thread(claim.thread_id)
-        if event.payload.get("review_cause") == "private_family_moment":
+        origin = self._attention_origin(event) if "attention_origin" in event.payload else event
+        if origin.payload.get("review_cause") == "private_draft_opportunity":
+            raise CheckpointConflict("a silent draft opportunity cannot authorize contact")
+        completion = origin.payload.get("native_completion_source")
+        if completion is not None and not self.private_result_current(completion, now):
+            raise CheckpointConflict("private result or original plan is no longer current")
+        if completion is not None or event.payload.get("review_cause") == "private_family_moment":
             now += timedelta(seconds=monotonic() - started)
             self._validate_private_expression(claim.thread_id, prepared, now=now)
         state = self._timeline.load(claim.thread_id)
@@ -2069,8 +2095,11 @@ class PostgresSensoryEventStore:
                 feedback_application=decision.feedback_application,
             )
         from eva.adapters.postgres.initiative_attention import attention_fields
-        attention = (attention_fields(decision.next_attention, now=now) if self._context_reviews_only
-                     else {})
+        # A silent draft can prompt contact through its checked result only.
+        # A second timer here could outlive both the plan and an owner stop.
+        silent_draft = claim.event.payload.get("review_cause") == "private_draft_opportunity"
+        attention = (attention_fields(decision.next_attention, now=now)
+                     if self._context_reviews_only and not silent_draft else {})
         if claim.event.payload.get("review_cause") in ("recent_private_exchange", "private_family_moment"):
             # Never grant an exchange the broader attention/work route. Keep only
             # the timestamp, not model prose, and never schedule from a delivery.

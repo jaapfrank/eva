@@ -2,7 +2,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),http=require('n
 const {chromium}=require(process.env.EVA_DASHBOARD_PLAYWRIGHT_PACKAGE);
 const base='/internal/v1/dashboard',dist=process.env.EVA_DASHBOARD_DIST||path.join(__dirname,'dist');
 const at='2026-10-16T12:00:00Z',meaning='Opgeslagen registratie; geen bewezen gedragsverbetering.';
-const card={intent_id:'personal-interest:'+'a'.repeat(64),title:'Synthetic contribution',status:'done',motivation:'Een echte aanleiding',question:'Eigen besluit',adopted_at:at,result_at:at,result_preview:'Korte bijdrage',has_artifact:true,can_stop:false,feedback:null,feedback_later_use:'Later gedrag nog niet afzonderlijk bewezen.'};
+const card={intent_id:'personal-interest:'+'a'.repeat(64),title:'Synthetic contribution',status:'done',motivation:'Een echte aanleiding',question:'Eigen besluit',adopted_at:at,result_at:at,result_preview:'Korte bijdrage',has_artifact:true,can_stop:true,feedback:null,feedback_later_use:'Later gedrag nog niet afzonderlijk bewezen.'};
 const history={contract:'EvaOwnerInitiativeHistory/v1',cards:[card],latest_review:null,checked_at:at,learning:{current_styles:[{state:'available',content:'Synthetic derived style',meaning}],reflections:[{id:'reflection',at,changed:true,content_sha256:'a'.repeat(64),source_fact_count:2,later_context_at:at,meaning}],components:[{id:'kept',at,stage:'selection',state:'baseline_retained',reference_retained:true,applied:false,work_id:'work:synthetic',meaning},{id:'request',at,stage:'application_request',state:'queued',applied:false,work_id:'work:synthetic',meaning},{id:'applied',at,stage:'application_status',state:'completed',applied:true,work_id:'work:synthetic',meaning}]}};
 const privateReview={updated_at:at,phase:'will_decided',state:'silence',reason:'Geen passende actie.',blocker:null,intent_id:null};
 const stuckReview={updated_at:'2026-10-15T10:00:00Z',phase:'will_usage_uncertain',state:'attention',reason:'Geheugenvoorbereiding niet afgerond.',blocker:'review_needs_help',intent_id:null};
@@ -359,6 +359,20 @@ if (server) {
   await refresh();
 }
 if(server){await page.getByRole('article',{name:'Gedeeld huisinitiatief',exact:true}).getByText('Technisch vastgelopen · herstel nodig',{exact:true}).waitFor();await page.getByRole('article',{name:'Privéoriëntatie',exact:true}).getByText('Bewust geen actie',{exact:true}).waitFor();await page.getByText('Laatst opgeslagen eigen resultaat:',{exact:true}).waitFor();history.review_lanes.household={latest_review:{...stuckReview,state:'working',phase:'will_model_started',blocker:null,reason:'Een actuele afweging is bezig.'},unresolved_review:{...stuckReview,state:'working',phase:'will_model_started',blocker:null,reason:'Een actuele afweging is bezig.'}};await page.getByRole('button',{name:'Vernieuwen',exact:true}).click();await page.getByRole('article',{name:'Gedeeld huisinitiatief',exact:true}).getByText('Beoordeling bezig',{exact:true}).waitFor();assert.equal(await page.getByText('Technisch vastgelopen · herstel nodig',{exact:true}).count(),0);await page.getByText('Korte bijdrage',{exact:true}).waitFor();assert.equal(artifactReads,0);await page.getByRole('button',{name:'Volledige bijdrage tonen'}).click();await page.getByText('Full synthetic contribution',{exact:true}).waitFor();assert.equal(artifactReads,1);
+let stops = 0;
+await page.route('**/initiatives/stop', async route => {
+  assert.deepEqual(route.request().postDataJSON(), {intent_id:card.intent_id});
+  assert.equal(route.request().method(), 'POST');
+  stops++;
+  card.can_stop = false;
+  await route.fulfill({json:{intent_id:card.intent_id,status:'already_completed',followup_stopped:true}});
+});
+const stopReturn = page.getByRole('button',{name:'Stop terugmelding',exact:true});
+await stopReturn.click();
+await page.getByText(/^Terugmelding gestopt\./).waitFor();
+await stopReturn.waitFor({state:'detached'});
+assert.equal(stops,1);
+await page.getByText('Korte bijdrage',{exact:true}).waitFor();
 await page.getByLabel('Feedback: Synthetic contribution',{exact:true}).fill('Dit is bruikbaar');await page.getByRole('button',{name:'Feedback bewaren'}).click();await page.getByText('Dit is bruikbaar',{exact:true}).waitFor();assert.equal(writes,1);
 await page.getByText('Werkelijk geïnstalleerd volgens het ontvangstbewijs',{exact:true}).waitFor();await page.getByText('Toepassing aangevraagd',{exact:true}).waitFor();await page.getByText('Referentie behouden',{exact:true}).first().waitFor();
 assert.match(await page.getByRole('region',{name:'Leerhistorie'}).innerText(),/Later als gesprekscontext aangeboden/);
