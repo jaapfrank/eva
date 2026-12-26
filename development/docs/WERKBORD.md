@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #367 · Een uitgeput werkbudget start geen herstelopdracht. Acht foutgevallen hersteld met behoud van verbruik en melding. 200 controles groen in bron en installatie.
+Volgende stap: 26 december · #105 · Weer zonder afspraakgegevens of verzonnen zon. 76 controles in bron en op de bijbehorende diensten. Agendaversie in kern en werker sluit weer aan.
 
 ## Voortgang
 
