@@ -47,6 +47,7 @@ def _opening_fit(expected: bytes, received: bytes) -> float:
             print("Synthetic envelope (10 ms)", "".join(
                 " .-+#"[min(4, int(12*v/peak))] for v in envelope
             ), flush=True)
+    print("Active opening (ms)", len(a)*10, len(b)*10, flush=True)
     assert abs(len(a) - len(b)) <= 8, (
         "Opening trimmed or extended by over 80 ms", len(a)*10, len(b)*10, fit
     )
@@ -109,7 +110,10 @@ fake.capture = (peer, ctx, out, reply) => {
         fake.replies.push(performance.now());
         source.start();
     };
-    peer.ontrack = async ({track}) => {
+    peer.ontrack = async ({track, receiver}) => {
+        // Keep the measuring peer from chasing short scheduling bursts on
+        // the runner. This is a target, not an assurance of zero time stretch.
+        receiver.jitterBufferTarget = 100;
         const input = new AudioContext({sampleRate:16000});
         // Attach the meter before the first render quantum.
         await input.suspend();
@@ -136,7 +140,7 @@ fake.capture = (peer, ctx, out, reply) => {
                 if (stat.type === 'inbound-rtp' && stat.kind === 'audio') {
                     const {packetsLost, concealedSamples, insertedSamplesForDeceleration,
                            removedSamplesForAcceleration} = stat;
-                    return {packetsLost, concealedSamples, insertedSamplesForDeceleration,
+                    return {targetMs:receiver.jitterBufferTarget, packetsLost, concealedSamples, insertedSamplesForDeceleration,
                             removedSamplesForAcceleration};
                 }
             }
