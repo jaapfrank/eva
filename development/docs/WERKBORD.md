@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #364 · Herladen bewaart ingetrokken en versmalde toegang. 301 controles op bron en kern, 26 op de gedeelde dienst. Controleer nog de lokale en externe proef via Instellingen met toestemming.
+Volgende stap: 26 december · #100 · Twee herstelproeven haalden na uitval de eerdere proefcode op in het gepaarde gesprek. Controleer de geheugenmeting tijdens de gescheiden Compose-proef.
 
 ## Voortgang
 
