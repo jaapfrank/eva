@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #73 · Tien tekstbeurten met geïnstalleerde kernmodules en afgeschermde HTTP-proeflamp gaven tien bevestigingen, tien wijzigingen en nul modelfouten. Apart één lege start met zichtbare fout en één geslaagde wijziging. Echte cache en hoorbare tijd blijven open.
+Volgende stap: 26 december · #363 · Persoons- en broncontrole apart in family_sources.py, family_life.py nu 490 regels. Beide profielen gelijk en geïnstalleerd, 47 gerichte en 19 PostgreSQL-controles per uitvoering geslaagd. De wandmeting van #456 blijft open.
 
 ## Voortgang
 
