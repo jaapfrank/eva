@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #105 · Weer zonder afspraakgegevens of verzonnen zon. 76 controles in bron en op de bijbehorende diensten. Agendaversie in kern en werker sluit weer aan.
+Volgende stap: 26 december · #100 · GitHub-proef controleert een onderbroken WSL-gast, twee Windows-starts, één proces met vergrendeling en behoud van de gekoppelde sessie. Alleen voor de wegwerpinstallatie.
 
 ## Voortgang
 
