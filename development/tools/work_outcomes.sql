@@ -1,6 +1,8 @@
 -- Seven UTC days from an explicit instant. Run in a read-only transaction.
 -- Count queue attempts (including resumptions), never infer delivery from progress.
-WITH bounds AS (
+-- Goal columns apply to private digital work. They are attributed to the
+-- initial attempt's category, even if a later generation saved the result.
+WITH RECURSIVE bounds AS (
     SELECT current_setting('eva.audit_start')::timestamptz AS start_at
 ), windowed AS (
     SELECT w.*, start_at + interval '168 hours' AS until_at
@@ -12,22 +14,49 @@ WITH bounds AS (
            occurred_at, payload->'data' AS d
     FROM eva_core.operational_events CROSS JOIN bounds
     WHERE occurred_at >= start_at AND occurred_at < start_at + interval '168 hours'
-      AND event_type IN ('WORK_FAILURE_REPORT_SAVED', 'DELEGATED_DELIVERY_CLAIMED',
+      AND event_type IN ('PRIVATE_WORK_RECOVERY_STOPPED', 'WORK_FAILURE_REPORT_SAVED', 'DELEGATED_DELIVERY_CLAIMED',
         'PRIVATE_WORK_RETURN_CLAIMED', 'PRIVATE_WORK_RETURN_ACKNOWLEDGED',
         'DELEGATED_DELIVERY_ACKNOWLEDGED', 'DELEGATED_DELIVERY_AMBIGUOUS')
 ), attempts AS (
-    SELECT CASE w.spec_payload->>'contract'
+    SELECT w.tenant_id, w.installation_id, w.owner_principal_id, w.principal_binding_id,
+           w.work_id, w.parent_task_id, w.generation, w.created_at, w.completed_at, w.state,
+           w.spec_payload->>'execution_id' AS root_id,
+           w.spec_payload->'source' AS source,
+           w.spec_payload->>'source_ingress_sha256' AS ingress,
+           (w.spec_payload->>'audience'='private'
+             AND w.spec_payload->'source'->'audience'->>'kind'='private_person'
+             AND w.spec_payload->'source'->>'principal_id'=w.spec_payload->'source'->'audience'->>'principal_id'
+             AND w.spec_payload->>'owner_principal_id'=w.owner_principal_id::text
+             AND w.spec_payload->>'principal_binding_id'=w.principal_binding_id::text
+             AND w.spec_payload->>'work_id'=w.work_id
+             AND w.spec_payload->>'generation'=w.generation::text
+             AND w.spec_payload->>'parent_task_id'=w.parent_task_id
+             AND w.spec_payload->>'source_ingress_sha256' ~ '^[0-9a-f]{64}$') AS bound,
+           CASE w.spec_payload->>'contract'
              WHEN 'DelegatedDigitalWork/v4' THEN 'digital'
              WHEN 'DelegatedInitiativeDigitalWork/v1' THEN 'initiative'
              ELSE 'other' END AS kind,
            CASE WHEN w.completed_at IS NULL OR w.completed_at >= until_at THEN 'not_final_in_window'
                 WHEN w.state IN ('succeeded','verified') AND w.result_payload IS NOT NULL
-                  AND w.result_sha256 IS NOT NULL THEN 'result'
+                  AND w.result_sha256 IS NOT NULL
+                  AND w.result_payload->>'work_id'=w.work_id
+                  AND w.result_payload->>'call_id'=w.call_id
+                  AND w.result_payload->>'spec_sha256'=encode(w.spec_sha256,'hex')
+                  AND w.result_payload->>'output_sha256'=encode(
+                      sha256(convert_to(w.result_payload->>'output','UTF8')),'hex') THEN 'result'
                 WHEN w.state = 'stopped' THEN 'stop'
                 WHEN w.state IN ('failed','needs_help','ambiguous') AND w.error_code IN
                      ('incomplete_work','deadline_expired','internal_error','budget_exceeded',
                       'timed_out','provider_unavailable','provider_transient','invalid_usage','cancelled')
                   THEN w.error_code ELSE 'other' END AS category,
+           (w.stop_requested_at < until_at OR EXISTS (
+               SELECT FROM events s WHERE s.tenant_id=w.tenant_id AND s.installation_id=w.installation_id
+                 AND s.event_type='PRIVATE_WORK_RECOVERY_STOPPED' AND s.sequence=1
+                 AND starts_with(s.thread_id, 'private-work-recovery-stop:') AND s.occurred_at>=w.completed_at
+                 AND s.d->>'work_id'=w.work_id AND s.d->>'spec_sha256'=encode(w.spec_sha256,'hex')
+                 AND s.d->>'execution_id'=w.spec_payload->>'execution_id'
+                 AND s.d->>'source_ingress_sha256'=w.spec_payload->>'source_ingress_sha256'
+           )) IS TRUE AS requested_stop,
            w.generation > 1 AS resumed,
            w.call_id IS NOT NULL AND w.call_started_at < until_at AS started,
            w.completed_at < until_at AND w.usage_payload IS NOT NULL
@@ -66,12 +95,47 @@ WITH bounds AS (
             AND c.d->>'owner_principal_id'=w.owner_principal_id::text
             AND c.d->>'principal_binding_id'=w.principal_binding_id::text))
     ) delivery
+), lineage AS (
+    SELECT * FROM attempts
+    WHERE kind='digital' AND bound AND generation=1 AND work_id=root_id
+    UNION ALL
+    SELECT child.* FROM lineage parent JOIN attempts child
+      ON (child.tenant_id, child.installation_id, child.owner_principal_id, child.principal_binding_id,
+          child.root_id, child.source, child.ingress, child.parent_task_id, child.generation) =
+         (parent.tenant_id, parent.installation_id, parent.owner_principal_id, parent.principal_binding_id,
+          parent.root_id, parent.source, parent.ingress, parent.work_id, parent.generation+1)
+     AND child.kind='digital' AND child.bound AND child.created_at >= parent.completed_at
+     AND parent.state IN ('failed','ambiguous','needs_help','stopped')
+), goals AS (
+    SELECT tenant_id, installation_id, root_id,
+           count(*) AS generations, max(generation) AS last_generation,
+           bool_or(category='result') AS saved,
+           bool_or(category='stop' OR requested_stop) AS had_stop,
+           bool_or(offered+receipted>0) AS acknowledged,
+           bool_or(category='result' AND offered+receipted>0) AS result_acknowledged
+    FROM lineage GROUP BY tenant_id, installation_id, root_id
 )
-SELECT kind, category, count(*) AS attempts, count(*) FILTER (WHERE resumed) AS resumed,
-       count(*) FILTER (WHERE started) AS started, count(*) FILTER (WHERE usage_record) AS usage_records,
-       count(*) FILTER (WHERE report) AS failure_reports, count(*) FILTER (WHERE claimed>0) AS claims,
-       count(*) FILTER (WHERE offered>0) AS private_offers,
-       count(*) FILTER (WHERE receipted>0) AS transport_receipts,
-       count(*) FILTER (WHERE uncertain) AS uncertain_delivery,
-       count(*) FILTER (WHERE offered+receipted>1) AS multiple_transfers
-FROM attempts GROUP BY kind, category ORDER BY kind, category;
+SELECT a.kind, a.category, count(*) AS attempts, count(*) FILTER (WHERE a.resumed) AS resumed,
+       count(*) FILTER (WHERE a.started) AS started, count(*) FILTER (WHERE a.usage_record) AS usage_records,
+       count(*) FILTER (WHERE a.report) AS failure_reports, count(*) FILTER (WHERE a.claimed>0) AS claims,
+       count(*) FILTER (WHERE a.offered>0) AS private_offers,
+       count(*) FILTER (WHERE a.receipted>0) AS transport_receipts,
+       count(*) FILTER (WHERE a.uncertain) AS uncertain_delivery,
+       count(*) FILTER (WHERE a.offered+a.receipted>1) AS multiple_transfers,
+       count(*) FILTER (WHERE a.kind='digital' AND l.work_id IS NULL) AS unlinked_attempts,
+       count(*) FILTER (WHERE g.generations=g.last_generation) AS goals,
+       count(*) FILTER (WHERE g.generations<>g.last_generation) AS conflicting_goals,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND g.had_stop) AS goals_with_stop,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop
+         AND a.state='failed' AND a.category<>'not_final_in_window') AS first_failed,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop
+         AND a.state IN ('ambiguous','needs_help') AND a.category<>'not_final_in_window') AS first_unresolved,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop AND g.saved) AS goals_saved,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop AND g.acknowledged) AS goals_ack,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop
+         AND g.result_acknowledged) AS goals_saved_ack,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop
+         AND g.generations>1 AND g.saved) AS saved_after_resume
+FROM attempts a LEFT JOIN lineage l USING (tenant_id, installation_id, work_id)
+LEFT JOIN goals g ON (g.tenant_id,g.installation_id,g.root_id)=(a.tenant_id,a.installation_id,a.work_id)
+GROUP BY a.kind, a.category ORDER BY a.kind, a.category;

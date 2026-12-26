@@ -31,3 +31,27 @@ Core koppelt opdracht en brongesprek. De echte werker laadt dat gesprek opnieuw 
 De telling betreft pogingen, inclusief hervattingen. Alleen overdrachten in dezelfde meetweek tellen mee. De oorspronkelijke poging en een reddende alternatieve route zijn niet voor alle historische gegevens herleidbaar. Het bredere vergelijkingspunt blijft daarom open.
 
 De regressieproef staat in [test_work_outcome_audit.py](../tests/postgres/test_work_outcome_audit.py). De afzonderlijke [uitkomstproef](../tests/postgres/test_work_outcome_return.py) controleert de gevallen met tijdslimieten, deelrapporten, stoppen en concurrerende lezers op een lege testdatabase.
+
+## Oorspronkelijke digitale opdrachten
+
+Tel voor de privétaken de volgende kolommen op over alle categorieën van `digital`. De categorie van de **eerste** poging bepaalt in welke rij de opdracht meetelt. Ook een later geslaagde hervatting kan dus in een foutrij staan. De meting controleert bij opgeslagen resultaten de koppeling met de oproep, de specificatie en de inhoudshash.
+
+| Kolom | Betekenis |
+| --- | --- |
+| `goals` | Opdrachten waarvan de eerste generatie binnen het venster begon, met een eenduidige keten |
+| `goals_with_stop` | Daarvan met minstens één bewuste stop, ook als iemand daarna hervatte |
+| `unlinked_attempts` | Pogingen zonder aantoonbare keten in dit venster, bijvoorbeeld bij een eerdere start |
+| `conflicting_goals` | Opdrachten met meerdere gekoppelde pogingen in één generatie, buiten de noemer |
+
+Voor de volgende maten is de noemer `goals - goals_with_stop`. Elke hervatting moet dezelfde eigenaar, koppeling, installatie, bron en uitvoeringsidentiteit houden en direct aansluiten op de vorige generatie.
+
+| Kolom | Betekenis |
+| --- | --- |
+| `first_failed` | Eerste poging als mislukt vastgelegd |
+| `first_unresolved` | Na de eerste poging was de uitkomst onzeker of was hulp nodig |
+| `goals_saved` | Er is een resultaat opgeslagen |
+| `goals_ack` | Ten minste één terugmelding met kanaalbewijs, ook bij een fout |
+| `goals_saved_ack` | Het kanaalbewijs hoort bij de poging die het resultaat opleverde |
+| `saved_after_resume` | De opdracht kreeg pas bij een hervatting een resultaat |
+
+Een hervatting kan dezelfde aanpak gebruiken. Voor een aantoonbaar alternatief zijn afzonderlijke uitvoeringsbewijzen nodig. Een opgeslagen resultaat bewijst op zichzelf geen externe wijziging. De [herstelproef](../tests/postgres/test_work_goal_audit.py) houdt een vroege foutmelding en de latere terugmelding van het resultaat uit elkaar.
