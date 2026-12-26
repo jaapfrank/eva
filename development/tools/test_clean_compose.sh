@@ -18,7 +18,16 @@ report_failure() {
 trap report_failure ERR
 
 docker compose config --quiet
-docker compose up -d --build
+# Exercise a private checkout without changing permissions outside the CI job.
+# The resulting image must run as the unprivileged user with read-only code.
+(
+  source_file=src/eva/adapters/postgres/telegram_ingress.py
+  original_mode=$(stat -c '%a' "$source_file")
+  trap 'chmod "$original_mode" "$source_file"' EXIT
+  chmod 0600 "$source_file"
+  docker compose build core
+)
+docker compose up -d --no-build
 deadline=$((SECONDS + 180))
 until curl --fail --silent --max-time 2 "$base/pair" -o /dev/null &&
   docker compose exec -T core python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:44710/healthz",timeout=2).read()' 2>/dev/null; do
@@ -30,6 +39,11 @@ check_restricted_database() {
   docker compose exec -T core python - <<'PYROLE'
 from pathlib import Path
 import psycopg
+import os
+assert os.geteuid() == 10001
+for directory in ("src", "deploy"):
+    for path in (Path("/opt/eva") / directory).rglob("*"):
+        assert os.access(path, os.R_OK) and not os.access(path, os.W_OK), path
 root = Path("/var/lib/eva")
 assert not Path("/run/eva-schema-admin").exists()
 assert not Path("/run/eva-postgres").exists()
@@ -215,16 +229,55 @@ assert rows == [("INGRESS_COMMITTED", question), ("REPLY_COMMITTED", response["t
 print("Configured synthetic provider replied through Core; ingress and reply recorded in PostgreSQL.")
 PYPROVIDER
 docker compose exec -T wizard python -c 'from pathlib import Path; assert not Path("/run/eva/model-lease").exists()'
+# The fixture is isolated from the wizard. Snapshot the real journal before
+# switching back to the ordinary network. Never echo IDs, text or cookies.
+paired_journal() {
+  docker compose exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 -U postgres -d eva2 <<'SQL'
+WITH turns AS (
+  SELECT sequence, event_type, payload->'data'->>'message_id' AS message, to_jsonb(e) AS entry
+  FROM eva_core.operational_events e WHERE event_type IN ('INGRESS_COMMITTED','REPLY_COMMITTED')
+), binding AS (
+  SELECT to_jsonb(b) AS entry FROM eva_core.principal_bindings b
+)
+SELECT encode(sha256(convert_to(jsonb_build_array(
+  (SELECT jsonb_agg(entry ORDER BY sequence) FROM turns), (SELECT entry FROM binding)
+)::text, 'UTF8')), 'hex')
+WHERE (SELECT count(*) FROM binding) = 1
+  AND (SELECT count(DISTINCT message) FROM turns) = 1 AND (SELECT count(message) FROM turns) = 2
+  AND (SELECT array_agg(event_type::text ORDER BY sequence) FROM turns)
+    = ARRAY['INGRESS_COMMITTED','REPLY_COMMITTED'];
+SQL
+}
+original_journal="$(paired_journal)"
+[[ "$original_journal" =~ ^[0-9a-f]{64}$ ]]
 docker compose up -d --no-deps --force-recreate core
+
+check_paired_conversation() {
+  local deadline=$((SECONDS + 60))
+  until [[ "$(curl --silent --max-time 5 --cookie "$work/cookies" -o /dev/null \
+    --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 200 ]]; do
+    (( SECONDS < deadline )) || return 1
+    sleep 2
+  done
+  [[ "$(paired_journal)" == "$original_journal" ]]
+}
+check_recovery_page() {
+  [[ "$(curl --silent --show-error --max-time 5 --output /dev/null \
+    --write-out '%{http_code}' "$base/herstel")" == 302 ]]
+  [[ "$(curl --silent --show-error --max-time 5 --cookie "$work/cookies" \
+    --output "$work/recovery" --write-out '%{http_code}' "$base/herstel")" == 200 ]]
+  grep -q 'Lokaal herstel' "$work/recovery"
+}
+check_offline_conversation() {
+  [[ "$(curl --silent --show-error --max-time 10 --cookie "$work/cookies" --header 'Accept: text/html' \
+    --output "$work/offline" --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 503 ]]
+  grep -q 'Eva is tijdelijk niet bereikbaar' "$work/offline"
+}
+check_paired_conversation
+check_recovery_page
 
 # Stop only PostgreSQL while the same Core container/process remains live.
 # A browser should see the local recovery document, not a broken cockpit.
-deadline=$((SECONDS + 60))
-until curl --fail --silent --max-time 5 --cookie "$work/cookies" \
-  "$base/internal/v1/dashboard/conversation" -o /dev/null; do
-  (( SECONDS < deadline )) || exit 1
-  sleep 2
-done
 core_id="$(docker compose ps -q core)"
 core_start="$(docker inspect --format '{{.State.StartedAt}}' "$core_id")"
 docker compose stop postgres
@@ -236,28 +289,30 @@ grep -q 'Eva is tijdelijk niet bereikbaar' "$work/database-offline-html"
   --output "$work/database-offline-json" --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 503 ]]
 grep -q 'Core conversation storage unavailable' "$work/database-offline-json"
 curl --fail --silent --show-error --max-time 5 "$base/pair" -o /dev/null
-curl --fail --silent --show-error --max-time 5 --cookie "$work/cookies" "$base/herstel" -o /dev/null
+check_recovery_page
 docker compose start postgres
-deadline=$((SECONDS + 60))
-until curl --fail --silent --max-time 5 --cookie "$work/cookies" \
-  "$base/internal/v1/dashboard/conversation" -o /dev/null; do
-  (( SECONDS < deadline )) || exit 1
-  sleep 2
-done
+check_paired_conversation
 [[ "$(docker compose ps -q core)" == "$core_id" ]]
 [[ "$(docker inspect --format '{{.State.StartedAt}}' "$core_id")" == "$core_start" ]]
 echo "PostgreSQL-only outage: live Core showed recovery, restored the existing paired session without a Core restart."
 
+# Stop only Core. Keep the paired browser, wizard and database alive.
+postgres_id="$(docker compose ps -q postgres)"
+postgres_start="$(docker inspect --format '{{.State.StartedAt}}' "$postgres_id")"
+docker compose stop core
+check_recovery_page
+check_offline_conversation
+[[ "$(paired_journal)" == "$original_journal" ]]
+docker compose start core
+check_paired_conversation
+[[ "$(docker compose ps -q postgres)" == "$postgres_id" ]]
+[[ "$(docker inspect --format '{{.State.StartedAt}}' "$postgres_id")" == "$postgres_start" ]]
+echo "Core-only outage: recovered the paired session, binding and exact two journal events."
+
 docker compose stop core postgres
 curl --fail --silent --show-error --max-time 5 "$base/pair" -o /dev/null
-[[ "$(curl --silent --show-error --max-time 5 --output /dev/null \
-  --write-out '%{http_code}' "$base/herstel")" == 302 ]]
-[[ "$(curl --silent --show-error --max-time 5 --cookie "$work/cookies" \
-  --output "$work/recovery" --write-out '%{http_code}' "$base/herstel")" == 200 ]]
-grep -q 'Lokaal herstel' "$work/recovery"
-[[ "$(curl --silent --show-error --max-time 10 --cookie "$work/cookies" --header 'Accept: text/html' \
-  --output "$work/offline" --write-out '%{http_code}' "$base/internal/v1/dashboard/conversation")" == 503 ]]
-grep -q 'Eva is tijdelijk niet bereikbaar' "$work/offline"
+check_recovery_page
+check_offline_conversation
 echo "Clean Compose build, database bootstrap, Core liveness, local pairing after restart and offline recovery verified."
 
 # Test the public rehearsal entry point using distinct immutable images.
