@@ -139,3 +139,13 @@ def test_nightly_hook_waits_out_recent_turn_then_runs_once(tmp_path: Path, monke
     for minutes in (0, 24, 25, 30, 90, 120):
         tick(start + timedelta(minutes=minutes))
     assert runs == [start + timedelta(minutes=25)]
+
+
+def test_counts_scoped_card_evidence_without_legacy_plaintext(tracker):
+    service, ledger, _ = tracker
+    service.mp_dir.mkdir(parents=True, exist_ok=True)
+    card = service.mp_dir / "owner-person-card.json"
+    card.write_text(json.dumps({"contract": "EvaOwnerPersonCard/v2", "entries": [
+        {"source_sha256": "a" * 64, "epistemic_status": "model_inference_unconfirmed"}]}))
+    assert nightly(service, ledger, 0)["daily_log"][-1]["person_card_facts"] == 1
+    assert "facts" not in json.loads(card.read_text())

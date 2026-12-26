@@ -426,6 +426,7 @@ class HindsightMemoryEngine:
         development_projection: Any | None = None,
         exchange_context_resolver: Callable[[ConversationMemoryDocument], str | None] | None = None,
         person_card_file: Path | None = None,
+        private_shield: Callable[[], bool] | None = None,
         person_card_owner_principal_id: str | None = None,
         person_card_tenant_id: str | None = None,
         person_card_installation_id: str | None = None,
@@ -436,6 +437,8 @@ class HindsightMemoryEngine:
         self._private_source_resolver = private_source_resolver
         self._exchange_context_resolver = exchange_context_resolver
         self._person_card_file = person_card_file
+        self._private_shield = private_shield
+        self._person_card_pending = False
         self._person_card_owner_principal_id = person_card_owner_principal_id
         self._person_card_tenant_id = person_card_tenant_id
         self._person_card_installation_id = person_card_installation_id
@@ -611,46 +614,52 @@ class HindsightMemoryEngine:
         tenant_id: str | None = None,
         installation_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Materialize a compact 0600 owner person & project card from Hindsight for <1ms Presence reads."""
-        card_path = self._person_card_file
-        owner_id = self._person_card_owner_principal_id
-        resolved_tenant = tenant_id or self._person_card_tenant_id
-        resolved_installation = installation_id or self._person_card_installation_id
-        if (
-            card_path is None
-            or not isinstance(owner_id, str)
-            or not owner_id.strip()
-            or not isinstance(resolved_tenant, str)
-            or not resolved_tenant.strip()
-            or not isinstance(resolved_installation, str)
-            or not resolved_installation.strip()
-        ):
+        """Refresh only the configured installation's owner projection."""
+        card_path, owner_id = self._person_card_file, self._person_card_owner_principal_id
+        resolved_tenant = self._person_card_tenant_id
+        resolved_installation = self._person_card_installation_id
+        if (card_path is None or not owner_id or not owner_id.strip()
+                or not resolved_tenant or not resolved_tenant.strip()
+                or not resolved_installation or not resolved_installation.strip()
+                or tenant_id not in (None, resolved_tenant)
+                or installation_id not in (None, resolved_installation)):
             return None
+        with self._cache_lock:
+            generation = self._fast_presence_generation
         now_iso = datetime.now(tz=timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
         query = RecallCurrentFacts(
-            recall_id=f"owner-person-card:{uuid4()}",
-            installation_id=resolved_installation,
-            tenant_id=resolved_tenant,
-            principal_id=owner_id,
+            recall_id=f"owner-person-card:{uuid4()}", installation_id=resolved_installation,
+            tenant_id=resolved_tenant, principal_id=owner_id,
             audience=MemoryAudience.private_person(principal_id=owner_id),
-            conversation_id=(
-                owner_id
-                if owner_id.startswith("telegram:")
-                else f"owner-person-card:{owner_id}"
-            ),
-            project_id=None,
-            query_purpose="owner_person_card",
-            requested_valid_at=now_iso,
-            scope={"kind": "private_person", "principal_id": owner_id},
-            subject_ids=(owner_id,),
-            query_text=(
-                "Wie is de eigenaar, persoonlijke voorkeuren, communicatiestijl, gezin, "
-                "slim huis, apparaten en lopende projecten of vervolgdoelen?\n"
-                "Semantische zoekconcepten: persoon en gezin, communicatievoorkeuren, "
-                "slim huis en koppelingen, lopende projecten en afspraken"
-            ),
+            conversation_id=owner_id if owner_id.startswith("telegram:") else f"owner-person-card:{owner_id}",
+            project_id=None, query_purpose="owner_person_card", requested_valid_at=now_iso,
+            scope={"kind": "private_person", "principal_id": owner_id}, subject_ids=(owner_id,),
+            query_text="Persoon en gezin, communicatievoorkeuren, slim huis, lopende projecten en afspraken",
             maximum_facts=16,
         )
+        if self._private_source_resolver is None:
+            payload = self._standalone_person_card(query)
+        else:
+            from eva.application.human_understanding import owner_card_evidence
+            current = self._with_private_sources(query, self._empty_presence(query))
+            payload = owner_card_evidence(current, resolved_installation)
+        card_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".owner-person-card-", suffix=".tmp", dir=card_path.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            with self._derivative_lock, self._cache_lock:
+                if generation != self._fast_presence_generation:
+                    return None
+                os.replace(tmp_path, card_path)
+                self._person_card_last_refreshed_mono = time.monotonic()
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return payload
+
+    def _standalone_person_card(self, query: RecallCurrentFacts) -> dict[str, Any]:
+        """Legacy Hindsight-only export for installations without a journal."""
         recalled = self.recall_for_presence(query)
         style_mirror = self.read_style_context(query)
         facts: list[str] = []
@@ -674,38 +683,14 @@ class HindsightMemoryEngine:
             facts.append(cleaned)
             if len(facts) >= 14:
                 break
-        payload: dict[str, Any] = {
+        return {
             "contract": "EvaOwnerPersonCard/v1",
-            "updated_at": now_iso,
-            "owner_principal_sha256": hashlib.sha256(owner_id.encode("utf-8")).hexdigest(),
+            "updated_at": query.requested_valid_at,
+            "owner_principal_sha256": hashlib.sha256(query.principal_id.encode("utf-8")).hexdigest(),
             "fact_count": len(facts),
             "facts": facts,
             "style_mirror": style_mirror,
         }
-        card_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".owner-person-card-",
-            suffix=".tmp",
-            dir=str(card_path.parent),
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
-            try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-            os.replace(tmp_path, card_path)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-        with self._cache_lock:
-            self._person_card_last_refreshed_mono = time.monotonic()
-        return payload
 
     def _maybe_schedule_person_card_refresh(
         self,
@@ -721,10 +706,11 @@ class HindsightMemoryEngine:
         now_mono = time.monotonic()
         with self._cache_lock:
             if self._person_card_refresh_inflight:
+                self._person_card_pending |= force
                 return
             if not force and self._person_card_last_refreshed_mono > 0 and (now_mono - self._person_card_last_refreshed_mono) < 900.0:
                 return
-            if not force:
+            if not force and self._private_source_resolver is None:
                 try:
                     st = card_path.stat()
                     if (time.time() - st.st_mtime) < 900.0 and st.st_size > 16:
@@ -745,6 +731,9 @@ class HindsightMemoryEngine:
             finally:
                 with self._cache_lock:
                     self._person_card_refresh_inflight = False
+                    again, self._person_card_pending = self._person_card_pending, False
+                if again:
+                    self._maybe_schedule_person_card_refresh(force=True)
 
         threading.Thread(target=_worker, name="eva-person-card", daemon=True).start()
 
@@ -811,6 +800,9 @@ class HindsightMemoryEngine:
             MAX_LEARNING_RECORDS, is_human_understanding_reference,
             current_learning_chain,
         )
+        shield = self._private_shield if query.audience.kind == "private_person" else None
+        if shield and shield():
+            return self._empty_presence(query)
         # Only a source previously resolved under current host authority is
         # known here. A missing imported legacy reference is not deletion proof.
         known_source_references = set()
@@ -956,8 +948,8 @@ class HindsightMemoryEngine:
                 and query.audience.kind == "private_person" else memory.style_mirror))
         if self._development_projection is not None:
             from eva.application.housemate_development import with_current_development
-            return with_current_development(current, query, self._development_projection)
-        return current
+            current = with_current_development(current, query, self._development_projection)
+        return self._empty_presence(query) if shield and shield() else current
 
     @staticmethod
     def _project_partition(installation_id: str, project_id: str) -> str:

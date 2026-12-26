@@ -98,3 +98,18 @@ def test_digital_setting_defaults_off_and_requires_explicit_budget():
         RuntimeSettings(**base, delegated_digital_enabled="true")
     with pytest.raises(ValueError, match="runtime budget"):
         RuntimeSettings(**base, delegated_digital_enabled=True)
+
+
+@pytest.mark.parametrize("missing", ["background_principal_id", "dashboard_principal_binding_id"])
+def test_unpaired_installation_retires_legacy_and_keeps_guest_shield(monkeypatch, tmp_path, missing):
+    configured = settings()
+    setattr(configured, missing, None)
+    card = tmp_path / "owner-person-card.json"
+    card.write_text('{"facts":["stale"]}')
+    (tmp_path / "household-head-state.json").write_text('{"guest_mode_active":true}')
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    memory, _ = resources.build_private_conversation_resources(configured, object(),
+        group_consent=None, household_voice=None, identity_pack=None)
+    assert not card.exists()
+    assert memory._private_shield and memory._private_shield()
+    assert memory.refresh_owner_person_card() is None
