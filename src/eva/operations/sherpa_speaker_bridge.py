@@ -514,7 +514,7 @@ def extract_sherpa_speaker_embedding(
     pcm_bytes: bytes,
     *,
     biometric_dir: Path | None = None,
-    sample_rate: int = 16000,
+    sample_rate: int = 16000, enrolled_spaces: set[str] | None = None,
 ) -> tuple[tuple[float, ...], str] | None:
     """Extract `(unit_vector, space_name)` via `SherpaOnnxSpeakerEmbeddingExtractor` when available."""
     if os.name == "nt":
@@ -533,7 +533,7 @@ def extract_sherpa_speaker_embedding(
             except Exception:
                 _EXTRACTOR_CACHE[cache_key] = None
         extractor = _EXTRACTOR_CACHE.get(cache_key)
-    if extractor is None:
+    if extractor is None or (enrolled_spaces is not None and f"sherpa{extractor.dim}" not in enrolled_spaces):
         return None
     vec = extractor.extract_pcm16(pcm_bytes, sample_rate=sample_rate)
     if vec is None:
