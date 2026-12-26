@@ -381,7 +381,7 @@ def admit_initiative_review(authority, model, budget, claim, *, now):
     subscription authority retains the ordinary pinned reflection admission.
     """
     owner = authority.owner
-    authority.policy()
+    policy, _ = authority.policy()
     prefix = "sensory:initiative-review:" + hashlib.sha256(
         str(owner._owner).encode()).hexdigest()[:24] + ":"
     if (claim.event.source != "initiative-review"
@@ -399,7 +399,15 @@ def admit_initiative_review(authority, model, budget, claim, *, now):
     events = authority.timeline.events(claim.thread_id)
     original = {"event_type": claim.event.event_type, "source": claim.event.source,
         "source_event_id": claim.event.source_event_id, "payload": claim.event.payload}
-    if not events or events[0].payload.get("data") != original:
+    observed = events[0].payload.get("data") if events else None
+    if isinstance(observed, dict) and "private_contact_revision" in observed:
+        revision = observed["private_contact_revision"]
+        mandate = authority.timeline.load(authority.thread)
+        if (type(revision) is not int or revision != mandate.revision or mandate.status != "active"
+                or policy.get("private_contact", {}).get("enabled") is not True):
+            raise InitiativeMandateDenied("private review contact revision changed")
+        original["private_contact_revision"] = revision
+    if observed != original:
         raise InitiativeMandateDenied("private review original source differs")
     if not subscription_initiative_available(authority, model):
         return budget.admit_background_reflection(tenant_id=owner._tenant_id,

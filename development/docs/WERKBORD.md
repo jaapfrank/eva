@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #73 · Gezamenlijke cachetreffer en beperkte invoergroei per faseovergang gemeten in het lokale rapport. 24 controles geslaagd. Er is nog geen gewone vervolgfase gemeten sinds de installatie.
+Volgende stap: 26 december · #67 · Intrekking en opnieuw toestaan maken een ouder privébericht ongeldig. Nieuwe beoordeling en gemeten afwijzing gecontroleerd. 195 PostgreSQL-proeven en 136 toepassingscontroles geslaagd met geïnstalleerde code.
 
 ## Voortgang
 

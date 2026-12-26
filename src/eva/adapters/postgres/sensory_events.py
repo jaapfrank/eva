@@ -433,8 +433,10 @@ class PostgresSensoryEventStore:
         """Serialize fresh occasions and scheduled attention for this audience."""
         if not self._context_reviews_only:
             raise ValueError("context review scheduler requires its private source")
+        if self._initiative_authorizer is None:
+            return "mandate_unavailable"
         try:
-            self._initiative_authorizer()
+            authority = self._initiative_authorizer()
         except Exception:
             return "mandate_unavailable"
         scope = self._timeline._scope_value
@@ -757,6 +759,13 @@ class PostgresSensoryEventStore:
                     raise RuntimeError("household initiative source identity differs")
                 data = {"event_type": event.event_type, "source": event.source,
                         "source_event_id": source_id, "payload": event.payload}
+            elif authority and authority[0].get("private_contact", {}).get("enabled") is True:
+                # Bind the original occasion, outside the payload given to the model.
+                # A later grant can have identical contents and a different revision.
+                try:
+                    data["private_contact_revision"] = self._contact_revision(authority[1])
+                except Exception:
+                    return "mandate_unavailable"
             if private_capability_context is not None:
                 try:
                     _, current_mandate = self._initiative_authorizer()
@@ -1165,7 +1174,20 @@ class PostgresSensoryEventStore:
             return None
         return selected[1]
 
-    def cancel_superseded_attention(self, claim, *, now: datetime) -> bool:
+    def contact_revision_current(self, claim) -> bool:
+        if not self._context_reviews_only or self._household_binding is not None:
+            return True
+        observation = self._timeline.events(claim.thread_id)[0].payload.get("data")
+        if not isinstance(observation, dict):
+            return False
+        if "private_contact_revision" not in observation:
+            # Historical or contact-disabled observations cannot pass the send guard.
+            return True
+        revision = observation["private_contact_revision"]
+        current = self._timeline.load("initiative-mandate:" + str(self._initiative_principal_id))
+        return type(revision) is int and revision == current.revision and current.status == "active"
+
+    def cancel_superseded_attention(self, claim, *, now: datetime, check_only: bool = False) -> bool:
         """Cancel only an undispatched due event whose original choice was replaced/stopped."""
         reference = claim.event.payload.get("attention_origin")
         feedback_source = claim.event.payload.get("feedback_source")
@@ -1183,7 +1205,8 @@ class PostgresSensoryEventStore:
             result = origin.payload.get("native_completion_source")
             stale_result = ((reference is not None and origin.payload.get("review_cause") == "private_draft_opportunity")
                             or (result is not None and not self.private_result_current(result, now)))
-        if (not stale_result and not unsupported and not exchange and reference is None
+        stale_contact = not self.contact_revision_current(claim)
+        if (not stale_contact and not stale_result and not unsupported and not exchange and reference is None
                 and feedback_source is None and maintenance_source is None):
             return False
         if not self._context_reviews_only or not claim.thread_id.startswith(self._decision_prefix):
@@ -1197,7 +1220,9 @@ class PostgresSensoryEventStore:
                                else self._decision_prefix)
             connection.execute(sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                 {"key": schedule_prefix})
-            if stale_result:
+            if stale_contact:
+                cancellation_reason = "private_contact_revision_changed"
+            elif stale_result:
                 cancellation_reason = "private_result_source_changed"
             elif exchange:
                 if self.private_exchange_context(claim.event, now=now) is not None:
@@ -1228,6 +1253,8 @@ class PostgresSensoryEventStore:
                             or fresh is not None and fresh["source"]["available"] is True):
                         return False
                     cancellation_reason = "attention_source_configuration_changed"
+            if check_only:
+                return True
             transition_timeline_thread(connection, scope, thread_id=claim.thread_id,
                 expected_revision=claim.revision, operation_id=claim.operation_id,
                 checkpoint_id=f"{claim.thread_id}:attention-cancelled:{claim.revision + 1}",
@@ -1424,6 +1451,20 @@ class PostgresSensoryEventStore:
                 and state.revision == claim.revision and state.deadline is not None
                 and state.deadline > now)
 
+    def _contact_revision(self, digest):
+        state, history = self._timeline.load_with_events(
+            "initiative-mandate:" + str(self._initiative_principal_id))
+        admitted = history[-1].payload.get("data")
+        if (state.status != "active" or state.phase not in ("admitted", "initiative_mandate_admitted")
+                or not isinstance(admitted, dict) or admitted.get("mandate_sha256") != digest):
+            raise ValueError("private contact mandate differs")
+        return state.revision
+
+    def _check_contact_revision(self, observation, digest):
+        revision = observation.payload["data"].get("private_contact_revision")
+        if type(revision) is not int or revision != self._contact_revision(digest):
+            raise ValueError("private contact requires a fresh review after a mandate change")
+
     def _private_contact_authority(self):
         if (not self._context_reviews_only or self._household_binding is not None
                 or self._initiative_authorizer is None):
@@ -1453,7 +1494,9 @@ class PostgresSensoryEventStore:
 
     def _validate_private_expression(self, thread_id, prepared, *, now, live=False):
         _, digest = self._private_contact_authority()
-        event = self._event_from_thread(thread_id)
+        events = self._timeline.events(thread_id)
+        event = self._observed_event(events)
+        self._check_contact_revision(events[0], digest)
         if (not thread_id.startswith(self._decision_prefix)
                 or thread_id != "sensory:" + event.source_event_id
                 or event.source != "initiative-review"
@@ -1500,6 +1543,10 @@ class PostgresSensoryEventStore:
                 or prepared["source_event_id"] != claim.source_event_id
                 or prepared["expression"] != claim.text or prepared["urgency"] != claim.urgency):
             raise CheckpointConflict("private expression claim is stale or differs")
+        # Source validation above may itself have overlapped an owner revision.
+        observation = self._timeline.events(claim.thread_id)[0]
+        _, digest = self._private_contact_authority()
+        self._check_contact_revision(observation, digest)
 
     def fail_before_expression_send(self, claim, error, *, now):
         """The live host guard failed before transport; retire, never replay this text."""
