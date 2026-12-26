@@ -183,6 +183,11 @@ def main() -> None:
         page.add_init_script(f"window.fixtureSources=true;window.fixtureSpeech={encoded};\n" + injection)
         for question, answer in CASES.items():
             page.goto(origin + "/wand")
+            # Navigation finishes before the asynchronous Wizard snapshot.
+            # Start the timed request only once the real voice selection is visible.
+            page.wait_for_function(
+                "document.getElementById('wall-engine').dataset.engine === 'chatgpt'", timeout=5000,
+            )
             played = page.evaluate("""async question => {
               const push = fake.prompts.push.bind(fake.prompts);
               fake.prompts.push = (...values) => {

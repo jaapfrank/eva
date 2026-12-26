@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #364 · Intrekking tijdens het opvragen van een gereedschapslijst blokkeert ook het oude resultaat. 11 PostgreSQL-proeven en 39 registratiecontroles slagen in bron en installatie. Kern en werkservice bijgewerkt.
+Volgende stap: 26 december · #209 · Wacht in de bronproef op de echte modelkeuze. Alle drie de gesproken uitkomsten slagen ook bij 700 ms extra laadtijd in bron en geïnstalleerde schermversie.
 
 ## Voortgang
 
