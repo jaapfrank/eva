@@ -61,7 +61,7 @@ from pydantic_ai.usage import UsageLimits
 
 from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_reply, guest_turn
 from eva.application.background_execution import background_model_output_limit, background_model_time_limit
-from eva.application.direct_contact import plain_social_contact
+from eva.application.direct_contact import plain_greeting, plain_social_contact
 from eva.application.conversation import (
     ConversationActionCall,
     ConversationActionReceipt, ConversationReadAlreadyFailed,
@@ -2667,7 +2667,7 @@ class PydanticConversationModel:
         while True:
             instructions = (guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)) if guest else self._instructions(
                 identity, memory, selected_recent,
-                available_actions=available_actions,
+                available_actions=available_actions, greeting=social and scene != "shared" and plain_greeting(turn.text),
                 private_dialogue=turn.audience.kind == "private_person", social_contact=social, scene=scene,
                 completed_action=completed_action, self_context=self_context,
             )
@@ -4338,7 +4338,7 @@ class PydanticConversationModel:
         recent_messages: tuple[RecentConversationMessage, ...],
         *,
         private_dialogue: bool = False,
-        social_contact: bool = False, scene: str = "",
+        social_contact: bool = False, scene: str = "", greeting: bool = False,
         available_actions: tuple[str, ...] = (),
         completed_action: ConversationActionReceipt | None = None,
         self_context: tuple[str, ...] = (),
@@ -4459,8 +4459,8 @@ class PydanticConversationModel:
         if social_contact and private_dialogue:
             return social_reply(
                 identity, identity_rules=self._identity_instructions(identity), live_style=_live_eva_profile_instructions(memory, scene or "contact"),
-                style_mirror=style_mirror_section, recent=recent, remembered=remembered,
-                person_context=person_context, self_context=self_context)
+                style_mirror=style_mirror_section, recent=recent, remembered=remembered, preference_hint=memory.preference_hint,
+                person_context=person_context, self_context=self_context, greeting=greeting)
         memories = render_memory(remembered, memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION, private_dialogue)
         durable_self = (
             "\n".join(f"- {item}" for item in self_context)
