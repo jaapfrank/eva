@@ -77,3 +77,9 @@ systemctl enable --now eva2-cache-check.timer
 ```
 
 Controleer de volgende cyclus via het journaal en vergelijk de rustmeting na langdurig gebruik. Bij achteruitgang stopt `systemctl disable --now eva2-cache-check.timer` alle volgende controles. Een reeds gestarte controle mag uitlopen. De database en de overige services hoeven hiervoor niet te herstarten.
+
+### Hulpproces van de schermdienst
+
+De rustmeting telt ook de processen in de drie lokale systemd-groepen. Een hulpproces zonder Eva in de opdrachtregel ontbrak eerder, op deze installatie circa 130 MiB. Een proces dat al via zijn opdrachtregel meetelt, wordt één keer geteld.
+
+De automatische cachecontrole verwacht één hoofdproces per dienst. Alleen de schermdienst mag daarnaast één rechtstreeks kind met procesnaam `codex` hebben. De controle telt het mee en slaat vrijgave over als een van zijn threads actief is. Een afwijkende procesboom of een wisseling tijdens de meting verhindert vrijgave. De twee drukmetingen en alle bestaande databasecontroles blijven gelden. Slapende threads zijn een momentopname.

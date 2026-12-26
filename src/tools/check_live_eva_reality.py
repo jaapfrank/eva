@@ -181,9 +181,22 @@ def check_rust_edge_active() -> dict[str, Any]:
     }
 
 
+def _local_service_pids() -> set[str]:
+    """Include child helpers whose command line does not mention Eva."""
+    result = set()
+    for unit in ("eva2-local-core", "eva2-local-worker", "eva2-appliance-wizard"):
+        try:
+            path = Path("/sys/fs/cgroup/system.slice") / (unit + ".service") / "cgroup.procs"
+            result.update(pid for pid in path.read_text().split() if pid.isdecimal())
+        except OSError:
+            continue  # Non-systemd installations still use command-line matching.
+    return result
+
+
 def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
     issues: list[str] = []
     _, ps_out, _ = _run(["ps", "-eo", "pid,%cpu,rss,args"])
+    service_pids = _local_service_pids()
     eva_rss_kb = 0
     wake_cpu = 0.0
     wake_rss_mb = 0.0
@@ -193,7 +206,7 @@ def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
         if len(parts) < 4:
             continue
         _pid, cpu_s, rss_s, cmd = parts
-        if not any(tok in cmd for tok in ("eva.", "eva2", "eva-edge-rs", "hindsight-api", "local-owner.mjs", "faster_whisper", "vosk")):
+        if _pid not in service_pids and not any(tok in cmd for tok in ("eva.", "eva2", "eva-edge-rs", "hindsight-api", "local-owner.mjs", "faster_whisper", "vosk")):
             continue
         if "check_live_eva_reality" in cmd or cmd.startswith("postgres:"):
             continue

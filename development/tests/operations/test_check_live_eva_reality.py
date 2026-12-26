@@ -313,3 +313,16 @@ def test_wake_interval_does_not_pass_for_restarted_or_missing_decoder() -> None:
         wake.measure_interval({"decoder": (), "caller": (5,)}, seconds=1)
     with pytest.raises(ValueError, match="distinct"):
         wake.measure_interval({"decoder": (5,), "caller": (5,)}, seconds=1)
+
+
+def test_child_counts_once_even_without_eva_in_its_command(tmp_path, monkeypatch):
+    group = tmp_path / "eva2-appliance-wizard.service"
+    group.mkdir()
+    (group / "cgroup.procs").write_text("10\n11\n")
+    monkeypatch.setattr(mod, "Path", lambda _: tmp_path)
+    processes = "PID %CPU RSS COMMAND\n10 0.1 204800 python -m eva.wizard\n11 0.0 133120 codex app-server\n12 0.0 900000 codex app-server"
+    with mock.patch.object(mod, "_run", side_effect=[(0, processes, ""), (0, "", "")]):
+        data = mod.check_resources_idle_budget(max_total_rss_mb=300)
+    assert data["metrics"]["total_rss_mb"] == 330
+    assert data["metrics"]["process_count"] == 2
+    assert data["ok"] is False

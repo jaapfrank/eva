@@ -153,3 +153,64 @@ def test_pressure_must_persist_until_recheck(scope, local_units, monkeypatch):
     monkeypatch.setattr(cache, "pressure", lambda _: next(checks))
     cache.run(True, if_needed=True)
     assert not (scope / "memory.reclaim").exists()
+
+
+def _wizard_helper(scope, proc, parent="3"):
+    group = scope / "eva2-appliance-wizard.service"
+    (group / "cgroup.procs").write_text("7\n3\n")
+    (proc / "3/status").write_text("PPid:\t1\nVmRSS: 307200 kB\n")
+    child = proc / "7"
+    child.mkdir()
+    (child / "comm").write_text("codex\n")
+    (child / "status").write_text(f"State:\tS (sleeping)\nPPid:\t{parent}\nVmRSS: 133120 kB\n")
+    (child / "cgroup").write_text("0::/system.slice/" + group.name + "\n")
+    for tid in ("7", "8"):
+        task = child / "task" / tid
+        task.mkdir(parents=True)
+        (task / "status").write_text("State:\tS (sleeping)\n")
+    return group
+
+
+def test_running_helper_is_counted_once_and_busy_guard_remains(scope, local_units, monkeypatch):
+    group = _wizard_helper(scope, local_units)
+    assert cache._rss(group) == 430 << 20
+    (scope / "memory.current").write_text(str(540 << 20))
+    assert cache.pressure(scope)
+    original = cache.docker
+    monkeypatch.setattr(cache, "docker", lambda *args: "f" if args[0] == "exec" else original(*args))
+    cache.run(True, if_needed=True)
+    assert not (scope / "memory.reclaim").exists()
+
+
+@pytest.mark.parametrize("parent", ["1", "99", "7"])
+def test_foreign_or_unattached_process_never_reclaims(scope, local_units, parent):
+    _wizard_helper(scope, local_units, parent)
+    with pytest.raises(RuntimeError, match="process tree"):
+        cache.run(True, if_needed=True)
+    assert not (scope / "memory.reclaim").exists()
+
+
+def test_helper_membership_is_rechecked(scope, local_units, monkeypatch):
+    group = _wizard_helper(scope, local_units)
+    original = cache.Path.read_text
+
+    def read(path, *args, **kwargs):
+        if path == local_units / "7/status":
+            (group / "cgroup.procs").write_text("3\n")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(cache.Path, "read_text", read)
+    with pytest.raises(RuntimeError, match="processes changed"):
+        cache.run(True, if_needed=True)
+    assert not (scope / "memory.reclaim").exists()
+
+
+def test_unrecognized_or_running_helper_never_reclaims(scope, local_units):
+    _wizard_helper(scope, local_units)
+    (local_units / "7/comm").write_text("other")
+    with pytest.raises(RuntimeError, match="wizard helper"):
+        cache.run(True, if_needed=True)
+    (local_units / "7/comm").write_text("codex")
+    (local_units / "7/task/8/status").write_text("State:\tR (running)\nPPid:\t3\nVmRSS: 133120 kB\n")
+    cache.run(True, if_needed=True)
+    assert not (scope / "memory.reclaim").exists()
