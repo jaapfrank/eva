@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #340 het bestaande abonnementsmodel vroeg in beide richtingen welke map werd bedoeld. Geen titel of actie. Controleer vervolgens gericht terugzoeken in Hindsight en meet of gewone begroetingen die zoekslag overslaan.
+Volgende stap: 26 december · #340 Hindsight vond in de geïsoleerde proef alle zes fictieve onderwerpen terug. Vijf begroetingen zonder semantische zoekslag. Controleer hierna #209 actuele bronnen en toegestane uitwijkroute na een leesfout.
 
 ## Voortgang
 
