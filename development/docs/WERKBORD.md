@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #73 · Overzicht per fase gebruikt alleen aanvragen met bekende cachelezing en bijbehorende invoer. Begrenst het geheugen en meldt ontbrekende gegevens.
+Volgende stap: 26 december · #367 · Een uitgeput werkbudget start geen herstelopdracht. Acht foutgevallen hersteld met behoud van verbruik en melding. 200 controles groen in bron en installatie.
 
 ## Voortgang
 

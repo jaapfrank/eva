@@ -552,7 +552,10 @@ def test_exhausted_attempt_is_budget_failure_with_preserved_usage(monkeypatch, l
             raise AssertionError("exhausted checkpoint must not continue")
 
     monkeypatch.setattr(module, "LivingConversation", ControlledConversation)
+    repairs = []
+    runner.failure_observer = lambda *args: repairs.append(type(args[-1]).__name__)
     outcome = asyncio.run(runner.run(spec, call_id="call:budget"))
+    assert repairs == []
     assert outcome.status == "budget_exceeded"
     assert outcome.result is None and outcome.retryable is False
     assert outcome.usage.completed_model_responses == actual.model_attempts
@@ -725,7 +728,10 @@ def test_budget_failure_keeps_only_a_returned_final_reply(overrun_on_final):
                     input_tokens=spec.grant.maximum_input_tokens + 1, output_tokens=10))
             return result
     runner.model = OverrunModel()
+    repairs = []
+    runner.failure_observer = lambda *args: repairs.append(type(args[-1]).__name__)
     outcome = asyncio.run(runner.run(spec, call_id="call:budget-report"))
+    assert repairs == []
     assert outcome.status == "budget_exceeded" and outcome.result is None
     assert outcome.failure_report == ("The comparison was stored and read back."
                                       if overrun_on_final else None)
@@ -741,7 +747,10 @@ def test_local_input_budget_refusal_is_bounded_failure_without_new_model_or_tool
         def generate(self, *args, **kwargs):
             raise _InputBudgetError("conversation request exceeds the runtime input budget")
     runner.model = RefusedModel()
+    repairs = []
+    runner.failure_observer = lambda *args: repairs.append(type(args[-1]).__name__)
     outcome = asyncio.run(runner.run(spec, call_id="call:input-budget"))
+    assert repairs == []
     assert outcome.status == "budget_exceeded" and outcome.result is None
     assert outcome.failure_report.startswith("input_budget_exceeded:")
     assert outcome.error_fingerprint == hashlib.sha256(
@@ -2651,3 +2660,23 @@ def test_worker_budgets_for_proof_and_progress_before_the_final_turn():
     assert "Reserveer één actie" not in current(30)[1]
     grant = grant.model_copy(update={"maximum_completed_model_responses":28})
     assert current(26)[0]["action_turns_before_reply"] == 1
+
+
+def test_no_repair_task_after_exact_grant_exhaustion_on_unverified_reply():
+    _, spec, _, tools, journal, runner, _ = fixture()
+    repairs = []
+    runner.failure_observer = lambda *args: repairs.append(type(args[-1]).__name__)
+
+    class LastReply(Model):
+        def generate(self, *args, **kwargs):
+            return ConversationModelResult("Ik heb nog geen bevestiging.", "controlled",
+                usage=ConversationModelUsage.measured(input_tokens=spec.grant.maximum_input_tokens,
+                                                      output_tokens=8, tool_calls=0))
+
+    runner.model = LastReply()
+    outcome = asyncio.run(runner.run(spec, call_id="call:last-reply"))
+    assert outcome.status == "budget_exceeded" and outcome.result is None and not outcome.retryable
+    assert outcome.failure_report == "Ik heb nog geen bevestiging."
+    assert outcome.usage.input_tokens == spec.grant.maximum_input_tokens
+    assert len(journal.usages) == 1 and not tools.calls
+    assert repairs == []
