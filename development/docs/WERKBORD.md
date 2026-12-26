@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · Controleer de Telegram-aflevering bij geweigerde modelaanroepen. Geef één eerlijke reactie via de bestaande ontvangercontrole en voorkom directe herhaling. Controleer daarnaast de nachtcyclus, geheugen en open werk. Het gezinsbewijs blijft apart van de technische controle.
+Volgende stap: 26 december · Telegram geeft bij een tijdelijke modelweigering één bericht via de bestaande aflevercontrole. Beide routes zijn op WSL beproefd met een fictieve weigering. De oorspronkelijke onbeantwoorde opdracht blijft zichtbaar. Controleer bij een volgende echte weigering het ontvangstbewijs en de uitkomst van het werk. Nachtcontrole en geheugen zijn actueel. De gezinsproef en zelfstandig hergebruik blijven open.
 
 ## Voortgang
 
