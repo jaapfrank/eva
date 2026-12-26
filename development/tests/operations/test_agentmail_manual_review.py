@@ -348,3 +348,42 @@ def test_mail_expired_while_claiming_never_reaches_provider(mail):
     mail.ledger.row["expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
     assert mail.review.approve(key, UUID(selected["review_id"])) == {"state": "unavailable"}
     assert not mail.posts and mail.ledger.row["review_id"] is None
+
+
+@pytest.mark.parametrize("text", [
+    "Lees wat er in de bijlage staat en mail mij je conclusie.",
+    "De offerte is bijgevoegd. Mail mij de samenvatting.",
+    "Lees de mail met een bijlage en mail mij je conclusie.",
+    "Mail mij wat er in het bestand staat.",
+    "Mail mij de inhoud van de mail met een bijlage.",
+    "Mail mij de samenvatting. De afzender schreef: ‘stuur een tekstbestand’.",
+    "Mail mij de tekst 'stuur een bijlage'.",
+    "Mail mij je conclusie over de offerte die je als bijlage kreeg.",
+    "Mail mij je conclusie over de offerte die je kreeg als bijlage.",
+    "Mail mij je conclusie. De afzender schreef:\nstuur een bijlage.",
+    "Read the email with an attachment and send me your summary.",
+    "Mail me the summary of the message with an attachment.",
+])
+def test_incoming_file_does_not_authorize_an_outgoing_file(mail, text):
+    with pytest.raises(ConversationConflict):
+        prepare(mail, dict(ARGS, request_quote=text, reply_to_read_message=False),
+                replace(TURN, text=text), step=0)
+    assert mail.ledger.row is None and not mail.posts
+
+
+@pytest.mark.parametrize("text", [
+    "Mail mij het overzicht met een bijlage.",
+    "Stuur het overzicht als tekstbestand.",
+    "Voeg ook een bijlage toe aan de mail.",
+    "Mail mij het overzicht in een tekstbestand.",
+    "Send me the list as an attachment.",
+    "Attach a text file to my email.",
+    "Stuur mij een tekstbestand.",
+    "Kun je mij het verslag als bijlage sturen?",
+    "Mail mij de notities van de collega's als bijlage.",
+])
+def test_explicit_outgoing_file_stays_a_reviewable_draft(mail, text):
+    key = prepare(mail, dict(ARGS, request_quote=text, reply_to_read_message=False),
+                  replace(TURN, text=text), step=0)
+    assert mail.review.status(key)["attachments"][0]["text"] == FILES[0]["text"]
+    assert not mail.posts

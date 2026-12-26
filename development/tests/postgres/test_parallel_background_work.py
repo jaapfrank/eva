@@ -12,6 +12,8 @@ import pytest
 from sqlalchemy.engine import Engine
 
 from eva.adapters.subagents.tool_free_child import ToolFreeChildOutcome
+from eva.application.conversation import ConversationTurn
+from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
 from eva.bootstrap.delegated_work_service import DelegatedWorkServiceSettings, serve_delegated_work_service
 from eva.contracts.delegated_work import DelegatedWorkResult, DelegatedWorkSpec, DelegatedWorkUsage
 from tests.postgres.test_delegated_work_store import (
@@ -135,6 +137,25 @@ def test_six_lanes_replace_only_stopped_task_and_never_repeat_work(
                 rows = listed()
                 assert {r.spec.work_id for r in rows if r.state == "call_started"} == first_wave
                 assert sum(r.state == "admitted" for r in rows) == LANES
+                # The owner can ask for current work while every lane is blocked.
+                # No model or external transport participates in this foreground turn.
+                chat = DelegatedWorkConversationCommands(
+                    store, owner_principal_id=principal, principal_binding_id=binding, clock=lambda: NOW,
+                )
+
+                def ask(who, linked):
+                    turn = ConversationTurn.private(
+                        "tenant:" + label, "installation:" + label, str(who), f"dashboard:{linked}",
+                        "dashboard:parallel-status", "Toon mijn onderzoeken", "2026-08-26T12:02:00Z",
+                    )
+                    return chat.handle(turn, principal_binding_id=linked)
+
+                assert await asyncio.to_thread(ask, _id(label, "other"), binding) is None
+                assert await asyncio.to_thread(ask, principal, _id(label, "stale")) is None
+                reply = await asyncio.wait_for(asyncio.to_thread(ask, principal, binding), timeout=5)
+                assert reply is not None
+                assert all(reply.text.count(f"{key}: call_started") == 1 for key in first_wave)
+                assert runner.active == first_wave and not runner.release.is_set()
                 target = next(iter(runner.calls))
                 stopping = await asyncio.to_thread(
                     store.request_stop, target, owner_principal_id=principal, principal_binding_id=binding, now=NOW,
@@ -170,5 +191,7 @@ def test_six_lanes_replace_only_stopped_task_and_never_repeat_work(
         else:
             assert row.state == "succeeded" and row.stop_requested_at is None
             assert row.result is not None and row.result.work_id == key
+            assert row.result.output == f"Result for {specs[key].task}"
+            assert row.result.call_id == runner.calls[key] and row.result.spec_sha256 == specs[key].sha256
             assert row.result.spec_sha256 == specs[key].sha256
             assert row.result.output == f"Result for {specs[key].task}"

@@ -16,14 +16,23 @@ from eva.contracts.canonical_json import canonical_sha256
 
 
 _PREFIX = "EvaAgentMailDraft/v2\n"
-# Require affirmative attachment language in the quoted user request. A
-# reference to an incoming file (e.g. "lees de bijlage") is not sufficient.
-_ATTACHMENT = re.compile(
-    r"\b(?:(?:als|met|in|as|with)\s+(?:(?:een|de|het|a|an|the|losse?|aparte?|tekst|markdown)\s+){0,3}"
-    r"(?:bijlag(?:e|en)|bijvoegsel|(?:tekst)?bestand|attachment[s]?|markdownbestand|file)"
-    r"|(?:voeg|stuur|mail|verstuur|geef|send|include)\s+(?:(?:ook|een|de|het|dit|a|an|the)\s+){0,2}"
-    r"(?:bijlag(?:e|en)|tekstbestand|attachment[s]?|markdownbestand)"
-    r"|attach|bijvoegen|bijgevoegd)\b", re.I)
+# Only an outbound instruction can add a file. An incoming message can
+# itself have an attachment, even in a sentence asking for a mailed summary.
+_SEND = re.compile(
+    r"^(?:(?:kun|kan|wil|zou|could|can|would)\s+(?:je|jij|u|you)\s+)?"
+    r"(?:(?:eva|graag|please|ook|dan|mij|me)\s+){0,3}"
+    r"(?:stuur|verstuur|e-?mail|mail|send|beantwoord|antwoord|reply|respond|geef)\b", re.I)
+_FILE = re.compile(
+    r"\b(?:als|met|as|with)\s+(?:(?:een|de|het|a|an|the|losse?|aparte?|tekst|markdown)\s+){0,3}"
+    r"(?:bijlag(?:e|en)|bijvoegsel|(?:tekst)?bestand|attachment[s]?|markdownbestand|file)\b"
+    r"|\bin\s+(?:een|a)\s+(?:tekstbestand|markdownbestand|text file)\b", re.I)
+_DIRECT_FILE = re.compile(
+    r"^(?:(?:graag|please)\s+)?(?:voeg|include|stuur|mail|verstuur|geef|send)\s+(?:(?:mij|me|ook|een|de|het|dit|a|an|the)\s+){0,3}"
+    r"(?:bijlag(?:e|en)|tekstbestand|attachment[s]?|markdownbestand)\b"
+    r"|^(?:please\s+)?attach\b", re.I)
+_SOURCE = re.compile(r"\b(?:e-?mail|mail|bericht|message|inbox|ontvang\w*|kreeg|gekregen|received|got|afzender|sender)\b", re.I)
+_FILE_REQUEST = re.compile(
+    r"^(?:kun|kan|wil|zou)\s+(?:je|jij|u)\b.*\b(?:meesturen|sturen|mailen|bijvoegen|toevoegen)\b", re.I)
 _NEGATIVE = re.compile(r"\b(?:niet|geen|nooit|zonder|not|no|never|without|don't|don’t)\b", re.I)
 _REPLY = re.compile(r"\b(?:beantwoord(?:en)?|antwoord(?:en)?|reageer|reageren|terugmailen|mail terug|reply|respond)\b", re.I)
 
@@ -88,14 +97,31 @@ def recheck_source(config, reference):
         return False
 
 
+def _requests_file(text: str) -> bool:
+    for part in re.split(r"[.!?;,\n]|\b(?:en|and)\b", text, flags=re.I):
+        clause = part.strip()
+        if _DIRECT_FILE.match(clause):
+            return True
+        send = _SEND.match(clause)
+        if send:
+            file = _FILE.search(clause, send.end())
+            if file and not _SOURCE.search(clause, send.end()):
+                return True
+        elif _FILE_REQUEST.match(clause) and _FILE.search(clause) and not _SOURCE.search(clause):
+            return True
+    return False
+
+
 def requested_options(quote, text, reply, files):
     if not isinstance(reply, bool) or not isinstance(files, list) or len(files) > 5:
         raise ValueError("Invalid draft options")
     if reply or files:
         request = re.split(r'\b(?:zeg|schrijf|meld|vertel)\s+(?:dat|het volgende)\b|[“"]', text,
                            maxsplit=1, flags=re.I)[0]
+        if files:
+            request = re.split(r"(?<!\w)['‘«]|:", request, maxsplit=1)[0]
         if (_NEGATIVE.search(request) or (reply and not (_REPLY.search(quote) and _REPLY.search(request)))
-                or (files and not (_ATTACHMENT.search(quote) and _ATTACHMENT.search(request)))):
+                or (files and not (_requests_file(quote) and _requests_file(request)))):
             raise ValueError("Explicit reply or attachment request required")
     return tuple(_attachment(item) for item in files)
 
