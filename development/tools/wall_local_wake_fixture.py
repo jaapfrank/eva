@@ -53,6 +53,20 @@ def _opening_fit(expected: bytes, received: bytes) -> float:
     return fit
 
 
+_PEER_METER = b"""
+class PeerMeter extends AudioWorkletProcessor {
+    process(inputs, outputs) {
+        const channel = inputs[0][0] ?? outputs[0][0];
+        const pcm = Int16Array.from(channel,
+            x => Math.max(-32768, Math.min(32767, x * 32768)));
+        this.port.postMessage({frame:currentFrame, pcm}, [pcm.buffer]);
+        return true;
+    }
+}
+registerProcessor('fixture-peer-meter', PeerMeter);
+"""
+
+
 _DISPLAY = r"""
 window.EvaDisplayNative = { getAppVersion: () => '2.3.1' };
 fake.sessionId = 'rt_cdx_' + 'a'.repeat(32);
@@ -97,15 +111,35 @@ fake.capture = (peer, ctx, out, reply) => {
     };
     peer.ontrack = async ({track}) => {
         const input = new AudioContext({sampleRate:16000});
+        // Attach the meter before the first render quantum.
+        await input.suspend();
         const mic = input.createMediaStreamSource(new MediaStream([track]));
-        const meter = input.createScriptProcessor(512, 1, 1);
+        // A main-thread ScriptProcessor can drop 32 ms blocks while Chromium is
+        // rendering. Record on the audio thread, with an independent sample clock.
+        await input.audioWorklet.addModule('/fixture-peer-meter.js');
+        const meter = new AudioWorkletNode(input, 'fixture-peer-meter');
         const chunks = [];
-        meter.onaudioprocess = ({inputBuffer}) => {
-            const pcm = Int16Array.from(inputBuffer.getChannelData(0), x => Math.max(-32768, Math.min(32767, x * 32768)));
+        let nextFrame;
+        fake.captureGap = null;
+        meter.port.onmessage = ({data:{frame, pcm}}) => {
+            if (nextFrame !== undefined && frame !== nextFrame) {
+                fake.captureGap ??= {expected:nextFrame, actual:frame};
+            }
+            nextFrame = frame + pcm.length;
             if (fake.firstUplinkMs === undefined && pcm.some(x=>Math.abs(x)>600)) {
                 fake.firstUplinkMs = Math.round(performance.now()-fake.startMs);
             }
             chunks.push(String.fromCharCode(...new Uint8Array(pcm.buffer)));
+        };
+        fake.peerStats = async () => {
+            for (const stat of (await peer.getStats()).values()) {
+                if (stat.type === 'inbound-rtp' && stat.kind === 'audio') {
+                    const {packetsLost, concealedSamples, insertedSamplesForDeceleration,
+                           removedSamplesForAcceleration} = stat;
+                    return {packetsLost, concealedSamples, insertedSamplesForDeceleration,
+                            removedSamplesForAcceleration};
+                }
+            }
         };
         fake.drain = () => btoa(chunks.splice(0).join(''));
         mic.connect(meter);
@@ -166,6 +200,13 @@ def _worklet_origin(wizard):
 
     class Worklet(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/fixture-peer-meter.js":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.send_header("Content-Length", str(len(_PEER_METER)))
+                self.end_headers()
+                self.wfile.write(_PEER_METER)
+                return
             if self.path != path:
                 self.send_error(404)
                 return
@@ -213,6 +254,8 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                 errors.append("Unexpected external request")
                 return route.abort()
             path = request.url[len(origin) :].split("?", 1)[0]
+            if path == "/fixture-peer-meter.js":
+                return route.fulfill(content_type="application/javascript", body=_PEER_METER)
             if path == snapshot_path:
                 return route.fulfill(json={"config": {"wake_word_enabled": not cold},
                                            "language": "nl-NL", "realtime_voice": voice})
@@ -447,6 +490,9 @@ def _verify_rtp_turn(page, pcm, choice, delay, calls, handoffs, errors, *, tap=F
     sender_fit = _opening_fit(pcm, sent)
     assert sender_fit >= 0.9, ("Opening lost before RTP", sender_fit)
     print("Sender fit", round(sender_fit, 3), "peer delay", delay, flush=True)
+    print("Decoded audio", page.evaluate("fake.peerStats()"), flush=True)
+    gap = page.evaluate("fake.captureGap")
+    assert gap is None, ("Missing audio worklet blocks", gap)
     fit = _opening_fit(pcm, opening)
     assert fit >= 0.9, ("Opening lost or duplicated over RTP", fit)
     assert calls == ([] if tap else ["handoff"]) and not errors, (calls, errors)

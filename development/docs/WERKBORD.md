@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #372 en #106 · De actieve gateway en de lokale zoekfunctie geven dezelfde kenmerken. De kern en werker zijn gecontroleerd met dezelfde catalogus. 444 tests en de controle op een verouderde lijst slagen. De externe beoordeling na #415 blijft open.
+Volgende stap: 26 december · #353 · Drie reeksen van vijf openingen geslaagd. De ontvangstmeting bewaakt ontbrekende meetblokken en beide oorspronkelijke grenzen. Ook de directe tik slaagt bij vertraagde browserbesturing. Fysieke hoorbaarheid blijft open.
 
 ## Voortgang
 

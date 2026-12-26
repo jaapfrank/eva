@@ -430,9 +430,14 @@ if __name__ == '__main__':
             assert len(result[6])==2 and 72500<result[6][0]<83500 and result[6][1]>23000,result
             print('UniFi text fallback wake and tap',result,flush=True)
             # A Realtime tap must send only the original audio, even while the question is ongoing.
-            page.evaluate("fake.backend=null;fake.audioTap=true;fake.delay=250;fake.swaps=0;fake.voicedTicks=0")
+            # Start the tone on the actual click. A second Playwright round trip can
+            # arrive after the peer is ready, when there is no opening left to replay.
+            page.evaluate("""() => {
+                fake.backend=null; fake.audioTap=true; fake.delay=250; fake.swaps=0; fake.voicedTicks=0;
+                document.getElementById('eva-orb-btn').addEventListener(
+                    'click', () => fake.burst(2.38), {once:true});
+            }""")
             page.locator('#eva-orb-btn').click()
-            page.evaluate("fake.burst(2.38)")
             page.wait_for_function("fake.ended && fake.swaps===2 && fake.lastTrack.enabled",timeout=9000)
             page.wait_for_timeout(250)
             result=page.evaluate("[fake.mics,fake.offers,fake.processors,fake.other,fake.prompts.length,fake.voicedTicks,fake.handoffs,fake.blocks.length]")
