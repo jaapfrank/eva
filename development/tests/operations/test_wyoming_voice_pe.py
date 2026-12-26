@@ -784,7 +784,7 @@ def test_sleep_time_consolidation_and_fase5b_acceptance_tracker(tmp_path: Any, m
     ledger = HouseholdObservationLedger(
         state_file=path, release_id="rel-0123456789abcdef-0123456789abcdef", now=night1 - timedelta(days=2),
     )
-    ledger.record_turn(principal_id="owner", channel="cockpit", now=night1 - timedelta(hours=12))
+    ledger.record_turn(principal_id="owner", channel="cockpit", used_model=False, elapsed_ms=2, now=night1 - timedelta(hours=12))
     res1 = cons.maybe_run_nightly(now=night1)
     assert res1["ran"] is True
     assert res1["summary"]["llm_tokens_spent"] == 0
@@ -799,7 +799,7 @@ def test_sleep_time_consolidation_and_fase5b_acceptance_tracker(tmp_path: Any, m
 
     # Simulate 6 additional consecutive healthy nights -> reaches 7/7 Fase 5B target!
     for day_offset in range(1, 7):
-        ledger.record_turn(principal_id="owner", channel="cockpit", now=night1 + timedelta(days=day_offset, hours=-12))
+        ledger.record_turn(principal_id="owner", channel="cockpit", used_model=False, elapsed_ms=2, now=night1 + timedelta(days=day_offset, hours=-12))
         r_day = cons.maybe_run_nightly(now=night1 + timedelta(days=day_offset))
         assert r_day["ran"] is True
     final_status = cons.status(now=night1 + timedelta(days=6))

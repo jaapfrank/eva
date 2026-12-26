@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #340 · Speakerherkenning slaat een onbruikbaar stemmodel over. 65 controles inclusief verwijderen tijdens herkenning. Verifieer samen met #473 op beide installaties.
+Volgende stap: 26 december · #16 · Dashboard en kamer leggen dagelijkse antwoordtijd en gemeten verbruik vast. 117 controles op beide versies. Controleer Telegram voor gezamenlijke installatie.
 
 ## Voortgang
 

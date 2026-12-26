@@ -28,7 +28,7 @@ def nightly(service, ledger, offset, *, used=True, failed=False):
     night = NIGHT + timedelta(days=offset)
     at = night - timedelta(hours=12)
     if used:
-        ledger.record_turn(principal_id="owner", channel="cockpit", now=at)
+        ledger.record_turn(principal_id="owner", channel="cockpit", used_model=False, elapsed_ms=2, now=at)
     else:
         ledger.record_zero_token_idle_tick(now=at)
     if failed:
@@ -42,7 +42,7 @@ def test_streak_breaks_at_unproven_day(tracker, reason):
     for offset in range(7):
         if offset == 3:
             if reason == "missing_night":
-                ledger.record_turn(principal_id="owner", channel="cockpit", now=NIGHT + timedelta(days=2, hours=12))
+                ledger.record_turn(principal_id="owner", channel="cockpit", used_model=False, elapsed_ms=2, now=NIGHT + timedelta(days=2, hours=12))
                 continue
             if reason == "changed_release":
                 ledger = HouseholdObservationLedger(state_file=path, release_id=NEXT, now=NIGHT + timedelta(days=2))

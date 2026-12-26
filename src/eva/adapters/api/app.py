@@ -24,6 +24,7 @@ _PRE_LLM_VAULT_CMD_RE = re.compile(r"^/(?:kluis|wachtwoord)(?:@\w+)?(?:\s+(.*))?
 from eva.adapters.api.cockpit import cockpit_progress
 from eva.adapters.api.dashboard_assets import DASHBOARD_ASSETS, DASHBOARD_ENTRY
 from eva.adapters.api.dashboard_conversation import (
+    observe_reply, room_observer,
     DASHBOARD_CONVERSATION_HTML,
     conversation_stream_response,
     dashboard_stream_response,
@@ -791,7 +792,8 @@ def create_app(
                         latency_ms=(time.perf_counter() - t0_cockpit) * 1000.0
                     )
                     obs_ledger.record_turn(
-                        principal_id="owner-jaap", channel="cockpit", used_model=False
+                        principal_id="owner-jaap", channel="cockpit", used_model=False,
+                        elapsed_ms=(time.perf_counter() - t0_cockpit) * 1000
                     )
                 except Exception:
                     pass
@@ -862,13 +864,7 @@ def create_app(
             raise HTTPException(
                 status_code=503, detail="owner conversation unavailable"
             ) from error
-        if obs_ledger is not None:
-            try:
-                obs_ledger.record_turn(
-                    principal_id="owner-jaap", channel="cockpit", used_model=True
-                )
-            except Exception:
-                pass
+        observe_reply(runtime, reply, t0_cockpit)
         background_tasks.add_task(runtime.after_response, turn, reply)
         return JSONResponse(
             grounded_reply_wire(reply, buffered_dashboard=True),
@@ -910,9 +906,10 @@ def create_app(
             raise HTTPException(status_code=422, detail="room conversation is invalid") from error
         except RuntimeError as error:
             raise HTTPException(status_code=503, detail="room conversation unavailable") from error
-        obs_ledger = getattr(runtime, "_household_observation", None)
+        observer = room_observer(turn, payload.get("member_id"), _runtime_household_settings)
+        t0_room = time.perf_counter()
         if "application/x-ndjson" in request.headers.get("accept", ""):
-            return conversation_stream_response(runtime, turn, (), observe_room=True)
+            return conversation_stream_response(runtime, turn, (), observe_room=observer)
         try:
             reply = runtime.respond(turn)
             if not isinstance(reply, GroundedReply):
@@ -923,13 +920,7 @@ def create_app(
             raise HTTPException(status_code=422, detail="room conversation is invalid") from error
         except RuntimeError as error:
             raise HTTPException(status_code=503, detail="room conversation unavailable") from error
-        if obs_ledger is not None:
-            try:
-                obs_ledger.record_turn(
-                    principal_id=turn.principal_id, channel="room", used_model=True
-                )
-            except Exception:
-                pass
+        observe_reply(runtime, reply, t0_room, room=observer)
         background_tasks.add_task(runtime.after_response, turn, reply)
         return JSONResponse(
             grounded_reply_wire(reply, buffered_dashboard=True),
