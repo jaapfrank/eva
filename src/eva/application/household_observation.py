@@ -101,19 +101,31 @@ def _empty_day_bucket(day_key: str) -> dict[str, Any]:
     }
 
 
-def household_day_used(day: str, bucket: Any) -> bool:
-    """One dated, internally consistent household turn. Idle work alone is not use."""
-    if not isinstance(bucket, dict) or bucket.get("date") != day:
-        return False
+def _day_turns(day: str, bucket: Any) -> int | None:
+    """A consistent empty bucket is different from missing activity evidence."""
+    if not isinstance(bucket, dict) or bucket.get("date") != day or "incomplete_activity" in bucket:
+        return None
     channels = bucket.get("channel_turns")
     if not isinstance(channels, dict) or set(channels) not in (_VALID_CHANNELS, _VALID_CHANNELS - {"room"}):
-        return False
+        return None
     members: list[Any] = [bucket.get(key) for key in ("turns_jaap", "turns_lola", "turns_shared_household")]
     if any(type(n) is not int or n < 0 for n in [
         *members, *channels.values(), bucket.get("runtime_errors_detected"),
     ]):
-        return False
-    return sum(channels.values()) == sum(members) > 0
+        return None
+    turns = sum(members)
+    if turns != sum(channels.values()):
+        return None
+    if not turns and (any(k in bucket for k in ("release_id", "timed_replies", "reply_total_us",
+            "measured_replies", "partial_replies", "unknown_replies", "input_tokens", "output_tokens"))
+            or bucket.get("measured_model_calls") or bucket.get("unpriced_model_calls") or bucket.get("known_cost_eur")):
+        return None
+    return turns
+
+
+def household_day_used(day: str, bucket: Any) -> bool:
+    """One dated, internally consistent household turn. Idle work alone is not use."""
+    return bool(_day_turns(day, bucket))
 
 
 def observation_file(runtime_root: Path | None = None) -> Path:
@@ -296,9 +308,13 @@ class HouseholdObservationLedger:
         day_key = current.strftime("%Y-%m-%d")
         buckets = state.setdefault("daily_buckets", {})
         bucket = buckets.get(day_key)
+        damaged = day_key in buckets and _day_turns(day_key, bucket) is None
         if not isinstance(bucket, dict):
             bucket = _empty_day_bucket(day_key)
             buckets[day_key] = bucket
+        if damaged:
+            # New events must not turn a damaged day into an empty or valid one.
+            bucket["incomplete_activity"] = True
         return bucket
 
     @staticmethod
@@ -319,7 +335,6 @@ class HouseholdObservationLedger:
         now: datetime | None = None,
     ) -> None:
         current = _utc_now(now)
-        safe_channel = channel if channel in _VALID_CHANNELS else "cockpit"
         member = _classify_household_member(principal_id)
         with self._locked_state(write=True, now=current) as state:
             bucket = self._bucket_for(state, current)
@@ -331,7 +346,10 @@ class HouseholdObservationLedger:
             key = f"turns_{member}"
             bucket[key] = int(bucket.get(key, 0)) + 1
             ch_map = bucket.setdefault("channel_turns", {ch: 0 for ch in sorted(_VALID_CHANNELS)})
-            ch_map[safe_channel] = int(ch_map.get(safe_channel, 0)) + 1
+            # Keep the household turn even when its channel is unknown. The
+            # unmatched count invalidates the day without storing a raw label.
+            if channel in _VALID_CHANNELS:
+                ch_map[channel] = int(ch_map.get(channel, 0)) + 1
             record_usage(bucket, self._release_id, elapsed_ms, model_usage, used_model, known_cost_eur)
 
     def record_zero_token_idle_tick(self, *, count: int = 1, now: datetime | None = None) -> None:
@@ -444,9 +462,11 @@ class HouseholdObservationLedger:
         channel_totals = {ch: 0 for ch in sorted(_VALID_CHANNELS)}
         latency_samples: list[float] = []
         for b in window_buckets:
-            for ch, cnt in (b.get("channel_turns") or {}).items():
-                if ch in channel_totals:
-                    channel_totals[ch] += int(cnt)
+            channels = b.get("channel_turns")
+            if isinstance(channels, dict):
+                for ch, cnt in channels.items():
+                    if ch in channel_totals and type(cnt) is int and cnt >= 0:
+                        channel_totals[ch] += cnt
             for sample in b.get("reflex_latency_samples_ms") or []:
                 if isinstance(sample, (int, float)):
                     latency_samples.append(float(sample))
@@ -481,13 +501,14 @@ class HouseholdObservationLedger:
             estimated_cost_eur = round(known_cost, 4)
             cost_status = "measured_exact"
 
-        active = self._active_dates(buckets, started_dt, current)
-        active_days = len(active)
         today = current.date()
-        rows = daily_rows(buckets, start_day, today.isoformat(), active, self._release_id)
+        turns = {day: _day_turns(day, b) for day, b in buckets.items() if start_day <= day <= today.isoformat()}
+        active = {day for day, n in turns.items() if n}
+        active_days = len(active)
+        rows = daily_rows(buckets, start_day, today.isoformat(), turns, self._release_id)
         measured = {row["date"] for row in rows if row["complete"]}
         # An unfinished day with no conversation can be skipped, an incomplete turn cannot.
-        cursor = today if today.isoformat() in active else today - timedelta(days=1)
+        cursor = today - timedelta(days=1) if turns.get(today.isoformat(), 0) == 0 else today
         streak = measured_streak = 0
         while cursor.isoformat() in active:
             if streak == measured_streak and cursor.isoformat() in measured:

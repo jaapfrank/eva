@@ -87,3 +87,68 @@ def test_room_activity_needs_one_exact_active_binding(tmp_path):
         assert room_member(p, "household-member:test", "household:member:test") is None
         assert room_member(p, uid, "household:guest:1") is None
         assert room_member(p, "guest-room-visitor", "household:guest:1") is None
+
+
+@pytest.mark.parametrize("reason", [
+    "missing_channel", "wrong_day", "unknown_channel", "lost_activity", "bad_channel",
+    "no_activity_yet", "idle_only", "rejected_only",
+])
+def test_incomplete_today_is_not_an_empty_day_after_a_full_week(tmp_path, reason):
+    path = tmp_path / "ledger.json"
+    ledger = HouseholdObservationLedger(state_file=path, release_id="sample", now=START)
+    today = START + timedelta(days=7)
+    for i in range(7):
+        ledger.record_turn(principal_id="owner", channel="telegram", used_model=False,
+                           elapsed_ms=2, now=START + timedelta(days=i))
+    if reason == "idle_only":
+        ledger.record_zero_token_idle_tick(now=today)
+    elif reason == "rejected_only":
+        ledger.record_turn(principal_id="guest-room-visitor", channel="room", now=today)
+    elif reason != "no_activity_yet":
+        ledger.record_turn(principal_id="owner", channel="CANARY" if reason == "unknown_channel" else "room",
+                           model_usage=USAGE, elapsed_ms=5, now=today)
+        with ledger._locked_state(write=True, now=today) as state:
+            bucket = state["daily_buckets"][today.date().isoformat()]
+            if reason == "missing_channel":
+                del bucket["channel_turns"]
+            elif reason == "wrong_day":
+                bucket["date"] = START.date().isoformat()
+            elif reason == "lost_activity":
+                for key in ("turns_jaap", "turns_lola", "turns_shared_household"):
+                    bucket[key] = 0
+                bucket["channel_turns"]["room"] = 0
+            elif reason == "bad_channel":
+                bucket["channel_turns"]["room"] = "1"
+    reopened = HouseholdObservationLedger(state_file=path, release_id="sample", now=today)
+    snap = reopened.snapshot(now=today)
+    permitted = reason in {"no_activity_yet", "idle_only", "rejected_only"}
+    assert snap["release_window"]["seven_day_gate_met"] is permitted
+    assert snap["symbiotic_metrics"]["channel_turns"]["cockpit"] == 0
+    assert "CANARY" not in path.read_text()
+    if not permitted:
+        assert snap["daily_measurements"][-1]["turns"] is None
+        with pytest.raises(ValueError):
+            reopened.record_owner_acceptance(note="Te vroeg", now=today)
+
+
+@pytest.mark.parametrize("damage", ["string", "null", "list"])
+def test_writing_later_cannot_certify_a_damaged_day(tmp_path, damage):
+    path = tmp_path / "ledger.json"
+    ledger = HouseholdObservationLedger(state_file=path, release_id="sample", now=START)
+    today = START + timedelta(days=7)
+    for i in range(8):
+        ledger.record_turn(principal_id="owner", channel="room", used_model=False,
+                           elapsed_ms=2, now=START + timedelta(days=i))
+    with ledger._locked_state(write=True, now=today) as state:
+        key = today.date().isoformat()
+        if damage == "string":
+            state["daily_buckets"][key]["channel_turns"]["room"] = "1"
+        else:
+            state["daily_buckets"][key] = [] if damage == "list" else None
+    ledger.record_zero_token_idle_tick(now=today)
+    if damage == "string":
+        ledger.record_turn(principal_id="owner", channel="room", used_model=False, elapsed_ms=2, now=today)
+    snap = HouseholdObservationLedger(state_file=path, release_id="sample", now=today).snapshot(now=today)
+    assert not snap["release_window"]["seven_day_gate_met"]
+    assert snap["daily_measurements"][-1]["turns"] is None
+    assert snap["symbiotic_metrics"]["zero_token_idle_ticks"] == 1
