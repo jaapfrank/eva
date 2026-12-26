@@ -750,7 +750,7 @@ class DelegatedWorkOwnerService:
 
     def _private_delivery_view(self, work, turn):
         delivery = self._delivery_view(work.spec.work_id)
-        if turn is None or delivery["state"] != "unbound":
+        if turn is None or (self._delivery_status_loader is not None and delivery["state"] != "unbound"):
             return delivery
         from eva.adapters.postgres.private_work_return import private_episode
         if (self.available_for(turn)
@@ -779,6 +779,14 @@ class DelegatedWorkOwnerService:
             from eva.adapters.postgres.background_work_progress import load_work_progress
             corrections = work_corrections(self.store._engine, work.spec)
             progress = load_work_progress(self.store._engine, work.spec)
+        delivery = self._private_delivery_view(work, turn)
+        if turn is not None and include_result and result is not None and delivery["state"] == "private_route_available":
+            from eva.adapters.postgres.private_work_return import PrivateWorkReturnStore
+            try:
+                delivery["website_transfer"] = PrivateWorkReturnStore(self).website_transfer(turn, work)
+            except Exception:
+                delivery["website_transfer"] = "unknown"
+            self.validate_authority(turn)
         return {"work_id": work.spec.work_id, "generation": work.spec.generation,
                 "parent_work_id": work.spec.parent_task_id if work.spec.parent_task_id.startswith("work:") else None,
                 "state": work.state, "title": work.title,
@@ -791,7 +799,7 @@ class DelegatedWorkOwnerService:
                     getattr(work, "failure_report", None) if include_result else None),
                 "failure_report_available": getattr(work, "failure_report", None) is not None,
                 "result_available": result is not None,
-                "delivery": self._private_delivery_view(work, turn), **mail_status(self, work),
+                "delivery": delivery, **mail_status(self, work),
                 **({"result": result, "progress": progress, "corrections": corrections} if include_result else {}),
                 "scope": ("private_digital_worker" if isinstance(work.spec, DelegatedDigitalWorkSpec) else
                           "private_public_research_worker" if isinstance(work.spec, DelegatedResearchSpec)

@@ -4,7 +4,7 @@ import ProjectActivity, { readProjects } from './project-activity';
 
 const endpoint = '/internal/v1/dashboard/work';
 const labels = { admitted: 'Ingepland', call_started: 'Bezig', stopped: 'Gestopt',
-  succeeded: 'Afgesloten · resultaat ontvangen', verified: 'Afgesloten · resultaat gecontroleerd', failed: 'Afgesloten · mislukt',
+  succeeded: 'Afgesloten · resultaat opgeslagen', verified: 'Afgesloten · resultaat gecontroleerd', failed: 'Afgesloten · mislukt',
   needs_help: 'Afgesloten · hulp nodig', ambiguous: 'Afgesloten · uitkomst onzeker', expired: 'Afgesloten · verlopen' };
 const lanes = [
   ['active', 'Open opdrachten', ['admitted', 'call_started']],
@@ -415,7 +415,13 @@ function PrivateWork({ initialWorkId }) {
         <p>Dit betreft alleen deze poging, niet eerdere pogingen of het abonnementstegoed. Ontbrekende metingen zijn geen nulverbruik.</p>
       </details>
       {typeof detail.failure_description === 'string' && <p role="status">{detail.failure_description}</p>}
-      {typeof detail.delivery?.description === 'string' && <p>{detail.delivery.description}</p>}
+      {detail.delivery?.state === 'private_route_available' && detail.result_available && detail.delivery.website_transfer
+        ? <p>{detail.delivery.website_transfer === 'acknowledged'
+          ? 'De gesprekspagina heeft de terugmelding bevestigd. Of je die hebt gelezen is onbekend.'
+          : detail.delivery.website_transfer === 'unconfirmed'
+            ? 'Bij het openen van deze opdracht was er nog geen bevestiging van de gesprekspagina.'
+            : 'De bevestiging van de gesprekspagina kon niet worden gecontroleerd.'}</p>
+        : typeof detail.delivery?.description === 'string' && <p>{detail.delivery.description}</p>}
       {['admitted', 'call_started'].includes(detail.state) && !detail.stop_requested
         && <button disabled={busy} onClick={() => act('stop', detail.work_id)}>Stop deze hulpopdracht</button>}
       {resumable.has(detail.state) && <>
