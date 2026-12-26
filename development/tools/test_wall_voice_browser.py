@@ -156,21 +156,33 @@ if __name__ == '__main__':
             verify_display_wake = runpy.run_path(str(Path(__file__).with_name("wall_local_wake_fixture.py")))["verify_display_wake"]
             wake_pcm = os.environ.get("EVA_FIXTURE_WAKE_PCM") or repo / "native/eva-wake-wall/synthetic-hey-eva.pcm"
             verify_display_wake(b, Path(wake_pcm), clip_bytes, injection)
+            def snapshot(wake):
+                return {"config": {"wake_word_enabled": wake}, "language": "nl-NL",
+                        "realtime_voice": {"model": "gpt-realtime-2.1", "voice": "marin"}}
+
             def local(route):
                 path=route.request.url.split('127.0.0.1:8765',1)[-1]
                 if path=='/wand':
                     route.fulfill(status=200,content_type='text/html',body=payload)
+                elif path.split('?', 1)[0].endswith('/eva-wall-live.js'):
+                    route.fulfill(path=p.parent/'dashboard_static'/'eva-wall-live.js',content_type='application/javascript')
                 elif path.endswith('.js'):
                     route.fulfill(status=200,content_type='application/javascript',body='')
                 else:
-                    route.fulfill(status=200,content_type='application/json',body=json.dumps({'config':{'wake_word_enabled':False},'language':'nl-NL'}))
+                    route.fulfill(status=200,content_type='application/json',body=json.dumps(snapshot(False)))
+            def wait_for_choice(page):
+                page.wait_for_function(
+                    "window.wallFixture && document.getElementById('wall-engine').dataset.engine === 'chatgpt'",
+                    timeout=5000,
+                )
+
             def open_wall():
                 page=b.new_page()
                 encoded = json.dumps(base64.b64encode(clip_bytes).decode('ascii'))
                 page.add_init_script(f'window.fixtureSpeech = {encoded};\n' + injection)
                 page.route('**/*',local)
                 page.goto('http://127.0.0.1:8765/wand')
-                page.wait_for_function('window.wallFixture')
+                wait_for_choice(page)
                 return page
             page=open_wall()
             page.clock.install()
@@ -202,7 +214,7 @@ if __name__ == '__main__':
                 print(json.dumps({'signalingTimeout':stalled,'lateResponseRetry':late},ensure_ascii=False),flush=True)
                 raise SystemExit(0)
             page.goto('http://127.0.0.1:8765/wand')
-            page.wait_for_function('window.wallFixture')
+            wait_for_choice(page)
             basic=page.evaluate("""async () => {
               fake.delay=100;
               const cold=monitorReply(); wallFixture.start({wokenByVoice:true,initialPrompt:'hallo koud'});
@@ -214,7 +226,7 @@ if __name__ == '__main__':
             }""")
             assert basic['prompts']==['hallo koud','hallo warm'] and basic['replies']==2,basic
             page.goto('http://127.0.0.1:8765/wand')
-            page.wait_for_function('window.wallFixture')
+            wait_for_choice(page)
             page.evaluate("() => {fake.suppressClip=true; wallFixture.start({initialPrompt:'stiltecontrole'});}")
             page.wait_for_function("() => fake.prompts.length===1 && !document.getElementById('wall-rt-audio').paused")
             silent=page.evaluate("""async () => {
@@ -223,7 +235,7 @@ if __name__ == '__main__':
             }""")
             assert silent, 'A connected but silent track must not pass the audio check'
             page.goto('http://127.0.0.1:8765/wand')
-            page.wait_for_function('window.wallFixture')
+            wait_for_choice(page)
             race=page.evaluate("""async () => {
               fake.delay=120;
               let release; fake.hold=new Promise(r=>{release=r});
@@ -307,11 +319,12 @@ if __name__ == '__main__':
                       postMessage({ready:true});
                     """)
                 elif name.endswith('snapshot'):
-                    route.fulfill(json={'config':{'wake_word_enabled':True},'language':'nl-NL'})
+                    route.fulfill(json=snapshot(True))
                 else:
                     local(route)
             page.route('**/*',wall_assets)
             page.goto('http://127.0.0.1:8765/wand')
+            wait_for_choice(page)
             page.wait_for_function("() => fake.mics === 1 && document.getElementById('wake-toggle-btn').classList.contains('on')",timeout=6000)
             page.evaluate("() => fake.burst(540, 440)")
             page.wait_for_function("() => fake.prompts.length > 0",timeout=10000)
@@ -401,6 +414,7 @@ if __name__ == '__main__':
             """)
             page.route('**/*',wall_assets)
             page.goto('http://127.0.0.1:8765/wand')
+            wait_for_choice(page)
             page.wait_for_function("() => document.getElementById('wake-toggle-btn').classList.contains('on')")
             page.evaluate("fake.burst(2.2)")
             page.wait_for_function("fake.prompts.length === 1", timeout=6000)
