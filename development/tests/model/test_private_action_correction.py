@@ -106,9 +106,10 @@ def test_guest_or_unverified_identity_never_gets_private_correction_guidance(mon
     assert CHECK not in reference_focus(turn, PAIR, WORK)
 
 
+@pytest.mark.parametrize("device", ["", "[Apparaat voor dit gesprek. Je spreekt via het webdashboard van Eva.] "])
 @pytest.mark.parametrize("unbound", [False, True])
-def test_voice_score_stays_in_journal_and_out_of_current_and_recent_prompts(tmp_path, monkeypatch, unbound):
-    label = "[Stemherkenning: geverifieerde spreker is Alex (83% stemmatch)] "
+def test_voice_score_stays_in_journal_and_out_of_current_and_recent_prompts(tmp_path, monkeypatch, unbound, device):
+    label = device + "[Stemherkenning: geverifieerde spreker is Alex (83% stemmatch)] "
     words = "De accu is 72% vol. Hoeveel ontbreekt er?"
     turn = replace(correction(), text=label + (UNBOUND_TURN if unbound else "") + words)
     recent = (replace(PAIR[0], text=label + PAIR[0].text), PAIR[1])
@@ -118,7 +119,7 @@ def test_voice_score_stays_in_journal_and_out_of_current_and_recent_prompts(tmp_
     model.generate(turn, _identity(), _memory(), recent, available_actions=())
     payload = json.dumps(requests[-1], ensure_ascii=False)
     assert "83% stemmatch" not in payload and words in payload
-    assert "Alex" in payload and PAIR[0].text in payload
+    assert device in payload and "Alex" in payload and PAIR[0].text in payload
     assert ("Noem dan geen oud onderwerp" in payload) == unbound
     assert turn.text.startswith(label) and recent[0].text.startswith(label)
 
