@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #184 tijdelijke modelweigering en ontvangercontrole samen beproefd met en zonder streaming. Bij intrekking geen bericht. In 48 uur geen verbindingsreset, wel vijf nachtelijke fouten. Controleer bij de volgende echte weigering het ontvangstbewijs en de uitkomst. Hervat #67 en blijf het schermgeheugen volgen.
+Volgende stap: 26 december · #67 twee weken gemeten. In de eerste week 22 Telegram-bewijzen. Na de onzekere uitkomst op 19 december geen nieuwe beoordeling. Laat onbekend verbruik open en beveilig de bestaande herstelkeuze voor de eigenaar onder #344.
 
 ## Voortgang
 
