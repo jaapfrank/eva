@@ -98,3 +98,43 @@ def test_real_main_display_pairing_survives_restart_and_can_be_revoked(display, 
         monkeypatch.setattr(reloaded, "_holostage_grants_list", lambda: [])
         reloaded.revoke_device_pairing(reloaded._paired_devices[key].grant_id)
         assert not _service(tmp_path).is_paired_session(token)
+
+
+def test_blocked_school_profile_explains_wait_only_to_an_authorized_display(display):
+    client, service, _, cfg = display
+    profile = Path(cfg["directory"], "profile")
+    lock = profile / "SingletonLock"
+    lock.symlink_to("synthetic-browser-123")
+    client.cookies.set("eva_appliance_session", "wall")
+    assert client.get(API).json() == {"available": False, "reason": "profile_locked"}
+    service.guest = True
+    assert client.get(API).status_code == 403
+    service.guest = False
+    client.cookies.set("eva_appliance_session", "phone")
+    assert client.get(API).status_code == 403
+    client.cookies.set("eva_appliance_session", "wall")
+    lock.unlink()
+    assert client.get(API).json()["available"]
+
+
+@pytest.mark.parametrize("change", ["guest", "student", "display"])
+def test_school_revocation_during_read_rejects_the_pending_response(display, monkeypatch, change):
+    client, service, member, _ = display
+    client.cookies.set("eva_appliance_session", "wall")
+    original = school_day.snapshot
+
+    def revoke(*args):
+        data = original(*args)
+        assert data
+        if change == "guest":
+            service.guest = True
+        elif change == "student":
+            member["status"] = "inactive"
+        else:
+            service._paired_devices.clear()
+        return data
+
+    monkeypatch.setattr(school_day, "snapshot", revoke)
+    response = client.get(API)
+    assert response.status_code == 403
+    assert "Latijn" not in response.text and "7,3" not in response.text

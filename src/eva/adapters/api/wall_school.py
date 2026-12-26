@@ -1,5 +1,6 @@
 """On-demand school view for paired wall displays. Never include a record in kiosk HTML."""
 from datetime import UTC, datetime
+from pathlib import Path
 
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -36,9 +37,9 @@ def _display(service, request, cookie):
     return None
 
 
-def _read(service, cfg):
+def _require_student(service, cfg):
     from eva.application.household_head_settings import HouseholdHeadSettings
-    from eva.bootstrap.school_day import active_student, snapshot, visible_grades
+    from eva.bootstrap.school_day import active_student
     from eva.operations.wall_dashboard import wall_guest
 
     if wall_guest(service, service._load_state()):
@@ -47,9 +48,31 @@ def _read(service, cfg):
     settings = service._model_providers_dir()
     if not active_student(HouseholdHeadSettings(settings).status(now=now)["members"], cfg):
         raise HTTPException(403, headers=_HEADERS)
+    return settings
+
+
+def _read(service, cfg):
+    settings = _require_student(service, cfg)
+    now = datetime.now(UTC)
+    body = _overview(settings, cfg, now)
+    if _require_student(service, cfg) != settings:
+        raise HTTPException(403, headers=_HEADERS)
+    return body
+
+
+def _overview(settings, cfg, now):
+    from eva.bootstrap.school_day import snapshot, visible_grades
+
     member = settings, cfg["principal"], cfg["student"], None, cfg["binding"]
     doc = snapshot(member, now)
     if not doc:
+        # A profile lock can outlive the browser. Do not infer an active login.
+        root = Path(cfg["directory"])
+        profile = root / "profile"
+        if (doc == {} and cfg.get("sync") is True and root.is_absolute() and not root.is_symlink()
+                and not root.stat().st_mode & 0o077 and profile.is_dir() and not profile.is_symlink()
+                and (profile / "SingletonLock").is_symlink()):
+            return {"available": False, "reason": "profile_locked"}
         return {"available": False}
     return {"available": True, "student": doc["student"], "checked_at": doc["checked_at"],
             "sections": doc["sections"], "lessons": doc.get("lessons", []),
@@ -83,6 +106,8 @@ def install_wall_school(app, service, require_session, same_origin, cookie, asse
             body = _read(service, cfg)
         except (OSError, KeyError, TypeError, ValueError, AttributeError):
             body = {"available": False}
+        if authorize(request) != cfg:
+            raise HTTPException(403, headers=_HEADERS)
         return JSONResponse(body, headers=_HEADERS)
 
     def page(request, html):

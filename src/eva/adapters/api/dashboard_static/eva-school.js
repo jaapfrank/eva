@@ -114,7 +114,7 @@
   panel.id = 'eva-school-panel';
   panel.setAttribute('role', 'tabpanel');
   const labels = {lessons: 'Rooster', work: 'Huiswerk & toetsen', grades: 'Cijfers'};
-  let selected = 'lessons', data, controller, idle, recheck;
+  let selected = 'lessons', data, controller, idle, recheck, profileLocked = false;
   for (const [name, label] of Object.entries(labels)) {
     const tab = button(label, '', () => { selected = name; render(); });
     tab.id = 'eva-school-' + name;
@@ -214,7 +214,10 @@
     const rows = data?.[selected];
     if (!data || !data.sections.includes(selected) || !rows?.length) {
       const empty = {lessons:'Geen lessen in dit rooster.', work:'Geen huiswerk of toetsen in dit overzicht.', grades:'Geen cijfers in dit overzicht.'};
-      const message = !data ? (controller ? 'Even ophalen…' : 'Geen actuele schoolgegevens. Probeer het later opnieuw.')
+      const unavailable = profileLocked
+        ? 'Somtoday wacht op de aparte browser. Sluit het inlogvenster als het nog openstaat en vernieuw daarna. Blijft dit staan? Laat de browservergrendeling controleren.'
+        : 'Geen actuele schoolgegevens. Probeer het later opnieuw.';
+      const message = !data ? (controller ? 'Even ophalen…' : unavailable)
         : data.sections.includes(selected) ? empty[selected] : 'Dit onderdeel is niet beschikbaar in Somtoday.';
       const info = node('p', 'school-info', message);
       info.setAttribute('role', 'status');
@@ -231,6 +234,7 @@
     clearTimeout(recheck);
     controller?.abort();
     controller = data = null;
+    profileLocked = false;
     selected = 'lessons';
     title.textContent = 'School';
     stamp.textContent = '';
@@ -245,7 +249,7 @@
     const deadline = setTimeout(() => request.abort(), 3000);
     refresh.disabled = true;
     if (!data) render();
-    let next = null;
+    let next = null, locked = false;
     try {
       const response = await fetch('/internal/v1/appliance/wall-dashboard/school', {
         credentials:'same-origin', cache:'no-store', redirect:'error', referrerPolicy:'no-referrer', signal:request.signal
@@ -254,6 +258,7 @@
       if (response.status === 401 || response.status === 403) return dismiss();
       if (response.ok) {
         const result = await response.json();
+        locked = result.available === false && result.reason === 'profile_locked';
         if (result.available === true && Array.isArray(result.sections)
             && result.student && Number.isFinite(Date.parse(result.checked_at))) next = result;
       }
@@ -264,6 +269,7 @@
     if (!dialog.open || blocked()) return dismiss();
     controller = null;
     refresh.disabled = false;
+    profileLocked = locked;
     if (!next || JSON.stringify(data) !== JSON.stringify(next)) {
       const previous = data?.student === next?.student ? panel.scrollTop : 0;
       data = next;
