@@ -79,3 +79,45 @@ def test_dashboard_reply_wire_keeps_authority_and_transport(room, stream, silent
     assert data == expected
     assert completed.wait(2) and len(runtime.after) == 1
     assert runtime.after[0][0].principal_id == ("guest-room-visitor" if room else "person:owner")
+
+
+@pytest.mark.parametrize("room", [False, True])
+@pytest.mark.parametrize("failed", [False, True])
+def test_household_observation_counts_only_a_final_stream_reply(room, failed):
+    from unittest.mock import Mock
+
+    observation = Mock()
+
+    class Runtime(_ConversationRuntime):
+        _household_observation = observation
+
+        def dashboard_turn(self, message):
+            observation.record_turn.assert_not_called()
+            if failed:
+                raise RuntimeError("unavailable")
+            return super().dashboard_turn(message)
+
+        def build_shared_room_turn(self, message, *, audience_mode, member_id=None):
+            return ConversationTurn.private("tenant:dashboard", "installation:dashboard",
+                "household-shared", "dashboard:room", "room:m1", message, "2026-08-27T12:00:00Z")
+
+        def respond(self, turn, recent=()):
+            observation.record_turn.assert_not_called()
+            if failed:
+                raise RuntimeError("unavailable")
+            return GroundedReply(turn.conversation_id, turn.message_id, "OK", (),
+                "2026-08-27T12:00:01Z", "test-model")
+
+    token = "t" * 32
+    client = TestClient(create_app(cast(MemoryRecallRuntime, Runtime()), dashboard_access_token=token))
+    response = client.post("/internal/v1/dashboard/conversation/" + ("room-respond" if room else "respond"),
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/x-ndjson"},
+        json={"text": "Test.", **({"audience_mode": "guest"} if room else {})})
+    assert response.status_code == 200
+    if failed:
+        assert response.json()["contract"] == "EvaTextStreamError/v1"
+        observation.record_turn.assert_not_called()
+    else:
+        assert response.json()["contract"] == "EvaInternalGroundedReply/v1"
+        observation.record_turn.assert_called_once_with(principal_id="household-shared" if room else "owner-jaap",
+            channel="room" if room else "cockpit", used_model=True)

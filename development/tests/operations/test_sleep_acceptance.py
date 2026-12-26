@@ -149,3 +149,15 @@ def test_counts_scoped_card_evidence_without_legacy_plaintext(tracker):
         {"source_sha256": "a" * 64, "epistemic_status": "model_inference_unconfirmed"}]}))
     assert nightly(service, ledger, 0)["daily_log"][-1]["person_card_facts"] == 1
     assert "facts" not in json.loads(card.read_text())
+
+
+def test_duplicate_earliest_night_breaks_streak_on_read_and_next_write(tracker):
+    service, ledger, _ = tracker
+    for i in range(7):
+        nightly(service, ledger, i)
+    snap = json.loads(service.fase5b_file.read_bytes())
+    snap["daily_log"].insert(0, snap["daily_log"][0])
+    service.fase5b_file.write_text(json.dumps(snap))
+    current = service.status(now=NIGHT + timedelta(days=6))["fase5b_acceptance"]
+    assert current["consecutive_healthy_days"] == 6 and not current["ready_for_owner_signoff"]
+    assert nightly(service, ledger, 6)["consecutive_healthy_days"] == 6

@@ -840,13 +840,6 @@ def create_app(
                 status_code=503, detail="owner conversation unavailable"
             )
         if "application/x-ndjson" in request.headers.get("accept", ""):
-            if obs_ledger is not None:
-                try:
-                    obs_ledger.record_turn(
-                        principal_id="owner-jaap", channel="cockpit", used_model=True
-                    )
-                except Exception:
-                    pass
             return dashboard_stream_response(runtime, payload["text"])
         try:
             turn, reply = respond_as_owner(payload["text"])
@@ -919,14 +912,7 @@ def create_app(
             raise HTTPException(status_code=503, detail="room conversation unavailable") from error
         obs_ledger = getattr(runtime, "_household_observation", None)
         if "application/x-ndjson" in request.headers.get("accept", ""):
-            if obs_ledger is not None:
-                try:
-                    obs_ledger.record_turn(
-                        principal_id=turn.principal_id, channel="room", used_model=True
-                    )
-                except Exception:
-                    pass
-            return conversation_stream_response(runtime, turn, ())
+            return conversation_stream_response(runtime, turn, (), observe_room=True)
         try:
             reply = runtime.respond(turn)
             if not isinstance(reply, GroundedReply):
