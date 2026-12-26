@@ -116,6 +116,25 @@ function Confirm-EvaCiRecovery {
         $previous = $holder
     }
     Write-Output 'Disposable WSL2 guest recovered. Two Windows launches retained pairing and one lock holder.'
+
+    # Also exercise the actual stop entry point. Query the Windows list twice
+    # without entering the guest. The second pause must not start it again.
+    $stop = Join-Path $root 'Stop-Eva.cmd'
+    foreach ($attempt in 1, 2) {
+        & $stop
+        if ($LASTEXITCODE -ne 0) { throw "Production pause $attempt failed." }
+        Start-Sleep -Seconds 5
+        $running = ((Invoke-VerifiedWsl @('--list', '--running', '--quiet')) | Out-String).Replace([string][char]0, '')
+        if (($running -split '\r?\n' | ForEach-Object { $_.Trim() }) -contains $distro) {
+            throw 'The paused Eva guest is running.'
+        }
+    }
+    & powershell.exe -NoProfile -NonInteractive -File $start -NoBrowser *> $null
+    if ($LASTEXITCODE -ne 0) { throw 'Windows resume after pause failed.' }
+    Start-Sleep -Seconds 12
+    if ((Invoke-WebRequest @PairedOptions).StatusCode -ne 200) { throw 'Lost pairing after pause.' }
+    Get-EvaCiKeeper | Out-Null
+    Write-Output 'Two explicit pauses left the guest down. Windows resumed with pairing and one keeper.'
 }
 
 function Confirm-FreshEva {
