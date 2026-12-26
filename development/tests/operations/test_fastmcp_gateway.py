@@ -13,6 +13,7 @@ import pytest
 import tiktoken
 
 from eva.adapters.connectors.mcp_gateway import McpGatewayConfig, McpGatewayToolAdapter
+from eva.application.orchestration import ToolRequest
 from eva.bootstrap.contact_catalog import _ALWAYS_VISIBLE_APPLIANCE_TOOLS
 from eva.operations.appliance_mcp_gateway import (
     BUILTIN_TOOL_DEFINITIONS,
@@ -45,7 +46,7 @@ def test_tool_schema_token_budget_under_1800_tokens() -> None:
         for t in BUILTIN_TOOL_DEFINITIONS
     ]
     all_tokens = len(enc.encode(json.dumps(all_fn, ensure_ascii=False)))
-    assert all_tokens < 3600, f"Full 17-tool MCP catalog exceeded compact ceiling: {all_tokens}"
+    assert all_tokens < 3600, f"Full MCP catalog exceeded compact ceiling: {all_tokens}"
 
     core_fn = [f for f in all_fn if f["name"] in _ALWAYS_VISIBLE_APPLIANCE_TOOLS]
     core_fn.append({
@@ -153,6 +154,31 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path, monke
             specs,
         )
         tools = asyncio.run(adapter.list_tools_mcp())
+        expected = {item["name"]: item["annotations"] for item in BUILTIN_TOOL_DEFINITIONS}
+        assert len(expected) == len(BUILTIN_TOOL_DEFINITIONS)
+        assert set(asyncio.run(adapter.verify_catalog())) == set(expected)
+        for rows in (tools, hub.discover_tools_catalog()["tools"]):
+            assert {row["name"]: row["annotations"] for row in rows} == expected
+        # A scan can revoke stale device consent. Never rescan during recovery.
+        scans = []
+        def overview(*, scan_lan):
+            scans.append(scan_lan)
+            return {"ok": True}
+        monkeypatch.setattr(hub, "discover_overview", overview)
+        name = "discover_network_and_vault"
+        scan = next(spec for spec in specs if spec.execute_tool_name == name)
+        request = ToolRequest(
+            thread_id="scan-test", operation_id="scan-test", checkpoint_prefix="scan-test",
+            tool_name=name, arguments={"scan_lan": True}, expected_proof={},
+            observation_tool_name=name, observation_arguments={"scan_lan": True},
+            tool_configuration_sha256=scan.configuration_sha256,
+        )
+        dispatch = asyncio.run(adapter.execute(request))
+        assert scans == [True]
+        assert asyncio.run(adapter.observe(request, dispatch)).evidence["observation"] == {"ok": True}
+        assert asyncio.run(adapter.observe(request, None)).disposition == "pending"
+        assert scans == [True]
+
         names = {row["name"] for row in tools}
         assert "discover_tools" in names
         assert "use_vault_service" in names
@@ -177,7 +203,6 @@ def test_official_mcp_streamable_http_client_list_and_call(tmp_path: Path, monke
 
         rest, rpc, sdk = asyncio.run(listings())
         _assert_annotations(rest, rpc, sdk)
-        assert len(asyncio.run(adapter.verify_catalog())) == len(names)
         assert "read_personal_source" in names
         _source(hub, "private_mail", "email")
         monkeypatch.setattr(hub, "_exec_email", lambda sid, cfg, op, params: {
@@ -216,16 +241,20 @@ def _assert_annotations(rest, rpc, sdk) -> None:
     reads = {"discover_tools", "read_personal_source", "lees_webpagina_diep"}
     local = {"discover_tools", "toon_interactieve_kaart", "maak_en_publiceer_creatie",
              "beheer_autonome_missies", "beheer_werkgeheugen_en_skills"}
+    idempotent = reads | {"toon_interactieve_kaart", "maak_en_publiceer_creatie"}
     catalog = build_appliance_gateway_catalog()
     tools = {t["eva_name"]: t for t in catalog["tools"]}
+    expected_hints = {t["name"]: t["annotations"] for t in BUILTIN_TOOL_DEFINITIONS}
     for rows in (rest, rpc, sdk):
         assert len(rows) == len(tools) == 20 and {r["name"] for r in rows} == set(tools)
         for row in rows:
             name = row["name"]
             hints = row["annotations"]
+            assert hints == expected_hints[name]
             assert all(type(value) is bool for value in hints.values())
+            assert hints["readOnlyHint"] == (tools[name]["operation_kind"] == "read")
             assert hints == {"readOnlyHint": name in reads, "destructiveHint": name not in reads,
-                             "idempotentHint": name in reads, "openWorldHint": name not in local}
+                             "idempotentHint": name in idempotent, "openWorldHint": name not in local}
     for row in rest:
         tool = tools[row["name"]]
         digest = tool["execute_catalog_sha256"]
@@ -234,6 +263,7 @@ def _assert_annotations(rest, rpc, sdk) -> None:
             changed = {**row, "annotations": {**row["annotations"], key: not value}}
             assert canonical_sha256(mcp_gateway_catalog_binding(
                 changed, contract=catalog["contract"])) != digest
+
 
 def test_all_published_names_route_to_the_declared_handler(monkeypatch):
     """Use real dispatch with inert method boundaries. Never invoke a connector."""
@@ -265,10 +295,52 @@ def test_all_published_names_route_to_the_declared_handler(monkeypatch):
     assert set(handlers) == {s["name"] for s in BUILTIN_TOOL_DEFINITIONS}
     hub = create_autospec(UniversalIntegrationHub, instance=True)
     hub.begin_task_step.return_value = ("", "")
-    personal = create_autospec(gateway.read_personal_source)
-    monkeypatch.setattr(gateway, "read_personal_source", personal)
+    for spec in BUILTIN_TOOL_DEFINITIONS:
+        assert spec["handler"].__name__ == spec["name"]
+        assert gateway._HANDLERS[spec["name"]] is spec["handler"]
+    assert dispatch_hub_tool(hub, "read_personal_source", {})["status"] == "invalid_source_request"
+    personal = create_autospec(gateway._HANDLERS["read_personal_source"])
+    monkeypatch.setitem(gateway._HANDLERS, "read_personal_source", personal)
     for name, handler in handlers.items():
         hook = personal if handler == "read_personal_source" else getattr(hub, handler)
         hook.return_value = {"handler": handler}
         assert dispatch_hub_tool(hub, name, {}) == {"handler": handler}
         hook.assert_called_once()
+        if name in {"build_and_run_capability", "aide2_zelfontwikkeling_en_herstel"}:
+            hook.assert_called_once_with({}, autonomous=True)
+    assert dispatch_hub_tool(hub, "execute_service", {})["ok"] is False
+    assert dispatch_hub_tool(hub, "use_vault_service", {"operation": "send_email"})["status"] == "approval_required"
+
+
+def test_research_and_lookup_metadata_does_not_publish_internal_tools():
+    from eva.adapters.model.research_tools import OwnerResearchContinuationTool
+    from eva.bootstrap.public_lookup import PublicLookupTool
+
+    for internal in (OwnerResearchContinuationTool, PublicLookupTool):
+        assert internal.annotations == {
+            "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True,
+        }
+        assert all(internal.tool_name != item["name"] for item in BUILTIN_TOOL_DEFINITIONS)
+
+
+def test_historical_mcp_decorators_explicitly_classify_every_tool():
+    import ast
+    folder = Path(__file__).resolve().parents[2] / "archive/history/eva2/experiments/pydantic-mcp-discovery-v1"
+    found = set()
+    for path in (folder / "candidate.py", folder / "mcp_fixture_server.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for decorator in node.decorator_list:
+                if not (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute)
+                        and decorator.func.attr == "tool"):
+                    continue
+                value = next(kw.value for kw in decorator.keywords if kw.arg == "annotations")
+                if isinstance(value, ast.Call):
+                    assert ast.unparse(value.func) == "ToolAnnotations.model_validate"
+                    value, = value.args
+                hints = ast.literal_eval(value)
+                assert set(hints) == {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"}
+                assert all(type(v) is bool for v in hints.values())
+                found.add(node.name)
+    assert len(found) == 6

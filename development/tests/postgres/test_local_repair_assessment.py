@@ -49,7 +49,7 @@ def setup(isolated, tmp_path, monkeypatch, role):
             "candidate": None, "oracle": None, "comparison": None}
     oracle = {"contract": "EvaIndependentRuntimeRepairCases/v1", "target_id": target,
               "original_case_id": "first", "cases": [
-                  {"id": case, "driver_source": "def run(): return 2",
+                  {"id": case, "driver_source": "from eva.application.example import example\ndef run(): return example()",
                    "expected": {"kind": "value", "value": 2}} for case in ("first", "second")]}
     pins = {}
     output = oracle

@@ -1,0 +1,18 @@
+Eva — commerciële licentie (LicenseRef-Proprietary)
+
+Alle rechten op de eigen code en documentatie van Eva blijven bij de
+respectieve rechthebbenden. Deze publicatie verleent op zichzelf geen
+algemene licentie voor gebruik, kopiëren, wijzigen, verspreiden,
+sublicentiëren of aanbieden als dienst.
+
+Gebruik de software binnen de grenzen van de toestemming of
+licentieovereenkomst die je met de rechthebbende hebt. Vraag voor ander
+gebruik vooraf toestemming aan de rechthebbende via de beheerder van
+https://github.com/jaapfrank/eva. Rechten die je al hebt op grond van
+toepasselijk recht of de voorwaarden van het publicatieplatform blijven
+ongewijzigd.
+
+Voor onderdelen van derden gelden hun eigen licenties en vermeldingen.
+Zie onder meer src/vendor/hermes-tool-program/LICENSE,
+src/eva/adapters/model/tokenizer_data/LICENSE.tiktoken en de
+licentiebestanden in deploy/owner-browser/.

@@ -20,9 +20,8 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from eva.operations.mcp_plugins.skill_contract import validate_capability_python_ast
-from eva.operations.mcp_plugins.skill_runner import (
-    _ISOLATED_CALCULATION_RUNNER, _ISOLATED_CAPABILITY_RUNNER, SkillCalculationError,
-)
+from eva.operations.mcp_plugins.skill_runner import SkillCalculationError, calculation_runner
+from eva.application import restricted_steps
 from eva.operations.mcp_plugins.common import (
     CAPABILITY_ID_RE,
     atomic_write_private_blob,
@@ -69,7 +68,6 @@ class AtelierMissionsMixin:
     def _run_isolated_capability(self, *, capability_id: str, service_id: str, source_code: str, params: dict[str, Any],
                                  evaluation_only: bool = False, state_only: bool = False) -> dict[str, Any]:
         validate_capability_python_ast(source_code)
-        runner = _ISOLATED_CALCULATION_RUNNER if evaluation_only else _ISOLATED_CAPABILITY_RUNNER
         if evaluation_only:
             from eva.adapters.connectors.procedure_execution import configured_procedure_executor
             from eva.operations.mcp_plugins.skill_evaluation import _pure
@@ -79,7 +77,7 @@ class AtelierMissionsMixin:
             if client is not None:
                 from eva.application.cancellation import WorkInterrupted
                 try:
-                    report = client.execute(runner, {"source_code": source_code, "params": params})
+                    report = client.execute(calculation_runner(), {"source_code": source_code, "params": params})
                 except WorkInterrupted:
                     raise
                 except (RuntimeError, OSError, subprocess.SubprocessError) as error:
@@ -97,7 +95,8 @@ class AtelierMissionsMixin:
                     raise ValueError("Ongeldig testresultaat")
                 return reply["data"]
         state_path = self.capability_state_dir / f"{capability_id}.json"
-        proc = subprocess.Popen([sys.executable, "-I", "-c", runner], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env={})  # noqa: S603
+        entry = "calculation" if evaluation_only else "run_capability"
+        proc = subprocess.Popen([sys.executable, "-I", restricted_steps.__file__, entry], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env={})  # noqa: S603
         deadline, buf = time.monotonic() + 12.0, bytearray()
         try:
             assert proc.stdin and proc.stdout and proc.stderr
@@ -120,6 +119,8 @@ class AtelierMissionsMixin:
                 msg = json.loads(bytes(buf[:nl]).decode("utf-8"))
                 del buf[: nl + 1]
                 rpc = msg.get("rpc")
+                if rpc == "step_limit":
+                    raise TimeoutError("Vaardigheid overschreed het maximale aantal stappen")
                 if rpc == "result":
                     if not isinstance(msg.get("data"), dict):
                         raise ValueError("Resultaat moet een JSON-object zijn")
@@ -165,6 +166,7 @@ class AtelierMissionsMixin:
         finally:
             if proc.poll() is None:
                 proc.kill()
+            proc.wait(timeout=1.0)
             for s in (proc.stdin, proc.stdout, proc.stderr):
                 if s:
                     s.close()

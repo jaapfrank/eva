@@ -28,17 +28,16 @@ def test_host_refuses_non_local_changes(name, replacement):
 def test_restart_and_replay(flow, tmp_path, monkeypatch, fault):
     f = flow
     f.meta.update(work_succeeded=True, usage_measured=True, state="succeeded")
-    f.oracle["cases"][0]["driver_source"] = "def run():\n    from eva.application.example import example\n    return example(None)\n"
-    f.oracle["cases"][1].update(driver_source="def run():\n    from eva.application.example import example\n    return example(' x ')\n",
-                                expected={"kind": "value", "value": "x"})
     if fault == "tie":
         # Both versions miss the target, even though only one throws.
         f.oracle["cases"][0]["expected"]["value"] = "missing"
     if fault == "regression":
-        # A caller which previously handled the exception must keep working.
-        f.oracle["cases"].append({"id": "caller", "expected": {"kind": "value", "value": "handled"},
-            "driver_source": ("def run():\n    from eva.application.example import example\n"
-                              "    try: return example(None)\n    except AttributeError: return 'handled'\n")})
+        # An independently required exception must still be raised for this call.
+        f.oracle["cases"].append({
+            "id": "caller", "expected": {"kind": "error",
+                "error_type_sha256": f.binding["observation"]["error_type_sha256"]},
+            "driver_source": f.oracle["cases"][0]["driver_source"],
+        })
     f.review.update(decision="accept", behavioral_reason="Both cases checked.")
     log, inputs = [], []
     monkeypatch.setattr(controller, "_publish", lambda root, data: inputs.append(deepcopy(data)))

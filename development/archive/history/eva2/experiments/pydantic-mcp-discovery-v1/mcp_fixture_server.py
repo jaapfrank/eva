@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 
 server = FastMCP(
@@ -16,6 +17,10 @@ server = FastMCP(
 
 
 @server.tool(
+    annotations=ToolAnnotations.model_validate({
+        "readOnlyHint": True, "destructiveHint": False,
+        "idempotentHint": True, "openWorldHint": False,
+    }),
     description="Return a provider-owned observation without changing provider state."
 )
 async def observe_external_capability(subject: str) -> dict[str, object]:

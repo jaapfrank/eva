@@ -1,39 +1,52 @@
-"""Offline serialized-request check; transport throws before any network access.
-Input JSON on stdin contains the candidate provider source and bounded probe source.
-Run inside the existing image to retain the installed Pydantic dependency version.
-"""
+"""Compare six serialized requests with a fixed, installed provider and no network."""
 import hashlib
 import json
-import sys
 from pathlib import Path
-from eva.adapters.model import openai_codex_provider as provider
+from unittest.mock import patch
 
-payload = json.load(sys.stdin)
-exec(compile(payload["provider_source"], provider.__file__, "exec"), provider.__dict__)
-source = payload["probe_source"]
-source = source.replace('output = Path("/tmp/contact-comparison-20260924.json")',
-                        'output = Path("/tmp/contact-profile-offline-intermediate.json")')
-a = source.index("original = provider._CodexTransport.handle_async_request")
-b = source.index("if sys.argv[1:]", a)
-replacement = """class OfflineCapture(Exception): pass
-captured = []
-async def offline_transport(self, request):
-    body = json.loads(await request.aread())
-    captured.append(body)
-    raise OfflineCapture("Network disabled before transport")
-provider._CodexTransport.handle_async_request = offline_transport
-"""
-source = source[:a] + replacement + source[b:]
-source = source.replace('    kwargs=dict(capture.kwargs)',
-                        '    kwargs=dict(capture.kwargs)\n    kwargs["available_actions"]=tuple(t.name for t in PostgresDelegatedWorkActions.conversation_tools())')
-source = source.replace('        kwargs["completed_action"]=ConversationActionReceipt',
-                        '        kwargs["available_actions"]=()\n        kwargs["completed_action"]=ConversationActionReceipt')
-source = source.replace('            report["stopped_reason"]="First failed comparison case; no repeated failure or extra discovery calls";save();raise SystemExit(0)', '            pass')
-sys.argv = ["offline", "--run-model-probe"]
-namespace = {"__name__": "offline_capture"}
-exec(compile(source, "bounded-probe-offline", "exec"), namespace)
+from eva.adapters.model import openai_codex_provider as provider
+from eva.adapters.model.pydantic_conversation import PydanticConversationModel
+from eva.adapters.postgres.delegated_work_actions import PostgresDelegatedWorkActions
+from contact_comparison_fixtures import cases_for_comparison
+
+
+class OfflineCapture(BaseException):
+    """Stop at the transport before the SDK can retry."""
+
+
+def capture_requests():
+    bodies = []
+
+    async def offline_transport(self, request):
+        if request.url.path.endswith("/responses/input_tokens"):
+            raise RuntimeError("Unexpected token-count request")
+        bodies.append(json.loads(await request.aread()))
+        raise OfflineCapture()
+
+    tools = PostgresDelegatedWorkActions.conversation_tools()
+    with (
+        patch.object(provider._CodexTransport, "handle_async_request", offline_transport),
+        patch.object(PydanticConversationModel, "_load_auth", return_value=("fixture", "fixture")),
+        patch("socket.socket.connect", side_effect=RuntimeError("Offline only")),
+        patch("socket.socket.connect_ex", side_effect=RuntimeError("Offline only")),
+    ):
+        for name, models, args, kwargs in cases_for_comparison():
+            kwargs["available_actions"] = () if name == "accepted_work" else tuple(t.name for t in tools)
+            for model_name in models:
+                model = PydanticConversationModel(
+                    auth_file=Path("unused"), model=model_name, reasoning_effort="low",
+                    timeout_seconds=35, conversation_tools=tools,
+                )
+                try:
+                    model.generate(*args, **kwargs)
+                except OfflineCapture:
+                    continue
+                raise RuntimeError("Request did not reach the offline transport")
+    return bodies
+
+
 rows = []
-bodies = namespace["captured"]
+bodies = capture_requests()
 assert len(bodies) == 6
 for index, name in enumerate(("greeting", "small_talk_during_work", "accepted_work")):
     pair = bodies[index * 2:index * 2 + 2]
@@ -53,8 +66,7 @@ for index, name in enumerate(("greeting", "small_talk_during_work", "accepted_wo
     assert pair[0].get("reasoning") == pair[1].get("reasoning"), name
     assert set(differences).issubset({"include"}), (name, differences)
 result = {"actual_provider_requests": 0, "network_transport_disabled": True,
-          "provider_source_sha256": hashlib.sha256(payload["provider_source"].encode()).hexdigest(),
-          "scope": "Installed dependency version, candidate source loaded only inside isolated Python process; no runtime installation or live action. Shared synthetic identity, memory tool and all delegated-work descriptors. No latency claim for corrected route.",
+          "provider_source_sha256": hashlib.sha256(Path(provider.__file__).read_bytes()).hexdigest(),
+          "scope": "Installed provider and dependencies, synthetic credentials; no runtime installation or live action. Shared synthetic identity, memory tool and all delegated-work descriptors. No latency claim for corrected route.",
           "rows": rows}
-Path("/tmp/contact-profile-compatibility-20260924.json").write_text(json.dumps(result, ensure_ascii=False, indent=2)+"\n")
 print("OFFLINE_RESULT="+json.dumps(result, ensure_ascii=False))
