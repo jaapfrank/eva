@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #342 Per oorspronkelijke opdracht gemeten. In twee weken respectievelijk 2/13 en 3/8 opgeslagen resultaten met kanaalbewijs, na uitsluiting van reeksen met stops. Beide versies 12 controles groen.
+Volgende stap: 26 december · #342 Andere instrumenten per broninstallatie gecontroleerd. Twee weken, één latere uitvoering, geen aangetoond herstel met hetzelfde bewijs. 17 PostgreSQL-proeven groen in bron en installatie.
 
 ## Voortgang
 

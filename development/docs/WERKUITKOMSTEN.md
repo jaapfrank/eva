@@ -55,3 +55,26 @@ Voor de volgende maten is de noemer `goals - goals_with_stop`. Elke hervatting m
 | `saved_after_resume` | De opdracht kreeg pas bij een hervatting een resultaat |
 
 Een hervatting kan dezelfde aanpak gebruiken. Voor een aantoonbaar alternatief zijn afzonderlijke uitvoeringsbewijzen nodig. Een opgeslagen resultaat bewijst op zichzelf geen externe wijziging. De [herstelproef](../tests/postgres/test_work_goal_audit.py) houdt een vroege foutmelding en de latere terugmelding van het resultaat uit elkaar.
+
+## Andere instrumenten na een onzekere of geweigerde stap
+
+Gebruik vanuit de projectwortel de ontwikkelomgeving met PostgreSQL-leestoegang via libpq (bijvoorbeeld `PGSERVICE`). [work_routes.py](../tools/work_routes.py) koppelt broninstallaties via Eva's eigen sleutelafleiding binnen dezelfde alleen-lezen transactie. [De query](../tools/work_routes.sql) geeft uitsluitend aantallen opdrachten terug.
+
+```sh
+PYTHONPATH=src python development/tools/work_routes.py 2026-12-06T00:00:00+01:00
+PYTHONPATH=src python development/tools/work_routes.py 2026-12-17T00:00:00+01:00
+```
+
+| Eerste digitale poging per privéopdracht | 6–12 december | 17–23 december |
+|---|---:|---:|
+| Gestart en afgesloten binnen het venster, zonder bekende stop | 12 | 8 |
+| Herleidbare voorbereiding van een extern instrument | 11 | 7 |
+| Geweigerd | 0 | 0 |
+| Onzeker bij herstel | 0 | 2 |
+| Daarna een ander instrument uitgevoerd en geaccepteerd | 0 | 1 |
+| Daarvan dezelfde controle met overeenkomende waarneming | 0 | 0 |
+| Daarvan ook een resultaat opgeslagen | 0 | 0 |
+
+De noemer wijkt af van alle doelen doordat bijvoorbeeld een verlopen start geen uitvoering heeft. De meting omvat inventaris, huisaanvragen, onderzoek en afzonderlijke connectorinstrumenten. Catalogus, voortgang, programmastappen zonder eigen instrumentjournaal en hervattingen vallen erbuiten. Een herstelprobleem kan al vóór uitvoering optreden. Alleen een aantoonbaar later voorbereide stap telt. Gelijktijdige tijdstempels bewijzen geen volgorde.
+
+Voor dezelfde controle moet het verwachte bewijs een gevuld object zijn en gelijk zijn aan de verwachting en waarneming bij de tweede stap. Ook dan bewijst de tijdsvolgorde geen oorzakelijk verband. De meting toont geen geredde opdracht aan en sluit een ander, niet gemeten herstel niet uit.
