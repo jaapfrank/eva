@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from importlib import import_module
+from tempfile import TemporaryDirectory
 from threading import RLock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -149,6 +150,11 @@ def exercise(browser, client, path, width, height):
     page.clock.fast_forward(90_100)
     verify_clear()
     start()
+    payload = {"available": False, "reason": "profile_locked"}
+    refresh.tap()
+    panel.get_by_text("Somtoday wacht op de aparte browser", exact=False).wait_for(timeout=3000)
+    assert "Proefleerling" not in dialog.text_content()
+    assert "7,3" not in panel.inner_text()
     payload = {"available": False}
     refresh.tap()
     panel.get_by_text("Geen actuele schoolgegevens", exact=False).wait_for(timeout=3000)
@@ -181,7 +187,13 @@ def exercise(browser, client, path, width, height):
 
 
 def main():
+    with TemporaryDirectory() as root:
+        run(root)
+
+
+def run(root):
     service = Mock(
+        runtime_root=root,
         client_permitted=lambda host: True,
         is_paired_session=lambda token: token == "synthetic",
         wall_as_default_kiosk=lambda: False,
