@@ -74,7 +74,11 @@ navigator.mediaDevices.getUserMedia = async () => {
 const send = window.fetch;
 window.fetch = (url, opts) => {
     if (String(url).endsWith('/local-wake')) fake.wakeMs = Math.round(performance.now()-fake.startMs);
-    if (String(url).endsWith('/webrtc')) fake.offerClient = JSON.parse(opts.body).client_id;
+    if (String(url).endsWith('/webrtc')) {
+        const {client_id, model, voice} = JSON.parse(opts.body);
+        fake.offerClient = client_id;
+        fake.offerChoice = [String(url), model, voice];
+    }
     if (String(url).endsWith('/voice-check')) {
         const {monitor_only, client_id} = JSON.parse(opts.body);
         fake.probes ??= [];
@@ -197,6 +201,11 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
         _worklet_origin(wizard) as origin,
     ):
         tapping = cold = False
+        # The real wall must know which backend owns the opening before it starts.
+        snapshot_path = "/internal/v1/appliance/wall-dashboard/snapshot"
+        voice = wizard.get(snapshot_path).json()["realtime_voice"]
+        choice = [voice.get("selected_model") or voice["model"], voice.get("selected_voice") or voice["voice"]]
+        assert choice[0].startswith("gpt-") and choice[1]
 
         def serve(route):
             request = route.request
@@ -204,6 +213,9 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                 errors.append("Unexpected external request")
                 return route.abort()
             path = request.url[len(origin) :].split("?", 1)[0]
+            if path == snapshot_path:
+                return route.fulfill(json={"config": {"wake_word_enabled": not cold},
+                                           "language": "nl-NL", "realtime_voice": voice})
             if path == "/wand" or path.startswith("/internal/v1/appliance/static/"):
                 asset_request = wizard.build_request("GET", path)
                 if path.endswith((".wasm", ".bin")):
@@ -282,6 +294,7 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                 f"window.fixtureSpeech='{encoded}';\n" + loopback + _DISPLAY + setup
             )
             page.goto(origin + "/wand")
+            page.wait_for_function("document.getElementById('wall-engine').dataset.engine === 'chatgpt'", timeout=5000)
             return page
 
         # No worker must leave tap-to-talk functional without uploading room sound.
@@ -298,7 +311,7 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
         )
         tapping = True
         pcm = pcm_path.read_bytes()
-        _verify_rtp_turn(page, pcm, 2800, calls, handoffs, errors, tap=True)
+        _verify_rtp_turn(page, pcm, choice, 2800, calls, handoffs, errors, tap=True)
         page.close()
         # Recreated WebView can reach page boot before Android releases capture.
         # Fail both acquisition attempts, then exercise the isolated audio clock.
@@ -309,13 +322,13 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
         )
         assert page.evaluate("fake.transientErrors===2")
         print("Recovered microphone after renderer restart", flush=True)
-        _verify_rtp_turn(page, pcm, 300, calls, handoffs, errors, tap=True)
+        _verify_rtp_turn(page, pcm, choice, 300, calls, handoffs, errors, tap=True)
         page.close()
         cold = True
         page = open_wall()
         page.wait_for_timeout(500)
         assert page.evaluate("fake.mics") == 0
-        _verify_rtp_turn(page, pcm, 2400, calls, handoffs, errors, tap=True, cold=True)
+        _verify_rtp_turn(page, pcm, choice, 2400, calls, handoffs, errors, tap=True, cold=True)
         page.close()
         tapping = cold = False
         served.clear()
@@ -348,7 +361,7 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                     "() => document.getElementById('eva-voice-status').textContent.includes('luistert op dit scherm')",
                     timeout=7000,
                 )
-            _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors)
+            _verify_rtp_turn(page, pcm, choice, delay, calls, handoffs, errors)
             if not delay:
                 # Force disposal while subsequent turns are in flight. A stale
                 # opening track must not take down the wake or live source.
@@ -390,7 +403,7 @@ def _verify_farewell(page, pcm, calls, errors):
     print("Farewell protected playback, closed the uplink and rearmed local wake", flush=True)
 
 
-def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, cold=False):
+def _verify_rtp_turn(page, pcm, choice, delay, calls, handoffs, errors, *, tap=False, cold=False):
     page.evaluate(
         """async ({pcm, delay, tap, cold}) => {
             fake.delay = delay;
@@ -421,6 +434,7 @@ def _verify_rtp_turn(page, pcm, delay, calls, handoffs, errors, *, tap=False, co
         "() => fake.swaps.length === 2 && fake.original.enabled && fake.drain",
         timeout=9000,
     )
+    assert page.evaluate("fake.offerChoice") == ["/internal/v1/appliance/living/realtime/core/webrtc", *choice]
     # Wait until the remote side has the final consonants, including WebRTC jitter.
     page.wait_for_timeout(450)
     opening = base64.b64decode(page.evaluate("fake.drain()"), validate=True)
