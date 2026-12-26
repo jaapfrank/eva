@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #100 · De Telegram-bibliotheek laadt bij het eerste gebruik. In afzonderlijke nieuwe processen daalt het geheugenverbruik na import met circa 125 MiB per rol. 261 tests slagen op bron en installatiekandidaat. Meet de actieve diensten na rust en houd het verschil bij werkelijk gebruik apart.
+Volgende stap: 26 december · #353 · De geïsoleerde wandproef wacht op de geselecteerde engine zonder een expressie als tekst te evalueren. De volledige lokale browserproef slaagt met de bestaande beveiliging en audiogrenzen. De variatie in ontvangen audio en de hoorproef op het apparaat blijven open.
 
 ## Voortgang
 

@@ -341,7 +341,8 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                 f"window.fixtureSpeech='{encoded}';\n" + loopback + _DISPLAY + setup
             )
             page.goto(origin + "/wand")
-            page.wait_for_function("document.getElementById('wall-engine').dataset.engine === 'chatgpt'", timeout=5000)
+            # The paired page forbids dynamic evaluation of a string predicate.
+            page.locator('#wall-engine[data-engine="chatgpt"]').wait_for(state="attached", timeout=5000)
             return page
 
         # No worker must leave tap-to-talk functional without uploading room sound.
