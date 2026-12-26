@@ -130,6 +130,9 @@ class _Output:
             data.extend(block)
             while b"\n" in data:
                 packet, _, data = data.partition(b"\n")
+                if packet in (b"!prefix", b"!final"):
+                    print("Eva wall transcript rejected reason=" + ("prefix" if packet == b"!prefix" else "final"), flush=True)
+                    raise ValueError("reader transcript mismatch")
                 if packet == b"done":
                     if first:
                         raise ValueError("silent reader")
