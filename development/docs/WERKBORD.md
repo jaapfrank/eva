@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #353 · De gecontroleerde voorlezer verdraagt een spatie vóór het procentteken en meldt waar een afwijking optrad. 41 proeven slagen op bron en installatiekandidaat. Neem bij rust de spreekstijl en invoercontrole mee in één schermherstart.
+Volgende stap: 26 december · #339 · De letterlijke voorlezer krijgt de openbare keuze voor droge timing, zonder privéprofiel of extra tekst. 72 controles slagen met de aparte kern en schermdienst. Neem de gecontroleerde versie mee bij de eerstvolgende rustige schermherstart.
 
 ## Voortgang
 
