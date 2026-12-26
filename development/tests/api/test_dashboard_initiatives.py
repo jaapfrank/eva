@@ -414,3 +414,79 @@ def test_private_provision_controls_recheck_guest_state_without_blocking_owner_s
     result = client.post(url + "/register", json={"request_id": "switch"})
     assert result.status_code == 403 and "evidence" not in result.text
     runtime.dashboard_register_household_provision.assert_called_once_with("switch")
+
+
+def test_dashboard_privacy_only_reports_current_access(monkeypatch):
+    from eva.bootstrap import private_followup
+    app = FastAPI()
+    install_dashboard_initiatives(app, access=DashboardAccess("t"*32), runtime=object())
+    client = TestClient(app)
+    url = "/internal/v1/dashboard/privacy"
+    auth = {"authorization": "Bearer " + "t"*32}
+    monkeypatch.setattr(private_followup, "guest_present", lambda: False)
+    assert client.get(url).status_code == 401
+    assert client.get(url + "?owner=other", headers=auth).status_code == 422
+    reply = client.get(url, headers=auth)
+    assert reply.json() == {"state": "private"}
+    assert reply.headers["cache-control"] == "no-store"
+    monkeypatch.setattr(private_followup, "guest_present", lambda: True)
+    denied = client.get(url, headers=auth)
+    assert denied.status_code == 403
+    assert denied.headers["cache-control"] == "no-store"
+
+    def unreadable():
+        raise OSError("private detail")
+
+    monkeypatch.setattr(private_followup, "guest_present", unreadable)
+    failed = client.get(url, headers=auth)
+    assert failed.status_code == 403 and "private detail" not in failed.text
+
+
+def test_guest_cannot_submit_feedback_or_change_mandate_but_owner_can_halt(monkeypatch):
+    from eva.bootstrap import private_followup
+    calls = []
+
+    class Runtime:
+        def change(self, *args):
+            calls.append(args)
+            return {"status": "recorded", "detail": "private receipt"}
+
+        dashboard_initiative_feedback = dashboard_revise_initiative_mandate = change
+
+        def dashboard_stop_initiative(self, intent):
+            return {"status": "stopped", "intent_id": intent}
+
+        def dashboard_revoke_initiative_mandate(self):
+            return {"status": "revoked", "new_actions_allowed": False}
+
+    def client(token):
+        app = FastAPI()
+        install_dashboard_initiatives(app, access=DashboardAccess(token), runtime=Runtime())
+        return TestClient(app)
+
+    base = "/internal/v1/dashboard/initiatives/"
+    auth = {"authorization": "Bearer " + "t"*32}
+    owner, readonly = client("t"*32), client(None)
+    for route, payload in (
+        ("feedback", {"intent_id": "test", "feedback": "useful"}),
+        ("mandate/revise", {"expected_sha256": "a"*64, "candidate_sha256": "b"*64}),
+    ):
+        calls.clear()
+        monkeypatch.setattr(private_followup, "guest_present", lambda: False)
+        assert readonly.post(base + route, json=payload).status_code == 403
+        assert owner.post(base + route, json=payload).status_code == 401
+        monkeypatch.setattr(private_followup, "guest_present", lambda: True)
+        assert owner.post(base + route, headers=auth, json=payload).status_code == 403
+        assert not calls
+        checks = iter([False, True])
+        monkeypatch.setattr(private_followup, "guest_present", lambda: next(checks, True))
+        reply = owner.post(base + route, headers=auth, json=payload)
+        assert reply.status_code == 403 and "private receipt" not in reply.text
+        assert calls == [tuple(payload.values())]
+        monkeypatch.setattr(private_followup, "guest_present", lambda: False)
+        assert owner.post(base + route, headers=auth, json=payload).json()["status"] == "recorded"
+
+    monkeypatch.setattr(private_followup, "guest_present", lambda: True)
+    for route, payload, expected in (("stop", {"intent_id": "test"}, "stopped"), ("revoke", {}, "revoked")):
+        assert readonly.post(base + route, json=payload).status_code == 403
+        assert owner.post(base + route, json=payload, headers=auth).json()["status"] == expected

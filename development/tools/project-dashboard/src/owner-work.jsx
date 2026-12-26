@@ -1,5 +1,5 @@
 import React from 'react';
-import { flushSync } from 'react-dom';
+import PrivateView from './private-view.jsx';
 import ProjectActivity, { readProjects } from './project-activity';
 
 const endpoint = '/internal/v1/dashboard/work';
@@ -122,64 +122,9 @@ async function request(operation, workId, signal, search) {
 }
 
 export default function OwnerWork({ initialWorkId = null }) {
-  // A slow work request or a paused correction receipt must not pause privacy checks.
-  const [access, setAccess] = React.useState('checking');
-  const [attempt, retry] = React.useReducer(n => n + 1, 0);
-  React.useLayoutEffect(() => {
-    let timer, controller, away = false;
-    function cancel() {
-      clearTimeout(timer);
-      controller?.abort();
-      controller = null;
-    }
-    function conceal() {
-      cancel();
-      flushSync(() => setAccess('checking'));
-    }
-    async function check() {
-      if (away || document.hidden || controller) return;
-      const current = new AbortController();
-      controller = current;
-      const deadline = setTimeout(() => current.abort(), 2000);
-      try {
-        const response = await fetch(endpoint + '/privacy', { method: 'POST', credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' }, body: '{}',
-          cache: 'no-store', redirect: 'error', signal: current.signal });
-        if (!response.ok || (await response.json()).state !== 'private' || current.signal.aborted) {
-          throw new Error();
-        }
-        if (controller !== current || away || document.hidden) return;
-        setAccess('private');
-        timer = setTimeout(check, 3000);
-      } catch {
-        if (controller === current) setAccess('denied');
-      } finally {
-        clearTimeout(deadline);
-        if (controller === current) controller = null;
-      }
-    }
-    function hide() { away = true; conceal(); }
-    function show() { if (away) { away = false; void check(); } }
-    function visibility() { if (document.hidden) conceal(); else void check(); }
-    window.addEventListener('pagehide', hide);
-    window.addEventListener('pageshow', show);
-    document.addEventListener('visibilitychange', visibility);
-    void check();
-    return () => {
-      cancel();
-      window.removeEventListener('pagehide', hide);
-      window.removeEventListener('pageshow', show);
-      document.removeEventListener('visibilitychange', visibility);
-    };
-  }, [attempt]);
-  if (access === 'private') return <PrivateWork initialWorkId={initialWorkId} />;
-  return <section className="owner-work" aria-label="Mijn hulpopdrachten">
-    <h2>Mijn opdrachten</h2>
-    {access === 'denied' ? <>
-      <p role="alert">Je opdrachten zijn afgeschermd. De privétoegang kon niet worden bevestigd.</p>
-      <button onClick={() => { setAccess('checking'); retry(); }}>Toegang opnieuw controleren</button>
-    </> : <p role="status">Privétoegang controleren…</p>}
-  </section>;
+  return <PrivateView work title="Mijn opdrachten" label="Mijn hulpopdrachten" blocked="Je opdrachten zijn afgeschermd.">
+    <PrivateWork initialWorkId={initialWorkId} />
+  </PrivateView>;
 }
 
 function PrivateWork({ initialWorkId }) {

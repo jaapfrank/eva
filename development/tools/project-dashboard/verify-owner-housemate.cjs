@@ -43,6 +43,7 @@ const untrusted = '<img src="https://external.invalid/tracker" onerror="alert(1)
     if (u.pathname === base + '/identity') return res.end(JSON.stringify({ contract: 'EvaDashboardIdentity/v1', read_only: true,
       identity: { display_name: 'Eva', identity_id: 'fixture', language: 'nl', pack_sha256: '0'.repeat(64), pack_version: 1,
         state: 'current', temperament: [], voice_style: { maximum_paragraphs: 3, name: 'warm', qualities: [] } } }));
+    if (u.pathname === base + '/privacy') return res.end(JSON.stringify({ state: 'private' }));
     if (u.pathname === base + '/initiatives/history' || u.pathname === base + '/initiatives/state') {
       assert.equal(req.method, 'GET'); assert.equal(u.search, '');
       if (denied || (deniedState && u.pathname.endsWith('/state'))) { res.writeHead(503); return res.end('{}'); }
