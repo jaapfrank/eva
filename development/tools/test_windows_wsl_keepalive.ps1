@@ -17,6 +17,60 @@ function Assert-EvaRefused {
 # Override only inside this isolated script scope.
 function Get-CimInstance { throw 'A command line is not evidence that Eva is active.' }
 function Start-Sleep { param($Milliseconds) }
+function Invoke-EvaStopFixture {
+    if (($args -join ' ') -eq '--list --quiet') {
+        Set-Variable -Name LASTEXITCODE -Scope 1 -Value 0
+        'Ubuntu'; 'Eva test'; 'docker-desktop'
+    } elseif (($args -join ' ') -eq '--list --running --quiet') {
+        Set-Variable -Name LASTEXITCODE -Scope 1 -Value $script:inventoryError
+        'Ubuntu'; 'docker-desktop'
+        if ($script:running) { "E$([char]0)va test" }
+    } elseif ($args.Count -eq 6 -and $args[1] -ceq 'Eva test' -and
+        ($args -join ' ') -ceq '-d Eva test --exec /usr/bin/test -f /etc/systemd/system/eva2-appliance-wizard.service') {
+        $script:checks++
+        Set-Variable -Name LASTEXITCODE -Scope 1 -Value $script:missing
+    } elseif ($args.Count -eq 2 -and $args[0] -ceq '--terminate' -and $args[1] -ceq 'Eva test') {
+        $script:stops++
+        Set-Variable -Name LASTEXITCODE -Scope 1 -Value $script:stopError
+        if (!$script:restarted -and !$script:stopError) { $script:running = $false }
+    } else { throw "Unexpected distribution command $args" }
+}
+
+function Test-EvaPause {
+    param([string]$SelectionPath)
+    $script:running = $true
+    $script:restarted = $false
+    $script:stops = $script:checks = $script:inventoryError = $script:missing = $script:stopError = 0
+    $pause = { Stop-EvaWslDistro -WslExe 'Invoke-EvaStopFixture' -SelectionPath $SelectionPath }
+    Assert-EvaRefused {
+        Stop-EvaWslDistro 'Invoke-EvaStopFixture' ($SelectionPath + '.missing')
+    } 'Geen opgeslagen'
+    Save-EvaWslDistro ' ' $SelectionPath
+    Assert-EvaRefused $pause 'Geen geldige'
+    foreach ($invalid in 'removed', 'docker-desktop') {
+        Save-EvaWslDistro $invalid $SelectionPath
+        Assert-EvaRefused $pause '-DistroName'
+    }
+    Save-EvaWslDistro 'Eva test' $SelectionPath
+    $script:inventoryError = 1
+    Assert-EvaRefused $pause 'actieve WSL'
+    $script:inventoryError = 0
+    $script:missing = 1
+    Assert-EvaRefused $pause 'Geen bevestigde'
+    if ($script:stops -ne 0) { throw 'Stopped an unverified distribution.' }
+    $script:missing = 0
+    $script:stopError = 1
+    Assert-EvaRefused $pause 'mislukt'
+    $script:stopError = 0
+    $script:restarted = $true
+    Assert-EvaRefused $pause 'nog actief'
+    $script:restarted = $false
+    & $pause | Out-Null
+    & $pause | Out-Null
+    if ($script:running -or $script:stops -ne 3 -or $script:checks -ne 4) {
+        throw 'Pause did not verify the guest or woke it on a second stop.'
+    }
+}
 function Invoke-EvaWslFixture {
     if (($args -join ' ') -eq '--list --quiet') {
         Set-Variable -Name LASTEXITCODE -Scope 1 -Value $script:listCode
@@ -103,6 +157,7 @@ try {
     $script:plain = $true
     Start-EvaWslKeepalive $fixture 'Ubuntu-24.04'
     if ($script:launches -ne 5 -or $script:disposed -ne 5) { throw 'Plain distro name was not launched' }
+    Test-EvaPause $selection
 } finally {
     if (Test-Path -LiteralPath $selection -PathType Leaf) { [IO.File]::Delete($selection) }
 }

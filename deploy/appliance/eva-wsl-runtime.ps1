@@ -63,3 +63,36 @@ function Start-EvaWslKeepalive {
         $process.Dispose()
     }
 }
+
+function Get-EvaRunningWslDistributions {
+    param([string]$WslExe)
+    $raw = & $WslExe --list --running --quiet 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "De actieve WSL-distributies konden niet worden gelezen." }
+    $raw | ForEach-Object { ($_ -replace [char]0, "").Trim() } | Where-Object { $_ }
+}
+
+function Stop-EvaWslDistro {
+    param([string]$WslExe, [string]$SelectionPath)
+    # Never infer the stop target from the default or the only installed guest.
+    if (-not (Test-Path -LiteralPath $SelectionPath -PathType Leaf)) {
+        throw "Geen opgeslagen Eva-distributie. Open eerst de Eva-starter."
+    }
+    $name = [IO.File]::ReadAllText($SelectionPath).Trim()
+    if (-not $name -or $name.StartsWith('-')) { throw "Geen geldige opgeslagen Eva-distributie." }
+    $installed = @(Get-EvaWslDistributions -WslExe $WslExe)
+    $distro = Resolve-EvaWslDistro -Installed $installed -Preferred $name -SelectionPath $SelectionPath
+    if (@(Get-EvaRunningWslDistributions $WslExe) -notcontains $distro) {
+        Write-Output "De Eva-distributie $distro staat al stil."
+        return
+    }
+    # The name may have been reused after uninstall. Require Eva on this guest.
+    & $WslExe -d $distro --exec /usr/bin/test -f /etc/systemd/system/eva2-appliance-wizard.service
+    if ($LASTEXITCODE -ne 0) { throw "Geen bevestigde Eva-installatie in $distro. Er is niets gestopt." }
+    Write-Output "De distributie $distro wordt gestopt, inclusief andere processen in deze distributie."
+    & $WslExe --terminate $distro
+    if ($LASTEXITCODE -ne 0) { throw "Het stoppen van $distro is mislukt." }
+    if (@(Get-EvaRunningWslDistributions $WslExe) -contains $distro) {
+        throw "$distro is nog actief. Controleer of een andere taak deze opnieuw start."
+    }
+    Write-Output "Eva is gepauzeerd. Start opnieuw via Start-Eva-Installer.cmd."
+}

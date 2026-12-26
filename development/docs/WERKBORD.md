@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #353 Laad de meetontvanger vóór het eerste geluid. Drie tikken en twee wekwoorden geslaagd met overeenkomst 0,980–0,997 bij gelijkblijvende grenzen. Volg de herhaling op GitHub.
+Volgende stap: 26 december · #100 Stop-Eva controleert de opgeslagen keuze en de Eva-dienst vóór pauzeren. De Windows-proef toetst tweemaal stoppen en herstel met dezelfde koppeling. Controleer het resultaat via #456.
 
 ## Voortgang
 
