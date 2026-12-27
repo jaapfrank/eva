@@ -6,7 +6,7 @@ import pytest
 
 from eva.adapters.connectors.home_assistant_voice import VoiceMediaError
 
-spec = importlib.util.spec_from_file_location("local_onset_under_test", Path(__file__).parents[3] / "experiments/native-duplex-v1/local_onset.py")
+spec = importlib.util.spec_from_file_location("local_onset_under_test", Path(__file__).parents[3] / "development/archive/history/eva2/experiments/native-duplex-v1/local_onset.py")
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 LocalInput = module.LocalOnsetSpeechInput

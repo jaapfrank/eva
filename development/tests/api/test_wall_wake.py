@@ -172,3 +172,26 @@ def test_paired_snapshot_reports_local_detector_once_without_client_data(display
     assert report.count("Eva UniFi local wake android-audiorecord ready with input") == 1
     assert report.count("Eva UniFi local wake capture-silent-worklet ready with input") == 1
     assert "example-private" not in report
+
+
+def test_served_screens_share_worklet_first_capture_with_bounded_fallback(display):
+    """#72. Keep older WebViews working. New capture must use the shared worklet."""
+    import re
+
+    client, _ = display
+    asset = "/internal/v1/appliance/static/eva-voice.js"
+    legacy = re.compile(r"\bcreateScriptProcessor\s*\(")
+    # Upper bounds let the compatibility paths shrink without reintroducing them.
+    for path, limit in (("/", 2), ("/?pocket=1", 2), ("/wand", 0), ("/?kiosk=1", 0)):
+        page = client.get(path, follow_redirects=False)
+        assert page.status_code == 200 and asset in page.text, path
+        assert page.text.count("window.createEvaWakeSentinel(") == 1, path
+        assert len(legacy.findall(page.text)) <= limit, path
+
+    shared = client.get(asset)
+    assert shared.status_code == 200
+    assert len(legacy.findall(shared.text)) <= 3
+    assert "new AudioWorkletNode(" in shared.text and "vad-worklet.js" in shared.text
+    worklet = client.get("/internal/v1/appliance/static/vad-worklet.js")
+    assert worklet.status_code == 200 and "registerProcessor(" in worklet.text
+    assert not legacy.search(worklet.text)

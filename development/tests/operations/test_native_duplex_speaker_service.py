@@ -24,6 +24,14 @@ TOKEN = "A" * 43
 DEVICE = "a" * 32
 
 
+@pytest.fixture(autouse=True)
+def deployed_client_root(monkeypatch):
+    # The archived loader locates the shipped HA client relative to its original tree.
+    root = Path(__file__).resolve().parents[3]
+    relative = service.HERE.relative_to(root / "development/archive/history/eva2")
+    monkeypatch.setattr(service, "HERE", root / relative)
+
+
 def config(tmp_path, origin):
     return service.ServiceConfig(host="127.0.0.1", port=0,
         certificate=tmp_path / "cert.pem", private_key=tmp_path / "key.pem",
@@ -215,7 +223,19 @@ async def test_service_shutdown_waits_for_both_receipts_after_repeated_cancel(tl
                 opened.put_nowait(pair)
                 await stop.wait()
         owner = asyncio.create_task(running())
-        server, endpoint = await opened.get()
+        ready = asyncio.create_task(opened.get())
+        try:
+            done, _ = await asyncio.wait((owner, ready), timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            if owner in done:
+                await owner
+                pytest.fail("service stopped during startup")
+            assert ready in done, "service did not start"
+            server, endpoint = ready.result()
+        except BaseException:
+            owner.cancel()
+            ready.cancel()
+            await asyncio.gather(owner, ready, return_exceptions=True)
+            raise
         uri = f"wss://127.0.0.1:{server.sockets[0].getsockname()[1]}/eva-speaker/v1"
         async with client(uri, TOKEN, tls_pair[1]) as socket:
             peer = NativePeer()

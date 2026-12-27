@@ -11,7 +11,7 @@ import wave
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "experiments/native-duplex-v1"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "development/archive/history/eva2/experiments/native-duplex-v1"))
 pcm_module = importlib.import_module("ha_pcm")
 
 

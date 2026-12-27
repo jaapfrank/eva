@@ -20,7 +20,7 @@ def load(name, path):
     return module
 
 
-lane_module = load("duplex_lane_under_test", ROOT / "experiments/native-duplex-v1/reply_lane.py")
+lane_module = load("duplex_lane_under_test", ROOT / "development/archive/history/eva2/experiments/native-duplex-v1/reply_lane.py")
 client_module = load("duplex_native_client_under_test", ROOT / "deploy/home-assistant/custom_components/eva2_voice/client.py")
 Binding = lane_module.HouseholdBinding
 Lane = lane_module.HouseholdDuplexReplyLane
