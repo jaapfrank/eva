@@ -1,0 +1,221 @@
+//! Compact, immutable BPE for Eva's two pre-verified ordinary-text vocabularies.
+//! Token ID equals line number. One byte pool, offsets and a probing index avoid
+//! multiple owned copies of every token in the model and memory adapters.
+use base64::{engine::general_purpose::STANDARD, Engine};
+use fancy_regex::Regex;
+use pyo3::exceptions::{PyKeyError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+const EMPTY: u32 = u32::MAX;
+
+struct Table {
+    bytes: Vec<u8>,
+    end: Vec<u32>,
+    slots: Vec<u32>,
+    longest: usize,
+}
+
+impl Table {
+    fn parse(data: &[u8], count: usize) -> Result<Self, &'static str> {
+        if !matches!(count, 100256 | 199998) || data.len() > 5_000_000 {
+            return Err("unsupported vocabulary");
+        }
+        let mut table = Self {
+            bytes: Vec::with_capacity(data.len() / 2),
+            end: Vec::with_capacity(count + 1),
+            slots: vec![EMPTY; (count * 2).next_power_of_two()],
+            longest: 0,
+        };
+        table.end.push(0);
+        let mut raw = [0; 256];
+        for line in data.split(|c| *c == b'\n').filter(|l| !l.is_empty()) {
+            let at = line.iter().position(|b| *b == b' ').ok_or("missing rank")?;
+            let rank = std::str::from_utf8(&line[at + 1..])
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or("invalid rank")?;
+            if rank >= count || rank + 1 != table.end.len() {
+                return Err("non-contiguous rank");
+            }
+            let n = STANDARD
+                .decode_slice(&line[..at], &mut raw)
+                .map_err(|_| "invalid token")?;
+            if n == 0 {
+                return Err("empty token");
+            }
+            let token = &raw[..n];
+            let slot = table.slot(token);
+            if table.slots[slot] != EMPTY {
+                return Err("duplicate token");
+            }
+            table.slots[slot] = rank as u32;
+            table.bytes.extend_from_slice(token);
+            table.end.push(table.bytes.len() as u32);
+            table.longest = table.longest.max(n);
+        }
+        if table.end.len() != count + 1 || !(0..=255u8).all(|b| table.rank(&[b]).is_some()) {
+            return Err("incomplete vocabulary");
+        }
+        Ok(table)
+    }
+    fn token(&self, id: u32) -> Option<&[u8]> {
+        let i = id as usize;
+        let a = *self.end.get(i)? as usize;
+        let b = *self.end.get(i + 1)? as usize;
+        Some(&self.bytes[a..b])
+    }
+    fn slot(&self, piece: &[u8]) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut hash = 2166136261u32;
+        for &b in piece {
+            hash = (hash ^ u32::from(b)).wrapping_mul(16777619);
+        }
+        let mut i = hash as usize & mask;
+        while self.slots[i] != EMPTY && self.token(self.slots[i]) != Some(piece) {
+            i = (i + 1) & mask;
+        }
+        i
+    }
+    fn rank(&self, piece: &[u8]) -> Option<u32> {
+        if piece.len() > self.longest {
+            return None;
+        }
+        let id = self.slots[self.slot(piece)];
+        (id != EMPTY).then_some(id)
+    }
+    fn segment(&self, part: &[u8], out: &mut Vec<u32>, work: &mut Scratch) {
+        if let Some(id) = self.rank(part) {
+            out.push(id);
+            return;
+        }
+        let n = part.len();
+        if n == 0 {
+            return;
+        }
+        work.pairs.clear();
+        work.links.clear();
+        work.links
+            .extend((0..n).map(|i| (i.wrapping_sub(1), i + 1)));
+        for i in 0..n - 1 {
+            work.propose(self, part, i);
+        }
+        // Rank first, then leftmost boundary. A changed end invalidates an
+        // earlier proposal, even when both pieces still start at the same byte.
+        while let Some(Reverse((_, start, mid, end))) = work.pairs.pop() {
+            if work.links[start].1 != mid || work.links[mid].1 != end {
+                continue;
+            }
+            let left = work.links[start].0;
+            work.links[start].1 = end;
+            work.links[mid].1 = 0;
+            if end < n {
+                work.links[end].0 = start;
+            }
+            if left < n {
+                work.propose(self, part, left);
+            }
+            work.propose(self, part, start);
+        }
+        let mut pos = 0;
+        while pos < n {
+            let end = work.links[pos].1;
+            out.push(self.rank(&part[pos..end]).expect("byte or admitted pair"));
+            pos = end;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Scratch {
+    pairs: BinaryHeap<Reverse<(u32, usize, usize, usize)>>,
+    links: Vec<(usize, usize)>,
+}
+impl Scratch {
+    fn propose(&mut self, table: &Table, part: &[u8], start: usize) {
+        let mid = self.links[start].1;
+        if mid < part.len() {
+            let end = self.links[mid].1;
+            if let Some(rank) = table.rank(&part[start..end]) {
+                self.pairs.push(Reverse((rank, start, mid, end)));
+            }
+        }
+    }
+}
+
+#[pyclass(frozen, module = "eva_text_rs")]
+struct Vocabulary {
+    table: Table,
+    pattern: Regex,
+}
+
+#[pymethods]
+impl Vocabulary {
+    #[new]
+    fn new(py: Python<'_>, data: &[u8], count: usize, pattern: &str) -> PyResult<Self> {
+        py.detach(|| {
+            let table = Table::parse(data, count).map_err(PyValueError::new_err)?;
+            let pattern =
+                Regex::new(pattern).map_err(|_| PyValueError::new_err("invalid segmentation"))?;
+            Ok(Self { table, pattern })
+        })
+    }
+
+    fn encode_ordinary(&self, py: Python<'_>, text: &str) -> PyResult<Vec<u32>> {
+        py.detach(|| {
+            let mut ids = Vec::new();
+            let mut scratch = Scratch::default();
+            let mut at = 0;
+            for m in self.pattern.find_iter(text) {
+                let piece = m.map_err(|_| PyValueError::new_err("segmentation limit"))?;
+                if piece.start() != at {
+                    return Err(PyValueError::new_err("unmatched input"));
+                }
+                self.table
+                    .segment(piece.as_str().as_bytes(), &mut ids, &mut scratch);
+                at = piece.end();
+            }
+            if at != text.len() {
+                return Err(PyValueError::new_err("incomplete input"));
+            }
+            Ok(ids)
+        })
+    }
+
+    fn count_ordinary(&self, py: Python<'_>, text: &str) -> PyResult<usize> {
+        self.encode_ordinary(py, text).map(|ids| ids.len())
+    }
+
+    fn decode_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        tokens: Vec<u32>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let mut data = Vec::new();
+        for id in tokens {
+            data.extend_from_slice(
+                self.table
+                    .token(id)
+                    .ok_or_else(|| PyKeyError::new_err(id))?,
+            );
+        }
+        Ok(PyBytes::new(py, &data))
+    }
+
+    fn export_ranks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let ranks = PyDict::new(py);
+        for id in 0..(self.table.end.len() - 1) as u32 {
+            ranks.set_item(PyBytes::new(py, self.table.token(id).unwrap()), id)?;
+        }
+        Ok(ranks)
+    }
+}
+
+#[pymodule]
+fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("INTERFACE_VERSION", 1)?;
+    m.add_class::<Vocabulary>()?;
+    Ok(())
+}

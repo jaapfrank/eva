@@ -77,11 +77,72 @@ fn config(raw: &str) -> Result<Config> {
     Ok(cfg)
 }
 
-pub fn connect() -> Result<Client> {
+fn classify(
+    code: Option<&postgres::error::SqlState>,
+    io: Option<std::io::ErrorKind>,
+) -> &'static str {
+    use postgres::error::SqlState;
+    use std::io::ErrorKind::*;
+    match (code, io) {
+        (Some(&SqlState::CANNOT_CONNECT_NOW), _)
+        | (
+            None,
+            Some(
+                ConnectionRefused | ConnectionReset | ConnectionAborted | TimedOut | UnexpectedEof,
+            ),
+        ) => "local database unavailable",
+        _ => "local database connection rejected",
+    }
+}
+
+fn connect() -> Result<Client> {
     let path = std::env::var_os("EVA_DATABASE_DSN_FILE").ok_or("DSN missing")?;
     config(&secret(Path::new(&path))?)?
         .connect(NoTls)
-        .map_err(|_| "local database unavailable")
+        .map_err(|err| {
+            use std::error::Error;
+            let io = err
+                .source()
+                .and_then(|e| e.downcast_ref::<std::io::Error>());
+            classify(err.code(), io.map(std::io::Error::kind))
+        })
+}
+
+// A cold WSL start can race the database container. Do not initialize the
+// executor or publish a health lease until PostgreSQL has accepted a session.
+// Re-open the protected file on every attempt. A metadata or DSN failure is final.
+pub fn startup(stop: &std::sync::atomic::AtomicBool, check: bool) -> Result<Client> {
+    use std::sync::atomic::Ordering;
+    let limit = if check { 1 } else { 6 };
+    retry_connect(limit, connect, |duration| {
+        let until = std::time::Instant::now() + duration;
+        while !stop.load(Ordering::Acquire) {
+            let remaining = until.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return true;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+        false
+    })
+}
+
+fn retry_connect<T>(
+    limit: usize,
+    mut open: impl FnMut() -> Result<T>,
+    mut wait: impl FnMut(Duration) -> bool,
+) -> Result<T> {
+    for attempt in 1..limit {
+        match open() {
+            Err("local database unavailable") => {
+                if !wait(Duration::from_millis(200 << (attempt - 1))) {
+                    return Err("startup interrupted");
+                }
+            }
+            result => return result,
+        }
+    }
+    open()
 }
 
 const ACTIVATED: &str = "
@@ -162,6 +223,56 @@ pub fn pending(client: &mut Client, plan: &Plan) -> Result<(bool, Option<String>
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+    #[test]
+    fn cold_start_retries_only_transport_and_respects_cancellation() {
+        use postgres::error::SqlState;
+        use std::io::ErrorKind::ConnectionRefused;
+        assert_eq!(
+            classify(None, Some(ConnectionRefused)),
+            "local database unavailable"
+        );
+        assert_eq!(
+            classify(Some(&SqlState::CANNOT_CONNECT_NOW), None),
+            "local database unavailable"
+        );
+        for code in [
+            None,
+            Some(&SqlState::INVALID_PASSWORD),
+            Some(&SqlState::INVALID_CATALOG_NAME),
+        ] {
+            assert_eq!(classify(code, None), "local database connection rejected");
+        }
+        let mut waits = vec![];
+        let mut attempts = 0;
+        let result = retry_connect(
+            6,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err("local database unavailable")
+                } else {
+                    Ok(42)
+                }
+            },
+            |d| {
+                waits.push(d.as_millis());
+                true
+            },
+        );
+        assert_eq!(result, Ok(42));
+        assert_eq!(waits, [200, 400]);
+        assert_eq!(
+            retry_connect::<()>(6, || Err("DSN metadata rejected"), |_| panic!()),
+            Err("DSN metadata rejected")
+        );
+        let offline = || Err::<(), _>("local database unavailable");
+        assert_eq!(retry_connect(1, offline, |_| panic!()), offline());
+        assert_eq!(
+            retry_connect(6, offline, |_| false),
+            Err("startup interrupted")
+        );
+        assert_eq!(retry_connect(3, offline, |_| true), offline());
+    }
     #[test]
     fn only_direct_local_hosts() {
         for uri in [

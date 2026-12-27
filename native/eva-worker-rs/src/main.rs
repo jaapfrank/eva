@@ -162,7 +162,7 @@ fn run(stop: &AtomicBool) -> Result<()> {
     if std::env::var("EVA_DELEGATED_WORK_HEALTH_HOST").as_deref() != Ok("127.0.0.1") {
         return Err("explicit loopback health host required");
     }
-    let mut db = queue::connect()?;
+    let mut db = queue::startup(stop, check)?;
     let mut plan = Arc::new(load(&python, stop)?);
     if check {
         queue::pending(&mut db, &plan)?;

@@ -79,3 +79,44 @@ def test_local_encoding_matches_registry_and_rechecks_data(
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
     with pytest.raises(error):
         acquire.__wrapped__()
+
+
+@pytest.mark.parametrize(("acquire", "name"), [
+    (_input_tokenizer, "o200k_base"),
+    (_recall_tokenizer, "cl100k_base"),
+])
+def test_native_ordinary_text_differential(
+    acquire: Any, name: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from random import Random
+
+    pytest.importorskip("eva_text_rs")
+    cache = Path(__file__).resolve().parents[3] / "src/eva/adapters/model/tokenizer_data"
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
+    local = acquire()
+    reference = tiktoken.get_encoding(name)
+    rng = Random(107)
+    alphabet = "ààç你好❤️🇳🇱👨‍👧‍👦औह العربية Türkçe 👋\u0302한글東京 ABC123!?'`/.\n\r\tẞßπ"
+    samples = [
+        "", "🎶", "a" * 32769, " " * 2049, "abababa" * 550,
+        "\ud83d\ude00/\ud801", "<|fim_middle|>text<|endoftext|>",
+        '{"type": "function_call_output", "output": "nee, tóch niet!"}\r\n' * 257,
+    ] + ["".join(rng.choices(alphabet, k=rng.randrange(400))) for _ in range(120)]
+
+    def compare(sample: str) -> None:
+        expected = reference.encode_ordinary(sample)
+        assert local.encode_ordinary(sample) == expected
+        assert local_tokenizer.ordinary_length(local, sample) == len(expected)
+        assert local.decode_bytes(expected) == reference.decode_bytes(expected)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(compare, samples))
+    with pytest.raises(KeyError):
+        local.decode_bytes([999999])
+
+
+def test_native_rejects_malformed_tables() -> None:
+    native = pytest.importorskip("eva_text_rs")
+    for data in (b"", b"AA== 2", b"AA== 0\nAA== 1", b"bad 0", b"AA== 0"):
+        with pytest.raises(ValueError):
+            native.Vocabulary(data, 100256, local_tokenizer.CL100K_PATTERN)

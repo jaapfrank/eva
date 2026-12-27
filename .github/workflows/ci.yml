@@ -187,6 +187,18 @@ jobs:
           SITE_PKGS=$(.venv-ci/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
           printf '%s/src\n%s\n' "$PWD" "$PWD" > "$SITE_PKGS/eva2_local.pth"
 
+      - name: Compare native dialogue and tokenization with Python
+        run: |
+          export PYO3_PYTHON="$PWD/.venv-ci/bin/python" CARGO_TARGET_DIR="$RUNNER_TEMP/eva-modules"
+          for name in dialogue text; do
+            cargo build --locked --manifest-path "native/eva-$name-rs/Cargo.toml"
+            cp "$CARGO_TARGET_DIR/debug/libeva_${name}_rs.so" "$CARGO_TARGET_DIR/eva_${name}_rs.so"
+          done
+          export PYTHONPATH="$CARGO_TARGET_DIR:src:development:."
+          "$PYO3_PYTHON" -c 'import eva_dialogue_rs, eva_text_rs; assert eva_dialogue_rs.CHANNEL_VERSION == eva_text_rs.INTERFACE_VERSION == 1'
+          "$PYO3_PYTHON" -m pytest -q development/tests/bootstrap/test_native_dialogue*.py development/tests/model/test_local_tokenizer.py
+          cargo test --locked --manifest-path native/eva-worker-rs/Cargo.toml
+
       - name: Private contact, recovery and delivery on disposable PostgreSQL 16.13
         env:
           PYTHONPATH: src:development:.

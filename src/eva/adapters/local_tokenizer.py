@@ -79,15 +79,69 @@ CL100K_SPECIAL = {
 }
 
 
-def from_verified_bytes(data: bytes, *, name: str) -> Any:
-    from tiktoken import Encoding
+class _LocalEncoding:
+    """Only the ordinary-text API used by admission and local recall."""
 
+    def __init__(self, backend: Any, name: str, pattern: str, special: dict[str, int]) -> None:
+        self.name = name
+        self._pat_str = pattern
+        self._special_tokens = special
+        self._backend = backend
+
+    @property
+    def _mergeable_ranks(self) -> dict[bytes, int]:
+        # Only diagnostics need the full map. Never retain a Python copy in production.
+        return self._backend.export_ranks()
+
+    def encode_ordinary(self, text: str) -> list[int]:
+        try:
+            return self._backend.encode_ordinary(text)
+        except UnicodeEncodeError:
+            return self._backend.encode_ordinary(text.encode("utf-16", "surrogatepass").decode("utf-16", "replace"))
+
+    def count_ordinary(self, text: str) -> int:
+        try:
+            return self._backend.count_ordinary(text)
+        except UnicodeEncodeError:
+            return len(self.encode_ordinary(text))
+
+    def encode(self, text: str, *, disallowed_special: tuple[()]) -> list[int]:
+        if disallowed_special != ():
+            raise ValueError("only ordinary text supported")
+        return self.encode_ordinary(text)
+
+    def decode_bytes(self, tokens: list[int]) -> bytes:
+        return self._backend.decode_bytes(tokens)
+
+
+def ordinary_length(tokenizer: Any, text: str) -> int:
+    if isinstance(tokenizer, _LocalEncoding):
+        return tokenizer.count_ordinary(text)
+    return len(tokenizer.encode_ordinary(text))
+
+
+def from_verified_bytes(data: bytes, *, name: str) -> Any:
     if name == "o200k_base":
         pattern, special = O200K_PATTERN, O200K_SPECIAL
     elif name == "cl100k_base":
         pattern, special = CL100K_PATTERN, CL100K_SPECIAL
     else:
         raise ValueError("unsupported local tokenizer")
+    from importlib import import_module
+
+    try:
+        native = import_module("eva_text_rs")
+    except ModuleNotFoundError as exc:
+        if exc.name != "eva_text_rs":
+            raise
+    else:
+        if native.INTERFACE_VERSION != 1:
+            raise RuntimeError("unsupported local tokenizer interface")
+        count = 199998 if name == "o200k_base" else 100256
+        return _LocalEncoding(native.Vocabulary(data, count, pattern), name, pattern, special)
+
+    from tiktoken import Encoding
+
     ranks: dict[bytes, int] = {}
     for line in data.splitlines():
         token, rank = line.split()

@@ -16,6 +16,10 @@ def _load():
 
 
 backend = _load()
+# A rolling upgrade may still have the v2 library with only the inner loop.
+# Select once at import. No failed request is ever retried on another backend.
+channels = (backend if getattr(backend, "CHANNEL_VERSION", None) == 1
+            else import_module("eva.bootstrap.dialogue_channels"))
 
 
 def inside(scope, callback, *args):

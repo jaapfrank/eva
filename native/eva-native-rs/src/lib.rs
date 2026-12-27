@@ -6,19 +6,20 @@ use std::slice;
 
 // The existing appliance and CI source stamp both include lib.rs. Bind the
 // split modules to it so the release check rejects stale prebuilt binaries.
-// Refresh with: cat src/{inventory,schedule,voiceprint,speaker}.rs | tr -d '\r' | sha256sum
+// Refresh with: cat src/{inventory,schedule,voiceprint,speaker,speech_pcm}.rs | tr -d '\r' | sha256sum
 #[test]
 fn native_release_includes_split_sources() {
     use sha2::{Digest, Sha256};
     let mut sha = Sha256::new();
-    for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs")] {
+    for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs")] {
         sha.update(source.replace('\r', "").as_bytes());
     }
-    assert_eq!(format!("{:x}", sha.finalize()), "82faad5f3d351605d39b6e14c15bced081e91a2702b1334207e469fd625a9bc6");
+    assert_eq!(format!("{:x}", sha.finalize()), "5342def21fd42e9ca0a2f533305f6289654b84ef1f62efe155fdd7add375ee26");
 }
 
 mod voiceprint;
 mod speaker;
+mod speech_pcm;
 mod inventory;
 mod schedule;
 

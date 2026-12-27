@@ -160,6 +160,21 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                     if wait is not None:
                         wait.argtypes = [ctypes.c_double, ctypes.c_uint8, ctypes.c_uint8]
                         wait.restype = ctypes.c_double
+                    level = getattr(lib, "eva_speech_level_v1", None)
+                    if level is not None:
+                        level.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_double,
+                                          ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                                          ctypes.POINTER(ctypes.c_char)]
+                        level.restype = ctypes.c_int32
+                    prepare = getattr(lib, "eva_sherpa_input_v1", None)
+                    if prepare is not None:
+                        prepare.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint8,
+                                            ctypes.c_size_t, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t]
+                        prepare.restype = ctypes.c_int32
+                    edges = getattr(lib, "eva_speaker_edges_v1", None)
+                    if edges is not None:
+                        edges.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+                        edges.restype = ctypes.c_int32
                     match = getattr(lib, "eva_live_speaker_v1", None)
                     if match is not None:
                         doubles = ctypes.POINTER(ctypes.c_double)
@@ -424,6 +439,41 @@ def worker_idle_delays(interval: float, multi: bool) -> tuple[float, ...]:
     ceiling = max(interval, 0.75) if multi else 2.5
     return tuple(interval if interval < 0.2 or i <= 4 else min(ceiling, interval * 1.5 ** (i - 4))
                  for i in range(11))
+
+
+def native_speech_level(pcm: bytes, target: float, upper: float, lower: float, ceiling: int) -> bytes | None:
+    level = getattr(get_native_rust_lib(), "eva_speech_level_v1", None)
+    if level is None or not 64 <= len(pcm) <= 8 * 1024 * 1024 or len(pcm) % 2:
+        return None
+    out = ctypes.create_string_buffer(len(pcm))
+    rc = level(bytes(pcm), len(pcm), target, upper, lower, ceiling, out)
+    return out.raw if rc == 1 else pcm if rc == 0 else None
+
+
+def native_sherpa_input(pcm: bytes, *, detector: bool, margin: int) -> ctypes.Array[ctypes.c_float] | None:
+    """Return a Sherpa-ready array, an empty array for silence or None for fallback."""
+    prepare = getattr(get_native_rust_lib(), "eva_sherpa_input_v1", None)
+    if (prepare is None or not 6400 <= len(pcm) <= 320_000 or len(pcm) % 2
+            or margin not in (0, 2560) or (margin and not detector)):
+        return None
+    out = (ctypes.c_float * (len(pcm) // 2 + margin * 2))()
+    rc = prepare(bytes(pcm), len(pcm), detector, margin, out, len(out))
+    if rc == 0:
+        return (ctypes.c_float * 0)()
+    return out if rc == 1 else None
+
+
+def native_speaker_edges(pcm: bytes) -> bytes | None:
+    edges = getattr(get_native_rust_lib(), "eva_speaker_edges_v1", None)
+    if edges is None:
+        return None
+    bounds = (ctypes.c_size_t * 2)()
+    if edges(bytes(pcm), len(pcm), bounds) != 0:
+        return None
+    start, end = bounds
+    if start % 2 or end % 2 or not (0 <= start <= end - 8000 and end <= len(pcm)):
+        return None
+    return pcm[start:end]
 
 
 def live_speaker_score(features: Sequence[float], pitch: float, references: list[float],
