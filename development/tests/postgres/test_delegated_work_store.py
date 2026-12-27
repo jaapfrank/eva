@@ -2055,16 +2055,23 @@ def _dsn_secret(engine: Engine, path: Path) -> Path:
     return path
 
 
-def _closed_process(process: subprocess.Popen[bytes], *, transport: bool = False) -> tuple[bytes, bytes]:
+def _closed_process(
+    process: subprocess.Popen[bytes], *, captured: list[dict[str, Any]] | None = None
+) -> tuple[bytes, bytes]:
     stdout, stderr = process.communicate(timeout=20)
     assert process.returncode == 0, stderr.decode(errors="replace")
-    if transport:
+    if captured is not None:
         line, = stdout.splitlines()
         event = json.loads(line)
         assert event.pop("event") == "eva_model_transport"
         assert event.pop("route") == "sdk"
         assert event.pop("model") in (None, "gpt-6.3-astra", "gpt-5.4-mini")
         assert event["request_index"] == 1 and event["phase_index"] == 0
+        request, = captured
+        instructions = request["body"]["instructions"]
+        assert type(instructions) is str and instructions
+        assert type(event["instruction_characters"]) is int
+        assert event.pop("instruction_characters") == len(instructions)
         assert set(event) == {
             "request_group", "request_index", "phase_index", "duration_ms", "input_tokens", "output_tokens",
             "cache_write_tokens", "cache_lifetime_seconds", "tool_count", "tools_changed",
@@ -2160,7 +2167,7 @@ def test_separate_process_executes_official_sdk_from_postgres_to_result(
         assert process.pid != os.getpid()
         assert all(spec.task not in argument for argument in process.args)
         assert all(token not in argument for argument in process.args)
-        _closed_process(process, transport=True)
+        _closed_process(process, captured=captured)
         assert received.is_set()
 
     assert len(captured) == 1
@@ -2209,7 +2216,7 @@ def test_sigterm_during_official_sdk_call_is_ambiguous_and_never_replayed(
         process = _start_process(environment)
         assert received.wait(timeout=10)
         process.terminate()
-        _closed_process(process, transport=True)
+        _closed_process(process, captured=captured)
         loaded = store.load(
             spec.work_id,
             owner_principal_id=_id(label, "principal"),
@@ -2266,7 +2273,7 @@ def test_owner_chat_stop_cancels_official_sdk_call_and_never_replays(
         reply = _stop_action(service, stop, spec.work_id)
         assert reply["state"] == "call_started" and reply["stop_requested"] is True
         assert reply["result_available"] is False
-        _closed_process(process, transport=True)
+        _closed_process(process, captured=captured)
 
         loaded = store.load(
             spec.work_id,
