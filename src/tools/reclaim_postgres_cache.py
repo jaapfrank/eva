@@ -89,8 +89,27 @@ def _rss(scope: Path, comm: str | None = None) -> int:
         if scope.name != "eva2-appliance-wizard.service":
             raise RuntimeError("unexpected service helper")
         children = [pid for pid in pids if pid != roots[0]]
-        if any((_PROC / pid / "comm").read_text().strip() != "codex" for pid in children):
+        python_busy = False
+        for pid in children:
+            proc = _PROC / pid
+            try:
+                name = (proc / "comm").read_text().strip()
+                if name == "codex":
+                    continue
+                # A temporary interpreter child is active work, even while sleeping.
+                # Check every sibling before deferring so an unknown child still fails.
+                if re.fullmatch(r"python(?:3(?:\.\d+)?)?", name) and (proc / "exe").samefile(
+                    _PROC / roots[0] / "exe"
+                ):
+                    python_busy = True
+                    continue
+            except FileNotFoundError as exc:
+                if pid not in (scope / "cgroup.procs").read_text().split():
+                    raise BlockingIOError("wizard helper exited") from exc
+                raise
             raise RuntimeError("unexpected wizard helper")
+        if python_busy:
+            raise BlockingIOError("wizard interpreter busy")
         # Overlapping model calls are busy even when all threads wait on I/O.
         if len(children) > 1:
             raise BlockingIOError("parallel wizard helpers")
