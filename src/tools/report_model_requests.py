@@ -19,6 +19,9 @@ by identity. A model change takes precedence when both dimensions change.
 instruction_characters counts Unicode code points on the outgoing request.
 model_phases covers adapter execution including retries, excluding external tools
 between phases. completed_turns counts normal conversation returns with dispatches.
+completed_turn_transport includes only turns with the full ordered range of
+request indices before the turn record. Gaps, duplicates before completion, impossible phase totals and evicted groups are unmatched.
+Transport totals include retries and do not measure end-to-end response time.
 Successful phases include tool calls. Neither counter establishes delivery.
 Transport pairing keeps 1,024 recent groups. Phase and turn summaries share
 a separate duplicate filter covering the last 1,024 accepted summaries.
@@ -112,6 +115,21 @@ def _pair_bucket() -> dict[str, Any]:
                 cache_known_below_1500=0, cache_hit_and_growth_below_1500=0)
 
 
+def _transport() -> dict[str, dict[str, Any]]:
+    return dict(initial=_bucket(), follow_up=_bucket(), phase_one=_pair_bucket())
+
+
+def _merge_turn(total: dict[str, dict[str, Any]], part: dict[str, dict[str, Any]]) -> None:
+    for stage, counts in part.items():
+        target = total[stage]
+        for key, value in counts.items():
+            if key == "maximum_growth_tokens":
+                if value is not None and (target[key] is None or value > target[key]):
+                    target[key] = value
+            else:
+                target[key] += value
+
+
 def _add_summary(row: dict[str, Any], recent: OrderedDict[tuple[str, int, int], None],
                  phases: dict[str, dict[str, int]], turns: dict[str, int]) -> None:
     event, group, requests = (row.get(k) for k in ("event", "request_group", "requests"))
@@ -144,6 +162,9 @@ def _add_summary(row: dict[str, Any], recent: OrderedDict[tuple[str, int, int], 
 def summarize(lines: Iterable[str]) -> dict[str, Any]:
     summaries: OrderedDict[tuple[str, int, int], None] = OrderedDict()
     phases = {k: dict(phases=0, failed=0, requests=0, duration_ms_sum=0) for k in ("initial", "follow_up")}
+    pending: dict[int, tuple[dict[str, dict[str, Any]], int]] = {}
+    linked = _transport()
+    matched = 0
     turns = dict(turns=0, requests=0, completed_phases=0)
     buckets = {key: _bucket() for key in ("all", "initial", "follow_up")}
     by_catalog = {
@@ -166,7 +187,17 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
         if not isinstance(row, dict):
             continue
         if row.get("event") != "eva_model_transport":
+            before = turns["turns"]
             _add_summary(row, summaries, phases, turns)
+            if turns["turns"] > before:
+                group = row["request_group"]
+                candidate = pending.pop(group, None)
+                if candidate is not None:
+                    part, observed = candidate
+                    if (part["initial"]["requests"] + part["follow_up"]["requests"] == row["requests"]
+                            and row["completed_phases"] <= observed):
+                        _merge_turn(linked, part)
+                        matched += 1
             continue
         group, index, phase = (row.get(k) for k in ("request_group", "request_index", "phase_index"))
         if not (_count(group) and _count(index) and index > 0 and _count(phase)):
@@ -174,6 +205,7 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
             continue
         previous = recent.get(group)
         if previous is not None and (index <= previous[0] or phase < previous[1]):
+            pending.pop(group, None)
             duplicates += 1
             continue
         incoming = row.get("input_tokens")
@@ -181,11 +213,22 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
             incoming = None
         identity = _identity(row)
         stage = "initial" if phase == 0 else "follow_up"
+        # Only a contiguous sequence starting at one can ever match a turn.
+        if index == 1:
+            pending[group] = _transport(), 0
+        elif previous is None or index != previous[0] + 1:
+            pending.pop(group, None)
+        candidate = pending.get(group)
+        part = None
+        if candidate is not None:
+            part, observed = candidate
+            pending[group] = part, observed + int(previous is None or phase != previous[1])
+            _add(row, part[stage])
         if identity is None:
             unclassified += 1
         else:
             if identity not in groups:
-                groups[identity] = dict(initial=_bucket(), follow_up=_bucket(), phase_one=_pair_bucket())
+                groups[identity] = _transport()
             _add(row, groups[identity][stage])
         if (phase == 1 and previous is not None and previous[0] + 1 == index and previous[1] == 0
                 and previous[2] is not None and incoming is not None):
@@ -203,15 +246,18 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
                 passed += int(growth < 1500)
                 _add_pair(row, by_catalog[_catalog_change(row)], growth)
                 _add_pair(row, groups[identity]["phase_one"], growth)
+                if part is not None:
+                    _add_pair(row, part["phase_one"], growth)
         recent[group] = index, phase, incoming, identity
         recent.move_to_end(group)
         if len(recent) > 1024:
-            recent.popitem(last=False)
+            evicted, _ = recent.popitem(last=False)
+            pending.pop(evicted, None)
             evictions += 1
         _add(row, buckets["all"])
         _add(row, buckets[stage])
     grouped = (bucket for part in groups.values() for bucket in part.values())
-    for counts in (*buckets.values(), *by_catalog.values(), *grouped):
+    for counts in (*buckets.values(), *by_catalog.values(), *linked.values(), *grouped):
         if "cache_known_below_1500" in counts and not counts["cache_known_below_1500"]:
             counts["cache_hit_and_growth_below_1500"] = None
         if not counts["instructions_known"]:
@@ -226,6 +272,7 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
                 counts[field] = None
     parts = [dict(model=m, route=r, **groups[m, r]) for m, r in sorted(groups)]
     return {**buckets, "model_phases": phases, "completed_turns": turns,
+            "completed_turn_transport": dict(matched_turns=matched, unmatched_turns=turns["turns"] - matched, **linked),
             "phase_one_by_catalog": by_catalog, "by_model_route": parts,
             "phase_one_exclusions": exclusions, "unclassified_requests": unclassified,
             "groups_evicted": evictions, "unscoped_records": skipped, "duplicate_or_out_of_order": duplicates,
