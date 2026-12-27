@@ -112,7 +112,8 @@ class PocketVoiceHandoff:
         with self._lock:
             now = monotonic()
             self._devices = {k: v for k, v in self._devices.items() if v[2] > now}
-            if len(self._devices) < _MAX_ACTIVE:
+            if session_id in self._devices or len(self._devices) < _MAX_ACTIVE:
+                self.revoke(session_id)
                 self._devices[session_id] = (browser_cookie, device, now + 1800)
                 return True
             return False
@@ -120,6 +121,7 @@ class PocketVoiceHandoff:
     def revoke(self, session_id: str) -> None:
         with self._lock:
             self._devices.pop(session_id, None)
+            self._turns = {k: v for k, v in self._turns.items() if v.call.session_id != session_id}
 
     @contextmanager
     def issue(self, call: CodexVoiceCall, text: str) -> Iterator[str | None]:
@@ -141,10 +143,21 @@ class PocketVoiceHandoff:
                 )
         try:
             yield ticket
+            if ticket is not None:
+                self._require_current_reply(ticket)
         finally:
             if ticket is not None:
                 with self._lock:
                     self._turns.pop(ticket, None)
+
+    def _require_current_reply(self, ticket: str) -> None:
+        # Core has returned. Recheck approval outside the witness lock, then
+        # check the original claimed turn again in case the session changed.
+        with self._lock:
+            turn = self._turns.get(ticket)
+        if (turn is None or self._verify_browser(turn.browser_cookie) != turn.device
+                or self._validate(False, ticket, turn.digest) != turn.device):
+            raise ValueError("Pocket voice reply is no longer current")
 
     def _validate(self, claim: bool, ticket: str, digest: str) -> UUID | None:
         if not _TICKET.fullmatch(ticket) or not _DIGEST.fullmatch(digest):
