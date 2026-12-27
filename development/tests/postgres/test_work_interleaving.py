@@ -180,3 +180,91 @@ def test_private_tasks_keep_their_own_result_and_stop_target(delegated_engine):
     assert service.active_work_metadata(followup) == {"jobs": [], "truncated": False}
     assert service.list_research(first) == ()
     assert service.research_id(first) is None
+
+
+def test_private_retrieval_of_voice_work_never_publishes_to_the_wall(delegated_engine, tmp_path, monkeypatch):
+    """Check neutral wall status and private HTTP access using one voice-origin result."""
+    from uuid import uuid4
+
+    import sqlalchemy as sa
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from eva.adapters.api.dashboard_access import DashboardAccess
+    from eva.adapters.api.dashboard_work import install_dashboard_work
+    from eva.bootstrap import private_followup
+    from tests.api.test_appliance_wizard import _paired_client, _service
+    from tests.api.test_dashboard_work import FIXTURE_TOKEN, owner_work_headers
+    from tests.postgres.test_delegated_work_store import principal_bindings
+    from tests.postgres.test_private_work_return import setup, start, succeed
+
+    service, voice, clock = setup(delegated_engine, "wall-private-progress")
+    appliance = _service(tmp_path)
+    wall = _paired_client(appliance)
+    hub = appliance._integration_hub()
+    monkeypatch.setattr(private_followup, "guest_present", lambda: appliance._load_state()["guest_mode_active"])
+    runtime = object.__new__(PostgresHindsightMemoryRuntime)
+    runtime._delegated_work_owner_service = service
+    runtime._runtime_tenant_id = voice.tenant_id
+    runtime._runtime_installation_id = voice.installation_id
+    runtime._dashboard_owner_principal_id = service.owner_principal_id
+    runtime._dashboard_principal_binding_id = service.principal_binding_id
+    app = FastAPI()
+    install_dashboard_work(app, access=DashboardAccess(FIXTURE_TOKEN), runtime=runtime)
+    private = TestClient(app, client=("127.0.0.1", 51000))
+    spec = start(service, voice)
+    task = hub.start_task_entry(prompt="PrivateFixtureQuestion", channel="wand")
+
+    def snapshot(*forbidden):
+        response = wall.get("/internal/v1/appliance/wall-dashboard/snapshot")
+        assert response.status_code == 200 and response.json()["live_tasks"]["items"]
+        for value in ("PrivateFixture", "Research with sources", spec.work_id, voice.principal_id, *forbidden):
+            assert value not in response.text
+
+    def read(operation="result", **extra):
+        url = "/internal/v1/dashboard/work/" + operation
+        data = {} if operation == "privacy" else {"work_id": spec.work_id, **extra}
+        return private.post(url, headers=owner_work_headers("POST", url), json=data)
+
+    snapshot()
+    assert read("privacy").status_code == 200
+    assert read("get").json()["work"]["state"] == "admitted"
+    saved = succeed(service.store, spec)
+    clock[0] += timedelta(seconds=4)
+    hub.finish_task_entry(task, outcome=saved.output)
+    snapshot(saved.output)
+    assert read(principal_id=voice.principal_id).status_code == 422
+    appliance.set_guest_mode(enabled=True)
+    assert read().status_code == 403
+    snapshot(saved.output)
+    appliance.set_guest_mode(enabled=False)
+    response = read()
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["work"]["result"]["output"] == saved.output
+    snapshot(saved.output)
+
+    # A stale dashboard grant for the same person cannot borrow the service's current grant.
+    runtime._dashboard_principal_binding_id = uuid4()
+    assert read("privacy").status_code == 403
+    assert read("context").status_code == 503
+    stale = read()
+    assert stale.status_code in {403, 422, 503} and saved.output not in stale.text
+    runtime._dashboard_principal_binding_id = service.principal_binding_id
+    original = service.execute
+
+    def change_grant(*args, **kwargs):
+        result = original(*args, **kwargs)
+        runtime._dashboard_principal_binding_id = uuid4()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "execute", change_grant)
+        changed = read()
+        assert changed.status_code == 503 and saved.output not in changed.text
+    runtime._dashboard_principal_binding_id = service.principal_binding_id
+    with delegated_engine.begin() as conn:
+        conn.execute(sa.update(principal_bindings).where(
+            principal_bindings.c.principal_binding_id == service.principal_binding_id).values(status="revoked"))
+    revoked = read()
+    assert revoked.status_code in {403, 422, 503} and saved.output not in revoked.text
+    snapshot(saved.output)

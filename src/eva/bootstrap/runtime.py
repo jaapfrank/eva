@@ -347,14 +347,9 @@ class PostgresHindsightMemoryRuntime:
 
     def dashboard_delegated_work(self, operation: str, work_id: str | None = None,
                                  operation_id: str | None = None, search: dict | None = None, revision: dict | None = None) -> dict:
-        from eva.bootstrap.dashboard_work import dashboard_delegated_work
-        return dashboard_delegated_work(
-            self._delegated_work_owner_service,
-            tenant_id=self._runtime_tenant_id,
-            installation_id=self._runtime_installation_id,
-            owner_principal_id=self._dashboard_owner_principal_id,
-            principal_binding_id=self._dashboard_principal_binding_id,
-            operation=operation, work_id=work_id, operation_id=operation_id, search=search, revision=revision,
+        from eva.bootstrap.dashboard_work import runtime_dashboard_work
+        return runtime_dashboard_work(
+            self, operation=operation, work_id=work_id, operation_id=operation_id, search=search, revision=revision,
         )
 
     def private_work_return(self, turn, operation, **kwargs):
