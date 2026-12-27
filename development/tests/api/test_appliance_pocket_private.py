@@ -152,7 +152,7 @@ def test_cannot_initiate_from_non_pocket_missing_origin_http_or_without_authorit
     assert phone.post(PATH, json={}).json() == {"state": "unavailable"}
     assert timeline.rows == {}
 
-@pytest.mark.parametrize("outcome", ["accepted", "revoked", "unconfirmed"])
+@pytest.mark.parametrize("outcome", ["accepted", "revoked", "unconfirmed", "withdrawn", "rebound", "malformed"])
 def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path, monkeypatch, outcome):
     import asyncio
     from hashlib import sha256
@@ -258,6 +258,10 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
             assert turn.principal_id == "owner"
             assert turn.conversation_id == reply.conversation_id
             retained.append(turn.message_id)
+            if outcome == "withdrawn":
+                assert admin.post(CONTACT + "/device/" + grant_id + "/revoke", json={}).status_code == 200
+            if outcome == "rebound":
+                assert bridge.bind("phone", phone.cookies[COOKIE])
 
     core = FastAPI(docs_url=None)
     def claim(ticket, digest):
@@ -314,6 +318,15 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
                 lambda **kwargs: TelegramBotApiAdapter(api_base_url=api_base_url, **kwargs))
             monkeypatch.setattr(telegram_contacts, "TelegramProactiveDelivery",
                 lambda **kwargs: TelegramProactiveDelivery(api_base_url=api_base_url, **kwargs))
+            if outcome == "malformed":
+                from http.client import BadStatusLine
+                send = service._send_pocket_voice_to_core
+
+                def broken_response(ticket, text):
+                    send(ticket, text)
+                    raise BadStatusLine("fixture")
+
+                monkeypatch.setattr(service, "_send_pocket_voice_to_core", broken_response)
             token = _CURRENT_CODEX_VOICE_CALL.set(active_call)
             try:
                 reply = service._execute_codex_voice_delegation(transcript)
@@ -331,7 +344,10 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
                 assert "niet bevestigen" in reply
                 assert not observed and not retained
             else:
-                assert reply == "Telegram heeft het bericht aangenomen."
+                if outcome in {"withdrawn", "rebound", "malformed"}:
+                    assert reply == "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
+                else:
+                    assert reply == "Telegram heeft het bericht aangenomen."
                 assert observed == ["telegram:100:77"]
                 assert len(retained) == 1 and retained[0].startswith("voice:pocket:")
     finally:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from http.client import HTTPException
 import math
 import os
 import re
@@ -621,7 +622,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                         return result
                     finally:
                         service._foreground_work.finish(handle)
-        except (OSError, RuntimeError, ValueError):
+        except (HTTPException, OSError, RuntimeError, ValueError):
             return "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
 
     # Never enqueue or broadcast a late result after the SSE caller disconnects.
