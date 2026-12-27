@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #342 · Herkomst van resultaten en privacygrens op twee tijdvakken gecontroleerd. De volgende echte overdracht blijft open. Controleer vervolgens #340 en de overige spraakproeven op de gezamenlijke versie.
+Volgende stap: 27 december · #100 · De schone Windows-proef controleert herstel na procesuitval via de geregistreerde opstartopdracht. Echte heraanmelding blijft open. Toets vervolgens modelroutes, schermweergave en de gepubliceerde gateway.
 
 ## Voortgang
 
