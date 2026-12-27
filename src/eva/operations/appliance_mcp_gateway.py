@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import socket
+import ssl
 import time
 from typing import Any, Mapping
 from urllib.parse import parse_qs
@@ -142,13 +143,11 @@ class ApplianceMcpGatewayServer:
             return
         if path == "/tools" and method == "GET":
             gw_id = (parse_qs(scope.get("query_string", b"").decode("latin1")).get("gateway_id") or [""])[0]
-            rows = (
-                await asyncio.to_thread(self.hub.discover_upstream_tools, gw_id)
-                if gw_id
-                else gateway_tool_rows()
-            )
-            await _send_json(send, 200, {"tools": rows, "nextCursor": None})
-            return
+            try:
+                rows = await asyncio.to_thread(self.hub.discover_upstream_tools, gw_id) if gw_id else gateway_tool_rows()
+            except ssl.SSLCertVerificationError:
+                return await _send_json(send, 502, {"error": "upstream_certificate_invalid"})
+            return await _send_json(send, 200, {"tools": rows, "nextCursor": None})
         if path == "/gateways":
             if method == "GET":
                 await _send_json(send, 200, {"gateways": await asyncio.to_thread(self.hub.list_registered_gateways)})
