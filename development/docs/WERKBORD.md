@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #184 · Een verkeerde of gewisselde dashboardkoppeling geeft geen toegang tot werk. 107 controles slagen. Onderzoek de onterechte weigering op de pakketpagina bij #364.
+Volgende stap: 27 december · #364 · Het lokale pakketformulier controleert de oorspronkelijke koppeling en sluit bij bezoek. De externe proef blijft open. Onderzoek #342 op voltooide opdrachten en bevestigde ontvangst.
 
 ## Voortgang
 
