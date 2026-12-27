@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #364 · Het lokale pakketformulier controleert de oorspronkelijke koppeling en sluit bij bezoek. De externe proef blijft open. Onderzoek #342 op voltooide opdrachten en bevestigde ontvangst.
+Volgende stap: 27 december · #342 · Twee volledige weken vergeleken. De telling onderscheidt aanbod, transportbewijs en ontbrekende reserveringen. Controleer #340 bij onderbreking en wisseling van spreker.
 
 ## Voortgang
 

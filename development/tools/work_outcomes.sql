@@ -111,6 +111,11 @@ WITH RECURSIVE bounds AS (
            count(*) AS generations, max(generation) AS last_generation,
            bool_or(category='result') AS saved,
            bool_or(category='stop' OR requested_stop) AS had_stop,
+           bool_or(offered>0) AS offered_any,
+           bool_or(receipted>0) AS receipted_any,
+           bool_or(category='result' AND claimed>0) AS result_claimed,
+           bool_or(category='result' AND offered>0) AS result_offered,
+           bool_or(category='result' AND receipted>0) AS result_receipted,
            bool_or(offered+receipted>0) AS acknowledged,
            bool_or(category='result' AND offered+receipted>0) AS result_acknowledged
     FROM lineage GROUP BY tenant_id, installation_id, root_id
@@ -131,6 +136,14 @@ SELECT a.kind, a.category, count(*) AS attempts, count(*) FILTER (WHERE a.resume
        count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop
          AND a.state IN ('ambiguous','needs_help') AND a.category<>'not_final_in_window') AS first_unresolved,
        count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop AND g.saved) AS goals_saved,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop AND g.offered_any) AS goals_offered,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop AND g.receipted_any) AS goals_receipted,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop
+         AND g.saved AND NOT g.result_claimed) AS saved_unclaimed,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop
+         AND g.result_claimed AND NOT g.result_acknowledged) AS saved_unconfirmed,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop AND g.result_offered) AS saved_offered,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop AND g.result_receipted) AS saved_receipted,
        count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop AND g.acknowledged) AS goals_ack,
        count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop
          AND g.result_acknowledged) AS goals_saved_ack,

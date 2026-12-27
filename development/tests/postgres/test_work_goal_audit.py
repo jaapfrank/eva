@@ -54,13 +54,22 @@ def test_goal_keeps_original_denominator_and_binds_receipt_to_final_attempt(data
     retry = rows["digital", "result"]
     assert goal.goals == goal.first_failed == goal.goals_saved == goal.saved_after_resume == 1
     assert goal.goals_ack == 1 and goal.goals_saved_ack == 0
+    assert goal.saved_unclaimed == 1 and goal.saved_unconfirmed == 0
+    assert goal.saved_offered == goal.saved_receipted == 0
+    assert goal.goals_offered == 1 and goal.goals_receipted == 0
     assert retry.attempts == retry.resumed == 1 and retry.goals == retry.unlinked_attempts == 0
     clock[0] = finished + timedelta(seconds=40)
     second = service.private_return(turn, "poll")["result"]
     assert second["work_id"] == call.work_id
+    pending = audit(database)["digital", "incomplete_work"]
+    assert pending.saved_unclaimed == 0 and pending.saved_unconfirmed == 1
+    assert pending.saved_offered == pending.saved_receipted == 0
     service.private_return(turn, "ack", work_id=call.work_id, operation_id=second["operation_id"])
     final = audit(database)["digital", "incomplete_work"]
     assert final.goals_ack == final.goals_saved_ack == 1
+    assert final.saved_offered == 1 and final.saved_receipted == 0
+    assert final.saved_unclaimed == final.saved_unconfirmed == 0
+    assert final.goals_offered == 1 and final.goals_receipted == 0
     cutoff = audit(database, finished - timedelta(hours=168))
     assert cutoff["digital", "incomplete_work"].goals_saved == 0
     assert cutoff["digital", "not_final_in_window"].goals == 0
@@ -71,6 +80,8 @@ def test_goal_keeps_original_denominator_and_binds_receipt_to_final_attempt(data
     other.request_stop(stop_id, **authority._owner, now=NOW+timedelta(seconds=1))
     stopped = audit(database)["digital", "stop"]
     assert stopped.goals == stopped.goals_with_stop == 1
+    assert stopped.saved_unclaimed == stopped.saved_unconfirmed == 0
+    assert stopped.goals_offered == stopped.goals_receipted == 0
     assert stopped.first_failed == stopped.goals_saved == stopped.goals_ack == 0
 
 
