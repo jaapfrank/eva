@@ -231,6 +231,8 @@ def test_pitch_batch_preserves_exact_voiceprint_and_skips_quiet_frames(
 
     pcm = _synth_voice_pcm16(f0_hz=183, formants_hz=(580, 1750, 2750), duration_s=0.25)
     clip = pcm + bytes(3072) + pcm
+    # Exercise the intermediate ABI on hosts that already have the full clip path.
+    monkeypatch.setattr(bridge, "native_voiceprint", lambda _: None)
     native = bridge.native_pitch_correlations_512
     native_available = hasattr(bridge.get_native_rust_lib(), "eva_pitch_correlations_s16le_512")
     calls = []

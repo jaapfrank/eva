@@ -793,7 +793,9 @@ def build_wall_dashboard_snapshot(
         try:
             st, raw = ha_requester("GET", "/api/states", 2.5)
             if st == 200 and raw:
-                states = _wall_states(raw)
+                from eva.operations.native_rust_bridge import native_inventory
+
+                states = _wall_states(native_inventory(raw, wall=True) or raw)
                 if isinstance(states, list):
                     ha_connected = True
                     if lighting_registry is not None:

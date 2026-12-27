@@ -144,6 +144,28 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                         ]
                         pitch.restype = ctypes.c_int32
 
+                    project = getattr(lib, "eva_inventory_v1", None)
+                    free = getattr(lib, "eva_inventory_free_v1", None)
+                    if project is not None and free is not None:
+                        project.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint8,
+                                            ctypes.POINTER(ctypes.c_void_p)]
+                        project.restype = ctypes.c_size_t
+                        free.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                        free.restype = None
+                    order = getattr(lib, "eva_release_order_v1", None)
+                    if order is not None:
+                        order.argtypes = [ctypes.c_uint8, ctypes.c_uint8]
+                        order.restype = ctypes.c_uint32
+                    wait = getattr(lib, "eva_worker_wait_v1", None)
+                    if wait is not None:
+                        wait.argtypes = [ctypes.c_double, ctypes.c_uint8, ctypes.c_uint8]
+                        wait.restype = ctypes.c_double
+                    voiceprint = getattr(lib, "eva_voiceprint_s16le_v1", None)
+                    if voiceprint is not None:
+                        voiceprint.argtypes = [ctypes.c_char_p, ctypes.c_size_t,
+                                               ctypes.POINTER(ctypes.c_double), ctypes.c_size_t]
+                        voiceprint.restype = ctypes.c_int32
+
                     _POLICY_ABI_READY = _bind_policy_symbols(lib)
                     _NATIVE_LIB = lib
                     return _NATIVE_LIB
@@ -347,6 +369,75 @@ def native_fft_power_512(windowed: Sequence[float]) -> list[float] | None:
     if rc != 0:
         return None
     return list(out_arr)
+
+
+def native_inventory(raw: str | bytes, *, wall: bool) -> bytes | None:
+    lib = get_native_rust_lib()
+    project = getattr(lib, "eva_inventory_v1", None)
+    free = getattr(lib, "eva_inventory_free_v1", None)
+    if project is None or free is None or not 1 <= len(raw) <= 8_388_608:
+        return None
+    data = raw.encode("utf-8") if isinstance(raw, str) else raw
+    if len(data) > 8_388_608:
+        return None
+    out = ctypes.c_void_p()
+    written = project(data, len(data), wall, ctypes.byref(out))
+    if not written:
+        return None
+    try:
+        return ctypes.string_at(out, written)
+    finally:
+        free(out, written)
+
+
+def worker_release_orders(count: int) -> tuple[tuple[int, ...], ...]:
+    """Compile each possible starting position outside the polling loop."""
+    if not 1 <= count <= 4:
+        raise ValueError("invalid worker release count")
+    order = getattr(get_native_rust_lib(), "eva_release_order_v1", None)
+    if order is None:
+        return tuple(tuple((i + j) % count for j in range(count)) for i in range(count))
+    rows = []
+    for first in range(count):
+        packed = order(count, first)
+        row = tuple(((packed >> (j * 8)) & 255) - 1 for j in range(count))
+        if sorted(row) != list(range(count)) or row[0] != first:
+            raise RuntimeError("invalid native worker order")
+        rows.append(row)
+    return tuple(rows)
+
+
+def worker_idle_delays(interval: float, multi: bool) -> tuple[float, ...]:
+    """Index by idle streak. The last delay applies to all longer streaks."""
+    wait = getattr(get_native_rust_lib(), "eva_worker_wait_v1", None)
+    if wait is not None:
+        values = tuple(wait(interval, multi, i) for i in range(11))
+        if not all(0.05 <= value <= 5 for value in values):
+            raise RuntimeError("invalid native worker delay")
+        return values
+    ceiling = max(interval, 0.75) if multi else 2.5
+    return tuple(interval if interval < 0.2 or i <= 4 else min(ceiling, interval * 1.5 ** (i - 4))
+                 for i in range(11))
+
+
+def native_voiceprint(pcm: bytes) -> tuple[tuple[float, ...], dict[str, int | float | None]] | None:
+    """One bounded call for a complete 16 kHz s16le clip. Older libraries use the fallback."""
+    extract = getattr(get_native_rust_lib(), "eva_voiceprint_s16le_v1", None)
+    if extract is None:
+        return None
+    values = (ctypes.c_double * 69)()
+    rc = extract(pcm, len(pcm), values, len(values))
+    if rc == -2:
+        raise ValueError("Onvoldoende stemgeluid gedetecteerd in audiofragment")
+    if rc != 0:
+        return None
+    return tuple(values[:64]), {
+        "voiced_frames": int(values[64]),
+        "pitched_frames": int(values[65]),
+        "f0_median_hz": round(values[66], 1) if values[65] else None,
+        "voicing_ratio": round(values[67], 3),
+        "rms_mean": round(values[68], 1),
+    }
 
 
 def native_pitch_correlations_512(pcm_frames: bytes) -> list[list[float]] | None:
