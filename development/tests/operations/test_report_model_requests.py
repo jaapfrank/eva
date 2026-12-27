@@ -174,3 +174,43 @@ def test_measurement_coverage_legacy_invalid_and_zero_are_distinct():
     assert report["all"]["instruction_characters_sum"] == 123
     assert report["follow_up"]["instruction_characters_sum"] is None
     assert report["model_phases"]["initial"]["phases"] == report["completed_turns"]["turns"] == 0
+
+
+def test_completed_transport_is_scoped_to_complete_conversation_requests():
+    turn = row(1, event="eva_model_turn", requests=3, completed_phases=2)
+    result = summarize([
+        row(1), row(2), row(2, 2, 1, input_tokens=9999), row(1, 2, 0), row(1, 3, 1, input_tokens=300),
+        turn, turn, row(3), row(3, 3, 1), row(3, event="eva_model_turn", requests=3, completed_phases=2),
+        row(4, event="eva_model_turn", requests=1, completed_phases=1), row(5), row(5, 2),
+        row(5, event="eva_model_turn", requests=1, completed_phases=1),
+    ])
+    linked = result["completed_turn_transport"]
+    assert linked["matched_turns"] == 1 and linked["unmatched_turns"] == 3
+    assert linked["initial"]["requests"] == 2 and linked["initial"]["duration_ms_sum"] == 20
+    assert linked["follow_up"]["requests"] == 1 and linked["follow_up"]["input_tokens"] == 300
+    assert linked["phase_one"]["maximum_growth_tokens"] == 200
+    assert linked["phase_one"]["cache_hit_and_growth_below_1500"] == 1
+    assert result["maximum_growth_tokens"] == 9899
+    assert "CANARY" not in json.dumps(result)
+
+
+def test_incomplete_or_evicted_turn_never_borrows_a_measurement():
+    turn = row(event="eva_model_turn", requests=2, completed_phases=2)
+    report = summarize([row(), *(row(i) for i in range(2, 1026)), row(1, 2, 1), turn])
+    linked = report["completed_turn_transport"]
+    assert (linked["matched_turns"], linked["unmatched_turns"]) == (0, 1)
+    assert linked["phase_one"]["cache_hits"] is None
+    assert linked["initial"]["duration_ms_sum"] is None
+    assert linked["follow_up"]["cache_read_percent"] is None
+
+
+def test_conflicting_dispatches_or_impossible_completed_phase_counts_are_unmatched():
+    report = summarize([
+        row(1, input_tokens=9999), row(1, input_tokens=111),
+        row(1, event="eva_model_turn", requests=1, completed_phases=1),
+        row(2), row(2, 2, 0), row(2, event="eva_model_turn", requests=2, completed_phases=2),
+        row(3), row(3, 2, 0), row(3, event="eva_model_turn", requests=2, completed_phases=1),
+    ])
+    linked = report["completed_turn_transport"]
+    assert linked["unmatched_turns"] == 2 and linked["matched_turns"] == 1
+    assert linked["initial"]["input_tokens"] == 200
