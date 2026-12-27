@@ -165,6 +165,6 @@ class OpsSandboxMixin:
         if gw.get("has_upstream_bearer"):
             _, tok = self._get_credentials(slugify_id(gateway_id, fallback="mcp_gw"))
             hdrs["Authorization"] = f"Bearer {tok}"
-        st, _, raw = self._http_request(gw["url"], "POST", gw["url"], headers=hdrs, body_bytes=b'{"jsonrpc":"2.0","id":"list-1","method":"tools/list","params":{}}', verify_tls=False)
+        st, _, raw = self._http_request(gw["url"], "POST", gw["url"], headers=hdrs, body_bytes=b'{"jsonrpc":"2.0","id":"list-1","method":"tools/list","params":{}}', verify_tls=True)
         tools = ((json.loads(raw.decode("utf-8", errors="replace")).get("result") or {}).get("tools") or []) if st == 200 and raw else []
         return [{"id": f"{gateway_id}:{t['name']}", "gatewayId": gateway_id, "name": t["name"], "description": str(t.get("description") or ""), "inputSchema": t.get("inputSchema") or {"type": "object", "properties": {}}, "integrationType": "MCP", "requestType": "SSE", "enabled": True, "deprecated": False, "reachable": True, "visibility": "private", "annotations": t.get("annotations") or {}} for t in tools[:64] if isinstance(t, dict) and isinstance(t.get("name"), str)]

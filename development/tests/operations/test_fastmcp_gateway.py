@@ -364,3 +364,77 @@ def test_historical_mcp_decorators_explicitly_classify_every_tool():
                 assert all(type(v) is bool for v in hints.values())
                 found.add(node.name)
     assert len(found) == 6
+
+
+def test_upstream_catalog_requires_trusted_certificate_and_matching_hostname(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import ssl
+    import subprocess
+
+    cert = tmp_path / "test-ca.pem"
+    key = tmp_path / "test-key.pem"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+        "-keyout", str(key), "-out", str(cert),
+    ], check=True, capture_output=True)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    received = []
+
+    class Catalog(BaseHTTPRequestHandler):
+        def do_POST(self):
+            message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, message["method"], self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": message["id"],
+                                         "result": {"tools": [{"name": "lookup"}]}}).encode())
+
+    hub = UniversalIntegrationHub(tmp_path / "test-runtime")
+    with HTTPServer(("127.0.0.1", 0), Catalog) as server:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            def register(host):
+                return hub.register_gateway({"name": host, "url": f"https://{host}:{server.server_port}/mcp",
+                                             "auth_type": "bearer", "auth_token": "fixture-value"})["id"]
+
+            local = register("localhost")
+            with pytest.raises(ssl.SSLCertVerificationError):
+                hub.discover_upstream_tools(local)
+            monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+            with pytest.raises(ssl.SSLCertVerificationError):
+                hub.discover_upstream_tools(register("127.0.0.1"))
+            assert not received
+            assert [row["name"] for row in hub.discover_upstream_tools(local)] == ["lookup"]
+            assert received == [("/mcp", "tools/list", "Bearer fixture-value")]
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)
+
+
+def test_rejected_catalog_certificate_returns_only_controlled_error(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import ssl
+
+    hub = UniversalIntegrationHub(tmp_path / "test-runtime")
+
+    def reject(_gateway_id):
+        raise ssl.SSLCertVerificationError("private-certificate-detail")
+
+    monkeypatch.setattr(hub, "discover_upstream_tools", reject)
+    registration = "test-registration-only-" + "x" * 24
+    gateway = ApplianceMcpGatewayServer(("127.0.0.1", 0), hub=hub,
+                                        gateway_token="g" * 40, registration_token=registration)
+    try:
+        async def app(scope, receive, send):
+            await gateway._asgi_app(scope, receive, send)
+
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/tools?gateway_id=test", headers={"Authorization": f"Bearer {registration}"})
+        assert response.status_code == 502
+        assert response.json() == {"error": "upstream_certificate_invalid"}
+    finally:
+        gateway.server_close()
