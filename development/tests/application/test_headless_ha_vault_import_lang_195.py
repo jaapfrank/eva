@@ -40,7 +40,8 @@ def _make_service(tmp_path: Path) -> ApplianceSetupService:
     ws = tmp_path / "ws"
     rt = tmp_path / "rt"
     repo = Path(__file__).resolve().parents[3]
-    return ApplianceSetupService(workspace=ws, repo_root=repo, runtime_root=rt, dry_run_apply=True)
+    return ApplianceSetupService(workspace=ws, repo_root=repo, runtime_root=rt, dry_run_apply=True,
+                                 http_get_json=lambda _url: (0, None))
 
 
 def _paired_client(service: ApplianceSetupService) -> TestClient:
@@ -697,3 +698,52 @@ def test_ha_pooled_transport_and_assist_ws_consolidation_75(tmp_path: Path, monk
     assert res_up["ok"] is True and res_up["http_status"] == 200 and res_up["data"] == {"message": "API running."}
 
 
+
+
+def test_malformed_health_reply_preserves_other_services_and_guest_view(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    requests = []
+
+    class Health(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            if self.path == "/health":
+                self.wfile.write(b"GET /health HTTP/1.1\r\n\r\n")
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ready":true}')
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Health) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}"
+            service = ApplianceSetupService(
+                workspace=tmp_path / "ws", repo_root=Path(__file__).resolve().parents[3],
+                runtime_root=tmp_path / "rt", dry_run_apply=True,
+                hindsight_url=url, core_base_url=url, dashboard_proxy_url=url,
+            )
+            hub = service._integration_hub()
+            hub.record_connection_request({
+                "service_id": "private_fixture", "title": "Synthetic account", "service_kind": "rest_api",
+                "default_url": "https://service.invalid", "auth_mode": "bearer_token",
+                "instructions_nl": "Test", "doel_na_koppeling": "Test",
+            })
+            assert hub.get_pending_connection()
+            state = service._load_state()
+            state["guest_mode_active"] = True
+            service._save_state(state)
+            status = service._runtime_health()
+            assert "/health" in requests
+            assert status["hindsight_healthy"] is False
+            assert status["core_ready"] is True and status["dashboard_proxy_ready"] is True
+            stage = service.living_stage_snapshot()
+            assert stage["household"]["guest_mode_active"] is True
+            assert stage["integrations"]["pending_request"] is None
+            assert stage["integrations"]["services"] == []
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #364 · Bij HTTPS controleert Eva de hostnaam en het certificaat van de gereedschapsdienst. Een onafhankelijke externe functieproef via Instellingen blijft open.
+Volgende stap: 27 december · #100 · Een ongeldig HTTP-antwoord van de geheugenservice onderbreekt de overige statuscontroles en de gastweergave niet meer.
 
 ## Voortgang
 

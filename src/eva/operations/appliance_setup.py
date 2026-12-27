@@ -1204,7 +1204,7 @@ class ApplianceSetupService:
             except (UnicodeDecodeError, json.JSONDecodeError):
                 body = None
             return resp.status, body if isinstance(body, dict) else None
-        except OSError:
+        except (OSError, http.client.HTTPException):
             return 0, None
         finally:
             conn.close()
