@@ -15,6 +15,7 @@ def test_digital_transport_receipt_only_counts_once_for_the_resumed_goal(databas
         goal, = (row for row in audit(database).values() if row.goals)
         assert goal.goals == goal.goals_saved == goal.saved_after_resume == 1
         assert goal.saved_offered == goal.goals_offered == 0
+        assert goal.saved_dashboard == goal.saved_dashboard_unclaimed == 0
         return goal
 
     assert only_goal().saved_unclaimed == 1
