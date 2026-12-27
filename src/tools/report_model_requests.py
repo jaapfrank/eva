@@ -16,7 +16,12 @@ by_model_route separates initial and follow-up dispatches. Durations measure
 the complete transport request, not first output or wall-clock time per task.
 phase_one_exclusions counts adjacent transitions with known usage excluded
 by identity. A model change takes precedence when both dimensions change.
-Only the 1,024 most recent groups are retained for pairing and deduplication.
+instruction_characters counts Unicode code points on the outgoing request.
+model_phases covers adapter execution including retries, excluding external tools
+between phases. completed_turns counts normal conversation returns with dispatches.
+Successful phases include tool calls. Neither counter establishes delivery.
+Transport pairing keeps 1,024 recent groups. Phase and turn summaries share
+a separate duplicate filter covering the last 1,024 accepted summaries.
 """
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -46,6 +51,7 @@ def _bucket() -> dict[str, Any]:
     return dict.fromkeys((
         "requests", "usage_known", "input_tokens", "output_tokens", "cache_known",
         "cache_hits", "cache_measured_input_tokens", "cached_input_tokens",
+        "instructions_known", "instruction_characters_sum",
         "duration_known", "duration_ms_sum", "catalog_compared", "catalog_changed",
     ), 0)
 
@@ -62,6 +68,10 @@ def _add(row: dict[str, Any], bucket: dict[str, Any]) -> None:
             bucket["cache_hits"] += int(cached > 0)
             bucket["cached_input_tokens"] += cached
             bucket["cache_measured_input_tokens"] += incoming
+    characters = row.get("instruction_characters")
+    if _count(characters):
+        bucket["instructions_known"] += 1
+        bucket["instruction_characters_sum"] += characters
     duration = row.get("duration_ms")
     if _count(duration):
         bucket["duration_known"] += 1
@@ -102,7 +112,39 @@ def _pair_bucket() -> dict[str, Any]:
                 cache_known_below_1500=0, cache_hit_and_growth_below_1500=0)
 
 
+def _add_summary(row: dict[str, Any], recent: OrderedDict[tuple[str, int, int], None],
+                 phases: dict[str, dict[str, int]], turns: dict[str, int]) -> None:
+    event, group, requests = (row.get(k) for k in ("event", "request_group", "requests"))
+    if not (_count(group) and _count(requests) and requests > 0):
+        return
+    if event == "eva_model_turn":
+        count = row.get("completed_phases")
+        if not _count(count) or count > requests or (event, group, 0) in recent:
+            return
+        recent[event, group, 0] = None
+        turns["turns"] += 1
+        turns["requests"] += requests
+        turns["completed_phases"] += count
+    elif event == "eva_model_phase":
+        phase, duration, ok = (row.get(k) for k in ("phase_index", "duration_ms", "completed"))
+        if not (_count(phase) and _count(duration) and _count(ok) and ok <= 1):
+            return
+        if (event, group, phase) in recent:
+            return
+        recent[event, group, phase] = None
+        bucket = phases["initial" if phase == 0 else "follow_up"]
+        bucket["phases"] += 1
+        bucket["failed"] += 1 - ok
+        bucket["requests"] += requests
+        bucket["duration_ms_sum"] += duration
+    if len(recent) > 1024:
+        recent.popitem(last=False)
+
+
 def summarize(lines: Iterable[str]) -> dict[str, Any]:
+    summaries: OrderedDict[tuple[str, int, int], None] = OrderedDict()
+    phases = {k: dict(phases=0, failed=0, requests=0, duration_ms_sum=0) for k in ("initial", "follow_up")}
+    turns = dict(turns=0, requests=0, completed_phases=0)
     buckets = {key: _bucket() for key in ("all", "initial", "follow_up")}
     by_catalog = {
         key: _pair_bucket()
@@ -115,13 +157,16 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
     pairs = passed = skipped = duplicates = evictions = 0
     peak = None
     for line in lines:
-        if len(line) > 16384 or "eva_model_transport" not in line:
+        if len(line) > 16384 or "eva_model_" not in line:
             continue
         try:
             row = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if not isinstance(row, dict) or row.get("event") != "eva_model_transport":
+        if not isinstance(row, dict):
+            continue
+        if row.get("event") != "eva_model_transport":
+            _add_summary(row, summaries, phases, turns)
             continue
         group, index, phase = (row.get(k) for k in ("request_group", "request_index", "phase_index"))
         if not (_count(group) and _count(index) and index > 0 and _count(phase)):
@@ -169,6 +214,8 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
     for counts in (*buckets.values(), *by_catalog.values(), *grouped):
         if "cache_known_below_1500" in counts and not counts["cache_known_below_1500"]:
             counts["cache_hit_and_growth_below_1500"] = None
+        if not counts["instructions_known"]:
+            counts["instruction_characters_sum"] = None
         denominator = counts["cache_measured_input_tokens"]
         counts["cache_read_percent"] = round(100 * counts["cached_input_tokens"] / denominator, 2) if denominator else None
         for field in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_measured_input_tokens",
@@ -178,7 +225,8 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
             if not counts[coverage]:
                 counts[field] = None
     parts = [dict(model=m, route=r, **groups[m, r]) for m, r in sorted(groups)]
-    return {**buckets, "phase_one_by_catalog": by_catalog, "by_model_route": parts,
+    return {**buckets, "model_phases": phases, "completed_turns": turns,
+            "phase_one_by_catalog": by_catalog, "by_model_route": parts,
             "phase_one_exclusions": exclusions, "unclassified_requests": unclassified,
             "groups_evicted": evictions, "unscoped_records": skipped, "duplicate_or_out_of_order": duplicates,
             "phase_one_pairs": pairs, "growth_below_1500": passed, "maximum_growth_tokens": peak}

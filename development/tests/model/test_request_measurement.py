@@ -26,6 +26,7 @@ def test_sdk_retry_uses_the_same_phase_without_counting_local_estimates(tmp_path
         _generate(model, available_actions=(TOOL.name,))
     first, retry, following = rows = observations(capsys)
     assert len(requests) == len(rows) == 3
+    assert [r["instruction_characters"] for r in rows] == [len(req["instructions"]) for req in requests]
     assert len({row["request_group"] for row in rows}) == 1
     assert [row["request_index"] for row in rows] == [1, 2, 3]
     assert [row["phase_index"] for row in rows] == [0, 0, 1]
@@ -112,3 +113,47 @@ def test_direct_observation_does_not_require_usage_or_a_working_log(tmp_path, mo
 
     monkeypatch.setattr("eva.adapters.model.openai_codex_provider.print", broken, raising=False)
     assert model._request({"input": []}) == ("CANARY", None)
+
+
+def test_phase_time_includes_retry_and_excludes_gap_between_calls(monkeypatch, capsys):
+    from eva.application import request_measurement as metrics
+    from tools.report_model_requests import summarize
+
+    clock = [0.0]
+    monkeypatch.setattr(metrics, "monotonic", lambda: clock[0])
+    with request_series(conversation=True):
+        with metrics.request_phase():
+            for _ in range(2):
+                call = metrics.RequestMeasurement({"instructions": "éCANARY"}, route="sdk")
+                clock[0] += 0.1
+                call.finish()
+                assert call.fields["instruction_characters"] == 7
+                assert "CANARY" not in repr(vars(call))
+                clock[0] += 0.2
+        clock[0] += 80
+        with pytest.raises(RuntimeError), metrics.request_phase():
+            metrics.RequestMeasurement({}, route="direct")
+            clock[0] += 0.4
+            raise RuntimeError("CANARY")
+    lines = capsys.readouterr().out.splitlines()
+    assert "CANARY" not in repr(lines)
+    first, failed, turn = map(json.loads, lines)
+    assert first["duration_ms"] == 600 and failed["duration_ms"] == 400
+    assert turn["completed_phases"] == 1 and turn["requests"] == 3
+    summary = summarize(lines + lines)
+    assert summary["model_phases"]["initial"]["duration_ms_sum"] == 600
+    assert summary["model_phases"]["follow_up"]["failed"] == 1
+    assert summary["completed_turns"] == dict(turns=1, requests=3, completed_phases=1)
+
+
+def test_no_turn_for_probes_private_series_or_aborted_conversation(capsys):
+    from eva.application import request_measurement as metrics
+
+    with request_series(conversation=True), metrics.request_phase():
+        pass
+    with request_series(), metrics.request_phase():
+        metrics.RequestMeasurement({}, route="direct")
+    with pytest.raises(ValueError), request_series(conversation=True), metrics.request_phase():
+        metrics.RequestMeasurement({}, route="sdk")
+        raise ValueError()
+    assert [json.loads(s)["event"] for s in capsys.readouterr().out.splitlines()] == ["eva_model_phase"] * 2

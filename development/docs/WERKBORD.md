@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 26 december · #344 · Het dashboard controleert de eigenaar en privékoppeling opnieuw na het lezen van beide leerrapporten. 31 tests op bron en installatiekandidaat slagen, inclusief intrekking en verandering van privékoppeling tijdens de aanvraag. De beoordeling van werkelijk later gebruik blijft open.
+Volgende stap: 27 december · #73 · De metingen zijn actief. 260 controles en twee geïsoleerde lampseries slagen. De echte groeigrens blijft open. Controleer bij #184 de afscherming bij overdracht van scherm naar privékanaal.
 
 ## Voortgang
 
