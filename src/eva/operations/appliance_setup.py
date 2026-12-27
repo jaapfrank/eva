@@ -70,6 +70,7 @@ from eva.operations.appliance_core_reply import PROVIDER_RATE_LIMITED, read_core
 from eva.application.character_style import PRIVATE_FILE, STYLE_FILE, humour_axis, public_axes
 from eva.operations.character_examples import GROUNDING_RULE, build_example_responses, refresh_stale_tone
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
+from eva.operations.appliance_database_layout import database_layout
 from eva.operations.appliance_memory import hindsight_allocator_env, postgres_cache_mb
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
 from eva.operations.voice_speaker_routing import (
@@ -2499,13 +2500,14 @@ class ApplianceSetupService:
         return probe_telegram_bot_username(token, timeout_seconds=5.0)
 
     def _compose_yaml(self, state: Mapping[str, Any], arch: str) -> str:
+        layout = database_layout(self.runtime_root, POSTGRES_IMAGE)
         tier_profile = HARDWARE_TIERS[state["hardware"]["tier"]]
         hindsight_image = HINDSIGHT_IMAGES_BY_ARCH.get(arch, HINDSIGHT_IMAGES_BY_ARCH["amd64"])
         return "\n".join(
             (
                 "services:",
                 "  postgres:",
-                f"    image: {POSTGRES_IMAGE}",
+                f"    image: {layout.image}",
                 "    container_name: eva2-local-postgres",
                 "    restart: unless-stopped",
                 f'    command: ["postgres", "-c", "shared_buffers={postgres_cache_mb(self.runtime_root, tier_profile.postgres_shared_buffers_mb)}MB", "-c", "plan_cache_mode=force_custom_plan"]',
@@ -2517,7 +2519,7 @@ class ApplianceSetupService:
                 "      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password",
                 "    volumes:",
                 f"      - {self.runtime_root}/pg-secret/postgres-password:/run/secrets/postgres_password:ro",
-                "      - eva2-local-postgres:/var/lib/postgresql/data",
+                f"      - {layout.server_mount}",
                 "    healthcheck:",
                 '      test: ["CMD-SHELL", "pg_isready -U postgres -d eva2"]',
                 "      interval: 30s",
@@ -2530,7 +2532,7 @@ class ApplianceSetupService:
                 "    container_name: eva2-local-hindsight",
                 "    restart: unless-stopped",
                 "    init: true",
-                '    command: ["hindsight-api"]',
+                *layout.memory_start,
                 "    ports:",
                 '      - "127.0.0.1:44672:8888"',
                 "    environment:",
@@ -2561,7 +2563,7 @@ class ApplianceSetupService:
                 "    volumes:",
                 f"      - {self.runtime_root}/hindsight-access:/home/hindsight/.codex:ro",
                 f"      - {self.runtime_root}/hindsight-access/auth.lock:/home/hindsight/.codex/auth.lock:rw",
-                "      - eva2-local-hindsight:/home/hindsight/.pg0",
+                f"      - {layout.memory_mount}",
                 "    healthcheck:",
                 "      test:",
                 "        - CMD",
@@ -2574,10 +2576,7 @@ class ApplianceSetupService:
                 "      start_period: 120s",
                 "",
                 "volumes:",
-                "  eva2-local-postgres:",
-                "    name: eva2-local-postgres",
-                "  eva2-local-hindsight:",
-                "    name: eva2-local-hindsight",
+                *layout.volumes,
                 "",
             )
         )
