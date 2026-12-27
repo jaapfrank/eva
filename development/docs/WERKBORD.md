@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #184 · Privéantwoord opnieuw getoetst aan toestemming en sessie, ook bij een beschadigd antwoord. Schermdienst bij rust bijgewerkt. Fysieke kanaalwissel blijft open. Volgende controle betreft het uitvoeringsbewijs bij #342.
+Volgende stap: 27 december · #342 · Herkomst van resultaten en privacygrens op twee tijdvakken gecontroleerd. De volgende echte overdracht blijft open. Controleer vervolgens #340 en de overige spraakproeven op de gezamenlijke versie.
 
 ## Voortgang
 

@@ -22,6 +22,9 @@ WITH RECURSIVE bounds AS (
            w.work_id, w.parent_task_id, w.generation, w.created_at, w.completed_at, w.state,
            w.spec_payload->>'execution_id' AS root_id,
            w.spec_payload->'source' AS source,
+           (w.spec_payload->'source'->>'principal_id'=w.owner_principal_id::text
+             AND w.spec_payload->'source'->>'conversation_id'='dashboard:' || w.principal_binding_id::text)
+             AS dashboard_origin,
            w.spec_payload->>'source_ingress_sha256' AS ingress,
            (w.spec_payload->>'audience'='private'
              AND w.spec_payload->'source'->'audience'->>'kind'='private_person'
@@ -148,7 +151,12 @@ SELECT a.kind, a.category, count(*) AS attempts, count(*) FILTER (WHERE a.resume
        count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop
          AND g.result_acknowledged) AS goals_saved_ack,
        count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop
-         AND g.generations>1 AND g.saved) AS saved_after_resume
+         AND g.generations>1 AND g.saved) AS saved_after_resume,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop AND g.saved
+         AND a.dashboard_origin) AS saved_dashboard,
+       count(*) FILTER (WHERE g.generations=g.last_generation AND NOT g.had_stop AND g.saved
+         AND NOT g.result_claimed AND a.dashboard_origin)
+         AS saved_dashboard_unclaimed
 FROM attempts a LEFT JOIN lineage l USING (tenant_id, installation_id, work_id)
 LEFT JOIN goals g ON (g.tenant_id,g.installation_id,g.root_id)=(a.tenant_id,a.installation_id,a.work_id)
 GROUP BY a.kind, a.category ORDER BY a.kind, a.category;
