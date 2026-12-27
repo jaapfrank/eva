@@ -4,6 +4,28 @@
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+// Serde structs also accept positional arrays. HA requires JSON objects:
+// never turn an invalid row into an actionable control.
+struct Object<T>(T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Map<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Map<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Map(std::marker::PhantomData))
+    }
+}
+
 #[derive(Deserialize)]
 struct Message<'a> {
     #[serde(borrow)]
@@ -76,7 +98,7 @@ struct Attributes<'a> {
 }
 
 fn read_attrs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Attributes<'de>>, D::Error> {
-    Attributes::deserialize(d).map(Some)
+    Object::<Attributes>::deserialize(d).map(|Object(a)| Some(a))
 }
 impl Attributes<'_> {
     fn write(&self, out: &mut Vec<u8>, wall: bool) {
@@ -124,7 +146,7 @@ fn project(input: &[u8], wall: bool) -> Option<Vec<u8>> {
     let payload = if wall {
         input
     } else {
-        let msg: Message = serde_json::from_slice(input).ok()?;
+        let Object(msg): Object<Message> = serde_json::from_slice(input).ok()?;
         if msg.kind != "result" || !msg.success {
             return None;
         }
@@ -162,7 +184,7 @@ impl<'de> serde::de::Visitor<'de> for Rows<'_> {
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         let Self { out, wall } = self;
         out.push(b'[');
-        while let Some(row) = seq.next_element::<State>()? {
+        while let Some(Object(row)) = seq.next_element::<Object<State>>()? {
             if wall {
                 let eid: String =
                     serde_json::from_str(row.entity_id.get()).map_err(serde::de::Error::custom)?;
@@ -244,6 +266,16 @@ pub unsafe extern "C" fn eva_inventory_free_v1(ptr: *mut u8, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_positional_arrays_instead_of_inventing_controls() {
+        let padding = "x".repeat(256);
+        let invalid = serde_json::json!([["light.x",{"ignored":padding},"on"]]);
+        let frame = serde_json::json!({"success":true,"id":4,"type":"result","result":invalid});
+        assert!(project(invalid.to_string().as_bytes(), true).is_none());
+        assert!(project(frame.to_string().as_bytes(), false).is_none());
+        assert!(project(br#"[{"entity_id":"light.x","attributes":[]}]"#, true).is_none());
+        assert!(project(br#"[[],4,"result",true]"#, false).is_none());
+    }
     #[test]
     fn only_display_fields() {
         let data=br#"[{"entity_id":"sensor.test"},{"entity_id":"light.one","attributes":{"token":"secret","friendly_name":"test","entity_id":[]}}]"#;
