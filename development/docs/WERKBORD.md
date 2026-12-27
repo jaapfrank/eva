@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #368 · De proef controleert de uitgaande rol, taal en rechten ook bij een directe wandstart. De hoorbare vervolgvraag op een echt apparaat blijft open.
+Volgende stap: 27 december · #72 · De opnameproef controleert vier schermroutes en bewaakt de terugval voor oudere browsers. De fysieke microfoon en het rustverbruik blijven te meten.
 
 ## Voortgang
 

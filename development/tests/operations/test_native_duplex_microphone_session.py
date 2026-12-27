@@ -17,7 +17,7 @@ ROOT = Path(__file__).parents[3]
 
 def load(name):
     spec = importlib.util.spec_from_file_location(
-        "session_test_" + name, ROOT / f"experiments/native-duplex-v1/{name}.py")
+        "session_test_" + name, ROOT / f"development/archive/history/eva2/experiments/native-duplex-v1/{name}.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)

@@ -7,7 +7,7 @@ import subprocess
 from test_native_duplex_speaker_wire import wire
 
 ROOT = Path(__file__).parents[3]
-EXPERIMENT = ROOT / "experiments/native-duplex-v1"
+EXPERIMENT = ROOT / "development/archive/history/eva2/experiments/native-duplex-v1"
 
 
 def test_native_input_driver_orders_stop_and_capture_and_rejects_old_audio(tmp_path):
