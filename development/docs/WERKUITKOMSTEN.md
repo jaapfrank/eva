@@ -50,9 +50,17 @@ Voor de volgende maten is de noemer `goals - goals_with_stop`. Elke hervatting m
 | `first_failed` | Eerste poging als mislukt vastgelegd |
 | `first_unresolved` | Na de eerste poging was de uitkomst onzeker of was hulp nodig |
 | `goals_saved` | Er is een resultaat opgeslagen |
+| `goals_offered` | Een privékanaal bevestigde het aanbieden van minstens één terugmelding, ook bij een fout |
+| `goals_receipted` | Er is een transportbewijs voor minstens één terugmelding, ook bij een fout |
+| `saved_unclaimed` | Resultaat opgeslagen, zonder geregistreerde reservering voor de automatische overdracht in dit tijdvak |
+| `saved_unconfirmed` | Een kanaal reserveerde het resultaat, maar er ontbreekt zowel aanbodbevestiging als transportbewijs |
+| `saved_offered` | Een privékanaal bevestigde het aanbieden van het opgeslagen resultaat |
+| `saved_receipted` | Het transportbewijs hoort bij de poging die het resultaat opleverde |
 | `goals_ack` | Ten minste één terugmelding met kanaalbewijs, ook bij een fout |
 | `goals_saved_ack` | Het kanaalbewijs hoort bij de poging die het resultaat opleverde |
 | `saved_after_resume` | De opdracht kreeg pas bij een hervatting een resultaat |
+
+Tel aanbod en transportbewijs niet bij elkaar op. Eén opdracht kan beide hebben. Gebruik `goals_ack` en `goals_saved_ack` voor de unieke aantallen. De som van `saved_unclaimed`, `saved_unconfirmed` en `goals_saved_ack` is gelijk aan `goals_saved`. De telling bewijst geen menselijk lezen of horen. Handmatig openen via het overzicht valt buiten de automatische overdracht.
 
 Een hervatting kan dezelfde aanpak gebruiken. Voor een aantoonbaar alternatief zijn afzonderlijke uitvoeringsbewijzen nodig. Een opgeslagen resultaat bewijst op zichzelf geen externe wijziging. De [herstelproef](../tests/postgres/test_work_goal_audit.py) houdt een vroege foutmelding en de latere terugmelding van het resultaat uit elkaar.
 
