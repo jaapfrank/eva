@@ -7,7 +7,8 @@ for line in sys.stdin.buffer:
     if current is None:
         if line.startswith(b"COPY "):
             current = line.split()[1]
-            assert current not in tbls
+            if current in tbls:
+                raise ValueError('duplicate COPY section')
             tbls[current] = []
         elif line.startswith(b"SELECT pg_catalog.setval("):
             tbls[line.split(b"'")[1]] = [hashlib.sha256(line).digest()]
@@ -15,6 +16,7 @@ for line in sys.stdin.buffer:
         current = None
     else:
         tbls[current].append(hashlib.sha256(line).digest())
-assert current is None and len(tbls) >= 30
+if current is not None or len(tbls) < 30:
+    raise ValueError('incomplete table inventory')
 for table, rows in sorted(tbls.items()):
     print(table.decode(), len(rows), hashlib.sha256(b"".join(sorted(rows))).hexdigest())

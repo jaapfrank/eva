@@ -1,5 +1,4 @@
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -8,8 +7,15 @@ from eva.operations.appliance_setup import ApplianceSetupService
 
 
 def compose(root):
-    return ApplianceSetupService._compose_yaml(
-        SimpleNamespace(runtime_root=root),
+    service = ApplianceSetupService(
+        workspace=root / "work",
+        runtime_root=root,
+        repo_root=Path(__file__).resolve().parents[3],
+        codex_auth_file=root / "auth.json",
+        dry_run_apply=True,
+        http_get_json=lambda _url: (0, None),
+    )
+    return service._compose_yaml(
         {"hardware": {"tier": "performance"}, "profile": {}},
         "amd64",
     )
@@ -20,7 +26,7 @@ def test_switch_requires_verified_pair_and_never_renders_secrets(tmp_path: Path)
     assert "/home/hindsight/.pg0" in original
     marker = tmp_path / "shared-postgres-18"
     secret = tmp_path / "secrets" / "hindsight-database-url"
-    secret.parent.mkdir()
+    secret.parent.mkdir(exist_ok=True)
     marker.write_text("eva2-local-pg18\n")
     with pytest.raises(ValueError):
         compose(tmp_path)
