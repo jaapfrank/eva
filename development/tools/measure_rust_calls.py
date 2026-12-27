@@ -35,7 +35,7 @@ def measure() -> None:
             fallback = median(repeat(run, number=count, repeat=5))
         result = run()
         native = median(repeat(run, number=count, repeat=5))
-        if name == "voice/features":
+        if isinstance(result, tuple) and isinstance(reference, tuple):
             if result[1] != reference[1] or math.dist(result[0], reference[0]) > 1e-8:
                 raise RuntimeError("voice features differ")
         elif result != reference:
