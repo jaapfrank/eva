@@ -14,18 +14,18 @@ from tempfile import TemporaryDirectory
 from tests.api.test_appliance_wizard import _paired_client, _service
 
 
-def _envelope(pcm: bytes) -> list[float]:
+def _envelope(pcm: bytes, samples_per_bin: int = 160) -> list[float]:
     """RMS in 10 ms bins, independent of the microphone's high-pass filter phase."""
     samples = array("h", pcm)
     return [
-        math.sqrt(sum(x * x for x in samples[i : i + 160]) / 160)
-        for i in range(0, len(samples), 160)
+        math.sqrt(sum(x * x for x in samples[i : i + samples_per_bin]) / samples_per_bin)
+        for i in range(0, len(samples), samples_per_bin)
     ]
 
 
-def _opening_fit(expected: bytes, received: bytes) -> float:
+def _opening_fit(expected: bytes, received: bytes, *, peer: bool = False) -> float:
     """Compare the full signal across pre-roll, Web Audio block offsets and end silence."""
-    a, b = _envelope(expected), _envelope(received)
+    a, b = _envelope(expected), _envelope(received, 480 if peer else 160)
     norm = math.hypot(*a) * math.hypot(*b)
     assert norm > 0, "Empty synthetic speech or silent opening"
 
@@ -58,9 +58,20 @@ _PEER_METER = b"""
 class PeerMeter extends AudioWorkletProcessor {
     process(inputs, outputs) {
         const channel = inputs[0][0] ?? outputs[0][0];
-        const pcm = Int16Array.from(channel,
-            x => Math.max(-32768, Math.min(32767, x * 32768)));
-        this.port.postMessage({frame:currentFrame, pcm}, [pcm.buffer]);
+        // Post one native 10 ms block at a time, carrying the remainder
+        // across render quanta. Never fill in missing frames.
+        if (this.next !== currentFrame) this.used = 0;
+        this.next = currentFrame + channel.length;
+        for (let i = 0; i < channel.length; i++) {
+            if (!this.used) this.block = new Int16Array(480);
+            this.block[this.used++] = Math.max(-32768, Math.min(32767, channel[i] * 32768));
+            if (this.used === this.block.length) {
+                const pcm = this.block;
+                const frame = currentFrame + i + 1 - pcm.length;
+                this.port.postMessage({frame, pcm}, [pcm.buffer]);
+                this.used = 0;
+            }
+        }
         return true;
     }
 }
@@ -112,8 +123,11 @@ fake.capture = async (peer, ctx, out, reply) => {
     };
     // Finish loading before SDP negotiation. A late attachment would miss
     // the beginning without leaving a gap between the recorded blocks.
-    const input = new AudioContext({sampleRate:16000});
+    // Measure decoded samples on an independent clock at the Opus
+    // rate. Downsampling on the playout thread adds another timing boundary.
+    const input = new AudioContext({sampleRate:48000});
     await input.suspend();
+    if (input.sampleRate !== 48000) throw new Error('Unexpected fixture clock');
     await input.audioWorklet.addModule('/fixture-peer-meter.js');
     peer.ontrack = async ({track, receiver}) => {
         // Balance receiver acceleration against stretching during startup.
@@ -145,7 +159,10 @@ fake.capture = async (peer, ctx, out, reply) => {
                 }
             }
         };
-        fake.drain = () => btoa(chunks.splice(0).join(''));
+        fake.drain = () => {
+            if (fake.captureGap) throw new Error('Missing audio worklet blocks ' + JSON.stringify(fake.captureGap));
+            return btoa(chunks.splice(0).join(''));
+        };
         mic.connect(meter);
         meter.connect(input.destination);
         await input.resume();
@@ -419,7 +436,7 @@ def verify_display_wake(browser, pcm_path: Path, reply: bytes, loopback: str) ->
                     page.evaluate("fake.play(null)")
                     page.wait_for_timeout(650)
                     assert page.evaluate("fake.rtc.readyState==='open' && fake.original.readyState==='live'")
-                    assert sum(x > 300 for x in _envelope(base64.b64decode(page.evaluate("fake.drain()")))) >= 70
+                    assert sum(x > 300 for x in _envelope(base64.b64decode(page.evaluate("fake.drain()")), 480)) >= 70
                     page.evaluate("fake.reply()")
                     page.wait_for_timeout(1100)
                 devtools.detach()
@@ -496,9 +513,7 @@ def _verify_rtp_turn(page, pcm, choice, delay, calls, handoffs, errors, *, tap=F
     assert sender_fit >= 0.9, ("Opening lost before RTP", sender_fit)
     print("Sender fit", round(sender_fit, 3), "peer delay", delay, flush=True)
     print("Decoded audio", page.evaluate("fake.peerStats()"), flush=True)
-    gap = page.evaluate("fake.captureGap")
-    assert gap is None, ("Missing audio worklet blocks", gap)
-    fit = _opening_fit(pcm, opening)
+    fit = _opening_fit(pcm, opening, peer=True)
     assert fit >= 0.9, ("Opening lost or duplicated over RTP", fit)
     assert calls == ([] if tap else ["handoff"]) and not errors, (calls, errors)
     if tap:
@@ -526,7 +541,7 @@ def _verify_rtp_turn(page, pcm, choice, delay, calls, handoffs, errors, *, tap=F
     # input is generated. Check duration as well as the first live packet.
     page.wait_for_timeout(1350)
     live = base64.b64decode(page.evaluate("fake.drain()"), validate=True)
-    active = [i for i, x in enumerate(_envelope(live)) if x > 300]
+    active = [i for i, x in enumerate(_envelope(live, 480)) if x > 300]
     assert len(active) >= 80, ("Restored live microphone was silent or incomplete", len(active))
     print("Live signal arrival and duration (ms)", active[0]*10, len(active)*10, flush=True)
     result = page.evaluate("""() => ({

@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #105 · De interactieve modelwissel A-B-A bereikte per beurt één lokale ontvanger. De overige routes hebben eigen grenzen. Onderzoek eerst het gemeten tijdverlies bij de WebRTC-ontvanger in #353.
+Volgende stap: 27 december · #353 · De meetontvanger toetst op 48 kHz de volledige openingszin, de hervatte microfoon en vervolgbeurten. Fysieke hoorproef blijft open. Controleer de gecombineerde GitHub-versie, de video en de gepubliceerde gateway.
 
 ## Voortgang
 
