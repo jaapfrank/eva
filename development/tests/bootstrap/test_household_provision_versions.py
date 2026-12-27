@@ -127,6 +127,31 @@ def test_reviewed_source_applies_and_undo_restores_actual_bytes_and_same_identit
     assert all(call['action']=='status' if 'action' in call else True for call in f.calls)
 
 
+@pytest.mark.parametrize('retry_undo', [False, True])
+def test_old_version_request_cannot_reverse_a_later_rollback(version_host, retry_undo):
+    f = version_host
+    staged = stage(f)
+    change = (f.pid, staged['selected_version_id'], staged['receipt']['revision'],
+              f.pointer['binding_sha256'], 'install-reviewed-source')
+    applied = f.host.change(*change)
+    undo = (f.pid, None, applied['receipt']['revision'],
+            applied['enrollment']['binding_sha256'], 'restore-original')
+    restored = f.host.change(*undo, undo=True)
+    if retry_undo:
+        f.host.change(f.pid, None, restored['receipt']['revision'],
+                      restored['enrollment']['binding_sha256'], 'restore-reviewed', undo=True)
+    before = f.host.history(f.pid)
+    files = (f.path, f.review_path, f.enrollment_path)
+    original = [path.read_bytes() for path in files]
+
+    # The delayed request still has an old preparation receipt in the timeline.
+    with pytest.raises(ValueError, match='revision'):
+        f.host.change(*(undo if retry_undo else change), undo=retry_undo)
+    assert [path.read_bytes() for path in files] == original
+    assert f.host.history(f.pid) == before
+    assert f.host.pending_overview() is None
+
+
 @pytest.mark.parametrize('fault',['not_accepted','wrong_owner','changed_code','old_proof_only'])
 def test_version_host_refuses_unreviewed_or_changed_publication(version_host,fault):
     f=version_host

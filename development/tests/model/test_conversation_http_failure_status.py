@@ -1,6 +1,6 @@
 """Offline urllib failure metadata: preserve behavior, retain only a valid status."""
 import io
-import threading
+from pathlib import Path
 import urllib.error
 
 import pytest
@@ -10,13 +10,12 @@ from eva.adapters.model.pydantic_conversation import PydanticConversationModel
 
 
 def model():
-    value = object.__new__(PydanticConversationModel)
-    value._endpoint = "https://example.invalid/offline-only"
-    value._timeout_seconds = 1
-    value._credential_lock = threading.Lock()
-    value._rejected_token_sha256 = None
-    value._resource_budget = None
-    value._admit_request = lambda *args, **kwargs: None
+    value = PydanticConversationModel(
+        auth_file=Path("unused-offline-auth"),
+        endpoint="https://example.invalid/offline-only",
+        model="offline-test",
+        timeout_seconds=1,
+    )
     value._load_auth = lambda: ("OFFLINE_ACCESS", "OFFLINE_ACCOUNT")
     value._jwt_expiry = lambda token: None
     return value

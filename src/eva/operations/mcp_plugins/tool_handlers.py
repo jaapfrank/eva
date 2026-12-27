@@ -33,7 +33,7 @@ def use_vault_service(hub: UniversalIntegrationHub, args: dict[str, Any]) -> dic
 
 
 def build_and_run_capability(hub: UniversalIntegrationHub, args: dict[str, Any]) -> dict[str, Any]:
-    return hub.handle_capability_tool(args)
+    return hub.handle_capability_tool(args, autonomous=True)
 
 
 def beheer_gezins_kennisbank(hub: UniversalIntegrationHub, args: dict[str, Any]) -> dict[str, Any]:
@@ -69,7 +69,7 @@ def beheer_dagelijkse_automatiseringen(hub: UniversalIntegrationHub, args: dict[
 
 
 def aide2_zelfontwikkeling_en_herstel(hub: UniversalIntegrationHub, args: dict[str, Any]) -> dict[str, Any]:
-    return hub.handle_aide2_tool(args)
+    return hub.handle_aide2_tool(args, autonomous=True)
 
 
 def voer_systeem_en_engineering_uit(hub: UniversalIntegrationHub, args: dict[str, Any]) -> dict[str, Any]:

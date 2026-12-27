@@ -86,7 +86,14 @@ class NativeWorkDelivery:
                 checkpoints.c.phase == "open",
                 checkpoints.c.deadline > self.server.authority.clock())))))
 
-    def _explicit_once(self):
+    def _probe_speaker(self, client, satellite, idle_satellites):
+        # A timeout must not be retried for every queued job on the same
+        # device. A new delivery round constructs a fresh cache.
+        idle_satellites[satellite] = False
+        idle_satellites[satellite] = not self._streaming_busy(satellite) and self._idle(client, satellite)
+        return idle_satellites[satellite]
+
+    def _explicit_once(self, idle_satellites):
         from eva.adapters.postgres.household_work_destination import read_destination, validate_destination
         for work_id in self._explicit_tasks():
             claim = None
@@ -101,10 +108,12 @@ class NativeWorkDelivery:
                         self.server.authority, work.spec,
                         read_destination(c, service.store.scope, work_id))
                 satellite = destination["satellite_id"]
+                if idle_satellites.get(satellite) is False:
+                    continue
                 with httpx.Client(base_url=self.provider.endpoint_url.rstrip("/"),
                         headers={"Authorization": "Bearer " + self.provider.credential},
                         timeout=httpx.Timeout(30, connect=4), follow_redirects=False) as client:
-                    if self._streaming_busy(satellite) or not self._idle(client, satellite):
+                    if not self._probe_speaker(client, satellite, idle_satellites):
                         continue
                     claim = service.result_delivery(turn, "claim", work_id=work_id)
                     if claim is None:
@@ -118,7 +127,8 @@ class NativeWorkDelivery:
                             self.server.authority, work.spec,
                             read_destination(c, service.store.scope, work_id))
                     satellite = destination["satellite_id"]
-                    if self._streaming_busy(satellite) or not self._idle(client, satellite):
+                    if (idle_satellites.get(satellite) is False
+                            or not self._probe_speaker(client, satellite, idle_satellites)):
                         service.result_delivery(turn, "defer", work_id=work_id,
                             result_sha256=claim["result_sha256"])
                         continue
@@ -143,6 +153,9 @@ class NativeWorkDelivery:
                         service.result_delivery(turn, "ack" if post_started else "defer", work_id=work_id,
                             result_sha256=claim["result_sha256"],
                             **({"disposition": "ambiguous"} if post_started else {}))
+                        if not post_started:
+                            idle_satellites[satellite] = False
+                            continue  # Other destinations still have a chance this tick.
                     except Exception:
                         pass
                     return True
@@ -150,12 +163,13 @@ class NativeWorkDelivery:
 
     def run_once(self):
         self.server.authority.validate_current()
-        if self._explicit_once():
-            return
         idle_satellites = {}
+        if self._explicit_once(idle_satellites):
+            return
         for binding in self._sessions():
             claim = None
             post_started = False
+            validating_destination = False
             service = None
             turn = None
             try:
@@ -171,10 +185,10 @@ class NativeWorkDelivery:
                         timeout=httpx.Timeout(30, connect=4), follow_redirects=False) as client:
                     satellite = binding["satellite_id"]
                     if speaker:
-                        if self._streaming_busy(satellite):
-                            continue
                         if satellite not in idle_satellites:
-                            idle_satellites[satellite] = self._idle(client, satellite)
+                            self._probe_speaker(client, satellite, idle_satellites)
+                        elif self._streaming_busy(satellite):
+                            continue
                         if not idle_satellites[satellite]:
                             continue
                     claim = service.poll(turn)
@@ -189,14 +203,24 @@ class NativeWorkDelivery:
                     authorized = service.result_delivery(turn, "authorize", work_id=claim["work_id"],
                         result_sha256=claim["result_sha256"])
                     if authorized is None:
-                        return
-                    if speaker and (self._streaming_busy(satellite) or not self._idle(client, satellite)):
-                        service.result_delivery(turn, "defer", work_id=claim["work_id"],
-                            result_sha256=claim["result_sha256"])
-                        return
+                        continue
+                    busy = speaker and not self._probe_speaker(client, satellite, idle_satellites)
+                    # An invalid or changed destination cannot be retried against
+                    # a later route. Defer a busy speaker only after validation.
+                    validating_destination = True
                     service.current()
                     if self.server.sessions.native_delivery(binding) != destination:
                         raise ValueError("native result destination changed")
+                    validating_destination = False
+                    if busy:
+                        service.result_delivery(turn, "defer", work_id=claim["work_id"],
+                            result_sha256=claim["result_sha256"])
+                        continue
+                    # The final idle probe can block. A stop or withdrawal in
+                    # that window must still take effect before announcing.
+                    if speaker and service.result_delivery(turn, "authorize", work_id=claim["work_id"],
+                            result_sha256=claim["result_sha256"]) is None:
+                        continue
                     post_started = True
                     if speaker:
                         response = client.post("/api/services/assist_satellite/announce",
@@ -216,11 +240,15 @@ class NativeWorkDelivery:
             except Exception:
                 # No exception text: transport errors may include credentials or content.
                 _LOG.warning("Native household result delivery unavailable")
-                if claim is not None:
+                if claim is not None and service is not None:
                     try:
-                        service.result_delivery(turn, "ack" if post_started else "defer", work_id=claim["work_id"],
+                        terminal = post_started or validating_destination
+                        service.result_delivery(turn, "ack" if terminal else "defer", work_id=claim["work_id"],
                             result_sha256=claim["result_sha256"],
-                            **({"disposition": "ambiguous"} if post_started else {}))
+                            **({"disposition": "ambiguous"} if terminal else {}))
+                        if not terminal and speaker:
+                            idle_satellites[satellite] = False
+                            continue
                     except Exception:
                         pass
                     return

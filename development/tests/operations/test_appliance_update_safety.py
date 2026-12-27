@@ -572,3 +572,27 @@ def test_native_asset_option_cannot_combine_with_checks_or_wizard_deferral() -> 
             capture_output=True, text=True, timeout=5,
         )
         assert result.returncode == 2 and "zonder andere opties" in result.stderr
+
+
+def test_managed_update_keeps_version_bound_installation_running():
+    import textwrap
+    script = UPDATER.read_text()
+    guard = script[script.index('    # A pinned installation'):script.index('    eva_git merge', script.index('    # A pinned installation'))]
+    result = subprocess.run(["bash", "-c", """
+        BEFORE_SHA=a AFTER_SHA=b
+        systemctl() { echo EVA_CHARACTER_VOICE_OVERLAY=core; }
+        update_abort() { exit 27; }
+    """ + textwrap.dedent(guard)], check=False)
+    assert result.returncode == 27
+
+
+@pytest.mark.parametrize("old,expected", [("low", "high"), ("high", "high"), ("xhigh", "xhigh"), ("max", "max")])
+def test_updater_keeps_astra_work_profile(old, expected):
+    import textwrap
+    script = UPDATER.read_text()
+    source = script[script.index('        if mdl == "gpt-6.3-astra":'):script.index('        elif mdl == "gpt-6.2-astra":')]
+    settings = {"EVA_CONVERSATION_REASONING_EFFORT": old}
+    exec(textwrap.dedent(source), {"mdl": "gpt-6.3-astra", "kv": settings})
+    assert settings == {"EVA_CONVERSATION_REASONING_EFFORT": expected,
+                        "EVA_CONVERSATION_CONTACT_MODEL": "gpt-6.3-astra",
+                        "EVA_CONVERSATION_CONTACT_REASONING_EFFORT": "low"}

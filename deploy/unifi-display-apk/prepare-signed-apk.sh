@@ -27,7 +27,8 @@ tools="${EVA_ANDROID_BUILD_TOOLS:-$sdk/build-tools/34.0.0}"
 }
 export EVA_ANDROID_BUILD_TOOLS="$tools"
 meta=$("$tools/aapt2" dump badging "$input" | sed -n '1p')
-[[ "$meta" == "package: name='nl.jaapfrank.eva.display' versionCode="* ]] || {
+[[ "$meta" == "package: name='nl.jaapfrank.eva.display' versionCode="* ||
+   "$meta" == "package: name='nl.jaapfrank.eva.display.voice' versionCode="* ]] || {
     echo 'Input is not the Eva UniFi APK.' >&2
     exit 1
 }

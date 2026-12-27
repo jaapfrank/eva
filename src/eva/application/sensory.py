@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+import re
 import threading
 from typing import Callable, Protocol, runtime_checkable
 
 from eva.contracts.base import JsonValue, validate_json_value
+
+
+def source_event_time(value: object) -> datetime | None:
+    """Preserve subsecond ordering without interpreting a missing zone as local time."""
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,6})?"
+        r"(?:Z|[+-][0-9]{2}:[0-5][0-9])", value,
+    ):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.astimezone(UTC) if stamp.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +39,40 @@ class SensoryEvent:
         if self.occurred_at.tzinfo is None:
             raise ValueError("sensory event timestamp must be timezone-aware")
         validate_json_value(self.payload)
+
+
+def protected_sensor(entity_id: str) -> bool:
+    """Never infer routine motion for a potential alert or visitor signal."""
+    name = entity_id.lower()
+    return any(token in name for token in (
+        "smoke", "rook", "gas", "co_", "water", "leak", "lek", "alarm", "doorbell", "bel",
+    ))
+
+
+def routine_motion_event(event: SensoryEvent) -> bool:
+    """Home Assistant event entities use timestamps instead of binary states."""
+    data = event.payload
+    entity = data.get("entity_id")
+    if (event.source != "home_assistant" or event.event_type != "state_changed"
+            or not isinstance(entity, str) or not entity.startswith("event.") or not entity[6:]
+            or data.get("device_class") != "motion" or data.get("camera_observation") is not None
+            or protected_sensor(entity)):
+        return False
+    # Timestamp signals may arrive before camera enrichment. Keep visitor and
+    # camera notifications available even when they also carry class motion.
+    if any(token in entity.casefold() for token in (
+        "camera", "_cam_", ".cam_", "voordeur", ".door_", "_door_", "ring", "_ding", "person", "persoon",
+        "visitor", "bezoek", "package", "pakket", "courier", "bezorger",
+    )):
+        return False
+    old, new = data.get("old_state"), data.get("new_state")
+    if not isinstance(old, str) or not isinstance(new, str) or "T" not in old or "T" not in new:
+        return False
+    try:
+        before, after = datetime.fromisoformat(old), datetime.fromisoformat(new)
+    except ValueError:
+        return False
+    return before.tzinfo is not None and after.tzinfo is not None and before < after
 
 
 @dataclass(frozen=True, slots=True)

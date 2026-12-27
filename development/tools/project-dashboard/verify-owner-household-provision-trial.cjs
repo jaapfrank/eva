@@ -44,6 +44,7 @@ const overview = { contract: 'EvaOwnerHouseholdProvisions/v1', provision_id: id,
         state.revision += 1; return res.end(JSON.stringify({ contract: 'EvaHouseholdProvisionReceipt/v1', ...state }));
       }); return;
     }
+    if (url.pathname === base + '/privacy') return res.end(JSON.stringify({ state: 'private' }));
     if (url.pathname === base + '/initiatives/history') return res.end(JSON.stringify({ contract: 'EvaOwnerInitiativeHistory/v1', cards: [], latest_review: null, learning: { current_styles: [], reflections: [], components: [] }, truncated: false }));
     if (url.pathname === base + '/status') return res.end(JSON.stringify({ contract: 'EvaDashboardStatus/v1', read_only: true, runtime: { ready: true, state: 'ready' } }));
     if (url.pathname === base + '/identity') return res.end(JSON.stringify({ contract: 'EvaDashboardIdentity/v1', read_only: true, identity: { display_name: 'Eva', identity_id: 'synthetic', language: 'nl', pack_sha256: '0'.repeat(64), pack_version: 1, state: 'current', temperament: [], voice_style: { maximum_paragraphs: 3, name: 'warm', qualities: [] } } }));

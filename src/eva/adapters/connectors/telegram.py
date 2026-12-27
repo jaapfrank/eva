@@ -9,25 +9,10 @@ import hashlib
 import ipaddress
 import json
 import re
-import socket
-from typing import Any, Callable, Coroutine, Sequence, TypeVar
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Sequence, TypeVar
 from urllib import error, request as urllib_request
 from urllib.parse import urlsplit
-
-from aiohttp import ClientError, ClientTimeout
-from aiogram import Bot, Dispatcher
-from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import (
-    ClientDecodeError,
-    TelegramAPIError,
-    TelegramForbiddenError,
-    TelegramNetworkError,
-    TelegramNotFound,
-    TelegramUnauthorizedError,
-)
-from aiogram.methods import SendDocument, SendPhoto
-from aiogram.types import BufferedInputFile, User
 
 from eva.application.free_will import ProactiveExpressionClaim
 from eva.application.installer import (
@@ -38,12 +23,20 @@ from eva.application.memory_audience import (
     MemoryAudience,
     memory_audience_to_wire,
 )
+from eva.application.conversation_reply import ConversationReplyContext
+from eva.adapters.connectors.printed_photo import MAX_BYTES, RETRY, printed_text, private_print
 from eva.application.telegram_ingress import (
+    safe_quotation,
+    STOP_COMMANDS,
     TELEGRAM_MAXIMUM_TEXT_CHARACTERS,
     TelegramCoreReply,
     TelegramInboundMessage,
     TelegramProviderRateLimited,
 )
+
+if TYPE_CHECKING:
+    from aiogram import Bot, Dispatcher
+    from eva.adapters.connectors.telegram_session import _EvaAiogramSession
 
 _T = TypeVar("_T")
 _PROBE_TOKEN_RE = re.compile(rb"[0-9]{6,12}:[A-Za-z0-9_-]{30,64}")
@@ -54,156 +47,11 @@ def _run_coro_sync(factory: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(factory())
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-aiogram-sync") as pool:
-        return pool.submit(lambda: asyncio.run(factory())).result()
-
-
-class _EvaAiogramSession(AiohttpSession):
-    """Bounded aiogram aiohttp session preserving Eva's strict receipt checks."""
-
-    def __init__(self, *, api_base_url: str, timeout_seconds: float) -> None:
-        super().__init__(
-            api=TelegramAPIServer.from_base(api_base_url.rstrip("/")),
-            timeout=timeout_seconds,
-        )
-        # WSL2 NAT drops idle keep-alive / IPv6 sockets after ~5 min; pin IPv4 + short keepalive (#184).
-        self._connector_init.update(
-            {
-                "family": socket.AF_INET,
-                "keepalive_timeout": 15.0,
-                "enable_cleanup_closed": True,
-            }
-        )
-
-    async def call_raw(
-        self,
-        bot: Bot,
-        method_name: str,
-        payload: dict[str, object],
-        *,
-        timeout_seconds: float,
-        maximum_response_bytes: int = 1_048_576,
-        document: tuple[str, bytes] | None = None,
-        photo: tuple[str, bytes] | None = None,
-    ) -> object:
-        session = await self.create_session()
-        url = self.api.api_url(token=bot.token, method=method_name)
-        req_timeout = ClientTimeout(total=timeout_seconds)
-        if photo is not None:
-            filename, content = photo
-            if method_name != "sendPhoto" or not content or len(content) > 5_242_880:
-                raise ValueError("Telegram photo upload is invalid")
-            reply_params = payload.get("reply_parameters")
-            photo_method = SendPhoto(
-                chat_id=str(payload["chat_id"]),
-                photo=BufferedInputFile(content, filename=filename or "camera.jpg"),
-                caption=str(payload["caption"])[:1024] if payload.get("caption") else None,
-                reply_parameters=reply_params,  # type: ignore[arg-type]
-            )
-            post_kwargs: dict[str, Any] = {
-                "data": self.build_form_data(bot=bot, method=photo_method),
-                "timeout": req_timeout,
-            }
-        elif document is not None:
-            filename, content = document
-            if (
-                method_name != "sendDocument"
-                or filename != "eva-volledig-resultaat.md"
-                or len(content) > 65_536
-            ):
-                raise ValueError("Telegram document upload is invalid")
-            reply_params = payload.get("reply_parameters")
-            doc_method = SendDocument(
-                chat_id=str(payload["chat_id"]),
-                document=BufferedInputFile(content, filename=filename),
-                caption=str(payload["caption"]) if payload.get("caption") is not None else None,
-                disable_notification=(
-                    bool(payload["disable_notification"])
-                    if "disable_notification" in payload
-                    else None
-                ),
-                reply_parameters=reply_params,  # type: ignore[arg-type]
-            )
-            post_kwargs = {
-                "data": self.build_form_data(bot=bot, method=doc_method),
-                "timeout": req_timeout,
-            }
-        else:
-            encoded = json.dumps(
-                payload,
-                ensure_ascii=False,
-                allow_nan=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            post_kwargs = {
-                "data": encoded,
-                "headers": {"Content-Type": "application/json"},
-                "timeout": req_timeout,
-            }
-
-        attempts = 2 if method_name == "getUpdates" and document is None else 1
-        status = 0
-        raw = b""
-        for attempt in range(attempts):
-            try:
-                async with session.post(url, **post_kwargs) as resp:
-                    status = resp.status
-                    raw = await resp.content.read(maximum_response_bytes + 1)
-                break
-            except (TimeoutError, ClientError, ConnectionResetError, OSError) as exc:
-                if attempt + 1 < attempts:
-                    try:
-                        await self.close()
-                    except Exception:
-                        pass
-                    session = await self.create_session()
-                    continue
-                raise RuntimeError(f"Telegram {method_name} failed") from exc
-
-        if len(raw) > maximum_response_bytes:
-            raise RuntimeError(f"Telegram {method_name} receipt is too large")
-        try:
-            decoded = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"Telegram {method_name} receipt is invalid") from exc
-        if not isinstance(decoded, dict):
-            raise RuntimeError(f"Telegram {method_name} receipt is invalid")
-        if status >= 400 and decoded.get("ok") is True:
-            raise RuntimeError(f"Telegram {method_name} HTTP error contradicts its receipt")
-        if decoded.get("ok") is not True:
-            parameters = decoded.get("parameters")
-            retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
-            if (
-                decoded.get("error_code") == 429
-                and type(retry_after) is int
-                and 1 <= retry_after <= 86_400
-            ):
-                raise TelegramProviderRateLimited(retry_after)
-            raise RuntimeError(f"Telegram {method_name} was not accepted")
-        return decoded.get("result")
-
-    async def download_bounded(
-        self,
-        bot: Bot,
-        file_path: str,
-        *,
-        timeout_seconds: float,
-        maximum_bytes: int,
-    ) -> bytes:
-        session = await self.create_session()
-        url = self.api.file_url(token=bot.token, path=file_path)
-        try:
-            async with session.get(url, timeout=ClientTimeout(total=timeout_seconds)) as resp:
-                if resp.status != 200:
-                    raise RuntimeError("Telegram document readback failed")
-                raw = await resp.content.read(maximum_bytes + 1)
-        except (TimeoutError, ClientError) as exc:
-            raise RuntimeError("Telegram document readback failed") from exc
-        if len(raw) != maximum_bytes:
-            raise RuntimeError("Telegram stored document size differs")
-        return raw
+        pass
+    else:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-aiogram-sync") as pool:
+            return pool.submit(lambda: asyncio.run(factory())).result()
+    return asyncio.run(factory())
 
 
 class TelegramBotReadOnlyProbe:
@@ -279,6 +127,15 @@ class TelegramBotReadOnlyProbe:
             raise InstallerProviderProbeError("unauthorized") from None
 
         async def _go() -> Any:
+            from aiohttp import ClientError, ClientTimeout
+            from aiogram import Bot
+            from aiogram.exceptions import (
+                ClientDecodeError, TelegramAPIError, TelegramForbiddenError, TelegramNetworkError,
+                TelegramNotFound, TelegramUnauthorizedError,
+            )
+            from aiogram.types import User
+            from eva.adapters.connectors.telegram_session import _EvaAiogramSession
+
             session = _EvaAiogramSession(
                 api_base_url=self._api_base_url,
                 timeout_seconds=timeout_seconds,
@@ -525,8 +382,142 @@ class TelegramProactiveDelivery:
         return f"telegram:{chat_id}:{message_id}:sha256:{hashlib.sha256(stored).hexdigest()}"
 
 
+def _direct_codex_source(message: dict) -> bool:
+    """Check the raw Telegram envelope before forwarding and quotation details are discarded."""
+    sender, chat = message["from"], message["chat"]
+    if (chat.get("type") != "private" or sender.get("is_bot") is not False
+            or sender["id"] <= 0 or chat["id"] != sender["id"]):
+        return False
+    # Only ordinary text metadata. Even a malformed or deliberately redacted
+    # reply, a forwarded message, a bot, or media must never confer authority.
+    if message.keys() - {"message_id", "date", "from", "chat", "text", "entities",
+                         "message_thread_id", "is_topic_message", "has_protected_content",
+                         "link_preview_options"}:
+        return False
+    entities = message.get("entities", [])
+    return entities == [] or entities == [{"type": "bot_command", "offset": 0, "length": 6}]
+
+
+def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyContext | None:
+    """Read plain, same-dialogue replies only. A quote never provides an identity."""
+    source = message.get("reply_to_message")
+    if not isinstance(source, dict) or not isinstance(message.get("text"), str):
+        return None
+    chat, sender = message["chat"], message["from"]["id"]
+    original, author = source.get("chat"), source.get("from")
+    number, date, text = source.get("message_id"), source.get("date"), source.get("text")
+    if (chat.get("type") != "private" or chat["id"] != sender or sender <= 0
+            or not isinstance(original, dict) or original.get("type") != "private"
+            or type(original.get("id")) is not int or original["id"] != sender
+            or not isinstance(author, dict) or type(author.get("id")) is not int
+            or not ((author.get("is_bot") is True and str(author["id"]) == bot_id)
+                    or (author.get("is_bot") is False and author["id"] == sender))
+            or type(number) is not int or not 0 < number < message["message_id"]
+            or type(date) is not int or not 0 < date <= message["date"]
+            or any(m.get(k) for m in (source, message) for k in (
+                "forward_origin", "forward_from", "forward_date", "sender_chat", "via_bot", "external_reply"))):
+        return None
+    if source.get("photo"):
+        if not author["is_bot"] or not bot_id or not isinstance(source["photo"], list) or message.get("quote"):
+            return None
+        from eva.operations.camera_photo_receipts import photo_reference
+        text = photo_reference(source, bot_id)
+    if not isinstance(text, str) or not text.strip() or len(text) > 4096 or not safe_quotation(text):
+        return None
+    quote = message.get("quote")
+    if quote is not None and (not isinstance(quote, dict) or not isinstance(quote.get("text"), str)
+                              or not quote["text"].strip() or quote["text"] not in text):
+        return None
+    try:
+        # A manually selected passage is the only content requested.
+        selected = quote["text"] if quote else None
+        if author["is_bot"] and text.startswith("Somtoday  ·  "):
+            # A normal reply never forwards a full school report. Only a
+            # deliberate quotation from the non-results section is eligible.
+            if not selected or selected not in text.partition("RESULTATEN PER VAK")[0]:
+                return None
+        if selected and not safe_quotation(selected):
+            return None
+        return ConversationReplyContext(f"telegram:{sender}:{number}", selected or text,
+            datetime.fromtimestamp(date, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            selection=selected)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+class TelegramPollingSession:
+    """One loop per ingress lifetime. Only getUpdates may share its connection."""
+
+    def __init__(self) -> None:
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-telegram-poll")
+        self._lock = Lock()
+        self._owner: TelegramBotApiAdapter | None = None
+        self._runner: asyncio.Runner | None = None
+        self._client: tuple[Bot, _EvaAiogramSession] | None = None
+        self._closed = False
+        self._active: asyncio.Task[Any] | None = None
+
+    def fetch(self, owner: TelegramBotApiAdapter, payload: dict[str, object], timeout: float) -> object:
+        with self._lock:
+            if self._closed or (self._owner is not None and self._owner is not owner):
+                raise RuntimeError("Telegram polling session unavailable")
+            self._owner = owner
+            request = self._pool.submit(self._fetch, owner, payload, timeout)
+        result = request.result()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Telegram polling session closed")
+        return result
+
+    def _fetch(self, owner: TelegramBotApiAdapter, payload: dict[str, object], timeout: float) -> object:
+        if self._runner is None:
+            self._runner = asyncio.Runner()
+        if self._client is None:
+            self._client = owner.create_bot(timeout_seconds=timeout)
+        return self._runner.run(self._updates(*self._client, payload, timeout))
+
+    async def _updates(self, bot: Bot, session: _EvaAiogramSession,
+                       payload: dict[str, object], timeout: float) -> object:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Telegram polling session closed")
+            self._active = asyncio.current_task()
+        try:
+            return await session.call_raw(bot, "getUpdates", payload, timeout_seconds=timeout)
+        except asyncio.CancelledError:
+            raise RuntimeError("Telegram polling session closed") from None
+        finally:
+            with self._lock:
+                self._active = None
+
+    def _finish(self) -> None:
+        if self._runner is not None:
+            try:
+                if self._client is not None:
+                    self._runner.run(self._client[1].close())
+            finally:
+                self._runner.close()
+                self._client = None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._active is not None:
+                self._active.get_loop().call_soon_threadsafe(self._active.cancel)
+        # The pending coroutine releases its task reference under the lock.
+        try:
+            self._pool.submit(self._finish).result()
+        finally:
+            self._pool.shutdown()
+            self._owner = None
+
+
 class TelegramBotApiAdapter:
     """``aiogram`` v3 Bot/Dispatcher adapter with bounded receipts and polling."""
+
+    concurrent_reply_drafts = True
 
     def __init__(
         self,
@@ -535,6 +526,7 @@ class TelegramBotApiAdapter:
         timeout_seconds: int = 10,
         api_base_url: str = "https://api.telegram.org",
         allow_callbacks: bool = False,
+        polling: TelegramPollingSession | None = None,
     ) -> None:
         if ":" not in bot_token or any(character.isspace() for character in bot_token):
             raise ValueError("Telegram bot token is invalid")
@@ -547,14 +539,27 @@ class TelegramBotApiAdapter:
         self._base_url = f"{self._api_base_url}/bot{bot_token}"
         self._timeout = timeout_seconds
         self._allow_callbacks = bool(allow_callbacks)
-        # Validate token eagerly via aiogram.Bot so invalid tokens fail fast
-        self._dispatcher = Dispatcher()
+        self._polling = polling
+        self._dispatcher: Dispatcher | None = None
+        self._dispatcher_lock = Lock()
+
+    @property
+    def bot_id(self) -> str:
+        return self._bot_token.partition(":")[0]
 
     @property
     def dispatcher(self) -> Dispatcher:
-        return self._dispatcher
+        from aiogram import Dispatcher
+
+        with self._dispatcher_lock:
+            if self._dispatcher is None:
+                self._dispatcher = Dispatcher()
+            return self._dispatcher
 
     def create_bot(self, *, timeout_seconds: float | None = None) -> tuple[Bot, _EvaAiogramSession]:
+        from aiogram import Bot
+        from eva.adapters.connectors.telegram_session import _EvaAiogramSession
+
         effective_timeout = float(self._timeout + 2 if timeout_seconds is None else timeout_seconds)
         session = _EvaAiogramSession(
             api_base_url=self._api_base_url,
@@ -632,6 +637,7 @@ class TelegramBotApiAdapter:
         raw_bytes: bytes,
         caption: str | None = None,
         reply_to_message_id: int | None = None,
+        on_receipt: Callable[[dict[str, Any]], None] | None = None,
     ) -> str:
         clean_chat = str(chat_id or "").strip()
         if not clean_chat or clean_chat.startswith("-") or not clean_chat.isdigit():
@@ -640,10 +646,7 @@ class TelegramBotApiAdapter:
         if caption and caption.strip():
             payload["caption"] = caption.strip()[:1024]
         if isinstance(reply_to_message_id, int) and reply_to_message_id >= 1:
-            payload["reply_parameters"] = {
-                "message_id": reply_to_message_id,
-                "allow_sending_without_reply": True,
-            }
+            payload["reply_parameters"] = {"message_id": reply_to_message_id, "allow_sending_without_reply": True}
         result = self._call(
             "sendPhoto",
             payload,
@@ -653,15 +656,11 @@ class TelegramBotApiAdapter:
         )
         if not isinstance(result, dict):
             raise RuntimeError("Telegram sendPhoto receipt is invalid")
-        msg_id = result.get("message_id")
-        chat = result.get("chat")
-        if (
-            type(msg_id) is not int
-            or msg_id < 1
-            or not isinstance(chat, dict)
-            or str(chat.get("id")) != clean_chat
-        ):
+        msg_id, chat = result.get("message_id"), result.get("chat")
+        if type(msg_id) is not int or msg_id < 1 or not isinstance(chat, dict) or str(chat.get("id")) != clean_chat:
             raise RuntimeError("Telegram sendPhoto receipt does not match recipient")
+        if on_receipt:
+            on_receipt(result)
         return f"telegram:{clean_chat}:{msg_id}"
 
     def call_envelope(
@@ -679,6 +678,10 @@ class TelegramBotApiAdapter:
                 timeout_seconds=timeout_seconds,
                 maximum_response_bytes=131_072,
             )
+        except TelegramProviderRateLimited:
+            if method in {"answerCallbackQuery", "editMessageReplyMarkup"}:
+                raise
+            return None
         except Exception:
             return None
         return {"ok": True, "result": res}
@@ -686,6 +689,18 @@ class TelegramBotApiAdapter:
     def download_document(self, file_id: str, *, maximum_bytes: int) -> bytes:
         if not 1 <= maximum_bytes <= 65_536:
             raise ValueError("Telegram document readback bound is invalid")
+        return self._download_exact(file_id, maximum_bytes)
+
+    def read_print(self, message: TelegramInboundMessage) -> str:
+        ref = message.print_photo
+        if not ref or not ref[0] or not 1 <= ref[1] <= MAX_BYTES or message.chat_id != str(message.sender_id):
+            return RETRY
+        try:
+            return printed_text(self._download_exact(*ref))
+        except Exception:
+            return RETRY
+
+    def _download_exact(self, file_id: str, maximum_bytes: int) -> bytes:
         metadata = self._call("getFile", {"file_id": file_id}, maximum_response_bytes=8192)
         path = metadata.get("file_path") if isinstance(metadata, dict) else None
         if (
@@ -791,20 +806,18 @@ class TelegramBotApiAdapter:
         if offset < 0:
             raise ValueError("Telegram polling offset is invalid")
         allowed = ["message", "callback_query"] if self._allow_callbacks else ["message"]
-        result = self._call(
-            "getUpdates",
-            {
-                "allowed_updates": allowed,
-                "limit": 32,
-                "offset": offset,
-                "timeout": wait_seconds,
-            },
-            timeout_seconds=wait_seconds + 2,
-        )
-        return self._parse_updates(result)
+        payload: dict[str, object] = {
+            "allowed_updates": allowed, "limit": 32, "offset": offset, "timeout": wait_seconds,
+        }
+        # The long poll can spend all of wait_seconds on Telegram's side.
+        # Allow a connection margin without extending the stop control path.
+        timeout = wait_seconds + (2 if wait_seconds == 1 else 5)
+        result = (self._polling.fetch(self, payload, timeout) if self._polling is not None
+                  else self._call("getUpdates", payload, timeout_seconds=timeout))
+        return self._parse_updates(result, bot_id=self.bot_id)
 
     @staticmethod
-    def _parse_updates(result: object) -> tuple[TelegramInboundMessage, ...]:
+    def _parse_updates(result: object, *, bot_id: str | None = None) -> tuple[TelegramInboundMessage, ...]:
         if not isinstance(result, list) or len(result) > 32:
             raise RuntimeError("Telegram getUpdates result is invalid")
         updates: list[TelegramInboundMessage] = []
@@ -865,7 +878,21 @@ class TelegramBotApiAdapter:
                 or occurred_at < 0
             ):
                 raise RuntimeError("Telegram message envelope is invalid")
-            text = message.get("text")
+            ref = private_print(message)
+            text = message["caption"].strip() if ref else message.get("text")
+            quote = _private_quotation(message, bot_id)
+            if (isinstance(text, str) and not _direct_codex_source(message)
+                    and (re.match(r"^\s*/codex(?:\s|@|$)", text, re.I) or
+                         (quote is None and re.search(
+                             r"\bcodex(?:sessies?|gesprek(?:ken)?|chats?|project(?:en)?)?\b", text, re.I)))):
+                # Metadata lost on a forward must never turn it into a new owner instruction.
+                # A retained quotation disqualifies a conversational turn at the tool boundary.
+                text, quote = "/codex", None
+            # If privacy checks removed the quote, remember only that this
+            # control had a target. It must not turn into a general stop.
+            unresolved_stop = (quote is None and isinstance(text, str)
+                and text.strip().casefold() in STOP_COMMANDS
+                and any(message.get(key) is not None for key in ("reply_to_message", "external_reply", "quote")))
             updates.append(
                 TelegramInboundMessage(
                     update_id,
@@ -874,6 +901,7 @@ class TelegramBotApiAdapter:
                     sender["id"],
                     datetime.fromtimestamp(occurred_at, tz=UTC),
                     text if isinstance(text, str) else None,
+                    reply_context=quote, print_photo=ref, unresolved_stop_target=unresolved_stop,
                 )
             )
         return tuple(updates)
@@ -890,6 +918,7 @@ class TelegramBotApiAdapter:
                     "allow_sending_without_reply": False,
                 },
                 "text": text,
+                **({"link_preview_options": {"is_disabled": True}} if message.print_photo else {}),
             },
         )
         if not isinstance(result, dict):
@@ -1138,6 +1167,7 @@ class LivingCoreTurnHttpAdapter:
                 "principal_id": principal_id,
                 "tenant_id": self._tenant_id,
                 "text": message.text,
+                **({"reply_context": message.reply_context.to_wire()} if message.reply_context else {}),
             },
             ensure_ascii=False,
             allow_nan=False,
@@ -1188,6 +1218,7 @@ def _fit_telegram_text(text: str) -> str:
 
 
 __all__ = [
+    "TelegramPollingSession",
     "LivingCoreTurnHttpAdapter",
     "TelegramBotApiAdapter",
     "TelegramBotReadOnlyProbe",

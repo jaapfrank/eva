@@ -292,7 +292,7 @@ def test_private_pocket_confirmation_stays_out_of_telegram_history(device, route
             return "rejected"
 
         def admit(
-            self, message: TelegramInboundMessage, *, principal_id: str,
+            self, message: TelegramInboundMessage, *, principal_id: str, private_grant: str | None = None,
         ) -> TelegramIngressJob:
             seen.append((message.text, principal_id))
             return TelegramIngressJob(message, principal_id, "admitted", 1)

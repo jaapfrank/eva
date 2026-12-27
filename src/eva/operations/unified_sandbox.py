@@ -9,7 +9,7 @@ Shared execution substrate for:
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
@@ -108,8 +108,9 @@ class AtomicInstallReceipt:
 class UnifiedSandboxEvaluator:
     """Evaluate AIDE² dream candidates, self-repair patches, and new modules in one sandbox."""
 
-    def __init__(self, source_root: Path) -> None:
+    def __init__(self, source_root: Path, *, overrides: Mapping[str, Path] | None = None) -> None:
         self._source_root = source_root.resolve()
+        self._overrides = overrides or {}
 
     def evaluate(
         self,
@@ -147,6 +148,12 @@ class UnifiedSandboxEvaluator:
                 sandbox_root,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
+            for rel, source in self._overrides.items():
+                dest = (sandbox_root / rel).resolve()
+                if not dest.is_relative_to(sandbox_root) or not rel.endswith(".py"):
+                    raise ValueError("Invalid release path")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, dest)
             rel_paths: list[str] = []
             for item in files:
                 dest = (sandbox_root / item.relative_path).resolve()

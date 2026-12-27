@@ -184,14 +184,14 @@ def _read_selected_observations(connection, store, context, source_outcomes, now
                 if key in seen:
                     continue
                 seen.add(key)
-                row = connection.execute(sa.select(e.payload, e.payload_sha256, e.occurred_at).where(
+                row = _latest_observation(connection, target, sa.select(e.payload, e.payload_sha256, e.occurred_at).where(
                     e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
                     e.event_type == "SENSORY_EVENT_OBSERVED", e.sequence == 1,
                     e.payload["data"]["source"].astext == target["source"],
                     e.payload["data"]["event_type"].astext == target["event_type"],
                     e.payload["data"]["payload"][target["selector_key"]].astext == target["selector_value"],
                     e.occurred_at >= now - timedelta(hours=24), e.occurred_at <= now,
-                ).order_by(e.occurred_at.desc(), e.thread_id).limit(1)).first()
+                ))
                 if row is None:
                     continue
                 if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
@@ -282,6 +282,47 @@ def bind_attention_source(connection, store, choice, original, *, now):
         "selected_at": format_required_utc_timestamp(now), "binding": current}
 
 
+SAME_SECOND_LIMIT = 16
+
+
+def _latest_observation(connection, target, query):
+    e = events.c
+    ordered = query.order_by(e.occurred_at.desc())
+    if target["source"] != "home_assistant" or target["event_type"] != "state_changed":
+        return connection.execute(ordered.order_by(e.thread_id).limit(1)).first()
+    # Read only rows sharing the most recent second, plus one overflow witness.
+    tied = ordered.fetch(1, with_ties=True).subquery()
+    return latest_push(connection.execute(sa.select(tied).limit(SAME_SECOND_LIMIT + 1)).all())
+
+
+def latest_push(rows):
+    """The journal uses whole seconds. A hash cannot order concurrent changes."""
+    from eva.application.sensory import source_event_time
+
+    if not rows:
+        return None
+    latest = rows[0]
+    if len(rows) == 1 or rows[1].occurred_at != latest.occurred_at:
+        return latest
+    if len(rows) > SAME_SECOND_LIMIT and rows[-1].occurred_at == latest.occurred_at:
+        return None  # Incomplete second. Leave the scheduled read intact.
+    newest = None
+    selected = None
+    for row in rows:
+        if row.occurred_at != latest.occurred_at:
+            break
+        if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
+            raise ValueError("changed source hash differs")
+        stamp = source_event_time(row.payload["data"]["payload"].get("time_fired"))
+        if stamp is None or stamp.replace(microsecond=0) != row.occurred_at:
+            return None
+        if newest is None or stamp > newest:
+            newest, selected = stamp, row
+        elif stamp == newest:
+            selected = None
+    return selected
+
+
 def source_attention_trigger(connection, store, reference, *, now):
     """Match one current source revision in the existing one-shot attention lane."""
     if store._household_binding is not None:
@@ -314,7 +355,7 @@ def source_attention_trigger(connection, store, reference, *, now):
         return {"source": source, "change": None}
     # Pure indexed source selection; no provider/model polling. One attention
     # identity consumes all reconnects/duplicates until Eva explicitly chooses again.
-    changed = connection.execute(sa.select(e.payload, e.payload_sha256, e.occurred_at).where(
+    changed = _latest_observation(connection, current, sa.select(e.payload, e.payload_sha256, e.occurred_at).where(
         e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
         e.event_type == "SENSORY_EVENT_OBSERVED", e.sequence == 1,
         e.payload["data"]["source"].astext == current["source"],
@@ -322,7 +363,7 @@ def source_attention_trigger(connection, store, reference, *, now):
         e.payload["data"]["payload"][current["selector_key"]].astext == current["selector_value"],
         e.occurred_at > selected_at, e.occurred_at <= now,
         e.occurred_at >= now - store._observation_freshness,
-    ).order_by(e.occurred_at.desc(), e.thread_id).limit(1)).first()
+    ))
     if changed is None:
         return {"source": source, "change": None}
     if canonical_sha256(changed.payload) != bytes(changed.payload_sha256).hex():

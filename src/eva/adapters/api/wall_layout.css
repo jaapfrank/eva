@@ -1,0 +1,49 @@
+/* Fit the available card width in every board layout, including custom columns. */
+.brand-clock, .date-stack, .column-stack, .widget-card, .cal-day { min-width: 0; }
+.board-title, .widget-card, .widget-cfg-row, .eva-reply-text { overflow-wrap: anywhere; }
+.brand-clock { max-width: 300px; }
+.topbar { grid-template-columns: minmax(210px, auto) minmax(0, 1fr) auto; }
+.eva-dock { min-width: 0; }
+.eva-quick-input, .chip, .btn-sm { min-height: 34px; }
+.modal-card { max-height: 94vh; max-height: 94dvh; overflow-y: auto; }
+.modal-card > * { flex-shrink: 0; }
+#eva-speaker-pill { max-width: 100px; overflow: hidden; text-overflow: ellipsis; }
+.cal-grid.days-3, .cal-grid.days-7 {
+  grid-template-columns: repeat(auto-fit, minmax(min(112px, 100%), 1fr));
+}
+.cal-day-head { flex-wrap: wrap; gap: 4px; }
+.cal-event { min-width: 0; overflow-wrap: anywhere; }
+.drawer-panel > * { flex-shrink: 0; }
+.drawer-section .inline-form, .widget-cfg-row { flex-wrap: wrap; }
+.drawer-section .inline-form .input { flex-basis: 110px; }
+.drawer-section .input { max-width: 100%; }
+@media (max-width: 1400px) {
+  .wall-shell { padding: 10px; gap: 10px; }
+  .topbar { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 10px 12px; }
+  .top-actions { grid-area: 1 / 2; }
+  .eva-dock { grid-column: 1 / -1; max-width: none; }
+}
+@media (max-width: 980px) {
+  .board-main[data-layout] { grid-template-columns: minmax(0, 1fr); grid-auto-rows: max-content; overflow-y: auto; }
+  .column-stack { overflow: visible; }
+  .column-stack:empty { display: none; }
+  .widget-card { padding: 14px; }
+}
+@media (max-width: 720px) {
+  .wall-shell { padding: 6px; gap: 6px; overflow-y: auto; }
+  .board-main { flex: none; overflow: visible; }
+  .topbar { grid-template-columns: minmax(0, 1fr); padding: 10px; }
+  .top-actions { grid-area: auto; flex-wrap: wrap; gap: 6px; }
+  .top-actions .btn { flex: 1 0 auto; padding: 9px 6px; font-size: .79rem; justify-content: center; }
+  .brand-clock { justify-content: space-between; max-width: none; }
+  .date-stack { text-align: right; }
+  .eva-dock { display: grid; grid-template-columns: 44px 1fr 1fr; gap: 6px; border-radius: 20px; }
+  .eva-dock-main { grid-column: 2 / -1; }
+  .dock-chip-btn { padding: 7px; }
+  #wall-engine { grid-column: 1 / 3; }
+  #eva-speaker-pill { grid-column: 1 / -1; max-width: none; }
+  .widget-card, .drawer-panel, .drawer-section, .modal-card { padding: 10px; }
+  .drawer-panel { width: 100%; }
+  .modal-card .inline-form { flex-wrap: wrap; }
+  .modal-card .inline-form .input { flex-basis: 110px; }
+}

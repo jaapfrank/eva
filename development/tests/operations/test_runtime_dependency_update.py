@@ -225,6 +225,78 @@ def test_unknown_recovery_dispatch_is_not_repeated_and_revocation_prevents_start
     assert len(calls)==1
 
 
+@pytest.fixture
+def installed_dependency_probe(tmp_path, monkeypatch):
+    from eva.operations import runtime_dependency_update as module
+
+    worker = 'delegated-work-worker'
+    selected = {'core': 'sha256:' + 'a' * 64, worker: 'sha256:' + 'b' * 64}
+    rows = {role: {'Image': image, 'State': {'Running': True, 'Status': 'running'},
+                   'Config': {'Labels': {'org.opencontainers.image.version': 'unverified'}}}
+            for role, image in selected.items()}
+
+    def command(argv, directory=None):
+        if argv[:2] == ['docker', 'run']:
+            assert argv[-4] in selected.values()
+            return json.dumps({'python_tag': 'cp312', 'platform': 'x86_64', 'libc': ['glibc', '2.36'],
+                'distributions': {name: {'version': '3.3.8'} for name in module.PAIR}})
+        if argv[:2] == ['docker', 'compose']:
+            assert argv[-4:-1] == ['ps', '--all', '-q']
+            return argv[-1] if argv[-1] in rows else ''
+        assert argv[:2] == ['docker', 'inspect']
+        return json.dumps([rows[argv[-1]]])
+
+    # The configured service snapshot precedes the final inspection of each running container.
+    target = object.__new__(module.InstalledDependencyTarget)
+    target.root = tmp_path
+    target.config = {'observation_interval_seconds': 3600}
+    target.installation = lambda: {'services': {
+        **{role: {'image': image} for role, image in selected.items()}, 'optional': {'image': 'unused'}}}
+    target.command = command
+    target.publisher = SimpleNamespace(config={'project': 'test', 'installed': {'path': 'test.json'}})
+    target.runtime = SimpleNamespace(maintenance_call=lambda action: {'models': {'backend_revision': None}})
+    monkeypatch.setattr(module, 'official_bytes', lambda *args, **kwargs: b'{"info":{"version":"3.3.6"}}')
+    return target, rows
+
+
+@pytest.mark.parametrize('fault', ['stopped', 'paused', 'replaced', 'new_snapshot', 'missing'])
+def test_observation_rejects_inactive_or_replaced_dependency_worker(installed_dependency_probe, fault):
+    target, rows = installed_dependency_probe
+    worker = rows['delegated-work-worker']
+    if fault == 'stopped':
+        worker['State'] = {'Running': False, 'Status': 'exited'}
+    elif fault == 'paused':
+        worker['State']['Status'] = 'paused'
+    elif fault in ('replaced', 'new_snapshot'):
+        worker['Image'] = 'sha256:' + 'c' * 64
+        if fault == 'new_snapshot':
+            # Final inspection agrees with the new installation, but packages came from the old image.
+            initial, current = target.installation(), target.installation()
+            current['services']['delegated-work-worker']['image'] = worker['Image']
+            target.installation = iter((initial, current)).__next__
+    else:
+        del rows['delegated-work-worker']
+    with pytest.raises(ValueError, match='active maintenance image'):
+        target.observe()
+    assert not list(target.root.glob('observation-*.json'))
+
+
+def test_cached_dependency_check_rechecks_running_core(installed_dependency_probe):
+    target, rows = installed_dependency_probe
+    runtime = SimpleNamespace(config={'scope_sha256': 'a' * 64},
+        maintenance_call=lambda action, **kwargs: {'origin': {}, 'work': {'role': None}})
+    stages = MaintenanceStages(target, runtime=runtime, artifacts=None, applications=None, publisher=None, settings=None)
+    stages.observe_due()
+    assert stages.last_observation is not None
+    images = stages.last_observation['used_software']['images']
+    assert images['optional']['actual_image'] is None
+    assert images['core']['version_verified'] is False
+    rows['core']['State'] = {'Running': False, 'Status': 'exited'}
+    with pytest.raises(ValueError, match='active maintenance image'):
+        stages.request({'action': 'describe', 'scope_sha256': 'a' * 64,
+                        'task_id': 'synthetic', 'request_id': 'b' * 64})
+
+
 def test_version_at_least_and_satisfied_reject_prerelease_and_partial_roles():
     from eva.operations.runtime_dependency_update import maintenance_versions_satisfied, version_at_least
     assert version_at_least('3.3.6', '3.3.6') is True

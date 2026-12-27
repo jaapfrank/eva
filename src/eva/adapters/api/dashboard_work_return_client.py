@@ -38,7 +38,9 @@ DASHBOARD_WORK_RETURN_CLIENT_JS = r"""
       const response=await this.fetch('/internal/v1/dashboard/work/return/'+operation,{
         method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',signal,
         headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-      if(!response.ok) throw new Error('return unavailable');
+      if(!signal.aborted && (response.status===401 || response.status===403) && typeof window!=='undefined')
+        window.dispatchEvent(new Event('eva-work-denied'));
+      if(!response.ok || signal.aborted) throw new Error('return unavailable');
       const data=await response.json();
       if(data.contract!=='EvaPrivateWorkReturn/v1') throw new Error('return contract');
       return data;
@@ -67,21 +69,25 @@ DASHBOARD_WORK_RETURN_CLIENT_JS = r"""
       try {
         if(this.needsHistory) {
           const history=await this.request('history',{},controller.signal);
+          if(controller.signal.aborted) throw new Error("return timed out");
           if(!current()) return;
           if(history.status!=='history' || !Array.isArray(history.results)
               || history.results.length>20) throw new Error('return history');
           for(const result of history.results) await this.validateResult(result);
+          if(controller.signal.aborted) throw new Error("return timed out");
           if(!current()) return;
           for(const result of history.results) this.display(result);
           this.needsHistory=false;
         }
         const data=await this.request('poll',{},controller.signal);
+        if(controller.signal.aborted) throw new Error("return timed out");
         if(!current()) return;
         if(data.result===null) { if(data.status!=='idle') throw new Error('return state'); this.recovered(); }
         else {
           const result=data.result;
           if(data.status!=='claimed') throw new Error('return state');
           await this.validateResult(result);
+          if(controller.signal.aborted) throw new Error("return timed out");
           if(!current()) return;
           this.display(result);
           const ack=await this.request('ack',{work_id:result.work_id,operation_id:result.operation_id},controller.signal);
@@ -121,11 +127,8 @@ DASHBOARD_WORK_RETURN_CLIENT_JS = r"""
     recovered:()=>{warning.textContent='';},
     failed:()=>{warning.textContent='Automatische terugmelding is nu niet beschikbaar. Je opgeslagen opdrachten blijven in het eigenaarsoverzicht staan.';}
   });
-  document.addEventListener('visibilitychange',()=>{if(document.hidden)client.suspend();else client.poll();});
-  window.addEventListener('offline',()=>client.suspend());
-  window.addEventListener('online',()=>client.poll());
-  window.addEventListener('pagehide',()=>client.close());
-  window.addEventListener('pageshow',event=>{if(event.persisted)client.resume();});
-  client.poll();
+  client.close();
+  window.addEventListener('eva-work-concealed',()=>client.close());
+  window.addEventListener('eva-work-authorized',()=>client.resume());
 })();
 """

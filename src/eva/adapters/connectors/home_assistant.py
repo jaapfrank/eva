@@ -53,6 +53,21 @@ _GENERIC_ENTITY_WORDS = frozenset(
 )
 
 
+class _LightTargetError(ValueError):
+    """Distinguish resolution failures without exposing names or raw provider errors."""
+
+    def clarification(self, target: str) -> str:
+        if self.args[0] == "unavailable":
+            return "Ik krijg de status van de verlichting nu niet volledig binnen. Ik heb daarom niets geschakeld."
+        if self.args[0] == "ambiguous":
+            return "Ik vind meer dan één lamp of groep met die naam. In welke ruimte moet ik zijn?"
+        if self.args[0] == "too_many":
+            return "Dat zijn meer dan 32 lampen tegelijk. Ik heb niets geschakeld. Met welke ruimte zal ik beginnen?"
+        if _target_tokens(target) - _GENERIC_ENTITY_WORDS in ({"alle"}, {"allemaal"}, {"overal"}, {"alles"}):
+            return "Ik vind geen groep voor alle lampen tegelijk. Ik heb niets geschakeld. Welke ruimtes zal ik apart doen?"
+        return "Ik kan die verlichting niet vinden. Hoe heet de lamp of de ruimte?"
+
+
 def _conversation_schema(
     description: str | None = None,
     *,
@@ -358,6 +373,8 @@ class HomeAssistantConversationEffectPlanner:
             selected = await resolver(target.strip())
             targets = (selected,) if domain == "switch" else selected
             resolved = targets[0]
+        except _LightTargetError as error:
+            raise ConversationClarificationRequired(error.clarification(target)) from error
         except ValueError as error:
             subject = "lamp" if domain == "light" else "apparaat"
             raise ConversationClarificationRequired(
@@ -479,6 +496,8 @@ class HomeAssistantConversationReadPlanner:
                 resolved = self._native_target(turn, arguments)
                 if resolved is None:
                     resolved = await resolver(arguments["target"])
+                    if _ENTITY.fullmatch(arguments["target"]) and resolved["entity_id"] != arguments["target"]:
+                        raise ValueError("the exact requested device is unavailable")
             except ValueError as error:
                 subject = (
                     "lamp" if arguments["entity_kind"] == "light" else "apparaat"
@@ -606,14 +625,14 @@ class HomeAssistantToolAdapter:
         exact = named_rows({_normalized_target(target)})
         if not exact:
             if not wanted:
-                raise ValueError("light target must name a lamp or room")
+                raise _LightTargetError("missing")
             exact = named_rows({_normalized_target(" ".join(sorted(wanted)))})
         if len(exact) > 1:
-            raise ValueError("named light group is ambiguous")
+            raise _LightTargetError("ambiguous")
         if exact:
             direct = _resolve_binary_target_or_none(exact[0]["entity_id"], "light", exact)
             if direct is None:
-                raise ValueError("named light state is unavailable")
+                raise _LightTargetError("unavailable")
             return (direct,)
         # Only after literal names fail, remove a Dutch light noun from a
         # compound. Match the remaining name exactly; never broaden to a room
@@ -625,11 +644,11 @@ class HomeAssistantToolAdapter:
                 and compound_names & {_normalized_target(row["entity_id"].removeprefix("light.")),
                     _normalized_target(row.get("attributes", {}).get("friendly_name", ""))}]
             if len(compound) > 1:
-                raise ValueError("compound light name is ambiguous")
+                raise _LightTargetError("ambiguous")
             if compound:
                 direct = _resolve_binary_target_or_none(compound[0]["entity_id"], "light", compound)
                 if direct is None:
-                    raise ValueError("named light state is unavailable")
+                    raise _LightTargetError("unavailable")
                 return (direct,)
         matches = []
         if inventory is not None:
@@ -638,23 +657,23 @@ class HomeAssistantToolAdapter:
                      if wanted == _target_tokens(row.get("name", ""))
                      or wanted == _target_tokens(row["area_id"])]
             if len(areas) > 1:
-                raise ValueError("light area is ambiguous")
+                raise _LightTargetError("ambiguous")
             if areas:
                 members = {row["entity_id"] for row in inventory["entities"]
                            if row.get("area_id") == areas[0] and row["entity_id"] in eligible}
                 matches = [_resolve_binary_target_or_none(row["entity_id"], "light", payload)
                            for row in payload if row.get("entity_id") in members]
                 if len(matches) != len(members) or any(item is None for item in matches):
-                    raise ValueError("room light states are unavailable")
+                    raise _LightTargetError("unavailable")
         if not matches:
             candidates = [row for row in payload if row.get("entity_id", "").startswith("light.")
                 and wanted <= (_target_tokens(row["entity_id"] + " " +
                     row.get("attributes", {}).get("friendly_name", "")) - _GENERIC_ENTITY_WORDS)]
             if any(row.get("state") not in {"on", "off"} for row in candidates):
-                raise ValueError("named light group contains unavailable states")
+                raise _LightTargetError("unavailable")
             matches = _binary_semantic_candidates(wanted, "light", candidates)
         if not 1 <= len(matches) <= 32:
-            raise ValueError("light group is absent, ambiguous or exceeds the bounded target count")
+            raise _LightTargetError("too_many" if matches else "missing")
         return tuple(sorted(matches, key=lambda item: item["entity_id"]))
 
     async def resolve_switch(self, target: str) -> dict[str, str]:
@@ -962,6 +981,7 @@ class HomeAssistantToolAdapter:
         self,
         command: ToolRequest,
         dispatch: ToolDispatchResult | None,
+        *, original_members: frozenset[str] | None = None,
     ) -> ToolProofObservation:
         if command.tool_name in {
             "home_assistant.read_history",
@@ -1035,13 +1055,35 @@ class HomeAssistantToolAdapter:
         attributes = state.get("attributes")
         if (entity_id.startswith("light.") and isinstance(attributes, dict)
                 and "entity_id" in attributes):
+            members = attributes["entity_id"]
+            if original_members is not None and (not isinstance(members, list)
+                    or not all(isinstance(m, str) for m in members) or frozenset(members) != original_members):
+                return ToolProofObservation("conflict", observed, evidence)
             return await self._observe_named_light_group(
-                entity_id, attributes["entity_id"], expected, observed, evidence)
+                entity_id, members, expected, observed, evidence)
         return ToolProofObservation(
             "verified" if observed == expected else "pending",
             observed,
             evidence,
         )
+
+    async def recheck_conflict(
+        self, command: ToolRequest, first: ToolProofObservation,
+    ) -> ToolProofObservation | None:
+        """One GET-only check of the same group under the original proof contract."""
+        evidence = first.evidence
+        states = evidence.get("member_states")
+        if (command.tool_name not in {"home_assistant.light.turn_on", "home_assistant.light.turn_off"}
+                or evidence.get("group_verification") != "partial" or not isinstance(states, dict)
+                or not any(v in ("unknown", "unavailable") for v in states.values())
+                or not all(v in ("on", "off", "unknown", "unavailable") for v in states.values())):
+            return None
+        check = await self.observe(command, None, original_members=frozenset(states))
+        if (check.disposition != "verified" or check.observed != command.expected_proof
+                or check.evidence.get("group_verification") != "complete"
+                or check.evidence.get("unverified_member_ids") != []):
+            return first
+        return check
 
     async def _observe_named_light_group(
         self, entity_id, members, expected, observed, evidence,

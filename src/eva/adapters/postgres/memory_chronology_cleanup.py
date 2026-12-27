@@ -13,6 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
+from eva.application.memory_source_lifecycle import NON_PRIVATE_DAY_PREFIXES
 from eva.adapters.postgres.memory_outbox import (
     DurableMemoryRetentionJob,
     PostgresMemoryOutbox,
@@ -662,7 +663,10 @@ def classify_memory_remnants(
                 raw_categories["protected_by_active_work"] += 1
                 raw_bytes["protected_by_active_work"] += content_len
             elif qdata.get("retention_mode") == "dream" and qdata.get("trust") == "direct_user":
-                if occ >= day_cutoff_str:
+                if source_tuple[1].startswith(NON_PRIVATE_DAY_PREFIXES):
+                    raw_categories["outside_private_day_scope"] += 1
+                    raw_bytes["outside_private_day_scope"] += content_len
+                elif occ >= day_cutoff_str:
                     raw_categories["within_24h_day_window"] += 1
                     raw_bytes["within_24h_day_window"] += content_len
                 elif (

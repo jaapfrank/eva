@@ -5,7 +5,7 @@ from tests.model.test_pydantic_conversation_model import _adapter, _identity, _m
 from tests.support.scripted_pydantic_conversation import ScriptedPydanticConversation, ScriptedPhase
 
 
-def test_voice_format_is_current_instruction_after_historical_context(tmp_path):
+def test_voice_format_is_stable_instruction_before_historical_context(tmp_path):
     model = _adapter(tmp_path, ScriptedPydanticConversation((ScriptedPhase.text("unused"),)))
     context = VoiceContext((), (), lambda _: None, lambda _: None)
     receipt = ConversationActionReceipt(
@@ -17,7 +17,12 @@ def test_voice_format_is_current_instruction_after_historical_context(tmp_path):
             _identity(), _memory(), (), completed_action=receipt,
             self_context=context.instructions(),
         )
-    assert instructions.endswith(context.spoken_instructions())
+    # The cacheable instruction prefix precedes turn-specific data, even after a read.
+    prefix, history = instructions.split("Relevante herinneringen:\n", 1)
+    contract = "Actuele mondelinge antwoordvorm:\n" + context.spoken_instructions()
+    assert contract + "\n\n" in prefix
+    assert instructions.count(context.spoken_instructions()) == 1
+    assert context.spoken_instructions() not in history
     own_state = instructions.split("Jouw duurzame eigen toestand:\n", 1)[1].split("Recente gesprekstijdlijn:", 1)[0]
     assert context.spoken_instructions() not in own_state
     assert "Lopende opdrachten in deze sessie" in own_state

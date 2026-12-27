@@ -133,6 +133,17 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                     ]
                     lib.eva_fft_power_512.restype = ctypes.c_int32
 
+                    # Older releases still provide FFT and the policy symbols.
+                    pitch = getattr(lib, "eva_pitch_correlations_s16le_512", None)
+                    if pitch is not None:
+                        pitch.argtypes = [
+                            ctypes.c_char_p,
+                            ctypes.c_size_t,
+                            ctypes.POINTER(ctypes.c_double),
+                            ctypes.c_size_t,
+                        ]
+                        pitch.restype = ctypes.c_int32
+
                     _POLICY_ABI_READY = _bind_policy_symbols(lib)
                     _NATIVE_LIB = lib
                     return _NATIVE_LIB
@@ -336,6 +347,21 @@ def native_fft_power_512(windowed: Sequence[float]) -> list[float] | None:
     if rc != 0:
         return None
     return list(out_arr)
+
+
+def native_pitch_correlations_512(pcm_frames: bytes) -> list[list[float]] | None:
+    """One bounded batch of packed 512-sample s16le frames; one row per frame."""
+    frame_count, extra = divmod(len(pcm_frames), 512 * 2)
+    if extra or not 1 <= frame_count <= 1024:
+        return None
+    pitch = getattr(get_native_rust_lib(), "eva_pitch_correlations_s16le_512", None)
+    if pitch is None:
+        return None
+    width = 222 - 44 + 1
+    out = (ctypes.c_double * (frame_count * width))()
+    if pitch(pcm_frames, len(pcm_frames), out, len(out)) != 0:
+        return None
+    return [out[i : i + width] for i in range(0, len(out), width)]
 
 
 def native_cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float | None:

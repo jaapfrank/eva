@@ -3,7 +3,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 import hashlib
-import logging
 import os
 from pathlib import Path
 from threading import Event
@@ -194,10 +193,6 @@ def timeline_engine() -> Iterator[Engine]:
     ):
         pytest.fail("timeline gate requires an explicit disposable PostgreSQL DB")
     engine = sa.create_engine(url, pool_pre_ping=False)
-    # Alembic's fileConfig disables existing loggers. Restore their original
-    # state so later API privacy-diagnostic tests still observe real records.
-    logger_states = {name: logger.disabled for name, logger in logging.Logger.manager.loggerDict.items()
-                     if isinstance(logger, logging.Logger)}
     config = Config(str(EVA2_ROOT / "deploy/alembic.ini"))
     config.set_main_option("sqlalchemy.url", dsn.replace("%", "%%"))
     try:
@@ -228,8 +223,6 @@ def timeline_engine() -> Iterator[Engine]:
             command.downgrade(config, "base")
         finally:
             engine.dispose()
-            for name, disabled in logger_states.items():
-                logging.getLogger(name).disabled = disabled
 
 
 def test_research_budget_failure_usage_survives_database_reconnect(timeline_engine: Engine) -> None:
@@ -384,6 +377,40 @@ def test_row_scope_hides_another_installation(timeline_engine: Engine) -> None:
     )
     hidden = PostgresOperationalTimeline(timeline_engine, hidden_scope)
     assert hidden.events("telegram:thread:scoped") == ()
+
+
+def test_telegram_quoted_message_digest_survives_restart_without_copying_quote(timeline_engine):
+    from dataclasses import replace
+    from eva.application.conversation_reply import ConversationReplyContext
+
+    quoted = ConversationReplyContext("telegram:101:499", "Private marker", "2026-08-22T11:00:00Z")
+    message = TelegramInboundMessage(70999, "101", 501, 101, NOW, "Yes", reply_context=quoted)
+    tenant, home = "quote-tenant", "quote-home"
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id=tenant, installation_id=home)
+    assert store.admit(message, principal_id="person:test") is not None
+    data = store._timeline.events("telegram-inbound:70999")[0].payload["data"]
+    assert isinstance(data, dict) and data["reply_context_sha256"] == quoted.context_sha256
+    assert "Private marker" not in repr(data) and data["text"] == "Yes"
+    restarted = PostgresTelegramIngressStore(timeline_engine, tenant_id=tenant, installation_id=home)
+    assert restarted.admit(message, principal_id="person:test") is not None
+    for other in (None, replace(quoted, text="Different")):
+        with pytest.raises(RuntimeError, match="identity collision"):
+            restarted.admit(replace(message, reply_context=other), principal_id="person:test")
+
+
+def test_admitted_telegram_reply_survives_addition_of_feedback_classification(timeline_engine, monkeypatch):
+    from dataclasses import replace
+    from eva.application.conversation_reply import ConversationReplyContext
+
+    quoted = ConversationReplyContext("telegram:101:499", "Private marker", "2026-08-22T11:00:00Z")
+    message = TelegramInboundMessage(70998, "101", 501, 101, NOW, "Later", reply_context=quoted)
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id="old-quote", installation_id="old-home")
+    with monkeypatch.context() as old:
+        old.setattr("eva.adapters.postgres.telegram_ingress.private_response_kind", lambda text: None)
+        assert store.admit(message, principal_id="person:test") is not None
+    assert store.admit(message, principal_id="person:test") is not None
+    with pytest.raises(RuntimeError, match="identity collision"):
+        store.admit(replace(message, text="Nu niet"), principal_id="person:test")
 
 
 def test_telegram_ingress_is_person_bound_delivered_and_restart_idempotent(
@@ -3372,6 +3399,9 @@ def test_native_household_responder_runs_real_core_and_pydantic_with_stop_and_re
     outbox = PostgresMemoryOutbox(timeline_engine, tenant_id=runtime._runtime_tenant_id,
                                  installation_id=runtime._runtime_installation_id)
     class ColdPath:
+        def foreground(self):
+            from contextlib import nullcontext
+            return nullcontext()
         def submit(self, document):
             return outbox.enqueue(document)
     runtime._cold_path = ColdPath()
@@ -3382,7 +3412,10 @@ def test_native_household_responder_runs_real_core_and_pydantic_with_stop_and_re
                    conversation_id="ha-session", text="Hallo", language="nl")
     async def run():
         task = asyncio.create_task(respond(VoiceRequest(**payload)))
-        assert await asyncio.to_thread(started.wait, 3)
+        entered = await asyncio.to_thread(started.wait, 3)
+        if task.done():
+            task.result()
+        assert entered
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 3)
@@ -3619,7 +3652,9 @@ def test_retained_private_reflection_recovers_after_restart_without_retention(ti
                      audience=MemoryAudience.private_person(principal_id="legacy"))
     retain(legacy)
     outbox._timeline.create_thread(thread_id="legacy-reservation:fixture",
-        checkpoint_id="legacy-reservation:fixture:1", occurred_at=NOW,
+        checkpoint_id="legacy-reservation:fixture:1",
+        # The retained source is timestamped 12:56, after the 12:00 fixture clock.
+        occurred_at=NOW + timedelta(hours=1),
         data={"contract": "EvaDailyReflectionBudget/v1", "admitted": True,
               "principal_sha256": hashlib.sha256(b"legacy").hexdigest()},
         event_type="RUNTIME_REFLECTION_RESERVED", phase="reflection_budget_active")
@@ -3666,11 +3701,13 @@ def test_reflection_recovery_batches_1479_retained_documents(timeline_engine):
         person = "person-" + str(index % 3)
         doc = replace(base, document_id="bulk:" + str(index), principal_id=person,
                       audience=MemoryAudience.private_person(principal_id=person))
-        job = outbox.begin(outbox.enqueue(doc), now=NOW)
+        job = outbox.begin(outbox.enqueue(doc), now=NOW + timedelta(hours=1))
         outbox.succeed(job, MemoryRetentionReceipt(bank_id="synthetic-bank", document_id=doc.document_id,
-            content_sha256=content_hash), now=NOW)
+            content_sha256=content_hash), now=NOW + timedelta(hours=1))
     outbox._timeline.create_thread(thread_id="runtime-reflections:bulk-fixture",
-        checkpoint_id="runtime-reflections:bulk-fixture:1", occurred_at=NOW,
+        checkpoint_id="runtime-reflections:bulk-fixture:1",
+        # The retained source is timestamped 12:56, after the 12:00 fixture clock.
+        occurred_at=NOW + timedelta(hours=1),
         data={"contract": "EvaDailyReflectionBudget/v1", "admitted": True,
               "principal_sha256": hashlib.sha256(b"person-0").hexdigest()},
         event_type="RUNTIME_REFLECTION_RESERVED", phase="reflection_budget_active")
@@ -3680,12 +3717,12 @@ def test_reflection_recovery_batches_1479_retained_documents(timeline_engine):
             statements.append(statement)
     sa.event.listen(timeline_engine, "before_cursor_execute", observe)
     try:
-        scopes = outbox.pending_reflection_scopes(now=NOW)
+        scopes = outbox.pending_reflection_scopes(now=NOW + timedelta(hours=1))
     finally:
         sa.event.remove(timeline_engine, "before_cursor_execute", observe)
     assert scopes == ((tenant, "home", "person-1"), (tenant, "home", "person-2"))
     # Three data reads plus the existing two set_config SELECTs for RLS.
     assert len(statements) == 5
-    assert outbox.claim_reflection_scope(tenant, "home", "person-1", now=NOW)
-    assert not outbox.claim_reflection_scope(tenant, "home", "person-1", now=NOW)
-    assert outbox.pending_reflection_scopes(now=NOW) == ((tenant, "home", "person-2"),)
+    assert outbox.claim_reflection_scope(tenant, "home", "person-1", now=NOW + timedelta(hours=1))
+    assert not outbox.claim_reflection_scope(tenant, "home", "person-1", now=NOW + timedelta(hours=1))
+    assert outbox.pending_reflection_scopes(now=NOW + timedelta(hours=1)) == ((tenant, "home", "person-2"),)

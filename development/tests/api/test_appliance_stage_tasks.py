@@ -337,3 +337,47 @@ def test_stage_and_wall_only_project_displayed_rows_without_losing_active_count(
         assert "not for the shared screen" not in response.text
     assert hub.get_task_ledger()["active_count"] == 6
     assert hub.task_ledger_file.read_bytes() == before
+
+
+def test_wall_never_caches_private_task_data_across_sessions(tmp_path: Path) -> None:
+    import time
+    from eva.operations.mcp_plugins.task_ledger import write_private_json
+
+    service = _service(tmp_path)
+    client = _paired_client(service)
+    hub = service._integration_hub()
+    stamp = int(time.time() * 1000)
+    # Read a pre-upgrade file without first rewriting its private fields.
+    raw = {"prompt": "SyntheticPrivateTitle", "recipient": "SyntheticPrivatePerson",
+           "channel": "SyntheticPrivateRoute", "outcome": "SyntheticPrivateResult",
+           "current_activity": "SyntheticPrivateAction", "started_epoch_ms": stamp,
+           "steps": [{"state": "done", "label": "SyntheticPrivateStep", "detail": "SyntheticPrivateDetail"}]}
+    public = f"tsk_{stamp}_111111"
+    write_private_json(hub.task_ledger_file, {"tasks": [
+        dict(raw, task_id="work_SyntheticPrivateJob", status="running"),
+        dict(raw, task_id="tsk_bg_SyntheticPrivateJob", status="running"),
+        dict(raw, task_id=public, status="running"),
+    ]})
+    path = "/internal/v1/appliance/wall-dashboard/snapshot"
+    for guest in (False, True, False):
+        if guest:
+            service.set_guest_mode(enabled=True)
+        for route in ("/wand", path):
+            response = client.get(route)
+            assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+            assert "SyntheticPrivate" not in response.text
+        tasks = client.get(path).json()["live_tasks"]
+        assert tasks["active_count"] == 1
+        row, = tasks["items"]
+        assert row["task_id"] == public and row["prompt"] == "Opdracht" and row["outcome"] == ""
+        assert row["steps"] == [{"label": "Stap 1", "state": "done", "ok": True}]
+        client.cookies.clear()
+        for route in ("/wand", path):
+            refused = client.get(route)
+            assert refused.status_code == 401 and "no-store" in refused.headers["cache-control"]
+            assert "SyntheticPrivate" not in refused.text and public not in refused.text
+        client.cookies.set("eva_appliance_session", service.exchange_loopback_session(remote_host="127.0.0.1"))
+        if guest:
+            service.set_guest_mode(enabled=False)
+    write_private_json(hub.task_ledger_file, {"tasks": []})
+    assert client.get(path).json()["live_tasks"] == {"active_count": 0, "items": []}

@@ -59,7 +59,7 @@ def test_household_digital_stop_resume_preserves_effects_and_returns_to_speaker(
     def request(arguments):
         dispatched.append(arguments["method"])
         return {"success":True,"response_json":json.dumps({"temperature":20}),"external_state_verified":False}
-    api._request = request
+    monkeypatch.setattr(api, "_request", request)
     class Memory:
         def recall_for_presence(self, query):
             assert query.audience.kind == "household"
@@ -179,7 +179,7 @@ def test_household_correction_survives_new_session_close_and_resumes_once(databa
         dispatched.append((arguments["method"], temperature[0]))
         return {"success": True, "response_json": json.dumps({"temperature": temperature[0]}),
                 "external_state_verified": False}
-    api._request = request
+    monkeypatch.setattr(api, "_request", request)
 
     class Memory:
         def recall_for_presence(self, query):
@@ -313,7 +313,7 @@ def test_household_correction_survives_new_session_close_and_resumes_once(databa
 
 
 
-def test_two_running_tasks_correct_stop_reconnect_and_return_once(database):
+def test_two_running_tasks_correct_stop_reconnect_and_return_once(database, monkeypatch):
     """Independent controls retain the original result across a closed session."""
     from threading import Event
     from eva.adapters.postgres.work_corrections import work_corrections
@@ -346,7 +346,7 @@ def test_two_running_tasks_correct_stop_reconnect_and_return_once(database):
         dispatched.append((arguments["method"], temperature[0]))
         return {"success": True, "response_json": json.dumps({"temperature": temperature[0]}),
                 "external_state_verified": False}
-    api._request = request
+    monkeypatch.setattr(api, "_request", request)
 
     class Memory:
         def recall_for_presence(self, query):
@@ -605,6 +605,7 @@ def test_legacy_household_budget_is_readable_but_requires_new_release_to_run(dat
     turn = x.service.turn(str(uuid4()), "Controleer de verwarming")
     receipt = HouseholdWorkActions(x.server.store._engine, x.service).execute(
         turn, ConversationActionCall("start-old", "start_digital_work", {"task": turn.text}))
+    assert receipt is not None
     work_id = receipt.output["operation_result"]["work"]["work_id"]
     old = x.server.store.load(work_id, **x.service._owner, household_origin=x.service.origin(turn)).spec
     current = replace(legacy_profile, maximum_output_tokens=9600, maximum_response_output_tokens=1200,
@@ -638,6 +639,7 @@ def test_private_research_addition_preserves_old_household_reads_and_grant_on_re
     turn = x.service.turn(str(uuid4()), "Controleer de verwarming")
     receipt = HouseholdWorkActions(x.server.store._engine, x.service).execute(
         turn, ConversationActionCall("start-old", "start_digital_work", {"task": turn.text}))
+    assert receipt is not None
     work_id = receipt.output["operation_result"]["work"]["work_id"]
     old = x.server.store.load(work_id, **x.service._owner, household_origin=x.service.origin(turn)).spec
     current = replace(x.profile, capability_ids=(*x.profile.capability_ids, "research_current_options"))
@@ -704,14 +706,18 @@ def test_household_repairs_local_json_without_repeating_successful_write(databas
     class Response:
         status_code = 200
         headers = {"content-type": "application/json"}
-        def iter_bytes(self): yield b'{"state":"22"}'
+        def iter_bytes(self):
+            if transports[-1][0] == "GET":
+                yield b'{"state":"22","entity_id":"sensor.json_fixture"}'
+            else:
+                yield b'{"state":"22"}'
     class Client:
         def __init__(self, **kwargs): pass
         def __enter__(self): return self
         def __exit__(self, *args): pass
         @contextmanager
         def stream(self, method, url, **kwargs):
-            transports.append((method, url, kwargs["json"]))
+            transports.append((method, url, kwargs.get("json")))
             yield Response()
     monkeypatch.setattr("eva.adapters.connectors.home_assistant_api.httpx.Client", Client)
     api = HomeAssistantApiTool(base_url="http://ha.invalid", token="fixture")
@@ -735,11 +741,18 @@ def test_household_repairs_local_json_without_repeating_successful_write(databas
                     identifier, path, body = "read", "/api/template", '{"template":"fixture state"}'
                 else:
                     identifier = None
-            else:
+            elif completed_action.call.call_id == "read":
                 assert json.loads(completed_action.output["result"]["response_json"]) == {"state": "22"}
+                # A template result carries no identity. Verify the actual resource.
+                identifier, path, body = "check", "/api/states/sensor.json_fixture", ""
+            else:
+                assert completed_action.call.call_id == "check"
+                assert json.loads(completed_action.output["result"]["response_json"]) == {
+                    "state": "22", "entity_id": "sensor.json_fixture"}
                 identifier = None
             call = None if identifier is None else ConversationActionCall(identifier, "home_assistant_request",
-                dict(transport="rest", method="POST", path=path, body_json=body, response_pointer="", offset=0, limit=10))
+                dict(transport="rest", method="GET" if identifier == "check" else "POST",
+                     path=path, body_json=body, response_pointer="", offset=0, limit=10))
             return ConversationModelResult("De proefwaarde is 22." if call is None else None,
                 "controlled", call, usage=ConversationModelUsage.measured(
                     tool_calls=int(call is not None), input_tokens=30, output_tokens=10))
@@ -750,9 +763,13 @@ def test_household_repairs_local_json_without_repeating_successful_write(databas
     claim = store.claim_next(worker_id="worker:hh-json", release=x.profile.release, now=x.clock[0])
     call = store.start_call(claim, now=x.clock[0])
     outcome = asyncio.run(runner.run(spec, call_id=call.call_id))
-    assert len(seen) == 1
-    assert [url for _, url, _ in transports] == (["http://ha.invalid/api/states/sensor.json_fixture",
-        "http://ha.invalid/api/template"] if recover else ["http://ha.invalid/api/states/sensor.json_fixture"])
+    # Without a recovery the existing worker asks once for missing proof.
+    # Both decisions must see the very same persisted local rejection.
+    assert len(seen) == (1 if recover else 2) and all(row == seen[0] for row in seen)
+    url = "http://ha.invalid/api/states/sensor.json_fixture"
+    assert [(method, target) for method, target, _ in transports] == (
+        [("POST", url), ("POST", "http://ha.invalid/api/template"), ("GET", url)]
+        if recover else [("POST", url)])
     # A fresh wrapper replays the persisted rejection without preparing or sending.
     with background_execution(BackgroundExecutionScope(turn, spec.execution_id, lambda candidate: None)):
         fresh = PostgresExternalConversationTools(database, api, api, authorize_turn=x.service.validate_authority)
@@ -761,7 +778,7 @@ def test_household_repairs_local_json_without_repeating_successful_write(databas
         with pytest.raises(ConversationConflict, match="replay differs"):
             fresh.execute(turn, ConversationActionCall("invalid", "home_assistant_request",
                 {**seen[0].call.arguments, "body_json": "{}"}), step_index=1)
-    assert len(transports) == (2 if recover else 1)
+    assert len(transports) == (3 if recover else 1)
     if recover:
         assert outcome.status == "succeeded", outcome
         store.record_success(call, outcome.result, now=x.clock[0])

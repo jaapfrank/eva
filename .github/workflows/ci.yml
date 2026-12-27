@@ -144,6 +144,17 @@ jobs:
   unit-and-api-tests:
     name: Core Unit & API Tests
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: docker.io/library/postgres@sha256:472efd9a66f2b2f1a5aeb18b28de74332e6ef88c2b93a1a5d812fb6db67a5f60
+        env:
+          POSTGRES_PASSWORD: local-fixture
+          POSTGRES_DB: eva2_4b_disposable_private_contact
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d eva2_4b_disposable_private_contact"
+          --health-interval 2s --health-timeout 3s --health-retries 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -167,13 +178,160 @@ jobs:
           deps = (
               list(data["project"]["dependencies"])
               + list(data["project"]["optional-dependencies"].get("optional-models", []))
-              + ["pytest", "httpx"]
+              # Exercise the native image and wake preprocessing paths in CI.
+              + ["pytest", "httpx", "pillow==13.0.0", "numpy==2.5.4"]
           )
           pathlib.Path("/tmp/ci-reqs.txt").write_text("\n".join(deps) + "\n", encoding="utf-8")
           PY
           uv pip install --python .venv-ci/bin/python -r /tmp/ci-reqs.txt
           SITE_PKGS=$(.venv-ci/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
           printf '%s/src\n%s\n' "$PWD" "$PWD" > "$SITE_PKGS/eva2_local.pth"
+
+      - name: Private contact, recovery and delivery on disposable PostgreSQL 16.13
+        env:
+          PYTHONPATH: src:development:.
+          EVA2_TEST_POSTGRES_DSN: "postgresql+psycopg://postgres:local-fixture@127.0.0.1:${{ job.services.postgres.ports[5432] }}/eva2_4b_disposable_private_contact"
+        run: |
+          .venv-ci/bin/python -m pytest -q \
+            development/tests/application/test_revisit_signal.py \
+            development/tests/postgres/test_feedback_completion_delivery.py \
+            development/tests/postgres/test_private_initiative_contact.py \
+            development/tests/postgres/test_next_attention.py \
+            development/tests/postgres/test_heartbeat_delivery.py
+          # The channel fixture owns its migration cycle. The first pytest
+          # process must finish its session downgrade before this one starts.
+          .venv-ci/bin/python -m pytest -q development/tests/postgres/test_private_channel_continuity.py
+          .venv-ci/bin/python -m pytest -q development/tests/postgres/test_preference_sources.py
+          .venv-ci/bin/python -m pytest -q development/tests/postgres/test_outcome_practice.py development/tests/postgres/test_revisit_sources.py
+          # Each module uses its own disposable database for this migration cycle.
+          EVA2_IN002_TEST_ADMIN_DSN="$EVA2_TEST_POSTGRES_DSN" .venv-ci/bin/python -m pytest -q \
+            development/tests/postgres/test_scheduled_tool_nullability.py \
+            development/tests/postgres/test_work_watch_source.py \
+            development/tests/postgres/test_registered_watch.py \
+            development/tests/postgres/test_connected_watch.py \
+            development/tests/postgres/test_login_receipt.py \
+            development/tests/postgres/test_scheduled_login.py \
+            development/tests/postgres/test_scheduled_website.py \
+            development/tests/postgres/test_website_action.py \
+            development/tests/postgres/test_website_permission.py \
+            development/tests/postgres/test_website_dispatch.py \
+            development/tests/postgres/test_scheduled_work_watch.py \
+            development/tests/postgres/test_budget_failure_report.py \
+            development/tests/postgres/test_scheduled_join.py \
+            development/tests/postgres/test_scheduled_catchup.py \
+            development/tests/postgres/test_telegram_work_history.py \
+            development/tests/postgres/test_delivered_work_conversation_context.py \
+            development/tests/postgres/test_recurring_private_work.py \
+            development/tests/postgres/test_work_interleaving.py \
+            development/tests/postgres/test_parallel_background_work.py \
+            development/tests/postgres/test_owner_result_mail.py \
+            development/tests/postgres/test_private_work_budget.py \
+            development/tests/postgres/test_private_report_history.py \
+            development/tests/postgres/test_independent_work.py \
+            development/tests/postgres/test_codex_projects_work.py
+
+      - name: Local conversation, work and recovery regressions
+        env:
+          PYTHONPATH: src:development:.
+        run: |
+          .venv-ci/bin/python -m pytest -q \
+            development/tests/operations/test_rust_wake_worker_daemon.py \
+            development/tests/operations/test_wake_cpu.py \
+            development/tests/bootstrap/test_digital_home_assistant_composition.py \
+            development/tests/bootstrap/test_delegated_digital_composition.py \
+            development/tests/application/test_owner_result_mail_policy.py \
+            development/tests/application/test_preference_policy.py \
+            development/tests/application/test_preference_feedback.py \
+            development/tests/application/test_reassessment_boundaries.py \
+            development/tests/operations/test_aide2_practice.py \
+            development/tests/operations/test_aide2_pr_proposal.py \
+            development/tests/operations/test_skill_library.py \
+            development/tests/bootstrap/test_news_digest.py \
+            development/tests/application/test_outcome_holdout.py \
+            development/tests/application/test_outcome_learning.py \
+            development/tests/operations/test_speech_playout.py \
+            development/tests/operations/test_wall_light_rooms.py \
+            development/tests/model/test_tool_free_contact.py \
+            development/tests/application/test_adaptive_controls.py \
+            development/tests/application/test_spoken_house_lights.py \
+            development/tests/application/test_action_rejection.py \
+            development/tests/application/test_tool_discovery.py \
+            development/tests/application/test_tool_followthrough.py \
+            development/tests/application/test_repeating_work_schema.py \
+            development/tests/application/test_website_workflow_schema.py \
+            development/tests/application/test_tool_program.py \
+            development/tests/application/test_tool_program_actions.py \
+            development/tests/application/test_work_execution_check.py \
+            development/tests/application/test_budget_failure_report_presentation.py \
+            development/tests/application/test_skill_lifecycle.py \
+            development/tests/application/test_skill_input_hints.py \
+            development/tests/application/test_skill_evidence.py \
+            development/tests/application/test_skill_source_recovery.py \
+            development/tests/application/test_skill_repair_guard.py \
+            development/tests/operations/test_vault_public.py \
+            development/tests/operations/test_public_watch.py \
+            development/tests/operations/test_login_proof.py \
+            development/tests/operations/test_login_watch.py \
+            development/tests/operations/test_website_browser.py \
+            development/tests/operations/test_website_forms.py \
+            development/tests/operations/test_website_dynamic.py \
+            development/tests/operations/test_website_workflow.py \
+            development/tests/operations/test_website_stages.py \
+            development/tests/operations/test_website_visual.py \
+            development/tests/operations/test_public_field_repair.py \
+            development/tests/application/test_skill_package_improvements.py \
+            development/tests/application/test_skill_evaluation.py \
+            development/tests/application/test_skill_maintenance.py \
+            development/tests/application/test_recent_turn_correlation.py \
+            development/tests/model/test_private_dialogue.py \
+            development/tests/model/test_private_work_reference.py \
+            development/tests/model/test_telegram_reference_focus.py \
+            development/tests/application/test_telegram_ingress.py \
+            development/tests/application/test_camera_correction.py \
+            development/tests/operations/test_camera_photo_receipts.py \
+            development/tests/model/test_tool_relevance.py \
+            development/tests/bootstrap/test_background_skill_hints.py \
+            development/tests/application/test_foreground_read_alternatives.py \
+            development/tests/application/test_delegated_connector_repair.py \
+            development/tests/connectors/test_mcp_discovery.py \
+            development/tests/connectors/test_home_assistant_snapshot_continuation.py \
+            development/tests/operations/test_fast_light_delivery.py \
+            development/tests/application/test_initiative_source_feedback.py \
+            development/tests/bootstrap/test_work_failure_presentation.py \
+            development/tests/application/test_voice_preparation_flow.py \
+            development/tests/model/test_voice_presentation.py \
+            development/tests/application/test_delegated_read_alternatives.py \
+            development/tests/application/test_delegated_read_recovery.py \
+            development/tests/application/test_eva_heartbeat_delivery.py \
+            development/tests/application/test_home_effect_recovery.py \
+            development/tests/application/test_turn_recovery.py \
+            development/tests/bootstrap/test_delegated_research_composition.py \
+            development/tests/bootstrap/test_delegated_work_commands.py \
+            development/tests/bootstrap/test_owner_active_metadata.py \
+            development/tests/bootstrap/test_codex_projects.py \
+            development/tests/operations/test_codex_session.py \
+            development/tests/operations/test_codex_catalog.py \
+            development/tests/application/test_codex_discovery.py \
+            development/tests/connectors/test_telegram.py \
+            development/tests/bootstrap/test_independent_initiative_context.py \
+            development/tests/bootstrap/test_parallel_worker_slots.py \
+            development/tests/bootstrap/test_delegated_work_service.py \
+            development/tests/bootstrap/test_worker_liveness.py \
+            development/tests/bootstrap/test_component_observations.py \
+            development/tests/application/test_background_execution.py \
+            development/tests/application/test_telegram_targeted_stop.py \
+            development/tests/application/test_family_projects.py \
+            development/tests/application/test_family_life.py \
+            development/tests/application/test_project_outputs.py \
+            development/tests/api/test_dashboard_projects.py \
+            development/tests/operations/test_local_discovery.py \
+            development/tests/bootstrap/test_delegated_work_provider.py \
+            development/tests/bootstrap/test_native_work_delivery_fairness.py \
+            development/tests/model/test_prompt_cache_prefix.py \
+            development/tests/model/test_conversation_model.py \
+            development/tests/application/test_next_attention.py \
+            development/tests/model/test_private_contact_payload.py \
+            development/tests/operations/test_sleep_acceptance.py
 
       - name: Run fast Postgres-free unit and API tests
         env:
@@ -189,6 +347,7 @@ jobs:
             development/tests/bootstrap/test_dashboard_work_bootstrap.py \
             development/tests/bootstrap/test_idle_capacity.py \
             development/tests/application/test_delegated_digital_runner.py \
+            development/tests/application/test_research_delivery.py \
             development/tests/api/test_appliance_stage_tasks.py \
             development/tests/api/test_runtime_source.py \
             development/tests/operations/test_appliance_data_paths.py \
@@ -205,6 +364,12 @@ jobs:
             development/tests/application/test_fase4_holostage_biometrics_and_cast.py \
             development/tests/application/test_person_directory_multi_person.py \
             development/tests/application/test_unified_voice_biometrics_doorbell_191.py \
+            development/tests/operations/test_doorbell_evidence.py \
+            development/tests/operations/test_camera_frames.py \
+            development/tests/operations/test_protect_person.py \
+            development/tests/operations/test_camera_frame_selection.py \
+            development/tests/operations/test_camera_notices.py \
+            development/tests/application/test_recent_observations.py \
             development/tests/application/test_proactive_routes_music_aide2_192_193.py \
             development/tests/application/test_headless_ha_vault_import_lang_195.py \
             development/tests/application/test_fast_smart_home_and_stage_show.py \
@@ -240,6 +405,7 @@ jobs:
             development/tests/operations/test_knowledge_bank_read_budget.py \
             development/tests/operations/test_wyoming_voice_pe.py \
             development/tests/operations/test_voice_teardown_budget.py \
+            development/tests/operations/test_wall_task_handoff.py \
             development/tests/operations/test_voice_recent_context.py \
             development/tests/operations/test_codex_voice_bridge_scope.py \
             development/tests/operations/test_skill_prompt_snapshot.py \

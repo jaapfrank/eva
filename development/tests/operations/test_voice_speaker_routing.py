@@ -368,3 +368,48 @@ def test_smart_home_calendar_instructions_authorize_verified_owner_and_restrict_
     non_owner_instr = "\n".join(actions.conversation_instructions(non_owner_turn, (SMART_HOME_LIVE.name,)))
     assert "read_calendars" not in non_owner_instr
     assert "read_family_calendar" in non_owner_instr
+
+
+def test_other_display_stop_does_not_remove_current_bound_match(tmp_path: Path):
+    svc = _StubService(tmp_path)
+    for sid in ("old", "new"):
+        bind_live_call_client(svc, session_id=sid, client_id=f"display_{sid}")
+    assert record_live_speaker_match(svc, {"status": "household_voice_candidate", "member_id": "owner-test"},
+                                     started_at=time.monotonic(), client_id="display_new", speaker_turn="new:one")
+    clear_live_speaker_match(svc, session_id="old")
+    assert svc._voice_call_client_bindings == {"new": "display_new"}
+    assert prepare_shared_voice_core_turn(svc, "test", session_id="new", speaker_turn="new:one")[1] == "owner"
+    clear_live_speaker_match(svc, session_id="new")
+    assert svc._latest_live_speaker_match is None
+
+
+def test_stored_guest_switch_precedes_verified_speaker_even_with_stale_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVA_DATA_DIR", str(tmp_path))
+    mp = tmp_path / "work" / "model-providers"
+    mp.mkdir(parents=True)
+    state = tmp_path / "wizard" / "appliance-state.json"
+    state.parent.mkdir()
+    speaker = {"status": "household_voice_candidate", "member_id": "owner-test",
+               "display_name": "Fixture", "similarity_pct": 94}
+    service = _StubService(mp, match=speaker)
+    question = "En morgen?"
+    for raw in ('{"guest_mode_active":true}', 'invalid', '{"living":{"guest_mode_active":true}}',
+                '{"guest_mode_active":null}', '{"living":{"guest_mode":0}}', '{"guest_mode_active":""}'):
+        state.write_text(raw, encoding="utf-8")
+        assert prepare_shared_voice_core_turn(service, question) == (question, "guest", None), raw
+        state.write_text('{"guest_mode_active":false}', encoding="utf-8")
+        assert prepare_shared_voice_core_turn(service, question)[1] == "owner"
+        with monkeypatch.context() as patch:
+            if raw != "invalid":
+                patch.setattr(service, "_load_state", lambda: json.loads(raw))
+                assert prepare_shared_voice_core_turn(service, question) == (question, "guest", None)
+    legacy = tmp_path / "work" / "appliance-state.json"
+    legacy.write_text("invalid", encoding="utf-8")
+    assert prepare_shared_voice_core_turn(service, question) == (question, "guest", None)
+    legacy.write_text('{"living":{"guest_mode":true}}', encoding="utf-8")
+    assert prepare_shared_voice_core_turn(service, question) == (question, "guest", None)
+    legacy.write_text('{"living":{"guest_mode":false}}', encoding="utf-8")
+    assert prepare_shared_voice_core_turn(service, question)[1] == "owner"
+    head = mp / "household-head-state.json"
+    head.write_text("invalid", encoding="utf-8")
+    assert prepare_shared_voice_core_turn(service, question) == (question, "guest", None)

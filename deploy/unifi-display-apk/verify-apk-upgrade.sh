@@ -14,6 +14,13 @@ package=nl.jaapfrank.eva.display
     exit 2
 }
 
+# Choose the package from the previous APK and require the exact same
+# package for both files, even when both variants use a single signer.
+previous_meta=$("$tools/aapt2" dump badging "$1" | sed -n '1p')
+if [[ "$previous_meta" == "package: name='${package}.voice' versionCode="* ]]; then
+    package+=.voice
+fi
+
 version() {
     local meta
     meta=$("$tools/aapt2" dump badging "$1" | sed -n '1p')

@@ -11,7 +11,7 @@ from eva.adapters.model.pydantic_conversation import (
 from eva.application.conversation import ConversationActionCall, ConversationModelUsage, IdentityProfile
 from eva.application.sensory import SensoryEvent
 from eva.contracts.canonical_json import canonical_json_bytes
-from tests.model.test_conversation_model import _memory
+from tests.model.test_pydantic_conversation_model import _memory
 
 NOW = datetime(2026, 10, 19, 1, tzinfo=UTC)
 IDENTITY = IdentityProfile("Eva", "Housemate", ("Honest",), 80)
@@ -231,3 +231,142 @@ def test_private_missing_context_uses_existing_search_without_forcing_activity(m
     assert decision.initiative is None
     model.evaluate_sensory_event(event("household-initiative"), IDENTITY, _memory())
     assert "De eerste geheugenselectie is onvolledig." not in bodies[-1]["instructions"]
+
+
+@pytest.mark.parametrize("permitted,changes,accepted", [
+    (True, {}, True),
+    (False, {"disposition": "silence", "expression": None, "urgency": 0}, True),
+    (False, {}, False),
+    (True, {"urgency": 3}, False),
+    (True, {"next_attention": {"at": "2030-01-01T10:00:00Z", "reason": "again"}}, False),
+    (True, {"disposition": "silence", "expression": None, "urgency": 0,
+            "next_attention": {"at": "2026-10-19T13:45:00Z", "reason": "Later", "source_event_id": None}}, True),
+    (True, {"disposition": "silence", "expression": None, "urgency": 0,
+            "next_attention": {"at": "2026-10-19T13:45:00Z", "reason": "Other", "source_event_id": "id"}}, False),
+    (True, {"initiative": {"title": "New automatic work"}}, False),
+])
+def test_one_private_thought_never_grants_new_work(monkeypatch, tmp_path, permitted, changes, accepted):
+    from dataclasses import replace
+    from eva.adapters.model.contracts import ConversationModelError
+
+    model = PydanticConversationModel(auth_file=tmp_path / "unused")
+    seen = []
+    def request(body, *args, **kwargs):
+        seen.append(body)
+        values = {**DECISION, "disposition": "respond", "urgency": 1,
+                  "expression": "En, is de eerste tomaat al rood?", **changes}
+        return ("", ConversationActionCall("final", "submit_sensory_decision", values)), USAGE
+
+    monkeypatch.setattr(model, "_request_using", request)
+    context = {"contract": "EvaPrivateDayContext/v1", "available": True,
+               "is_execution_permission": False, "as_of": "2026-10-19T13:00:00Z",
+               "sources": [{"occurred_at": "2026-10-19T12:00:00Z", "truncated": False,
+                            "text": "Vandaag ga ik de tomaten bekijken.", "source_ref": "HiddenIdentifier",
+                            "reply_text": "Ik duim voor rood.", "reply_truncated": False}]}
+    def run():
+        return model.evaluate_sensory_event(
+            replace(event(), payload={"review_cause": "recent_private_exchange"}), IDENTITY, _memory(),
+            private_contact_allowed=permitted, private_day_context=context,
+            private_context_search=lambda _: pytest.fail("No history query"),
+            initiative_history=({"other": "UnrelatedHistory"},))
+    if accepted:
+        assert run().disposition == changes.get("disposition", "respond")
+    else:
+        with pytest.raises(ConversationModelError, match="exceeds its scope"):
+            run()
+    body, = seen
+    assert "tomaten" in str(body["input"]) and "duim" in str(body["input"])
+    assert "HiddenIdentifier" not in repr(body) and "UnrelatedHistory" not in repr(body)
+    assert "Kies stilte" in body["instructions"]
+    assert len(body["tools"]) == 1
+
+
+def test_private_timing_respects_local_quiet_hours_and_one_revisit(monkeypatch):
+    from eva.adapters.model.private_conversation_followup import allowed_followup
+    monkeypatch.setenv("EVA_TIMEZONE", "Europe/Amsterdam")
+    context = {"as_of": "2026-12-14T19:30:00Z", "sources": [{"occurred_at": "2026-12-14T19:00:00Z"}]}
+    decision = {"disposition": "silence", "expression": None, "urgency": 0,
+                "next_attention": {"at": "2026-12-14T21:15:00Z", "reason": "Later"}}
+    assert allowed_followup(decision, True, context=context)
+    assert not allowed_followup(decision, True, context=context, revisit=True)
+    decision["next_attention"]["at"] = "2026-12-14T21:30:00Z"
+    assert not allowed_followup(decision, True, context=context)
+
+
+@pytest.mark.parametrize("forbidden", [False, True])
+def test_family_moment_has_no_private_history_or_work_access(monkeypatch, tmp_path, forbidden):
+    from dataclasses import replace
+    from eva.adapters.model.contracts import ConversationModelError
+    model = PydanticConversationModel(auth_file=tmp_path / "unused")
+    calls = []
+    values = {**DECISION, "disposition": "respond", "urgency": 1, "expression": "Zullen we samen oefenen?"}
+    if forbidden:
+        values["next_attention"] = {"at": "2026-10-19T13:40:00Z", "reason": "later"}
+
+    def request(body, *args, **kwargs):
+        calls.append(deepcopy(body))
+        return ("", ConversationActionCall("final", "submit_sensory_decision", values)), USAGE
+
+    monkeypatch.setattr(model, "_request_using", request)
+    context = {"contract": "EvaPrivateDayContext/v1", "available": True, "sources": [],
+        "as_of": "2026-10-19T13:00:00Z", "is_execution_permission": False,
+        "family_moment": {"kind": "day", "facts": {"plan": "Proefwerk"}}}
+
+    def run():
+        return model.evaluate_sensory_event(
+            replace(event(), payload={"review_cause": "private_family_moment"}), IDENTITY, _memory(),
+            private_contact_allowed=True, private_day_context=context, initiative_history=({"other": "unrelated"},))
+
+    if forbidden:
+        with pytest.raises(ConversationModelError, match="exceeds its scope"):
+            run()
+    else:
+        assert run().disposition == "respond"
+    assert len(calls) == 1 and len(calls[0]["tools"]) == 1
+    assert "unrelated" not in repr(calls[0]) and "Proefwerk" in repr(calls[0]["input"])
+    assert "Een wijziging in code op zich is geen aanleiding" in calls[0]["instructions"]
+    assert "waarom het juist nu iets uitmaakt" in calls[0]["instructions"]
+
+
+@pytest.mark.parametrize("at,revisit,allowed", [
+    ("13:30", False, True), ("13:30", True, False), ("13:00", False, False), ("14:00", False, False)])
+def test_family_model_can_choose_only_inside_current_slot(monkeypatch, tmp_path, at, revisit, allowed):
+    from dataclasses import replace
+    from eva.adapters.model.contracts import ConversationModelError
+    model = PydanticConversationModel(auth_file=tmp_path / "unused")
+    values = {**DECISION, "disposition": "silence", "urgency": 0, "expression": None,
+        "next_attention": {"at": "2026-10-19T" + at + ":00Z", "reason": "Later", "source_event_id": None}}
+
+    def request(body, *args, **kwargs):
+        assert ("eerder zelf" in body["instructions"]) == revisit
+        return ("", ConversationActionCall("final", "submit_sensory_decision", values)), USAGE
+
+    monkeypatch.setattr(model, "_request_using", request)
+    context = {"contract": "EvaPrivateDayContext/v1", "available": True, "sources": [],
+        "as_of": "2026-10-19T13:00:00Z", "is_execution_permission": False,
+        "family_moment": {"review_until": "2026-10-19T14:00:00Z", "facts": {}}}
+
+    def run():
+        return model.evaluate_sensory_event(replace(event(), payload={
+            "review_cause": "private_family_moment", "exchange_revisit": revisit}),
+            IDENTITY, _memory(), private_contact_allowed=True, private_day_context=context)
+
+    if allowed:
+        chosen = run().next_attention
+        assert chosen is not None and chosen.at.minute == 30
+    else:
+        with pytest.raises(ConversationModelError, match="exceeds its scope"):
+            run()
+
+
+def test_public_style_changes_expression_only_for_existing_review_paths(monkeypatch, tmp_path):
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    (tmp_path / "eva-character-style.json").write_text(json.dumps({"humour_style": "droog_gevat"}))
+    model = PydanticConversationModel(auth_file=tmp_path / "unused")
+    seen = []
+    monkeypatch.setattr(model, "_request_using", lambda body, *args, **kwargs:
+                        (seen.append(body["instructions"]) or final(), USAGE))
+    for source in ("initiative-review", "household-initiative"):
+        assert model.evaluate_sensory_event(event(source), IDENTITY, _memory()).disposition == "silence"
+    assert "Humor bepaalt nooit" in seen[0] and "al gekozen bericht" in seen[1]
+    assert all("inhoudelijke spot" in prompt for prompt in seen)

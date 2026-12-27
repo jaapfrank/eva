@@ -265,6 +265,12 @@ def test_wall_dashboard_api_routes_and_kiosk_default_toggle(tmp_path: Path) -> N
     assert len(mcp_res["wandscherm"]["custom_events"]) == 1
 
 
+def test_wall_status_identifies_the_conversation_partner() -> None:
+    assert "Verbinden met Eva" in WALL_DASHBOARD_HTML
+    assert "Eva luistert" in WALL_DASHBOARD_HTML
+    assert "ChatGPT Live luistert" not in WALL_DASHBOARD_HTML
+
+
 def test_wall_dashboard_html_has_balanced_script_and_no_private_data() -> None:
     assert "<script>" in WALL_DASHBOARD_HTML and "</script>" in WALL_DASHBOARD_HTML
     assert "10.0.20." not in WALL_DASHBOARD_HTML
@@ -391,7 +397,7 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert 'id="sys-update-btn"' in WALL_DASHBOARD_HTML
     assert "/internal/v1/appliance/living/realtime/webrtc" in WALL_DASHBOARD_HTML
     assert "startWallLiveCall" in WALL_DASHBOARD_HTML
-    assert "WALL_LIVE_IDLE_MS = 30000" in WALL_DASHBOARD_HTML
+    assert "WALL_LIVE_IDLE_MS" not in WALL_DASHBOARD_HTML
     assert "sampleRate: 16000" in WALL_DASHBOARD_HTML
     assert "startWallWebSpeechEngine" in WALL_DASHBOARD_HTML
     assert "server_boot_id" in WALL_DASHBOARD_HTML
@@ -411,7 +417,7 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert vw_js.status_code == 200 and "eva-vad-worklet" in vw_js.text
     assert "pendingWakeTimer" in IMMERSIVE_STAGE_HTML
     assert "pendingWakeTimer" in WALL_DASHBOARD_HTML
-    assert "const AUTO_SLEEP_IDLE_MS = 30000;" in IMMERSIVE_STAGE_HTML
+    assert "AUTO_SLEEP_IDLE_MS" not in IMMERSIVE_STAGE_HTML
 
     # Regression guard: Android WebView stub SpeechRecognition must NEVER disable offline Vosk /wake-check!
     assert "sr.onstart = () => { wallWebSpeechHealthy = true; }" not in WALL_DASHBOARD_HTML
@@ -423,7 +429,7 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     assert 60.0 <= service._wake_daemon.IDLE_REAP_SECONDS <= 180.0
     assert "createDynamicsCompressor" not in WALL_DASHBOARD_HTML
     assert "createDynamicsCompressor" not in IMMERSIVE_STAGE_HTML
-    assert "liveCallSession.sttBusy" in IMMERSIVE_STAGE_HTML
+    assert "sess.sttBusy" in IMMERSIVE_STAGE_HTML
     assert 'id="stage-live-overlay"' in WALL_DASHBOARD_HTML
     assert 'id="wall-live-overlay"' in IMMERSIVE_STAGE_HTML
     assert "faster-whisper" in str(service._wake_daemon.status().get("engine") or "") or "vosk" in str(

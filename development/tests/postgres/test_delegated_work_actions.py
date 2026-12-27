@@ -319,3 +319,24 @@ def test_project_acceptance_can_be_null_in_strict_schema_and_reaches_admission(m
         actions.execute(object(), ConversationActionCall("valid", "start_digital_work", {
             "task": "Verify saved draft only", "acceptance_message": None,
         }))
+
+
+@pytest.mark.parametrize("state,available,expected", [
+    ("verified", True, "staat inmiddels klaar"),
+    ("succeeded", False, "geen bevestigd eindresultaat"),
+    ("ambiguous", False, "geen bevestigd eindresultaat"),
+    ("failed", False, "Deze poging is mislukt"),
+    ("needs_help", False, "heeft hulp nodig"),
+])
+def test_replay_does_not_repeat_stale_admission(acceptance_actions, state, available, expected):
+    actions, service, turn, _ = acceptance_actions
+    message = "Ik maak een opzet."
+    receipt = actions.execute(turn, ConversationActionCall("call", "start_delegated_work", {
+        "task": "Maak een opzet", "acceptance_message": message}))
+    service.result = {"work": {"work_id": "work:one", "state": state,
+                               "stop_requested": False, "result_available": available}}
+    guard = actions.reply_guard(turn, (receipt,))
+    assert expected in guard(message)
+    service.result["work"]["work_id"] = "work:other"
+    with pytest.raises(ConversationConflict):
+        guard(message)

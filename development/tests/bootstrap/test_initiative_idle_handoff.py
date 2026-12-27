@@ -10,7 +10,11 @@ import eva.bootstrap.runtime as runtime_module
 
 
 def _composed_tasks(callbacks):
-    tree = ast.parse(Path(runtime_module.__file__).read_text())
+    from eva.operations.aide2_source import ACTIVE_SOURCES
+
+    # An installed overlay preserves the original __file__ for release checks.
+    source = ACTIVE_SOURCES.get("bootstrap/runtime.py", Path(runtime_module.__file__))
+    tree = ast.parse(source.read_text(encoding="utf-8"))
     assignments = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
         and any(isinstance(t, ast.Name) and t.id == 'idle_tasks' for t in n.targets)
         and isinstance(n.value, ast.Tuple)

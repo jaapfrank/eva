@@ -5,14 +5,13 @@ Enforces the two-tier self-build boundary:
 2. Real changes to Eva's own source code are NEVER applied blindly to live `/opt/eva2`;
    they are validated inside a temporary isolated `git worktree` (protected-path
    boundary, secret/privacy scan, AST, monolith-growth hygiene, pytest) and saved as
-   a verified proposal — optionally opening a Draft GitHub PR for owner approval.
+   a local proposal. Only an independently rehearsed image can lead to a Draft PR.
 """
 
 from __future__ import annotations
 
 import ast
 from datetime import UTC, datetime
-import difflib
 import hashlib
 import json
 import os
@@ -22,11 +21,13 @@ import re
 import secrets
 import shutil
 import subprocess
-import sys
+import tarfile
+from xml.etree import ElementTree
 import tempfile
 import time
 from typing import Any, Mapping
 
+from eva.operations.aide2_pr_checks import Rejected, check_path, check_source, run_checks, source_manifest
 from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
 
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9-]+")
@@ -82,16 +83,6 @@ def normalize_repo_rel_path(raw_path: str) -> str:
         if Aide2SelfEvolutionEngine.is_protected_source_path(eva_rel):
             raise ValueError(f"Beschermde autoriteits-/geheimengrens `{clean}` mag niet door zelfbouw gewijzigd worden.")
     return clean
-
-
-def _sanitized_sandbox_env(worktree_src: Path) -> dict[str, str]:
-    """Minimal environment for untrusted candidate import/pytest runs (no host secrets)."""
-    env: dict[str, str] = {"PYTHONPATH": str(worktree_src)}
-    for key in ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "SYSTEMROOT"):
-        val = os.environ.get(key)
-        if val:
-            env[key] = val
-    return env
 
 
 def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -170,6 +161,8 @@ class Aide2CorePrProposalEngine:
                             "title": data.get("title"),
                             "status": data.get("status"),
                             "files": data.get("files", []),
+                            "image_rehearsal_passed": data.get("image_rehearsal_passed") is True,
+                            "installed": False,
                             "branch": data.get("branch", ""),
                             "pr_url": data.get("pr_url", ""),
                             "created_at": data.get("created_at", ""),
@@ -186,6 +179,8 @@ class Aide2CorePrProposalEngine:
         candidate_files: Mapping[str, str],
         pytest_target: str = "",
         open_pr: bool = False,
+        baseline_image: str = "",
+        candidate_image: str = "",
     ) -> dict[str, Any]:
         """Validate candidate core files inside an isolated git worktree and save/open a PR proposal."""
         if not candidate_files:
@@ -198,13 +193,24 @@ class Aide2CorePrProposalEngine:
             return {"ok": False, "message_nl": "Geef een duidelijke titel op (minimaal 5 tekens)."}
         clean_summary = str(summary_nl or "").strip()[:2400]
 
+        if scan_candidate_for_leaks("title", clean_title) or scan_candidate_for_leaks("summary", clean_summary):
+            return {"ok": False, "status": "privacy_or_secret_blocked", "message_nl": "Gevoelige gegevens in titel of beschrijving."}
+        raw_pt = str(pytest_target or "").strip()
+        if raw_pt and not re.fullmatch(r"development/tests/(?:[a-zA-Z0-9_]+/)*test_[a-zA-Z0-9_]+\.py", raw_pt):
+            return {"ok": False, "status": "invalid_pytest_target", "message_nl": "Gebruik één bestaand pytest-testbestand."}
+
         normalized: dict[str, str] = {}
         for raw_p, content in candidate_files.items():
             try:
                 norm_p = normalize_repo_rel_path(raw_p)
+                check_path(norm_p)
+                if norm_p in normalized or Aide2SelfEvolutionEngine.is_worker_sealed_source_path(norm_p.removeprefix("src/eva/")):
+                    raise ValueError(f"Dubbel of verzegeld bronpad: {norm_p}.")
             except ValueError as exc:
                 return {"ok": False, "status": "protected_boundary_refused", "message_nl": str(exc)}
             text = str(content)
+            if len(text.encode("utf-8")) > 256_000:
+                return {"ok": False, "status": "module_size_refused", "message_nl": "Kandidaatbestand te groot."}
             leaks = scan_candidate_for_leaks(norm_p, text)
             if leaks:
                 return {
@@ -227,6 +233,8 @@ class Aide2CorePrProposalEngine:
         # Hygiene pre-checks: 0 net growth on monoliths, < 500 lines for new src/eva modules
         for rel_p, text in normalized.items():
             existing_file = self.repo_root / rel_p
+            if existing_file.resolve() != existing_file:
+                return {"ok": False, "status": "path_escape_blocked", "message_nl": "Geen symbolische koppelingen."}
             new_lines = _line_count(text)
             if rel_p in _MONOLITH_PATHS and existing_file.is_file():
                 old_lines = _line_count(existing_file.read_text(encoding="utf-8", errors="replace"))
@@ -244,9 +252,13 @@ class Aide2CorePrProposalEngine:
                 }
 
         # Verify git repository availability & run isolated worktree validation
-        head_chk = self._run(["git", "rev-parse", "--verify", "HEAD"], cwd=self.repo_root, timeout=10.0)
-        if head_chk.returncode != 0:
-            return {"ok": False, "status": "git_unavailable", "message_nl": "Geen geldige Git-repository gevonden voor worktree-verificatie."}
+        try:
+            head_chk = self._run(["git", "rev-parse", "--verify", "HEAD"], cwd=self.repo_root, timeout=10.0)
+            if head_chk.returncode or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", head_chk.stdout.strip()):
+                raise ValueError("HEAD")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return {"ok": False, "status": "git_unavailable", "installed": False, "image_rehearsal_passed": False,
+                    "message_nl": "Geen geldige Git-repository of werkende Git beschikbaar."}
         base_sha = head_chk.stdout.strip()
 
         proposal_id = f"prp_{int(time.time())}_{secrets.token_hex(3)}"
@@ -254,7 +266,7 @@ class Aide2CorePrProposalEngine:
         branch_name = f"eva-aide2/{slug}-{proposal_id[-6:]}"
         wt_parent = Path(tempfile.mkdtemp(prefix="eva-aide2-wt-"))
         wt_dir = wt_parent / "worktree"
-        diffs: list[str] = []
+        diff_joined = ""
         test_summary = ""
         pr_url = ""
         pr_note = ""
@@ -265,74 +277,46 @@ class Aide2CorePrProposalEngine:
             if add_wt.returncode != 0:
                 return {"ok": False, "status": "worktree_failed", "message_nl": f"Kon geïsoleerde git worktree niet aanmaken: {add_wt.stderr.strip()[:220]}"}
 
+            original = source_manifest(wt_dir) if baseline_image or candidate_image else {}
             for rel_p, text in normalized.items():
-                dest = (wt_dir / rel_p).resolve()
-                if not dest.is_relative_to(wt_dir.resolve()):
-                    return {"ok": False, "status": "path_escape_blocked", "message_nl": f"Pad `{rel_p}` ontsnapt uit de worktree."}
-                old_txt = dest.read_text(encoding="utf-8", errors="replace") if dest.is_file() else ""
+                dest = wt_dir / rel_p
+                if dest.resolve() != dest:
+                    raise Rejected("path_escape_blocked", f"Geen koppelingen in een voorstel: {rel_p}.")
+                old_txt = dest.read_text(encoding="utf-8") if dest.is_file() else ""
+                if text == old_txt:
+                    raise Rejected("no_changes", f"Geen wijziging in {rel_p}.")
+                check_source(rel_p, old_txt, text, static_only=not raw_pt)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_text(text, encoding="utf-8")
-                diff_lines = list(
-                    difflib.unified_diff(
-                        old_txt.splitlines(keepends=True),
-                        text.splitlines(keepends=True),
-                        fromfile=f"a/{rel_p}",
-                        tofile=f"b/{rel_p}",
-                        n=2,
-                    )
-                )
-                diffs.append("".join(diff_lines)[:8000])
 
-            # Import verification for every touched src/eva/*.py inside isolated worktree (sanitized env!)
-            wt_env = _sanitized_sandbox_env(wt_dir / "src")
-            mods = [
-                "eva." + p.removeprefix("src/eva/")[:-3].replace("/", ".").removesuffix(".__init__")
-                for p in normalized
-                if p.startswith("src/eva/") and p.endswith(".py")
-            ]
-            if mods:
-                imp_cmd = [sys.executable, "-c", "import importlib\n" + "\n".join(f"importlib.import_module({m!r})" for m in mods)]
-                imp_res = self._run(imp_cmd, cwd=wt_dir, timeout=30.0, env=wt_env, inherit_env=False)
-                if imp_res.returncode != 0:
-                    return {
-                        "ok": False,
-                        "status": "import_failed",
-                        "message_nl": f"Importcontrole in geïsoleerde worktree faalde: {(imp_res.stderr or imp_res.stdout).strip()[-350:]}",
-                    }
-
-            # Optional targeted pytest verification inside worktree (strictly a single .py test under development/tests/)
-            raw_pt = str(pytest_target or "").strip()
-            if raw_pt:
-                try:
-                    clean_pt = normalize_repo_rel_path(raw_pt)
-                except ValueError as exc:
-                    return {"ok": False, "status": "invalid_pytest_target", "message_nl": str(exc)}
-                if not (clean_pt.startswith("development/tests/") and clean_pt.endswith(".py")):
-                    return {"ok": False, "status": "invalid_pytest_target", "message_nl": "Pytest-pad moet een `.py`-testbestand onder `development/tests/` zijn."}
-                pt_path = (wt_dir / clean_pt).resolve()
-                if not pt_path.is_relative_to(wt_dir.resolve()) or not pt_path.is_file():
-                    return {"ok": False, "status": "pytest_target_missing", "message_nl": f"Pytest-pad `{clean_pt}` niet gevonden in worktree."}
-                pt_res = self._run([sys.executable, "-m", "pytest", "-q", str(pt_path)], cwd=wt_dir, timeout=60.0, env=wt_env, inherit_env=False)
-                test_summary = (pt_res.stdout + "\n" + pt_res.stderr).strip()[-500:]
-                if pt_res.returncode != 0:
-                    return {
-                        "ok": False,
-                        "status": "pytest_failed",
-                        "test_output": test_summary,
-                        "message_nl": f"Pytest faalde in worktree (live Eva onaangeraakt): {test_summary[-280:]}",
-                    }
-            else:
-                test_summary = f"AST + importcontrole geslaagd voor {len(mods)} module(s)."
-
-            if open_pr:
+            stage = self._run(["git", "add", "--", *sorted(normalized)], cwd=wt_dir)
+            diff = self._run(["git", "diff", "--cached", "--binary", "--no-ext-diff"], cwd=wt_dir)
+            changed = self._run(["git", "diff", "--cached", "--name-only"], cwd=wt_dir)
+            if (stage.returncode or diff.returncode or changed.returncode
+                    or sorted(changed.stdout.splitlines()) != sorted(normalized) or not diff.stdout):
+                raise Rejected("diff_failed", "Onvolledig of afwijkend wijzigingsvoorstel.")
+            diff_joined = diff.stdout
+            if scan_candidate_for_leaks("diff", diff_joined):
+                raise Rejected("privacy_or_secret_blocked", "Gevoelige gegevens in de wijziging.")
+            evidence = run_checks(self._run, wt_dir, normalized, raw_pt, baseline_image, candidate_image, original)
+            if self._run(["git", "diff", "--exit-code"], cwd=wt_dir).returncode or self._run(
+                ["git", "diff", "--cached", "--binary", "--no-ext-diff"], cwd=wt_dir
+            ).stdout != diff_joined:
+                raise Rejected("workspace_changed", "De werkmap wijzigde tijdens verificatie.")
+            passed = evidence["image_rehearsal_passed"]
+            test_summary = (f"{sum(evidence['tests'].values())} tests geslaagd."
+                            if raw_pt else "Alleen statische controle. Geen tests uitgevoerd.")
+            if open_pr and not passed:
+                pr_note = "Geen PR geopend zonder geslaagde imageproef."
+            if open_pr and passed:
                 gh_bin = shutil.which("gh")
                 if not gh_bin:
                     pr_note = "GitHub CLI (`gh`) niet aanwezig; geverifieerd lokaal PR-voorstel opgeslagen."
                 else:
                     chk_b = self._run(["git", "checkout", "-b", branch_name], cwd=wt_dir, timeout=15.0)
-                    if chk_b.returncode == 0:
-                        branch_created = True
-                    add_f = self._run(["git", "add", "--", *sorted(normalized.keys())], cwd=wt_dir, timeout=15.0)
+                    if chk_b.returncode:
+                        raise Rejected("branch_failed", "Geen afzonderlijke voorstelbranch beschikbaar.")
+                    branch_created = True
                     com_f = self._run(
                         [
                             "git",
@@ -343,7 +327,7 @@ class Aide2CorePrProposalEngine:
                         cwd=wt_dir,
                         timeout=20.0,
                     )
-                    if branch_created and add_f.returncode == 0 and com_f.returncode == 0:
+                    if com_f.returncode == 0:
                         push_r = self._run(["git", "push", "-u", "origin", branch_name], cwd=wt_dir, timeout=30.0)
                         if push_r.returncode == 0:
                             pr_body = (
@@ -367,19 +351,32 @@ class Aide2CorePrProposalEngine:
                             pr_note = f"Kon branch niet pushen (lokaal voorstel bewaard): {push_r.stderr.strip()[:200]}"
                     else:
                         pr_note = "Commit in worktree niet voltooid; geverifieerd lokaal voorstel bewaard."
+        except Rejected as exc:
+            return {"ok": False, "status": exc.status, "installed": False, "image_rehearsal_passed": False, "message_nl": str(exc)}
+        except (OSError, ValueError, SyntaxError, subprocess.SubprocessError, tarfile.TarError, ElementTree.ParseError):
+            return {"ok": False, "status": "verification_failed", "installed": False, "image_rehearsal_passed": False,
+                    "message_nl": "De verificatie is niet voltooid. Geen installatie."}
         finally:
-            self._run(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=self.repo_root, timeout=15.0)
-            if branch_created:
-                self._run(["git", "branch", "-D", branch_name], cwd=self.repo_root, timeout=10.0)
-            shutil.rmtree(wt_parent, ignore_errors=True)
+            try:
+                self._run(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=self.repo_root, timeout=15.0)
+                if branch_created:
+                    self._run(["git", "branch", "-D", branch_name], cwd=self.repo_root, timeout=10.0)
+            except (OSError, subprocess.SubprocessError):
+                pr_note = "Controleer de tijdelijke Git-registratie."
+            finally:
+                shutil.rmtree(wt_parent, ignore_errors=True)
 
-        diff_joined = "\n".join(d for d in diffs if d)[:24000]
         proposal_doc: dict[str, Any] = {
             "contract": "EvaCorePrProposal/v1",
             "proposal_id": proposal_id,
             "title": clean_title,
             "summary_nl": clean_summary,
-            "status": "draft_pr_opened" if pr_url else "verified_local_proposal",
+            "status": ("draft_pr_opened" if pr_url else "verified_image_rehearsal" if passed
+                       else "verified_local_proposal" if raw_pt else "local_draft"),
+            "image_rehearsal_passed": passed,
+            "installed": False,
+            "evidence": evidence,
+            "diff": diff_joined,
             "base_sha": base_sha,
             "branch": branch_name,
             "pr_url": pr_url,
@@ -397,6 +394,8 @@ class Aide2CorePrProposalEngine:
             "ok": True,
             "proposal_id": proposal_id,
             "status": proposal_doc["status"],
+            "installed": False, "image_rehearsal_passed": passed, "evidence": evidence,
+            "base_sha": base_sha, "diff_sha256": proposal_doc["diff_sha256"],
             "branch": branch_name,
             "pr_url": pr_url,
             "pr_note": pr_note,
@@ -406,7 +405,8 @@ class Aide2CorePrProposalEngine:
                 f"Kernvoorstel `{proposal_id}` is in een geïsoleerde worktree getest en als Draft PR geopend ({pr_url}). "
                 "De live Eva is ongemoeid gebleven totdat jij akkoord geeft."
                 if pr_url
-                else f"Kernvoorstel `{proposal_id}` is volledig getest in een geïsoleerde worktree en klaar voor jouw review (live Eva onaangeraakt). {pr_note}".strip()
+                else f"Lokaal voorstel {proposal_id}. {test_summary} "
+                     f"Imageproef {'geslaagd' if passed else 'niet uitgevoerd'}. Niets geïnstalleerd. {pr_note}".strip()
             ),
         }
 

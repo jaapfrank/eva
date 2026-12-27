@@ -11,11 +11,12 @@ from sqlalchemy.engine import make_url
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from eva.operations.install_schema import install_schema
+from eva.operations.delegated_work_worker import DelegatedWorkWorker
 from pathlib import Path
 from types import SimpleNamespace
 
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
-from eva.adapters.postgres.delegated_work import PostgresDelegatedWorkStore
+from eva.adapters.postgres.delegated_work import DelegatedWorkConflict, PostgresDelegatedWorkStore
 from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
 from eva.adapters.projection.hindsight import HindsightMemoryEngine
 from eva.application.conversation import (
@@ -28,11 +29,11 @@ from eva.bootstrap.delegated_digital_runner import DelegatedDigitalRunner
 from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
 from eva.contracts.canonical_json import canonical_sha256
 from eva.providers.mcp_autonomy import _SourceTurnLoader
-from tests.postgres.test_delegated_work_store import _seed_authority, _id
+from tests.postgres.test_delegated_work_store import _seed_authority, _id, principal_bindings
 from tests.postgres.test_delegated_delivery_store import NOW
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def delegated_engine():
     """Use the current source schema in an explicitly disposable database."""
     dsn = os.environ.get("EVA2_TEST_POSTGRES_DSN", "").strip()
@@ -56,8 +57,9 @@ def delegated_engine():
         engine.dispose()
 
 
-def test_digital_stop_resume_reuses_verified_effect_and_returns_once(delegated_engine, monkeypatch):
-    label = "digital-pg-lifecycle"
+@pytest.mark.parametrize("event", ["resume", "before_resume", "after_claim", "before_dispatch", "before_ack", "after_ack"])
+def test_digital_stop_resume_reuses_verified_effect_and_returns_once(delegated_engine, monkeypatch, event):
+    label = "digital-pg-lifecycle-" + event
     scope, _, binding = _seed_authority(delegated_engine, label)
     owner = _id(label, "principal")
     store = PostgresDelegatedWorkStore(delegated_engine, scope)
@@ -83,16 +85,32 @@ def test_digital_stop_resume_reuses_verified_effect_and_returns_once(delegated_e
     assert service.private_return(turn, "poll")["result"] is None
     effects = {}
     dispatches = []
+    proofs = []
+
+    def revoke():
+        with delegated_engine.begin() as connection:
+            changed = connection.execute(sa.update(principal_bindings).where(
+                principal_bindings.c.tenant_id == scope.tenant_id,
+                principal_bindings.c.principal_binding_id == binding).values(status="revoked"))
+            assert changed.rowcount == 1
+
+    def check_revoked():
+        for action in ("poll", "history"):
+            with pytest.raises(DelegatedWorkConflict):
+                service.private_return(turn, action)
+        assert store.claim_next(worker_id="worker:recheck", release=profile.release, now=now[0]) is None
 
     class Memory:
         def recall_for_presence(self, query):
             return HindsightMemoryEngine._empty_presence(query)
 
+    expected_turn = turn
+
     class Planner:
         action_names = profile.capability_ids
 
-        async def prepare(self, source, call):
-            assert source == turn
+        async def prepare(self, turn, call):
+            assert turn == expected_turn
             return ConversationToolPreparation("fixture.document", call.arguments,
                 {"done": True}, {"document": call.arguments["document"]})
 
@@ -107,17 +125,22 @@ def test_digital_stop_resume_reuses_verified_effect_and_returns_once(delegated_e
             return ToolProofObservation("verified", effects[request.operation_id], {})
 
     class Model:
-        stop_after_first = True
+        def __init__(self):
+            self.stop_after_first = not dispatches
 
         def generate(self, source, identity, memory, recent_messages, *, completed_action=None, **kwargs):
             assert source == turn
             if completed_action is None:
+                assert not dispatches, "recovery must present verified evidence to the next model"
                 name, document = "discover_connector_tools", "first"
             elif completed_action.call.name == "discover_connector_tools":
                 assert completed_action.output["status"] == "verified"
+                proofs.append(canonical_sha256(completed_action.output))
                 if self.stop_after_first:
                     self.stop_after_first = False
                     service.execute("stop", turn, work_id=first.work_id, request_key="stop:first")
+                elif event == "before_dispatch":
+                    revoke()
                 name, document = "use_connector_tool", "second"
             else:
                 assert completed_action.output["status"] == "verified"
@@ -128,12 +151,15 @@ def test_digital_stop_resume_reuses_verified_effect_and_returns_once(delegated_e
                 usage=ConversationModelUsage.measured(tool_calls=int(name is not None),
                     input_tokens=30, output_tokens=10))
 
-    authority = SimpleNamespace(scope=scope, authorize_turn=service.validate_authority)
-    runner = DelegatedDigitalRunner(store, profile,
-        source_loader=_SourceTurnLoader(delegated_engine, authority), memory=Memory(), model=Model(),
-        identity=IdentityProfile("Eva", "Helpful", ("Be honest",)),
-        connector_tools=(PostgresExternalConversationTools(delegated_engine, Planner(), Provider(),
-                         authorize_turn=service.validate_authority),), clock=lambda: now[0])
+    def new_runner():
+        authority = SimpleNamespace(scope=scope, authorize_turn=service.validate_authority)
+        return DelegatedDigitalRunner(store, profile,
+            source_loader=_SourceTurnLoader(delegated_engine, authority), memory=Memory(), model=Model(),
+            identity=IdentityProfile("Eva", "Helpful", ("Be honest",)),
+            connector_tools=(PostgresExternalConversationTools(delegated_engine, Planner(), Provider(),
+                             authorize_turn=service.validate_authority),), clock=lambda: now[0])
+
+    runner = new_runner()
     now[0] += timedelta(seconds=1)
     claim = store.claim_next(worker_id="worker:digital-test", release=profile.release, now=now[0])
     assert claim is not None and claim.spec == first
@@ -148,7 +174,26 @@ def test_digital_stop_resume_reuses_verified_effect_and_returns_once(delegated_e
     now[0] += timedelta(seconds=1)
     resume_turn = replace(turn, message_id="digital:resume", text="Continue the task",
                           occurred_at=now[0].strftime("%Y-%m-%dT%H:%M:%SZ"))
+    # No automatic restart. Recreate both roles from durable state.
+    store = PostgresDelegatedWorkStore(delegated_engine, scope)
+    service = DelegatedWorkOwnerService(store, owner_principal_id=owner,
+        principal_binding_id=binding, clock=lambda: now[0], digital_profile=profile)
+    assert store.claim_next(worker_id="worker:idle", release=profile.release, now=now[0]) is None
+    assert service.private_return(turn, "poll")["result"] is None
+    if event == "before_resume":
+        revoke()
+        with pytest.raises(DelegatedWorkConflict):
+            service.execute("resume", resume_turn, work_id=first.work_id, request_key="resume:first")
+        check_revoked()
+        assert dispatches == ["first"]
+        return
     resumed = service.execute("resume", resume_turn, work_id=first.work_id, request_key="resume:first")
+    assert resumed["recovery"]["kind"] == "verified_reads_before_stop"
+    assert resumed["recovery"]["verified_reads"] == 1
+    assert resumed["prior_outcome_unknown"] is False
+    replay = service.execute("resume", resume_turn, work_id=first.work_id, request_key="resume:first")
+    assert not replay["created"] and replay["work"]["work_id"] == resumed["work"]["work_id"]
+    assert len(store.list_owned(**service._owner)) == 2
     second = store.load(resumed["work"]["work_id"], **service._owner).spec
     assert second.work_id != first.work_id and second.execution_id == first.execution_id
     assert second.source == first.source and second.source_ingress_sha256 == first.source_ingress_sha256
@@ -164,10 +209,26 @@ def test_digital_stop_resume_reuses_verified_effect_and_returns_once(delegated_e
     assert memory_projection.run_once() == "idle"  # activates; historical stopped attempt excluded
 
     now[0] += timedelta(seconds=1)
+    if event == "before_dispatch":
+        worker = DelegatedWorkWorker(store, new_runner(), worker_id="worker:revoke",
+            release=profile.release, clock=lambda: now[0])
+        assert asyncio.run(worker.run_once()) == "ambiguous"
+        assert asyncio.run(worker.run_once()) == "idle"
+        check_revoked()
+        assert dispatches == ["first"] and len(proofs) == 2 and proofs[0] == proofs[1]
+        return
     claim = store.claim_next(worker_id="worker:digital-test", release=profile.release, now=now[0])
     assert claim is not None and claim.spec == second
+    if event == "after_claim":
+        revoke()
+        assert store.start_call(claim, now=now[0]) is None
+        check_revoked()
+        assert dispatches == ["first"]
+        return
     call = store.start_call(claim, now=now[0])
-    outcome = asyncio.run(runner.run(second, call_id=call.call_id))
+    assert call is not None
+    outcome = asyncio.run(new_runner().run(second, call_id=call.call_id))
+    assert len(proofs) == 2 and proofs[0] == proofs[1]
     assert outcome.status == "succeeded", outcome
     assert dispatches == ["first", "second"]
     assert outcome.usage.tool_calls == 1 and outcome.usage.completed_model_responses == 2
@@ -178,11 +239,28 @@ def test_digital_stop_resume_reuses_verified_effect_and_returns_once(delegated_e
     returned = service.private_return(turn, "poll")["result"]
     assert returned["work_id"] == second.work_id and returned["output"] == outcome.result.output
     identity = {key: returned[key] for key in ("work_id", "operation_id")}
+    if event == "before_ack":
+        revoke()
+        for action in ("authorize", "ack", "replay"):
+            with pytest.raises(DelegatedWorkConflict):
+                service.private_return(turn, action, **identity)
+        check_revoked()
+        assert dispatches == ["first", "second"]
+        return
     assert service.private_return(turn, "ack", **identity)["status"] == "acknowledged"
     assert service.private_return(turn, "ack", **identity)["status"] == "acknowledged"
     assert service.private_return(turn, "poll")["result"] is None
     assert journal.committed_reply(turn) == foreground
 
+
+    if event == "after_ack":
+        assert service.private_return(turn, "replay", **identity)["result"] == returned
+        revoke()
+        with pytest.raises(DelegatedWorkConflict):
+            service.private_return(turn, "replay", **identity)
+        check_revoked()
+        assert dispatches == ["first", "second"]
+        return
 
     # The real recorded outcome reaches the same durable person memory outbox once.
     memory_projection._next_poll = 0.0

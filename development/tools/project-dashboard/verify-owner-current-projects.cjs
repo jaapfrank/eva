@@ -38,6 +38,7 @@ history.cards[0].result_preview = 'Synthetic stored result';
       return res.end(fs.readFileSync(file));
     }
     res.setHeader('Content-Type', 'application/json');
+    if (u.pathname === base + '/privacy') return res.end(JSON.stringify({ state: 'private' }));
     if (u.pathname === base + '/initiatives/history') {
       if (denied) { res.writeHead(503); return res.end('{}'); }
       return res.end(JSON.stringify(history));

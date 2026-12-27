@@ -11,6 +11,9 @@ import asyncio
 import json
 
 
+MAX_WORKER_LANES = 8
+
+
 @asynccontextmanager
 async def worker_liveness(*, port, stop, lanes, host="0.0.0.0"):
     """Serve only while the owning service lives; expose no task or owner data."""

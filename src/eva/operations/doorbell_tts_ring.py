@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 
 from eva.adapters.connectors.telegram import TelegramBotApiAdapter
 from eva.data_paths import model_provider_dir
+from eva.operations.camera_photo_receipts import record_camera_photo, resident_id
 
 _MAX_TTS_CLIPS = 8
 _TTS_CLIP_TTL_S = 90.0
@@ -236,6 +238,7 @@ def notify_household_telegram(
     household_status: dict[str, Any],
     text: str,
     image_bytes: bytes | None = None,
+    photo_root: Path | None = None,
     roles: frozenset[str] = frozenset({"gezinshoofd", "gezin"}),
 ) -> int:
     """Deliver doorbell/camera alert + optional snapshot photo to active residents on Telegram."""
@@ -255,9 +258,18 @@ def notify_household_telegram(
             cid = str(raw_uid)
             if cid not in chat_ids:
                 chat_ids.append(cid)
-    fallback_cid = os.environ.get("EVA_TELEGRAM_PROACTIVE_CHAT_ID", "").strip()
-    if fallback_cid.isdigit() and int(fallback_cid) > 0 and fallback_cid not in chat_ids:
-        chat_ids.append(fallback_cid)
+    if roles == {"gezinshoofd"}:
+        # A configured fallback is not permission to receive an identification question.
+        if len(chat_ids) != 1 or sum(
+            1 for m in household_status.get("members") or []
+            if isinstance(m, dict) and m.get("status") == "active"
+            and str(m.get("telegram_user_id")) == chat_ids[0]
+        ) != 1:
+            return 0
+    elif roles == {"gezinshoofd", "gezin"}:
+        fallback_cid = os.environ.get("EVA_TELEGRAM_PROACTIVE_CHAT_ID", "").strip()
+        if fallback_cid.isdigit() and int(fallback_cid) > 0 and fallback_cid not in chat_ids:
+            chat_ids.append(fallback_cid)
     if not chat_ids:
         return 0
     adapter = TelegramBotApiAdapter(bot_token=bot_token, timeout_seconds=8)
@@ -265,7 +277,11 @@ def notify_household_telegram(
     for cid in chat_ids:
         try:
             if image_bytes and len(image_bytes) >= 256:
-                adapter.send_photo_bytes(cid, filename="voordeur.jpg", raw_bytes=image_bytes, caption=text)
+                member = resident_id(household_status, cid) if photo_root else None
+                receipt = (partial(record_camera_photo, photo_root, member, cid, bot_token.partition(":")[0],
+                                   raw_bytes=image_bytes) if photo_root and member else None)
+                adapter.send_photo_bytes(cid, filename="voordeur.jpg", raw_bytes=image_bytes, caption=text,
+                                         on_receipt=receipt)
             else:
                 adapter.call_envelope("sendMessage", {"chat_id": cid, "text": text[:4000]})
             sent += 1

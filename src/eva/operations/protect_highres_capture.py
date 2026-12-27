@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from eva.data_paths import runtime_data_dir
@@ -286,8 +286,10 @@ def capture_protect_highres_frame(
     camera_hint: str,
     camera_entity_id: str = "",
     runtime_root: Path | None = None,
+    required_source: tuple[str, str] | None = None,
     min_width: int = 1280,
     ffmpeg_timeout_s: float = 6.0,
+    stream_reader: Callable[..., bytes | None] | None = None,
 ) -> tuple[bytes, str, str] | None:
     """Fetch a high-resolution JPEG frame for a camera via a configured `unifi_protect` integration.
 
@@ -314,6 +316,8 @@ def capture_protect_highres_frame(
         if svc.get("service_kind") != "unifi_protect" or not svc.get("has_credential"):
             continue
         sid = str(svc.get("service_id") or "")
+        if required_source is not None and required_source[0] != sid:
+            continue
         cfg = hub._load_service_cfg(sid)
         if not isinstance(cfg, dict):
             continue
@@ -327,7 +331,12 @@ def capture_protect_highres_frame(
         except Exception:
             continue
         cams = _list_protect_cameras_cached(hub, sid, cfg, dict(hdrs, Accept="application/json"), verify_tls=verify_tls)
-        cam = _match_protect_camera(cams, camera_hint=camera_hint, camera_entity_id=camera_entity_id)
+        if required_source is not None:
+            # Scheduled observation never falls back to a similarly named device.
+            matches = [c for c in cams if c.get("id") == required_source[1] and c.get("name") == camera_hint]
+            cam = matches[0] if len(matches) == 1 else None
+        else:
+            cam = _match_protect_camera(cams, camera_hint=camera_hint, camera_entity_id=camera_entity_id)
         if cam is None:
             continue
         cam_id = str(cam.get("id") or "").strip()
@@ -340,7 +349,7 @@ def capture_protect_highres_frame(
         supports_fhd = bool(flags.get("supportFullHdSnapshot", True))
 
         # 1. Fast HTTP Full-HD snapshot when supported by the camera
-        if supports_fhd:
+        if supports_fhd and stream_reader is None:
             try:
                 st, r_hdrs, raw = hub._http_request(
                     base_url,
@@ -383,7 +392,8 @@ def capture_protect_highres_frame(
                     clean_url = _strip_rtsp_query_and_validate(cand_url, expected_host)
                     if not clean_url:
                         continue
-                    frame = _capture_rtsp_frame_ffmpeg(clean_url, timeout_s=ffmpeg_timeout_s)
+                    read = stream_reader or _capture_rtsp_frame_ffmpeg
+                    frame = read(clean_url, timeout_s=ffmpeg_timeout_s)
                     if frame is not None:
                         return frame, "image/jpeg", cam_name
     return None

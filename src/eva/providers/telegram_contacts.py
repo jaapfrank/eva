@@ -323,6 +323,7 @@ class TelegramContactsProviderFactory:
     provider_id = "telegram_contacts"
     supports_digital_work = True
     execution_sources = ("providers/telegram_contacts.py", "adapters/connectors/telegram.py",
+        "adapters/connectors/telegram_session.py",
         "adapters/credentials/telegram_bindings.py", "providers/private_owner_authority.py",
         "adapters/postgres/private_owner.py", "application/private_voice_effects.py",
         "application/household_head_settings.py", "data_paths.py",

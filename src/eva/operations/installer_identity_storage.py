@@ -14,6 +14,9 @@ _MAX_ARTIFACT_BYTES = 65_536
 
 
 def read_private_artifact(path: Path, *, label: str) -> bytes:
+    # The wizard retains up to 20 complete profile snapshots in one history.
+    # Atomic replacement validates the previous file through this same reader.
+    limit = 20 * _MAX_ARTIFACT_BYTES if path.name == "living-undo.json" else _MAX_ARTIFACT_BYTES
     try:
         metadata = path.lstat()
     except OSError as exc:
@@ -24,16 +27,16 @@ def read_private_artifact(path: Path, *, label: str) -> bytes:
         or metadata.st_uid != os.geteuid()
         or metadata.st_mode & 0o077
         or metadata.st_nlink != 1
-        or metadata.st_size > _MAX_ARTIFACT_BYTES
+        or metadata.st_size > limit
     ):
         raise IdentityPackLifecycleError(f"{label} is not a private regular file")
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(descriptor, "rb", closefd=True) as handle:
-            raw = handle.read(_MAX_ARTIFACT_BYTES + 1)
+            raw = handle.read(limit + 1)
     except OSError as exc:
         raise IdentityPackLifecycleError(f"{label} is unavailable") from exc
-    if len(raw) > _MAX_ARTIFACT_BYTES:
+    if len(raw) > limit:
         raise IdentityPackLifecycleError(f"{label} is too large")
     return raw
 

@@ -3,7 +3,8 @@
 The existing configured household output is available without a recent chat.
 Private memory and native owner execution keep their existing audience boundary.
 """
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
+import math
 from zoneinfo import ZoneInfo
 
 from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
@@ -25,6 +26,8 @@ class HouseholdInitiativeLoop:
         self.provision_factory = provision_factory
         self.can_decide = can_decide or (lambda: True)
         self._components = {}
+        self._interval_source = None
+        self._last_decision_mono: float | None = None
         self._timezone = ZoneInfo("Europe/Amsterdam")
 
     def _selected(self):
@@ -164,12 +167,21 @@ class HouseholdInitiativeLoop:
             import os
             import time as _time
 
-            min_interval_s = max(
-                0.0, float(os.environ.get("EVA_WILL_MIN_INTERVAL_SECONDS", "2700"))
-            )
+            min_interval_s = float(os.environ.get("EVA_WILL_MIN_INTERVAL_SECONDS", "2700"))
+            if not math.isfinite(min_interval_s) or min_interval_s < 0:
+                return "unavailable"
             now_mono = _time.monotonic()
-            last_mono = float(getattr(self, "_last_decision_mono", 0.0))
-            if last_mono > 0.0 and min_interval_s > 0.0 and (now_mono - last_mono) < min_interval_s:
+            source = (store, min_interval_s)
+            if self._interval_source != source:
+                last = store.resume_household_interval(now=now, interval=timedelta(seconds=min_interval_s))
+                if last is not None:
+                    # Uptime can be shorter than the elapsed interval after a reboot.
+                    restored = now_mono - max(0.0, (now - last).total_seconds())
+                    if self._last_decision_mono is None or restored > self._last_decision_mono:
+                        self._last_decision_mono = restored
+                self._interval_source = source
+            if (self._last_decision_mono is not None
+                    and now_mono - self._last_decision_mono < min_interval_s):
                 return "idle"
             # All external observations already live in the original sensory
             # timeline. Project one fresh shared source; never scan/replay history.

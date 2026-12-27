@@ -20,6 +20,7 @@ class BackgroundExecutionScope:
     remaining_model_output_tokens: Callable[[ConversationTurn], int] | None = None
     remaining_model_time_seconds: Callable[[ConversationTurn], float] | None = None
     validate_source: Callable[[ConversationTurn], None] | None = None
+    independent_task: str | None = None
 
     def __post_init__(self) -> None:
         if self.source_turn.audience.kind not in {"private_person", "household"}:
@@ -50,6 +51,11 @@ def background_execution(scope: BackgroundExecutionScope) -> Iterator[None]:
         yield
     finally:
         _current.reset(token)
+
+
+def independent_task(turn: ConversationTurn) -> str | None:
+    scope = _current.get()
+    return scope.independent_task if scope is not None and turn == scope.source_turn else None
 
 
 def background_execution_namespace(turn: ConversationTurn) -> str | None:

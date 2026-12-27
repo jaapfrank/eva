@@ -75,6 +75,9 @@ def _compose_without_network(monkeypatch, *, available=True, delivery_result="id
             self.binding = kwargs["household_binding"]
             stores.append(self)
 
+        def resume_household_interval(self, *, now, interval):
+            return None
+
         def next_household_observation(self, **kwargs):
             calls.append("bound-source")
             return original
@@ -185,3 +188,38 @@ def test_actual_hindsight_projection_version_preserves_household_scope():
         with pytest.raises(ValueError, match="memory response scope differs"):
             HouseholdInitiativeContext(binding, lambda: None)(binding.event(NOW), NOW,
                 SimpleNamespace(recall_for_presence=foreign))
+
+
+def test_restart_respects_previous_start_even_with_short_system_uptime(monkeypatch):
+    from datetime import timedelta
+    import time
+
+    monkeypatch.setenv("EVA_WILL_MIN_INTERVAL_SECONDS", "2700")
+    loop, _, calls, _, _ = _compose_without_network(monkeypatch)
+    clock, reads = [3.0], []
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    def resume(self, *, now, interval):
+        reads.append((now, interval))
+        return now - timedelta(minutes=5)
+
+    monkeypatch.setattr(composition.PostgresSensoryEventStore, "resume_household_interval", resume)
+    assert loop.run_once() == "idle"
+    clock[0] += 2399
+    assert loop.run_once() == "idle"
+    assert calls == ["pending-delivery"] * 2
+    clock[0] += 1
+    assert loop.run_once() == "silence"
+    assert reads == [(NOW, timedelta(minutes=45))]
+    assert calls[-3:] == ["bound-source", "schedule-clock", "decision"]
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-1", "broken"])
+def test_bad_interval_stops_new_household_work_but_not_delivery(monkeypatch, value):
+    monkeypatch.setenv("EVA_WILL_MIN_INTERVAL_SECONDS", value)
+    loop, _, calls, _, _ = _compose_without_network(monkeypatch)
+    assert loop.run_once() == "unavailable"
+    assert calls == ["pending-delivery"]
+    loop, _, calls, _, _ = _compose_without_network(monkeypatch, delivery_result="offered")
+    assert loop.run_once() == "offered"
+    assert calls == ["pending-delivery"]

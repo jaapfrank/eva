@@ -2,15 +2,16 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
+from unittest.mock import create_autospec
 
 import pytest
 
 from eva.adapters.postgres import scheduled_work, work_corrections
-from eva.adapters.postgres.delegated_work import DelegatedWorkNotFound
+from eva.adapters.postgres.delegated_work import DelegatedWorkNotFound, PostgresDelegatedWorkStore
 from eva.adapters.postgres.operational_timeline import external_timeline_scope
 from eva.application.conversation import ConversationTurn
 from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
-from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
+from eva.contracts.delegated_digital_work import DelegatedDigitalWorkGrant, DelegatedDigitalWorkSpec
 
 
 @pytest.mark.parametrize("failure,committed", [
@@ -23,7 +24,8 @@ def test_correction_reports_confirmed_stop_and_uncertain_later_effect(monkeypatc
     scope = external_timeline_scope("family", "home", "test")
     calls, corrections, appointments = [], [], []
     # Only lifecycle identity fields are used; no model or worker executes this fixture.
-    spec = DelegatedDigitalWorkSpec.model_construct(work_id="work:original", generation=1)
+    grant = DelegatedDigitalWorkGrant.model_construct(capability_ids=["save_work_progress"])
+    spec = DelegatedDigitalWorkSpec.model_construct(work_id="work:original", generation=1, grant=grant)
     previous = SimpleNamespace(spec=spec, state="call_started", stop_requested_at=None)
 
     def load(work_id, **kwargs):
@@ -36,7 +38,7 @@ def test_correction_reports_confirmed_stop_and_uncertain_later_effect(monkeypatc
         previous.stop_requested_at = now
         return previous
 
-    store = SimpleNamespace(scope=scope, _engine=SimpleNamespace(url=SimpleNamespace(get_backend_name=lambda: "postgresql")), load=load, request_stop=stop,
+    store = create_autospec(PostgresDelegatedWorkStore, instance=True, scope=scope, _engine=SimpleNamespace(url=SimpleNamespace(get_backend_name=lambda: "postgresql")), load=load, request_stop=stop,
         validate_admission_authority=lambda **kwargs: None)
     service = DelegatedWorkOwnerService(store, owner_principal_id=owner,
         principal_binding_id=binding, clock=lambda: now)
@@ -90,7 +92,8 @@ def test_corrected_stop_resume_requires_stopped_unleased_task_with_recorded_corr
     owner, binding = uuid4(), uuid4()
     now = datetime(2026, 9, 24, 12, tzinfo=UTC)
     scope = external_timeline_scope("family", "home", "test")
-    spec = DelegatedDigitalWorkSpec.model_construct(work_id="work:original", generation=1)
+    grant = DelegatedDigitalWorkGrant.model_construct(capability_ids=["save_work_progress"])
+    spec = DelegatedDigitalWorkSpec.model_construct(work_id="work:original", generation=1, grant=grant)
     previous = SimpleNamespace(spec=spec, state="stopped", call_id="started-call",
         stop_requested_at=now, lease_owner=None, lease_expires_at=None,
         usage=None, error_code=None, error_fingerprint=None)
@@ -100,11 +103,11 @@ def test_corrected_stop_resume_requires_stopped_unleased_task_with_recorded_corr
             raise DelegatedWorkNotFound("no successor")
         return previous
 
-    store = SimpleNamespace(scope=scope, _engine=object(), load=load,
+    store = create_autospec(PostgresDelegatedWorkStore, instance=True, scope=scope, _engine=object(), load=load,
         validate_admission_authority=lambda **kwargs: None)
     service = DelegatedWorkOwnerService(store, owner_principal_id=owner,
         principal_binding_id=binding, clock=lambda: now)
-    service._view = lambda obj, **kw: {"work_id": obj.spec.work_id}
+    monkeypatch.setattr(service, "_view", lambda obj, **kw: {"work_id": obj.spec.work_id})
     turn = ConversationTurn.private("family", "home", str(owner), "private:owner",
         "message:correction", "Revise this task", "2026-09-24T12:00:00Z")
 

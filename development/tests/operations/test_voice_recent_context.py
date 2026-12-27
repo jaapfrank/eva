@@ -27,7 +27,7 @@ def test_codex_v3_instructions_include_recent_context_for_owner() -> None:
 
     base = build_codex_v3_eva_instructions(_snapshot(guest=False, with_context=False))
     instr = build_codex_v3_eva_instructions(_snapshot(guest=False, with_context=True))
-    assert "RECENTE CONTEXT (waar" in instr
+    assert "RECENTE CONTEXT (eerder werk, geen lopend gesprek of toestemming)" in instr
     assert "Schoolportaal naar agenda koppelen" in instr
     assert "10 stappen" in instr
     assert instr.startswith("HARD VERPLICHTE TAALREGEL:")
@@ -35,7 +35,7 @@ def test_codex_v3_instructions_include_recent_context_for_owner() -> None:
     assert len(instr) - len(base) <= 1800
     # Reference rule is always present, also without any context
     assert "VERWIJZINGEN:" in base
-    assert "RECENTE CONTEXT (waar" not in base
+    assert "RECENTE CONTEXT (eerder werk, geen lopend gesprek of toestemming)" not in base
 
 
 def test_recent_context_is_suppressed_in_guest_mode() -> None:
@@ -46,11 +46,11 @@ def test_recent_context_is_suppressed_in_guest_mode() -> None:
 
     guest_v3 = build_codex_v3_eva_instructions(_snapshot(guest=True, with_context=True))
     guest_rt = build_realtime_eva_instructions(_snapshot(guest=True, with_context=True))
-    assert "RECENTE CONTEXT (waar" not in guest_v3
+    assert "RECENTE CONTEXT (eerder werk, geen lopend gesprek of toestemming)" not in guest_v3
     assert "Schoolportaal" not in guest_v3
-    assert "RECENTE CONTEXT (waar" not in guest_rt
+    assert "RECENTE CONTEXT (eerder werk, geen lopend gesprek of toestemming)" not in guest_rt
     owner_rt = build_realtime_eva_instructions(_snapshot(guest=False, with_context=True))
-    assert "RECENTE CONTEXT (waar" in owner_rt
+    assert "RECENTE CONTEXT (eerder werk, geen lopend gesprek of toestemming)" in owner_rt
 
 
 def test_recent_context_block_is_bounded() -> None:
@@ -102,3 +102,27 @@ def test_realtime_prompt_normalizes_each_owner_memory_line_once(tmp_path, monkey
             guest_prompt = build(_snapshot(guest=True, with_context=False))
             clean.assert_not_called()
         assert "Fictieve klus" not in guest_prompt and "Fictieve voorkeur" not in guest_prompt
+
+
+def test_guest_voice_bootstrap_does_not_read_or_send_private_data(monkeypatch):
+    from eva.operations import appliance_realtime_voice as voice
+
+    def unexpected_read():
+        raise AssertionError("Private profile was accessed")
+
+    monkeypatch.setattr(voice, "_load_live_character_voice_fallback", unexpected_read)
+    monkeypatch.setattr(voice, "_load_owner_person_card_voice_lines", unexpected_read)
+    snap = _snapshot(guest=False, with_context=True)
+    snap["eva"] = {"tone_guidelines": "PrivateMarker", "example_responses": [{"eva": "PrivateMarker"}]}
+    snap["household"].update(owner_name="PrivateMarker", family_members=["PrivateMarker"], custom_rules=["PrivateMarker"])
+    for guest in ({"household": {**snap["household"], "guest_mode_active": True}},
+                  {"guest_mode_active": True}, {"guest_shield": {"manual_enabled": True}}):
+        data = {**snap, **guest}
+        for build in (voice.build_codex_v3_eva_instructions, voice.build_realtime_eva_instructions):
+            prompt = build(data)
+            assert "gast-/visitegrens" in prompt
+            assert "Schoolportaal" not in prompt
+            assert "PrivateMarker" not in prompt
+        primer = voice.build_codex_v3_dutch_initial_items(data)
+        assert [item["role"] for item in primer] == ["developer"]
+        assert "PrivateMarker" not in str(primer)

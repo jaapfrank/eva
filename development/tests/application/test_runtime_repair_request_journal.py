@@ -34,6 +34,7 @@ class Timeline:
 
 def adapter(*, timeline=None, source=None, spec=None):
     component = ComponentImprovementActions.__new__(ComponentImprovementActions)
+    component.local_proposals = False  # These fixtures use the external evaluator.
     component.source = source or SimpleNamespace(tenant_id="tenant", installation_id="install", principal_id="owner")
     origin = SimpleNamespace(model_dump=lambda **kw: {"tenant_id": "tenant", "installation_id": "install",
         "principal_id": "owner", "conversation_id": "private-chat", "message_id": "private-message"})

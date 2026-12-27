@@ -16,6 +16,7 @@ and `AtomicOverlayInstaller` (`eva.operations.unified_sandbox`) so Eva can:
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -31,6 +32,9 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
+from eva.operations import aide2_source
+from eva.operations.aide2_source import source_index, source_path
+from eva.operations.aide2_validation import validate, validation_env
 from eva.data_paths import appliance_state_candidates
 from eva.operations.model_credentials import _jwt_expiry_epoch, maybe_refresh_codex_authority
 from eva.operations.unified_sandbox import (
@@ -99,11 +103,19 @@ class Aide2SelfEvolutionEngine:
             # Resolve from .../src/eva/operations/aide2_engine.py -> repo root
             self.repo_root = Path(__file__).resolve().parents[3]
         self.eva_src_root = (self.repo_root / "src" / "eva").resolve()
+        self.active_sources = aide2_source.ACTIVE_SOURCES if repo_root is None else {}
         self.codex_auth_file = (
             Path(codex_auth_file)
             if codex_auth_file is not None
             else Path(os.environ.get("HOME", "/home/jaapfrank")) / ".codex" / "auth.json"
         )
+
+    @contextmanager
+    def state_lock(self):
+        # The core, worker and gateway can update the same tree in different processes.
+        from eva.operations.mcp_plugins.common import private_file_lock
+        with self._LOCK, private_file_lock(self.mp_dir / ".aide2" / "state"):
+            yield
 
     def _load_state_unlocked(self) -> dict[str, Any]:
         default_doc: dict[str, Any] = {
@@ -147,18 +159,67 @@ class Aide2SelfEvolutionEngine:
         doc["updated_at"] = _utc_now_iso()
         _atomic_write_json(self.state_file, doc)
 
+    def sync_practice(self, practice: list[dict[str, Any]], *, executor: Any = None) -> None:
+        from eva.operations.aide2_practice import sync
+        sync(self, practice, executor)
+
+    def queue_skill_check(self, cid, digest, cases):
+        """Keep a failed synthetic example separate from the installed skill."""
+        with self.state_lock():
+            doc = self._load_state_unlocked()
+            pending = doc.setdefault("pending_skill_checks", {})
+            pending[cid] = {"sha256": digest, "cases": cases, "at": _utc_now_iso()}
+            if len(pending) > 64:
+                oldest = min((k for k in pending if k != cid), key=lambda k: pending[k]["at"])
+                del pending[oldest]
+            self._save_state_unlocked(doc)
+
+    def pending_skill_checks(self):
+        with self.state_lock():
+            return self._load_state_unlocked().get("pending_skill_checks", {})
+
+    def clear_skill_check(self, cid, digest):
+        with self.state_lock():
+            doc = self._load_state_unlocked()
+            pending = doc.get("pending_skill_checks", {})
+            if pending.get(cid, {}).get("sha256") == digest:
+                del pending[cid]
+                self._save_state_unlocked(doc)
+
+    def select_tested_skill(self, result, digest):
+        """Record the selected version only after the installed file was read back."""
+        with self.state_lock():
+            doc = self._load_state_unlocked()
+            tree = doc.get("trees", {}).get(result["tree_id"])
+            if not tree:
+                return
+            node = next((item for item in tree["nodes"] if item["node_id"] == result["node"]["node_id"]), None)
+            if not node or not node["passed"] or node["candidate_sha256"] != digest:
+                return
+            # A perfect score on an older suite is not a comparable reference.
+            tree.update(best_node_id=node["node_id"], best_score=node["score"])
+            self._save_state_unlocked(doc)
+            result.update(promoted_as_best=True, best_node_id=node["node_id"], best_score=node["score"])
+
+    def record_skill_check(self, report: Mapping[str, Any]) -> None:
+        """Publish aggregate measurements only. Never copy inputs, results or source."""
+        with self.state_lock():
+            doc = self._load_state_unlocked()
+            doc["skill_check"] = dict(report)
+            self._save_state_unlocked(doc)
+
     def summary(self) -> dict[str, Any]:
         """Compact summary for Eva's 3D Stage, Living Cortex, and MCP status."""
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
-        incidents = [i for i in (doc.get("incidents") or []) if isinstance(i, dict)]
+        incidents = [i for i in (doc.get("incidents") or []) if isinstance(i, dict) and "practice" not in i]
         open_inc = [i for i in incidents if i.get("status") != "resolved"]
-        trees = doc.get("trees") if isinstance(doc.get("trees"), dict) else {}
+        trees = doc["trees"] if isinstance(doc.get("trees"), dict) else {}
         tree_summaries = []
-        for tid, t in list(trees.items())[-8:]:
-            if not isinstance(t, dict):
+        for tid, t in sorted(trees.items(), key=lambda pair: str(pair[1].get("updated_at", "")) if isinstance(pair[1], dict) else "")[-8:]:
+            if not isinstance(t, dict) or tid.startswith("practice_"):
                 continue
-            nodes = t.get("nodes") if isinstance(t.get("nodes"), list) else []
+            nodes = t["nodes"] if isinstance(t.get("nodes"), list) else []
             tree_summaries.append(
                 {
                     "tree_id": tid,
@@ -176,6 +237,7 @@ class Aide2SelfEvolutionEngine:
             "open_incidents_count": len(open_inc),
             "open_incidents": open_inc[-6:],
             "trees_count": len(trees),
+            "skill_check": doc.get("skill_check") or {},
             "trees": list(reversed(tree_summaries)),
             "installed_updates": updates[-6:],
             "recent_self_heals": heals[-6:],
@@ -198,7 +260,7 @@ class Aide2SelfEvolutionEngine:
             return {"recorded": False}
         fp = hashlib.sha256(f"{source}:{clean_err[:180]}".encode("utf-8")).hexdigest()[:16]
         now_iso = _utc_now_iso()
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             incidents: list[dict[str, Any]] = [
                 dict(x) for x in (doc.get("incidents") or []) if isinstance(x, dict)
@@ -226,7 +288,8 @@ class Aide2SelfEvolutionEngine:
                     "context": {str(k): str(v)[:200] for k, v in list((context or {}).items())[:8]},
                 }
                 incidents.append(entry)
-            doc["incidents"] = incidents[-32:]
+            doc["incidents"] = ([i for i in incidents if "practice" not in i][-32:]
+                                + [i for i in incidents if "practice" in i])
             self._save_state_unlocked(doc)
         return {"recorded": True, "incident": entry}
 
@@ -236,15 +299,16 @@ class Aide2SelfEvolutionEngine:
             return False
         changed = False
         now_iso = _utc_now_iso()
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             for item in doc.get("incidents") or []:
-                if not isinstance(item, dict) or item.get("status") == "resolved":
+                if not isinstance(item, dict) or "practice" in item or item.get("status") == "resolved":
                     continue
                 if (
                     str(item.get("incident_id") or "").lower() == needle
                     or str(item.get("fingerprint") or "").lower() == needle
-                    or needle in str(item.get("source") or "").lower()
+                    or (str(item.get("source") or "").lower() == needle if needle.startswith("capability:")
+                        else needle in str(item.get("source") or "").lower())
                 ):
                     item["status"] = "resolved"
                     item["resolved_at"] = now_iso
@@ -467,7 +531,7 @@ class Aide2SelfEvolutionEngine:
 
         if repaired_actions:
             now_iso = _utc_now_iso()
-            with self._LOCK:
+            with self.state_lock():
                 doc = self._load_state_unlocked()
                 heals = [dict(h) for h in (doc.get("self_heal_actions") or []) if isinstance(h, dict)]
                 for act in repaired_actions:
@@ -560,18 +624,14 @@ class Aide2SelfEvolutionEngine:
                     "of gebruik `zoek:<trefwoord>` om door alle bronbestanden te zoeken."
                 ),
             }
-        target = (self.eva_src_root / norm).resolve()
-        if not target.is_relative_to(self.eva_src_root) or not target.is_file():
-            # Automatic fuzzy filename + content search across all non-protected Eva modules
-            stem_q = Path(norm).stem
-            search_hit = self.search_own_source(stem_q)
-            avail = sorted(
-                str(p.relative_to(self.eva_src_root)).replace("\\", "/")
-                for sub in ("operations", "adapters/api", "bootstrap")
-                if (self.eva_src_root / sub).is_dir()
-                for p in (self.eva_src_root / sub).glob("*.py")
-                if not self.is_protected_source_path(str(p.relative_to(self.eva_src_root)))
-            )[:45]
+        try:
+            target = source_path(self.eva_src_root, self.active_sources, norm)
+        except ValueError:
+            return {"ok": False, "message_nl": "Ongeldig bronpad."}
+        if not target.is_file():
+            search_hit = self.search_own_source(Path(norm).stem)
+            avail = [rel for rel in source_index(self.eva_src_root, self.active_sources)
+                     if not self.is_protected_source_path(rel)][:45]
             return {
                 "ok": False,
                 "message_nl": f"Bronbestand `{norm}` niet exact gevonden onder `src/eva/`; zie `zoekresultaten` en `beschikbare_modules`.",
@@ -588,7 +648,8 @@ class Aide2SelfEvolutionEngine:
             "total_lines": len(lines),
             "start_line": s_idx,
             "end_line": e_idx,
-            "protected_from_write": self.is_protected_source_path(norm),
+            "protected_from_write": norm in self.active_sources or self.is_protected_source_path(norm),
+            "managed_release": norm in self.active_sources,
             "source_excerpt": numbered,
         }
 
@@ -601,13 +662,12 @@ class Aide2SelfEvolutionEngine:
         tokens = [t for t in re.split(r"\W+", q_low) if len(t) >= 3][:6]
         matches: list[dict[str, Any]] = []
         if self.eva_src_root.is_dir():
-            for py_file in sorted(self.eva_src_root.rglob("*.py")):
-                rel = str(py_file.relative_to(self.eva_src_root)).replace("\\", "/")
+            for rel in source_index(self.eva_src_root, self.active_sources):
                 if "__pycache__" in rel or self.is_protected_source_path(rel):
                     continue
                 try:
-                    txt = py_file.read_text(encoding="utf-8", errors="ignore")
-                except OSError:
+                    txt = source_path(self.eva_src_root, self.active_sources, rel).read_text(encoding="utf-8", errors="ignore")
+                except (ValueError, OSError):
                     continue
                 low_txt = txt.lower()
                 if q_low in rel.lower() or q_low in low_txt or (tokens and all(t in low_txt for t in tokens)):
@@ -652,7 +712,7 @@ class Aide2SelfEvolutionEngine:
         now_iso = _utc_now_iso()
         bounded_score = round(max(0.0, min(1.0, float(score))), 4)
 
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             trees = doc.setdefault("trees", {})
             tree = trees.get(clean_tid)
@@ -690,7 +750,7 @@ class Aide2SelfEvolutionEngine:
                 tree["goal"] = str(goal)[:200]
 
             promoted_as_best = False
-            if passed and bounded_score >= float(tree.get("best_score", -1.0)):
+            if passed and not node["metrics"].get("suite_sha256") and bounded_score > float(tree.get("best_score", -1.0)):
                 tree["best_node_id"] = node_id
                 tree["best_score"] = bounded_score
                 promoted_as_best = True
@@ -751,6 +811,9 @@ class Aide2SelfEvolutionEngine:
                         "`maak_en_publiceer_creatie` of een losse `operations/`-plugin zodat de worker actief blijft."
                     ),
                 }
+            if apply_live and norm in self.active_sources:
+                return {"ok": False, "installed": False, "status": "managed_release",
+                        "message_nl": "Beheerde versie. Test met pas_direct_toe=false. Gebruik voor toepassing een vaardigheid, eigen creatie of geteste kern-PR. De basisversie overschrijven verandert de actieve code niet."}
             try:
                 files_list.append(SandboxCandidateFile(relative_path=norm, content=str(content)))
             except ValueError as exc:
@@ -759,64 +822,16 @@ class Aide2SelfEvolutionEngine:
         files_tuple = tuple(files_list)
         clean_pytest = str(pytest_target or "").strip().replace("\\", "/").lstrip("/")
 
+        if apply_live and not (clean_pytest or validation_python.strip()):
+            return {"ok": False, "installed": False, "status": "needs_behavior_test",
+                    "message_nl": "Geef eerst een gedragstest mee: importeer vanuit eva en controleer met assert."}
+
         def _sandbox_runner(sandbox_eva_root: Path) -> tuple[int, int, str | None]:
-            # `sandbox_eva_root` is `<tmp>/eva`, so `<tmp>` on PYTHONPATH shadows `eva.*` cleanly!
-            sandbox_parent = sandbox_eva_root.parent
-            env = dict(os.environ)
-            existing_pp = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = (
-                f"{sandbox_parent}{os.pathsep}{self.repo_root / 'src'}"
-                + (f"{os.pathsep}{existing_pp}" if existing_pp else "")
-            )
-
-            passed_checks = 0
-            # 1. Import every modified module inside an isolated subprocess against the sandbox tree
-            mod_names = [
-                "eva." + f.relative_path[:-3].replace("/", ".").removesuffix(".__init__")
-                for f in files_tuple
-            ]
-            imp_code = (
-                "import importlib\n"
-                + "\n".join(f"importlib.import_module({m!r})" for m in mod_names)
-                + ("\n" + validation_python if validation_python.strip() else "")
-            )
-            proc = subprocess.run(
-                [sys.executable, "-c", imp_code],  # noqa: S603
-                cwd=str(self.repo_root),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=25.0,
-                check=False,
-            )
-            if proc.returncode != 0:
-                err_out = (proc.stderr or proc.stdout or "Sandbox import/validatie faalde").strip()[-400:]
-                return 0, 1, err_out
-            passed_checks += len(mod_names) + (1 if validation_python.strip() else 0)
-
-            # 2. Optional targeted pytest verification inside the sandbox PYTHONPATH
-            if clean_pytest:
-                pt_path = (self.repo_root / clean_pytest).resolve()
-                if not pt_path.is_relative_to(self.repo_root) or not pt_path.exists():
-                    return passed_checks, 1, f"Pytest pad niet gevonden: {clean_pytest}"
-                pt_proc = subprocess.run(
-                    [sys.executable, "-m", "pytest", "-q", str(pt_path)],  # noqa: S603
-                    cwd=str(self.repo_root),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=45.0,
-                    check=False,
-                )
-                if pt_proc.returncode != 0:
-                    err_pt = (pt_proc.stdout + "\n" + pt_proc.stderr).strip()[-450:]
-                    return passed_checks, 1, f"Pytest faalde in sandbox: {err_pt}"
-                passed_checks += 3
-
-            return max(1, passed_checks), 0, None
+            names = ["eva." + f.relative_path[:-3].replace("/", ".").removesuffix(".__init__") for f in files_tuple]
+            return validate(sandbox_eva_root.parent, self.repo_root, names, validation_python, clean_pytest)
 
         t0 = time.monotonic()
-        evaluator = UnifiedSandboxEvaluator(self.eva_src_root)
+        evaluator = UnifiedSandboxEvaluator(self.eva_src_root, overrides=self.active_sources)
         eval_res = evaluator.evaluate(
             mode=mode,
             files=files_tuple,
@@ -850,7 +865,7 @@ class Aide2SelfEvolutionEngine:
                 "failure_reason": eval_res.failure_reason,
                 "aide2_tree": tree_info,
                 "message_nl": (
-                    f"Sandbox-evaluatie ving een fout op (niets geïnstalleerd, 100% veilig): {eval_res.failure_reason}. "
+                    f"Proef mislukt (niets geïnstalleerd): {eval_res.failure_reason}. "
                     "Gebruik deze foutmelding voor een `debug`-stap in AIDE²."
                 ),
             }
@@ -863,7 +878,8 @@ class Aide2SelfEvolutionEngine:
                 "candidate_sha256": eval_res.candidate_sha256,
                 "closure_count": len(eval_res.closure_imports),
                 "aide2_tree": tree_info,
-                "message_nl": "Kandidaat-update slaagde volledig voor AST-, import-closure- en sandboxtests (dry-run).",
+                "test_supplied": bool(validation_python.strip() or clean_pytest),
+                "message_nl": "Proef geslaagd, niets geïnstalleerd." if validation_python.strip() or clean_pytest else "Alleen syntax en imports gecontroleerd. Voeg een gedragstest toe.",
             }
 
         # Persist durable rollback archive BEFORE AtomicOverlayInstaller mutates live tree
@@ -882,8 +898,7 @@ class Aide2SelfEvolutionEngine:
         _atomic_write_json(snap_dir / "manifest.json", snap_manifest)
 
         def _post_install_verify() -> tuple[bool, str | None]:
-            env = dict(os.environ)
-            env["PYTHONPATH"] = str(self.repo_root / "src")
+            env = validation_env(self.repo_root / "src")
             mod_names = [
                 "eva." + f.relative_path[:-3].replace("/", ".").removesuffix(".__init__")
                 for f in files_tuple
@@ -921,7 +936,7 @@ class Aide2SelfEvolutionEngine:
                 "message_nl": f"Post-install verificatie faalde; automatisch teruggedraaid: {receipt.failure_reason}",
             }
 
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             updates = [dict(u) for u in (doc.get("installed_updates") or []) if isinstance(u, dict)]
             updates.append(
@@ -961,7 +976,7 @@ class Aide2SelfEvolutionEngine:
 
     def rollback_self_update(self, update_id: str = "") -> dict[str, Any]:
         """Restore the exact pre-update files from `aide2-backups/<update_id>`."""
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             updates = [dict(u) for u in (doc.get("installed_updates") or []) if isinstance(u, dict)]
             active = [u for u in updates if not u.get("rolled_back")]
@@ -997,7 +1012,7 @@ class Aide2SelfEvolutionEngine:
                     dest.write_bytes(bak_f.read_bytes())
             restored_files.append(norm)
 
-        with self._LOCK:
+        with self.state_lock():
             doc = self._load_state_unlocked()
             for u in doc.get("installed_updates") or []:
                 if isinstance(u, dict) and u.get("update_id") == uid:

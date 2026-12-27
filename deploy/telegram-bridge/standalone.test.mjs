@@ -210,6 +210,29 @@ test('security hardening: uppercase /Kluis, caption secrets, link_preview_option
   h.journal.close();
 });
 
+test('photo analysis ignores inherited API keys and accepts an explicit key without OAuth', async (t) => {
+  const prior = process.env.OPENAI_API_KEY;
+  t.after(() => {
+    if (prior === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prior;
+  });
+  process.env.OPENAI_API_KEY = 'synthetic-parent';
+  const requests = [];
+  const request = {
+    authFile: '',
+    input: [eva2ImageMsg('Wat zie je?', 'data:image/jpeg;base64,AAAA')],
+    fetchImpl: async (url, { headers }) => {
+      requests.push([url, headers.Authorization]);
+      return new Response('data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"Een doos."}]}}\n');
+    },
+  };
+  await assert.rejects(eva2PhotoChatComplete(request), /Geen modelinlog/);
+  assert.equal(requests.length, 0);
+  const out = await eva2PhotoChatComplete({ ...request, apiKey: 'synthetic-explicit' });
+  assert.equal(out.text, 'Een doos.');
+  assert.deepEqual(requests, [['https://api.openai.com/v1/responses', 'Bearer synthetic-explicit']]);
+});
+
 test('pure Eva2 photo provider parses SSE, refreshes on 401 with 0o600 atomic write, and uses zero Bottie/SQLite dependencies', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eva2-photo-test-'));
   const authPath = path.join(dir, 'auth.json');

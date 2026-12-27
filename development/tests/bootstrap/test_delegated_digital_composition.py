@@ -173,12 +173,34 @@ def test_procedure_learning_and_verified_writer_share_the_pinned_profile():
         LoadedProvider("procedure_references", None, ("mandate-a", ProviderSettings()))))
     profile = build_digital_profile(settings, bundle)
     assert set(profile.capability_ids) == {"research_current_options", "use_connector_tool", "get_delegated_work",
-        "save_work_progress", "read_own_component_source", "draft_own_component_improvement", *names}
+        "save_work_progress", "save_private_draft", "read_own_component_source", "draft_own_component_improvement", *names}
     assert "providers/procedure_reference_actions.py" in dict(profile.execution_source_sha256)
     assert "adapters/postgres/procedure_reference_host.py" in dict(profile.execution_source_sha256)
     settings.external_provider = ExternalProviderSettings((settings.external_provider.providers[0],
         LoadedProvider("procedure_references", None, ("mandate-b", ProviderSettings()))))
     assert build_digital_profile(settings, bundle).release != profile.release
+
+
+def test_private_draft_in_installed_catalog_is_not_an_ordinary_task_grant():
+    from datetime import UTC, datetime, timedelta
+
+    settings, bundle = configuration()
+    profile = build_digital_profile(settings, bundle)
+    assert "save_private_draft" in profile.capability_ids
+    now = datetime(2026, 12, 15, 12, tzinfo=UTC)
+    source = dict(tenant_id="tenant", installation_id="installation", principal_id="owner",
+                  conversation_id="chat", message_id="message",
+                  audience={"kind": "private_person", "principal_id": "owner"})
+
+    def task(grant=None):
+        return profile.build_spec(source=source, source_ingress_sha256="c" * 64, grant=grant,
+            work_id="work:first", episode_id="episode:first", generation=1, parent_task_id="task:first",
+            owner_principal_id="owner", principal_binding_id="binding:owner", task="Compare documents",
+            created_at=now, deadline=now + timedelta(seconds=300))
+
+    assert task().grant.capability_ids == [name for name in profile.capability_ids if name != "save_private_draft"]
+    with pytest.raises(ValueError, match="private draft requires a dedicated native work grant"):
+        task(profile.grant())
 
 
 def test_gateway_configuration_changes_the_digital_profile():

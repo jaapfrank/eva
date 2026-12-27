@@ -18,6 +18,7 @@ import sqlalchemy as sa
 from eva.adapters.connectors.telegram import (
     LivingCoreTurnHttpAdapter,
     TelegramBotApiAdapter,
+    TelegramPollingSession,
 )
 from eva.adapters.credentials.runtime_files import (
     read_runtime_secret_file,
@@ -33,7 +34,7 @@ from eva.adapters.postgres.telegram_group_consent import (
 from eva.adapters.postgres.telegram_ingress import PostgresTelegramIngressStore
 from eva.adapters.postgres.telegram_pairing import PostgresTelegramPairingStore
 from eva.application.conversation import (
-    ConversationTurn,
+    ConversationModelUsage, ConversationTurn,
     stream_conversation_text,
 )
 from eva.application.memory_audience import MemoryAudience
@@ -50,6 +51,7 @@ from eva.application.telegram_pairing import TelegramPairingResponder
 from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
 from eva.bootstrap.person_directory_bridge import PersonDirectoryTelegramBridge
 from eva.bootstrap.pocket_device_approval import PocketDeviceApproval
+from eva.bootstrap.telegram_local_context import LocalTelegramContext, PhotoOffer, recent_local
 
 
 def _fit_text(text: str) -> str:
@@ -74,6 +76,27 @@ class InProcessLivingCoreTurnAdapter:
         self._tenant_id = tenant_id
         self._installation_id = installation_id
         self._photo_sender = photo_sender
+        self._local_context = LocalTelegramContext()
+
+    def observe_private_delivery(self, principal_id: str, chat_id: str, elapsed_ms: float | None = None,
+                                 usage: ConversationModelUsage | None = None) -> None:
+        """A delivered reply proves one turn, never a particular model call."""
+        from eva.application.household_head_settings import HouseholdHeadSettings
+
+        ledger = getattr(self._runtime, "_household_observation", None)
+        if ledger is None or not chat_id.isdigit():
+            return
+        context = HouseholdHeadSettings().build_turn_context(
+            principal_id=principal_id, conversation_id=f"telegram:{chat_id}")
+        if (context.get("allowed") is not True or context.get("person_principal_id") != principal_id
+                or context.get("speaker_role") not in {"gezinshoofd", "gezin"}):
+            return
+        owner = str(getattr(self._runtime, "_dashboard_owner_principal_id", ""))
+        # A display name is not a stable identity. Attribute other verified
+        # family turns to the household without guessing an individual.
+        member = "owner" if principal_id == owner else "household-shared"
+        ledger.record_turn(principal_id=member, channel="telegram", used_model=None,
+                           elapsed_ms=elapsed_ms, model_usage=usage)
 
     def _build_turn(
         self,
@@ -99,7 +122,34 @@ class InProcessLivingCoreTurnAdapter:
             text=message.text or "",
             occurred_at=message.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
             audience=audience,
+            reply_context=message.reply_context,
         )
+
+    def _local_report(self, turn: ConversationTurn, last=None) -> TelegramCoreReply | None:
+        from eva.bootstrap.school_day import private_report
+        from eva.bootstrap.camera_correction import correction
+        report = private_report(self._runtime, turn)
+        topic = "Ik gaf een privéoverzicht over school. De gegevens zijn hier afgeschermd."
+        offers = []
+        if report is None:
+            topic = "Ik reageerde op een naam of correctie bij een camerafoto."
+            pending = last.offer if last is not None else None
+            answer = " ".join(turn.text.casefold().split()).strip(" .!,")
+            if pending and answer in {"nee", "nee bedankt", "liever niet"}:
+                report = "Prima, ik laat het bij de naam op die foto."
+            else:
+                approved = pending if answer in {"ja", "ja graag", "ja doe maar", "ja, doe maar"} else None
+                report = correction(self._runtime, turn, confirmation=approved,
+                                    offer=lambda *args: offers.append(PhotoOffer(*args)))
+            if offers:
+                topic = "Ik vroeg of ik iemand op een camerafoto lokaal als bekende mag leren herkennen."
+        if report is not None:
+            fitted = _fit_text(report)
+            return TelegramCoreReply(turn.conversation_id, turn.message_id, fitted,
+                                     hashlib.sha256(fitted.encode()).hexdigest(), ephemeral=True,
+                                     on_delivered=self._local_context.after_delivery(
+                                         turn, topic, offers[0] if offers else None))
+        return None
 
     def _finish_reply(
         self,
@@ -117,12 +167,11 @@ class InProcessLivingCoreTurnAdapter:
                 claimed = claim_telegram_outbound_photo(turn.message_id)
                 if claimed is not None and claimed.get("image_base64"):
                     raw_img = base64.b64decode(str(claimed["image_base64"]))
-                    self._photo_sender.send_photo_bytes(
-                        message.chat_id,
-                        filename=str(claimed.get("filename") or "camera.jpg"),
-                        raw_bytes=raw_img,
-                        reply_to_message_id=message.message_id,
-                    )
+                    from eva.operations.camera_photo_receipts import outbound_callback
+                    callback = outbound_callback(message.chat_id, raw_img, getattr(self._photo_sender, "bot_id", None))
+                    self._photo_sender.send_photo_bytes(message.chat_id, filename=str(claimed.get("filename") or "camera.jpg"),
+                        raw_bytes=raw_img, reply_to_message_id=message.message_id,
+                        **({"on_receipt": callback} if callback else {}))
             except Exception:
                 pass
         if run_after:
@@ -138,7 +187,22 @@ class InProcessLivingCoreTurnAdapter:
             turn.message_id,
             fitted,
             hashlib.sha256(fitted.encode("utf-8")).hexdigest(),
+            vault_request_id=_verified_card_id(self._runtime, turn), model_usage=getattr(reply, "model_usage", None),
         )
+
+    def _core_reply(self, turn: ConversationTurn, message: TelegramInboundMessage, last: Any) -> TelegramCoreReply:
+        from eva.adapters.model.contracts import ConversationModelRateLimited
+
+        try:
+            reply = self._runtime.respond(turn, recent_local(last))
+        except ConversationModelRateLimited:
+            # The provider refused this attempt. A second turn could repeat an
+            # earlier action. Deliver a notice through the normal recipient fence.
+            text = ("Mijn antwoord is onderbroken doordat de modeldienst tijdelijk te veel "
+                    "verzoeken krijgt. Ik kan de uitkomst van je opdracht nog niet bevestigen.")
+            return TelegramCoreReply(turn.conversation_id, turn.message_id, text,
+                                     hashlib.sha256(text.encode("utf-8")).hexdigest())
+        return self._finish_reply(turn, reply, run_after=True, message=message)
 
     def respond(
         self,
@@ -149,6 +213,10 @@ class InProcessLivingCoreTurnAdapter:
     ) -> TelegramCoreReply:
         turn = self._build_turn(message, principal_id=principal_id, audience=audience)
         self._runtime.admit_turn_audience(turn)
+        last = self._local_context.take(turn)
+        report = self._local_report(turn, last)
+        if report is not None:
+            return report
         if message.chat_id.isdigit() and int(message.chat_id) > 0:
             delegated = getattr(self._runtime, "respond_telegram_delegated_work", None)
             if callable(delegated):
@@ -159,8 +227,7 @@ class InProcessLivingCoreTurnAdapter:
                 )
                 if d_reply is not None:
                     return self._finish_reply(turn, d_reply, run_after=False)
-        reply = self._runtime.respond(turn, ())
-        return self._finish_reply(turn, reply, run_after=True, message=message)
+        return self._core_reply(turn, message, last)
 
     def respond_stream(
         self,
@@ -172,6 +239,10 @@ class InProcessLivingCoreTurnAdapter:
     ) -> TelegramCoreReply:
         turn = self._build_turn(message, principal_id=principal_id, audience=audience)
         self._runtime.admit_turn_audience(turn)
+        last = self._local_context.take(turn)
+        report = self._local_report(turn, last)
+        if report is not None:
+            return report
         if message.chat_id.isdigit() and int(message.chat_id) > 0:
             delegated = getattr(self._runtime, "respond_telegram_delegated_work", None)
             if callable(delegated):
@@ -182,8 +253,7 @@ class InProcessLivingCoreTurnAdapter:
                 )
                 if d_reply is not None:
                     return self._finish_reply(turn, d_reply, run_after=False)
-        raw_visible = ""
-        visible = ""
+        raw_visible = visible = ""
 
         def _emit(chunk: str) -> None:
             nonlocal raw_visible, visible
@@ -203,8 +273,7 @@ class InProcessLivingCoreTurnAdapter:
                     visible = tg_text
 
         with stream_conversation_text(_emit):
-            reply = self._runtime.respond(turn, ())
-        final_reply = self._finish_reply(turn, reply, run_after=True, message=message)
+            final_reply = self._core_reply(turn, message, last)
         if raw_visible and final_reply.text.startswith(visible):
             tail = final_reply.text[len(visible) :]
             if tail:
@@ -330,6 +399,26 @@ def _detect_lan_appliance_origin() -> str:
     return f"https://{host}:{https_port}"
 
 
+def _verified_card_id(runtime, turn) -> str | None:
+    # A pending file is shared by the device. Only the exact authenticated
+    # private turn that opened this card may receive the single-use link.
+    if turn.audience.kind != "private_person":
+        return None
+    service = getattr(runtime, "_delegated_work_owner_service", None)
+    source = getattr(service, "watch_source", None)
+    if source is None:
+        return None
+    try:
+        from eva.adapters.postgres.login_receipt import LoginReceipts
+
+        if not source.public.services.with_name("pending-connection.json").is_file():
+            return None
+        _, _, result, _ = LoginReceipts(source).find(turn)
+        return result["request"].get("request_id")
+    except Exception:  # noqa: BLE001 - optional link, no identifiers or secrets in diagnostics
+        return None
+
+
 def _pending_vault_callbacks() -> tuple[Callable[[], str], Callable[[str, str], str | None]]:
     from eva.data_paths import appliance_state_candidates, runtime_data_dir
     from eva.operations.mcp_plugins.common import read_private_json
@@ -356,12 +445,21 @@ def _pending_vault_callbacks() -> tuple[Callable[[], str], Callable[[str, str], 
                         break
                     except Exception:
                         pass
+        if before_marker.startswith("bound:"):
+            # This marker is constructed from a verified owner receipt in
+            # memory. A Telegram principal may be a private bridge alias.
+            return mint_pending_vault_fill_link(rt, base_origin=_detect_lan_appliance_origin(),
+                                                expected_request_id=before_marker[6:])
         if not owner_pid or principal_id != owner_pid:
+            return None
+        current = read_private_json(rt / "work" / "model-providers" / "pending-connection.json", {})
+        if current.get("request_id") and current.get("service_kind") != "ha_config_flow":
             return None
         after_marker = _read_marker()
         if not after_marker or after_marker == ":" or after_marker == before_marker:
             return None
-        return mint_pending_vault_fill_link(rt, base_origin=_detect_lan_appliance_origin())
+        return mint_pending_vault_fill_link(rt, base_origin=_detect_lan_appliance_origin(),
+                                           expected_request_id=current.get("request_id"))
 
     return _read_marker, _mint_if_owner
 
@@ -371,18 +469,19 @@ def _compose_worker(
     engine: sa.Engine,
     provider: TelegramBotApiAdapter,
     core: Any,
-    bindings: TelegramPrincipalBindings,
+    bindings_reader: Callable[[], TelegramPrincipalBindings],
     pairing_secret: bytes,
     tenant_id: str,
     installation_id: str,
     pocket_approval: PocketDeviceApproval | None = None,
     person_directory: PersonDirectoryTelegramBridge | None = None,
 ) -> TelegramIngressWorker:
+    bindings = bindings_reader()
     pairing_store = PostgresTelegramPairingStore(
         engine,
         tenant_id=tenant_id,
         installation_id=installation_id,
-        trusted_bindings=bindings,
+        trusted_bindings=bindings, bindings_reader=bindings_reader,
     )
     delegated_commands = _delegated_commands(
         engine,
@@ -408,12 +507,15 @@ def _compose_worker(
                 engine, tenant_id=tenant_id, installation_id=installation_id
             )
         ),
+        bindings_reader=bindings_reader,
         dynamic_bindings=pairing_store,
         delegated_work_commands=delegated_commands,
         tenant_id=tenant_id,
         installation_id=installation_id,
         reply_drafts=provider,
         streaming_core=core,
+        on_private_delivery=None if isinstance(core, InProcessLivingCoreTurnAdapter) else getattr(core, "observe_private_delivery", None),
+        on_private_measurement=core.observe_private_delivery if isinstance(core, InProcessLivingCoreTurnAdapter) else None,
         pocket_confirmation=(
             None if pocket_approval is None else _pocket_confirmation_handler(
                 pocket_approval, tenant_id=tenant_id, installation_id=installation_id,
@@ -439,6 +541,11 @@ def _proactive_callback_handler(
     from eva.bootstrap.calm_escalation_runtime import get_active_escalation_dispatcher
 
     def _handle(principal_id: str, message: Any) -> str:
+        parsed = parse_callback_data(getattr(message, "callback_data", None))
+        if parsed and parsed[0] == "snooze" and parsed[1].startswith("pft_"):
+            from eva.bootstrap.personal_day import postpone_telegram
+            return postpone_telegram(engine, FeedbackScope(tenant_id=tenant_id, installation_id=installation_id),
+                                     principal_id, message, parsed[1])
         active = get_active_escalation_dispatcher()
         if active is not None:
             return active.make_telegram_callback_handler()(principal_id, message)
@@ -481,7 +588,9 @@ async def run_embedded_telegram_ingress(
         pairing_secret_file,
         setting_name="EVA_TELEGRAM_PAIRING_SECRET_FILE",
     ).encode("utf-8")
+    polling = TelegramPollingSession()
     provider = TelegramBotApiAdapter(
+        polling=polling,
         bot_token=bot_token,
         api_base_url=os.environ.get("EVA_TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
         timeout_seconds=5,
@@ -507,43 +616,45 @@ async def run_embedded_telegram_ingress(
     loaded_hh_mtime: int = person_directory.hh_state_mtime_ns()
     worker: TelegramIngressWorker | None = None
 
-    while not stop_event.is_set():
-        if pause_marker is not None and pause_marker.is_file():
-            await asyncio.sleep(1.0)
-            continue
-        try:
-            cur_hh_mtime = person_directory.hh_state_mtime_ns()
-            if cur_hh_mtime != loaded_hh_mtime:
-                await asyncio.to_thread(person_directory.sync_all)
-                loaded_hh_mtime = cur_hh_mtime
-            if not bindings_path.is_file():
+    try:
+        while not stop_event.is_set():
+            if pause_marker is not None and pause_marker.is_file():
                 await asyncio.sleep(1.0)
                 continue
-            cur_b_mtime = bindings_path.stat().st_mtime_ns
-            cur_pair = (cur_b_mtime, cur_hh_mtime)
-            if worker is None or cur_pair != loaded_mtime:
-                bindings = load_principal_bindings(bindings_file)
-                worker = _compose_worker(
-                    engine=engine,
-                    provider=provider,
-                    core=core,
-                    bindings=bindings,
-                    pairing_secret=pairing_secret,
-                    tenant_id=tenant_id,
-                    installation_id=installation_id,
-                    pocket_approval=pocket_approval,
-                    person_directory=person_directory,
-                )
-                loaded_mtime = cur_pair
-            await asyncio.to_thread(worker.run_once_interruptible, stop_event)
-        except asyncio.CancelledError:
-            stop_event.set()
-            raise
-        except Exception as error:
-            if stop_event.is_set():
-                break
-            _log_redacted_retry(error)
-            await asyncio.sleep(2.0)
+            try:
+                cur_hh_mtime = person_directory.hh_state_mtime_ns()
+                if cur_hh_mtime != loaded_hh_mtime:
+                    await asyncio.to_thread(person_directory.sync_all)
+                    loaded_hh_mtime = cur_hh_mtime
+                if not bindings_path.is_file():
+                    await asyncio.sleep(1.0)
+                    continue
+                cur_b_mtime = bindings_path.stat().st_mtime_ns
+                cur_pair = (cur_b_mtime, cur_hh_mtime)
+                if worker is None or cur_pair != loaded_mtime:
+                    worker = _compose_worker(
+                        engine=engine,
+                        provider=provider,
+                        core=core,
+                        bindings_reader=lambda: load_principal_bindings(bindings_file),
+                        pairing_secret=pairing_secret,
+                        tenant_id=tenant_id,
+                        installation_id=installation_id,
+                        pocket_approval=pocket_approval,
+                        person_directory=person_directory,
+                    )
+                    loaded_mtime = cur_pair
+                await asyncio.to_thread(worker.run_once_interruptible, stop_event)
+            except asyncio.CancelledError:
+                stop_event.set()
+                raise
+            except Exception as error:
+                if stop_event.is_set():
+                    break
+                _log_redacted_retry(error)
+                await asyncio.sleep(2.0)
+    finally:
+        await asyncio.to_thread(polling.close)
 
 
 def main() -> int:
@@ -570,7 +681,9 @@ def main() -> int:
             "options": "-c plan_cache_mode=force_custom_plan",
         },
     )
+    polling = TelegramPollingSession()
     provider = TelegramBotApiAdapter(
+        polling=polling,
         bot_token=token,
         api_base_url=os.environ.get(
             "EVA_TELEGRAM_API_BASE_URL", "https://api.telegram.org"
@@ -592,12 +705,11 @@ def main() -> int:
         person_directory.bootstrap()
     except Exception:
         pass
-    bindings = load_principal_bindings(bindings_file_env)
     worker = _compose_worker(
         engine=engine,
         provider=provider,
         core=core,
-        bindings=bindings,
+        bindings_reader=lambda: load_principal_bindings(bindings_file_env),
         pairing_secret=pairing_secret,
         tenant_id=tenant_id,
         installation_id=installation_id,
@@ -622,12 +734,11 @@ def main() -> int:
                     loaded_hh_main = cur_hh_m
                 cur_b_m = bindings_path_main.stat().st_mtime_ns if bindings_path_main.is_file() else 0
                 if cur_b_m and cur_b_m != loaded_b_main:
-                    bindings = load_principal_bindings(bindings_file_env)
                     worker = _compose_worker(
                         engine=engine,
                         provider=provider,
                         core=core,
-                        bindings=bindings,
+                        bindings_reader=lambda: load_principal_bindings(bindings_file_env),
                         pairing_secret=pairing_secret,
                         tenant_id=tenant_id,
                         installation_id=installation_id,
@@ -640,7 +751,10 @@ def main() -> int:
                 if stop.wait(2):
                     break
     finally:
-        engine.dispose()
+        try:
+            polling.close()
+        finally:
+            engine.dispose()
     return 0
 
 

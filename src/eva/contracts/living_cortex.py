@@ -21,6 +21,11 @@ SubscriptionProviderId = Literal[
 ]
 
 
+def subscription_fallback_allowed(state: object) -> bool:
+    return (isinstance(state, dict) and state.get("auto_fallback") is True
+            and state.get("selected_provider") in ("openai_codex", "claude_subscription", "gemini_argon"))
+
+
 class SubscriptionProviderInfo(BaseModel):
     """Pydantic v2 contract for a subscription-backed LLM (no API keys required)."""
 
@@ -48,7 +53,7 @@ class SubscriptionSelectionRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     provider_id: SubscriptionProviderId
-    auto_fallback: bool = False
+    auto_fallback: bool = Field(default=False, strict=True)
 
 
 class CortexStimulusRequest(BaseModel):

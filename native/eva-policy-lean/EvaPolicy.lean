@@ -397,4 +397,61 @@ theorem healthy_primary_never_fails_over_without_override
   cases hReady : req.targetReady <;>
     simp [decideCloudFailover, hHealthy, hNoOverride, hReady]
 
+-- Reusing a preference in a later private conversation (#362).
+-- Source matching and language interpretation happen upstream. The count
+-- includes only independent, explicitly accepted corrections in that scope.
+structure PreferenceEvidence where
+  privateTurn : Bool
+  samePerson : Bool
+  sameGoal : Bool
+  sourcesCurrent : Bool
+  temporary : Bool
+  withdrawn : Bool
+  rejected : Bool
+  acceptedCount : Nat
+
+/-- A context hint, separate from a decision to authorize any action. -/
+def reuseAllowed (e : PreferenceEvidence) : Bool :=
+  e.privateTurn && e.samePerson && e.sameGoal && e.sourcesCurrent &&
+  !e.temporary && !e.withdrawn && !e.rejected && decide (2 ≤ e.acceptedCount)
+
+theorem reuse_iff (e : PreferenceEvidence) :
+    reuseAllowed e = true ↔
+      e.privateTurn = true ∧ e.samePerson = true ∧ e.sameGoal = true ∧
+      e.sourcesCurrent = true ∧ e.temporary = false ∧ e.withdrawn = false ∧
+      e.rejected = false ∧ 2 ≤ e.acceptedCount := by
+  simp [reuseAllowed, and_assoc]
+
+/-- More confirmations cannot override a temporary exception or a later veto. -/
+theorem preference_veto_blocks_reuse (e : PreferenceEvidence) (count : Nat)
+    (veto : e.temporary = true ∨ e.withdrawn = true ∨ e.rejected = true) :
+    reuseAllowed { e with acceptedCount := count } = false := by
+  rcases veto with h | h | h <;> simp [reuseAllowed, h]
+
+theorem preference_out_of_scope_blocks_reuse (e : PreferenceEvidence)
+    (blocked : e.privateTurn = false ∨ e.samePerson = false ∨
+               e.sameGoal = false ∨ e.sourcesCurrent = false ∨ e.acceptedCount < 2) :
+    reuseAllowed e = false := by
+  rcases blocked with h | h | h | h | h <;> simp [reuseAllowed, h, Nat.not_le.mpr]
+
+/-- Check use of a preference for a proposed action. An ordinary action
+    without personalization still goes through decideAccess independently. -/
+def mayApplyPreference (ctx : AccessContext) (source : Nat) (res : ResourceKind)
+    (e : PreferenceEvidence) : Bool :=
+  reuseAllowed e && decide (decideAccess ctx (.personMemory source) = .allow) &&
+  decide (decideAccess ctx res = .allow)
+
+theorem preference_never_extends_access (ctx : AccessContext) (source : Nat)
+    (res : ResourceKind) (e : PreferenceEvidence)
+    (applied : mayApplyPreference ctx source res e = true) :
+    ctx.personId = source ∧ decideAccess ctx (.personMemory source) = .allow ∧
+    decideAccess ctx res = .allow := by
+  simp [mayApplyPreference] at applied
+  refine ⟨?_, applied.1.2, applied.2⟩
+  apply Decidable.byContradiction
+  intro different
+  have denied := cross_person_memory_always_denied ctx source different
+  rw [applied.1.2] at denied
+  contradiction
+
 end EvaPolicy

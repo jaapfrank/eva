@@ -28,6 +28,15 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+if __package__:
+    from .proactive_usage import USAGE_SQL
+    from .compose_test_resources import LIST_COMPOSE, isolated_groups, isolated_process, postgres_usage
+else:
+    # Direct invocation starts in src/tools. Resolve our own package first.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.proactive_usage import USAGE_SQL
+    from tools.compose_test_resources import LIST_COMPOSE, isolated_groups, isolated_process, postgres_usage
+
 CONTRACT = "EvaLiveRealityCheck/v1"
 
 
@@ -181,9 +190,25 @@ def check_rust_edge_active() -> dict[str, Any]:
     }
 
 
+def _local_service_pids() -> set[str]:
+    """Include child helpers whose command line does not mention Eva."""
+    result = set()
+    for unit in ("eva2-local-core", "eva2-local-worker", "eva2-appliance-wizard"):
+        try:
+            path = Path("/sys/fs/cgroup/system.slice") / (unit + ".service") / "cgroup.procs"
+            result.update(pid for pid in path.read_text().split() if pid.isdecimal())
+        except OSError:
+            continue  # Non-systemd installations still use command-line matching.
+    return result
+
+
 def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
     issues: list[str] = []
     _, ps_out, _ = _run(["ps", "-eo", "pid,%cpu,rss,args"])
+    service_pids = _local_service_pids()
+    rc, listing, _ = _run(LIST_COMPOSE)
+    test_groups, test_databases = isolated_groups(listing if rc == 0 else "")
+    test_rss_kb = test_count = 0
     eva_rss_kb = 0
     wake_cpu = 0.0
     wake_rss_mb = 0.0
@@ -193,14 +218,18 @@ def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
         if len(parts) < 4:
             continue
         _pid, cpu_s, rss_s, cmd = parts
-        if not any(tok in cmd for tok in ("eva.", "eva2", "eva-edge-rs", "hindsight-api", "local-owner.mjs", "faster_whisper", "vosk")):
-            continue
-        if "check_live_eva_reality" in cmd or cmd.startswith("postgres:"):
-            continue
         try:
             cpu = float(cpu_s)
             rss_kb = int(rss_s)
         except ValueError:
+            continue
+        if _pid not in service_pids and isolated_process(_pid, test_groups):
+            test_rss_kb += rss_kb
+            test_count += 1
+            continue
+        if _pid not in service_pids and not any(tok in cmd for tok in ("eva.", "eva2", "eva-edge-rs", "hindsight-api", "local-owner.mjs", "/run/eva/provider-fixture.py", "faster_whisper", "vosk")):
+            continue
+        if "check_live_eva_reality" in cmd or cmd.startswith("postgres:"):
             continue
         eva_rss_kb += rss_kb
         proc_count += 1
@@ -209,18 +238,13 @@ def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
             wake_rss_mb += rss_kb / 1024.0
 
     # Add docker postgres container RSS if not already matched by cmdline
-    docker_rss_mb = 0.0
-    rc, d_out, _ = _run(["docker", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}"])
-    if rc == 0:
-        for ln in d_out.splitlines():
-            if not ln.startswith("eva2-local-postgres"):
-                continue
-            m = re.search(r"([0-9.]+)\s*(MiB|GiB)", ln)
-            if m:
-                val = float(m.group(1))
-                docker_rss_mb += val * 1024.0 if m.group(2) == "GiB" else val
-
-    total_rss_mb = round((eva_rss_kb / 1024.0) + docker_rss_mb, 1)
+    rc, stats, _ = _run(["docker", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}"])
+    docker_rss_mb, test_db_mb = postgres_usage(stats if rc == 0 else "", test_databases)
+    home_mb = eva_rss_kb / 1024 + docker_rss_mb
+    test_mb = test_rss_kb / 1024 + test_db_mb
+    total_rss_mb = round(home_mb, 1)
+    combined_mb = round(home_mb + test_mb, 1)
+    separate = f", plus {test_mb:.1f} MB Compose-proeven" if test_count or test_db_mb else ""
     wake_rss_mb = round(wake_rss_mb, 1)
     wake_cpu = round(wake_cpu, 1)
 
@@ -232,12 +256,17 @@ def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
     return {
         "ok": not issues,
         "label": "RAM & Idle CPU",
-        "summary": f"{total_rss_mb} MB RAM ({proc_count} proc), wake {wake_cpu}% CPU / {wake_rss_mb} MB",
+        "summary": f"{total_rss_mb} MB RAM ({proc_count} proc), wake {wake_cpu}% CPU / {wake_rss_mb} MB{separate}",
         "issues": issues,
         "metrics": {
             "total_rss_mb": total_rss_mb,
             "max_total_rss_mb": max_total_rss_mb,
             "process_count": proc_count,
+            "compose_test_process_count": test_count,
+            "compose_test_rss_mb": round(test_rss_kb / 1024, 1),
+            "compose_test_database_mb": round(test_db_mb, 1),
+            "compose_test_total_mb": round(test_mb, 1),
+            "rss_including_test_processes_mb": combined_mb,
             "wake_cpu_pct": wake_cpu,
             "wake_rss_mb": wake_rss_mb,
         },
@@ -322,17 +351,9 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
     will_1h_count: int | None = None
     will_1h_tokens: int | None = None
     will_1h_usage_incomplete: int | None = None
-    sql = (
-        "SELECT count(*) AS decisions, "
-        "COALESCE(sum(COALESCE((payload->'data'->'usage'->>'input_tokens')::bigint, 0)), 0) AS known_tokens, "
-        "count(*) FILTER (WHERE COALESCE(jsonb_typeof(payload->'data'->'usage'), 'null') <> 'null' "
-        "AND ((payload->'data'->'usage'->>'measurement') IS DISTINCT FROM 'measured' "
-        "OR payload->'data'->'usage'->>'input_tokens' IS NULL)) AS incomplete "
-        "FROM eva_core.operational_events "
-        "WHERE event_type IN ('WILL_DECIDED', 'PROACTIVE_EXPRESSION_PREPARED') "
-        "AND occurred_at > now() - interval '1 hour';"
-    )
-    rc, out, error = _run(["docker", "exec", "eva2-local-postgres", "psql", "-U", "postgres", "-d", "eva2", "-tAc", sql])
+    rc, out, error = _run([
+        "docker", "exec", "eva2-local-postgres", "psql", "-X", "-U", "postgres", "-d", "eva2", "-tAc", USAGE_SQL,
+    ])
     sample = re.fullmatch(r"([0-9]+)\|([0-9]+)\|([0-9]+)", out.strip()) if rc == 0 and not error else None
     if sample is None:
         issues.append("Tokenmeting proactieve beslissingen niet beschikbaar (#67)")
@@ -350,7 +371,7 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
         "ok": not issues,
         "label": "Huis & Telegram",
         "summary": (
-            f"Proactief 1u: {will_1h_count} beslissingen / {will_1h_tokens:,} inputtokens, {tg_summary}"
+            f"Proactief 1u: {will_1h_count} registraties / {will_1h_tokens:,} inputtokens, {tg_summary}"
             if will_1h_tokens is not None and not issues
             else (tg_summary if not issues else "; ".join(issues[:2]))
         ),

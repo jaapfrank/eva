@@ -152,7 +152,7 @@ def test_cannot_initiate_from_non_pocket_missing_origin_http_or_without_authorit
     assert phone.post(PATH, json={}).json() == {"state": "unavailable"}
     assert timeline.rows == {}
 
-@pytest.mark.parametrize("outcome", ["accepted", "revoked", "unconfirmed"])
+@pytest.mark.parametrize("outcome", ["accepted", "revoked", "unconfirmed", "withdrawn", "rebound", "malformed"])
 def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path, monkeypatch, outcome):
     import asyncio
     from hashlib import sha256
@@ -258,6 +258,10 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
             assert turn.principal_id == "owner"
             assert turn.conversation_id == reply.conversation_id
             retained.append(turn.message_id)
+            if outcome == "withdrawn":
+                assert admin.post(CONTACT + "/device/" + grant_id + "/revoke", json={}).status_code == 200
+            if outcome == "rebound":
+                assert bridge.bind("phone", phone.cookies[COOKIE])
 
     core = FastAPI(docs_url=None)
     def claim(ticket, digest):
@@ -274,18 +278,29 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
     monkeypatch.setattr(service, "_fast_realtime_stage_snapshot", lambda _state: {})
 
     def negotiate(**kwargs):
-        return {"backend": "chatgpt_codex_webrtc", "session_id": kwargs["offer_sdp"]}
+        media = kwargs["media"]
+        return {"backend": "chatgpt_codex_webrtc", "session_id": kwargs["client_id"],
+                "media": media, **({"turn_token": "fixture"} if media == "input" else {})}
     monkeypatch.setattr(service._realtime_hub, "negotiate_openai_or_codex_webrtc", negotiate)
     path = "/internal/v1/appliance/living/realtime/webrtc"
     try:
-        desk = laptop.post(path, json={"offer_sdp": "desk", "private_pocket_cookie": phone.cookies[COOKIE]})
+        microphone = {"offer_sdp": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
+                      "for_live_call": True, "core_voice": 1}
+        desk = laptop.post(path, json={**microphone, "client_id": "desk",
+                                      "private_pocket_cookie": phone.cookies[COOKIE]})
         assert desk.status_code == 200 and "private_pocket" not in desk.json()
         shared_call = CodexVoiceCall("desk", lambda: None)
         with bridge.issue(shared_call, transcript) as rejected:
             assert rejected is None
-        warm = phone.post(path, json={"offer_sdp": "warm", "for_live_call": False})
+        warm = phone.post(path, json={**microphone, "client_id": "warm", "for_live_call": False})
         assert warm.status_code == 200 and "private_pocket" not in warm.json()
-        start = phone.post(path, json={"offer_sdp": "phone"})
+        for sid, invalid in (("opaque", {"offer_sdp": "phone"}), ("missing", {"for_live_call": True}),
+                             ("implicit", {"offer_sdp": microphone["offer_sdp"]})):
+            blocked = phone.post(path, json={**invalid, "client_id": sid, "core_voice": 1})
+            assert blocked.status_code == (409 if sid == "missing" else 200) and "private_pocket" not in blocked.json()
+            with bridge.issue(CodexVoiceCall(sid, lambda: None), transcript) as rejected:
+                assert rejected is None
+        start = phone.post(path, json={**microphone, "client_id": "phone"})
         assert start.status_code == 200 and start.json()["private_pocket"] is True
         active_call = CodexVoiceCall("phone", lambda: None)
         with bridge.issue(active_call, transcript) as ticket:
@@ -303,6 +318,15 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
                 lambda **kwargs: TelegramBotApiAdapter(api_base_url=api_base_url, **kwargs))
             monkeypatch.setattr(telegram_contacts, "TelegramProactiveDelivery",
                 lambda **kwargs: TelegramProactiveDelivery(api_base_url=api_base_url, **kwargs))
+            if outcome == "malformed":
+                from http.client import BadStatusLine
+                send = service._send_pocket_voice_to_core
+
+                def broken_response(ticket, text):
+                    send(ticket, text)
+                    raise BadStatusLine("fixture")
+
+                monkeypatch.setattr(service, "_send_pocket_voice_to_core", broken_response)
             token = _CURRENT_CODEX_VOICE_CALL.set(active_call)
             try:
                 reply = service._execute_codex_voice_delegation(transcript)
@@ -320,7 +344,10 @@ def test_pocket_real_route_voice_bridge_and_telegram_receipt(appliance, tmp_path
                 assert "niet bevestigen" in reply
                 assert not observed and not retained
             else:
-                assert reply == "Telegram heeft het bericht aangenomen."
+                if outcome in {"withdrawn", "rebound", "malformed"}:
+                    assert reply == "Ik kan niet bevestigen wat er met je privéopdracht is gebeurd."
+                else:
+                    assert reply == "Telegram heeft het bericht aangenomen."
                 assert observed == ["telegram:100:77"]
                 assert len(retained) == 1 and retained[0].startswith("voice:pocket:")
     finally:

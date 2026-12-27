@@ -108,6 +108,7 @@ def test_real_timeline_lineage_offer_enrollment_adoption_pause_resume_and_stop(c
         @classmethod
         def now(cls, tz=None): return NOW
     monkeypatch.setattr(runtime, 'datetime', FixedTime)
+    monkeypatch.setattr('eva.bootstrap.household_provision_versions.datetime', FixedTime)
     class Legacy:
         def __init__(self, path, *, engine, household, authorize, provisions, **kwargs):
             self.path, self.engine, self.household = path, engine, household

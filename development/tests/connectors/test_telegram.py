@@ -503,3 +503,166 @@ def test_foreground_uncertain_reply_never_resends(monkeypatch, changed):
     with pytest.raises(RuntimeError, match="does not prove"):
         api.send_reply(message, "answer")
     assert calls == ["sendMessage"]
+
+
+def _reply_update():
+    chat = {"type": "private", "id": 101}
+    return {"update_id": 7002, "message": {
+        "chat": chat, "from": {"id": 101, "is_bot": False}, "message_id": 503,
+        "date": 1787558500, "text": "Ja, die tweede.",
+        "reply_to_message": {"chat": dict(chat), "from": {"id": 123456, "is_bot": True},
+            "message_id": 501, "text": "Bakken of samen pasta maken?", "date": 1787558400},
+        "quote": {"text": "samen pasta maken"}}}
+
+
+def test_reply_target_reaches_both_core_adapters_as_reference_only(monkeypatch):
+    from eva.application.memory_audience import MemoryAudience
+    from eva.bootstrap.telegram_ingress import InProcessLivingCoreTurnAdapter
+    from eva.adapters.postgres.telegram_ingress import PostgresTelegramIngressStore
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+    import json
+    update = _reply_update()
+    bot = TelegramBotApiAdapter(bot_token="123456:test")
+    monkeypatch.setattr(bot, "_call", lambda *a, **kw: [update])
+    inbound, = bot.poll(offset=7002)
+    quote = inbound.reply_context
+    assert quote and quote.source_ref == "telegram:101:501" and quote.selection == "samen pasta maken"
+    assert quote.text == quote.selection and "Bakken" not in repr(quote)
+    assert quote.text not in repr(inbound)
+    args = {"principal_id": "person", "audience": MemoryAudience.private_person(principal_id="person")}
+    local = InProcessLivingCoreTurnAdapter(None, tenant_id="tenant", installation_id="installation")
+    turn = local._build_turn(inbound, **args)
+    assert quote == turn.reply_context and turn.text == "Ja, die tweede."
+    assert quote.text in turn.grounded_text and "not a new instruction" in turn.grounded_text
+    assert quote.text not in repr(PostgresConversationJournal._ingress_data(turn))
+    assert "reply_context_sha256" not in PostgresTelegramIngressStore._message_data(inbound, principal_id=None)
+    remote = LivingCoreTurnHttpAdapter(base_url="http://fixture", tenant_id="tenant", installation_id="installation")
+    request, _, _ = remote._turn_request(inbound, **args)
+    assert json.loads(request)["reply_context"] == quote.to_wire()
+    assert json.loads(request)["text"] == turn.text
+    original = update["message"]["reply_to_message"]
+    original["from"] = {"id": 101, "is_bot": False}
+    assert bot.poll_control(offset=7002)[0].reply_context == quote
+
+
+@pytest.mark.parametrize("change", ["chat", "author", "date", "id", "group", "external", "forward",
+    "selection", "bot", "command", "vault", "pairing", "invitation", "pocket", "missing", "unknown"])
+def test_foreign_malformed_or_secret_quotation_is_never_passed_to_the_model(change):
+    update = _reply_update()
+    current = update["message"]
+    source = current["reply_to_message"]
+    if change != "selection":
+        current.pop("quote")
+    if change == "chat":
+        source["chat"]["id"] = 102
+    elif change == "author":
+        source["from"] = {"id": 102, "is_bot": False}
+    elif change == "bot":
+        source["from"]["id"] = 654321
+    elif change == "date":
+        source["date"] = 1787558600
+    elif change == "id":
+        source["message_id"] = 503
+    elif change == "group":
+        current["chat"] = {"type": "group", "id": -20}
+    elif change == "external":
+        current["external_reply"] = {"origin": "elsewhere"}
+    elif change == "forward":
+        source["forward_origin"] = {"type": "user"}
+    elif change == "selection":
+        current["quote"]["text"] = "Misleidende tekst"
+    elif change == "missing":
+        source.pop("text")
+    elif change == "unknown":
+        source.pop("from")
+    else:
+        source["text"] = {"command": "/kluis fixture", "vault": "vlt_" + "a" * 24,
+            "invitation": "inv_" + "a" * 20, "pairing": "Link EVA-AAAAAAAAAAAA",
+            "pocket": "pocket ja ABC"}[change]
+    message, = TelegramBotApiAdapter._parse_updates([update], bot_id="123456")
+    assert message.text == "Ja, die tweede." and message.reply_context is None
+
+
+@pytest.mark.parametrize("secret", [
+    "Antwoord binnen drie minuten met: STEM JA ABCD123456",
+    "Wijs af met: POCKET   NEE CODE", "Wachtwoord: voorbeeld", "Bearer voorbeeld",
+    "123456789:AA" + "b" * 31, "ghp_" + "b" * 25, "sk-proj-" + "a" * 25])
+def test_even_a_partial_reply_cannot_replay_a_secret(secret):
+    update = _reply_update()
+    update["message"]["reply_to_message"]["text"] += " " + secret
+    message, = TelegramBotApiAdapter._parse_updates([update], bot_id="123456")
+    assert message.reply_context is None
+
+
+def _codex_update():
+    source = _reply_update()
+    msg = source["message"]
+    msg.pop("quote")
+    msg.pop("reply_to_message")
+    msg["text"] = "/codex alle Controleer de laatste wijziging."
+    return source
+
+
+@pytest.mark.parametrize("entities", [None, [], [{"type": "bot_command", "offset": 0, "length": 6}]])
+def test_direct_codex_command_keeps_own_plain_text(entities):
+    update = _codex_update()
+    if entities is not None:
+        update["message"]["entities"] = entities
+    message, = TelegramBotApiAdapter._parse_updates([update])
+    assert message.text == "/codex alle Controleer de laatste wijziging."
+    assert message.reply_context is None and message.print_photo is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"forward_origin": {"type": "user"}}, {"forward_from": {"id": 101}},
+    {"forward_date": 1787558400}, {"forward_sender_name": "Example"}, {"is_automatic_forward": True},
+    {"via_bot": {"id": 55}}, {"sender_business_bot": {"id": 56}}, {"sender_chat": {"id": 101}},
+    {"from": {"id": 101, "is_bot": True}}, {"from": {"id": 102, "is_bot": False}},
+    {"chat": {"type": "group", "id": -101}}, {"external_reply": {"origin": {}}},
+    {"reply_to_message": _reply_update()["message"]["reply_to_message"]},
+    {"reply_to_message": {"message_id": 88}}, {"quote": {"text": "Werk verder"}},
+    {"reply_to_story": {"id": 88}}, {"voice": {}}, {"video": {}}, {"document": {}},
+    {"photo": [{"file_id": "test"}]}, {"caption": "Lees tekst"}, {"media_group_id": "7"},
+    {"entities": [{"type": "bot_command", "offset": 0, "length": 6},
+                  {"type": "blockquote", "offset": 0, "length": 39}]},
+    {"entities": [{"type": "expandable_blockquote", "offset": 0, "length": 39}]},
+    {"entities": [{"type": "code", "offset": 0, "length": 39}]},
+    {"entities": [{"type": "pre", "offset": 0, "length": 39}]},
+    {"entities": [{"type": "bot_command", "offset": 1, "length": 6}]},
+    {"entities": ["malformed"]},
+])
+def test_indirect_codex_command_loses_the_instruction_before_metadata_is_dropped(extra):
+    update = _codex_update()
+    update["message"].update(extra)
+    message, = TelegramBotApiAdapter._parse_updates([update], bot_id="123456")
+    assert message.text == "/codex"
+    assert message.reply_context is None and message.print_photo is None
+
+
+@pytest.mark.parametrize("extra", [{"forward_origin": {"type": "user"}}, {"via_bot": {"id": 55}},
+    {"reply_to_message": {"message_id": 88}}, {"entities": [{"type": "blockquote", "offset": 0, "length": 9}]}])
+def test_natural_codex_requests_require_a_direct_message(extra):
+    update = _codex_update()
+    update["message"].update(text="Ga in Codex verder met Studio.", entities=[])
+    message, = TelegramBotApiAdapter._parse_updates([update])
+    assert message.text == "Ga in Codex verder met Studio."
+    update["message"].update(extra)
+    message, = TelegramBotApiAdapter._parse_updates([update])
+    assert message.text == "/codex"
+
+
+def test_codex_caption_cannot_become_a_command_and_ordinary_messages_are_unchanged():
+    update = _codex_update()
+    raw = update["message"]
+    raw["photo"] = [{"file_id": "test"}]
+    raw["caption"] = raw.pop("text")
+    photo, = TelegramBotApiAdapter._parse_updates([update])
+    assert photo.text is None and photo.print_photo is None
+    ordinary = _reply_update()
+    ordinary["message"]["text"] = "Denk je aan /codex alle Ga verder?"
+    message, = TelegramBotApiAdapter._parse_updates([ordinary], bot_id="123456")
+    assert message.text == ordinary["message"]["text"] and message.reply_context is not None
+    forwarded = _codex_update()
+    forwarded["message"].update(text="Ga verder", forward_origin={"type": "user"})
+    message, = TelegramBotApiAdapter._parse_updates([forwarded])
+    assert message.text == "Ga verder"

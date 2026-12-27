@@ -24,6 +24,7 @@ from eva.adapters.postgres.mcp_connector_registry import PostgresMcpConnectorReg
 from eva.adapters.postgres.operational_timeline import (
     PostgresOperationalTimeline, TimelineNotFound, external_timeline_scope,
 )
+from eva.application.guest_conversation import guest_turn
 from eva.application.conversation import (
     ConversationConflict, ConversationObservationBinding, ConversationTurn,
 )
@@ -201,7 +202,7 @@ class McpAutonomyProviderFactory:
         def authorize_local(turn):
             # This grants no external operation or owner identity. The saved-byte
             # reader additionally binds every read to this exact turn and audience.
-            if (turn.audience.kind != "household"
+            if (guest_turn(turn) or turn.audience.kind != "household"
                     or turn.audience.principal_id != turn.principal_id
                     or external_timeline_scope(turn.tenant_id, turn.installation_id,
                                                "local result scope is required") != authority.scope):

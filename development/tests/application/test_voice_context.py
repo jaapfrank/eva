@@ -34,7 +34,7 @@ def test_runtime_shortcut_does_not_bypass_voice_suppression(text):
         def execution(self, turn): return nullcontext()
         def admit(self, turn): pass
         def committed_reply(self, turn): return None
-        def recent(self, turn, **kwargs): return ()
+        def recent(self, turn, **kwargs): pytest.fail("voice already supplied the history")
         def request_conversation_stop(self, **kwargs): pytest.fail("voice skipped its suppression callback")
         def ensure_running(self, turn): pass
         def commit_reply(self, turn, reply): return reply

@@ -60,32 +60,6 @@ Write-Host "  Eva - 1-Klik Update & Herstart (GitHub -> WSL2 -> Services)" -Fore
 Write-Host "================================================================" -ForegroundColor Cyan
 Write-Host ""
 
-function Resolve-WslDistro {
-    param([string]$WslExe, [string]$Preferred)
-    if ($Preferred) { return $Preferred }
-    try {
-        $raw = & $WslExe --list --quiet 2>$null
-        if ($LASTEXITCODE -eq 0 -and $raw) {
-            $distros = @($raw | ForEach-Object { ($_ -replace "`0", "").Trim() } | Where-Object { $_ -ne "" -and $_ -notmatch "^docker-desktop" })
-            $ub = $distros | Where-Object { $_ -match "^Ubuntu" } | Select-Object -First 1
-            if ($ub) { return $ub }
-            if ($distros.Count -gt 0) { return $distros[0] }
-        }
-    } catch {}
-    return ""
-}
-
-function Ensure-WslKeepalive {
-    param([string]$WslExe, [string]$Distro)
-    Remove-Item -Force (Join-Path $env:TEMP "eva-wsl-keepalive.vbs") -ErrorAction SilentlyContinue
-    $running = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match "sleep\s+infinity" }
-    if (-not $running) {
-        $wslArgs = if ($Distro) { @("-d", $Distro, "-u", "root", "--", "sleep", "infinity") } else { @("-u", "root", "--", "sleep", "infinity") }
-        Start-Process -WindowStyle Hidden -FilePath $WslExe -ArgumentList $wslArgs | Out-Null
-    }
-}
-
 # 1. Validate and pin the Windows checkout before handing anything to WSL.
 Write-Host "[1/3] Git-bron controleren..." -ForegroundColor Cyan
 $gitCmd = Get-Command git -ErrorAction SilentlyContinue
@@ -131,10 +105,13 @@ $wslExe = Join-Path $env:SystemRoot "System32\wsl.exe"
 if (-not (Test-Path $wslExe)) {
     throw "wsl.exe niet gevonden."
 }
-$distro = Resolve-WslDistro -WslExe $wslExe -Preferred $DistroName
-$wslPrefix = if ($distro) { @("-d", $distro, "-u", "root", "--") } else { @("-u", "root", "--") }
-
-Ensure-WslKeepalive -WslExe $wslExe -Distro $distro
+. (Join-Path $PSScriptRoot 'eva-wsl-runtime.ps1')
+$selectionPath = Join-Path $env:LOCALAPPDATA 'Eva\wsl-distro.txt'
+$installedDistros = @(Get-EvaWslDistributions -WslExe $wslExe)
+$distro = Resolve-EvaWslDistro -Installed $installedDistros -Preferred $DistroName -SelectionPath $selectionPath
+$wslPrefix = @("-d", $distro, "-u", "root", "--")
+Remove-Item -Force (Join-Path $env:TEMP "eva-wsl-keepalive.vbs") -ErrorAction SilentlyContinue
+Start-EvaWslKeepalive -WslExe $wslExe -Distro $distro
 
 $wslRepoPath = (& $wslExe @wslPrefix wslpath -a ($RepoRoot -replace "\\", "/")).Trim()
 $wslRepoB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($wslRepoPath))
@@ -177,7 +154,7 @@ for ($i = 0; $i -lt 30; $i++) {
     foreach ($h in $candidates) {
         try {
             $ping = Invoke-RestMethod -Uri "http://${h}:8765/internal/v1/appliance/ping" -TimeoutSec 2
-            if ($ping.eva_appliance -eq $true) {
+            if ($ping.eva_appliance -eq $true -and $ping.phase -ne "bootstrapping") {
                 $workingHost = $h
                 break
             }
@@ -192,6 +169,8 @@ if (-not $workingHost) {
     & $wslExe @wslPrefix journalctl -u eva2-appliance-wizard.service -n 50 --no-pager
     exit 1
 }
+
+Save-EvaWslDistro -Distro $distro -SelectionPath $selectionPath
 
 $openUrl = "http://${workingHost}:8765/"
 Write-Host ""

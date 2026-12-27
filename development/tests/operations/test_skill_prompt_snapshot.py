@@ -60,7 +60,7 @@ def test_skill_catalog_and_matches_use_one_fresh_index_per_allowed_turn(
     )
     assert context("Kun je koffiebonen malen?") == (
         expected_catalog,
-        "On-demand geladen eigen Skill 'Keukenrecept nummer 0' (`recept_00`, v1 — pas dit eerder bewezen recept direct toe):\n"
+        "On-demand geladen eigen Skill 'Keukenrecept nummer 0' (`recept_00`, v1 — controleer of de stappen passen en toegestaan zijn):\n"
         "Weeg de koffiebonen af.",
     )
     assert index_reads == [store.skills_index_file]

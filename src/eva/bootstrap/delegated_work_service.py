@@ -62,6 +62,7 @@ from eva.adapters.postgres.operational_timeline import (
 )
 from eva.adapters.credentials.runtime_files import read_runtime_secret_file
 from eva.operations.delegated_work_worker import ChildRunner, DelegatedWorkWorker
+from eva.bootstrap.worker_liveness import MAX_WORKER_LANES
 
 # These revisions preserve existing work contracts. The newest revision adds
 # proactive_feedback for Calm 5-Tier Escalation (#102); previous revisions remain compatible.
@@ -122,8 +123,8 @@ class DelegatedWorkServiceSettings:
             raise ValueError("delegated worker DSN file must be absolute")
         if not self.worker_id or len(self.worker_id) > 120:
             raise ValueError("delegated worker ID is invalid")
-        if type(self.concurrency) is not int or not 1 <= self.concurrency <= 2:
-            raise ValueError("delegated worker concurrency must be 1 or 2")
+        if type(self.concurrency) is not int or not 1 <= self.concurrency <= MAX_WORKER_LANES:
+            raise ValueError(f"delegated worker concurrency must be 1..{MAX_WORKER_LANES}")
         if not 0.05 <= self.poll_interval_seconds <= 5:
             raise ValueError("delegated worker poll interval must be 0.05..5 seconds")
 
@@ -328,8 +329,9 @@ class DelegatedWorkService:
     ) -> None:
         if not 0.05 <= poll_interval_seconds <= 5:
             raise ValueError("delegated worker poll interval must be 0.05..5 seconds")
-        if len(additional_workers) > 1 or any(item is worker for item in additional_workers):
-            raise ValueError("delegated service needs at most two distinct workers")
+        workers = (worker, *additional_workers)
+        if len(workers) > MAX_WORKER_LANES or len(set(map(id, workers))) != len(workers):
+            raise ValueError(f"delegated service needs 1..{MAX_WORKER_LANES} distinct workers")
         if health_port is not None and (type(health_port) is not int or not 1 <= health_port <= 65535):
             raise ValueError("delegated worker health port must be 1..65535")
         if health_refresh_seconds <= 0:
@@ -339,7 +341,7 @@ class DelegatedWorkService:
         self._health_refresh_seconds = health_refresh_seconds
         self._health_cache_cleanup = health_cache_cleanup
         self._worker = worker
-        self._workers = (worker, *additional_workers)
+        self._workers = workers
         self._poll_interval_seconds = poll_interval_seconds
 
     async def serve(self, *, once: bool = False) -> Literal["stopped", "completed"]:
@@ -358,32 +360,56 @@ class DelegatedWorkService:
             raise RuntimeError(
                 "delegated worker requires process signal handling"
             ) from error
+        # Only one lane looks for work while the queue is empty. A successful
+        # claim passes the polling turn on immediately, before the model runs.
+        polling = asyncio.Lock()
+        multi = len(self._workers) > 1 and not once
+        idle_streak = 0
+
         async def lane(worker):
-            idle_streak = 0
+            nonlocal idle_streak
+            owns_poll = False
+
+            def claimed():
+                nonlocal owns_poll, idle_streak
+                idle_streak = 0
+                owns_poll = False
+                polling.release()
+
             try:
                 while not stop.is_set():
-                    disposition = await worker.run_once(cancellation_event=stop)
+                    if not multi:
+                        disposition = await worker.run_once(cancellation_event=stop)
+                    else:
+                        await polling.acquire()
+                        owns_poll = True
+                        if stop.is_set():
+                            return
+                        disposition = await worker.run_once(cancellation_event=stop, on_claim=claimed)
                     if once:
                         return
-                    if disposition == "idle":
+                    if disposition == "idle" and (owns_poll or not multi):
                         idle_streak += 1
                         wait_seconds = self._poll_interval_seconds
                         if wait_seconds >= 0.2 and idle_streak > 4:
-                            wait_seconds = min(
-                                2.5,
-                                wait_seconds * (1.5 ** min(idle_streak - 4, 6)),
-                            )
+                            ceiling = max(wait_seconds, 0.75) if multi else 2.5
+                            wait_seconds = min(ceiling, wait_seconds * (1.5 ** min(idle_streak - 4, 6)))
                         try:
                             await asyncio.wait_for(stop.wait(), timeout=wait_seconds)
                         except TimeoutError:
                             pass
-                    else:
+                    elif not multi:
                         idle_streak = 0
+                    if owns_poll:
+                        owns_poll = False
+                        polling.release()
             except BaseException:
-                # Ask sibling calls to stop through their existing durable
-                # cancellation path; do not abandon a running provider thread.
+                # Join every outstanding provider call on process shutdown.
                 stop.set()
                 raise
+            finally:
+                if owns_poll:
+                    polling.release()
 
         tasks = [asyncio.create_task(lane(worker))
                  for worker in (self._workers[:1] if once else self._workers)]
@@ -413,7 +439,10 @@ class DelegatedWorkService:
                     await asyncio.shield(group)
                 else:
                     from eva.bootstrap.worker_liveness import worker_liveness
-                    async with worker_liveness(port=self._health_port, stop=stop, lanes=tuple(tasks)):
+                    host = os.environ.get("EVA_DELEGATED_WORK_HEALTH_HOST", "0.0.0.0")
+                    if host not in {"127.0.0.1", "0.0.0.0"}:
+                        raise ValueError("invalid delegated worker health host")
+                    async with worker_liveness(port=self._health_port, stop=stop, lanes=tuple(tasks), host=host):
                         await asyncio.shield(group)
             except BaseException:
                 stop.set()
@@ -540,12 +569,10 @@ async def serve_openai_delegated_work(
 ) -> Literal["stopped", "completed"]:
     """Run bounded worker lanes; each task opens its own provider session."""
 
-    digital_settings = None
-    if settings.digital_enabled:
-        from eva.bootstrap.runtime_settings import RuntimeSettings
-        digital_settings = RuntimeSettings.from_environment()
-        if not digital_settings.delegated_digital_enabled:
-            raise ValueError("digital worker and runtime settings differ")
+    from eva.bootstrap.digital_worker_settings import digital_worker_settings
+    digital_settings = await digital_worker_settings() if settings.digital_enabled else None
+    if digital_settings is not None and not digital_settings.delegated_digital_enabled:
+        raise ValueError("digital worker and runtime settings differ")
     if settings.research_enabled:
         from eva.bootstrap.delegated_research import serve_research_enabled_work
         research, profile = _research_composition(settings)

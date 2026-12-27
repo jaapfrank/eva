@@ -1,6 +1,6 @@
 /**
  * Pure Eva2 Telegram photo perception provider (zero legacy Bottie/Eva1 dependencies, zero SQLite).
- * Uses Eva2's own OAuth credential file (`EVA_MODEL_OAUTH_FILE`) or `OPENAI_API_KEY` to describe
+ * Uses Eva2's own OAuth credential file (`EVA_MODEL_OAUTH_FILE`) or an explicitly supplied `apiKey` to describe
  * incoming Telegram images before passing grounded text observations to Eva2 Core.
  */
 import crypto from 'node:crypto';
@@ -157,7 +157,7 @@ export async function chatComplete({
   cacheKey = 'eva2-telegram-media',
   timeoutMs = 45_000,
   authFile = process.env.EVA_MODEL_OAUTH_FILE || '/var/lib/eva2-runtime-data/auth.json',
-  apiKey = process.env.OPENAI_API_KEY || '',
+  apiKey,
   fetchImpl = fetch,
 }) {
   const signal = AbortSignal.timeout(Math.max(1000, Number(timeoutMs) || 45_000));

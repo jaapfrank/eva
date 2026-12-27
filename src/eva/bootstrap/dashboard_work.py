@@ -5,6 +5,27 @@ from uuid import uuid4
 from eva.application.conversation import ConversationTurn
 
 
+def require_dashboard_grant(runtime, service, tenant, installation, owner, binding):
+    if (service is None or service is not runtime._delegated_work_owner_service
+            or tenant != runtime._runtime_tenant_id or installation != runtime._runtime_installation_id
+            or owner != runtime._dashboard_owner_principal_id or binding != runtime._dashboard_principal_binding_id
+            or owner is None or binding is None
+            or owner != service.owner_principal_id or binding != service.principal_binding_id):
+        raise RuntimeError("owner work unavailable")
+
+
+def runtime_dashboard_work(runtime, **request):
+    """Keep the caller's grant and the work service bound across the entire read."""
+    service = runtime._delegated_work_owner_service
+    tenant, installation = runtime._runtime_tenant_id, runtime._runtime_installation_id
+    owner, binding = runtime._dashboard_owner_principal_id, runtime._dashboard_principal_binding_id
+    require_dashboard_grant(runtime, service, tenant, installation, owner, binding)
+    result = dashboard_delegated_work(service, tenant_id=tenant, installation_id=installation,
+                                     owner_principal_id=owner, principal_binding_id=binding, **request)
+    require_dashboard_grant(runtime, service, tenant, installation, owner, binding)
+    return result
+
+
 def dashboard_delegated_work(service, *, tenant_id, installation_id,
                              owner_principal_id, principal_binding_id,
                              operation, work_id=None, operation_id=None, search=None, revision=None):

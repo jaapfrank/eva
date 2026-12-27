@@ -1,0 +1,260 @@
+"""No provider, microphone or network. A clip never carries action authority."""
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+from starlette.responses import StreamingResponse
+
+from eva.operations.display_speech import speak
+
+from eva.operations import display_stream as ds
+from eva.operations.voice_core_session import CoreTurns, InactiveTurn, microphone, submit_voice_turn
+from tests.operations.test_voice_core_session import call as voice_call
+
+
+def fake_output(monkeypatch, turns):
+    output = turns.reader = ds._Output()
+    output.packets.put("bXAz")
+    output.packets.put(None)
+    monkeypatch.setattr(ds._Output, "run", lambda *_: ds._CAPACITY.release())
+    return output
+
+
+def test_stream_requires_exact_core_text_and_new_authority_for_every_replay(voice_call, monkeypatch):
+    service, request, handler = voice_call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = True
+    output = fake_output(monkeypatch, turns)
+    body = dict(request, stream_audio=True)
+    words = submit_voice_turn(service, body)["text"]
+    read = dict(body, speech_for=request["turn_id"], text=words)
+    with pytest.raises(InactiveTurn):
+        speak(service, dict(read, text=words + "!"))
+    response = speak(service, read)
+    assert isinstance(response, StreamingResponse)
+    assert response.media_type == "application/x-ndjson"
+    assert "no-store" in response.headers["cache-control"]
+    assert output.claimed
+
+    async def consume(resp):
+        return [json.loads(chunk) async for chunk in resp.body_iterator]
+
+    assert asyncio.run(consume(response)) == [
+        {"turn_id": "turn_1", "mp3": "bXAz"}, {"turn_id": "turn_1", "done": True}]
+    with pytest.raises(InactiveTurn):
+        speak(service, read)
+    assert turns.last_clip
+    submit_voice_turn(service, dict(body, turn_id="next"))
+    replay = speak(service, dict(read, speech_for="next"))
+    assert asyncio.run(consume(replay))[0] == {"turn_id": "next", "mp3": "bXAz"}
+    assert turns.last_clip is None
+    assert handler.call_count == 2
+
+
+def test_pcm_preserves_samples_and_flushes_the_tail(voice_call, monkeypatch, capsys):
+    import base64
+    from eva.voice_service.display_reader import PcmPackets
+
+    samples = bytes(range(256)) * 30 + b"ab"
+    codec = PcmPackets()
+    codec.send(SimpleNamespace(planes=[samples + b"pad"], samples=len(samples)//2))
+    codec.send(None)
+    blocks = capsys.readouterr().out.splitlines()
+    assert [len(base64.b64decode(b)) for b in blocks] == [3840, 3840, 2]
+    assert b"".join(base64.b64decode(b) for b in blocks) == samples
+    service, request, handler = voice_call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = True
+    out = fake_output(monkeypatch, turns)
+    out.packets.get_nowait()
+    out.packets.get_nowait()
+    for block in blocks:
+        out.packets.put(block)
+    out.packets.put(None)
+    body = dict(request, stream_audio=True)
+    words = submit_voice_turn(service, body)["text"]
+    read = dict(body, speech_for=request["turn_id"], text=words)
+    response = speak(service, read)
+    assert isinstance(response, StreamingResponse)
+
+    async def consume(stream: StreamingResponse):
+        packets = []
+        async for part in stream.body_iterator:
+            assert isinstance(part, str)
+            packets.append(json.loads(part))
+        return packets
+
+    assert asyncio.run(consume(response)) == [
+        *({"turn_id": "turn_1", "pcm24": b} for b in blocks), {"turn_id": "turn_1", "done": True}]
+    with pytest.raises(InactiveTurn):
+        speak(service, read)
+    assert handler.call_count == 1
+
+
+def test_delayed_preview_cannot_cancel_active_player(monkeypatch):
+    turns = CoreTurns()
+    turns.server_audio = True
+    turns.admit("now")
+    out = fake_output(monkeypatch, turns)
+    out.claimed = True
+    for tid in ("now", "later"):
+        ds.prepare(None, None, turns, tid, speculative=True, preview="Andere tekst")
+    assert turns.reader is out and not out.stop.is_set() and not out.key
+
+
+def test_changed_public_result_discards_tentative_audio(monkeypatch):
+    turns = CoreTurns()
+    turns.server_audio = True
+    out = fake_output(monkeypatch, turns)
+    ds.prepare(None, None, turns, "now", speculative=True, preview="Elf uur")
+    turns.admit("now")
+    ds.response(None, None, turns, "now", "Twaalf uur", lambda: None, None)
+    assert out.stop.is_set() and turns.reader is not out
+    assert turns.reader.text == "Twaalf uur"
+
+
+@pytest.mark.parametrize("reason", ["pairing", "guest", "new_turn"])
+def test_access_change_terminates_response(voice_call, monkeypatch, reason):
+    from eva.operations import wall_dashboard
+    service, request, _ = voice_call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = True
+    output = fake_output(monkeypatch, turns)
+    rights = SimpleNamespace(guest=False, paired=True)
+    service._load_state = lambda: {}
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: rights.guest)
+    words = submit_voice_turn(service, request)["text"]
+    read = dict(request, stream_audio=True, speech_for=request["turn_id"], text=words)
+    response = speak(service, read, permitted=lambda: rights.paired)
+    assert isinstance(response, StreamingResponse)
+    if reason == "new_turn":
+        turns.admit("next")
+    elif reason == "guest":
+        rights.guest = True
+    else:
+        rights.paired = False
+
+    async def consume():
+        return [chunk async for chunk in response.body_iterator]
+
+    assert not asyncio.run(consume())
+    assert output.stop.is_set() and not turns.last_clip
+
+
+def test_preview_budget_survives_direct_dialogue_but_is_bounded():
+    turns = CoreTurns()
+    turns.server_audio = True
+    for index in range(5):
+        for _ in range(12):
+            turns.preview(str(index))
+        with pytest.raises(InactiveTurn):
+            turns.preview(str(index))
+    with pytest.raises(InactiveTurn):
+        turns.preview("another")
+
+def test_only_public_pcm_can_cross_calls_after_new_core_check(voice_call, monkeypatch):
+    from eva.operations.appliance_core_reply import spoken_result
+    from eva.operations import wall_dashboard
+
+    service, request, handler = voice_call
+    service._load_state = lambda: {}
+    rights = SimpleNamespace(guest=False, paired=True)
+    monkeypatch.setattr(wall_dashboard, "wall_guest", lambda *_: rights.guest)
+    monkeypatch.setattr(ds, "_FACTS", {})
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = True
+    scope = ("model", "voice", "nl", "display")
+    turns.render_scope = scope
+    fake_output(monkeypatch, turns)
+    words = "Het is elf uur."
+    handler.return_value = spoken_result(words, "core:public-computation")
+
+    async def consume(stream):
+        return [json.loads(chunk) async for chunk in stream.body_iterator]
+
+    def read(tid):
+        reply = submit_voice_turn(service, dict(request, turn_id=tid))
+        assert reply["public_fact"] is True
+        return speak(service, dict(request, speech_for=tid, text=words, stream_audio=True),
+                     permitted=lambda: rights.paired)
+
+    stream = read("a")
+    rights.guest = True
+    assert asyncio.run(consume(stream))[0]["pcm24"] == "bXAz"
+    assert ds._fact_audio(scope, ds._digest(words))
+    assert not ds._fact_audio(scope, ds._digest(words + "!"))
+    assert not ds._fact_audio(("model", "other", "nl", "display"), ds._digest(words))
+    assert not turns.last_clip
+    monkeypatch.setattr(ds, "_reserve", lambda *_a, **_kw: pytest.fail("new render"))
+    assert asyncio.run(consume(read("b")))[0]["turn_id"] == "b"
+    stream = read("c")
+    rights.paired = False
+    assert not asyncio.run(consume(stream))
+    handler.return_value = spoken_result(words, "model")
+    assert "public_fact" not in submit_voice_turn(service, dict(request, turn_id="d", public_fact=True))
+    with pytest.raises(InactiveTurn):
+        speak(service, dict(request, speech_for="d", text=words + "!", stream_audio=True))
+    assert handler.call_count == 4
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_cached_public_audio_needs_no_reader_even_during_handoff(voice_call, monkeypatch, preview):
+    from eva.operations.appliance_core_reply import PublicFact
+    from eva.operations.voice_core_session import prepare_voice_turn
+
+    service, request, handler = voice_call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = turns.server_pcm = True
+    turns.render_scope = ("model", "voice", "nl", "display")
+    monkeypatch.setattr(ds, "_FACTS", {})
+    handler.return_value = PublicFact("Dat is 24.")
+    ds._fact_audio(turns.render_scope, ds._digest(handler.return_value), ("bXAz",))
+    body = dict(request, transcript="Hoeveel is 18 plus 6?", stream_audio=True)
+    with monkeypatch.context() as blocked:
+        blocked.setattr(ds, "_reserve", lambda *_a, **_kw: pytest.fail("unnecessary reader"))
+        if preview:
+            assert prepare_voice_turn(service, dict(body, handoff=True))["text"] is None
+            handler.assert_not_called()
+        result = submit_voice_turn(service, body)
+        assert result["public_fact"]
+        handler.assert_called_once_with(body["transcript"])
+        read = dict(body, speech_for=body["turn_id"], text=result["text"])
+        with pytest.raises(InactiveTurn):
+            speak(service, dict(read, text="Dat is 25."))
+        async def consume(stream):
+            return [json.loads(chunk) async for chunk in stream.body_iterator]
+
+        assert asyncio.run(consume(speak(service, read))) == [
+            {"turn_id": body["turn_id"], "pcm24": "bXAz"}, {"turn_id": body["turn_id"], "done": True}]
+    # A cache miss or corrected final answer still has to get its own reader.
+    handler.return_value = PublicFact("Dat is 25.")
+    monkeypatch.setattr(ds._Output, "run", lambda *_: ds._CAPACITY.release())
+    submit_voice_turn(service, dict(body, turn_id="next"))
+    assert isinstance(speak(service, dict(read, speech_for="next", text="Dat is 25.")), StreamingResponse)
+    assert turns.reader.text == "Dat is 25."
+
+
+def test_pcm_keeps_soft_onset_without_queueing_a_silent_first_packet(monkeypatch, capsys):
+    import base64
+    from array import array
+    from eva.voice_service import display_reader
+
+    def frame(value):
+        return SimpleNamespace(planes=[array("h", [value] * 480).tobytes()], samples=480)
+
+    async def stream():
+        active = asyncio.Event()
+        active.set()
+        parts = iter([0] * 4 + [3, 500] + [0] * 16)
+
+        async def receive():
+            return next(parts)
+
+        audio = SimpleNamespace(AudioResampler=lambda **_: SimpleNamespace(resample=lambda v: [frame(v)]))
+        monkeypatch.setattr(display_reader, "import_module", lambda _: audio)
+        await display_reader.stream_audio(SimpleNamespace(recv=receive), active, active, active, pcm=True)
+
+    asyncio.run(stream())
+    chunks = [base64.b64decode(b) for b in capsys.readouterr().out.splitlines()]
+    assert array("h", chunks[0])[:960] == array("h", [3] * 480 + [500] * 480)

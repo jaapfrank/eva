@@ -39,7 +39,10 @@ def _surface_digest(text):
 
 
 def turn_scope(turn):
-    return canonical_sha256({"tenant": turn.tenant_id, "installation": turn.installation_id,
+    from eva.application.voice_origin import current_origin
+    origin = current_origin(turn)
+    return canonical_sha256({**({"station": asdict(origin)} if origin else {}),
+        "tenant": turn.tenant_id, "installation": turn.installation_id,
         "principal": turn.principal_id, "audience": asdict(turn.audience),
         "project": turn.project_id})
 
@@ -142,6 +145,9 @@ class HomeAssistantCommandCache:
     @staticmethod
     def _ordinary(turn):
         from eva.application.initiative_execution import require_initiative_context
+        from eva.application.voice_origin import current_origin
+        if (origin := current_origin(turn)) and not origin.room:
+            return False
         return (turn.project_id is None and turn.observation_binding is None
                 and turn.media_context is None and turn.media_context_sha256 is None
                 and turn.reply_context is None and turn.reply_context_sha256 is None

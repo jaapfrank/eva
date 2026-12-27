@@ -2,28 +2,35 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, datetime
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import struct
 import threading
 from typing import Any
 
-from eva.adapters.connectors.local_face_identity import (
-    EnrolledFaceProfile,
-    match_face,
-    read_enrolled_profiles,
-)
+from eva.adapters.connectors.local_face_identity import EnrolledFaceProfile
+from eva.operations.camera_identity import confirmed
+from eva.operations.face_profile_binding import FaceDirectory, eligible, single_correction_face
 from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.data_paths import model_provider_dir
 from eva.operations.local_arcface_onnx import (
     LocalArcFaceEngine,
     PINNED_MODEL_HASHES,
+    RecognitionUnavailable,
     get_shared_arcface_engine,
     resolve_pinned_buffalo_models,
 )
+
+
+class VisitorConflict(ValueError):
+    """The proposed visitor would compete with an existing face profile."""
 
 
 class LocalFaceEnrollmentStore:
@@ -45,7 +52,7 @@ class LocalFaceEnrollmentStore:
     def _chmod_db_files(self) -> None:
         for suffix in ("", "-wal", "-shm"):
             p = Path(f"{self.db_path}{suffix}")
-            if p.is_file():
+            if not p.is_symlink() and p.is_file():
                 try:
                     os.chmod(p, 0o600)
                 except OSError:
@@ -60,7 +67,7 @@ class LocalFaceEnrollmentStore:
                 os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
-        with sqlite3.connect(self.db_path, timeout=5.0) as conn:
+        with closing(sqlite3.connect(self.db_path, timeout=5.0)) as conn, conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS faces ("
@@ -84,18 +91,12 @@ class LocalFaceEnrollmentStore:
     def resolve_or_create_person(self, person_or_member_id: str, *, default_role: str = "bekende") -> dict[str, Any]:
         if (default_role or "").strip().lower() == "gast":
             raise PermissionError("Tijdelijke gasten worden niet biometrisch opgeslagen")
-        clean = re.sub(r"\s+", " ", (person_or_member_id or "").strip())[:64]
-        if not clean:
+        clean = " ".join((person_or_member_id or "").split())
+        if not clean or len(clean) > 64:
             raise ValueError("Geef een naam of persoons-ID op voor gezichtsherkenning")
-        st = self.household_settings.status()
-        norm = clean.casefold()
-        for m in st.get("members") or []:
-            if not isinstance(m, dict) or m.get("status") != "active":
-                continue
-            if norm in {str(m.get("member_id") or "").casefold(), str(m.get("display_name") or "").casefold()}:
-                if m.get("role") == "gast":
-                    raise PermissionError("Tijdelijke gasten worden niet biometrisch opgeslagen")
-                return m
+        directory = FaceDirectory(self.household_settings.status())
+        if directory.lookup(clean) is not None:
+            return directory.require(clean)
         role_norm = default_role if default_role in {"gezin", "familie_extern", "bekende"} else "bekende"
         updated = self.household_settings.update_member_or_invite(
             action="upsert_member",
@@ -104,10 +105,50 @@ class LocalFaceEnrollmentStore:
             display_name=clean,
             notes="Gezicht lokaal geregistreerd",
         )
-        for m in updated.get("members") or []:
-            if isinstance(m, dict) and str(m.get("display_name") or "").casefold() == norm:
-                return m
-        raise RuntimeError("Persoon kon niet in PersonDirectory worden opgeslagen")
+        return FaceDirectory(updated).require(clean)
+
+    def enroll_correction(self, image_bytes: bytes, *, person_or_member_id: str,
+                          revalidate: Callable[[], None] | None = None) -> dict[str, Any]:
+        """Only for an owner-confirmed reply to this exact photo, never a recognition hint."""
+        member = FaceDirectory(self.household_settings.status()).require(person_or_member_id)
+        if not isinstance(image_bytes, bytes) or not image_bytes:
+            raise ValueError("De oorspronkelijke foto ontbreekt.")
+        engine = get_shared_arcface_engine(self.model_root)
+        if engine is None:
+            raise RuntimeError("De lokale gezichtsmodellen zijn niet beschikbaar.")
+        face, quality = single_correction_face(engine.extract_faces(image_bytes, det_thresh=0.50, max_faces=8))
+        if revalidate is not None:
+            revalidate()
+        return self._store_sample(member, face["embedding"], quality, correction=face, revalidate=revalidate)
+
+    def enroll_new_visitor(self, image_bytes: bytes, *, display_name: str,
+                          revalidate: Callable[[], None] | None = None,
+                          validate_new_member: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+        """Only after explicit owner confirmation for a single verified Telegram photo."""
+        if not image_bytes or FaceDirectory(self.household_settings.status()).lookup(display_name):
+            raise ValueError("Kies een nieuw, eenduidig bezoekersprofiel.")
+        engine = get_shared_arcface_engine(self.model_root)
+        if engine is None:
+            raise RuntimeError("De lokale gezichtsmodellen zijn niet beschikbaar.")
+        face, quality = single_correction_face(engine.extract_faces(image_bytes, det_thresh=0.50, max_faces=8))
+        if revalidate is not None:
+            revalidate()
+        # Test recognition before creating a person. An ambiguous existing
+        # match can be reported as unknown, so evaluate the proposed margin too.
+        status = self.household_settings.status()
+        pending = {"member_id": "pending-visitor-" + secrets.token_hex(16), "role": "bekende",
+                   "display_name": display_name, "status": "active"}
+        directory = FaceDirectory(status)
+        profiles = self._profiles(directory)
+        preview = FaceDirectory({"members": [*status["members"], pending]})
+        candidate = EnrolledFaceProfile(pending["member_id"], tuple(face["embedding"]), quality)
+        check = confirmed([preview.observation(face, (*profiles, candidate))])
+        if (confirmed([directory.observation(face, profiles)]) or not check
+                or check.get("member_id") != pending["member_id"]):
+            raise VisitorConflict("Dit gezicht is niet uniek.")
+        return self._store_sample(pending, face["embedding"], quality, correction=face,
+                                  allow_reassignment=False, revalidate=revalidate, new_visitor=True,
+                                  validate_new_member=validate_new_member)
 
     def enroll_embedding(
         self,
@@ -118,27 +159,89 @@ class LocalFaceEnrollmentStore:
         default_role: str = "bekende",
     ) -> dict[str, Any]:
         member = self.resolve_or_create_person(person_or_member_id, default_role=default_role)
+        return self._store_sample(member, embedding, quality)
+
+    def _store_sample(
+        self, member: dict[str, Any], embedding: list[float] | tuple[float, ...], quality: float,
+        *, correction: dict[str, Any] | None = None, allow_reassignment: bool = True,
+        revalidate: Callable[[], None] | None = None, new_visitor: bool = False,
+        validate_new_member: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         profile = EnrolledFaceProfile(str(member["display_name"]), tuple(embedding), float(quality))
         blob = struct.pack("<512f", *profile.vector)
+        member_id = str(member["member_id"])
         now_iso = datetime.now(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self._write_lock:
             self._ensure_schema()
-            with sqlite3.connect(self.db_path, timeout=5.0) as conn:
-                conn.execute(
-                    "INSERT INTO faces (person, vec, quality, backend, active, member_id, created_at) "
-                    "VALUES (?, ?, ?, 'arcface', 1, ?, ?)",
-                    (str(member["display_name"]), blob, round(float(quality), 4), str(member["member_id"]), now_iso),
-                )
+            with closing(sqlite3.connect(self.db_path, timeout=5.0)) as conn, conn:
+                # Serialize across stores and workers before testing for the exact float32 copy.
+                conn.execute("BEGIN IMMEDIATE")
+                status = self.household_settings.status()
+                if new_visitor:
+                    if correction is None or allow_reassignment or FaceDirectory(status).lookup(member["display_name"]):
+                        raise VisitorConflict("De naam is inmiddels in gebruik.")
+                    # Prove the tentative sample under the SQLite write lock before
+                    # creating a person. A rejected sample never creates an empty profile.
+                    status = {"members": [*status["members"], member]}
+                directory = FaceDirectory(status)
+                current = directory.lookup(member_id, id_only=True)
+                if (not current or not eligible(current) or any(
+                        current.get(k) != member.get(k) for k in (
+                            "member_id", "principal_id", "principal_binding_id", "display_name", "role"))):
+                    raise PermissionError("De gekozen persoon is tijdens de controle gewijzigd.")
+                copies = conn.execute(
+                    "SELECT id, member_id, person FROM faces WHERE backend='arcface' "
+                    "AND coalesce(active,1)!=0 AND vec=? ORDER BY id DESC", (blob,)
+                ).fetchall()
+                if copies:
+                    if (correction is None or not allow_reassignment) and any(
+                            directory.binding(mid, label) != current for _, mid, label in copies):
+                        raise ValueError("Dit gezicht is al anders geregistreerd. Bevestig eerst de juiste persoon.")
+                    sample_id, previous_id, previous_name = copies[0]
+                    if previous_id != member_id or previous_name != current["display_name"]:
+                        conn.execute("UPDATE faces SET person=?, member_id=?, quality=?, created_at=? WHERE id=?",
+                                     (current["display_name"], member_id, quality, now_iso, sample_id))
+                    conn.executemany("DELETE FROM faces WHERE id=?", [(i,) for i, _, _ in copies[1:]])
+                else:
+                    sample_id = conn.execute(
+                        "INSERT INTO faces (person, vec, quality, backend, active, member_id, created_at) "
+                        "VALUES (?, ?, ?, 'arcface', 1, ?, ?)",
+                        (current["display_name"], blob, round(quality, 4), member_id, now_iso),
+                    ).lastrowid
+                # Preserve the existing per-person bound. A namesake's rows never count toward it.
                 rows = conn.execute(
                     "SELECT id FROM faces WHERE backend='arcface' AND coalesce(active,1)!=0 "
-                    "AND (member_id=? OR lower(person)=lower(?)) ORDER BY id DESC",
-                    (str(member["member_id"]), str(member["display_name"])),
+                    "AND member_id=? ORDER BY (id=?) DESC,id DESC", (member_id, sample_id)
                 ).fetchall()
-                if len(rows) > 12:
-                    conn.executemany("DELETE FROM faces WHERE id=?", [(int(r[0]),) for r in rows[12:]])
+                conn.executemany("DELETE FROM faces WHERE id=?", rows[12:])
                 total_active = min(12, len(rows))
-                conn.commit()
+                if correction is not None:
+                    # Check the stored float32 profile against all other identities before commit.
+                    # Ambiguous recognition rolls back reassignment and duplicate removal together.
+                    proof = confirmed([directory.observation(correction, directory.profiles(conn))])
+                    if not proof or proof.get("member_id") != member_id:
+                        raise ValueError("Ik kan dit gezicht nog niet eenduidig onderscheiden.")
+                    # A blocked write or verification may outlive the owner's authority.
+                    if revalidate is not None:
+                        revalidate()
+                    if new_visitor:
+                        updated = self.household_settings.update_member_or_invite(
+                            action="upsert_member", role="bekende", display_name=member["display_name"],
+                            notes="Gezicht lokaal geregistreerd", require_new=True,
+                            validate_new_member=validate_new_member)
+                        added = FaceDirectory(updated).require(member["display_name"])
+                        if (added.get("role") != "bekende" or added.get("display_name") != member["display_name"]
+                                or added.get("telegram_user_id") is not None):
+                            raise PermissionError("De gekozen naam is al gekoppeld.")
+                        conn.execute("UPDATE faces SET member_id=? WHERE id=? AND member_id=?",
+                                     (added["member_id"], sample_id, member_id))
+                        member, member_id = added, added["member_id"]
             self._chmod_db_files()
+        if correction is not None:
+            observed = confirmed(self._match_frame([correction])[0])
+            if (not observed or observed.get("member_id") != member_id
+                    or observed.get("person_label") != member["display_name"]):
+                raise RuntimeError("De gecorrigeerde herkenning kon niet worden bevestigd.")
         q_clamped = max(0.0, min(1.0, float(quality)))
         return {
             "ok": True,
@@ -228,40 +331,50 @@ class LocalFaceEnrollmentStore:
 
     def delete_person_faces(self, person_or_member_id: str) -> int:
         clean = (person_or_member_id or "").strip()
-        if not clean or not self.db_path.is_file():
+        if not clean or not self.db_path.is_file() or self.db_path.is_symlink():
             return 0
         with self._write_lock:
-            with sqlite3.connect(self.db_path, timeout=5.0) as conn:
+            directory = FaceDirectory(self.household_settings.status())
+            try:
+                member = directory.lookup(clean)
+            except ValueError:
+                return 0  # A duplicate name is not an instruction to erase both people.
+            member_id = member["member_id"] if member else clean
+            legacy = member["display_name"] if member else clean
+            self._ensure_schema()
+            with closing(sqlite3.connect(self.db_path, timeout=5.0)) as conn, conn:
                 cur = conn.execute(
-                    "DELETE FROM faces WHERE lower(coalesce(member_id,''))=lower(?) OR lower(person)=lower(?)",
-                    (clean, clean),
+                    "DELETE FROM faces WHERE member_id=? OR "
+                    "(coalesce(member_id,'')='' AND lower(person)=lower(?))",
+                    (member_id, legacy if len(directory.names.get(legacy.casefold(), [])) < 2 else ""),
                 )
-                conn.commit()
                 removed = int(cur.rowcount or 0)
             self._chmod_db_files()
             return removed
 
+    def _profiles(self, directory: FaceDirectory) -> tuple[EnrolledFaceProfile, ...]:
+        if not self.db_path.is_file() or self.db_path.is_symlink():
+            return ()
+        try:
+            uri = self.db_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
+                return directory.profiles(conn)
+        except (sqlite3.Error, OSError, TypeError, ValueError):
+            return ()
+
     def status_summary(self) -> dict[str, Any]:
-        counts: dict[str, int] = {}
-        if self.db_path.is_file():
-            try:
-                profiles, _ = read_enrolled_profiles(self.db_path)
-                for p in profiles:
-                    key = p.person_label.casefold()
-                    counts[key] = counts.get(key, 0) + 1
-            except Exception:
-                counts = {}
         st = self.household_settings.status()
+        counts = Counter(p.person_label for p in self._profiles(FaceDirectory(st)))
         people_out = [
             {
                 "member_id": str(m.get("member_id") or ""),
                 "display_name": str(m.get("display_name") or ""),
                 "role": str(m.get("role") or ""),
-                "enrolled": counts.get(str(m.get("display_name") or "").casefold(), 0) > 0,
-                "sample_count": counts.get(str(m.get("display_name") or "").casefold(), 0),
+                "enrolled": counts.get(str(m.get("member_id") or ""), 0) > 0,
+                "sample_count": counts.get(str(m.get("member_id") or ""), 0),
             }
             for m in (st.get("members") or [])
-            if isinstance(m, dict) and m.get("status") == "active" and m.get("role") != "gast"
+            if isinstance(m, dict) and eligible(m)
         ]
         deps_ok = True
         try:
@@ -281,43 +394,28 @@ class LocalFaceEnrollmentStore:
         }
 
     def match_detections(self, detections: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        profiles: tuple[EnrolledFaceProfile, ...] = ()
-        if self.db_path.is_file():
-            try:
-                profiles, _ = read_enrolled_profiles(self.db_path)
-            except Exception:
-                profiles = ()
-        members = [
-            m for m in (self.household_settings.status().get("members") or [])
-            if isinstance(m, dict) and m.get("status") == "active"
-        ]
-        results: list[dict[str, Any]] = []
-        for det in detections[:8]:
-            m = match_face(det["embedding"], profiles, area=int(det.get("oppervlak") or 0)) if profiles else {"status": "unknown"}
-            item: dict[str, Any] = {
-                "bbox": list(det["bbox"]),
-                "det_score": float(det.get("det_score") or 0.8),
-                "sharpness": float(det.get("sharpness") or 0.75),
-                "frontal_pose": float(det.get("frontal_pose") or 0.75),
-                "status": m["status"],
-            }
-            if m["status"] == "known_candidate":
-                lbl = str(m["person_label"])
-                item.update(person_label=lbl, similarity_ppm=int(m["similarity_ppm"]), margin_ppm=int(m["margin_ppm"]))
-                matched_m = next(
-                    (r for r in members if lbl.casefold() in {str(r.get("display_name") or "").casefold(), str(r.get("member_id") or "").casefold()}),
-                    None,
-                )
-                item["role"] = str(matched_m.get("role") or "bekende") if matched_m else "bekende"
-                item["member_id"] = str(matched_m.get("member_id") or "") if matched_m else ""
-            results.append(item)
-        return results
+        # Older vector-only callers have no pose or sharpness. Never fabricate
+        # these measurements, and require complete measurements for camera input.
+        return self._match_frame(detections, allow_exact_vector=True)[0]
+
+    def _match_frame(self, detections: list[dict[str, Any]], *,
+                     allow_exact_vector: bool = False) -> tuple[list[dict[str, Any]], bool]:
+        directory = FaceDirectory(self.household_settings.status())
+        profiles = self._profiles(directory)
+        faces = [directory.observation(det, profiles, allow_exact_vector=allow_exact_vector)
+                 for det in detections[:8]]
+        return faces, bool(profiles)
 
     def analyze_image_bytes(self, image_bytes: bytes) -> dict[str, Any]:
         engine = get_shared_arcface_engine(self.model_root)
         if engine is None:
             return {"models_ready": False, "faces": []}
-        return {"models_ready": True, "faces": self.match_detections(engine.extract_faces(image_bytes))}
+        try:
+            detections = engine.extract_faces(image_bytes)
+        except RecognitionUnavailable:
+            return {"models_ready": False, "faces": []}
+        faces, _ = self._match_frame(detections)
+        return {"models_ready": True, "faces": faces}
 
     def analyze_image_bytes_with_embeddings(self, image_bytes: bytes) -> dict[str, Any]:
         """Like `analyze_image_bytes`, plus a private `_embedding` per face for the unknown-face ledger.
@@ -327,14 +425,11 @@ class LocalFaceEnrollmentStore:
         engine = get_shared_arcface_engine(self.model_root)
         if engine is None:
             return {"models_ready": False, "faces": []}
-        detections = engine.extract_faces(image_bytes)
-        faces = self.match_detections(detections)
-        profiles_ready = False
-        if self.db_path.is_file():
-            try:
-                profiles_ready = bool(read_enrolled_profiles(self.db_path)[0])
-            except Exception:
-                profiles_ready = False
+        try:
+            detections = engine.extract_faces(image_bytes)
+        except RecognitionUnavailable:
+            return {"models_ready": False, "faces": []}
+        faces, profiles_ready = self._match_frame(detections)
         for face, det in zip(faces, detections[:8]):
             face["_embedding"] = [float(v) for v in det["embedding"]]
         return {"models_ready": True, "profiles_ready": profiles_ready, "faces": faces}

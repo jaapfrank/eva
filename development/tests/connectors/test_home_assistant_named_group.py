@@ -142,3 +142,33 @@ def test_settling_group_observations_do_not_repeat_write(monkeypatch):
     current = "off"
     assert asyncio.run(tool.observe(command(), dispatch)).disposition == "verified"
     assert sent == ["light.atelier"]
+
+
+@pytest.mark.parametrize("target,rows,expected", [
+    ("alle lampen", [row("kitchen"), row("studio")], "alle lampen"),
+    ("alle verlichting", [], "geen groep"),
+    ("Atelier", [row("atelier", state="unavailable")], "status"),
+    ("Atelier", [row("a", "Atelier"), row("b", "Atelier")], "meer dan één"),
+    ("Atelier", [row(f"atelier_{i}") for i in range(33)], "32 lampen"),
+    ("Balkon", [row("atelier")], "niet vinden"),
+])
+def test_light_clarification_names_the_obstacle_without_broadening_scope(monkeypatch, target, rows, expected):
+    import hashlib
+    from eva.adapters.connectors.home_assistant import HomeAssistantConversationEffectPlanner
+    from eva.application.conversation import (
+        ConversationActionCall, ConversationClarificationRequired, ConversationTurn,
+    )
+
+    tool = adapter(monkeypatch, rows)
+    monkeypatch.setattr(tool, "_request_json", lambda *_: pytest.fail("No network calls"))
+    planner = HomeAssistantConversationEffectPlanner(
+        tool, allowlist=frozenset(),
+        principal_sha256_allowlist=frozenset({hashlib.sha256(b"owner").hexdigest()}),
+    )
+    turn = ConversationTurn.private("tenant", "installation", "owner", "conversation",
+        "message:off", "Zet de verlichting uit", "2026-08-30T19:15:00Z")
+    call = ConversationActionCall("call:off", "set_home_assistant_light", {"target": target, "state": "off"})
+    with pytest.raises(ConversationClarificationRequired) as exc:
+        asyncio.run(planner.prepare(turn, call))
+    assert expected in exc.value.prompt
+    assert "light." not in exc.value.prompt

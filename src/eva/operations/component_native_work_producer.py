@@ -453,6 +453,7 @@ class PhysicalAccounting:
             if not measured or not remaining_tokens:
                 tool_room = 0
             projected_grant = SimpleNamespace(maximum_model_runs=model_ceiling,
+                maximum_completed_model_responses=min(grant.maximum_completed_model_responses, model_ceiling),
                 maximum_input_tokens=min(grant.maximum_input_tokens, case_input + remaining_tokens),
                 maximum_output_tokens=min(grant.maximum_output_tokens, case_output + remaining_tokens),
                 maximum_tool_calls=min(grant.maximum_tool_calls, case_tools + tool_room))

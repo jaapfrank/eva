@@ -29,6 +29,8 @@ const firstMemoryPage = memoryPage([
 ], cursor);
 
 const fixtures = {
+  '/internal/v1/dashboard/privacy': { state: 'private' },
+  '/internal/v1/dashboard/work/privacy': { state: 'private' },
   '/internal/v1/dashboard/work': {
     contract: 'EvaDelegatedWorkOwnerResult/v1', operation: 'list', jobs: [], truncated: false,
   },
@@ -230,13 +232,16 @@ async function main() {
     if (process.env.EVA_DASHBOARD_CORRECTION_ONLY === '1') {
       let outcome = 'stop_recorded_correction_unconfirmed';
       const writes = [];
-      let reads = 0;
+      let reads = 0, privacy = true;
       const job = { work_id: 'work:correction-fixture', state: 'stopped', generation: 1,
         stop_requested: true, result_available: false, task_preview: 'Correction fixture',
         task: 'Correction fixture', result: null, scope: 'private_digital_worker' };
       await page.route(/\/internal\/v1\/dashboard\/work(?:\/|$)/, async route => {
         const operation = new URL(route.request().url()).pathname.split('/').pop();
         let payload;
+        if (operation === 'privacy') return route.fulfill({ json: { state: privacy ? 'private' : 'blocked' } });
+        if (operation === 'context') return route.fulfill({ json: { contract: 'EvaOwnerWorkContext/v1',
+          work_id: job.work_id, origin: { state: 'unavailable' } } });
         if (operation === 'work' || operation === 'get') reads++;
         if (operation === 'work') payload = { operation: 'list', jobs: [job], truncated: false };
         else if (operation === 'get') payload = { operation, work: job };
@@ -247,8 +252,9 @@ async function main() {
         await route.fulfill({ status: 200, contentType: 'application/json',
           body: JSON.stringify({ contract: 'EvaDelegatedWorkOwnerResult/v1', ...payload }) });
       });
-      await page.goto(origin, { waitUntil: 'domcontentloaded', timeout: 10_000 });
+      await page.goto(origin + '/#/?section=work', { waitUntil: 'domcontentloaded', timeout: 10_000 });
       const work = page.getByRole('region', { name: 'Mijn hulpopdrachten', exact: true });
+      await work.getByRole('button', { name: 'Recente afgesloten opdrachten tonen' }).click();
       await work.getByRole('button', { name: 'Opdracht openen', exact: true }).click();
       for (const [status, expected] of [
         ['stop_recorded_correction_unconfirmed', 'Het stopverzoek is opgeslagen, maar de bijsturing is niet bevestigd.'],
@@ -265,6 +271,15 @@ async function main() {
           assert.equal(reads, before, 'no automatic reads obscure uncertain outcome');
           assert.match(await work.innerText(), /Automatisch verversen is gepauzeerd/);
           assert.equal(await work.getByRole('textbox', { name: 'Wat moet Eva anders doen?' }).count(), 0);
+          if (status === 'correction_saved_resume_unconfirmed') {
+            privacy = false;
+            await work.getByRole('alert').waitFor();
+            assert.equal(reads, before);
+            assert.doesNotMatch(await work.innerText(), /Correction fixture|bijsturing en het stopverzoek/i);
+            privacy = true;
+            await work.getByRole('button', { name: 'Toegang opnieuw controleren' }).click();
+            await work.getByRole('button', { name: 'Recente afgesloten opdrachten tonen' }).click();
+          }
           await work.getByRole('button', { name: 'Opdracht openen', exact: true }).click();
         }
         await work.getByRole('textbox', { name: 'Wat moet Eva anders doen?' }).waitFor();

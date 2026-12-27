@@ -79,7 +79,7 @@ def admit_repair_assessment(authority, service, *, incident_id, role, target_id,
                 or hashlib.sha256(target.read_bytes()).hexdigest() != digest):
             raise ValueError('installed assessment source changed')
     # Validate existing model/worker admission before persisting another stage.
-    authority.digital_grant(service.digital_profile)
+    authority.digital_grant(service.digital_profile, repair=True)
     task = repair_assessment_task(role, target_id=target_id, sources=sources,
         observation=binding['observation'], candidate_sha256=candidate_sha256,
         comparison_sha256=comparison_sha256)

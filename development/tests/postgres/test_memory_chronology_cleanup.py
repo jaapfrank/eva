@@ -107,7 +107,15 @@ def test_chronology_isolation_covers_all_four_historical_defect_classes(people_m
     # 4. backwards_timestamp -> retained
     doc4 = _scoped_doc(tenant, installation, "clock-backwards", secret=secret_marker + "_4")
     job4 = outbox.enqueue(doc4)
-    job4 = outbox.begin(job4, now=NOW - timedelta(seconds=2))
+    # The current writer enforces monotonic time. Recreate the historical wire event.
+    attempted = timeline.transition(
+        thread_id=job4.state.thread_id, expected_revision=job4.state.revision,
+        checkpoint_id=job4.state.thread_id + ":attempt:1", operation_id=job4.state.operation_id,
+        occurred_at=NOW - timedelta(seconds=2), data={"document_id": doc4.document_id, "attempt": 1},
+        event_type="MEMORY_RETAIN_ATTEMPTED", phase="memory_retaining",
+        status="waiting_for_proof", retry_count=1,
+    )
+    job4 = replace(job4, state=attempted)
     outbox.succeed(
         job4,
         MemoryRetentionReceipt("bank-4", doc4.document_id, hashlib.sha256(doc4.content.encode()).hexdigest()),

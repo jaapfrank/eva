@@ -269,6 +269,22 @@ def test_gateway_private_workspace_refuses_other_person_before_storage_or_io() -
     settings.authorize_turn(ConversationTurn.private("tenant", "installation", "owner", "chat", "owner-message", "Read file", "2026-09-08T12:00:00Z"))
 
 
+@pytest.mark.parametrize(("principal", "channel"), [
+    ("owner", "household:guest:wall"), ("guest-room-visitor", "chat"),
+])
+def test_guest_boundary_precedes_gateway_allowlist(principal: str, channel: str) -> None:
+    from eva.application.conversation import ConversationConflict, ConversationTurn
+    settings = McpGatewayProviderSettings(
+        base_url="https://gateway.example.invalid", bearer_token="test-token",
+        allow_plain_http=False, specs=parse_mcp_gateway_catalog(_provider_catalog()),
+        principal_sha256_allowlist=(hashlib.sha256(principal.encode()).hexdigest(),),
+    )
+    turn = ConversationTurn.private("tenant", "installation", principal, channel, "message",
+                                    "Read file", "2026-09-08T12:00:00Z")
+    with pytest.raises(ConversationConflict, match="audience"):
+        settings.authorize_turn(turn)
+
+
 def test_gateway_workspace_rejects_owner_request_in_consented_group() -> None:
     from eva.application.conversation import ConversationConflict, ConversationTurn
     from eva.application.memory_audience import MemoryAudience, TelegramGroupConsentReference

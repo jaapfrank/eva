@@ -7,6 +7,7 @@ import stat
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 import pytest
+from eva.application.conversation import ConversationModelUsage
 
 from eva.adapters.api.dashboard_household_observation import (
     install_dashboard_household_observation,
@@ -47,9 +48,10 @@ def test_household_ledger_enforces_jaap_lola_scope_and_honest_null_costs(tmp_pat
     assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
     assert stat.S_IMODE(state_file.parent.stat().st_mode) == 0o700
 
-    ledger.record_turn(principal_id="owner-jaap", channel="telegram", used_model=True, known_cost_eur=None, now=t0)
+    usage = ConversationModelUsage.measured(tool_calls=0, input_tokens=3, output_tokens=1)
+    ledger.record_turn(principal_id="owner-jaap", channel="telegram", model_usage=usage, now=t0)
     ledger.record_turn(principal_id="family-lola", channel="holostage", used_model=False, now=t0)
-    ledger.record_turn(principal_id="household-device:living-room-satellite", channel="native_speaker", used_model=True, known_cost_eur=None, now=t0)
+    ledger.record_turn(principal_id="household-device:living-room-satellite", channel="native_speaker", model_usage=usage, now=t0)
     ledger.record_turn(principal_id="untrusted-stranger-payload", channel="telegram", used_model=False, now=t0)
     ledger.record_zero_token_idle_tick(count=18, now=t0)
     ledger.record_reflex_hit(latency_ms=1.42, now=t0)
@@ -96,7 +98,8 @@ def test_seven_day_stability_gate_blocks_premature_acceptance_and_resets_on_new_
             principal_id="owner-jaap",
             channel="holostage",
             used_model=True,
-            known_cost_eur=0.01,
+            known_cost_eur=0.01, elapsed_ms=280,
+            model_usage=ConversationModelUsage.measured(tool_calls=0, input_tokens=30, output_tokens=4),
             now=t0 + timedelta(days=day, hours=1),
         )
 
@@ -108,7 +111,7 @@ def test_seven_day_stability_gate_blocks_premature_acceptance_and_resets_on_new_
     ledger.record_turn(
         principal_id="family-lola",
         channel="holostage",
-        used_model=False,
+        used_model=False, elapsed_ms=1,
         now=t0 + timedelta(days=6, hours=2),
     )
     ledger.record_runtime_fault(critical=True, repaired=False, now=t0 + timedelta(days=6, hours=3))
@@ -138,6 +141,43 @@ def test_seven_day_stability_gate_blocks_premature_acceptance_and_resets_on_new_
     assert reset_snap["release_window"]["seven_day_gate_met"] is False
     assert reset_snap["release_window"]["f2_2_owner_accepted"] is False
     assert reset_snap["release_window"]["prior_release_windows_count"] == 1
+
+
+def test_same_day_release_change_keeps_old_usage_out_of_new_window(tmp_path: Path) -> None:
+    path = tmp_path / "obs" / "ledger.json"
+    start = datetime(2026, 11, 14, 8, tzinfo=UTC)
+    first = HouseholdObservationLedger(state_file=path, release_id="v1", now=start)
+    first.record_turn(principal_id="owner-jaap", channel="telegram", known_cost_eur=0.25, now=start)
+    first.record_reflex_hit(latency_ms=8, now=start)
+    switch = start + timedelta(hours=1)
+    second = HouseholdObservationLedger(state_file=path, release_id="v2", now=switch)
+    snapshot = second.snapshot(now=switch)
+    assert snapshot["release_window"]["distinct_active_days"] == 0
+    assert snapshot["symbiotic_metrics"]["measured_model_calls"] == 0
+    assert snapshot["symbiotic_metrics"]["reflex_p95_ms"] is None
+    with second._locked_state(write=False, now=switch) as state:
+        previous, = state["prior_release_windows"]
+        assert previous["distinct_active_days"] == 1
+        assert previous["last_day_bucket"]["known_cost_eur"] == 0.25
+
+    for day in range(1, 7):
+        second.record_turn(principal_id="family-lola", channel="telegram", now=switch + timedelta(days=day))
+    window = second.snapshot(now=switch + timedelta(days=7))["release_window"]
+    assert window["distinct_active_days"] == 6
+    assert not window["seven_day_gate_met"]
+
+
+def test_stale_observer_cannot_reopen_previous_release(tmp_path: Path) -> None:
+    path = tmp_path / "obs" / "ledger.json"
+    first = HouseholdObservationLedger(state_file=path, release_id="v1")
+    second = HouseholdObservationLedger(state_file=path, release_id="v2")
+    second.record_turn(principal_id="owner-jaap", channel="telegram")
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="release changed"):
+        first.snapshot()
+    with pytest.raises(RuntimeError, match="release changed"):
+        first.record_zero_token_idle_tick()
+    assert path.read_bytes() == before
 
 
 def test_household_observation_api_requires_owner_auth_csrf_guards_and_7_day_gate(
@@ -261,14 +301,14 @@ def test_household_observation_api_requires_owner_auth_csrf_guards_and_7_day_gat
 
     # Satisfy 7-day contiguous window and verify 200 owner acceptance via API
     now_utc = datetime.now(UTC)
-    start_7d_ago = now_utc - timedelta(hours=170)
+    start_7d_ago = now_utc.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=7)
     with ledger._locked_state(write=True, now=now_utc) as st:
         st["release_started_at"] = start_7d_ago.strftime("%Y-%m-%dT%H:%M:%SZ")
     for d in range(7):
         ledger.record_turn(
             principal_id="owner-jaap" if d % 2 == 0 else "family-lola",
             channel="holostage",
-            used_model=False,
+            used_model=False, elapsed_ms=1,
             now=start_7d_ago + timedelta(days=d, hours=1),
         )
     accepted_res = client.post(
@@ -278,3 +318,71 @@ def test_household_observation_api_requires_owner_auth_csrf_guards_and_7_day_gat
     )
     assert accepted_res.status_code == 200
     assert accepted_res.json()["release_window"]["f2_2_owner_accepted"] is True
+
+
+def test_reserve_dashboard_cannot_create_or_replace_the_active_window(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from eva.adapters.api.dashboard_household_observation import _resolve_ledger
+
+    path = tmp_path / "ledger.json"
+    monkeypatch.setenv("EVA_HOUSEHOLD_OBSERVATION_FILE", str(path))
+    live = HouseholdObservationLedger(state_file=path, release_id="active")
+    before = path.read_bytes()
+    for ledger in (None, live):
+        with pytest.raises(HTTPException) as refusal:
+            _resolve_ledger(SimpleNamespace(_background_work_enabled=False, _household_observation=ledger))
+        assert refusal.value.status_code == 503
+        assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("reason", ["gap", "future", "no_turn", "duplicate_date", "missing", "stale"])
+def test_elapsed_time_and_distinct_dates_cannot_certify_a_broken_week(tmp_path, reason):
+    start = datetime(2026, 9, 1, 0, tzinfo=UTC)
+    ledger = HouseholdObservationLedger(state_file=tmp_path / "use.json", release_id="v1", now=start)
+    dates = range(0, 13, 2) if reason == "gap" else range(7)
+    for day in dates:
+        when = start + timedelta(days=day)
+        if day == 3 and reason == "no_turn":
+            ledger.record_reflex_hit(latency_ms=1, now=when)
+        else:
+            if day == 3 and reason == "future":
+                when += timedelta(days=10)
+            ledger.record_turn(principal_id="owner", channel="telegram", used_model=False, elapsed_ms=3, now=when)
+    now = start + timedelta(days=13 if reason == "gap" else 9 if reason == "stale" else 7)
+    if reason in ("duplicate_date", "missing"):
+        with ledger._locked_state(write=True, now=now) as state:
+            bucket = state["daily_buckets"]["2026-09-04"]
+            if reason == "duplicate_date":
+                bucket["date"] = "2026-09-03"
+            else:
+                del bucket["channel_turns"]
+    snapshot = ledger.snapshot(now=now)
+    assert not snapshot["release_window"]["seven_day_gate_met"]
+    with pytest.raises(ValueError, match="7 contiguous days"):
+        ledger.record_owner_acceptance(note="Te vroeg", now=now)
+    if reason == "future":
+        assert snapshot["symbiotic_metrics"]["turns_jaap"] == 6
+        assert snapshot["release_window"]["distinct_active_days"] == 6
+
+
+def test_clock_rollback_never_inherits_a_future_week_on_upgrade(tmp_path):
+    start = datetime(2026, 9, 1, tzinfo=UTC)
+    file = tmp_path / "use.json"
+    old = HouseholdObservationLedger(state_file=file, release_id="old", now=start)
+    for i in range(1, 8):
+        old.record_turn(principal_id="owner", channel="telegram", now=start + timedelta(days=i))
+    new = HouseholdObservationLedger(state_file=file, release_id="new", now=start)
+    window = new.snapshot(now=start + timedelta(days=8))["release_window"]
+    assert not window["seven_day_gate_met"] and window["distinct_active_days"] == 0
+
+
+@pytest.mark.parametrize("critical", [None, "0", False])
+def test_malformed_critical_counter_blocks_signoff(tmp_path, critical):
+    start = datetime(2026, 9, 1, tzinfo=UTC)
+    ledger = HouseholdObservationLedger(state_file=tmp_path / "use.json", release_id="v1", now=start)
+    for i in range(7):
+        ledger.record_turn(principal_id="owner", channel="telegram", now=start + timedelta(days=i))
+    now = start + timedelta(days=7)
+    with ledger._locked_state(write=True, now=now) as state:
+        state["unresolved_critical_errors"] = critical
+    assert not ledger.snapshot(now=now)["release_window"]["seven_day_gate_met"]

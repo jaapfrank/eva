@@ -12,7 +12,7 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
-EXPERIMENT = Path(__file__).resolve().parents[3] / "experiments/native-duplex-v1"
+EXPERIMENT = Path(__file__).resolve().parents[3] / "development/archive/history/eva2/experiments/native-duplex-v1"
 sys.path.insert(0, str(EXPERIMENT))
 wire = importlib.import_module("speaker_wire")
 Packet, Kind = wire.Packet, wire.Kind

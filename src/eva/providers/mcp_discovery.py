@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Literal, Protocol
@@ -18,16 +19,19 @@ from eva.application.connector_receipts import (
     CONNECTOR_ARGUMENT_MAX_BYTES as _MAX_ARGUMENT_BYTES,
     parse_connector_arguments as _arguments,
 )
+from eva.application.background_execution import background_execution_namespace
 from eva.application.cancellation import check_cancellation, run_cancellable
 from eva.application.conversation import (
     ConversationActionCall,
+    ConversationActionReceipt,
     ConversationConflict,
     ConversationToolDescriptor,
     ConversationToolPreparation,
     ConversationTurn,
 )
 from eva.application.orchestration import ToolDispatchResult, ToolProofObservation, ToolRequest
-from eva.contracts.canonical_json import canonical_json_bytes
+from eva.contracts.base import JsonValue
+from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.application.schema_validation import validate_schema_value
 from eva.adapters.connectors.browser_autostart import ManagedBrowserAutostart, managed_browser_session_id
 
@@ -98,6 +102,54 @@ class McpConnectorRegistry(Protocol):
 
 
 
+class McpArgumentFieldsRejected(ConversationConflict):
+    """Only raised for a closed, owner-authorized schema before connector preparation."""
+
+    def __init__(self, tool_id: str, missing: set[str], retained: dict[str, JsonValue]) -> None:
+        super().__init__("arguments fields are invalid")
+        self.tool_id = tool_id
+        self._retained = set(retained)
+        self._retained_sha256 = canonical_sha256(retained)
+        self._expected = self._retained | missing
+        # Never echo supplied values, unknown keys, descriptions or provider errors.
+        safe = sorted(key for key in self._expected if re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,39}", key))
+        self.fields = tuple(f"arguments_json.{key}" for key in safe if key in missing)[:12] or ("arguments_json",)
+        names = ", ".join(safe)
+        hint = ("Exact keys: " + (names or "none") if len(names) <= 96 and len(safe) == len(self._expected)
+                else "Follow the registered schema.")
+        self.prompt = ("Keep tool_id and existing valid values. In arguments_json only remove unknown keys "
+                       "and add missing required keys. " + hint)
+
+    def accepts(self, call: ConversationActionCall, history: list[ConversationActionReceipt]) -> bool:
+        if call.name != _USE_ACTION or call.arguments.get("tool_id") != self.tool_id:
+            return False
+        # Reordering JSON must not cause a second dispatch of a prior effect.
+        try:
+            _, corrected = _arguments(call)
+            if set(corrected) != self._expected or self._retained_sha256 != canonical_sha256(
+                    {key: corrected[key] for key in self._retained}):
+                return False
+            return not any(
+                item.call.name == _USE_ACTION and item.call.arguments.get("tool_id") == self.tool_id
+                and _arguments(item.call)[1] == corrected for item in history
+            )
+        except ConversationConflict:
+            return False
+
+
+def _check_delegated_fields(binding: McpExecutionBinding, arguments: dict[str, JsonValue]) -> None:
+    schema = binding.spec.descriptor.input_schema
+    required, properties = schema.get("required"), schema.get("properties")
+    if (schema.get("type") != "object" or schema.get("additionalProperties") is not False
+            or not isinstance(required, list) or not isinstance(properties, dict)
+            or not all(isinstance(key, str) and key in properties for key in required)):
+        return  # Configuration errors remain hard conflicts in the ordinary validator.
+    missing = {key for key in required if isinstance(key, str) and key not in arguments}
+    if missing or not arguments.keys() <= properties.keys():
+        raise McpArgumentFieldsRejected(binding.tool_id, missing,
+                                        {k: v for k, v in arguments.items() if k in properties})
+
+
 class McpDiscoveryToolPlanner:
     action_names = (_USE_ACTION,)
 
@@ -110,6 +162,8 @@ class McpDiscoveryToolPlanner:
         binding = self._registry.resolve_for_turn(turn, tool_id)
         if binding.tool_id != tool_id:
             raise ConversationConflict("connector registry returned another tool")
+        if background_execution_namespace(turn) is not None:
+            _check_delegated_fields(binding, arguments)
         if (self._adapter._browser_autostart is not None
                 and self._adapter._browser_autostart.matches(binding.connector_id)):
             # Reject invalid inputs before a task can start its configured browser.
@@ -267,5 +321,5 @@ class McpDiscoveryToolAdapter:
 
 
 __all__ = [
-    "McpConnectorNotFound", "McpConnectorRegistry", "McpDiscoveryToolAdapter", "McpDiscoveryToolPlanner", "McpExecutionBinding",
+    "McpArgumentFieldsRejected", "McpConnectorNotFound", "McpConnectorRegistry", "McpDiscoveryToolAdapter", "McpDiscoveryToolPlanner", "McpExecutionBinding",
 ]

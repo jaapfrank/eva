@@ -2069,3 +2069,101 @@ def test_wire_reuses_instruction_prefix_after_tool_without_dropping_the_receipt(
     assert inputs[0]["name"] == CALL.name
     assert json.loads(inputs[1]["output"]) == RECEIPT.output
     assert "Herhaal geen voltooide actie." in after["instructions"]
+
+
+@pytest.mark.parametrize("principal,conversation", [
+    ("guest-room-visitor", "other"),
+    ("other", "household:guest:temporary"),
+])
+def test_guest_request_has_only_public_context_and_no_tools(tmp_path, monkeypatch, principal, conversation):
+    from dataclasses import replace
+    from eva.application.conversation import RecentConversationMessage
+
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    (tmp_path / "eva-character-live.json").write_text(json.dumps({
+        "persona_summary": "PrivateMarker", "example_responses": [{"eva": "PrivateMarker"}],
+    }))
+    scripted = ScriptedPydanticConversation((ScriptedPhase.text("Hoi!"),))
+    turn = ConversationTurn.private("tenant", "installation", principal, conversation, "msg", "Dag Eva", NOW)
+    result = _adapter(tmp_path, scripted).generate(
+        turn, replace(_identity(), description="PrivateMarker"), _memory(),
+        (RecentConversationMessage("user", "PrivateMarker", NOW),),
+        self_context=("PrivateMarker",), available_actions=(TOOL.name,),
+    )
+    assert result.text == "Hoi!"
+    request, = scripted.captures
+    assert request.instructions and "gast-/visitegrens" in request.instructions
+    assert "Dag Eva" in str(request.messages)
+    assert "PrivateMarker" not in repr(request)
+    assert not request.offered_tool_names
+
+
+def test_first_reasoning_only_preserves_wire_catalog_and_usage_without_journal(tmp_path, monkeypatch):
+    model, delivered, requests, _ = _phase_transport_adapter(
+        tmp_path, monkeypatch, [("tool", ())], reasoning_first=True)
+    with stream_conversation_text(delivered.append):
+        result = _generate(model, available_actions=(TOOL.name,))
+    assert len(requests) == 2
+    assert requests[0]["tools"] and requests[0]["tools"] == requests[1]["tools"]
+    assert requests[0]["prompt_cache_key"] == requests[1]["prompt_cache_key"]
+    assert requests[0]["input"] == requests[1]["input"]
+    assert result.action_call == CALL
+    assert not result.text and not delivered
+    assert result.usage.model_attempts == 2 and result.usage.tool_calls == 1
+    assert result.usage.input_tokens == 34 and result.usage.output_tokens == 14
+
+
+@pytest.mark.parametrize("second_empty", [False, True])
+def test_first_reasoning_only_can_recover_one_authorized_tool(tmp_path, second_empty):
+    from pydantic_ai.models.function import DeltaThinkingPart, DeltaToolCall
+
+    catalogs = []
+
+    async def script(messages, info):
+        catalogs.append(tuple(tool.name for tool in info.function_tools))
+        if len(catalogs) == 1 or second_empty:
+            yield {0: DeltaThinkingPart(content="No action or answer yet.")}
+        else:
+            yield {0: DeltaToolCall(CALL.name, json.dumps(CALL.arguments), tool_call_id=CALL.call_id)}
+
+    class FlatFunctionModel(FunctionModel):
+        supports_deferred_loading = False
+
+    model = _adapter_type()(auth_file=tmp_path / "unused-providerless-lease.json",
+        model_backend=FlatFunctionModel(stream_function=script), conversation_tools=(TOOL,))
+    if second_empty:
+        with pytest.raises(ConversationModelError):
+            _generate(model, available_actions=(TOOL.name,))
+    else:
+        result = _generate(model, available_actions=(TOOL.name,))
+        assert result.action_call == CALL and not result.text
+        assert result.usage.measurement == "partial" and result.usage.model_attempts == 2
+    assert len(catalogs) == 2 and TOOL.name in catalogs[0] and catalogs[0] == catalogs[1]
+
+
+def test_reasoning_only_does_not_bypass_durable_admission(tmp_path, monkeypatch):
+    from eva.application.conversation import ConversationExecutionLimitReached, observe_model_requests
+
+    model, _, requests, _ = _phase_transport_adapter(
+        tmp_path, monkeypatch, [("tool", ())], reasoning_first=True)
+    finished = []
+
+    class Journal:
+        def begin_model_request(self, turn: ConversationTurn) -> str:
+            if finished:
+                raise ConversationExecutionLimitReached("limit")
+            return "first"
+
+        def complete_model_request(
+            self, turn: ConversationTurn, request_id: str, usage: ConversationModelUsage,
+            *, outcome: str = "succeeded", local_stream_closed: bool | None = None,
+        ) -> None:
+            finished.append((request_id, outcome, usage.input_tokens))
+
+        def model_usage(self, turn: ConversationTurn) -> ConversationModelUsage:
+            return ConversationModelUsage.unmeasured()
+
+    with observe_model_requests(_turn(), Journal()), pytest.raises(ConversationExecutionLimitReached):
+        _generate(model, available_actions=(TOOL.name,))
+    assert len(requests) == 1
+    assert finished == [("first", "failed", 17)]

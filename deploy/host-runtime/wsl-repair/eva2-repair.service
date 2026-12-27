@@ -1,0 +1,17 @@
+[Unit]
+Description=Eva independent review and reversible local deployment
+After=docker.service eva2-local-core.service eva2-local-worker.service
+ConditionPathExists=/var/lib/eva-repair/service-user
+
+[Service]
+Type=oneshot
+ExecStart=/opt/eva-repair-host/bin/python -IBm eva.operations.wsl_repair_host
+Environment=PATH=/usr/bin:/bin
+NoNewPrivileges=yes
+ProtectSystem=full
+ReadWritePaths=/etc/eva2 /etc/systemd/system/eva2-local-core.service.d /etc/systemd/system/eva2-local-worker.service.d
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+TimeoutStartSec=15min
+Nice=10

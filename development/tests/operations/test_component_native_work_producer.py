@@ -812,7 +812,7 @@ def test_registered_physical_budget_context_replaces_grant_display_without_dispa
     # These are synthetic accounting reservations, never provider requests.
     s.policy["total_provider_attempts"] = 6
     guard = accounting(s, tmp_path)
-    grant = SimpleNamespace(maximum_model_runs=32, maximum_input_tokens=1000,
+    grant = SimpleNamespace(maximum_model_runs=32, maximum_completed_model_responses=32, maximum_input_tokens=1000,
         maximum_output_tokens=1000, maximum_tool_calls=31)
     grant_before = dict(vars(grant))
     journal = SimpleNamespace(measurement="measured", model_attempts=5,
@@ -835,6 +835,7 @@ def test_registered_physical_budget_context_replaces_grant_display_without_dispa
         context, physical = parse(guard.budget_context(_remaining_budget_context, grant, journal,
             calls=0, dispatches=0, remaining_wall_seconds=42, response_input_tokens=100, response_output_tokens=100))
         assert context["limits"]["model_runs"] == 6 and context["remaining"]["model_runs"] == 1
+        assert context["completion"]["action_turns_before_reply"] == 0
         assert context["used"]["model_runs"] == 5 and context["used"]["input_tokens"] == 10
         assert physical["case_provider_attempts"] == physical["shared_provider_attempts"] == 5
         assert context["remaining"]["wall_seconds"] == 42

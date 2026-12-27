@@ -38,11 +38,20 @@ def install_dashboard_model_providers(app, *, access, runtime):
         import asyncio
         def invoke():
             authorize(request)
+            assert control is not None
             if operation=='configure':control.settings.configure(**payload)
             elif operation=='check':
                 if payload['allow_provider_request'] is not True: raise ValueError('explicit provider request required')
                 control.check(payload['id'],admission_check=lambda:authorize(request))
-            elif operation=='select':control.settings.select(payload['id'])
+            elif operation=='select':
+                if payload['id'] is not None:
+                    control.require_budget(payload['id'])
+                else:
+                    from eva.adapters.api.dashboard_cortex import _save_subscription_state
+                    path = control.settings.directory / "subscription-llm-state.json"
+                    if path.exists():
+                        _save_subscription_state("openai_codex", False, path=path)
+                control.settings.select(payload['id'])
             else:control.settings.disable(payload['id'])
         try:
             await asyncio.to_thread(invoke)

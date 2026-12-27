@@ -520,6 +520,69 @@ pub fn fft_power_spectrum_512(windowed: &[f64; 512]) -> [f64; 257] {
     out
 }
 
+// One 512-sample s16le frame per selected window. Keep pitch selection and
+// interpolation in Python so a library upgrade cannot change those rules.
+const PITCH_FRAME_BYTES: usize = 512 * 2;
+const PITCH_LAGS: usize = 222 - 44 + 1;
+
+fn pitch_correlations(frame: &[u8], out: &mut [f64]) {
+    let mut samples = [0i64; 512];
+    for (sample, bytes) in samples.iter_mut().zip(frame.chunks_exact(2)) {
+        *sample = i16::from_le_bytes([bytes[0], bytes[1]]) as i64;
+    }
+    // Products of i16 samples and their 256-term sums are exact in both
+    // i64 and the reference Python floats. Multiply norms only after casting.
+    let reference = &samples[..256];
+    let norm: i64 = reference.iter().map(|x| x * x).sum();
+    if norm <= 1 {
+        out.fill(0.0);
+        return;
+    }
+    let mut shifted_norm: i64 = samples[44..300].iter().map(|x| x * x).sum();
+    for (lag, value) in (44..=222).zip(out) {
+        let shifted = &samples[lag..lag + 256];
+        let dot: i64 = reference.iter().zip(shifted).map(|(x, y)| x * y).sum();
+        *value = dot as f64 / (norm as f64 * shifted_norm.max(1) as f64).sqrt();
+        let entering = samples[lag + 256];
+        shifted_norm += entering * entering - shifted[0] * shifted[0];
+    }
+}
+
+/// Normalized correlations for lags 44 through 222, in frame-major order.
+///
+/// # Safety
+/// The caller supplies non-overlapping readable input bytes and aligned,
+/// writable output doubles for the indicated lengths.
+#[no_mangle]
+pub unsafe extern "C" fn eva_pitch_correlations_s16le_512(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut f64,
+    out_len: usize,
+) -> i32 {
+    if in_ptr.is_null()
+        || out_ptr.is_null()
+        || in_len == 0
+        || in_len > 1024 * PITCH_FRAME_BYTES
+        || in_len % PITCH_FRAME_BYTES != 0
+        || out_len != in_len / PITCH_FRAME_BYTES * PITCH_LAGS
+    {
+        return -1;
+    }
+    panic::catch_unwind(|| {
+        let input = unsafe { slice::from_raw_parts(in_ptr, in_len) };
+        let output = unsafe { slice::from_raw_parts_mut(out_ptr, out_len) };
+        for (frame, row) in input
+            .chunks_exact(PITCH_FRAME_BYTES)
+            .zip(output.chunks_exact_mut(PITCH_LAGS))
+        {
+            pitch_correlations(frame, row);
+        }
+        0
+    })
+    .unwrap_or(-1)
+}
+
 // =========================================================================
 // 3. Safe C-ABI Exports for Python `ctypes` (`libeva_native_rs.so`)
 // =========================================================================
@@ -985,6 +1048,45 @@ mod tests {
         assert_eq!(eva_policy_classify_ha_domain(d.as_ptr(), d.len()), 1);
         let s = b"light.kitchen";
         assert_eq!(eva_policy_classify_ha_domain(s.as_ptr(), s.len()), 0);
+    }
+
+    #[test]
+    fn pitch_matches_independent_full_window_sums_for_every_lag() {
+        let samples: Vec<i16> = (0..512).map(|i| (i * 7919 + i * i) as i16).collect();
+        let pcm: Vec<u8> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut row = [0.0; PITCH_LAGS];
+        pitch_correlations(&pcm, &mut row);
+        for lag in 44..=222 {
+            let mut norm = 0.0;
+            let mut shifted_norm = 0.0;
+            let mut dot = 0.0;
+            for i in 0..256 {
+                let x = f64::from(samples[i]);
+                let y = f64::from(samples[i + lag]);
+                norm += x * x;
+                shifted_norm += y * y;
+                dot += x * y;
+            }
+            assert_eq!(row[lag - 44], dot / (norm * shifted_norm).sqrt());
+        }
+    }
+
+    #[test]
+    fn pitch_batch_preserves_frame_order_and_checks_lengths() {
+        let mut pcm = [0u8; PITCH_FRAME_BYTES * 2];
+        for pair in pcm[PITCH_FRAME_BYTES..].chunks_exact_mut(2) {
+            pair.copy_from_slice(&i16::MIN.to_le_bytes());
+        }
+        let mut out = [f64::NAN; PITCH_LAGS * 2];
+        let mut run = |n, cap| unsafe {
+            eva_pitch_correlations_s16le_512(pcm.as_ptr(), n, out.as_mut_ptr(), cap)
+        };
+        assert_eq!(run(0, 0), -1);
+        assert_eq!(run(pcm.len() - 1, PITCH_LAGS), -1);
+        assert_eq!(run(pcm.len(), PITCH_LAGS), -1);
+        assert_eq!(run(pcm.len(), 2 * PITCH_LAGS), 0);
+        assert_eq!(&out[..PITCH_LAGS], &[0.0; PITCH_LAGS]);
+        assert_eq!(&out[PITCH_LAGS..], &[1.0; PITCH_LAGS]);
     }
 
     #[test]

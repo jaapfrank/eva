@@ -1,0 +1,10 @@
+[Unit]
+Description=Check pending Eva repair handoffs on WSL
+
+[Timer]
+OnActiveSec=2min
+OnUnitInactiveSec=3min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

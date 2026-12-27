@@ -313,3 +313,84 @@ def test_wake_interval_does_not_pass_for_restarted_or_missing_decoder() -> None:
         wake.measure_interval({"decoder": (), "caller": (5,)}, seconds=1)
     with pytest.raises(ValueError, match="distinct"):
         wake.measure_interval({"decoder": (5,), "caller": (5,)}, seconds=1)
+
+
+def test_child_counts_once_even_without_eva_in_its_command(tmp_path, monkeypatch):
+    group = tmp_path / "eva2-appliance-wizard.service"
+    group.mkdir()
+    (group / "cgroup.procs").write_text("10\n11\n")
+    monkeypatch.setattr(mod, "Path", lambda _: tmp_path)
+    processes = "PID %CPU RSS COMMAND\n10 0.1 204800 python -m eva.wizard\n11 0.0 133120 codex app-server\n12 0.0 900000 codex app-server"
+    with mock.patch.object(mod, "_run", side_effect=[(0, processes, ""), (0, "", ""), (0, "", "")]):
+        data = mod.check_resources_idle_budget(max_total_rss_mb=300)
+    assert data["metrics"]["total_rss_mb"] == 330
+    assert data["metrics"]["process_count"] == 2
+    assert data["ok"] is False
+
+
+def test_recovery_probes_are_visible_but_separate_from_the_running_home(monkeypatch, tmp_path):
+    from tools import compose_test_resources as resources
+
+    home = "a" * 64
+    ci = "b" * 64
+    plain = "c" * 64
+    project = "eva-compose-ci-1234567-1"
+    listing = "\n".join([
+        f"{home} eva2-local-hindsight eva2-local hindsight",
+        f"{ci} {project}-core-1 {project} core",
+        f"{plain} {project}-prepare-run-8686 {project} prepare",
+    ])
+    monkeypatch.setattr(resources, "Path", lambda _: tmp_path)
+    for pid, group in [(1, home), (2, ci), (3, plain), (4, ci)]:
+        path = tmp_path / str(pid)
+        path.mkdir()
+        (path / "cgroup").write_text(
+            f"0::/docker/{group}" if pid == 3 else f"0::/system.slice/docker-{group}.scope\n"
+        )
+    processes = """PID %CPU RSS COMMAND
+1 0.1 102400 hindsight-api
+2 0.1 307200 python /run/eva/provider-fixture.py
+3 0.4 204800 python -m eva.bootstrap.compose_appliance prepare
+4 0.0 102400 codex app-server
+5 0.1 102400 python -m eva.bootstrap.compose_appliance wizard"""
+    stats = "eva2-local-postgres 50MiB / 4GiB\neva2-local-postgres-test 2GiB / 4GiB"
+    monkeypatch.setattr(mod, "_local_service_pids", lambda: {"4"})
+
+    def check(code, rows):
+        with mock.patch.object(mod, "_run", side_effect=[(0, processes, ""), (code, rows, ""), (0, stats, "")]):
+            return mod.check_resources_idle_budget(400)
+
+    outcome = check(0, listing)
+    assert outcome["ok"] and "500.0 MB" in outcome["summary"]
+    metrics = outcome["metrics"]
+    assert metrics["total_rss_mb"] == 350 and metrics["process_count"] == 3
+    assert metrics["compose_test_rss_mb"] == 500 and metrics["compose_test_process_count"] == 2
+    assert metrics["rss_including_test_processes_mb"] == 850
+    for result in (check(1, listing), check(0, ""), check(0, listing.replace(project, "eva-compose-ci-house-1"))):
+        assert not result["ok"] and result["metrics"]["total_rss_mb"] == 850
+
+
+def test_recovery_groups_require_exact_docker_metadata():
+    from tools.compose_test_resources import isolated_groups
+
+    project = "eva-compose-ci-123-4"
+    row = f"{'d' * 64} {project}-wizard-1 {project} wizard"
+    assert len(isolated_groups(row)[0]) == 2
+    assert not any(isolated_groups(row[1:]))
+    assert not any(isolated_groups(row.replace("wizard-1", "wizard-1-copy")))
+    assert not any(isolated_groups(row.replace("wizard", "unknown")))
+    assert not any(isolated_groups(row.replace(project, "eva-compose-ci-234-5", 1)))
+
+
+def test_rehearsal_database_uses_one_usage_value_and_never_its_limit():
+    from tools.compose_test_resources import isolated_groups, postgres_usage
+
+    project = "eva-rehearsal-" + "f" * 32
+    db = f"{project}-postgres-1"
+    groups, databases = isolated_groups(
+        f"{'d' * 64} {db} {project} postgres\n"
+        f"{'e' * 64} {project}-core-1 {project} core"
+    )
+    assert len(groups) == 2 and databases == {db}
+    rows = f"{db} 1.5GiB / 4GiB\neva2-local-postgres 512KiB / 8GiB\nother 123MiB / 4GiB"
+    assert postgres_usage(rows, databases) == (0.5, 1536)

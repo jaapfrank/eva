@@ -14,6 +14,7 @@ import OwnerHealth from './owner-health.jsx';
 import OwnerModelProviders from './owner-model-providers.jsx';
 import OwnerLivingCortex from './owner-living-cortex.jsx';
 import OwnerWhatsApp from './owner-whatsapp.jsx';
+import PrivateView from './private-view.jsx';
 import OwnerMemoryView from './owner-memory-view.jsx';
 import { ownerSections, ownerSection, ownerSectionHref } from './owner-navigation.mjs';
 import ProjectDashboard, { ProjectLayout, projectProvider } from './project-dashboard.jsx';
@@ -292,7 +293,7 @@ function MemorySourceControl({ selection, generation, onClose, onChanged, onSele
   </section>;
 }
 
-function MemorySources({ selectedSource, onMemoryChanged }) {
+function MemorySources({ selectedSource, setSelectedSource, onMemoryChanged }) {
   const [expanded, setExpanded] = React.useState(false);
   // Keep only the visible page in component memory, never in a persistent store
   // or the shared query cache. Changing page/access first clears old content.
@@ -301,8 +302,9 @@ function MemorySources({ selectedSource, onMemoryChanged }) {
     if (selectedSource) {
       setExpanded(true);
       setSelected(selectedSource);
+      setSelectedSource(null);
     }
-  }, [selectedSource]);
+  }, [selectedSource, setSelectedSource]);
   const selectSource = id => setSelected({ id });
   const [generation, revalidateDetail] = React.useReducer(value => value + 1, 0);
   const [notice, setNotice] = React.useState('');
@@ -383,9 +385,11 @@ function Dashboard() {
   const workIdFromHash = () => { const id = new URLSearchParams(window.location.hash.split('?')[1] || '').get('work_id'); return id && id.length <= 240 ? id : null; };
   const [selectedWork, setSelectedWork] = React.useState(workIdFromHash);
   const [selectedSource, setSelectedSource] = React.useState(null);
+  const clearSource = React.useCallback(() => setSelectedSource(null), []);
   const [memoryRevision, memoryChanged] = React.useReducer(n => n + 1, 0);
   React.useEffect(() => {
-    const change = () => { setSelected(ownerSection(window.location.hash)); setSelectedWork(workIdFromHash()); };
+    const change = () => { setSelected(ownerSection(window.location.hash)); setSelectedWork(workIdFromHash());
+      if (ownerSection(window.location.hash) !== 'memory') setSelectedSource(null); };
     window.addEventListener('hashchange', change);
     return () => window.removeEventListener('hashchange', change);
   }, []);
@@ -412,7 +416,10 @@ function Dashboard() {
         <a className="owner-primary" href="/internal/v1/dashboard/conversation">Open gesprek →</a>
         <p>Met ‘Terug naar cockpit’ kom je weer bij dit beheer. Telegram blijft dezelfde Eva.</p>
       </section>}
-      {selected === 'memory' && <><OwnerMemoryView revision={memoryRevision} onSource={id => setSelectedSource({ id, revision: Date.now() })} /><MemorySources selectedSource={selectedSource} onMemoryChanged={memoryChanged} /></>}
+      {selected === 'memory' && <PrivateView onConceal={clearSource} title="Personen en geheugen" blocked="Je persoonlijke geheugen is afgeschermd.">
+        <OwnerMemoryView revision={memoryRevision} onSource={id => setSelectedSource({ id, revision: Date.now() })} />
+        <MemorySources selectedSource={selectedSource} setSelectedSource={setSelectedSource} onMemoryChanged={memoryChanged} />
+      </PrivateView>}
       {selected === 'work' && <OwnerWork key={selectedWork || 'all'} initialWorkId={selectedWork} />}
       {selected === 'initiative' && <OwnerInitiatives onSource={id => {
         setSelectedSource({ id, revision: Date.now() });

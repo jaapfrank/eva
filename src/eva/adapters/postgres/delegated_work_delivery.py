@@ -9,8 +9,9 @@ import logging
 import threading
 
 import sqlalchemy as sa
-from eva.application.work_failure_notice import delivery_outcome, WorkFailureNotice
+from eva.application.work_failure_notice import DELIVERY_STATES, delivery_outcome, WorkFailureNotice
 from eva.adapters.postgres.work_failure_notice import failure_notice_cutoff, deliverable_states
+from eva.adapters.postgres.work_execution_check import acknowledged_id
 
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope, insert_initial_timeline_thread, operational_events,
@@ -168,7 +169,8 @@ class PostgresDelegatedWorkDeliveryStore:
         self._documents = PrivateCompletionSources(work_store, document_source)
         self._destination_authority = destination_authority
         self._clock = clock or (lambda: datetime.now(UTC).replace(microsecond=0))
-        self._metrics_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._summary_after: tuple[datetime, str] | None = None
         self._artifact_absent: set[str] = set()
         self._rejection_counts: dict[str, int] = {}
 
@@ -187,7 +189,7 @@ class PostgresDelegatedWorkDeliveryStore:
 
     def rejection_counts(self) -> dict[str, int]:
         """Bounded operational metrics keyed by '<stage>:<error_code>' with zero private data."""
-        with self._metrics_lock:
+        with self._state_lock:
             return dict(self._rejection_counts)
 
     def _record_rejection(self, stage: str, work_id: str, error: BaseException) -> str:
@@ -196,7 +198,7 @@ class PostgresDelegatedWorkDeliveryStore:
         # the fixed stage, bounded error code and exception type.
         code = self._classify_rejection_error(error)
         metric_key = f"{stage}:{code}"
-        with self._metrics_lock:
+        with self._state_lock:
             if metric_key in self._rejection_counts or len(self._rejection_counts) < 64:
                 self._rejection_counts[metric_key] = self._rejection_counts.get(metric_key, 0) + 1
         _LOGGER.warning(
@@ -242,6 +244,7 @@ class PostgresDelegatedWorkDeliveryStore:
             return False
         data = source[0].payload.get('data', {})
         return (isinstance(data, dict) and 'content_erasure' not in data
+                and data.get('project_id') is None
                 and canonical_sha256(source[0].payload) == source[0].payload_sha256
                 and all(data.get(key) == getattr(destination, 'origin_' + key)
                         for key in ('principal_id', 'conversation_id', 'message_id')))
@@ -254,13 +257,36 @@ class PostgresDelegatedWorkDeliveryStore:
         Existing events and retained results remain authoritative. This adds no
         transcript, delivery, memory copy, model call or execution permission.
         """
+        rows = self.acknowledged_work(owner_principal_id=owner_principal_id,
+            principal_binding_id=principal_binding_id, conversation_id=conversation_id,
+            before=before, now=now)
+        if not rows:
+            return None
+        work, at = rows[0]
+        return {'work_id': work.spec.work_id, 'title': work.title, 'text': work.result.output,
+                'occurred_at': at.astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}
+
+    def acknowledged_work(self, *, owner_principal_id: UUID, principal_binding_id: UUID,
+                          conversation_id: str, before: datetime, now: datetime,
+                          turn=None, receipt: str | None = None):
+        """At most three recent summaries or one exact retained reply target, newest first."""
+        if turn is not None and (turn.conversation_id != conversation_id or turn.project_id is not None
+                or turn.audience.kind != 'private_person' or turn.audience.principal_id != turn.principal_id):
+            return ()
+        if receipt is not None and (turn is None or turn.reply_context is None
+                or receipt != turn.reply_context.source_ref):
+            return ()
         before = min(before, now)
+        if turn is not None:
+            before = min(before, datetime.fromisoformat(turn.occurred_at))
         with self._work.delivery_transaction() as connection:
             self._work.validate_delivery_authority(connection,
                 owner_principal_id=owner_principal_id, principal_binding_id=principal_binding_id)
             a, claim, runs = (operational_events.alias('delivered_ack'),
                               operational_events.alias('delivered_claim'), delegated_work_runs)
-            rows = connection.execute(sa.select(runs.c.work_id, a.c.occurred_at).select_from(
+            reference = a.c.payload['data']['receipt'].astext
+            rows = connection.execute(sa.select(runs.c.work_id, a.c.occurred_at, a.c.thread_id,
+                reference.label('receipt')).select_from(
                 a.join(claim, sa.and_(a.c.tenant_id == claim.c.tenant_id,
                     a.c.installation_id == claim.c.installation_id, a.c.thread_id == claim.c.thread_id))
                  .join(runs, sa.and_(runs.c.tenant_id == a.c.tenant_id,
@@ -270,17 +296,33 @@ class PostgresDelegatedWorkDeliveryStore:
                 a.c.installation_id == self._work.scope.installation_id,
                 a.c.event_type == 'DELEGATED_DELIVERY_ACKNOWLEDGED',
                 claim.c.event_type == 'DELEGATED_DELIVERY_CLAIMED',
-                a.c.occurred_at <= before, a.c.occurred_at >= now - timedelta(hours=24),
+                a.c.occurred_at <= before,
+                reference == receipt if receipt is not None else a.c.occurred_at >= now - timedelta(hours=24),
+                claim.c.payload['data']['artifact_sha256'].astext.is_(None),
                 runs.c.owner_principal_id == owner_principal_id,
                 runs.c.principal_binding_id == principal_binding_id,
-                runs.c.state.in_(('succeeded', 'verified')), runs.c.retention_until > now,
+                runs.c.state.in_(DELIVERY_STATES if turn is not None else ('succeeded', 'verified')),
+                runs.c.retention_until > now,
                 runs.c.stop_requested_at.is_(None),
             ).order_by(a.c.occurred_at.desc(), runs.c.work_id).limit(16)).all()
-        for work_id, delivered_at in rows:
+        if receipt is not None and len(rows) != 1:
+            return ()  # Duplicate receipts are ambiguous even if one row is newer.
+        from collections import Counter
+        counts = Counter(row.receipt for row in rows)
+        # Multiple results can land within one second. A provider ID orders
+        # only messages in the same chat, never tasks from different chats.
+        found = []
+        for work_id, delivered_at, thread, reference_id in sorted(
+                rows, key=lambda row: (row.occurred_at, len(row.receipt or ''), row.receipt or ''), reverse=True):
+            if (not reference_id or counts[reference_id] != 1 or thread != self._delivery_thread(work_id)
+                    or not re.fullmatch(re.escape(conversation_id) + r':[1-9][0-9]{0,15}', reference_id)):
+                continue
             try:
                 work, destination = self._current(work_id, owner_principal_id=owner_principal_id,
                     principal_binding_id=principal_binding_id)
                 if (destination is None or destination.origin_conversation_id != conversation_id
+                        or (turn is not None and not all(getattr(destination, 'origin_' + key) == getattr(turn, key)
+                            for key in ('tenant_id', 'installation_id', 'principal_id')))
                         or not self._context_source_available(destination)):
                     continue
                 result = self.authorize_delivery(work_id, owner_principal_id=owner_principal_id,
@@ -291,25 +333,27 @@ class PostgresDelegatedWorkDeliveryStore:
                         operational_events.c.installation_id == self._work.scope.installation_id,
                         operational_events.c.thread_id == self._delivery_thread(work_id),
                     ).order_by(operational_events.c.sequence)).mappings().all()
-                if (result is None or [e['event_type'] for e in events] != [
+                outcome = delivery_outcome(work)
+                if (result is None or outcome is None or [e['event_type'] for e in events] != [
                         'DELEGATED_DELIVERY_CLAIMED', 'DELEGATED_DELIVERY_ACKNOWLEDGED']
                         or any(canonical_sha256(e['payload']) != bytes(e['payload_sha256']).hex() for e in events)
-                        or events[0]['payload']['data'].get('operation_id') != result.operation_id
-                        or not self._destination_authority.receipt_matches(
-                            events[1]['payload']['data'].get('receipt'), destination)):
+                        or result.destination != destination or result.output != outcome.output
+                        or not acknowledged_id(work, result, events[0]['payload']['data'].get('operation_id'))
+                        or events[1]['occurred_at'] != delivered_at
+                        or events[1]['payload']['data'].get('receipt') != reference_id
+                        or not self._destination_authority.receipt_matches(reference_id, destination)):
                     continue
-                # Revalidate authority and retention after the source/proof reads.
                 if self.authorize_delivery(work_id, owner_principal_id=owner_principal_id,
                         principal_binding_id=principal_binding_id) != result:
                     continue
                 if not self._context_source_available(destination):
                     continue
-                return {'work_id': work_id, 'title': work.title, 'text': result.output,
-                        'occurred_at': delivered_at.astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}
+                found.append((work, delivered_at))
+                if turn is None or len(found) == 3:
+                    break
             except (ValueError, RuntimeError, OSError) as error:
                 self._record_rejection("acknowledged_context", work_id, error)
-                continue
-        return None
+        return tuple(found)
 
     def load(self, work_id: str, *, owner_principal_id: UUID,
              principal_binding_id: UUID) -> PrivateWorkDestination | None:
@@ -488,7 +532,7 @@ class PostgresDelegatedWorkDeliveryStore:
             now=now, lease_seconds=lease_seconds, reauthorize=reauthorize,
         )
 
-    def _select_summary_candidate(self, connection, rejected: set[str], *, now: datetime):
+    def _select_summary_candidate(self, connection, after: tuple[datetime, str] | None, *, now: datetime):
         cutoff = failure_notice_cutoff(connection, self._work, now)
         destinations = _destination_candidates(self._work.scope, now)
         successor = delegated_work_runs.alias("superseding_work")
@@ -508,7 +552,7 @@ class PostgresDelegatedWorkDeliveryStore:
             delegated_work_runs.c.tenant_id == self._work.scope.tenant_id,
             delegated_work_runs.c.installation_id == self._work.scope.installation_id,
             delegated_work_runs.c.work_id.in_(sa.select(destinations.c.work_id)),
-            delegated_work_runs.c.work_id.not_in(rejected),
+            sa.true() if after is None else sa.tuple_(delegated_work_runs.c.created_at, delegated_work_runs.c.work_id) > after,
             ~sa.exists(sa.select(1).where(
                 successor.c.tenant_id == delegated_work_runs.c.tenant_id,
                 successor.c.installation_id == delegated_work_runs.c.installation_id,
@@ -548,7 +592,7 @@ class PostgresDelegatedWorkDeliveryStore:
             state.c.tenant_id == artifact.c.tenant_id, state.c.installation_id == artifact.c.installation_id,
             state.c.thread_id == artifact.c.thread_id,
         ))
-        with self._metrics_lock:
+        with self._state_lock:
             absent_snapshot = frozenset(self._artifact_absent)
         with self._work.delivery_transaction() as connection:
             return connection.execute(sa.select(runs).select_from(join).where(
@@ -578,38 +622,40 @@ class PostgresDelegatedWorkDeliveryStore:
                 raise ValueError('saved document request requires one work identity')
             return self._claim_artifact_next(now=now, lease_seconds=lease_seconds,
                                              requested_work_id=saved_document_work_id)
-        rejected: set[str] = set()
+        # A scan hint only. PostgreSQL still locks and reauthorizes each send.
+        # Resume after a full rejected page, then revisit old routes on wrap.
+        with self._state_lock:
+            after, self._summary_after = self._summary_after, None
         for _ in range(16):
             work_id = None
-            summary_exhausted = False
             try:
                 with self._work.delivery_transaction() as connection:
-                    row = self._select_summary_candidate(connection, rejected, now=now)
+                    row = self._select_summary_candidate(connection, after, now=now)
                     if row is None:
-                        summary_exhausted = True
-                    else:
-                        work_id = row['work_id']
-                        owner, binding = row['owner_principal_id'], row['principal_binding_id']
-                        def reauthorize(conn, wid=work_id, own=owner, bnd=binding):
-                            return self._authorize_work_in_transaction(
-                                conn, wid, owner=own, binding=bnd, now=now
-                            )
-                        claim = self._claim_candidate_in_transaction(
-                            connection, owner=owner, binding=binding,
-                            now=now, lease_seconds=lease_seconds,
-                            reauthorize=reauthorize, require_authorized=True,
+                        break
+                    work_id = row['work_id']
+                    after = (row['created_at'], work_id)
+                    owner, binding = row['owner_principal_id'], row['principal_binding_id']
+
+                    def reauthorize(conn, wid=work_id, own=owner, bnd=binding):
+                        return self._authorize_work_in_transaction(
+                            conn, wid, owner=own, binding=bnd, now=now
                         )
-                        if claim is not None:
-                            return claim
-                        rejected.add(work_id)
-                if summary_exhausted:
-                    return self._claim_document_next(now=now, lease_seconds=lease_seconds)
+                    claim = self._claim_candidate_in_transaction(
+                        connection, owner=owner, binding=binding,
+                        now=now, lease_seconds=lease_seconds,
+                        reauthorize=reauthorize, require_authorized=True,
+                    )
+                    if claim is not None:
+                        return claim
             except (ValueError, RuntimeError, OSError) as error:
                 if work_id is None:
                     raise
                 self._record_rejection("summary_claim", work_id, error)
-                rejected.add(work_id)
-        return None
+        else:
+            with self._state_lock:
+                self._summary_after = after
+        return self._claim_document_next(now=now, lease_seconds=lease_seconds)
 
     def _claim_artifact_next(self, *, now, lease_seconds, requested_work_id):
         """Supplement an acknowledged summary without reopening its receipt."""
@@ -626,7 +672,7 @@ class PostgresDelegatedWorkDeliveryStore:
                 from eva.adapters.postgres.saved_work_artifacts import saved_work_artifacts
                 saved = saved_work_artifacts(self._work, work)
                 if saved is None:
-                    with self._metrics_lock:
+                    with self._state_lock:
                         if len(self._artifact_absent) < 512:
                             self._artifact_absent.add(work_id)
                     continue

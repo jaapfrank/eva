@@ -2,6 +2,7 @@
 from dataclasses import replace
 from threading import Event
 import time
+from unittest.mock import Mock
 
 from eva.application.memory_background import SemanticMemoryColdPathWorker
 from tests.application.test_memory_background import _document
@@ -93,4 +94,30 @@ def test_default_without_services_preserves_idle_memory_maintenance():
         assert idle.wait(1) and memory.maintenance.is_set()
         assert worker._service_thread is None
     finally:
+        worker.stop()
+
+
+def test_slow_result_sender_cannot_duplicate_after_stop_or_block_other_services():
+    entered, release, progress = Event(), Event(), Event()
+    calls = []
+
+    def delayed():
+        calls.append("send")
+        entered.set()
+        release.wait(5)
+
+    worker = SemanticMemoryColdPathWorker(Mock(), service_tasks=(progress.set,), result_delivery_task=delayed)
+    worker.start()
+    try:
+        assert entered.wait(1) and progress.wait(1)
+        old = worker._result_thread
+        assert old is not None
+        worker.stop(timeout_seconds=.02)
+        worker.start()
+        assert worker._result_thread is old and worker._stop.is_set()
+        release.set()
+        old.join(2)
+        assert not old.is_alive() and calls == ["send"]
+    finally:
+        release.set()
         worker.stop()

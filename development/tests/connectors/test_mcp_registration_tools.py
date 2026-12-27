@@ -208,6 +208,7 @@ def test_endpoint_discovery_absence_allows_connection_without_hiding_denials(mon
         external_timeline_scope(TURN.tenant_id, TURN.installation_id, "required"),
         TURN.principal_id, McpGatewayConfig("https://gateway.example", "fixture"),
         authority.authorize_turn, current)
+    monkeypatch.setattr(durable, "_listing_revision", lambda: None)
     monkeypatch.setattr(durable, "_snapshot", lambda: (None, {}))
     registry.discover = durable.discover
     adapter = McpRegistrationToolAdapter(client, registry, authority, "owner", lambda source: TURN)
@@ -236,7 +237,7 @@ def test_endpoint_discovery_absence_allows_connection_without_hiding_denials(mon
     with pytest.raises(ConversationConflict, match="another owner"):
         asyncio.run(adapter.planner().prepare(other,
             ConversationActionCall("wrong-owner", "discover_connector_tools", {"connector_id": endpoint})))
-    monkeypatch.setattr(durable, "_record", lambda cid: {"revoked": False})
+    monkeypatch.setattr(durable, "_snapshot", lambda: (None, {cid: {"revoked": False}}))
     def drift(record):
         raise ConversationConflict("gateway binding differs")
     monkeypatch.setattr(durable, "_require_gateway", drift)
@@ -291,6 +292,7 @@ def test_inventory_rejects_other_owner_paused_mandate_and_gateway_drift(monkeypa
         authority.authorize_turn, current)
     record = {"endpoint": "https://documents.example/mcp", "revoked": False,
               "gateway": registry._gateway_identity(), "catalog": _catalog()}
+    monkeypatch.setattr(registry, "_listing_revision", lambda: None)
     monkeypatch.setattr(registry, "_snapshot", lambda: (None, {
         "documents": record, "revoked": {**record, "revoked": True}}))
     assert registry.inventory(TURN) == [{
@@ -351,6 +353,7 @@ def test_configured_catalog_reuses_pinned_tools_and_original_principal_policy(mo
         external_timeline_scope(TURN.tenant_id, TURN.installation_id, "required"),
         TURN.principal_id, McpGatewayConfig(settings.base_url, settings.bearer_token),
         lambda turn: None, current, configured_catalog=settings)
+    monkeypatch.setattr(registry, "_listing_revision", lambda: None)
     monkeypatch.setattr(registry, "_snapshot", lambda: (None, {}))
     inventory = registry.inventory(TURN)
     assert inventory[0]["tool_names"] == ["fixture_read", "fixture_save"]
@@ -363,7 +366,17 @@ def test_configured_catalog_reuses_pinned_tools_and_original_principal_policy(mo
     assert binding.spec is settings.specs[0]
     assert registry.resolve_configuration(binding.spec.configuration_sha256, phase="execute") == binding
     assert "private-token" not in json.dumps(inventory + [catalog])
-    enabled[0] = False
+    with monkeypatch.context() as patch:
+        original = registry._configured_tools
+
+        def pause_while_loading():
+            result = original()
+            enabled[0] = False
+            return result
+
+        patch.setattr(registry, "_configured_tools", pause_while_loading)
+        with pytest.raises(ConversationConflict, match="paused"):
+            registry.discover(TURN, inventory[0]["connector_id"])
     with pytest.raises(ConversationConflict, match="paused"):
         registry.resolve_for_turn(TURN, tool["tool_id"])
     enabled[0] = True

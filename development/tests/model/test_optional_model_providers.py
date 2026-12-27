@@ -11,7 +11,7 @@ from tests.model.test_pydantic_conversation_model import _turn, _identity, _memo
 def configured(tmp_path, kind, handler):
     baseline=PydanticConversationModel(auth_file=tmp_path/'no-subscription-key',conversation_tools=(TOOL,))
     control=OptionalModelProviders(baseline,tmp_path/'connections',transport=httpx2.MockTransport(handler))
-    identifier=control.settings.configure(kind=kind,label='Optional model',model='claude-sonnet-4-5' if kind=='anthropic' else 'test-model',
+    identifier=control.settings.configure(kind=kind,label='Optional model',model='claude-opus-5-5' if kind=='anthropic' else 'test-model',
         endpoint='https://api.anthropic.com' if kind=='anthropic' else 'https://models.example.test/v1',
         api_key='synthetic-test-key-not-real',workspace_id='workspace-test' if kind=='anthropic' else '')
     return baseline,control,identifier
@@ -74,7 +74,10 @@ def test_check_selection_restart_and_disable_use_real_sdk(tmp_path, kind):
 
 
 @pytest.mark.parametrize('kind',['anthropic','openai_compatible'])
-def test_conversation_defers_action_and_consumes_same_receipt(tmp_path,kind):
+def test_conversation_defers_action_and_consumes_same_receipt(tmp_path,kind,monkeypatch):
+    note = "Beantwoord mijn vragen kort en zakelijk."
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    (tmp_path / "eva-character-live.json").write_text(json.dumps({"persona_note": note}), encoding="utf-8")
     seen=[]
     def handler(request):
         body=json.loads(request.content);seen.append(body)
@@ -100,6 +103,7 @@ def test_conversation_defers_action_and_consumes_same_receipt(tmp_path,kind):
     assert final.text=='Het resultaat is gecontroleerd.' and final.action_call is None
     assert final.usage.input_tokens==31 and final.usage.output_tokens==12
     assert len(seen)==2
+    assert all(note in json.dumps(body) for body in seen)
 
 
 def test_rejected_connection_is_not_retried_and_never_echoes_secret(tmp_path):

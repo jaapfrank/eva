@@ -9,7 +9,6 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-
 LivingIntentKind = Literal[
     "none",
     "guest_mode_on",
@@ -41,18 +40,24 @@ _STOP_NAMES = frozenset(
     }
 )
 
+# Match introductions, not quoted names or people mentioned in a story.
+_GREETING = r"(?i:(?:(?:hoi|hallo|hey|hé|goedemorgen|goedemiddag|goedenavond)[ ,!]+)?(?:eva[,! ]+)?)"
+_NAME = r"[A-ZÀ-ÖØ-Ý][a-zà-öø-ÿ]{1,24}\b"
 _OWNER_INTRO_RE = re.compile(
-    r"\b(?:[Ii]k\s+ben|[Ii]k\s+heet|[Mm]ijn\s+naam\s+is|[Nn]oem\s+mij(?:\s+maar)?)\s+([A-ZÀ-ÖØ-Ý][a-zà-öø-ÿ]{1,24})\b"
+    _GREETING + r"(?i:ik ben|ik heet(?: voortaan)?|mijn naam is|noem mij(?: maar| voortaan)?) "
+    + rf"({_NAME})(?=$|[,!.;]|(?i: en (?:ik )?(?:woon|noem|mijn)\b))"
 )
 _EVA_RENAME_RE = re.compile(
-    r"\b(?:noem\s+jezelf|jij\s+heet(?:\s+voortaan)?|ik\s+noem\s+je|jouw\s+naam\s+wordt|heet\s+voortaan)\s+([A-ZÀ-ÖØ-Ý][a-zà-öø-ÿ]{1,24})\b",
-    re.IGNORECASE,
+    _GREETING + r"(?i:noem jezelf(?: voortaan)?|jij heet(?: voortaan)?|ik noem je(?: voortaan)?|jouw naam wordt) "
+    + rf"({_NAME})[.!]*"
 )
+_RELATION = r"(?i:mijn (?:dochter|zoon|partner|vrouw|man|vriendin|vriend|kind|kinderen) )"
+_MEMBER = rf"(?:{_RELATION})?{_NAME}"
 _FAMILY_WITH_RE = re.compile(
-    r"\b(?:woon(?:\s+hier)?\s+(?:samen\s+)?met|samen\s+met|mijn\s+(?:dochter|zoon|partner|vrouw|man|vriendin|vriend|kind|kinderen))\s+([A-ZÀ-ÖØ-Ýa-zà-öø-ÿ ,&-]{2,80})",
-    re.IGNORECASE,
+    _GREETING + r"(?i:(?:ik )?woon(?: hier)?(?: samen)? met |(?:dit is |dit zijn )(?=mijn ))"
+    + rf"({_MEMBER}(?:(?:, | en | & ){_MEMBER})*)[.!]*"
 )
-_NAME_TOKEN_RE = re.compile(r"\b([A-ZÀ-ÖØ-Ý][a-zà-öø-ÿ]{1,24})\b")
+_NAME_TOKEN_RE = re.compile(rf"\b({_NAME})")
 
 _GUEST_ON_RE = re.compile(
     r"\b(?:we\s+krijgen\s+(?:zo\s+)?visite|er\s+(?:is|zijn|komen|komt)\s+(?:zo\s+)?(?:visite|gasten|vrienden|bezoek)|"
@@ -108,26 +113,65 @@ _TONE_CUES: tuple[tuple[re.Pattern[str], str, str | None], ...] = (
     (
         re.compile(r"\b(?:rustig\s+op\s+de\s+achtergrond|minder\s+vaak\s+storen|alleen\s+als\s+ik\s+iets\s+vraag)\b", re.IGNORECASE),
         "Blijf rustig op de achtergrond en onderbreek alleen wanneer het echt nodig is.",
-        "stille_regelaar",
+        "kalm_zorgvuldig",
     ),
 )
 
+# Casual remarks such as "Het was gezellig" must not rewrite a persistent profile.
+_TONE_REQUEST = re.compile(
+    r"(?:voortaan |graag )?(?:praat|spreek|antwoord|reageer|wees|doe|gebruik|klink|word|blijf|mag je|je mag|ik wil dat je) "
+    r"(?:(?:maar|wel|eens|graag|voortaan|wat|een beetje|iets|veel|meer) )*",
+    re.IGNORECASE,
+)
+_TONE_POLITE = re.compile(
+    r"(?:(?:wil|kun|kan|zou) je |ik wil dat je )(?:voortaan |graag )?(?:wat |meer )?",
+    re.IGNORECASE,
+)
+
+
+def _tone_requested(sample: str, pattern: re.Pattern[str]) -> bool:
+    if sample.endswith("?") and "voortaan" not in sample.casefold():
+        return False
+    text = re.sub(r"^eva[,! ]+", "", sample.strip(" .!?"), flags=re.IGNORECASE)
+    cue = pattern.search(text)
+    if not cue:
+        return False
+    prefix, suffix = text[:cue.start()], text[cue.end():]
+    if _TONE_POLITE.fullmatch(prefix) and suffix.casefold() in {
+        " praten", " spreken", " antwoorden", " reageren", " zijn", " gebruiken", " klinken",
+    }:
+        return True
+    if suffix:
+        return False
+    if cue.group().casefold() == "iets warmer" and prefix.casefold() in {"", "doe ", "graag "}:
+        return False  # Could be a thermostat instruction.
+    if _TONE_REQUEST.fullmatch(prefix) or _TONE_POLITE.fullmatch(prefix):
+        return True
+    if prefix.casefold() in {"graag ", "voortaan ", "graag voortaan ", "voortaan graag "}:
+        return True
+    return not prefix and cue.group().casefold() in {
+        "minder vaak storen", "rustig op de achtergrond", "alleen als ik iets vraag",
+        "geen lange verhalen", "korter van stof", "bondiger",
+    }
+
+
+# A time or the word "voortaan" alone does not make an observation a house rule.
 _RULE_TRIGGERS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^(?:eva[,:\s]+)?(?:nieuwe\s+)?(?:huisafspraak|huisregel|afspraak)\s*[:\-]?\s*(.+)$", re.IGNORECASE),
+    re.compile(r"^(?:eva[,:\s]+)?(?:nieuwe )?(?:huisafspraak\b|huisregel\b|afspraak(?=[:\-]))\s*[:\-]?\s*(.+)$", re.IGNORECASE),
     re.compile(
-        r"^(?:eva[,:\s]+)?((?:na|vóór|voor)\s+(?:\d{1,2}(?::\d{2})?(?:\s*uur)?|negenen|tienen|achten|zevenen)\b.+)$",
+        r"^(?:eva[,:\s]+)?(?:onthoud als (?:huisregel|afspraak) dat|ik wil (?:graag )?dat je voortaan|graag voortaan|"
+        r"(?:wil|kun|kan|zou) je voortaan) (.+)$",
         re.IGNORECASE,
     ),
     re.compile(
-        r"^(?:eva[,:\s]+)?((?:doordeweeks|in\s+het\s+weekend|'s\s+ochtends|'s\s+avonds|op\s+(?:maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag))\b.+)$",
+        r"^(?:eva[,:\s]+)?((?:(?:(?:na|vóór|voor) (?:\d{1,2}(?::\d{2})?(?: ?uur)?|negenen|tienen|achten|zevenen)"
+        r"|doordeweeks|in het weekend|'s ochtends|'s avonds|op (?:maan|dins|woens|donder|vrij|zater|zon)dag|voortaan) )?"
+        r"(?:niet (?:meer )?storen|alleen storen als|geen (?:muziek|meldingen|geluid)|direct met \w+ (?:afstemmen|overleggen|regelen))\b.*)$",
         re.IGNORECASE,
     ),
     re.compile(
-        r"^(?:eva[,:\s]+)?(?:onthoud(?:\s+als\s+afspraak|\s+goed)?\s+dat|ik\s+wil\s+graag\s+dat\s+je|graag\s+voortaan|wil\s+je\s+voortaan)\s+(.+)$",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"^(?:eva[,:\s]+)?([^\n.!?]*\b(?:voortaan|niet\s+meer\s+storen|alleen\s+storen\s+als|direct\s+met\s+[A-ZÀ-ÖØ-Ýa-zà-öø-ÿ]+\s+(?:afstemmen|overleggen|regelen))\b[^\n]*)$",
+        r"^(?:eva[,:\s]+)?((?:zet|doe|maak|gebruik|geef|laat|stuur|vraag|meld|houd|hou|zeg|bel|stoor|"
+        r"antwoord|spreek|praat|reageer) (?:me |mij |ons )?voortaan .+)$",
         re.IGNORECASE,
     ),
 )
@@ -150,7 +194,7 @@ def parse_awakening_utterance(
     current_eva_name: str = "Eva",
 ) -> dict[str, Any]:
     """Extract owner name, household members, Eva's name, and style wishes from natural speech."""
-    sample = (text or "").strip()
+    sample = re.sub(r"\s+", " ", (text or "").strip())
     result: dict[str, Any] = {
         "owner_name": None,
         "family_members": [],
@@ -161,26 +205,27 @@ def parse_awakening_utterance(
     if not sample:
         return result
 
-    m_eva = _EVA_RENAME_RE.search(sample)
-    if m_eva:
-        cand_eva = m_eva.group(1).strip().capitalize()
-        if cand_eva.lower() not in {"maar", "gewoon", "lekker", "even"}:
-            result["eva_name"] = cand_eva
-
-    m_owner = _OWNER_INTRO_RE.search(sample)
-    if m_owner:
-        cand_owner = m_owner.group(1).strip()
-        if cand_owner.lower() not in _STOP_NAMES and cand_owner.lower() != (result["eva_name"] or current_eva_name).lower():
-            result["owner_name"] = cand_owner
+    if not sample.endswith("?"):
+        intro = sample.rstrip(".!")
+        m_owner = _OWNER_INTRO_RE.match(intro)
+        if m_owner:
+            cand_owner = m_owner.group(1)
+            if cand_owner.lower() not in _STOP_NAMES and cand_owner.lower() != current_eva_name.lower():
+                result["owner_name"] = cand_owner
+            intro = re.sub(r"^(?:[,.!;] *)?(?:en )?", "", intro[m_owner.end():].strip(), flags=re.IGNORECASE)
+        m_eva = _EVA_RENAME_RE.fullmatch(intro)
+        if m_eva and m_eva.group(1).lower() not in _STOP_NAMES:
+            result["eva_name"] = m_eva.group(1)
+    else:
+        intro = ""
 
     eff_owner = (result["owner_name"] or current_owner).lower()
     eff_eva = (result["eva_name"] or current_eva_name).lower()
 
     fam_found: list[str] = []
-    for m_fam in _FAMILY_WITH_RE.finditer(sample):
+    m_fam = _FAMILY_WITH_RE.fullmatch(intro)
+    if m_fam:
         tail = m_fam.group(1)
-        # Cut off at next clause boundary
-        tail = re.split(r"(?:[.!?;]|\ben\s+ik\b|\bhaar\b|\bzijn\b|\bdie\b)", tail, maxsplit=1)[0]
         for tok in _NAME_TOKEN_RE.findall(tail):
             low = tok.lower()
             if (
@@ -194,7 +239,7 @@ def parse_awakening_utterance(
     result["family_members"] = fam_found[:8]
 
     for pattern, tone_line, preset_id in _TONE_CUES:
-        if pattern.search(sample):
+        if _tone_requested(sample, pattern):
             result["tone_guideline"] = tone_line
             if preset_id:
                 result["preset_hint"] = preset_id
@@ -234,6 +279,16 @@ def detect_living_intent(text: str) -> dict[str, Any]:
     # Avoid treating pure questions ("Kun je ...?") as permanent household rules unless "voortaan" is present
     is_question = sample.endswith("?") and "voortaan" not in sample.lower()
     if not is_question:
+        for pattern, tone_line, preset_id in _TONE_CUES:
+            if _tone_requested(sample, pattern):
+                return {
+                    "kind": "tone_preference",
+                    "tone_guideline": tone_line,
+                    "preset_hint": preset_id,
+                    "title": "Spreekstijl & karakter bijgesteld",
+                    "summary": tone_line,
+                }
+
         for pat in _RULE_TRIGGERS:
             m = pat.match(sample)
             if m:
@@ -245,16 +300,6 @@ def detect_living_intent(text: str) -> dict[str, Any]:
                         "title": "Nieuwe huisafspraak vastgelegd",
                         "summary": rule_txt,
                     }
-
-        for pattern, tone_line, preset_id in _TONE_CUES:
-            if pattern.search(sample):
-                return {
-                    "kind": "tone_preference",
-                    "tone_guideline": tone_line,
-                    "preset_hint": preset_id,
-                    "title": "Spreekstijl & karakter bijgesteld",
-                    "summary": tone_line,
-                }
 
     return {"kind": "none"}
 

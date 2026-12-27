@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-EXPERIMENT = Path(__file__).resolve().parents[3] / "experiments/native-duplex-v1"
+EXPERIMENT = Path(__file__).resolve().parents[3] / "development/archive/history/eva2/experiments/native-duplex-v1"
 sys.path.insert(0, str(EXPERIMENT))
 bundle = importlib.import_module("service_bundle")
 launcher = importlib.import_module("service_launcher")
@@ -79,7 +79,7 @@ def test_bundle_preparation_cannot_replace_existing_release(tmp_path):
 
 
 def test_systemd_preserves_parent_lifecycle_and_owned_child_cleanup():
-    text = (EXPERIMENT.parents[1] / "deploy/home-assistant/eva2-native-speaker.service").read_text()
+    text = (Path(__file__).resolve().parents[3] / "deploy/home-assistant/eva2-native-speaker.service").read_text()
     assert all(line in text.splitlines() for line in (
         "BindsTo=eva.service", "PartOf=eva.service", "DynamicUser=yes", "KillMode=mixed",
         "TimeoutStopSec=20", "NoNewPrivileges=yes", "ProtectSystem=strict"))

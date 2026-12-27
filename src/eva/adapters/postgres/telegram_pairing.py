@@ -75,6 +75,7 @@ class PostgresTelegramPairingStore:
         tenant_id: str,
         installation_id: str,
         trusted_bindings: TelegramPrincipalBindings,
+        bindings_reader: Callable[[], TelegramPrincipalBindings] | None = None,
     ) -> None:
         if not tenant_id.strip() or not installation_id.strip():
             raise ValueError("Telegram pairing store scope is required")
@@ -88,6 +89,7 @@ class PostgresTelegramPairingStore:
             ),
         )
         self._trusted_bindings = trusted_bindings
+        self._bindings_reader = bindings_reader
 
     @staticmethod
     def _request_thread(update_id: int) -> str:
@@ -187,6 +189,12 @@ class PostgresTelegramPairingStore:
             user_id=confirmer_user_id, chat_id=confirmer_chat_id, now=now
         ):
             return None
+        if self._bindings_reader is not None:
+            current = self._bindings_reader()
+            if (current.resolve(confirmer_user_id, confirmer_chat_id) != principal_id
+                    or current.resolve_binding_id(confirmer_user_id, confirmer_chat_id)
+                    != self._trusted_bindings.resolve_binding_id(confirmer_user_id, confirmer_chat_id)):
+                return None
         binding = TelegramDynamicBinding(challenge.requested_user_id, principal_id)
         self._create_binding(binding, now=now)
         try:

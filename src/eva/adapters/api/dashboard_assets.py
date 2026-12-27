@@ -7,12 +7,14 @@ import hashlib
 from importlib.resources import files
 import json
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Mapping
 
 
-_ROOT = files("eva.adapters.api").joinpath("dashboard_static")
+_ROOT = Path(__file__).parent / "dashboard_static"
+if not _ROOT.is_dir():
+    _ROOT = files("eva.adapters.api").joinpath("dashboard_static")
 _MANIFEST_NAME = "eva-dashboard-assets.json"
 _ALLOWED_SUFFIXES = {".css", ".html", ".js"}
 

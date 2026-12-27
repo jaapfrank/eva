@@ -102,6 +102,9 @@ def test_caught_suspend_still_emits_only_first_new_call(tmp_path):
 @pytest.mark.parametrize("user", [
     "raise SystemExit(0)", "import os; os.write(1,b'not a protocol frame\\n')",
     "eva_tools.call('invalid-name')",
+    "eva_tools.call('configured-catalog-' + 'a'*32 + ':' + 'c'*63)",
+    "eva_tools.call('eva-stored-result:' + 'b'*64 + ':' + 'c'*64 + ':other')",
+    "eva_tools.call('other:' + 'b'*64 + ':' + 'c'*64)",
 ])
 def test_crash_oversize_direct_stdout_and_invalid_calls_never_become_results(tmp_path, user):
     with pytest.raises(ToolProgramRejected):
@@ -251,3 +254,21 @@ def test_unsupported_later_step_rejected_before_first_call(unsupported):
 def test_dict_unpacking_preserves_order_and_values(tmp_path):
     report, args = run(tmp_path, "print({**input_data, 'x': 2})", input_data={"x": 1})
     assert parse_program_report(report, **args)["output"] == "{'x': 2}\n"
+
+
+def test_v2_opaque_reader_replays_only_the_exact_connector_receipt(tmp_path):
+    reader = "eva-stored-result:" + "a" * 64 + ":" + "f" * 64
+    program = "print(eva_tools.call(input_data['reader'], **input_data['args'])['value'])"
+    inputs = {"reader": reader, "args": {"offset": 4, "query": "café"}}
+    report, args = run(tmp_path, program, input_data=inputs)
+    assert args["input_data"]["contract"] == "EvaToolProgramInput/v2"
+    assert reader not in args["source"] and program not in args["source"]
+    call = parse_program_report(report, **args)
+    assert call == {"kind": "call", "index": 0, "name": "use_connector_tool",
+                    "arguments": {"tool_id": reader, "arguments_json": encoded(inputs["args"]).decode()}}
+    history = [{"name": call["name"], "arguments": call["arguments"], "output": {"value": "ok"}}]
+    replay, args = run(tmp_path, program, history, inputs)
+    assert parse_program_report(replay, **args) == {"kind": "result", "output": "ok\n"}
+    changed, args = run(tmp_path, program, history, {**inputs, "args": {"offset": 5, "query": "café"}})
+    with pytest.raises(ToolProgramRejected):
+        parse_program_report(changed, **args)

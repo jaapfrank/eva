@@ -82,7 +82,11 @@ class NativeHouseholdResponder:
         def execute() -> VoiceReply:
             check_cancellation()
             turn = self.make_turn(request)
-            reply = self._runtime.respond(turn)
+            from eva.application.voice_origin import origin_scope, resolve
+            origin = (resolve(getattr(self._runtime, "_voice_room", None), request.satellite_id, request.device_id)
+                      if request.delivery_mode == "speaker" else None)
+            with origin_scope(turn, origin):
+                reply = self._runtime.respond(turn)
             check_cancellation()
             if (not isinstance(reply, GroundedReply) or reply.conversation_id != turn.conversation_id
                     or reply.message_id != turn.message_id):

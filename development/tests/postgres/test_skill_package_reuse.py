@@ -46,11 +46,21 @@ def test_real_save_package_new_turn_resource_execution_and_durable_replay(people
         actions=ProcedureReferenceActions(engine,authority=authority,gateway_factory=factory,clock=lambda:clock["at"],executor=executor)
         route=PostgresConversationActions(engine,external_tools=(external,actions))
         ref=route.execute_step(turn,ConversationActionCall('designate','designate_reusable_procedure',{
-            'document_path':'source.skill.json','use_when':'uppercase task text','retention_until':UNTIL}),step_index=1).output['reference']
-        later=replace(turn,conversation_id='later',message_id='package-two',text='Use skill on a new input',
+            'document_path':'source.skill.json','use_when':'Zet alle letters van de volledige tekst om naar hoofdletters.','retention_until':UNTIL}),step_index=1).output['reference']
+        later=replace(turn,conversation_id='later',message_id='package-two',text='Zet alle letters van de tekst om naar hoofdletters.',
                       occurred_at='2026-09-13T06:01:00Z')
         clock["at"] = later.occurred_at
         journal.admit(later)
+        # A lexical match is a candidate, even if the task requires a different transformation.
+        similar = replace(later, message_id='package-similar', conversation_id='other-task',
+                          text='Hoeveel hoofdletters staan er in de tekst “Eva Helpt Bij ABC”?')
+        journal.admit(similar)
+        context = actions.active_context(later)
+        assert isinstance(ref, dict) and isinstance(ref.get("document_id"), str)
+        assert len(context) == 1 and json.loads(context[0].splitlines()[-1])["document_id"] == ref["document_id"]
+        assert actions.active_context(similar) == context
+        assert '"current_artifact_verified": false' in context[0] and 'scripts/helper.py' not in context[0]
+        assert executor.count == 0
         discovery = route.execute_step(later, ConversationActionCall('discover', 'list_reusable_procedures', {}), step_index=1).output
         assert discovery['development_path']['code_generation_started'] is False
         assert discovery['development_path']['independent_review_required'] is True
@@ -101,3 +111,12 @@ def test_real_save_package_new_turn_resource_execution_and_durable_replay(people
         assert usage['available'] and usage['observed_later_executions'] == 2
         assert len(set(usage['evidence_refs'])) == 2
         assert second.output['semantic_success_verified'] is False
+
+        # A previous successful call does not authorize another run after revocation.
+        assert actions.available_for(newest)
+        assert authority.stop(newest)["revoked"]
+        assert not actions.available_for(newest)
+        assert actions.active_context(similar) == ()
+        with pytest.raises((ConversationConflict, ProcedureReferenceRejected)):
+            actions.execute(newest, replace(run, call_id="after-revocation"), step_index=2)
+        assert executor.count == 2

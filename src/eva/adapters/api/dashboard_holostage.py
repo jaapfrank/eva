@@ -304,7 +304,7 @@ button:disabled{opacity:.55;cursor:default}
 HOLOSTAGE_HTML = """<!doctype html>
 <html lang="nl">
 <head>
-  <meta charset="utf-8" />
+  <meta charset="utf-8" /><script src="/internal/v1/appliance/static/eva-voice.js"></script>
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
@@ -1812,7 +1812,7 @@ HOLOSTAGE_HTML = """<!doctype html>
       try { attempt.proc?.disconnect(); } catch (_e) {}
       try { attempt.micSrc?.disconnect(); } catch (_e) {}
       try { attempt.dc?.close(); } catch (_e) {}
-      try { attempt.pc?.close(); } catch (_e) {}
+      try { attempt.pc?.evaCloseCore?.(); attempt.pc?.close(); } catch (_e) {}
       if (attempt.webrtcSessionId) {
         fetch('/internal/v1/appliance/living/realtime/stop', {
           method: 'POST',
@@ -1915,11 +1915,11 @@ HOLOSTAGE_HTML = """<!doctype html>
             });
           });
         }
-        const res = await fetch('/internal/v1/appliance/living/realtime/webrtc', {
+        const res = await fetch('/internal/v1/appliance/living/realtime/core/webrtc', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            offer_sdp: pc.localDescription?.sdp || offer.sdp,
+            offer_sdp: pc.localDescription?.sdp || offer.sdp, core_voice: 1, for_live_call: true, direct_dialogue: true,
             model: 'gpt-realtime-2.1',
             voice: 'juniper'
           })
@@ -1940,7 +1940,7 @@ HOLOSTAGE_HTML = """<!doctype html>
           return false;
         }
         attempt.webrtcSessionId = data.session_id || null;
-        const isCodexV3 = data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc';
+        const isCodexV3 = data.media || data.protocol === 'codex_v3' || data.backend === 'chatgpt_codex_webrtc';
         attempt.webrtcProtocol = isCodexV3 ? 'codex_v3' : 'openai_realtime';
         let evaBuf = '';
         let evaTurnId = '';
@@ -1975,12 +1975,6 @@ HOLOSTAGE_HTML = """<!doctype html>
               if (readyResolve) readyResolve();
               liveVoiceState = 'listening';
               setVoicePill('🟢 Eva luistert (Live Spraak) — praat gerust door', true);
-              if (!attempt.greetSent && dc.readyState === 'open') {
-                attempt.greetSent = true;
-                const g = 'Hoi, ik luister live met je mee!';
-                dc.send(JSON.stringify({ type: 'session.context.append', channel: 'commentary', content: [{ type: 'input_text', text: `Spreek exact uit: ${JSON.stringify(g)}` }] }));
-                dc.send(JSON.stringify({ type: 'session.context.append', channel: 'speakable', content: [{ type: 'input_text', text: g }] }));
-              }
             } else if (t === 'turn.created') {
               if (ev.turn?.role === 'user') {
                 userVoiceState = 'speaking';
@@ -2020,6 +2014,7 @@ HOLOSTAGE_HTML = """<!doctype html>
             startContinuousLocalVoice(attempt);
           }
         };
+        if (data.media) window.evaBindCoreVoice(pc,dc,data,msg=>setVoicePill(msg,true));
         await pc.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
         await readyPromise;
         if (liveSession !== attempt) return false;
@@ -2029,7 +2024,7 @@ HOLOSTAGE_HTML = """<!doctype html>
       } catch (_e) {
         if (attempt.connectTimer) { clearTimeout(attempt.connectTimer); attempt.connectTimer = null; }
         try { dc?.close(); } catch (_err) {}
-        try { pc?.close(); } catch (_err) {}
+        try { pc?.evaCloseCore?.(); pc?.close(); } catch (_err) {}
         attempt.dc = null;
         attempt.pc = null;
         return false;
@@ -2040,7 +2035,7 @@ HOLOSTAGE_HTML = """<!doctype html>
       if (liveSession !== attempt || !attempt.stream || attempt.localVoiceActive) return;
       attempt.localVoiceActive = true;
       try { attempt.dc?.close(); } catch (_e) {}
-      try { attempt.pc?.close(); } catch (_e) {}
+      try { attempt.pc?.evaCloseCore?.(); attempt.pc?.close(); } catch (_e) {}
       attempt.dc = null;
       attempt.pc = null;
       unlockStageAudio();

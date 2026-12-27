@@ -39,7 +39,7 @@ _MODE_PROFILES = {
     "foot": ("foot", "lopend", 4.8, 1.18),
 }
 _WMO_NL: dict[int, str] = {
-    0: "onbewolkt en zonnig",
+    0: "onbewolkt",
     1: "vrijwel onbewolkt",
     2: "half bewolkt",
     3: "bewolkt",
@@ -89,6 +89,51 @@ def _fresh_geocode(bucket: Mapping[str, Any], location: str, now_ts: float) -> d
     if isinstance(hit, dict) and (now_ts - float(hit.get("ts", 0))) < 30 * 86400:
         return dict(hit)
     return None
+
+
+def _weather_number(value: object) -> float | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def _current_weather(data: Any, location: str, now_ts: float) -> tuple[dict[str, Any], dict[str, Any]]:
+    current = data.get("current") if isinstance(data, Mapping) else None
+    if not isinstance(current, Mapping):
+        raise ValueError("missing weather observation")
+    temperature = _weather_number(current.get("temperature_2m"))
+    code = current.get("weather_code")
+    condition = _WMO_NL.get(code, "") if type(code) is int else ""
+    if temperature is None and not condition:
+        raise ValueError("missing weather observation")
+
+    daily = data.get("daily") if isinstance(data, Mapping) else None
+
+    def first(key: str) -> float | None:
+        values = daily.get(key) if isinstance(daily, Mapping) else None
+        return _weather_number(values[0]) if isinstance(values, list) and values else None
+
+    maximum = first("temperature_2m_max")
+    rain = first("precipitation_probability_max")
+    probability = round(rain) if rain is not None and 0 <= rain <= 100 else None
+    temp = round(temperature, 1) if temperature is not None else None
+    parts = [f"{temp}°C"] if temp is not None else []
+    if condition:
+        parts.append(condition)
+    if maximum is not None:
+        parts.append(f"max {round(maximum)}°C")
+    if probability is not None:
+        parts.append(f"regenkans {probability}%")
+    report = {"available": True, "location": location, "temperature_c": temp, "condition_nl": condition,
+              "rain_prob_pct": probability, "summary_nl": ", ".join(parts), "source": "open_meteo", "ts": now_ts}
+    # Rebuild summaries from validated measurements even when using a cached forecast.
+    record = {"location": location, "ts": now_ts,
+              "current": {"temperature_2m": temp, "weather_code": code if condition else None},
+              "daily": {"temperature_2m_max": [maximum], "precipitation_probability_max": [probability]}}
+    return report, record
 
 
 class TravelRouteProvider:
@@ -239,8 +284,13 @@ class TravelRouteProvider:
         with self._LOCK:
             cache = self._load_cache()
             hit = cache["weather"].get(w_key)
-            if isinstance(hit, dict) and (now_ts - float(hit.get("ts", 0))) < 1200:
-                return dict(hit)
+            if isinstance(hit, dict):
+                stamp = _weather_number(hit.get("ts"))
+                if stamp is not None and 0 <= now_ts - stamp < 1200:
+                    try:
+                        return _current_weather(hit, str(hit.get("location") or clean_loc), stamp)[0]
+                    except ValueError:
+                        pass  # Legacy summaries cannot distinguish missing data from weather code 0.
             geo = _fresh_geocode(cache["geocode"], clean_loc, time_mod.time())
         del cache
 
@@ -252,18 +302,10 @@ class TravelRouteProvider:
         q = urllib_parse.urlencode({"latitude": str(geo["lat"]), "longitude": str(geo["lon"]), "current": "temperature_2m,precipitation,weather_code,wind_speed_10m", "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max", "forecast_days": "2", "timezone": DEFAULT_TZ_NAME})
         try:
             data = self._http_get_json(f"https://api.open-meteo.com/v1/forecast?{q}")
-            cur = (data.get("current") or {}) if isinstance(data, Mapping) else {}
-            daily = (data.get("daily") or {}) if isinstance(data, Mapping) else {}
-            temp_c = cur.get("temperature_2m")
-            cond_nl = _WMO_NL.get(int(cur.get("weather_code") or 0), "wisselend bewolkt")
-            rain_probs = daily.get("precipitation_probability_max") or []
-            rain_pct = int(rain_probs[0]) if rain_probs and rain_probs[0] is not None else None
-            tmax_l = daily.get("temperature_2m_max") or []
-            tmax = tmax_l[0] if tmax_l else None
-            res = {"available": True, "location": str(geo.get("label") or clean_loc), "temperature_c": round(float(temp_c), 1) if temp_c is not None else None, "condition_nl": cond_nl, "rain_prob_pct": rain_pct, "summary_nl": f"{round(float(temp_c), 1) if temp_c is not None else '?'}°C, {cond_nl}{f' (max {round(float(tmax))}°C)' if tmax is not None else ''}{f', regenkans {rain_pct}%' if rain_pct is not None else ''}", "source": "open_meteo", "ts": now_ts}
+            res, record = _current_weather(data, str(geo.get("label") or clean_loc), now_ts)
             with self._LOCK:
                 cache = self._load_cache()
-                cache["weather"][w_key] = res
+                cache["weather"][w_key] = record
                 self._save_cache(cache)
             return dict(res)
         except Exception:
@@ -310,12 +352,25 @@ def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
     os.replace(str(tmp), str(path))
 
 
+def guest_state_blocks_private_view(doc: object) -> bool:
+    """Only absent or explicitly disabled guest flags permit a private view."""
+    if not isinstance(doc, Mapping):
+        return True
+    living = doc.get("living", {})
+    return (not isinstance(living, Mapping)
+            or doc.get("guest_mode_active", False) is not False
+            or living.get("guest_mode", False) is not False
+            or living.get("guest_mode_active", False) is not False)
+
+
 def _is_guest_mode(runtime_root: Path) -> bool:
     from eva.data_paths import appliance_state_candidates
 
     primary = appliance_state_candidates(runtime_root, include_legacy_workspace=False)[0]
+    work_state = runtime_root / "work" / "appliance-state.json"
     candidates = dict.fromkeys((
         primary,
+        work_state,
         runtime_root / "wizard" / "appliance-state.json",
         runtime_root / "private" / "appliance-state.json",
         runtime_root / "appliance-state.json",
@@ -326,22 +381,19 @@ def _is_guest_mode(runtime_root: Path) -> bool:
     legacy_uncertain = False
     for cand in candidates:
         try:
-            if not stat.S_ISREG(cand.stat().st_mode):
+            if not stat.S_ISREG(cand.lstat().st_mode):
                 raise ValueError("appliance state is not a regular file")
             doc = json.loads(cand.read_text(encoding="utf-8"))
-            if not isinstance(doc, Mapping):
-                raise ValueError("invalid appliance state")
-            living = doc.get("living")
-            if living is not None and not isinstance(living, Mapping):
-                raise ValueError("invalid living state")
-            if doc.get("guest_mode_active") or (living and living.get("guest_mode")):
+            if guest_state_blocks_private_view(doc):
                 return True
             if cand == primary:
                 primary_readable = True
         except FileNotFoundError:
             continue
-        except (OSError, ValueError):
-            if cand == primary:
+        except (ValueError, RecursionError):
+            return True
+        except OSError:
+            if cand in (primary, work_state):
                 return True
             legacy_uncertain = True
     # Keep honoring readable legacy guest flags; an inaccessible historical

@@ -175,3 +175,53 @@ def test_pause_resume_preserves_mandate_and_rejects_stale_resume(timeline_engine
         restarted.resume(owner, restarted.status(owner)["revision"])
     assert path.read_text() == original
     assert restarted.configuration_sha256 == initial["configuration_sha256"]
+
+@pytest.mark.parametrize(("principal", "channel", "shared"), [
+    ("owner", "household:guest:wall", False),
+    ("guest-room-visitor", "chat", False),
+    ("owner", "household:guest:wall", True),
+    ("guest-room-visitor", "shared", True),
+])
+def test_guest_cannot_use_configured_mandate_or_local_reader(
+    timeline_engine, private_tmp_path, monkeypatch, principal, channel, shared,
+):
+    from dataclasses import replace
+    from eva.adapters.connectors.mcp_gateway import McpGatewayConfig
+    from eva.adapters.connectors.mcp_registration import McpRegistrationConfig
+    from eva.application.memory_audience import HouseholdConsentReference, MemoryAudience
+    from eva.providers.mcp_autonomy import McpAutonomyProviderFactory, McpAutonomySettings
+
+    monkeypatch.delenv("EVA_DASHBOARD_PRINCIPAL_BINDING_ID", raising=False)
+    path = private_tmp_path / "mandate.json"
+    mandate = {"contract": "OwnerConnectorMandate/v1", "mandate_id": "test-guest-mandate",
+               "tenant_id": "guest-scope", "installation_id": "home", "owner_principal_id": principal,
+               "issued_at": "2020-01-01T00:00:00Z", "authorization_source": "fixture",
+               "enabled": True, "public_https": True, "local_networks": ["10.0.20.0/24"]}
+    path.write_text(json.dumps(mandate))
+    path.chmod(0o600)
+    settings = McpAutonomySettings(str(path), McpGatewayConfig("https://gateway.invalid", "fixture"),
+                                   McpRegistrationConfig("https://gateway.invalid", "register"))
+    routes = McpAutonomyProviderFactory.build(settings, timeline_engine).external_tools
+    authority = McpOwnerAuthority(timeline_engine, str(path))
+    turn = ConversationTurn.private("guest-scope", "home", principal, channel, "source",
+                                    "Read the value.", "2026-09-09T12:00:00Z")
+    from eva.adapters.postgres.conversation_actions import PostgresConversationActions
+    actions = PostgresConversationActions(timeline_engine, external_tools=routes)
+
+    def shared_turn(house):
+        identifier = f"household:{house}:conversation:wall"
+        return replace(turn, conversation_id=identifier, message_id=identifier + ":source",
+            audience=MemoryAudience.household(principal_id=principal, household_id=house,
+                consent_ref=HouseholdConsentReference(principal, house, "household-consent:test")))
+
+    denied = shared_turn("guest" if principal == "owner" else "home") if shared else turn
+    assert not set(actions.available_action_names(denied)).intersection({"use_connector_tool", "connect_service"})
+    for check in (authority.status, authority.stop, authority.canonical_owner):
+        with pytest.raises(ConversationConflict):
+            check(denied)
+    if principal == "owner":
+        normal = shared_turn("home") if shared else replace(turn, conversation_id="wall")
+        assert "use_connector_tool" in actions.available_action_names(normal)
+        if not shared:
+            assert authority.status(normal)["active"]
+            assert "connect_service" in actions.available_action_names(normal)

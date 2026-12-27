@@ -8,7 +8,7 @@ from eva.adapters.postgres.conversation_journal import PostgresConversationJourn
 from eva.adapters.postgres.operational_timeline import external_timeline_scope
 from eva.application.background_execution import BackgroundExecutionScope, background_execution
 from eva.application.conversation import ConversationActionCall, ConversationConflict, ConversationModelUsage, ConversationTurn
-from eva.bootstrap.background_research import task_research_tools
+from eva.bootstrap.background_research import retain_research_sources, task_research_tools
 from tests.postgres.test_operational_timeline import timeline_engine
 from tests.postgres.test_owner_research_continuation import Research, ARGS, RESEARCH
 
@@ -46,6 +46,7 @@ def test_research_is_counted_once_and_durable_receipt_replays_without_provider(t
         assert receipt.output["result"]["sources"]
         replayed = tools().execute(turn, call)
         assert replayed.call == receipt.call and replayed.output["status"] == receipt.output["status"]
+        assert retain_research_sources("Onderzoek", [receipt, replayed]).count(ARGS["options"][0]) == 1
         assert research.calls == 1
         used = journal.model_usage(turn)
         assert used.measurement == "measured"

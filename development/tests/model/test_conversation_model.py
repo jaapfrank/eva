@@ -35,15 +35,7 @@ from eva.application.conversation import (
 )
 from eva.application.memory import PresenceMemory
 from eva.application.sensory import SensoryEvent
-from eva.application.personal_interests import (
-    CompletedPersonalExploration,
-    CompletedPersonalPrototype,
-    PersonalInterestClaim,
-    PersonalInterestExploration,
-    PersonalProductReleaseClaim,
-    PersonalPrototypeClaim,
-    PersonalPrototype,
-)
+from eva.application.personal_interests import PersonalInterestClaim
 from eva.application.research import ResearchSource
 from eva.application.repository_improvements import (
     RepositoryCheck,
@@ -124,8 +116,16 @@ def _home_tool_model(**kwargs: Any) -> PydanticConversationModel:
 
 
 def test_action_tool_catalog_remains_canonically_byte_equal() -> None:
+    # Core order is a cache contract. Durable goals are separately authorized,
+    # and retired prototype/product tools must never enter the default catalog.
+    assert tuple(conversation_module._ACTION_TOOLS) == (
+        "record_observation_identity_correction", "adopt_personal_interest",
+        "deliver_test_message_fanout", "research_current_options", "checkpoint_document_task",
+        "convert_text_batch_to_markdown", "edit_text_file_with_focused_validation",
+        "improve_isolated_repository",
+    )
     assert canonical_sha256(conversation_module._ACTION_TOOLS) == (
-        "4b2ed4d6d8b444a917aee8c34ed92c13b08f72f94effed8f3ce1423ebdd9d905"
+        "44b31de3c7eee731e44dfe8595b7593ec78a88b1e79a3de3531f7fd874401dd0"
     )
     assert not {
         "create_home_assistant_advanced_state_automation",
@@ -148,7 +148,7 @@ def test_action_tool_catalog_remains_canonically_byte_equal() -> None:
         for descriptor in HomeAssistantToolAdapter.conversation_tools()
     ]
     assert canonical_sha256(provider_tools) == (
-        "3c2977afc85113be84164ecb9edd1fc01befa7418417e9e098027b9ec0704809"
+        "0a4cebcb6374c750f31d23492427b1faa758510afb2d2b93a739a067e0854832"
     )
     automation_tools = [
         {
@@ -162,21 +162,19 @@ def test_action_tool_catalog_remains_canonically_byte_equal() -> None:
     assert canonical_sha256(automation_tools) == (
         "1750683bef20a235a99e340d86b08ce814d02138b30b90f7328332b4ee733adc"
     )
+    assert not hasattr(conversation_module, "_PROTOTYPE_TOOL")
+    assert not hasattr(conversation_module, "_LISTING_TOOL")
     assert {
         name: canonical_sha256(getattr(conversation_module, name))
         for name in (
             "_MEMORY_SEARCH_TOOL",
             "_REPOSITORY_PROPOSAL_TOOL",
-            "_PROTOTYPE_TOOL",
-            "_LISTING_TOOL",
             "_FREE_WILL_TOOL",
         )
     } == {
         "_MEMORY_SEARCH_TOOL": "fcf03c91f04c8d30ca819f33002704402af1a60c9fb4a1cb054e9c6cb9dcdefe",
         "_REPOSITORY_PROPOSAL_TOOL": "d19c74dcf7f7a81747448558dbf1f573d28ff8044c6250bd62ccba6a9ab2a34c",
-        "_PROTOTYPE_TOOL": "fc225d60d8fa19d2a3542ff528cf5554f90f75d5404d137c642aa00df7a698af",
-        "_LISTING_TOOL": "401df39c0d1c0bc41fc1a35c3c008cfbcd4ece9bf9c3b7f1e406b9e3b25de7cb",
-        "_FREE_WILL_TOOL": "194ee987408844d109c0debdc35808454d86378f55f826c8c7c903adc83445a9",
+        "_FREE_WILL_TOOL": "69ee4fe9186aa410b02beffd2c987a7e5a61030c6546fa8209edd1fa25b90d78",
     }
 
 
@@ -652,21 +650,15 @@ def test_runtime_budget_admits_only_the_exact_deferred_catalog(tmp_path: Path) -
         resource_budget=budget,
         conversation_tools=provider_tools,
     )
-    catalog = [
-        {"execution": "server", "type": "tool_search"},
-        {
-            **conversation_module._MEMORY_SEARCH_TOOL,
-            "defer_loading": True,
-        },
-        *[
-            {**tool, "defer_loading": True}
-            for tool in {
-                **conversation_module._ACTION_TOOLS,
-                **model._conversation_tools,  # noqa: SLF001
-            }.values()
-        ],
-    ]
-    body = {"input": [{"content": "hoi", "role": "user"}], "tools": catalog}
+    tools = (*conversation_module._ACTION_TOOLS.values(), *model._conversation_tools.values(),
+             conversation_module._MEMORY_SEARCH_TOOL)
+    # This fixture includes exactly two direct HA commands. Reads, discovery,
+    # delegated work and memory still require server-side search.
+    direct = {"set_home_assistant_light", "set_home_assistant_switch"}
+    search = {"execution": "server", "type": "tool_search"}
+    catalog = [search, *[{**tool, "defer_loading": tool["name"] not in direct} for tool in tools]]
+    body = model._phase_admission_body(prompt="hoi", instructions="", tools=tools)
+    assert body["tools"] == catalog
     assert len(canonical_json_bytes(catalog)) > 20_000
     assert len(canonical_json_bytes(body)) + 256 > budget.max_input_tokens
 
@@ -683,7 +675,17 @@ def test_runtime_budget_admits_only_the_exact_deferred_catalog(tmp_path: Path) -
     unknown["tools"][1]["name"] = "unregistered_owner_tool"
     oversized = json.loads(json.dumps(body))
     oversized["tools"][1]["description"] += "x" * 100_000
-    for rejected in (duplicated, unknown, oversized):
+    flipped = []
+    for name in ("set_home_assistant_light", "search_personal_memory"):
+        changed = json.loads(json.dumps(body))
+        item = _deferred_tool(changed, name)
+        item["defer_loading"] = not item["defer_loading"]
+        flipped.append(changed)
+    direct_only = {**body, "tools": [_deferred_tool(body, name) for name in sorted(direct)]}
+    model._admit_request(direct_only, autonomous=False)
+    missing_search = {**body, "tools": catalog[1:]}
+    extra_search = {**direct_only, "tools": [search, *direct_only["tools"]]}
+    for rejected in (duplicated, unknown, oversized, missing_search, extra_search, *flipped):
         with pytest.raises(ConversationModelError, match="deferred tool catalog"):
             model._admit_request(rejected, autonomous=False)  # noqa: SLF001
 
@@ -1078,8 +1080,8 @@ def test_dynamic_selection_uses_one_pydantic_deferred_tool_catalog(
     assert result.action_call is not None
     assert result.action_call.name == "read_home_assistant_state"
     assert [tool["name"] for tool in phases[0]["tools"]] == [
-        "search_personal_memory",
         "read_home_assistant_state",
+        "search_personal_memory",
     ]
 
     with pytest.raises(ValueError, match="reasoning effort"):
@@ -1126,11 +1128,11 @@ def test_dynamic_catalog_defers_memory_and_available_actions(
     assert result.action_call is not None
     assert result.action_call.name == "search_personal_memory"
     assert [tool["name"] for tool in phases[0]["tools"]] == [
-        "search_personal_memory",
         "read_home_assistant_state",
         "set_home_assistant_light",
+        "search_personal_memory",
     ]
-    assert set(phases[0]["tools"][0]["parameters"]["properties"]) == {"query_text"}
+    assert set(phases[0]["tools"][-1]["parameters"]["properties"]) == {"query_text"}
 
 
 def test_full_dynamic_conversation_offers_exact_pydantic_deferred_catalog(
@@ -1149,8 +1151,8 @@ def test_full_dynamic_conversation_offers_exact_pydantic_deferred_catalog(
     )
 
     assert [tool["name"] for tool in phases[0]["tools"]] == [
-        "search_personal_memory",
         *conversation_module._ACTION_TOOLS,
+        "search_personal_memory",
     ]
 
 
@@ -1927,7 +1929,9 @@ def test_fanout_receipt_keeps_provider_acceptance_distinct_from_human_receipt(
 def test_future_condition_selects_bounded_durable_goal_action(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    model = PydanticConversationModel(auth_file=tmp_path / "unused-auth.json")
+    from eva.application.memory_audience import HouseholdConsentReference, MemoryAudience
+
+    model = PydanticConversationModel(auth_file=tmp_path / "unused-auth.json", resource_budget=_runtime_budget())
     call = ConversationActionCall(
         "goal-call-1",
         "create_bounded_durable_goal",
@@ -1978,6 +1982,34 @@ def test_future_condition_selects_bounded_durable_goal_action(
         "precies één deadline"
         in _deferred_tool(phases[0], "create_bounded_durable_goal")["description"]
     )
+    assert "kan geen toekomstig werk inplannen" not in phases[0]["instructions"]
+    envelope = model._phase_admission_body(
+        prompt=phases[0]["prompt"], instructions=phases[0]["instructions"], tools=phases[0]["tools"],
+    )
+    model._admit_request(envelope, autonomous=False)
+    corrupted = json.loads(json.dumps(envelope))
+    _deferred_tool(corrupted, call.name)["parameters"]["additionalProperties"] = True
+    with pytest.raises(ConversationModelError, match="deferred tool catalog"):
+        model._admit_request(corrupted, autonomous=False)
+
+    # Even a scripted tool choice cannot grant a missing host capability.
+    identity = IdentityProfile("Eva", "Digitale huisgenoot.", ("Wees eerlijk.",), 80)
+    rejected = _script_pydantic_phases(monkeypatch, model, ("", call))
+    private = ConversationTurn.private("tenant", "installation", "jaap", "private", "m", "Maak een plan", NOW)
+    with pytest.raises(ConversationModelError, match="unavailable action"):
+        model.generate(private, identity, _memory(), ())
+    assert not any(t["name"] == call.name for t in rejected[0]["tools"])
+    shared = ConversationTurn(
+        "tenant", "installation", "device", "household:home:conversation:test",
+        "household:home:conversation:test:message", "Maak een plan", NOW,
+        MemoryAudience.household(
+            principal_id="device", household_id="home",
+            consent_ref=HouseholdConsentReference("device", "home", "household-consent:test"),
+        ),
+    )
+    with pytest.raises(ValueError, match="unknown conversation actions"):
+        model.generate(shared, identity, _memory(), (), available_actions=(call.name,))
+    assert len(rejected) == 1
 
 
 def test_durable_goal_receipt_does_not_claim_work_already_finished(
@@ -2032,127 +2064,92 @@ def test_durable_goal_receipt_does_not_claim_work_already_finished(
     assert "vraag de gebruiker niet om later opnieuw" in phases[0]["instructions"]
     assert phases[0]["tools"] == ()
     assert phases[0]["completed_action"].call == call
+    failed = model._instructions(
+        IdentityProfile("Eva", "Digitale huisgenoot.", ("Wees eerlijk.",), 80), _memory(), (),
+        completed_action=ConversationActionReceipt(call, {"status": "failed"}),
+    )
+    assert "duurzaam vast" not in failed and "persoonlijke interesse uit de action receipt" not in failed
 
 
 def test_model_builds_complete_download_instead_of_another_plan(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    model = PydanticConversationModel(auth_file=tmp_path / "unused-auth.json")
-    interest = PersonalInterestClaim(
-        "tenant",
-        "installation",
-        "jaap",
-        "conversation",
-        "message",
-        "personal-interest:menu",
-        "intent:personal-interest:menu",
-        "Slimme thuistemplates",
-        "Ik wil zelf nuttige digitale producten maken.",
-        "Welke eerste template is het meest bruikbaar?",
-        NOW,
-        1,
+    from eva.adapters.postgres.programming_actions import WRITE, programming_descriptors
+    from eva.application.schema_validation import validate_schema_value
+
+    # Load the same write contract as a configured digital worker. No client
+    # connection or external operation is involved in this model-choice test.
+    config = tmp_path / "workspace.json"
+    config.write_text(json.dumps({
+        "url": "http://workspace.invalid", "token_file": str(tmp_path / "unused"), "timeout_seconds": 5,
+    }))
+    monkeypatch.setenv("EVA_PROGRAMMING_WORKSPACE_CLIENT_FILE", str(config))
+    descriptor, = (tool for tool in programming_descriptors() if tool.name == WRITE)
+    model = PydanticConversationModel(
+        auth_file=tmp_path / "unused-auth.json", conversation_tools=(descriptor,),
     )
-    claim = PersonalPrototypeClaim(
-        CompletedPersonalExploration(
-            interest,
-            PersonalInterestExploration(
-                "Maak een weekmenuplanner met gekoppelde boodschappenlijst.",
-                "test-model",
-            ),
-            3,
-        ),
-        4,
-    )
+    content = "# Mijn weekmenu\n\n| Dag | Gerecht |\n|---|---|\n| Ma | ___ |\n"
     action = ConversationActionCall(
-        "prototype-call",
-        "submit_personal_prototype",
-        {
-            "content": "# Mijn weekmenu\n\n| Dag | Gerecht |\n|---|---|\n| Ma | ___ |",
-            "filename": "eva-weekmenu.md",
-            "media_type": "text/markdown",
-            "title": "Eva's weekmenuplanner",
-        },
+        "prototype-call", WRITE,
+        {"path": "/workspace/eva-weekmenu.md", "content": content, "mode": "rewrite"},
     )
-    bodies: list[dict[str, Any]] = []
-
-    def request(body: dict[str, Any]) -> tuple[str, ConversationActionCall]:
-        bodies.append(body)
-        return "", action
-
-    monkeypatch.setattr(model, "_request", request)
-
-    prototype = model.build_prototype(claim)
-
-    assert prototype.filename == "eva-weekmenu.md"
-    assert prototype.content.startswith("# Mijn weekmenu")
-    assert prototype.content.endswith("\n")
-    assert bodies[0]["tool_choice"] == {
-        "name": "submit_personal_prototype",
-        "type": "function",
-    }
-    assert "volledige inhoud" in bodies[0]["instructions"]
+    phases = _script_pydantic_phases(monkeypatch, model, ("", action))
+    turn = ConversationTurn.private(
+        "tenant", "installation", "jaap", "conversation", "message",
+        "Maak een weekmenuplanner met gekoppelde boodschappenlijst als eva-weekmenu.md.", NOW,
+    )
+    result = model.generate(
+        turn, IdentityProfile("Eva", "Digitale huisgenoot.", ("Wees eerlijk.",), 80),
+        _memory(), (), available_actions=(WRITE,),
+    )
+    assert result.action_call is not None
+    assert result.action_call == action and result.text is None
+    tool = _deferred_tool(phases[0], WRITE)
+    assert "Geef content rechtstreeks als tekst" in tool["description"]
+    validate_schema_value(action.arguments, descriptor.input_schema, "write_programming_file")
+    assert result.action_call.arguments["path"] == "/workspace/eva-weekmenu.md"
+    assert result.action_call.arguments["content"] == content
+    assert content.startswith("# Mijn weekmenu") and content.endswith("\n")
 
 
 def test_model_listing_cannot_claim_unproven_sales_or_product_features(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    # A proposal is private exploration. There is no longer a product release
+    # worker or a publishing tool, and no transaction is authorized here.
     model = PydanticConversationModel(auth_file=tmp_path / "unused-auth.json")
-    interest = PersonalInterestClaim(
-        "tenant",
-        "installation",
-        "jaap",
-        "conversation",
-        "message",
-        "personal-interest:menu",
-        "intent:personal-interest:menu",
-        "Slimme thuistemplates",
-        "Ik wil zelf nuttige digitale producten maken.",
-        "Welke eerste template is bruikbaar?",
-        NOW,
-        1,
+    prototype = "# Weekmenu\n\nMaandag: ___\n"
+    claim = PersonalInterestClaim(
+        "tenant", "installation", "jaap", "conversation", "message",
+        "personal-interest:menu", "intent:personal-interest:menu",
+        "Slimme thuistemplates", "Ik wil zelf nuttige digitale producten maken.",
+        "Welke beschrijving en voorlopige prijs passen bij dit bestand?\n" + prototype, NOW, 1,
     )
-    exploration = CompletedPersonalExploration(
-        interest,
-        PersonalInterestExploration("Maak een weekmenuplanner.", "test-model"),
-        3,
-    )
-    prototype = PersonalPrototype(
-        "Eva's weekmenuplanner",
-        "eva-weekmenu.md",
-        "text/markdown",
-        "# Weekmenu\n\nMaandag: ___\n",
-        "test-model",
-    )
-    claim = PersonalProductReleaseClaim(
-        CompletedPersonalPrototype(
-            PersonalPrototypeClaim(exploration, 4), prototype, 5
-        ),
-        6,
-    )
-    action = ConversationActionCall(
-        "listing-call",
-        "submit_personal_product_listing",
-        {
-            "description": "Een compacte invulbare weekmenuplanner.",
-            "headline": "Weekmenu zonder gedoe",
-            "price_eur_cents": 499,
-            "tags": ["weekmenu", "planner", "boodschappen"],
-        },
-    )
-    bodies: list[dict[str, Any]] = []
+    draft = {
+        "description": "Een compacte invulbare weekmenuplanner.",
+        "headline": "Weekmenu zonder gedoe",
+        "price_eur_cents": 499,
+        "tags": ["weekmenu", "planner", "boodschappen"],
+    }
+    bodies = []
 
-    def request(body: dict[str, Any]) -> tuple[str, ConversationActionCall]:
+    def request(body):
         bodies.append(body)
-        return "", action
+        return json.dumps(draft), None
 
-    monkeypatch.setattr(model, "_request", request)
-
-    listing = model.prepare_product_listing(claim)
-
-    assert listing.price_eur_cents == 499
-    assert listing.tags == ("weekmenu", "planner", "boodschappen")
-    assert prototype.content in bodies[0]["input"][0]["content"]
-    assert "Claim geen klanten, omzet" in bodies[0]["instructions"]
+    monkeypatch.setattr(model, "_request_autonomous", request)
+    listing = json.loads(model.explore(claim).text)
+    assert listing == draft and listing["price_eur_cents"] == 499
+    assert tuple(listing["tags"]) == ("weekmenu", "planner", "boodschappen")
+    body, = bodies
+    assert prototype in body["input"][0]["content"]
+    assert "Claim geen marktonderzoek, klanten, inkomsten" in body["instructions"]
+    assert body["tool_choice"] == "none" and body["tools"] == []
+    monkeypatch.setattr(model, "_request_autonomous", lambda body: (
+        "", ConversationActionCall("listing-call", "submit_personal_product_listing", {}),
+    ))
+    with pytest.raises(ConversationModelError, match="personal exploration returned invalid output"):
+        model.explore(claim)
 
 
 def test_web_research_uses_built_in_search_and_requires_cited_sources(
@@ -2161,7 +2158,8 @@ def test_web_research_uses_built_in_search_and_requires_cited_sources(
     model = PydanticConversationModel(auth_file=tmp_path / "unused-auth.json")
     bodies: list[dict[str, Any]] = []
 
-    def request(body: dict[str, Any]):  # type: ignore[no-untyped-def]
+    def request(body: dict[str, Any], *, output_tokens_limit: int | None):
+        assert output_tokens_limit is None
         bodies.append(body)
         return (
             "# Vergelijking\n\nBronfeit: drie officiële opties. Mijn gevolgtrekking: B.",
@@ -2199,7 +2197,8 @@ def test_web_research_supports_one_named_primary_document(monkeypatch, tmp_path)
     bodies = []
     source = ResearchSource("GitMCP documentation", "https://github.com/idosal/git-mcp")
 
-    def request(body):
+    def request(body, *, output_tokens_limit):
+        assert output_tokens_limit is None
         bodies.append(body)
         return ("# GitMCP\n\nControleer het officiële endpoint en de beperkingen.", (source,), ()), ConversationModelUsage.unmeasured()
 
@@ -2228,11 +2227,11 @@ def test_web_research_preserves_explicit_repository_identity(monkeypatch, tmp_pa
     sources = (ResearchSource("GitMCP", "https://github.com/idosal/git-mcp#readme"),
                ResearchSource("Playwright MCP", "https://github.com/microsoft/playwright-mcp/blob/main/README.md"))
     model = PydanticConversationModel(auth_file=tmp_path / "unused-auth.json")
-    monkeypatch.setattr(model, "_request_research", lambda body: (("# Bronnenonderzoek", sources, ()), ConversationModelUsage.unmeasured()))
+    monkeypatch.setattr(model, "_request_research", lambda body, *, output_tokens_limit: (("# Bronnenonderzoek", sources, ()), ConversationModelUsage.unmeasured()))
     artifact = model.research_current_options(question="Lees beide officiële bronnen.",
         title="GitMCP en Playwright MCP", options=labels, researched_at=NOW)
     assert artifact.sources == sources
-    monkeypatch.setattr(model, "_request_research", lambda body: (("# Onvolledig", sources[:1], ()), ConversationModelUsage.unmeasured()))
+    monkeypatch.setattr(model, "_request_research", lambda body, *, output_tokens_limit: (("# Onvolledig", sources[:1], ()), ConversationModelUsage.unmeasured()))
     with pytest.raises(ConversationModelError, match="primary source for Microsoft Playwright MCP"):
         model.research_current_options(question="Lees beide bronnen.", title="Bronnen",
                                        options=labels, researched_at=NOW)
@@ -2588,7 +2587,8 @@ def test_recorded_research_body_is_the_body_given_to_the_provider(tmp_path, monk
     options = ("https://www.example.com/docs",)
     projected = model.research_request_payload(question=question, options=options)
     captured = []
-    def request(body):
+    def request(body, *, output_tokens_limit):
+        assert output_tokens_limit is None
         captured.append(body)
         return ("Openbare mogelijkheden.", (ResearchSource("Documentatie", options[0]),), ()), ConversationModelUsage.unmeasured()
     monkeypatch.setattr(model, "_request_research", request)
@@ -2608,7 +2608,7 @@ def test_recorded_research_body_is_the_body_given_to_the_provider(tmp_path, monk
 ])
 def test_topic_research_preserves_explicit_source_binding(tmp_path, monkeypatch, mode, option, url, accepted):
     model = PydanticConversationModel(auth_file=tmp_path / "unused")
-    monkeypatch.setattr(model, "_request_research", lambda body: (
+    monkeypatch.setattr(model, "_request_research", lambda body, *, output_tokens_limit: (
         ("Brongebonden antwoord.", (ResearchSource("Primaire bron", url),), ()),
         ConversationModelUsage.unmeasured()))
     arguments = dict(question="Hoe werkt aanwezigheidsdetectie?", title="Detectie",
@@ -2622,7 +2622,7 @@ def test_topic_research_preserves_explicit_source_binding(tmp_path, monkeypatch,
 
 def test_topic_research_requires_citations_not_only_consulted_sources(tmp_path, monkeypatch):
     model = PydanticConversationModel(auth_file=tmp_path / "unused")
-    monkeypatch.setattr(model, "_request_research", lambda body: (
+    monkeypatch.setattr(model, "_request_research", lambda body, *, output_tokens_limit: (
         ("Ongeciteerd antwoord.", (), (ResearchSource("Bron", "https://example.com"),)),
         ConversationModelUsage.unmeasured()))
     with pytest.raises(ConversationModelError, match="cited sources"):

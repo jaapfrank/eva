@@ -20,7 +20,6 @@ import json
 import logging
 import math
 import os
-from functools import lru_cache
 from pathlib import Path
 import re
 import socket
@@ -34,6 +33,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Protocol
 
+from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer
 from eva.application.memory import (
     ConversationMemoryDocument,
     MemoryRetentionReceipt,
@@ -50,6 +50,7 @@ from eva.application.memory_audience import (
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.memory import MemoryRecall, RecalledFact
 from eva.contracts.planning import ConfirmedFact
+from eva.application.preference_feedback import PrivateSources, preference_hint, without_local_adjustments
 
 
 _RECALL_QUERY_TOKEN_LIMIT = 500
@@ -196,22 +197,20 @@ def hindsight_http_json_request(
 _RECALL_ENCODING_SHA256 = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
 
 
-@lru_cache(maxsize=1)
+@idle_tokenizer
 def _recall_tokenizer() -> Any:
     """Use the same verified local vocabulary cache as conversation admission."""
-    import tiktoken
-
     cache_directory = os.environ.get("TIKTOKEN_CACHE_DIR") or str(
         Path(__file__).parent.parent / "model" / "tokenizer_data"
     )
     cache_path = Path(cache_directory) / hashlib.sha1(_RECALL_ENCODING_URL.encode()).hexdigest()
     try:
-        if hashlib.sha256(cache_path.read_bytes()).hexdigest() != _RECALL_ENCODING_SHA256:
+        data = cache_path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != _RECALL_ENCODING_SHA256:
             raise ValueError("tokenizer data hash differs")
     except (OSError, ValueError) as error:
         raise HindsightProjectionProtocolError("recall tokenizer data unavailable or differs") from error
-    os.environ["TIKTOKEN_CACHE_DIR"] = cache_directory
-    return tiktoken.get_encoding("cl100k_base")
+    return from_verified_bytes(data, name="cl100k_base")
 
 
 def _bounded_recall_query(text: str) -> str:
@@ -421,10 +420,11 @@ class HindsightMemoryEngine:
         active_group_consent_resolver: ActiveGroupConsentResolver | None = None,
         active_household_consent_resolver: ActiveHouseholdConsentResolver | None = None,
         private_alias_resolver: Callable[[RecallCurrentFacts], tuple[str, ...]] | None = None,
-        private_source_resolver: Callable[[RecallCurrentFacts, tuple[tuple[str, str, str], ...]], tuple[dict[str, Any], ...]] | None = None,
+        private_source_resolver: Callable[[RecallCurrentFacts, tuple[tuple[str, str, str], ...]], tuple[dict[str, Any], ...] | PrivateSources] | None = None,
         development_projection: Any | None = None,
         exchange_context_resolver: Callable[[ConversationMemoryDocument], str | None] | None = None,
         person_card_file: Path | None = None,
+        private_shield: Callable[[], bool] | None = None,
         person_card_owner_principal_id: str | None = None,
         person_card_tenant_id: str | None = None,
         person_card_installation_id: str | None = None,
@@ -435,6 +435,8 @@ class HindsightMemoryEngine:
         self._private_source_resolver = private_source_resolver
         self._exchange_context_resolver = exchange_context_resolver
         self._person_card_file = person_card_file
+        self._private_shield = private_shield
+        self._person_card_pending = False
         self._person_card_owner_principal_id = person_card_owner_principal_id
         self._person_card_tenant_id = person_card_tenant_id
         self._person_card_installation_id = person_card_installation_id
@@ -596,13 +598,16 @@ class HindsightMemoryEngine:
             )
         if query.audience.kind != "private_person":
             return None
+        shield = self._private_shield
+        if self._private_source_resolver is not None or (shield and shield()):
+            return None
         self._require_private_recall_audience(query)
         principals = self._private_recall_principals(query)
         bank_id = self.ensure_bank(query.tenant_id, query.installation_id)
         style = self._recall_style_mirror(bank_id, query.principal_id)
         if principals != self._private_recall_principals(query):
             return None
-        return style
+        return None if shield and shield() else style
 
     def refresh_owner_person_card(
         self,
@@ -610,46 +615,52 @@ class HindsightMemoryEngine:
         tenant_id: str | None = None,
         installation_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Materialize a compact 0600 owner person & project card from Hindsight for <1ms Presence reads."""
-        card_path = self._person_card_file
-        owner_id = self._person_card_owner_principal_id
-        resolved_tenant = tenant_id or self._person_card_tenant_id
-        resolved_installation = installation_id or self._person_card_installation_id
-        if (
-            card_path is None
-            or not isinstance(owner_id, str)
-            or not owner_id.strip()
-            or not isinstance(resolved_tenant, str)
-            or not resolved_tenant.strip()
-            or not isinstance(resolved_installation, str)
-            or not resolved_installation.strip()
-        ):
+        """Refresh only the configured installation's owner projection."""
+        card_path, owner_id = self._person_card_file, self._person_card_owner_principal_id
+        resolved_tenant = self._person_card_tenant_id
+        resolved_installation = self._person_card_installation_id
+        if (card_path is None or not owner_id or not owner_id.strip()
+                or not resolved_tenant or not resolved_tenant.strip()
+                or not resolved_installation or not resolved_installation.strip()
+                or tenant_id not in (None, resolved_tenant)
+                or installation_id not in (None, resolved_installation)):
             return None
+        with self._cache_lock:
+            generation = self._fast_presence_generation
         now_iso = datetime.now(tz=timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
         query = RecallCurrentFacts(
-            recall_id=f"owner-person-card:{uuid4()}",
-            installation_id=resolved_installation,
-            tenant_id=resolved_tenant,
-            principal_id=owner_id,
+            recall_id=f"owner-person-card:{uuid4()}", installation_id=resolved_installation,
+            tenant_id=resolved_tenant, principal_id=owner_id,
             audience=MemoryAudience.private_person(principal_id=owner_id),
-            conversation_id=(
-                owner_id
-                if owner_id.startswith("telegram:")
-                else f"owner-person-card:{owner_id}"
-            ),
-            project_id=None,
-            query_purpose="owner_person_card",
-            requested_valid_at=now_iso,
-            scope={"kind": "private_person", "principal_id": owner_id},
-            subject_ids=(owner_id,),
-            query_text=(
-                "Wie is de eigenaar, persoonlijke voorkeuren, communicatiestijl, gezin, "
-                "slim huis, apparaten en lopende projecten of vervolgdoelen?\n"
-                "Semantische zoekconcepten: persoon en gezin, communicatievoorkeuren, "
-                "slim huis en koppelingen, lopende projecten en afspraken"
-            ),
+            conversation_id=owner_id if owner_id.startswith("telegram:") else f"owner-person-card:{owner_id}",
+            project_id=None, query_purpose="owner_person_card", requested_valid_at=now_iso,
+            scope={"kind": "private_person", "principal_id": owner_id}, subject_ids=(owner_id,),
+            query_text="Persoon en gezin, communicatievoorkeuren, slim huis, lopende projecten en afspraken",
             maximum_facts=16,
         )
+        if self._private_source_resolver is None:
+            payload = self._standalone_person_card(query)
+        else:
+            from eva.application.human_understanding import owner_card_evidence
+            current = self._with_private_sources(query, self._empty_presence(query))
+            payload = owner_card_evidence(current, resolved_installation)
+        card_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".owner-person-card-", suffix=".tmp", dir=card_path.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            with self._derivative_lock, self._cache_lock:
+                if generation != self._fast_presence_generation:
+                    return None
+                os.replace(tmp_path, card_path)
+                self._person_card_last_refreshed_mono = time.monotonic()
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return payload
+
+    def _standalone_person_card(self, query: RecallCurrentFacts) -> dict[str, Any]:
+        """Legacy Hindsight-only export for installations without a journal."""
         recalled = self.recall_for_presence(query)
         style_mirror = self.read_style_context(query)
         facts: list[str] = []
@@ -673,38 +684,14 @@ class HindsightMemoryEngine:
             facts.append(cleaned)
             if len(facts) >= 14:
                 break
-        payload: dict[str, Any] = {
+        return {
             "contract": "EvaOwnerPersonCard/v1",
-            "updated_at": now_iso,
-            "owner_principal_sha256": hashlib.sha256(owner_id.encode("utf-8")).hexdigest(),
+            "updated_at": query.requested_valid_at,
+            "owner_principal_sha256": hashlib.sha256(query.principal_id.encode("utf-8")).hexdigest(),
             "fact_count": len(facts),
             "facts": facts,
             "style_mirror": style_mirror,
         }
-        card_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".owner-person-card-",
-            suffix=".tmp",
-            dir=str(card_path.parent),
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
-            try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-            os.replace(tmp_path, card_path)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-        with self._cache_lock:
-            self._person_card_last_refreshed_mono = time.monotonic()
-        return payload
 
     def _maybe_schedule_person_card_refresh(
         self,
@@ -720,10 +707,11 @@ class HindsightMemoryEngine:
         now_mono = time.monotonic()
         with self._cache_lock:
             if self._person_card_refresh_inflight:
+                self._person_card_pending |= force
                 return
             if not force and self._person_card_last_refreshed_mono > 0 and (now_mono - self._person_card_last_refreshed_mono) < 900.0:
                 return
-            if not force:
+            if not force and self._private_source_resolver is None:
                 try:
                     st = card_path.stat()
                     if (time.time() - st.st_mtime) < 900.0 and st.st_size > 16:
@@ -744,6 +732,9 @@ class HindsightMemoryEngine:
             finally:
                 with self._cache_lock:
                     self._person_card_refresh_inflight = False
+                    again, self._person_card_pending = self._person_card_pending, False
+                if again:
+                    self._maybe_schedule_person_card_refresh(force=True)
 
         threading.Thread(target=_worker, name="eva-person-card", daemon=True).start()
 
@@ -782,6 +773,8 @@ class HindsightMemoryEngine:
         if (not query.subject_ids or query.principal_id not in query.subject_ids
                 or "observation_binding_sha256" in query.scope):
             return self.recall_for_presence(query)
+        if self._private_shield and self._private_shield():
+            return self._empty_presence(query)
         principals = self._private_recall_principals(query)
         key = self._fast_presence_key(query) + ":" + canonical_sha256(list(principals))
         cached_memory = None
@@ -795,7 +788,7 @@ class HindsightMemoryEngine:
             # a semantic-recall cache. Resolve exact source authority again.
             return self._with_private_sources(query, cached_memory)
         memory = self.recall_for_presence(query)
-        if principals != self._private_recall_principals(query):
+        if (self._private_shield and self._private_shield()) or principals != self._private_recall_principals(query):
             return self._empty_presence(query)
         with self._cache_lock:
             if generation == self._fast_presence_generation:
@@ -808,8 +801,11 @@ class HindsightMemoryEngine:
         """Resolve selected sources and current typed learning on every cache hit."""
         from eva.application.human_understanding import (
             MAX_LEARNING_RECORDS, is_human_understanding_reference,
-            validate_human_understanding_context,
+            current_learning_chain,
         )
+        shield = self._private_shield if query.audience.kind == "private_person" else None
+        if shield and shield():
+            return self._empty_presence(query)
         # Only a source previously resolved under current host authority is
         # known here. A missing imported legacy reference is not deletion proof.
         known_source_references = set()
@@ -843,16 +839,17 @@ class HindsightMemoryEngine:
                 references.extend(complete)
             else:
                 references.append(primary)
-        available = {}
+        available, hint = {}, None
         sources_resolved = False
         if self._private_source_resolver is not None and query.audience.kind == "private_person":
             try:
-                sources = self._private_source_resolver(query, tuple(dict.fromkeys(references)))
+                resolved = self._private_source_resolver(query, tuple(dict.fromkeys(references)))
+                sources = resolved.documents if isinstance(resolved, PrivateSources) else resolved
                 if len(sources) > 3 + MAX_LEARNING_RECORDS:
                     raise HindsightProjectionProtocolError("original and learning source count differs")
                 principals = self._private_recall_principals(query)
                 ordinary_sources = 0
-                for item in sources:
+                for item in without_local_adjustments(sources):
                     reference = (item["principal_id"], item["source_ref"], item["evidence_ref"])
                     learning = is_human_understanding_reference(reference[2])
                     if not learning:
@@ -873,6 +870,8 @@ class HindsightMemoryEngine:
                         raise HindsightProjectionProtocolError("original source scope differs")
                     _canonical_timestamp(item["occurred_at"])
                     available[reference] = item
+                if isinstance(resolved, PrivateSources):
+                    hint = preference_hint(query, resolved.exchanges, principals)
                 sources_resolved = True
             except Exception:
                 _LOGGER.debug("Original private memory sources unavailable")
@@ -883,16 +882,7 @@ class HindsightMemoryEngine:
         enriched, excluded, used_learning, learning_records = [], dict(memory.recall.excluded_reasons), set(), set()
 
         def learning_value(reference, source):
-            context = validate_human_understanding_context(
-                None if source is None else source.get("learning_context"),
-                source_ref=reference[1], evidence_ref=reference[2])
-            selected_record = next(item["record"] for item in context["records"]
-                if (item["source_ref"], item["evidence_ref"]) == reference[1:])
-            if selected_record["recorded_at"] != source["occurred_at"]:
-                raise ValueError("learning source time differs")
-            if (source.get("raw_state") == "compacted"
-                    and selected_record["source_text_sha256"] != source["content_sha256"]):
-                raise ValueError("learning compacted source hash differs")
+            context = current_learning_chain(reference, source)
             head = context["records"][0]
             key = (reference[0], head["source_ref"], head["evidence_ref"])
             records = {(reference[0], item["source_ref"], item["evidence_ref"]) for item in context["records"]}
@@ -956,13 +946,13 @@ class HindsightMemoryEngine:
             [item for item in memory.recall.selected if item.fact_id in ids] + added, start=1)]
         recall = memory.recall.model_copy(update={"selected":selected,"excluded_reasons":excluded,
             "admitted_fact_ids_sha256":canonical_sha256(sorted(ids))}) if added or len(enriched) != len(facts) else memory.recall
-        current = replace(memory, recall=recall, confirmed_facts=tuple(enriched),
+        current = replace(memory, recall=recall, confirmed_facts=tuple(enriched), preference_hint=hint,
             style_mirror=(None if self._private_source_resolver is not None
                 and query.audience.kind == "private_person" else memory.style_mirror))
         if self._development_projection is not None:
             from eva.application.housemate_development import with_current_development
-            return with_current_development(current, query, self._development_projection)
-        return current
+            current = with_current_development(current, query, self._development_projection)
+        return self._empty_presence(query) if shield and shield() else current
 
     @staticmethod
     def _project_partition(installation_id: str, project_id: str) -> str:
@@ -1717,6 +1707,9 @@ class HindsightMemoryEngine:
         )
 
     def _recall_style_mirror(self, bank_id: str, principal_id: str) -> str | None:
+        # Access may have changed during bank creation or semantic retrieval.
+        if self._private_shield and self._private_shield():
+            return None
         mental_model_id = self._style_mirror_id(principal_id)
         status, response = self._request(
             "GET",
@@ -2393,6 +2386,8 @@ class HindsightMemoryEngine:
             audience_tag = self._group_tag(query.audience.group_chat_id)
         else:
             self._require_private_recall_audience(query)
+            if self._private_shield and self._private_shield():
+                return self._empty_presence(query)
             audience_tag = (tuple(self._person_tag(p) for p in private_principals)
                             if len(private_principals) > 1
                             else self._person_tag(query.principal_id))
@@ -2827,7 +2822,8 @@ class HindsightMemoryEngine:
             confirmed_facts=tuple(confirmed),
             style_mirror=(
                 None
-                if group_recall or household_recall
+                # Journal-backed turns accept only current, source-checked revisions.
+                if group_recall or household_recall or self._private_source_resolver is not None
                 else self._recall_style_mirror(global_bank_id, query.principal_id)
             ),
         )

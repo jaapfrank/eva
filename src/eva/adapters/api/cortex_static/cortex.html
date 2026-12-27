@@ -114,23 +114,24 @@
         <div class="kv"><span>Kernstatus</span><span id="st-ready" class="badge">Laden…</span></div>
         <div class="kv"><span>Database</span><span id="st-db" class="muted">—</span></div>
         <div class="kv"><span>Geheugen (Hindsight)</span><span id="st-mem" class="muted">—</span></div>
-        <div class="kv"><span>Actief modelpad</span><span id="st-model" class="muted">—</span></div>
+        <div class="kv"><span>Gekozen gespreksroute</span><span id="st-model" class="muted">—</span></div>
       </section>
     </aside>
 
     <section>
       <div id="pane-overview" class="tab-pane active">
         <div class="panel">
-          <h2>Gezin &amp; Aanwezigheid</h2>
+          <h2>Geregistreerde gezinsleden</h2>
+          <p>Na 30 seconden verdwijnt de privéweergave. <button id="refresh-view" type="button" class="action">Opnieuw ophalen</button></p>
           <div id="members-list" class="muted">Gezinsstatus ophalen…</div>
         </div>
         <div class="panel">
-          <h2>JEPA Causaal Wereldmodel &amp; Titans O(1) Synaptisch Geheugen</h2>
-          <p class="muted">Toont uitsluitend gemeten gebeurtenissen, actieve herinneringsstatus en echte slaapconsolidatie.</p>
-          <div class="kv"><span>Geobserveerde stemming</span><span id="st-mood">—</span></div>
-          <div class="kv"><span>Laatste slaapconsolidatie</span><span id="st-sleep">—</span></div>
+          <h2>Signalen uit de gesprekskern</h2>
+          <p class="muted">De analyse telt geregistreerde signalen en zoekt naar samenhang. Na een herstart is een nieuwe analyse nodig.</p>
+          <div class="kv"><span>Onderzochte signalen</span><span id="st-signals">—</span></div>
+          <div class="kv"><span>Laatste analyse</span><span id="st-sleep">—</span></div>
           <div style="margin-top:10px">
-            <button type="button" class="action" id="btn-sleep">Start geheugenconsolidatie</button>
+            <button type="button" class="action" id="btn-sleep">Analyseer signalen</button>
           </div>
           <p id="sleep-msg" class="muted"></p>
         </div>
@@ -210,25 +211,57 @@
       }
     }
 
+    let revision = 0, expiry;
+    function clearState() {
+      revision++;
+      for (const id of ['st-ready', 'st-db', 'st-mem', 'st-model', 'st-signals', 'st-sleep',
+                        'members-list', 'providers-list', 'devices-list']) {
+        byId(id).textContent = 'Niet beschikbaar';
+      }
+      byId('st-ready').className = 'badge warn';
+      for (const id of ['pf-key', 'pf-label', 'pf-endpoint', 'pf-model', 'vf-secret', 'vf-user', 'vf-device']) byId(id).value = '';
+      for (const id of ['sleep-msg', 'brain-msg', 'net-msg']) byId(id).textContent = '';
+    }
+
     async function refreshState() {
-      const res = await fetch('/internal/v1/dashboard/cortex/state', { credentials: 'same-origin', cache: 'no-store' });
-      if (!res.ok) return;
-      const st = await res.json();
+      if (document.hidden) return;
+      const requested = ++revision;
+      try {
+        const res = await fetch('/internal/v1/dashboard/cortex/state', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(8000) });
+        if (!res.ok) throw new Error();
+        const st = await res.json();
+        if (st.contract !== 'EvaLivingCortexState/v1') throw new Error();
+        if (requested === revision && !document.hidden) renderState(st);
+      } catch {
+        if (requested === revision) clearState();
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => document.hidden ? clearState() : refreshState());
+
+    function renderState(st) {
+      clearTimeout(expiry);
+      expiry = setTimeout(clearState, 30000);
       const arch = st.architecture || {};
       const readyEl = byId('st-ready');
-      readyEl.textContent = arch.runtime_ready ? 'Gereed' : 'Aandacht nodig';
-      readyEl.className = 'badge ' + (arch.runtime_ready ? 'ok' : 'warn');
+      readyEl.textContent = arch.runtime_ready === true ? 'Gereed' : arch.runtime_ready === false ? 'Aandacht nodig' : 'Niet gemeten';
+      readyEl.className = 'badge ' + (arch.runtime_ready === true ? 'ok' : 'warn');
       byId('st-db').textContent = String(arch.database || '—');
       byId('st-mem').textContent = String(arch.memory_projection || '—');
 
       const cp = st.cloud_providers || {};
       const activeConn = (cp.connections || []).find((c) => c.selected);
-      byId('st-model').textContent = activeConn ? `${activeConn.label} (${activeConn.model})` : 'Codex OAuth';
+      const preferred = (st.subscriptions?.providers || []).find((p) => p.selected);
+      byId('st-model').textContent = activeConn
+        ? activeConn.label + (activeConn.check_state === 'budget_blocked' ? ' · geblokkeerd bij €0' : '')
+        : preferred?.name || 'Niet vastgesteld';
 
       const pulse = st.pulse || {};
-      byId('st-mood').textContent = String(pulse.mood || 'rustig');
-      const sl = pulse.last_sleep_consolidation || {};
-      byId('st-sleep').textContent = sl.consolidated_at ? `${sl.cycles_completed || 0} cycli (${sl.consolidated_at})` : 'Nog niet gedraaid';
+      const time = pulse.last_sleep_consolidation?.last_consolidated_at;
+      const valid = typeof time === 'string' && Number.isFinite(Date.parse(time));
+      byId('st-signals').textContent = valid && Number.isSafeInteger(pulse.analyzed_signals) && pulse.analyzed_signals >= 0
+        ? String(pulse.analyzed_signals) : 'Niet gemeten';
+      byId('st-sleep').textContent = valid ? new Date(time).toLocaleString('nl-NL') : 'Geen analyse beschikbaar';
 
       const members = ((st.household_head || {}).members || []).map(
         (m) => `${m.display_name || m.member_id} · rol: ${m.role || 'gezin'}`
@@ -238,7 +271,7 @@
       const provRows = (cp.connections || []).map(
         (c) => `${c.selected ? '★ ' : ''}${c.label} (${c.kind} · ${c.model}) — ${c.check_state}`
       );
-      clearAndRenderRows(byId('providers-list'), provRows, 'Standaard Codex OAuth actief (geen extra modelverbindingen geconfigureerd).');
+      clearAndRenderRows(byId('providers-list'), provRows, 'Geen extra modelverbindingen geconfigureerd.');
 
       const devs = ((st.home_proprioception || {}).devices || []).map(
         (d) => `${d.display_name || d.device_id} (${d.ip || 'lokaal'}) — ${d.consent_status || 'ontdekt'}`
@@ -247,6 +280,8 @@
     }
 
     async function postJson(url, body) {
+      const requested = revision;
+      if (document.hidden) throw new DOMException('Weergave gesloten', 'AbortError');
       const res = await fetch(url, {
         method: 'POST',
         credentials: 'same-origin',
@@ -254,7 +289,11 @@
         body: JSON.stringify(body),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || 'Verzoek mislukt');
+      if (requested !== revision || document.hidden) throw new DOMException('Weergave gesloten', 'AbortError');
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) clearState();
+        throw new Error(res.status === 403 ? 'Privéweergave niet beschikbaar.' : 'Verzoek mislukt.');
+      }
       return data;
     }
 
@@ -286,13 +325,16 @@
     byId('pf-kind').addEventListener('change', syncProviderPresetFields);
     syncProviderPresetFields();
 
+    byId('refresh-view').addEventListener('click', refreshState);
     byId('btn-sleep').addEventListener('click', async () => {
-      byId('sleep-msg').textContent = 'Geheugenconsolidatie starten…';
+      byId('sleep-msg').textContent = 'Signalen analyseren…';
       try {
-        await postJson('/internal/v1/dashboard/cortex/sleep-consolidate', {});
-        byId('sleep-msg').textContent = 'Geheugenconsolidatie voltooid.';
+        const result = await postJson('/internal/v1/dashboard/cortex/sleep-consolidate', {});
+        if (!result.pulse?.last_sleep_consolidation?.last_consolidated_at) throw new Error('Analyse niet bevestigd.');
+        byId('sleep-msg').textContent = 'Analyse voltooid.';
         await refreshState();
       } catch (err) {
+        if (err.name === 'AbortError' || document.hidden) return;
         byId('sleep-msg').textContent = String(err.message || err);
       }
     });
@@ -315,7 +357,7 @@
         });
         byId('pf-key').value = '';
         const conns = ((data && data.cloud_providers && data.cloud_providers.connections) || []);
-        const matched = conns.find((c) => c.kind === reqKind && c.label === reqLabel && c.model === reqModel);
+        const matched = conns.find((c) => c.id && c.id === data.configured_connection_id);
         if (matched && matched.selected && matched.check_state === 'ready') {
           byId('brain-msg').textContent = 'Modelverbinding geverifieerd en geactiveerd.';
         } else if (matched && matched.check_state && matched.check_state !== 'unchecked') {
@@ -325,6 +367,8 @@
         }
         await refreshState();
       } catch (err) {
+        if (err.name === 'AbortError' || document.hidden) return;
+        byId('pf-key').value = '';
         byId('brain-msg').textContent = String(err.message || err);
       }
     });
@@ -335,6 +379,7 @@
         byId('brain-msg').textContent = 'Standaard Codex OAuth geselecteerd.';
         await refreshState();
       } catch (err) {
+        if (err.name === 'AbortError' || document.hidden) return;
         byId('brain-msg').textContent = String(err.message || err);
       }
     });
@@ -346,6 +391,7 @@
         byId('net-msg').textContent = String(r.message || 'Netwerkscan gereed.');
         await refreshState();
       } catch (err) {
+        if (err.name === 'AbortError' || document.hidden) return;
         byId('net-msg').textContent = String(err.message || err);
       }
     });
@@ -360,9 +406,10 @@
           secret_value: byId('vf-secret').value,
         });
         byId('vf-secret').value = '';
-        byId('net-msg').textContent = String(r.message || 'Opgeslagen in kluis.');
+        byId('net-msg').textContent = r.message ? 'Opgeslagen in kluis.' : 'Opslag niet bevestigd.';
         await refreshState();
       } catch (err) {
+        if (err.name === 'AbortError' || document.hidden) return;
         byId('net-msg').textContent = String(err.message || err);
       }
     });

@@ -69,13 +69,15 @@ class RepairObservation:
 
     @staticmethod
     def _trace_frames(error, root: Path) -> list[tuple[str, str, str]]:
+        from eva.application.component_improvements import _active_sources, component_source
+        installed = {file: name for name, file in _active_sources(root).items()}
         frames = []
         trace = error.__traceback__
         while trace is not None:
             path = Path(trace.tb_frame.f_code.co_filename)
             try:
-                relative = path.resolve().relative_to(root).as_posix()
-                raw = path.read_bytes()
+                relative = installed.get(path) or path.resolve().relative_to(root).as_posix()
+                raw = component_source(root, relative).read_bytes()
             except (OSError, ValueError):
                 pass
             else:

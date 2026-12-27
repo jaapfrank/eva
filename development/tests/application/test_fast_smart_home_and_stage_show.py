@@ -130,6 +130,8 @@ def test_smart_home_fast_climate_lights_automations_and_security(
                         item["attributes"]["temperature"] = payload["temperature"]
                     elif domain == "light" and service == "turn_on":
                         item["state"] = "on"
+                        if "color_temp_kelvin" in payload:
+                            item["attributes"]["color_temp_kelvin"] = payload["color_temp_kelvin"]
                         if "brightness_pct" in payload:
                             item["attributes"]["brightness"] = round(payload["brightness_pct"] * 2.55)
                     elif domain == "light" and service == "turn_off":
@@ -196,7 +198,10 @@ def test_smart_home_fast_climate_lights_automations_and_security(
         ),
     )
     assert r_light.output["status"] == "verified"
-    assert r_light.output["entities"][0]["state"] == "on"
+    entities = r_light.output["entities"]
+    assert isinstance(entities, list) and isinstance(entities[0], dict)
+    assert entities[0]["state"] == "on"
+    assert str(entities[0]["color_temp_kelvin"]) == "2700"
 
     # 4. List automations
     r_auto = fast.execute(
@@ -972,6 +977,9 @@ def test_foreground_timing_distinguishes_slow_source_from_model_without_content(
 
     records = []
     requests = []
+    # This fixture measures two model phases. The deployment's learned-control
+    # shortcut deliberately returns the first verified reading without phase two.
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
     question = _private_turn("Wat is de temperatuur in de proefruimte?")
     model_receipts = []
     secret = "sensitive-fixture-not-for-journal"

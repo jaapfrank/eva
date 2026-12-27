@@ -29,6 +29,8 @@ def _has_explicit_owner_authority(access: Any, runtime: Any) -> bool:
 
 
 def _resolve_ledger(runtime: Any) -> HouseholdObservationLedger:
+    if getattr(runtime, "_background_work_enabled", True) is False:
+        raise HTTPException(status_code=503, detail="Household observation inactive on reserve")
     ledger = getattr(runtime, "_household_observation", None)
     if isinstance(ledger, HouseholdObservationLedger):
         return ledger

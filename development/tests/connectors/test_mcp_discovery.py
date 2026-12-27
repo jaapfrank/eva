@@ -165,10 +165,11 @@ def test_metatool_enforces_the_registered_input_schema(monkeypatch):
 
 def test_revocation_blocks_dispatch_and_new_reads_but_allows_admitted_effect_readback(monkeypatch):
     registry = Registry()
-    calls = []
+    calls, rpc_ids = [], []
     def request_json(self, method, path, payload):
         if method == "GET":
             return {"tools": ROWS, "nextCursor": None}
+        rpc_ids.append(payload["id"])
         calls.append(payload["params"])
         return {"jsonrpc": "2.0", "id": payload["id"],
                 "result": {"structuredContent": {"value": "already changed"}}}
@@ -183,7 +184,12 @@ def test_revocation_blocks_dispatch_and_new_reads_but_allows_admitted_effect_rea
         )))
         commands[mode] = _request(prepared)
     dispatch = asyncio.run(adapter.execute(commands["effect"]))
-    assert calls == [{"name": "service.change", "arguments": {"key": "entry", "value": "already changed"}}]
+    assert len(rpc_ids) == 1
+    assert calls == [{
+        "name": "service.change",
+        "arguments": {"key": "entry", "value": "already changed"},
+        "_meta": {"eva_effect_key": canonical_sha256({"rpc_id": rpc_ids[0]})},
+    }]
     registry.revoked = True
     for command in commands.values():
         with pytest.raises(ConversationConflict, match="revoked"):
@@ -193,6 +199,8 @@ def test_revocation_blocks_dispatch_and_new_reads_but_allows_admitted_effect_rea
     observation = asyncio.run(adapter.observe(commands["effect"], dispatch))
     assert observation.observed == {"value": "already changed"}
     assert [call["name"] for call in calls] == ["service.change", "service.lookup"]
+    assert len(rpc_ids) == 2 and rpc_ids[0] != rpc_ids[1]
+    assert calls[1]["_meta"] == {"eva_effect_key": canonical_sha256({"rpc_id": rpc_ids[1]})}
     assert registry.resolved[-1] == (commands["effect"].tool_configuration_sha256, "observe")
 
 

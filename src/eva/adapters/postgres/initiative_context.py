@@ -5,6 +5,7 @@ No connector is contacted, task resumed, or observation promoted to current trut
 """
 from datetime import UTC, datetime, timedelta
 import hashlib
+from itertools import groupby
 import re
 from zoneinfo import ZoneInfo
 
@@ -195,17 +196,33 @@ def read_private_initiative_context(connection, scope: TimelineScope,
     e, c = operational_events, operational_checkpoints
     source = e.c.payload["data"]["source"].astext
     entity = e.c.payload["data"]["payload"]["entity_id"].astext
-    latest_entities = sa.select(e).where(
+    from eva.adapters.postgres.initiative_attention import SAME_SECOND_LIMIT, latest_push
+    # Group before reading payloads. Keep at most one second per entity and
+    # inspect its original source times, just like the selected attention.
+    filters = (
         e.c.tenant_id == scope.tenant_id, e.c.installation_id == scope.installation_id,
         e.c.event_type == "SENSORY_EVENT_OBSERVED",
         source.in_(("home_assistant", "home-assistant")),
         e.c.payload["data"]["event_type"].astext == "state_changed",
         e.c.occurred_at >= now - timedelta(hours=24), e.c.occurred_at <= now,
         entity.is_not(None),
-    ).distinct(source, entity).order_by(source, entity, e.c.occurred_at.desc(), e.c.sequence.desc()).subquery()
-    rows = connection.execute(sa.select(latest_entities).order_by(
-        latest_entities.c.occurred_at.desc(), latest_entities.c.thread_id
-    ).limit(_OBSERVATIONS + 1)).mappings().all()
+    )
+    newest = sa.func.max(e.c.occurred_at)
+    heads = sa.select(source.label("origin"), entity.label("device"), newest.label("stamp")).where(
+        *filters).group_by(source, entity).order_by(newest.desc(), source, entity).limit(_OBSERVATIONS + 1).subquery()
+    tied = sa.select(e.c.payload, e.c.payload_sha256, e.c.occurred_at).where(
+        *filters, source == heads.c.origin, entity == heads.c.device, e.c.occurred_at == heads.c.stamp,
+    ).correlate(heads).limit(SAME_SECOND_LIMIT + 1).lateral()
+    candidates = connection.execute(sa.select(heads, tied).select_from(heads.join(tied, sa.true())).order_by(
+        heads.c.stamp.desc(), heads.c.origin, heads.c.device))
+    rows = []
+    uncertain = False
+    for _, group in groupby(candidates, lambda row: (row.origin, row.device)):
+        current = latest_push(list(group))
+        if current is None:
+            uncertain = True
+        else:
+            rows.append(current._mapping)
     # Only the current host-bound reader may provide this non-HA source. Keep
     # one bounded typed source ahead of household history; do not invent an entity.
     if (not isinstance(maintenance_observations, tuple) or len(maintenance_observations) > 1
@@ -310,7 +327,7 @@ def read_private_initiative_context(connection, scope: TimelineScope,
             "own_orientation_history_source": "same-owner completed WILL_DECIDED with measured model usage; contacts use separate history",
             "household_observation_window_hours": 24,
             "observations_are_current_proof": False,
-            "observations_truncated": len(rows) + len(maintenance_observations) > _OBSERVATIONS,
+            "observations_truncated": uncertain or len(rows) + len(maintenance_observations) > _OBSERVATIONS,
             "commitments_truncated": len(goals) > _COMMITMENTS,
             "own_work_source": "same-scope exact-owner admitted durable commitments only",
             "commitment_selection": "unresolved first by deadline, then recent closed within 24h; older closed history retained",

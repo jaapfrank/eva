@@ -36,7 +36,7 @@ MODEL_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
         'preset_id': 'openai_api',
         'kind': 'openai_compatible',
         'label': 'OpenAI Platform API',
-        'default_model': 'gpt-6.2-astra',
+        'default_model': 'gpt-6.3-astra',
         'default_endpoint': 'https://api.openai.com/v1',
         'requires_api_key': True,
         'hint_nl': 'Rechtstreeks via het officiële OpenAI Platform met een eigen API-sleutel.',

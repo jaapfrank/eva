@@ -8,13 +8,17 @@ the verified AgentMail owner principal.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from typing import Any, cast
 
 from eva.contracts.base import JsonValue
+from eva.application.initiative_execution import current_initiative
+from eva.application.resident_attention import ResidentAttentionPolicy, _inside_quiet_hours
 
+from eva.adapters.postgres.heartbeat_claim import latest_outcome, spent_once
 from eva.adapters.postgres.household_triggers import (
     HouseholdTrigger,
     HouseholdTriggerStore,
@@ -42,7 +46,11 @@ _MAX_MATCH_CONFIG_BYTES = 2048
 CRONJOB_MANAGE_DESCRIPTOR = ConversationToolDescriptor(
     CRONJOB_MANAGE_ACTION,
     "Beheer timers, terugkerende cron-taken, e-mail/agenda-triggers en optionele "
-    "thuiskomst- of smart-home-herinneringen via EvaHeartbeat (per persoon).",
+    "thuiskomst- of smart-home-herinneringen via EvaHeartbeat (per persoon). "
+    "Gebruik one_shot voor een afgesproken oefenmoment of huiswerkherinnering. Geef in message het "
+    "vak, het concrete doel en zo nodig een eerste oefenvraag. Voor calendar filtert match_config.keyword "
+    "de afspraak en bepaalt lead_minutes de voorsprong. Gebruik {summary} in message voor het onderwerp. "
+    "Verzin geen toetsdatum. Een herinnering plannen is geen bewijs van aflevering.",
     cast(
         dict[str, JsonValue],
         {
@@ -70,7 +78,30 @@ CRONJOB_MANAGE_DESCRIPTOR = ConversationToolDescriptor(
 )
 
 
-def _serialize_trigger(trig: HouseholdTrigger) -> dict[str, Any]:
+_WORK_GUIDANCE = (
+    "Deze timer geeft alleen een herinnering. Gebruik voor uit te voeren opdrachten "
+    "schedule_digital_work als die voor deze persoon beschikbaar is. "
+    "Maak daarvoor geen vervangende herinnering."
+)
+
+
+def cronjob_descriptor(agent_available: bool) -> ConversationToolDescriptor:
+    if agent_available:
+        return CRONJOB_MANAGE_DESCRIPTOR
+    schema = dict(CRONJOB_MANAGE_DESCRIPTOR.input_schema)
+    properties = dict(cast(dict[str, JsonValue], schema["properties"]))
+    for key in ("prompt", "max_tokens"):
+        properties.pop(key)
+    properties["execution_mode"] = {"type": "string", "enum": ["deterministic"]}
+    schema["properties"] = properties
+    return replace(
+        CRONJOB_MANAGE_DESCRIPTOR, input_schema=schema,
+        description=CRONJOB_MANAGE_DESCRIPTOR.description + " " + _WORK_GUIDANCE,
+        completion_guidance="Bevestig alleen de planning. Alleen last_outcome=delivered bevestigt aflevering.",
+    )
+
+
+def _serialize_trigger(trig: HouseholdTrigger, now: datetime) -> dict[str, Any]:
     return {
         "trigger_id": trig.trigger_id,
         "principal_id": trig.principal_id,
@@ -82,6 +113,9 @@ def _serialize_trigger(trig: HouseholdTrigger) -> dict[str, Any]:
         "cron_expr": trig.cron_expr,
         "fire_at": None if trig.fire_at is None else trig.fire_at.isoformat(),
         "fire_count": trig.fire_count,
+        "last_outcome": latest_outcome(trig, now),
+        **({"last_condition": {key: trig.match_config["_condition"][key] for key in ("status", "checked_at")}}
+           if "_condition" in trig.match_config else {}),
         "last_fired_at": None if trig.last_fired_at is None else trig.last_fired_at.isoformat(),
     }
 
@@ -90,9 +124,14 @@ def _parse_iso_utc(raw: str, tz_name: str) -> datetime:
     cleaned = raw.strip()
     if cleaned.endswith("Z"):
         cleaned = cleaned[:-1] + "+00:00"
+    if "T" not in cleaned and " " not in cleaned:
+        raise ValueError("Geef ook de kloktijd op")
     dt = datetime.fromisoformat(cleaned)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=resolve_timezone(tz_name))
+        if (dt.utcoffset() != dt.replace(fold=1).utcoffset()
+                or dt.astimezone(timezone.utc).astimezone(dt.tzinfo) != dt):
+            raise ValueError("De lokale kloktijd bestaat niet of komt dubbel voor. Controleer de UTC-offset.")
     return dt.astimezone(timezone.utc)
 
 
@@ -131,11 +170,33 @@ class CronjobManageConversation:
         settings_dir: Path | None = None,
         agentmail_owner_principal_id: str | None = None,
         clock: Any = None,
+        agent_available: bool = False,
+        attention_policy: ResidentAttentionPolicy | None = None,
     ) -> None:
         self.store = store
+        self._agent_available = agent_available
+        self._attention_policy = attention_policy
         self._settings_dir = settings_dir
         self._agentmail_owner_principal_id = (agentmail_owner_principal_id or "").strip() or None
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def _timer_conflict(self, call, when: datetime, now: datetime) -> ConversationActionReceipt | None:
+        def declined(reason, answer):
+            return ConversationActionReceipt(call, {"status": "invalid_input", "action_admitted": False,
+                "time_conflict": reason, "answer": answer})
+
+        if when < now - timedelta(seconds=60):
+            return declined("past", "Dat tijdstip is al voorbij. Wanneer zal ik je eraan herinneren?")
+        policy = self._attention_policy
+        if policy is None:
+            return None
+        local = when.astimezone(resolve_timezone(policy.timezone_name))
+        if _inside_quiet_hours(local.time(), policy.quiet_start, policy.quiet_end):
+            day = local.date() + timedelta(days=int(local.time() >= policy.quiet_start))
+            alternative = datetime.combine(day, policy.quiet_end, tzinfo=local.tzinfo)
+            return declined("quiet", f"Om {local:%H.%M} valt de herinnering in de nachtrust. "
+                            f"Zal ik de herinnering op {alternative:%d-%m om %H.%M} zetten?")
+        return None
 
     def _load_members(self) -> list[dict[str, Any]]:
         if self._settings_dir is None:
@@ -179,6 +240,7 @@ class CronjobManageConversation:
         if caller_role != "gezinshoofd":
             raise ConversationConflict("Alleen het gezinshoofd mag triggers voor een ander gezinslid instellen")
         needle = target_member.strip().lower()
+        candidates = []
         for member in self._load_members():
             if str(member.get("status") or "") != "active":
                 continue
@@ -188,7 +250,11 @@ class CronjobManageConversation:
                 str(member.get("principal_id") or "").strip().lower(),
             }
             if needle in names and member.get("principal_id"):
-                return str(member["principal_id"]).strip()
+                candidates.append(str(member["principal_id"]).strip())
+        if len(candidates) == 1:
+            return candidates[0]
+        if candidates:
+            raise ConversationConflict("Meer dan één actief gezinslid heeft deze naam")
         raise ConversationConflict(f"Onbekend actief gezinslid voor trigger: {target_member}")
 
     def available_for(self, turn: ConversationTurn) -> bool:
@@ -204,6 +270,15 @@ class CronjobManageConversation:
     @staticmethod
     def contact_reply_allowed(turn: ConversationTurn, receipt: ConversationActionReceipt) -> bool:
         return receipt.call.name == CRONJOB_MANAGE_ACTION
+
+    def can_continue_after(self, turn: ConversationTurn, receipt: ConversationActionReceipt) -> bool:
+        # Keep the existing turn open for an authorized work tool. No timer was admitted.
+        return (
+            receipt.call.name == CRONJOB_MANAGE_ACTION
+            and receipt.output.get("status") == "invalid_input"
+            and receipt.output.get("action_admitted") is False
+            and self.available_for(turn)
+        )
 
     def execute(self, turn: ConversationTurn, call: ConversationActionCall) -> ConversationActionReceipt:
         role, caller_pid = self._resolve_caller(turn)
@@ -224,7 +299,7 @@ class CronjobManageConversation:
             items = self.store.list_triggers(principal_id=scope_pid)
             return ConversationActionReceipt(
                 call,
-                {"status": "ok", "action": "list", "count": len(items), "triggers": [_serialize_trigger(t) for t in items]},
+                {"status": "ok", "action": "list", "count": len(items), "triggers": [_serialize_trigger(t, now) for t in items]},
             )
 
         if action in ("pause", "resume", "remove"):
@@ -240,8 +315,10 @@ class CronjobManageConversation:
                 existing = self.store.get_trigger(tid)
                 if existing is None or (scope_pid is not None and existing.principal_id != scope_pid):
                     raise ConversationConflict("Trigger niet gevonden of geen toegang")
-                if existing.trigger_kind == "one_shot" and existing.status == "completed":
-                    raise ConversationConflict("Een afgeronde one_shot timer kan niet worden hervat")
+                if spent_once(existing):
+                    raise ConversationConflict("Controleer de laatste aflevering voordat je een nieuwe timer instelt")
+                if existing.execution_mode == "agent" and not self._agent_available:
+                    raise ConversationConflict(_WORK_GUIDANCE)
                 if existing.trigger_kind == "cron" and existing.cron_expr:
                     try:
                         new_fire = next_cron_fire_utc(existing.cron_expr, existing.timezone_name, now)
@@ -249,6 +326,10 @@ class CronjobManageConversation:
                         raise ConversationConflict(str(exc)) from None
                 else:
                     new_fire = existing.fire_at
+                    if existing.trigger_kind == "one_shot" and new_fire and existing.execution_mode == "deterministic":
+                        issue = self._timer_conflict(call, new_fire, now)
+                        if issue:
+                            return issue
                 updated = self.store.set_status(
                     tid, "active", principal_id=scope_pid, now=now, fire_at=new_fire, update_fire_at=(existing.trigger_kind == "cron")
                 )
@@ -256,7 +337,7 @@ class CronjobManageConversation:
                 updated = self.store.set_status(tid, "paused", principal_id=scope_pid, now=now)
             if updated is None:
                 raise ConversationConflict("Trigger niet gevonden of geen toegang")
-            return ConversationActionReceipt(call, {"status": updated.status, "trigger": _serialize_trigger(updated)})
+            return ConversationActionReceipt(call, {"status": updated.status, "trigger": _serialize_trigger(updated, now)})
 
         if action == "add":
             kind = str(args.get("trigger_kind") or "one_shot").strip().lower()
@@ -267,6 +348,10 @@ class CronjobManageConversation:
             mode = str(args.get("execution_mode") or "deterministic").strip().lower()
             if mode not in VALID_EXECUTION_MODES:
                 raise ConversationConflict(f"Ongeldig execution_mode: {mode}")
+            if (mode == "agent" and not self._agent_available) or (mode == "deterministic" and args.get("prompt")):
+                return ConversationActionReceipt(call, {
+                    "status": "invalid_input", "action_admitted": False, "instruction": _WORK_GUIDANCE,
+                })
             name = str(args.get("name") or args.get("message") or "").strip()[:160]
             if not name:
                 raise ConversationConflict("Naam of bericht is verplicht voor een nieuwe trigger")
@@ -304,6 +389,16 @@ class CronjobManageConversation:
                     raise ConversationConflict(f"Ongeldig fire_at tijdstip: {exc}") from None
 
             match_cfg = _validate_match_config(args.get("match_config"))
+            if kind == "one_shot" and mode == "deterministic" and fire_at is not None:
+                issue = self._timer_conflict(call, fire_at, now)
+                if issue:
+                    return issue
+                if (target_pid == caller_pid and turn.audience.kind == "private_person"
+                        and turn.project_id is None and current_initiative() is None
+                        and turn.conversation_id.startswith(("dashboard:", "telegram:"))
+                        and not turn.conversation_id.startswith("telegram:-")):
+                    # Only the host stamps a self-request. Model input cannot set private match fields.
+                    match_cfg["_requested_by_recipient"] = caller_pid
             if kind == "arrival" and args.get("target_member") and "person_name" not in match_cfg:
                 match_cfg["person_name"] = str(args["target_member"]).strip()
             raw_tok_in = args.get("max_tokens", MAX_AGENT_TOKENS)
@@ -321,9 +416,9 @@ class CronjobManageConversation:
                 timezone_name=tz_name, cron_expr=cron_expr, fire_at=fire_at,
                 match_config=match_cfg, action_payload=action_payload, now=now,
             )
-            return ConversationActionReceipt(call, {"status": "created", "trigger": _serialize_trigger(created)})
+            return ConversationActionReceipt(call, {"status": "created", "trigger": _serialize_trigger(created, now)})
 
         raise ConversationConflict(f"Onbekende cronjob_manage actie: {action}")
 
 
-__all__ = ["CRONJOB_MANAGE_ACTION", "CRONJOB_MANAGE_DESCRIPTOR", "CronjobManageConversation"]
+__all__ = ["CRONJOB_MANAGE_ACTION", "CRONJOB_MANAGE_DESCRIPTOR", "CronjobManageConversation", "cronjob_descriptor"]

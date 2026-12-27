@@ -241,7 +241,8 @@ def test_holostage_state_exposes_observation_summary_only_to_explicit_owner(
     assert gate.status_code == 200
     assert "Apparaat nog niet gekoppeld" in gate.text
     assert 'id="pair-form"' in gate.text
-    assert "Gezinshoofd Cockpit (localhost:44711)" in gate.text
+    assert 'href="http://127.0.0.1:8765/"' in gate.text
+    assert pair_token not in gate.text
 
     sess_https = fresh_client.post(
         "/internal/v1/dashboard/holostage/session",

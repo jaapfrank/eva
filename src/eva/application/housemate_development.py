@@ -28,7 +28,8 @@ def _time(value):
 
 def _deltas(sources, principals, now):
     current = {}
-    for source in sources:
+    from eva.application.preference_feedback import without_local_adjustments
+    for source in without_local_adjustments(sources):
         principal = source.get("principal_id")
         if principal not in principals:
             continue

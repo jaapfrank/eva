@@ -120,3 +120,28 @@ def test_history_is_read_only_server_bound_and_not_cacheable():
         op = url.partition("?")[0].rsplit("/", 1)[-1]
         assert client.post(url, headers=_local_headers(op), json=payload).status_code == 422
     assert len(calls) == 1
+
+
+def test_trace_needs_local_proof_for_this_route_and_no_browser_scope(monkeypatch):
+    calls = []
+    def history(runtime):
+        calls.append(True)
+        return {"traces": ["fixture"]}
+
+    monkeypatch.setattr("eva.bootstrap.dashboard_learning.conversation_history", history)
+    app = FastAPI()
+    install_dashboard_work(app, access=DashboardAccess(FIXTURE_TOKEN), runtime=object())
+    url = "/internal/v1/dashboard/work/traces"
+    client = TestClient(app, client=("127.0.0.1", 51000))
+    headers = owner_work_headers("POST", url)
+    assert client.post(url, json={}).status_code == 401
+    assert client.post(url, json={}, headers={"Authorization": headers["Authorization"]}).status_code == 403
+    assert client.post(url, json={}, headers=owner_work_headers("POST", url + "_other")).status_code == 403
+    assert client.post(url, json={}, headers={**headers, "Origin": "https://other.invalid"}).status_code == 403
+    assert client.post(url, json={"owner": "other"}, headers=headers).status_code == 422
+    assert client.post(url + "?scope=other", json={}, headers=headers).status_code == 422
+    assert TestClient(app, client=("192.0.2.1", 51000)).post(url, json={}, headers=headers).status_code == 403
+    assert not calls
+    response = client.post(url, json={}, headers=headers)
+    assert response.json() == {"traces": ["fixture"]} and response.headers["cache-control"] == "no-store"
+    assert calls == [True]

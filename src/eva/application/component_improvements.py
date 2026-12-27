@@ -5,6 +5,15 @@ import hashlib
 import re
 
 
+_INSTALLED_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _active_sources(root: Path):
+    # Worktrees and independent review copies must keep their own exact bytes.
+    from eva.operations.aide2_source import ACTIVE_SOURCES
+    return ACTIVE_SOURCES if root == _INSTALLED_ROOT else {}
+
+
 def component_source(root, relative):
     if not isinstance(relative, str) or (relative and (
             not re.fullmatch(r"[A-Za-z0-9_.\-/]{1,240}", relative)
@@ -16,10 +25,25 @@ def component_source(root, relative):
             break
         if part.is_symlink():
             raise ValueError("component source cannot follow symbolic links")
+    active = _active_sources(root).get(relative)
+    if active is not None:
+        # Only the trusted loader can replace an exact module, never a caller.
+        if (not relative.endswith(".py") or active.resolve(strict=True) != active
+                or active.parts[-len(Path(relative).parts):] != Path(relative).parts):
+            raise ValueError("active component differs or uses a symbolic link")
+        return active
     target = target.resolve(strict=True)
     if not target.is_relative_to(root.resolve(strict=True)):
         raise ValueError("component source escapes installed package")
     return target
+
+
+class UnsupportedComponentSource(ValueError):
+    """A safe installed path is outside the component reader's file contract."""
+
+
+def _readable_source(target: Path) -> bool:
+    return target.suffix == ".py" and target.is_file() and target.stat().st_size <= 1_048_576
 
 
 def read_component(root, path, start_line=1):
@@ -27,14 +51,21 @@ def read_component(root, path, start_line=1):
     if type(start_line) is not int or start_line < 1:
         raise ValueError("source line must be positive")
     if target.is_dir():
-        children = sorted(p for p in target.iterdir() if not p.is_symlink()
-                          and p.name != "__pycache__" and (p.is_dir() or p.suffix == ".py"))
-        return {"kind": "directory", "path": path,
-                "entries": [{"path": p.relative_to(root).as_posix(),
-                             "kind": "directory" if p.is_dir() else "python"} for p in children[:100]],
-                "truncated": len(children) > 100}
-    if target.suffix != ".py" or target.stat().st_size > 1_048_576:
-        raise ValueError("component source must be a bounded Python file")
+        entries = {p.relative_to(root).as_posix(): p for p in target.iterdir()
+                   if not p.is_symlink() and p.name != "__pycache__"}
+        for name in _active_sources(root):
+            if (root / name).parent == target:
+                try:
+                    entries[name] = component_source(root, name)
+                except (OSError, ValueError):
+                    entries.pop(name, None)  # Never advertise a stale base copy.
+        children = [{"path": name, "kind": "directory" if child.is_dir() else "python"}
+                    for name, child in sorted(entries.items()) if child.is_dir() or _readable_source(child)]
+        end = start_line + 99
+        return {"kind": "directory", "path": path, "entries": children[start_line - 1:end],
+                "truncated": len(children) > end, "next_line": end + 1 if len(children) > end else None}
+    if not _readable_source(target):
+        raise UnsupportedComponentSource("component source must be a bounded Python file")
     raw = target.read_bytes()
     return read_component_content(path, raw, start_line=start_line)
 
@@ -197,3 +228,65 @@ def bind_selected_release(package, selection):
     payload["development_selection"] = selection
     payload["development_selection_sha256"] = canonical_sha256(selection)
     return {**payload, "candidate_package_sha256": canonical_sha256(payload)}
+
+
+def installed_source_page(arguments, output) -> bool:
+    """Only recognize bounded, literal pages of the installed reader in historical context."""
+    if (set(output) != {"status", "scope", "component_step", "operation_result"}
+            or output["status"] != "verified" or output["scope"] != "source_read"
+            or type(output["component_step"]) is not int or output["component_step"] < 0
+            or not set(arguments).issubset({"path", "start_line", "resource_path"})
+            or arguments.get("resource_path") not in (None, "")):
+        return False
+    result, path = output["operation_result"], arguments.get("path")
+    start = arguments.get("start_line")
+    if start is None:
+        start = 1
+    if (not isinstance(result, dict) or result.get("path") != path or not isinstance(path, str)
+            or type(start) is not int or start < 1 or len(path) > 240
+            or path.startswith(("/", "saved_artifact_", "procedure-reference:"))
+            or (path and (not re.fullmatch(r"[A-Za-z0-9_./-]+", path)
+                          or any(p in {"", ".", ".."} for p in path.split("/"))))):
+        return False
+    if result.get("kind") == "directory":
+        return _installed_directory_page(path, start, result)
+    if (set(result) != {"kind", "path", "source_sha256", "start_line", "total_lines", "content", "next_line"}
+            or result["kind"] != "python" or not path.endswith(".py")
+            or not isinstance(result["source_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", result["source_sha256"])
+            or type(result["start_line"]) is not int or type(result["total_lines"]) is not int
+            or result["start_line"] != start or start > result["total_lines"]
+            or not isinstance(result["content"], str)
+            or not 0 < len(result["content"].encode("utf-8")) <= 16_000):
+        return False
+    count = len(result["content"].splitlines())
+    following = start + count
+    return (1 <= count <= 160 and following <= result["total_lines"] + 1
+            and (result["next_line"] is None or type(result["next_line"]) is int)
+            and result["next_line"] == (following if following <= result["total_lines"] else None))
+
+
+def _installed_directory_page(path: str, start: int, result: dict) -> bool:
+    rows = result.get("entries")
+    if (set(result) != {"kind", "path", "entries", "truncated", "next_line"}
+            or not isinstance(rows, list) or not 1 <= len(rows) <= 100
+            or type(result["truncated"]) is not bool):
+        return False
+    if result["truncated"]:
+        if len(rows) != 100 or type(result["next_line"]) is not int or result["next_line"] != start + 100:
+            return False
+    elif result["next_line"] is not None:
+        return False
+    parent = path + "/" if path else ""
+    previous = ""
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"path", "kind"} or row["kind"] not in ("directory", "python"):
+            return False
+        name = row["path"]
+        if (not isinstance(name, str) or not name.startswith(parent) or name <= previous or len(name) > 240
+                or name.startswith("saved_artifact_") or name[len(parent):] in (".", "..", "__pycache__")
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+", name[len(parent):])
+                or (row["kind"] == "python" and not name.endswith(".py"))):
+            return False
+        previous = name
+    return True

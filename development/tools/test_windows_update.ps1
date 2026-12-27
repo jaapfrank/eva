@@ -2,7 +2,7 @@
 # All work stays in disposable Git repositories; do not install or start WSL here.
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-foreach ($name in @('install-eva-wsl.ps1', 'start-eva-wsl.ps1', 'update-eva-wsl.ps1')) {
+foreach ($name in @('install-eva-wsl.ps1', 'start-eva-wsl.ps1', 'update-eva-wsl.ps1', 'eva-wsl-runtime.ps1')) {
     $tokens = $null
     $errors = $null
     $path = Join-Path $root "deploy\appliance\$name"
@@ -14,6 +14,8 @@ foreach ($name in @('install-eva-wsl.ps1', 'start-eva-wsl.ps1', 'update-eva-wsl.
     $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
     if ($errors) { throw "Windows PowerShell cannot parse ${name}: $errors" }
 }
+
+& (Join-Path $PSScriptRoot 'test_windows_wsl_keepalive.ps1')
 
 # Run the production installer assignment with a fixture command. This tests
 # actual Windows path handling without installing or starting WSL.

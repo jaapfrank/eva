@@ -229,3 +229,30 @@ def test_embedded_gateway_lifespan_and_inprocess_turn_adapter(tmp_path: Path) ->
         dry_run_apply=True,
     )
     assert svc._integration_hub() is svc._integration_hub()
+
+
+def test_private_delivery_observation_requires_matching_household_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from eva.application.household_observation import HouseholdObservationLedger
+    from eva.application.household_head_settings import HouseholdHeadSettings
+
+    ledger = HouseholdObservationLedger(state_file=tmp_path / "obs" / "state.json", release_id="sample")
+    runtime = SimpleNamespace(_household_observation=ledger, _dashboard_owner_principal_id="person:test")
+    adapter = InProcessLivingCoreTurnAdapter(runtime, tenant_id="test", installation_id="sample")
+    context = dict(allowed=True, person_principal_id="person:test", speaker_role="gezinshoofd")
+    monkeypatch.setattr(HouseholdHeadSettings, "build_turn_context", lambda *_a, **_kw: context)
+    adapter.observe_private_delivery("person:other", "101")
+    adapter.observe_private_delivery("person:test", "-101")
+    adapter.observe_private_delivery("person:test", "101")
+    context.update(speaker_role="gast")
+    adapter.observe_private_delivery("person:test", "101")
+    metrics = ledger.snapshot(include_external_probe=False)["symbiotic_metrics"]
+    assert metrics["channel_turns"]["telegram"] == 1
+    context.update(speaker_role="gezin", person_principal_id="person:other", speaker_name="owner")
+    adapter.observe_private_delivery("person:other", "102")
+    metrics = ledger.snapshot(include_external_probe=False)["symbiotic_metrics"]
+    assert metrics["channel_turns"]["telegram"] == 2
+    assert metrics["turns_shared_household"] == 1
+    assert "person:test" not in (tmp_path / "obs" / "state.json").read_text()

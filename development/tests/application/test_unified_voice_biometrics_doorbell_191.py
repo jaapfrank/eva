@@ -308,14 +308,16 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     tg_photos: list[tuple[str, str]] = []
     current_person_state = {"state": "home"}
     followup_states = [
-        [{"entity_id": "binary_sensor.g4_doorbell_pro_poe_motion", "state": "on"}],
-        [{"entity_id": "binary_sensor.g4_doorbell_pro_poe_motion", "state": "off"}],
+        [{"entity_id": "binary_sensor.g4_doorbell_pro_poe_package_detected", "state": "off"}],
+        [{"entity_id": "binary_sensor.g4_doorbell_pro_poe_package_detected", "state": "on"}],
     ]
 
     def _fake_states(url: str, tok: str, **kw: Any) -> list[dict[str, Any]]:
         if current_person_state["state"] == "not_home" and ha_calls and any(c[1] == "set_value" for c in ha_calls):
             if followup_states:
-                return followup_states.pop(0)
+                transition = followup_states.pop(0)
+                transition[0]["last_changed"] = datetime.now(UTC).isoformat()
+                return transition
         return [
             {"entity_id": "person.resident_one", "state": current_person_state["state"]},
             {"entity_id": "media_player.g4_doorbell_pro_poe_speaker", "state": "idle"},
@@ -367,7 +369,7 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     )
 
     # 1. Resident arriving home (`person` trigger) -> warm welcome on doorbell speaker & /wand!
-    next_face_detections[:] = [{"bbox": [10, 10, 120, 140], "oppervlak": 14300, "det_score": 0.96, "embedding": list(_unit_vec512(2))}]
+    next_face_detections[:] = [{"bbox": [10, 10, 120, 140], "oppervlak": 14300, "det_score": 0.96, "sharpness": .8, "frontal_pose": .9, "embedding": list(_unit_vec512(2))}]
     r1 = ctrl.handle_trigger("person", entity_id="binary_sensor.g4_doorbell_pro_poe_person_detected")
     assert r1["status"] == "resident_welcomed"
     assert "Welkom thuis, Lola" in r1["spoken"]
@@ -376,12 +378,12 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     clip_tok = clip_url.rsplit("/", 1)[-1]
     assert read_doorbell_tts_clip(clip_tok, mp_dir=mp_dir) is not None
 
-    # 2. Someone home + doorbell ring by unknown visitor -> "er komt zo iemand aan!" + Telegram photo!
+    # 2. Unknown visitor gets a neutral acknowledgement, never a promise of someone coming.
     ctrl._last_ring_mono = 0.0
     next_face_detections[:] = []
     r2 = ctrl.handle_trigger("ring", entity_id="binary_sensor.g4_doorbell_pro_poe_doorbell")
     assert r2["status"] == "someone_home_notified"
-    assert "komt zo iemand aan" in r2["spoken"]
+    assert "geef even door" in r2["spoken"] and "komt zo iemand aan" not in r2["spoken"]
     assert len(tg_photos) == 1 and tg_photos[-1][0] == "777000111"
 
     # 3. Nobody home + courier rings doorbell -> "achter in de schuur leggen?" + follow-up "Super, dankjewel!" + Telegram confirmation!
@@ -397,7 +399,7 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     assert r3["status"] == "away_courier_instructed"
     assert "achter in de schuur leggen" in r3["spoken"]
 
-    # Wait briefly for fast follow-up thread to observe motion on->off and thank the courier
+    # Wait for the same package sensor to change from off to on before thanking the courier
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline and ctrl._courier_followup_active:
         time.sleep(0.03)
@@ -406,7 +408,7 @@ def test_doorbell_reflex_home_visitor_resident_arrival_and_away_courier_shed_loo
     lcd_values = [c[2].get("value") for c in ha_calls if c[0] == "text" and c[1] == "set_value"]
     assert "PAKKET -> SCHUUR" in lcd_values
     assert lcd_values[-1] == "WELCOME"
-    assert any("Vervolg voordeur" in cap for _, cap in tg_photos)
+    assert any("nog een melding bij de voordeur" in cap and "niet zien of er iets ligt" in cap for _, cap in tg_photos)
 
     # 4. Verify `proactive-inbox.json` is 0o600 and exposed via ApplianceSetupService Stage poll & /wand snapshot
     from eva.operations.doorbell_tts_ring import read_wall_proactive_alerts
@@ -593,3 +595,83 @@ def test_live_silero_vad_gate_if_installed() -> None:
         assert gate.extract_speech_pcm16(coffee_pcm) == b""
     finally:
         gate.close()
+
+
+def test_live_speaker_only_computes_enrolled_spaces(tmp_path, monkeypatch):
+    from eva.operations import sherpa_speaker_bridge as bridge
+
+    speaker = BiometricPresenceFusion(tmp_path, HouseholdHeadSettings(tmp_path)).speaker
+    pcm = _synth_voice_pcm16(f0_hz=218.0, formants_hz=(580.0, 1750.0, 2750.0))
+    monkeypatch.setattr(bridge, "extract_sherpa_speaker_embedding", lambda *a, **k: None)
+    speaker.enroll_pcm(member_id="family-lola", pcm_bytes=pcm)
+    calls = []
+    def extract(*args, **kwargs):
+        calls.append(True)
+        return _unit_vec512(1), "sherpa512"
+    monkeypatch.setattr(bridge, "extract_sherpa_speaker_embedding", extract)
+    assert speaker.match_pcm(pcm)["space"] == "dsp64"
+    assert not calls
+    speaker.enroll_embedding(member_id="family-lola", embedding=_unit_vec512(1))
+    assert speaker.match_pcm(pcm)["space"] == "sherpa512"
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("dim, expected", [(192, "ecapa192"), (256, None), (512, "sherpa512")])
+def test_speaker_extraction_tracks_enrollment_after_reopen_and_deletion(tmp_path, monkeypatch, dim, expected):
+    from types import SimpleNamespace
+    from eva.application import biometric_presence as biometric
+    from eva.operations import sherpa_speaker_bridge as bridge
+
+    pcm = _synth_voice_pcm16(f0_hz=218.0, formants_hz=(580.0, 1750.0, 2750.0))
+    monkeypatch.setattr(bridge, "extract_sherpa_vad_speech_pcm", lambda *a, **k: None)
+    calls = []
+
+    def sherpa(*args, **kwargs):
+        calls.append("sherpa")
+        return (1.0,) + (0.0,) * 511
+
+    def ecapa(*args):
+        calls.append("ecapa")
+        return (1.0,) + (0.0,) * 191
+
+    def reopen():
+        return BiometricPresenceFusion(tmp_path, HouseholdHeadSettings(tmp_path)).speaker
+
+    assets = (tmp_path / "lib", tmp_path / "model")
+    monkeypatch.setattr(bridge, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(bridge, "resolve_sherpa_speaker_assets", lambda *_: assets)
+    extractor = SimpleNamespace(dim=512, extract_pcm16=sherpa)
+    monkeypatch.setattr(bridge, "_EXTRACTOR_CACHE", {f"{assets[0]}:{assets[1]}": extractor})
+    monkeypatch.setattr(biometric, "extract_ecapa192_onnx_if_available", ecapa)
+    speaker = reopen()
+    assert speaker.match_pcm(pcm)["status"] == "unconfigured"
+    assert not calls
+    speaker.enroll_embedding(member_id="family-lola", embedding=[1.0] + [0.0] * (dim - 1))
+    other = reopen()
+    result = other.match_pcm(pcm)
+    assert calls == {192: ["ecapa"], 256: [], 512: ["sherpa"]}[dim]
+    if dim == 256:
+        # A local 512-D extractor cannot prove identity against a 256-D enrollment.
+        assert result["status"] == "unconfigured"
+    else:
+        assert result["space"] == expected
+    calls.clear()
+    assert speaker.delete_voiceprint("family-lola")
+    for reader in (other, reopen()):
+        assert reader.match_pcm(pcm)["status"] == "unconfigured"
+    assert not calls
+    if dim == 512:
+        # Enrollment may compute the first print. Removal during matching must
+        # still invalidate the result before the voice can count as evidence.
+        assert bridge.extract_sherpa_speaker_embedding(pcm, biometric_dir=tmp_path)
+        assert calls == ["sherpa"]
+        speaker.enroll_embedding(member_id="family-lola", embedding=[1.0] + [0.0] * 511)
+
+        def remove_during_inference(*args, **kwargs):
+            calls.append("removed")
+            assert speaker.delete_voiceprint("family-lola")
+            return (1.0,) + (0.0,) * 511
+
+        extractor.extract_pcm16 = remove_during_inference
+        assert other.match_pcm(pcm)["status"] == "unconfigured"
+        assert calls == ["sherpa", "removed"]

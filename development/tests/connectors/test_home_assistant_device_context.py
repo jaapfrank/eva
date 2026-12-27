@@ -196,3 +196,45 @@ def test_binding_and_catalog_reads_keep_fences_without_building_unused_inventory
         with pytest.raises(TimeoutError):context.binding_snapshot(timeout=.02)
     assert not errors
     with pytest.raises(RuntimeError):context.binding_snapshot()
+
+
+def test_satellite_room_requires_current_unambiguous_registration():
+    with connected() as (context, socket, _):
+        station = "assist_satellite.one"
+        device = "a" * 32
+        with context._lock:
+            context._registries["entities"] = [{"entity_id": station, "device_id": device}]
+            context._registries["devices"] = [{"id": device, "area_id": "yard"}]
+        context.catalog("light")
+        assert context.satellite_room(station, device) == "Tuin"
+        assert not context.satellite_room(station, "b" * 32)
+        with context._lock:
+            context._registries["entities"][0]["area_id"] = "missing"
+            assert not context.satellite_room(station, device)
+            context._registries["entities"][0]["area_id"] = "yard"
+            context._registries["areas"].append({"area_id": "yard", "name": "Duplicate"})
+            assert not context.satellite_room(station, device)
+    assert not context.satellite_room(station, device)
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_optional_source_vocabulary_is_connection_local(monkeypatch, accepted):
+    send = Socket.send
+
+    def optional(self, raw):
+        command = json.loads(raw)
+        if command["type"] == "frontend/get_translations":
+            assert command["integration"] == "sensor" and command["language"] == "nl"
+            self.push({"type": "result", "id": command["id"], "success": accepted,
+                       "result": {"resources": {"component.sensor.entity_component.flux.name": "Fluxwaarde"}}})
+        else:
+            send(self, raw)
+
+    monkeypatch.setattr(Socket, "send", optional)
+    with connected() as (context, socket, errors):
+        socket.delta({"a": {"sensor.x": {"s": "12", "a": {"device_class": "flux"}, "lc": 101.0}}})
+        sample, = context.catalog("sensor")
+        assert sample.get("measurement_name") == ("Fluxwaarde" if accepted else None)
+        assert all("measurement_name" not in row for row in context.snapshot()["states"])
+        assert context.catalog(("light", "switch")) == context.catalog("light")
+    assert not errors and not context._labels

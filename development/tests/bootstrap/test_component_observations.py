@@ -63,10 +63,12 @@ def test_worker_observation_requires_current_bounded_contract(monkeypatch):
     valid = ComponentObserver({}, worker_url="http://worker:8081/health")()
     assert valid["worker"]["state"] == "ready"
     assert "modeltoegang" in valid["worker"]["detail"]
+    payload[0] = {"contract": "EvaWorkerLiveness/v1", "state": "ready", "active_lanes": 6}
+    assert ComponentObserver({}, worker_url="http://worker:8081/health")()["worker"]["state"] == "ready"
     for invalid in [RuntimeError("SECRET endpoint"), {"contract": "other"},
                     {"contract": "EvaWorkerLiveness/v1", "state": "attention", "active_lanes": 0},
                     {"contract": "EvaWorkerLiveness/v1", "state": "ready", "active_lanes": True},
-                    {"contract": "EvaWorkerLiveness/v1", "state": "ready", "active_lanes": 3},
+                    {"contract": "EvaWorkerLiveness/v1", "state": "ready", "active_lanes": 9},
                     "x" * 2048]:
         payload[0] = invalid
         result = ComponentObserver({}, worker_url="http://worker:8081/health")()

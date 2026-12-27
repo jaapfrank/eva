@@ -30,7 +30,8 @@ const identity={contract:'EvaDashboardIdentity/v1',read_only:true,identity:{disp
   if(req.method==='POST'){let body='';for await(const chunk of req)body+=chunk;payload=JSON.parse(body);}
   if(resource==='status'){res.end(JSON.stringify(status));return;}
   if(resource==='identity'){res.end(JSON.stringify(identity));return;}
-  if(denied&&['work','work/context','conversation/work'].includes(resource)){res.writeHead(403);res.end('{}');return;}
+  if(denied&&['work','work/privacy','work/context','conversation/work'].includes(resource)){res.writeHead(403);res.end('{}');return;}
+  if(resource==='work/privacy'){res.end(JSON.stringify({state:'private'}));return;}
   if(resource==='conversation/work'){res.end(JSON.stringify({contract:'EvaConversationWork/v1',conversation_id:'dashboard:synthetic',jobs:[work(wid)],truncated:false}));return;}
   if(resource==='work/return/history'){res.end(JSON.stringify({contract:'EvaPrivateWorkReturn/v1',status:'history',results:[]}));return;}
   if(resource==='work/return/poll'){res.end(JSON.stringify({contract:'EvaPrivateWorkReturn/v1',result:null}));return;}

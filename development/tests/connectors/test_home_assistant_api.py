@@ -278,3 +278,29 @@ def test_retained_read_verification_includes_native_authority_latency(monkeypatc
     assert phases == (["RECOVERY_FAILED"] if historical_one_second else ["STATE_VERIFIED"])
     if result.status == "verified":
         assert result.proof["evidence"]["observation"] == retained
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_missing_dependency_stops_a_nested_automation_before_writing(monkeypatch, timeout):
+    calls = []
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        @contextmanager
+        def stream(self, method, url, **kwargs):
+            calls.append((method, url))
+            if timeout:
+                raise TimeoutError
+            yield SimpleNamespace(status_code=404)
+
+    monkeypatch.setattr("eva.adapters.connectors.home_assistant_api.httpx.Client", Client)
+    tool = HomeAssistantApiTool(base_url="http://ha.local:8123", token="local-fixture")
+    missing = {"action": "ai_task.generate_data", "data": {"entity_id": "ai_task.missing"}}
+    body = {"actions": [{"choose": [{"sequence": [missing]}]}]}
+    result = tool._request(args(method="POST", path="/api/config/automation/config/existing",
+                                body_json=json.dumps(body)))
+    assert result["request_sent"] is False and result["success"] is False
+    assert result["error_code"] == ("automation_target_check_failed" if timeout else "automation_target_missing")
+    assert calls == [("GET", "http://ha.local:8123/api/states/ai_task.missing")]

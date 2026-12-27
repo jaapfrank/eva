@@ -15,6 +15,7 @@ import re
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from sqlalchemy import select
 from sqlalchemy.engine import Engine
 
 from eva.adapters.connectors.mcp_gateway import McpGatewayConfig, McpGatewayToolSpec
@@ -24,6 +25,7 @@ from eva.adapters.postgres.operational_timeline import (
     PostgresOperationalTimeline,
     TimelineNotFound,
     TimelineScope,
+    operational_checkpoints,
     external_timeline_scope,
 )
 from eva.application.conversation import ConversationConflict, ConversationTurn
@@ -74,6 +76,7 @@ class PostgresMcpConnectorRegistry:
         self._config = gateway_config
         self._authorize_turn = authorize_turn
         self._authorize_current = authorize_current
+        self._engine = engine
         self._timeline = PostgresOperationalTimeline(engine, scope)
         self._thread_id = "mcp-connectors:" + hashlib.sha256(
             owner_principal_id.encode("utf-8")
@@ -199,7 +202,7 @@ class PostgresMcpConnectorRegistry:
         """List this owner's admitted bindings without schemas or provider calls."""
         self._require_owner(turn)
         self._require_current(phase="execute", operation_kind="read")
-        _, records = self._snapshot()
+        state, records = self._snapshot()
         result = []
         configured = self._configured_record(turn)
         if configured is not None:
@@ -221,6 +224,7 @@ class PostgresMcpConnectorRegistry:
                 "tool_names": [spec.execute_catalog_name for spec in self._specs(record["catalog"])],
                 "next_action": "discover_connector_tools",
             })
+        self._check_listing(turn, state, configured)
         return result
 
     def discover(self, turn: ConversationTurn, connector_id: str) -> dict[str, Any]:
@@ -228,11 +232,42 @@ class PostgresMcpConnectorRegistry:
         self._require_current(phase="execute", operation_kind="read")
         configured = self._configured_record(turn)
         if configured is not None and connector_id == configured["connector_id"]:
-            return {"connector_id": connector_id, "tools": list(self._configured_tools())}
-        record = self._record(connector_id)
-        self._require_active(record)
-        self._require_gateway(record)
-        return {"connector_id": connector_id, "tools": list(self._tools(record))}
+            tools = list(self._configured_tools())
+            self._check_catalog_access(turn, configured)
+        else:
+            self._validate_connector_id(connector_id)
+            state, records = self._snapshot()
+            if connector_id not in records:
+                self._check_listing(turn, state, configured)
+                raise McpConnectorNotFound("MCP connector is unknown")
+            record = records[connector_id]
+            self._require_active(record)
+            self._require_gateway(record)
+            tools = list(self._tools(record))
+            self._check_listing(turn, state, configured)
+        return {"connector_id": connector_id, "tools": tools}
+
+    def _check_listing(self, turn: ConversationTurn, state: CheckpointState | None,
+                       configured: dict[str, Any] | None) -> None:
+        self._check_catalog_access(turn, configured)
+        # Recheck the revision after the authorization callbacks too. Fetch
+        # only the counter, never a second copy of the last event's catalog.
+        if self._listing_revision() != (state.revision if state is not None else None):
+            raise ConversationConflict("MCP registry changed during catalog read")
+
+    def _listing_revision(self) -> int | None:
+        c = operational_checkpoints.c
+        with self._engine.begin() as connection:
+            self._timeline.apply_scope(connection)
+            return connection.execute(select(c.revision).where(
+                c.tenant_id == self._scope.tenant_id, c.installation_id == self._scope.installation_id,
+                c.thread_id == self._thread_id)).scalar_one_or_none()
+
+    def _check_catalog_access(self, turn: ConversationTurn, configured: dict[str, Any] | None) -> None:
+        self._require_owner(turn)
+        self._require_current(phase="observe", operation_kind="read")
+        if self._configured_record(turn) != configured:
+            raise ConversationConflict("MCP configured catalog access changed")
 
     def resolve_for_turn(self, turn: ConversationTurn, tool_id: str) -> McpExecutionBinding:
         self._require_owner(turn)
