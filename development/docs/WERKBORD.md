@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #340 · Onderbreking blijft behouden bij een geweigerde of late overdracht. Bron en installatiekandidaten getoetst. Controleer bij rust de installatie en vervolg met #339.
+Volgende stap: 27 december · #339 · Scherm en kern controleren de opgeslagen gaststand vóór eigenaarstoegang. De stijlkeuze is behouden. Hoorbare timing en herkenbaarheid vragen nog gewone gesprekken.
 
 ## Voortgang
 

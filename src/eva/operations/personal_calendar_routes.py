@@ -352,12 +352,25 @@ def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
     os.replace(str(tmp), str(path))
 
 
+def guest_state_blocks_private_view(doc: object) -> bool:
+    """Only absent or explicitly disabled guest flags permit a private view."""
+    if not isinstance(doc, Mapping):
+        return True
+    living = doc.get("living", {})
+    return (not isinstance(living, Mapping)
+            or doc.get("guest_mode_active", False) is not False
+            or living.get("guest_mode", False) is not False
+            or living.get("guest_mode_active", False) is not False)
+
+
 def _is_guest_mode(runtime_root: Path) -> bool:
     from eva.data_paths import appliance_state_candidates
 
     primary = appliance_state_candidates(runtime_root, include_legacy_workspace=False)[0]
+    work_state = runtime_root / "work" / "appliance-state.json"
     candidates = dict.fromkeys((
         primary,
+        work_state,
         runtime_root / "wizard" / "appliance-state.json",
         runtime_root / "private" / "appliance-state.json",
         runtime_root / "appliance-state.json",
@@ -368,22 +381,19 @@ def _is_guest_mode(runtime_root: Path) -> bool:
     legacy_uncertain = False
     for cand in candidates:
         try:
-            if not stat.S_ISREG(cand.stat().st_mode):
+            if not stat.S_ISREG(cand.lstat().st_mode):
                 raise ValueError("appliance state is not a regular file")
             doc = json.loads(cand.read_text(encoding="utf-8"))
-            if not isinstance(doc, Mapping):
-                raise ValueError("invalid appliance state")
-            living = doc.get("living")
-            if living is not None and not isinstance(living, Mapping):
-                raise ValueError("invalid living state")
-            if doc.get("guest_mode_active") or (living and living.get("guest_mode")):
+            if guest_state_blocks_private_view(doc):
                 return True
             if cand == primary:
                 primary_readable = True
         except FileNotFoundError:
             continue
-        except (OSError, ValueError):
-            if cand == primary:
+        except (ValueError, RecursionError):
+            return True
+        except OSError:
+            if cand in (primary, work_state):
                 return True
             legacy_uncertain = True
     # Keep honoring readable legacy guest flags; an inaccessible historical

@@ -413,16 +413,10 @@ def prepare_shared_voice_core_turn(
     if isinstance(sample, str):
         return guest(sample)
     recorded = getattr(service, "_latest_live_speaker_match", None)
+    from eva.operations.personal_calendar_routes import guest_state_blocks_private_view
+
     state = service._load_state()
-    if not isinstance(state, Mapping):
-        return fresh, "guest", None
-    living = state.get("living")
-    if living is not None and not isinstance(living, Mapping):
-        return fresh, "guest", None
-    guest_shield = bool(
-        state.get("guest_mode_active", False)
-        or (living and (living.get("guest_mode", False) or living.get("guest_mode_active", False)))
-    )
+    guest_shield = guest_state_blocks_private_view(state)
     if not guest_shield:
         try:
             guest_shield = is_guest_mode_active_in_mp_dir(service._model_providers_dir())
