@@ -28,7 +28,23 @@ function validLanes(lanes) {
       && !Array.isArray(lanes[key]) && validReview(lanes[key].latest_review)
       && validReview(lanes[key].unresolved_review))));
 }
-function ReviewLane({ title, lane, busy, recover }) {
+function SilentReview({ review, household }) {
+  const hasSource = review.phase === 'will_decided' && isDate(review.source_at);
+  const source = household ? 'Gedeelde huisbeoordeling' : 'Privébeoordeling';
+  let explanation = 'Er is geen afzonderlijke reden beschikbaar voor dit overzicht.';
+  if (hasSource && household && review.silence_cause === 'household_empty') {
+    explanation = 'Er was geen gedeelde informatie voor een huisbijdrage.';
+  } else if (hasSource && !household && review.silence_cause === 'private_unchanged') {
+    explanation = 'De privébronnen waren ongewijzigd.';
+  }
+  return <>
+    <p>{hasSource ? <>{source} van <time dateTime={review.source_at}>
+      {new Date(review.source_at).toLocaleString('nl-NL')}</time></> : 'Het tijdstip van de bron ontbreekt.'}</p>
+    <p>{explanation}</p>
+  </>;
+}
+
+function ReviewLane({ title, lane, busy, recover, household = false }) {
   const [confirming, setConfirming] = React.useState(false);
   const review = lane?.unresolved_review || lane?.latest_review;
   const blocked = review?.state === 'attention';
@@ -57,7 +73,7 @@ function ReviewLane({ title, lane, busy, recover }) {
           <button disabled={busy} onClick={() => recover(review)}>Ja, afsluiten zonder herhaling</button>
         </div> : <button disabled={busy} onClick={() => setConfirming(true)}>Beoordeling afsluiten</button>}
       </div>}
-      {!blocked && review.state === 'silence' && <p>Geen actie gekozen. Dit is geen afgeronde bijdrage.</p>}
+      {!blocked && review.state === 'silence' && <SilentReview review={review} household={household} />}
     </> : lane && lane.latest_review === null
       ? <p>Er is voor deze route nog geen beoordeling geregistreerd.</p>
       : <p>De status van deze route is onbekend.</p>}
@@ -95,7 +111,7 @@ function ReviewStatus({ page, busy, recover }) {
     <h3>Zelfstandige activiteit</h3>
     <PrivateCheck check={page.private_check} />
     <ReviewLane busy={busy} recover={recover} title="Privéoriëntatie" lane={page.review_lanes === undefined ? { latest_review: page.latest_review } : page.review_lanes.private} />
-    <ReviewLane busy={busy} recover={recover} title="Gedeeld huisinitiatief" lane={page.review_lanes?.household} />
+    <ReviewLane household busy={busy} recover={recover} title="Gedeeld huisinitiatief" lane={page.review_lanes?.household} />
     <p><strong>Laatst opgeslagen eigen resultaat:</strong> {latestResult
       ? <time dateTime={latestResult}>{new Date(latestResult).toLocaleString('nl-NL')}</time>
       : 'Nog geen opgeslagen resultaat in dit overzicht.'}</p>

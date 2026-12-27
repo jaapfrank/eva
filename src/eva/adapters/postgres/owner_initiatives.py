@@ -292,7 +292,15 @@ class PostgresOwnerInitiatives:
             state = "scheduled"
         elif row.phase in ("will_claimed", "will_model_started", "will_revalidated"):
             state = "working"
-        return {"updated_at": row.updated_at.isoformat(), "phase": row.phase,
+        silence = {}
+        if state == "silence":
+            # Use only recorded policy outcomes. A free-text rationale stays private.
+            silence["source_at"] = row.original_at.isoformat()
+            if household and data.get("provider") == "eva:household-context-empty":
+                silence["silence_cause"] = "household_empty"
+            elif not household and data.get("provider") == "eva:private-context-unchanged":
+                silence["silence_cause"] = "private_unchanged"
+        return {**silence, "updated_at": row.updated_at.isoformat(), "phase": row.phase,
                 "state": state, "reason": reason, "blocker": blocker, "intent_id": intent_id,
                 "thread_id": row.thread_id, "revision": row.revision,
                 "source_payload_sha256": bytes(row.original_sha256).hex(),

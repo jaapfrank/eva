@@ -490,3 +490,17 @@ def test_guest_cannot_submit_feedback_or_change_mandate_but_owner_can_halt(monke
     for route, payload, expected in (("stop", {"intent_id": "test"}, "stopped"), ("revoke", {}, "revoked")):
         assert readonly.post(base + route, json=payload).status_code == 403
         assert owner.post(base + route, json=payload, headers=auth).json()["status"] == expected
+
+
+def test_silence_cause_never_copies_model_text_or_unknown_codes():
+    from eva.adapters.api.dashboard_initiatives import _public_review_status
+
+    review: dict[str, str | None] = {"state": "silence", "phase": "will_decided", "source_at": "2026-10-16T12:00:00Z",
+              "reason": "PrivateMarker", "silence_cause": "private_unchanged"}
+    page = {"review_lanes": {"private": {"latest_review": review}}}
+    for code in ("private_unchanged", "PrivateMarker", None):
+        review["silence_cause"] = code
+        status = _public_review_status(page, object())["review_lanes"]["private"]["latest_review"]
+        assert status["source_at"] == review["source_at"] and status["reason"] is None
+        assert status.get("silence_cause") == (code if code == "private_unchanged" else None)
+        assert "PrivateMarker" not in repr(status)

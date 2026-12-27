@@ -197,3 +197,26 @@ def test_household_abandon_rejects_changed_provenance_or_owner(costless_native, 
         conn.exec_driver_sql("ALTER TABLE eva_core.operational_events ENABLE TRIGGER USER")
     with pytest.raises(ValueError):
         owner.abandon_uncertain_review(claim.thread_id, state.revision, now=NOW)
+
+
+@pytest.mark.parametrize("provider, expected", [
+    ("eva:household-context-empty", "household_empty"),
+    ("eva:private-context-unchanged", None),
+    ("model", None),
+])
+def test_household_silence_shows_only_verified_source_time_and_known_cause(costless_native, provider, expected):
+    from eva.application.free_will import FreeWillDecision
+    from eva.adapters.api.dashboard_initiatives import _public_review_status
+
+    _, _, owner, store, _ = _review(costless_native)
+    later = NOW + timedelta(seconds=2)
+    claim = store.claim_next(now=NOW)
+    assert claim is not None
+    store.complete(claim, FreeWillDecision("silence", "PrivateReasonMarker", 0, provider), now=later)
+    page = _public_review_status(owner.page(now=later), object())
+    review = page["review_lanes"]["household"]["latest_review"]
+    assert review["state"] == "silence"
+    assert review["source_at"] == NOW.isoformat()
+    assert review["updated_at"] == later.isoformat()
+    assert review.get("silence_cause") == expected
+    assert "PrivateReasonMarker" not in repr(page)

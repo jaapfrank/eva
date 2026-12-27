@@ -314,6 +314,26 @@ if (server) {
   history.review_lanes.household = old;
   await refresh();
   await lane.getByText('Bewust geen actie', {exact:true}).waitFor();
+  await lane.getByText('Het tijdstip van de bron ontbreekt.').waitFor();
+  const sourceAt = '2026-10-16T11:00:00Z';
+  const silent = {...privateReview, source_at:sourceAt, reason:'PrivateReasonMarker'};
+  history.review_lanes.private.latest_review = {...silent, silence_cause:'private_unchanged'};
+  history.review_lanes.household = {latest_review:{...silent, silence_cause:'household_empty'},unresolved_review:null};
+  await refresh();
+  await lane.getByText(/De privébronnen waren ongewijzigd/).waitFor();
+  await household.getByText(/Er was geen gedeelde informatie/).waitFor();
+  for (const item of [lane, household]) {
+    assert.equal(await item.locator('time[datetime="' + sourceAt + '"]').count(), 1);
+    assert.equal(await item.locator('time[datetime="' + at + '"]').count(), 1);
+  }
+  history.review_lanes.private.latest_review = {...silent, silence_cause:'PrivateReasonMarker'};
+  history.review_lanes.household.latest_review = {...silent, silence_cause:'private_unchanged'};
+  await refresh();
+  for (const item of [lane, household]) await item.getByText(/geen afzonderlijke reden/).waitFor();
+  assert.doesNotMatch(await page.locator('body').innerText(), /PrivateReasonMarker|De privébronnen waren/);
+  history.review_lanes.private.latest_review = privateReview;
+  history.review_lanes.household = old;
+  await refresh();
   const check = page.getByRole('article', {name:'Controle van privémomenten'});
   await check.getByText(/Geen meting beschikbaar/).waitFor();
   history.private_check = {state:'queued', at:null};
