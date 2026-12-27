@@ -83,3 +83,11 @@ Controleer de volgende cyclus via het journaal en vergelijk de rustmeting na lan
 De rustmeting telt ook de processen in de drie lokale systemd-groepen. Een hulpproces zonder Eva in de opdrachtregel ontbrak eerder, op deze installatie circa 130 MiB. Een proces dat al via zijn opdrachtregel meetelt, wordt één keer geteld.
 
 De automatische cachecontrole verwacht één hoofdproces per dienst. Alleen de schermdienst mag daarnaast één rechtstreeks kind met procesnaam `codex` hebben. De controle telt het mee en slaat vrijgave over als een van zijn threads actief is. Een afwijkende procesboom of een wisseling tijdens de meting verhindert vrijgave. De twee drukmetingen en alle bestaande databasecontroles blijven gelden. Slapende threads zijn een momentopname.
+
+## Geheugenpools van de achtergrondwerker
+
+De achtergrondwerker is een apart proces. De instelling van de kern geldt daar niet. Controleer bij hoog rustverbruik na gelijktijdige taken of het proces glibc gebruikt en al een eigen waarde voor `MALLOC_ARENA_MAX` heeft. Het optionele profiel `deploy/appliance/worker-memory.conf` beperkt het aantal geheugenpools tot twee. Het aantal gelijktijdige taken blijft gelijk.
+
+Bij een synthetische inventarisproef met zes threads en dertig antwoorden per proces bleef met de standaardinstelling 95,8 en 96,9 MiB in gebruik. Met twee pools was dat 85,8 en 80,4 MiB. Alle antwoorden hadden dezelfde controlewaarde. Deze proef meet alleen de inventariscode. Vergelijk ook het rustverbruik na vergelijkbaar achtergrondwerk op de installatie zelf.
+
+Bewaar de oorspronkelijke configuratie. Plaats het profiel alleen bij een vrije bestandsnaam onder `/etc/systemd/system/eva2-local-worker.service.d/80-worker-memory.conf`. Herlaad systemd en wacht met herstarten tot lopend werk, gesprekken en modelbeoordelingen zijn afgerond. Controleer daarna de procesomgeving, de gezondheid en de gedeelde werkprofielen van kern en werker. Verwijder bij achteruitgang alleen het toegevoegde bestand en herhaal de controles na een herstart bij rust.
