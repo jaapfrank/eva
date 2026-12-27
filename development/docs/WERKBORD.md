@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #344 · Ontbrekende stijlmetingen tellen niet mee als later gebruik. Het effect op echte antwoorden blijft te beoordelen.
+Volgende stap: 27 december · #367 · De kern en de aparte hersteldienst gebruiken de gecontroleerde functieaanroep uit dezelfde bron. De proef met een nieuw praktijkgeval blijft open.
 
 ## Voortgang
 
