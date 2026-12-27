@@ -6,9 +6,12 @@ from eva.operations.wall_gemini import MODEL, negotiate, settings
 from eva.operations.voice_speaker_routing import clear_live_speaker_match
 
 
-def test_webrtc_keeps_personality_voice_and_lease_but_exposes_no_key_or_tool_arguments():
+def test_webrtc_keeps_personality_voice_and_lease_but_exposes_no_key_or_tool_arguments(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    (tmp_path / "eva-character-style.json").write_text('{"humour_style":"droog_gevat"}', encoding="utf-8")
     service = Mock()
     state = {"realtime_voice": {"model": "gemini-3.8-live", "voice": "Kore"}}
+    state["profile"] = {"language": "nl-NL", "owner_name": "PrivateMarker"}
     choice = live_choice(state)
     assert choice["model"] == MODEL and choice["transport"] == "webrtc"
     service._load_state.return_value = state
@@ -16,13 +19,16 @@ def test_webrtc_keeps_personality_voice_and_lease_but_exposes_no_key_or_tool_arg
     service._realtime_hub._register_media.return_value = {"media": "input", "turn_token": "lease"}
     payload = {"client_id": "display_test", "offer_sdp": "offer", "bind_speaker_turn": True, "display_audio": True}
     turns = SimpleNamespace()
-    with patch("eva.operations.appliance_realtime_voice.live_dialogue", return_value=("", "TEST_STIJL")), \
-            patch("eva.operations.wall_gemini.microphone", return_value=(None, turns)), \
+    with patch("eva.operations.wall_gemini.microphone", return_value=(None, turns)), \
             patch("eva.adapters.connectors.appliance_gemini_live_ws.answer_offer", return_value="answer") as send:
         result = negotiate(service, payload, state, choice["voice"])
     key, config, offer = send.call_args.args
     assert (key, offer) == ("fixture", "offer")
-    assert config["store"] is False and "TEST_STIJL" in config["system_instruction"]
+    assert config["store"] is False and "sarcasme op de inhoud" in config["system_instruction"]
+    prompt = config["system_instruction"]
+    assert "Je bent Eva" in prompt and "Spreek Nederlands" in prompt
+    assert "de kern de huidige stem controleren" in prompt and "PrivateMarker" not in repr(config)
+    assert [tool["name"] for tool in config["tools"]] == ["eva_core"]
     assert config["generation_config"]["speech_config"] == [{"voice": "Kore", "language": "nl-NL"}]
     assert config["tools"][0]["parameters"]["properties"] == {}
     assert result["turn_token"] == "lease" and result["answer_sdp"] == "answer"

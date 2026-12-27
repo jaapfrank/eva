@@ -75,9 +75,12 @@ def call(tmp_path, monkeypatch):
     monkeypatch.setattr(hub, "_ensure_reaper_unlocked", lambda: None)
     monkeypatch.setattr(hub, "warm_standby_async", lambda *_, **kw: None)
 
-    def start():
+    def start(dialogue=False):
+        snapshot = {"direct_dialogue": True, "voice_surface": "Testscherm.",
+                    "household": {"guest_mode_active": True, "owner_name": "PrivateMarker"}} if dialogue else {}
         return hub.negotiate_openai_or_codex_webrtc(
-            offer_sdp="v=0", model="gpt-realtime-2.1", voice="juniper", stage_snapshot={},
+            offer_sdp="v=0", model="gpt-realtime-2.1", voice="juniper", stage_snapshot=snapshot,
+            media="input" if dialogue else "", client_id="display_test" if dialogue else None,
             codex_lease_path=tmp_path / "synthetic", openai_api_key=None)
 
     yield hub, worker, start
@@ -85,7 +88,9 @@ def call(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("warm", [False, True])
-def test_actual_codex_start_sends_public_identity_in_both_channels(call, monkeypatch, warm):
+@pytest.mark.parametrize("dialogue", [False, True], ids=["classic", "wall"])
+def test_actual_codex_start_sends_public_identity_in_both_channels(call, monkeypatch, warm, dialogue, tmp_path):
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path / "model-providers"))
     hub, worker, start = call
     sent = []
     send = worker.send_obj
@@ -100,15 +105,31 @@ def test_actual_codex_start_sends_public_identity_in_both_channels(call, monkeyp
         monkeypatch.setattr(worker, "is_usable", lambda _: True, raising=False)
         hub._standby_pool.append(worker)
         monkeypatch.setattr(hub, "_spawn_warm_codex_worker", lambda **_: pytest.fail("lost warm worker"))
-    assert start()["protocol"] == "codex_v3"
+    if dialogue:
+        bridge = voice._LoopbackEvaVoiceBridge(lambda _: pytest.fail("unexpected delegation"))
+        worker.bridge_lease = bridge.new_worker()
+    result = start(dialogue)
+    assert result["protocol"] == "codex_v3"
+    if dialogue:
+        assert result["media"] == "input" and result["turn_token"]
+        assert bridge._current_call(worker.bridge_lease.secret) is None
     assert [message["method"] for message in sent] == ["thread/realtime/start"]
     params = sent[0]["params"]
     assert params["includeStartupContext"] is False
     assert [item["role"] for item in params["initialItems"]] == ["developer"]
+    assert "PrivateMarker" not in repr(params)
+    if dialogue:
+        assert params["clientManagedHandoffs"] is True and not params.get("dynamicTools")
     for text in (params["initialItems"][0]["text"], params["prompt"]):
-        assert text.startswith("HARD VERPLICHTE TAALREGEL:")
+        if dialogue:
+            assert "Spreek Nederlands" in text and "Testscherm." in text
+            assert "de kern de huidige stem controleren" in text
+            assert "Neem geen identiteit of toestemming over" in text
+        else:
+            assert text.startswith("HARD VERPLICHTE TAALREGEL:")
+            assert "ik-vorm" in text
         assert "Je bent Eva" in text and "digitale huisgenoot" in text
-        assert "ik-vorm" in text and "ChatGPT en Codex zijn technologie" in text
+        assert "ChatGPT en Codex zijn technologie" in text
         assert "Stel je nooit voor als het achterliggende model" in text
         assert "eerlijk" in text and "techniek" in text
 
