@@ -12,7 +12,7 @@ from eva.contracts import CONTRACT_REGISTRY, schema_filename
 EVA2_ROOT = Path(__file__).resolve().parents[3]
 CONTRACT_ROOT = EVA2_ROOT / "src" / "eva" / "contracts"
 SCHEMA_ROOT = EVA2_ROOT / "deploy/schemas" / "contracts"
-GENERATOR = EVA2_ROOT / "src/tools" / "generate_contract_schemas.py"
+GENERATOR = EVA2_ROOT / "development/tools" / "generate_contract_schemas.py"
 
 
 def test_every_registered_contract_has_a_closed_deterministic_schema() -> None:

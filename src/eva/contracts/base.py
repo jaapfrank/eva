@@ -192,6 +192,8 @@ class ContractModel(BaseModel):
     """Base for every versioned durable or wire contract."""
 
     model_config = ConfigDict(
+        # Core, worker and wall share these definitions, but use different subsets.
+        defer_build=True,
         extra="forbid",
         frozen=True,
         strict=True,
