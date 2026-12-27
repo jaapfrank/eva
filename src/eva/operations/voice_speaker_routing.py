@@ -122,10 +122,31 @@ def record_live_speaker_match(
         prev_started = float(getattr(service, "_latest_live_speaker_started_at", 0.0) or 0.0)
         if started_at < max(prev_started, getattr(service, "_voice_latest_probe_start", 0.0)):
             return False
+        # A single tie between two qualifying household profiles is not evidence
+        # of a visitor. Keep the existing board, but revoke this turn's access.
+        # Only the immediately preceding verified turn on this microphone counts.
+        sid, _, turn = speaker_turn.partition(":") if isinstance(speaker_turn, str) else ("", "", "")
+        previous = getattr(service, "_latest_live_speaker_match", None)
+        prior_turn = getattr(service, "_latest_live_speaker_turn", None) or ""
+        gate = getattr(service, "_voice_sample_gates", {}).get(sid)
+        ambiguous = (
+            match.get("status") == "unknown_voice" and match.get("reason") == "ambiguous_household"
+            and cid and sid and turn and len(speaker_turn) <= 256 and prior_turn.startswith(sid + ":")
+            and prior_turn != speaker_turn and gate is not None and speaker_turn not in gate.retired
+            and getattr(service, "_voice_call_client_bindings", {}).get(sid) == cid
+            and previous and previous[1].get("client_id") == cid
+            and previous[1].get("status") == "household_voice_candidate"
+            and previous[1].get("matched") is not False and previous[1].get("member_id")
+            and 0 <= time.monotonic() - previous[0] <= _DEFAULT_SHARED_VOICE_TTL_S
+        )
         service._latest_live_speaker_started_at = started_at
         try:
             commit = getattr(match, "commit_presence", None)
-            if callable(commit):
+            if ambiguous:
+                from eva.application.holostage import HoloStageManager
+                stored = {"status": "unverified", "client_id": cid}
+                HoloStageManager(service._model_providers_dir()).biometrics.apply_voice_match(stored)
+            elif callable(commit):
                 commit()
         except Exception:
             # Keep the new ordering barrier. An earlier success cannot restore
@@ -138,6 +159,8 @@ def record_live_speaker_match(
         service._latest_live_speaker_client_id = cid
         service._latest_live_speaker_turn = speaker_turn if isinstance(speaker_turn, str) and len(speaker_turn) <= 256 else None
         _SPEAKER_CHANGED.notify_all()
+    if ambiguous:
+        return False
     if cid:
         service._record_active_voice_client(cid)
     return True
@@ -647,6 +670,15 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             prompt, audience, member = prepare(service, clean, session_id=sid, **({"claim": True} if gated else {}))
             if audience == "guest":
                 note_guest_turn(call)
+                with _SPEAKER_STATE_LOCK:
+                    last = getattr(service, "_latest_live_speaker_match", None)
+                    if (gated and speaker_turn and last and last[1].get("status") == "unverified"
+                            and speaker_turn == getattr(service, "_latest_live_speaker_turn", None)
+                            and not _unresolved_probe(service)):
+                        # Neither submit a second guest conversation nor replay a
+                        # previous command. Wait for a freshly recognized reply.
+                        result = "Ik twijfel even wie er spreekt. Zeg je dat nog eens?"
+                        return
             if not prompt or len(prompt.encode("utf-8")) > 4096:
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"
                 return

@@ -137,6 +137,10 @@ def test_paired_screen_requires_a_current_microphone_and_one_use_turn(tmp_path, 
         tail = client.post(path+"core/webrtc", json=tail_offer).json()
         assert tail["media"] == "render" and "turn_token" not in tail
         assert set(hub._codex_sessions) == {x["session_id"] for x in (data, reader, tail)}
+        with monkeypatch.context() as revoked:
+            revoked.setattr(svc, "_find_realtime_api_key", lambda name: None)
+            revoked.setattr(hub, "negotiate_openai_or_codex_webrtc", lambda **kw: pytest.fail("credential fallback"))
+            assert client.post(path+"core/webrtc", json=tail_offer).status_code >= 400
         replacement = client.post(path+"core/webrtc", json=tail_offer).json()
         assert set(hub._codex_sessions) == {x["session_id"] for x in (data, reader, replacement)}
         request = dict(body, turn_id="u1", transcript="Waarom?")
@@ -210,3 +214,55 @@ def test_clock_words_recomputed_for_current_minute(monkeypatch):
     assert local.compute_public("Hoe laat is het?") == "Het is elf uur vierendertig."
     assert local.compute_public("Hoe laat is het?") == "Het is twaalf uur."
     assert local.compute_public("Welke dag is het morgen?") == "Morgen is het zaterdag."
+
+
+def test_reader_pins_microphone_transport_after_setting_change(tmp_path, monkeypatch):
+    from eva.operations.voice_core_session import negotiate_voice
+
+    hub = voice.RealtimeVoiceHub(tmp_path, delegated_turn_handler=Mock())
+    monkeypatch.setattr(hub, "_ensure_reaper_unlocked", lambda: None)
+    state = {"profile": {"language": "nl-NL"},
+             "realtime_voice": {"model": "gpt-realtime-2.1-mini", "voice": "maple"}}
+    service = SimpleNamespace(_realtime_hub=hub, _record_active_voice_client=Mock(),
+                              runtime_root=tmp_path, codex_auth_file=None,
+                              _load_state=Mock(return_value=state),
+                              _find_realtime_api_key=Mock(return_value=None))
+    calls = []
+
+    def negotiate(**kw):
+        calls.append(kw)
+        sid = "rt_cdx_parent" if kw["media"] == "input" else f"rt_read_{len(calls)}"
+        return {"session_id": sid, "protocol": "codex_v3",
+                "model": kw["model"] if len(calls) < 4 else "gpt-live-1-codex", "voice": kw["voice"],
+                **hub._register_media(sid, None, kw["client_id"], kw["media"])}
+
+    monkeypatch.setattr(hub, "negotiate_openai_or_codex_webrtc", negotiate)
+    try:
+        _, data = negotiate_voice(service, dict(
+            offer_sdp="v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
+            for_live_call=True, direct_dialogue=True, client_id="screen", core_voice=1))
+        reader = dict(session_id=data["session_id"], turn_token=data["turn_token"],
+                      media="render", for_live_call=False, offer_sdp="v=0",
+                      model="gpt-realtime-2.1", voice="sol")
+        state["profile"]["language"] = "de-DE"
+        state["realtime_voice"]["voice"] = "cove"
+        service._find_realtime_api_key.return_value = "newly-configured"
+        with pytest.raises(InactiveTurn):
+            negotiate_voice(service, dict(reader, turn_token="stale"))
+        for tail in (False, True):
+            live, result = negotiate_voice(service, dict(reader, tail=tail))
+            assert not live and "turn_token" not in result
+            assert calls[-1]["model"] == "gpt-realtime-2.1-mini"
+            assert calls[-1]["voice"] == "maple" and calls[-1]["openai_api_key"] is None
+            assert calls[-1]["stage_snapshot"] == {"household": {"guest_mode_active": True, "language": "nl-NL"}}
+        service._load_state.assert_called_once()
+        service._find_realtime_api_key.assert_called_once()
+        with pytest.raises(InactiveTurn):
+            negotiate_voice(service, reader)
+        assert "rt_read_4" not in hub._codex_sessions and data["session_id"] in hub._codex_sessions
+        hub.stop_session(data["session_id"])
+        with pytest.raises(InactiveTurn):
+            negotiate_voice(service, reader)
+        assert len(calls) == 4
+    finally:
+        hub.close_all()

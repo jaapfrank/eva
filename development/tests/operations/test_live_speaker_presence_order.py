@@ -160,3 +160,28 @@ def test_no_name_on_administrative_guest_mode_and_no_previous_identity_after_an_
     live.match.return_value = {"status": "no_speech"}
     live.service.check_living_voice(live.request)
     assert live.service._recent_live_speaker_match() is None
+
+
+def test_one_ambiguous_wall_measurement_forgets_name_without_flipping_board(live):
+    from eva.operations.voice_speaker_routing import bind_live_call_client
+
+    bind_live_call_client(live.service, session_id="wall1", client_id=CLIENT)
+
+    def check(turn, match):
+        live.match.return_value = match
+        live.service.check_living_voice({**live.request, "speaker_turn": f"wall1:{turn}"})
+        return live.fusion.snapshot()
+
+    tie = {"status": "unknown_voice", "reason": "ambiguous_household"}
+    assert check("first", OWNER)["household_candidate"]["member_id"] == "owner-test"
+    uncertain = check("second", tie)
+    assert uncertain["household_candidate"] is None
+    assert not uncertain["privacy_shield_active"]
+    assert live.service._recent_live_speaker_match() is None
+    assert check("third", OWNER)["household_candidate"]["member_id"] == "owner-test"
+    assert not check("fourth", tie)["privacy_shield_active"]
+    assert check("fifth", tie)["privacy_shield_active"]
+    assert not check("sixth", OWNER)["privacy_shield_active"]
+    clear_live_speaker_match(live.service, session_id="wall1")
+    bind_live_call_client(live.service, session_id="wall1", client_id=CLIENT)
+    assert check("restart", tie)["privacy_shield_active"]

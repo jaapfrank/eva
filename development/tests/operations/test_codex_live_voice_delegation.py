@@ -448,3 +448,54 @@ def test_delayed_end_cannot_expire_another_turn_or_reuse_retired_speech(service,
     assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "guest"}
     delegate(service, call, "Zonder identificatie")
     assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "guest"}
+
+
+def test_bound_household_tie_keeps_call_without_dispatch_or_reusing_authority(service):
+    from dataclasses import replace
+
+    class Probe(dict):
+        commit_presence = Mock()
+
+    call = start(service)
+    call.extensions["core_turns"] = object()
+
+    def turn(key, data):
+        bound = replace(call, speaker_turn=f"{call.session_id}:{key}")
+        routing.record_live_speaker_match(service, data, client_id="wall", started_at=monotonic(),
+                                           speaker_turn=bound.speaker_turn)
+        return delegate(service, bound, key)
+
+    owner = {"status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Test"}
+    tie = Probe(status="unknown_voice", reason="ambiguous_household")
+    assert turn("begin", owner) == "Bevestigd."
+    assert "twijfel" in turn("herhaal", tie)
+    tie.commit_presence.assert_not_called()
+    assert service._recent_live_speaker_match() is None
+    assert service._try_core_conversation_turn.call_count == 1
+    assert turn("vervolg", owner) == "Bevestigd."
+    calls = service._try_core_conversation_turn.call_args_list
+    assert [c.kwargs for c in calls] == [{"audience_mode": "owner"}] * 2
+    from eva.application.direct_contact import after_unbound_turn
+    assert "[Stemherkenning:" in calls[-1].args[0]
+    assert after_unbound_turn(calls[-1].args[0])
+    assert "twijfel" in turn("twijfel", tie)
+    turn("opnieuw", tie)
+    tie.commit_presence.assert_called_once()
+    assert calls[-1].kwargs == {"audience_mode": "guest"}
+
+
+@pytest.mark.parametrize("reason", ["f0_pitch_mismatch", "unvoiced_silero_speech", ""])
+def test_contradictory_or_weak_voice_never_keeps_a_previous_person(service, reason):
+    from dataclasses import replace
+
+    call = start(service)
+    call.extensions["core_turns"] = object()
+    sid = call.session_id
+    for key, sample in [
+        ("one", {"status": "household_voice_candidate", "member_id": "owner-test"}),
+        ("two", {"status": "unknown_voice", "reason": reason}),
+    ]:
+        token = f"{sid}:{key}"
+        routing.record_live_speaker_match(service, sample, client_id="wall", started_at=monotonic(), speaker_turn=token)
+        delegate(service, replace(call, speaker_turn=token), key)
+    assert [c.kwargs["audience_mode"] for c in service._try_core_conversation_turn.call_args_list] == ["owner", "guest"]
