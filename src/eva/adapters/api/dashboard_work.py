@@ -19,6 +19,7 @@ def is_private_work_path(path: str) -> bool:
         clean == "/internal/v1/dashboard/work"
         or clean.startswith("/internal/v1/dashboard/work/")
         or clean == "/internal/v1/dashboard/conversation/work"
+        or clean.startswith("/internal/v1/dashboard/owned-packages/")
     )
 
 
