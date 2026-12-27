@@ -12,7 +12,7 @@ from typing import Any
 
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 from eva.operations.wall_dashboard import WallDashboardStore, build_wall_dashboard_snapshot
-from measure_wall_memory import resident_mib
+from development.tools.measure_wall_memory import resident_mib
 
 
 class _States(BaseHTTPRequestHandler):

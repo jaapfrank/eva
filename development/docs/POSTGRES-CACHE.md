@@ -99,8 +99,8 @@ De Android-app toont het bord en bedient microfoon en luidspreker. De Linux-dien
 Vergelijk de geheugeninstelling in afzonderlijke processen op Linux met glibc. De proef start een tijdelijke lokale HTTP-server met 2.200 verzonnen lampen en controleert alle 160 schermantwoorden per proces. Dezelfde korte controlewaarde in alle runs betekent dat de resultaten gelijk zijn.
 
 ```sh
-env -u MALLOC_MMAP_THRESHOLD_ MALLOC_ARENA_MAX=2 PYTHONPATH=src python development/tools/measure_wall_http_memory.py
-MALLOC_MMAP_THRESHOLD_=262144 MALLOC_ARENA_MAX=2 PYTHONPATH=src python development/tools/measure_wall_http_memory.py
+env -u MALLOC_MMAP_THRESHOLD_ MALLOC_ARENA_MAX=2 PYTHONPATH=src python -m development.tools.measure_wall_http_memory
+MALLOC_MMAP_THRESHOLD_=262144 MALLOC_ARENA_MAX=2 PYTHONPATH=src python -m development.tools.measure_wall_http_memory
 ```
 
 Op 27 december behield het eerdere schermproces in deze proef 84,5 tot 87,7 MiB bij een looptijd van 1,42 tot 1,48 seconden. Met de nieuwe verwerking en het profiel was dat 71,2 tot 71,5 MiB en 1,05 tot 1,10 seconden. De verwerking zonder extra instelling was sneller en behield 82,8 tot 83,7 MiB. Dit zijn drie reeksen per variant. De RSS-meting omvat ook de tijdelijke HTTP-server en zijn threads. Het resultaat zegt niets over het werkgeheugen op Android of over het volledige verbruik tijdens een spraakgesprek.
