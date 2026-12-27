@@ -70,6 +70,7 @@ from eva.operations.appliance_core_reply import PROVIDER_RATE_LIMITED, read_core
 from eva.application.character_style import PRIVATE_FILE, STYLE_FILE, humour_axis, public_axes
 from eva.operations.character_examples import GROUNDING_RULE, build_example_responses, refresh_stale_tone
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
+from eva.operations.appliance_memory import hindsight_allocator_env, postgres_cache_mb
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
 from eva.operations.voice_speaker_routing import (
     begin_speaker_probe, bind_live_call_client, clear_live_speaker_match, finish_speaker_probe, prepare_shared_voice_core_turn,
@@ -1348,7 +1349,7 @@ class ApplianceSetupService:
                         "tier": tier.tier,
                         "label": tier.label,
                         "summary": tier.summary,
-                        "postgres_shared_buffers_mb": self._postgres_cache_mb(tier.postgres_shared_buffers_mb),
+                        "postgres_shared_buffers_mb": postgres_cache_mb(self.runtime_root, tier.postgres_shared_buffers_mb),
                         "hindsight_threads": tier.hindsight_threads,
                     }
                     for tier in HARDWARE_TIERS.values()
@@ -2497,10 +2498,6 @@ class ApplianceSetupService:
     def _fetch_telegram_bot_username(token: str) -> str:
         return probe_telegram_bot_username(token, timeout_seconds=5.0)
 
-    def _postgres_cache_mb(self, default_mb: int) -> int:
-        flag = self.runtime_root / "postgres-cache-64mb"
-        return min(64, default_mb) if flag.is_file() and not flag.is_symlink() else default_mb
-
     def _compose_yaml(self, state: Mapping[str, Any], arch: str) -> str:
         tier_profile = HARDWARE_TIERS[state["hardware"]["tier"]]
         hindsight_image = HINDSIGHT_IMAGES_BY_ARCH.get(arch, HINDSIGHT_IMAGES_BY_ARCH["amd64"])
@@ -2511,7 +2508,7 @@ class ApplianceSetupService:
                 f"    image: {POSTGRES_IMAGE}",
                 "    container_name: eva2-local-postgres",
                 "    restart: unless-stopped",
-                f'    command: ["postgres", "-c", "shared_buffers={self._postgres_cache_mb(tier_profile.postgres_shared_buffers_mb)}MB", "-c", "plan_cache_mode=force_custom_plan"]',
+                f'    command: ["postgres", "-c", "shared_buffers={postgres_cache_mb(self.runtime_root, tier_profile.postgres_shared_buffers_mb)}MB", "-c", "plan_cache_mode=force_custom_plan"]',
                 "    ports:",
                 '      - "127.0.0.1:5432:5432"',
                 "    environment:",
@@ -2538,6 +2535,7 @@ class ApplianceSetupService:
                 '      - "127.0.0.1:44672:8888"',
                 "    environment:",
                 f'      TZ: "{state["profile"].get("time_zone", "Europe/Amsterdam")}"',
+                *hindsight_allocator_env(self.runtime_root),
                 '      HINDSIGHT_ENABLE_CP: "false"',
                 '      HINDSIGHT_API_MODEL_INIT_TIMEOUT: "900"',
                 '      HINDSIGHT_API_SKIP_LLM_VERIFICATION: "true"',
