@@ -185,3 +185,27 @@ def test_changed_private_alias_during_last_report_withholds_entire_history(conte
     response = client.get(path, headers=headers)
     assert response.status_code == 503
     assert response.json() == {"detail": "initiative history unavailable"}
+
+
+def test_missing_style_measurements_cannot_prove_later_use(context_engine, monkeypatch):
+    r, service, _, owner = prepared(context_engine, "missing-style", monkeypatch)
+    principal = str(service.owner_principal_id)
+    for index, digest in enumerate((None, "", "incomplete", "a" * 64)):
+        event(owner, f"reflection-{index}", "MEMORY_REFLECTION_COMPLETED", {
+            "principal_sha256": hashlib.sha256(principal.encode()).hexdigest(),
+            "before_content_sha256": "b" * 64, "after_content_sha256": digest,
+        })
+        event(owner, f"context-{index}", "CONVERSATION_MODEL_MEMORY_CONTEXT", {
+            "principal_id": principal, "style_mirror_sha256": digest,
+        }, 1)
+    event(owner, "newer-reflection", "MEMORY_REFLECTION_COMPLETED", {
+        "principal_sha256": hashlib.sha256(principal.encode()).hexdigest(),
+        "after_content_sha256": "a" * 64,
+    }, 2)
+    records = {row["id"]: row for row in initiative_history(r)["learning"]["reflections"]}
+    assert records["newer-reflection"]["later_context_at"] is None
+    assert records["reflection-3"]["later_context_at"]
+    for index in range(3):
+        data = records[f"reflection-{index}"]
+        assert data["later_context_at"] is None
+        assert data["content_sha256"] is None and not data["changed"]

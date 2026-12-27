@@ -28,22 +28,35 @@ def _reflections(conn, owner, hashes, principals):
     rows=conn.execute(sa.select(events).where(e.tenant_id==owner._scope.tenant_id,
         e.installation_id==owner._scope.installation_id,e.event_type=="MEMORY_REFLECTION_COMPLETED",
         e.payload["data"]["principal_sha256"].astext.in_(hashes)).order_by(e.occurred_at.desc(),e.thread_id).limit(21)).all()
-    context=conn.execute(sa.select(e.payload["data"]["style_mirror_sha256"].astext.label("digest"),
-        sa.func.max(e.occurred_at).label("last_used")).where(e.tenant_id==owner._scope.tenant_id,
-        e.installation_id==owner._scope.installation_id,e.event_type=="CONVERSATION_MODEL_MEMORY_CONTEXT",
-        e.payload["data"]["principal_id"].astext.in_(principals)).group_by("digest")).all()
-    # Verify each claimed later binding separately before presenting it as evidence.
-    result=[]
+    people = {hashlib.sha256(p.encode()).hexdigest(): p for p in principals}
+    observations = []
     for row in rows[:20]:
-        d=_data(row);digest=d.get("after_content_sha256");last=None
-        for item in context:
-            if item.digest==digest and item.last_used>row.occurred_at:
-                bound=conn.execute(sa.select(events).where(e.tenant_id==owner._scope.tenant_id,
-                    e.installation_id==owner._scope.installation_id,e.event_type=="CONVERSATION_MODEL_MEMORY_CONTEXT",
-                    e.payload["data"]["principal_id"].astext.in_([p for p in principals if hashlib.sha256(p.encode()).hexdigest()==d["principal_sha256"]]),
-                    e.payload["data"]["style_mirror_sha256"].astext==digest,
-                    e.occurred_at>row.occurred_at).order_by(e.occurred_at.desc()).limit(1)).first()
-                if bound is not None:_data(bound);last=bound.occurred_at.isoformat()
+        data = _data(row)
+        digest = data.get("after_content_sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            digest = None
+        observations.append((row, data, people[data["principal_sha256"]], digest))
+
+    # Fetch at most one matching context per measured person and style.
+    keys = {(person, digest) for _, _, person, digest in observations if digest is not None}
+    latest = {}
+    if keys:
+        actor = e.payload["data"]["principal_id"].astext
+        style = e.payload["data"]["style_mirror_sha256"].astext
+        rank = sa.func.row_number().over(partition_by=(actor, style), order_by=e.occurred_at.desc())
+        ranked = sa.select(e.payload, e.payload_sha256, e.occurred_at, rank.label("position")).where(
+            e.tenant_id == owner._scope.tenant_id, e.installation_id == owner._scope.installation_id,
+            e.event_type == "CONVERSATION_MODEL_MEMORY_CONTEXT",
+            sa.tuple_(actor, style).in_(sorted(keys)), e.occurred_at > observations[-1][0].occurred_at,
+        ).subquery()
+        for bound in conn.execute(sa.select(ranked).where(ranked.c.position == 1)):
+            evidence = _data(bound)
+            latest[evidence["principal_id"], evidence["style_mirror_sha256"]] = bound.occurred_at
+
+    result = []
+    for row, d, person, digest in observations:
+        used = latest.get((person, digest))
+        last = used.isoformat() if used is not None and used > row.occurred_at else None
         result.append({"id":row.thread_id,"at":row.occurred_at.isoformat(),"disposition":d.get("disposition"),
             "source_fact_count":d.get("source_fact_count"),"changed":digest is not None and digest!=d.get("before_content_sha256"),
             "content_sha256":digest,"later_context_at":last,
