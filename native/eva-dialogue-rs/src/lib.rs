@@ -1,0 +1,306 @@
+//! Foreground conversation state machine. Rust owns the order and the early
+//! returns. Python owns the context managers and the existing signed adapters.
+//! Keep all per-turn state local, including when a model calls back on another
+//! thread. Propagate errors to the caller without replaying an admitted turn.
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList, PyTuple};
+
+type Obj<'py> = Bound<'py, PyAny>;
+mod boundary;
+const CANCEL: &str = "eva.application.cancellation";
+const CONVERSATION: &str = "eva.application.conversation";
+const INITIATIVE: &str = "eva.application.initiative_execution";
+const CONTEXT: &str = "eva.bootstrap.dialogue_runtime";
+
+#[pymodule]
+fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("INTERFACE_VERSION", 2)?;
+    module.add_function(wrap_pyfunction!(boundary::admit_turn_audience, module)?)?;
+    module.add_function(wrap_pyfunction!(boundary::admit_voice_turn, module)?)?;
+    module.add_function(wrap_pyfunction!(boundary::respond, module)?)?;
+    module.add_function(wrap_pyfunction!(respond_admitted, module)?)?;
+    Ok(())
+}
+
+#[pyfunction]
+fn respond_admitted<'py>(
+    py: Python<'py>,
+    runtime: &Obj<'py>,
+    turn: &Obj<'py>,
+    recent_messages: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    py.import(INITIATIVE)?
+        .call_method1("require_initiative_context", (turn,))?;
+    py.import(CANCEL)?.call_method0("check_cancellation")?;
+    runtime.call_method1("admit_turn_audience", (turn,))?;
+    let journal = runtime.call_method1("_journal", (turn,))?;
+    let scope = journal.call_method1("execution", (turn,))?;
+    py.import(CONTEXT)?.call_method1(
+        "inside",
+        (
+            scope,
+            wrap_pyfunction!(execute, py)?,
+            runtime,
+            turn,
+            recent_messages,
+            journal,
+        ),
+    )
+}
+
+// A Python partial makes the callback's references visible to cyclic GC.
+// The one-element list belongs to this turn alone. Save usage even if the
+// authority check immediately afterwards raises a stop.
+#[pyfunction]
+fn checkpoint(
+    py: Python<'_>,
+    runtime: &Obj<'_>,
+    journal: &Obj<'_>,
+    latest: &Bound<'_, PyList>,
+    current: &Obj<'_>,
+    usage: &Obj<'_>,
+) -> PyResult<()> {
+    let conversation = py.import(CONVERSATION)?;
+    if usage.is_instance(&conversation.getattr("ConversationModelUsage")?)? {
+        latest.set_item(0, usage)?;
+    }
+    py.import(CANCEL)?.call_method0("check_cancellation")?;
+    py.import(INITIATIVE)?
+        .call_method1("require_initiative_context", (current,))?;
+    runtime.call_method1("admit_turn_audience", (current,))?;
+    journal.call_method1("ensure_running", (current,))?;
+    Ok(())
+}
+
+#[pyfunction]
+fn execute<'py>(
+    py: Python<'py>,
+    runtime: &Obj<'py>,
+    turn: &Obj<'py>,
+    incoming: &Obj<'py>,
+    journal: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let conversation = py.import(CONVERSATION)?;
+    py.import(CANCEL)?.call_method0("check_cancellation")?;
+    journal.call_method1("admit", (turn,))?;
+    let replay = journal.call_method1("committed_reply", (turn,))?;
+    if !replay.is_none() {
+        return Ok(replay);
+    }
+    let voice = py
+        .import("eva.application.voice_context")?
+        .call_method0("current_voice_context")?;
+    if voice.is_none() {
+        let stopped = py
+            .import("eva.bootstrap.conversation_stop")?
+            .call_method1("stop_command", (runtime, journal, turn))?;
+        if !stopped.is_none() {
+            return Ok(stopped);
+        }
+    }
+
+    let initial = conversation
+        .getattr("ConversationModelUsage")?
+        .call_method0("unmeasured")?;
+    let latest = PyList::new(py, [&initial])?;
+    let check = py.import("functools")?.call_method1(
+        "partial",
+        (wrap_pyfunction!(checkpoint, py)?, runtime, journal, &latest),
+    )?;
+    let candidate = match run_turn(runtime, turn, incoming, journal, &voice, &check, &initial) {
+        Ok(reply) => reply,
+        Err(err) => {
+            let error = err.value(py);
+            let (provider, text, usage) = if error
+                .is_instance(&conversation.getattr("ConversationExecutionLimitReached")?)?
+            {
+                ("runtime:conversation-limit",
+                 "Deze opdracht is nog niet af. Ik heb de ingestelde uitvoergrens bereikt en start daarom geen nieuwe stappen.",
+                 journal.call_method1("model_usage", (turn,))?)
+            } else if error.is_instance(&conversation.getattr("ConversationStopped")?)?
+                || error.is_instance(&py.import(CANCEL)?.getattr("WorkInterrupted")?)?
+            {
+                let durable = journal.call_method1("model_usage", (turn,))?;
+                let usage = if durable.getattr("measurement")?.eq("unmeasured")? {
+                    latest.get_item(0)?
+                } else {
+                    durable
+                };
+                ("runtime:conversation-stop",
+                 "Ik start geen verdere stappen voor deze opdracht. Een stap die al in behandeling is, kan nog afronden.",
+                 usage)
+            } else {
+                return Err(err);
+            };
+            conversation.getattr("GroundedReply")?.call1((
+                turn.getattr("conversation_id")?,
+                turn.getattr("message_id")?,
+                text,
+                PyTuple::empty(py),
+                turn.getattr("occurred_at")?,
+                provider,
+                usage,
+            ))?
+        }
+    };
+    // A failed final commit is never translated into a second attempt.
+    journal.call_method1("commit_reply", (turn, candidate))
+}
+
+fn run_turn<'py>(
+    runtime: &Obj<'py>,
+    turn: &Obj<'py>,
+    incoming: &Obj<'py>,
+    journal: &Obj<'py>,
+    voice: &Obj<'py>,
+    check: &Obj<'py>,
+    initial: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let py = turn.py();
+    if voice.is_none() && permits_computation(turn)? {
+        let utterance = py
+            .import("eva.application.direct_contact")?
+            .call_method1("current_utterance", (turn.getattr("text")?,))?;
+        let answer = py
+            .import("eva.bootstrap.room_facts")?
+            .call_method1("room_answer", (runtime, turn, utterance))?;
+        if answer.is_truthy()? {
+            check.call1((turn, initial))?;
+            let reply = py.import(CONVERSATION)?.getattr("GroundedReply")?.call1((
+                turn.getattr("conversation_id")?,
+                turn.getattr("message_id")?,
+                answer,
+                PyTuple::empty(py),
+                turn.getattr("occurred_at")?,
+                "core:public-computation",
+            ))?;
+            return Ok(reply);
+        }
+    }
+    let mut recent = if voice.is_none() {
+        merge_history(turn, incoming, journal)?
+    } else {
+        voice.getattr("recent")?
+    };
+    for (module, enrich) in [
+        (
+            "eva.bootstrap.private_continuity",
+            "with_private_continuity",
+        ),
+        ("eva.bootstrap.family_life", "with_family_context"),
+        (
+            "eva.bootstrap.household_continuity",
+            "with_household_continuity",
+        ),
+    ] {
+        recent = py
+            .import(module)?
+            .call_method1(enrich, (runtime, turn, recent))?;
+    }
+
+    let scope = py
+        .import("eva.bootstrap.codex_work")?
+        .call_method1("codex_scope", (turn,))?;
+    let candidate = py.import(CONTEXT)?.call_method1(
+        "inside",
+        (
+            scope,
+            wrap_pyfunction!(ask, py)?,
+            runtime,
+            turn,
+            recent,
+            check,
+            journal,
+        ),
+    )?;
+    check.call1((turn, candidate.getattr("model_usage")?))?;
+    Ok(candidate)
+}
+
+#[pyfunction]
+fn ask<'py>(
+    py: Python<'py>,
+    runtime: &Obj<'py>,
+    turn: &Obj<'py>,
+    recent: &Obj<'py>,
+    check: &Obj<'py>,
+    journal: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("before_step", check)?;
+    kwargs.set_item("model_journal", journal)?;
+    runtime
+        .getattr("_conversation")?
+        .call_method("respond", (turn, recent), Some(&kwargs))
+}
+
+fn permits_computation(turn: &Obj<'_>) -> PyResult<bool> {
+    let channel: String = turn.getattr("conversation_id")?.extract()?;
+    if ![
+        "dashboard:",
+        "voice:room:",
+        "household:member:",
+        "household:guest:",
+    ]
+    .iter()
+    .any(|prefix| channel.starts_with(prefix))
+        || !turn
+            .getattr("audience")?
+            .getattr("kind")?
+            .eq("private_person")?
+        || turn.getattr("text")?.contains("\n")?
+    {
+        return Ok(false);
+    }
+    for field in [
+        "media_context",
+        "reply_context",
+        "project_id",
+        "observation_binding",
+    ] {
+        if !turn.getattr(field)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn merge_history<'py>(
+    turn: &Obj<'py>,
+    incoming: &Obj<'py>,
+    journal: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let py = turn.py();
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("exclude_message_id", turn.getattr("message_id")?)?;
+    let history = journal.call_method("recent", (turn,), Some(&kwargs))?;
+    let merged = PyList::empty(py);
+    if incoming.is_truthy()?
+        && turn
+            .getattr("conversation_id")?
+            .call_method1("startswith", ("telegram:",))?
+            .is_truthy()?
+        && turn
+            .getattr("audience")?
+            .getattr("kind")?
+            .eq("private_person")?
+    {
+        // Stable ordering on equal timestamps: the journal comes first.
+        merged.call_method1("extend", (&history,))?;
+        merged.call_method1("extend", (incoming,))?;
+        let key = py
+            .import("operator")?
+            .call_method1("attrgetter", ("occurred_at",))?;
+        let sort = PyDict::new(py);
+        sort.set_item("key", key)?;
+        merged.call_method("sort", (), Some(&sort))?;
+    } else {
+        merged.call_method1("extend", (incoming,))?;
+        merged.call_method1("extend", (&history,))?;
+    }
+    let count = merged.len();
+    Ok(merged
+        .get_slice(count.saturating_sub(12), count)
+        .to_tuple()
+        .into_any())
+}

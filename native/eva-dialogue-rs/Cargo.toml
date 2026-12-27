@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "eva-dialogue-rs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Eva conversation turn orchestration with existing journal, continuity and model adapters"
+
+[lib]
+name = "eva_dialogue_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py312"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
