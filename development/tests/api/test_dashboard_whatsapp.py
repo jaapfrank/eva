@@ -35,7 +35,9 @@ class Runtime:
     _dashboard_principal_binding_id = UUID('00000000-0000-4000-8000-000000000002')
     def __init__(self):
         self.turns = []; self.after = []
-        self._delegated_work_owner_service = SimpleNamespace(validate_authority=lambda turn: None)
+        self._delegated_work_owner_service = SimpleNamespace(
+            validate_authority=lambda turn: None, owner_principal_id=self._dashboard_owner_principal_id,
+            principal_binding_id=self._dashboard_principal_binding_id)
     def admit_turn_audience(self, turn): self.turns.append(turn)
     def respond(self, turn): return SimpleNamespace(text='Hoi!')
     def after_response(self, turn, reply): self.after.append((turn, reply))

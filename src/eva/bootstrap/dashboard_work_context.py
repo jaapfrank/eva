@@ -1,7 +1,8 @@
 """Present existing private conversation/work bindings; never infer an origin."""
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
+from eva.bootstrap.dashboard_work import require_dashboard_grant
 import sqlalchemy as sa
 from eva.application.conversation import ConversationTurn, ConversationConflict
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
@@ -13,13 +14,21 @@ from eva.contracts.canonical_json import canonical_sha256
 from eva.providers.mcp_autonomy import _SourceTurnLoader
 
 
+def _validate_current(runtime, service, turn):
+    grant = (runtime, service, turn.tenant_id, turn.installation_id,
+             UUID(turn.principal_id), UUID(turn.conversation_id.removeprefix("dashboard:")))
+    require_dashboard_grant(*grant)
+    service.validate_authority(turn)
+    require_dashboard_grant(*grant)
+
+
 def owner_turn(runtime):
     service = runtime._delegated_work_owner_service
     turn = ConversationTurn.private(runtime._runtime_tenant_id, runtime._runtime_installation_id,
         str(runtime._dashboard_owner_principal_id), f"dashboard:{runtime._dashboard_principal_binding_id}",
         "dashboard-work-context:" + uuid4().hex, "Werk bekijken",
         datetime.now(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    service.validate_authority(turn)
+    _validate_current(runtime, service, turn)
     return service, turn
 
 
@@ -49,7 +58,7 @@ def conversation_jobs(runtime):
             if isinstance(work.spec, DelegatedDigitalWorkSpec)
             and not isinstance(work.spec, DelegatedInitiativeDigitalWorkSpec) else None)
         jobs.append(item)
-    service.validate_authority(turn)
+    _validate_current(runtime, service, turn)
     return {"contract": "EvaConversationWork/v1", "conversation_id": turn.conversation_id,
             "jobs": jobs, "truncated": len(ids) > 20}
 
@@ -101,5 +110,5 @@ def work_context(runtime, work_id):
             except ConversationConflict:
                 # Forgotten/corrupt ingress is not reconstructed from task text.
                 pass
-    service.validate_authority(dashboard)
+    _validate_current(runtime, service, dashboard)
     return {"contract": "EvaOwnerWorkContext/v1", "work_id": work_id, "origin": origin}
