@@ -362,9 +362,12 @@ class DelegatedWorkService:
             ) from error
         # Only one lane looks for work while the queue is empty. A successful
         # claim passes the polling turn on immediately, before the model runs.
+        from eva.operations.native_rust_bridge import worker_idle_delays
+
         polling = asyncio.Lock()
         multi = len(self._workers) > 1 and not once
         idle_streak = 0
+        delays = worker_idle_delays(self._poll_interval_seconds, multi)
 
         async def lane(worker):
             nonlocal idle_streak
@@ -389,11 +392,8 @@ class DelegatedWorkService:
                     if once:
                         return
                     if disposition == "idle" and (owns_poll or not multi):
-                        idle_streak += 1
-                        wait_seconds = self._poll_interval_seconds
-                        if wait_seconds >= 0.2 and idle_streak > 4:
-                            ceiling = max(wait_seconds, 0.75) if multi else 2.5
-                            wait_seconds = min(ceiling, wait_seconds * (1.5 ** min(idle_streak - 4, 6)))
+                        idle_streak = min(idle_streak + 1, len(delays) - 1)
+                        wait_seconds = delays[idle_streak]
                         try:
                             await asyncio.wait_for(stop.wait(), timeout=wait_seconds)
                         except TimeoutError:

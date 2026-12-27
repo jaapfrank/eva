@@ -315,6 +315,11 @@ def extract_pcm16_voiceprint(pcm_bytes: bytes | bytearray) -> tuple[tuple[float,
         raise ValueError("Ongeldige PCM-framegrootte voor lokale stemanalyse")
 
     pcm_bytes = bytes(pcm_bytes)
+    from eva.operations.native_rust_bridge import native_voiceprint
+
+    native = native_voiceprint(pcm_bytes)
+    if native is not None:
+        return native
     sample_count = len(pcm_bytes) // 2
     samples = struct.unpack(f"<{sample_count}h", pcm_bytes)
 

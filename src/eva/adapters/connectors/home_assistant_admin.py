@@ -97,7 +97,7 @@ class HomeAssistantAdminAdapter:
             areas = self._command(socket, 1, "config/area_registry/list")
             devices = self._command(socket, 2, "config/device_registry/list")
             entities = self._command(socket, 3, "config/entity_registry/list")
-            states = self._command(socket, 4, "get_states")
+            states = self._command(socket, 4, "get_states", inventory=True)
         return self._project_household(areas, devices, entities, states)
 
     @staticmethod
@@ -421,14 +421,20 @@ class HomeAssistantAdminAdapter:
         request_id: int,
         command_type: str,
         extra: dict[str, object] | None = None,
-        *, deadline=None,
+        *, deadline=None, inventory: bool = False,
     ) -> object:
         message: dict[str, object] = {"id": request_id, "type": command_type}
         if extra is not None:
             message.update(extra)
         _remaining(deadline, 8)
         socket.send(json.dumps(message))
-        frame = cls._decode(socket.recv(timeout=_remaining(deadline, 8)))
+        raw = socket.recv(timeout=_remaining(deadline, 8))
+        if inventory and command_type == "get_states":
+            # Other commands, including effect discovery, need the entire original frame.
+            from eva.operations.native_rust_bridge import native_inventory
+
+            raw = native_inventory(raw, wall=False) or raw
+        frame = cls._decode(raw)
         if (
             frame.get("type") != "result"
             or frame.get("id") != request_id

@@ -4,6 +4,23 @@ use std::f64::consts::PI;
 use std::panic;
 use std::slice;
 
+// The existing appliance and CI source stamp both include lib.rs. Bind the
+// split modules to it so the release check rejects stale prebuilt binaries.
+// Refresh with: cat src/{inventory,schedule,voiceprint}.rs | tr -d '\r' | sha256sum
+#[test]
+fn native_release_includes_split_sources() {
+    use sha2::{Digest, Sha256};
+    let mut sha = Sha256::new();
+    for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs")] {
+        sha.update(source.replace('\r', "").as_bytes());
+    }
+    assert_eq!(format!("{:x}", sha.finalize()), "fb01588fdd3d558f885be71a572522c5e520dd2e36a604f9c46bf19736752afc");
+}
+
+mod voiceprint;
+mod inventory;
+mod schedule;
+
 // =========================================================================
 // 1. Formally Verified Policy Mirror (`EvaPolicy.lean` — 100% equivalent)
 // =========================================================================
@@ -520,8 +537,7 @@ pub fn fft_power_spectrum_512(windowed: &[f64; 512]) -> [f64; 257] {
     out
 }
 
-// One 512-sample s16le frame per selected window. Keep pitch selection and
-// interpolation in Python so a library upgrade cannot change those rules.
+// Shared by the full voiceprint and legacy pitch-only entry points.
 const PITCH_FRAME_BYTES: usize = 512 * 2;
 const PITCH_LAGS: usize = 222 - 44 + 1;
 

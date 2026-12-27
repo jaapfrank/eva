@@ -646,7 +646,8 @@ def test_household_inventory_uses_shared_session_and_only_registry_reads():
             yield session
 
         @classmethod
-        def _command(cls, socket, request_id, command_type, extra=None):
+        def _command(cls, socket, request_id, command_type, extra=None, *, inventory=False):
+            assert inventory is (command_type == "get_states")
             assert socket is session and extra is None
             calls.append((request_id, command_type))
             return []

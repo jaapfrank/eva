@@ -59,6 +59,9 @@ class DelegatedWorkWorker:
         self._releases = release if isinstance(release, tuple) else (release,)
         if not 1 <= len(self._releases) <= 4:
             raise ValueError("worker supports at most four configured releases")
+        from eva.operations.native_rust_bridge import worker_release_orders
+
+        self._release_orders = worker_release_orders(len(self._releases))
         self._release_index = 0
         self._clock = clock or (lambda: datetime.now(UTC).replace(microsecond=0))
 
@@ -72,8 +75,7 @@ class DelegatedWorkWorker:
         if cancellation_event is not None and cancellation_event.is_set():
             return "idle"
         claim = None
-        for offset in range(len(self._releases)):
-            index = (self._release_index + offset) % len(self._releases)
+        for index in self._release_orders[self._release_index]:
             # Keep the event loop responsive to other calls, stop events and
             # health probes while this slot waits for PostgreSQL.
             claim = await asyncio.to_thread(self._store.claim_next, worker_id=self._worker_id,
