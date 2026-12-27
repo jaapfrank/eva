@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+import pytest
 
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
 from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
@@ -672,7 +673,6 @@ def test_wall_snapshot_loads_each_board_config_once(tmp_path, monkeypatch):
 
 
 def test_wall_snapshot_formats_only_selected_controls_and_supported_domains(tmp_path: Path, monkeypatch) -> None:
-    from types import SimpleNamespace
     from eva.operations import wall_dashboard as wall
 
     label_names: list[str] = []
@@ -695,7 +695,7 @@ def test_wall_snapshot_formats_only_selected_controls_and_supported_domains(tmp_
         assert (method, path) == ("GET", "/api/states")
         return 200, raw
 
-    monkeypatch.setattr(wall, "json", SimpleNamespace(loads=lambda value: json.loads(value, object_hook=TrackedState)))
+    monkeypatch.setattr(wall, "_wall_states", lambda value: json.loads(value, object_hook=TrackedState))
     store = WallDashboardStore(tmp_path / "wall.json")
     config = wall.default_wall_dashboard_config()
 
@@ -714,3 +714,25 @@ def test_wall_snapshot_formats_only_selected_controls_and_supported_domains(tmp_
             {"entity_id": "person.fixture", "name": "person.fixture", "state": "home"}
         ]
         assert sorted(label_names) == sorted(["person.fixture", *expected])
+
+
+def test_wall_states_preserves_unicode_without_decoding_the_whole_inventory():
+    from eva.operations import wall_dashboard as wall
+
+    class Inventory(bytes):
+        def decode(self, *args, **kwargs):
+            raise AssertionError("A full Unicode copy would keep large buffers in the wall process")
+
+    rows: list[dict[str, Any]] = [{"entity_id": f"light.test_{i}", "state": "on", "attributes": {"label": "x" * 640}}
+            for i in range(2200)]
+    rows[-1]["attributes"]["label"] = "Licht 💡 – één"
+    raw = Inventory(json.dumps(rows, ensure_ascii=False).encode())
+    assert wall._wall_states(raw) == rows
+
+
+def test_wall_states_preserves_invalid_label_handling():
+    from eva.operations.wall_dashboard import _wall_states
+
+    assert _wall_states(b'[{"label":"A\xffB"}]') == [{"label": "A\ufffdB"}]
+    with pytest.raises(ValueError):
+        _wall_states(b'[{"label":"broken"}')
