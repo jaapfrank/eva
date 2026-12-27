@@ -5,6 +5,7 @@ import hashlib
 import json
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.exc import OperationalError
 from tests.postgres.test_dashboard_work_context import context_engine, runtime, digital
 from tests.postgres.test_private_work_return import setup, NOW
 from tests.postgres.test_delegated_work_store import principal_bindings
@@ -156,7 +157,7 @@ def test_history_rechecks_binding_after_reading_reports(context_engine, monkeypa
         return result
 
     monkeypatch.setattr(reader, "owner_report", revoke_during_read)
-    with pytest.raises(RuntimeError, match="initiative owner binding is not current"):
+    with pytest.raises(RuntimeError, match="workboard owner binding is not current"):
         initiative_history(runtime)
     assert calls == [True]
 
@@ -209,3 +210,113 @@ def test_missing_style_measurements_cannot_prove_later_use(context_engine, monke
         data = records[f"reflection-{index}"]
         assert data["later_context_at"] is None
         assert data["content_sha256"] is None and not data["changed"]
+
+
+@pytest.mark.parametrize("view", ["conversation_history", "initiative_history"])
+def test_history_withheld_when_dashboard_grant_changes_on_final_alias_read(context_engine, monkeypatch, view):
+    from uuid import uuid4
+    from eva.bootstrap import dashboard_learning
+
+    runtime, service, _, _ = prepared(context_engine, "grant-" + view, monkeypatch)
+    reads = 0
+    change_at = None
+
+    def current_alias():
+        nonlocal reads
+        reads += 1
+        if reads == change_at:
+            monkeypatch.setattr(runtime, "_dashboard_principal_binding_id", uuid4())
+        return None
+
+    monkeypatch.setattr(service, "_private_bridge_principal_loader", current_alias)
+    getattr(dashboard_learning, view)(runtime)
+    assert reads >= 2
+    change_at, reads = reads, 0
+    with pytest.raises(RuntimeError, match="owner work unavailable"):
+        getattr(dashboard_learning, view)(runtime)
+    assert runtime._dashboard_principal_binding_id != service.principal_binding_id
+
+
+@pytest.mark.parametrize("view", ["conversation_history", "initiative_history"])
+def test_history_rejects_replaced_initiative_binding_before_read(context_engine, monkeypatch, view):
+    from uuid import uuid4
+    from eva.bootstrap import dashboard_learning
+
+    runtime, _, _, owner = prepared(context_engine, "different-" + view, monkeypatch)
+    monkeypatch.setattr(owner, "_binding", uuid4())
+    with pytest.raises(ValueError, match="private history authority differs"):
+        getattr(dashboard_learning, view)(runtime)
+
+
+@pytest.mark.parametrize("view", ["conversation_history", "initiative_history"])
+def test_history_withheld_if_alias_changes_during_authority_check(context_engine, monkeypatch, view):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from eva.adapters.api.dashboard_access import DashboardAccess
+    from eva.adapters.api.dashboard_initiatives import install_dashboard_initiatives
+    from eva.adapters.api.dashboard_work import install_dashboard_work
+    from tests.api.test_dashboard_work import FIXTURE_TOKEN, owner_work_headers
+
+    runtime, service, _, _ = prepared(context_engine, "alias-" + view, monkeypatch)
+    app = FastAPI()
+    access = DashboardAccess(FIXTURE_TOKEN)
+    install_dashboard_work(app, access=access, runtime=runtime)
+    install_dashboard_initiatives(app, access=access, runtime=runtime)
+    client = TestClient(app, client=("127.0.0.1", 51000))
+    traces = view == "conversation_history"
+    path = "/internal/v1/dashboard/" + ("work/traces" if traces else "initiatives/history")
+
+    def read():
+        if traces:
+            return client.post(path, headers=owner_work_headers("POST", path), json={})
+        return client.get(path, headers={"Authorization": f"Bearer {FIXTURE_TOKEN}"})
+
+    validate = type(service).validate_authority
+    checks = 0
+    change_at = None
+
+    def validate_then_change(self, turn):
+        nonlocal checks
+        validate(self, turn)
+        checks += 1
+        if checks == change_at:
+            monkeypatch.setattr(service, "_private_bridge_principal_loader", lambda: "different-alias")
+
+    monkeypatch.setattr(type(service), "validate_authority", validate_then_change)
+    assert read().status_code == 200 and checks >= 2
+    change_at, checks = checks, 0
+    response = read()
+    assert checks == change_at
+    assert response.status_code == 503
+    assert response.json() == {"detail": "private history unavailable" if traces else "initiative history unavailable"}
+
+
+@pytest.mark.parametrize("view", ["conversation_history", "initiative_history"])
+def test_history_holds_binding_until_final_alias_check(context_engine, monkeypatch, view):
+    from eva.bootstrap import dashboard_learning
+
+    runtime, service, _, _ = prepared(context_engine, "locked-" + view, monkeypatch)
+    binding = principal_bindings.c.principal_binding_id == service.principal_binding_id
+    reads = 0
+    check_at = None
+
+    def current_alias():
+        nonlocal reads
+        reads += 1
+        if reads == check_at:
+            with pytest.raises(OperationalError) as error, context_engine.begin() as other:
+                other.execute(sa.select(principal_bindings.c.principal_id).where(binding).with_for_update(nowait=True))
+            assert getattr(error.value.orig, "sqlstate", None) == "55P03"
+        return None
+
+    monkeypatch.setattr(service, "_private_bridge_principal_loader", current_alias)
+    getattr(dashboard_learning, view)(runtime)
+    assert reads >= 2
+    check_at, reads = reads, 0
+    getattr(dashboard_learning, view)(runtime)
+    assert reads == check_at
+    with context_engine.begin() as conn:
+        conn.exec_driver_sql("SET LOCAL lock_timeout='1s'")
+        assert conn.execute(principal_bindings.update().where(binding).values(status="revoked")).rowcount == 1
+    with pytest.raises(RuntimeError, match="owner binding is not current"):
+        getattr(dashboard_learning, view)(runtime)

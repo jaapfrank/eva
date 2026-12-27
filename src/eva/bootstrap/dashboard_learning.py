@@ -255,6 +255,26 @@ def _work_steps(conn, owner, works, traces, now):
                                   index=spec.generation, action=""))
 
 
+def _check_history_owner(owner, service, turn):
+    if (owner._owner != service.owner_principal_id or owner._binding != service.principal_binding_id
+            or owner._tenant_id != turn.tenant_id or owner._installation_id != turn.installation_id):
+        raise ValueError("private history authority differs")
+
+
+def _recheck_history_access(runtime, service, turn, principals, owner):
+    from uuid import UUID
+    from eva.bootstrap.dashboard_work import require_dashboard_grant
+
+    service.validate_authority(turn)
+    # Keep the binding and principal locked through the final alias and grant checks.
+    with owner._engine.begin() as conn:
+        owner._authorize(conn, datetime.now(UTC))
+        if _principals(service) != principals:
+            raise RuntimeError("private alias changed during history read")
+        require_dashboard_grant(runtime, service, turn.tenant_id, turn.installation_id,
+                                UUID(turn.principal_id), UUID(turn.conversation_id.removeprefix("dashboard:")))
+
+
 def conversation_history(runtime):
     from eva.bootstrap.conversation_trace import traces
     from eva.bootstrap.dashboard_work_context import owner_turn
@@ -262,8 +282,7 @@ def conversation_history(runtime):
 
     service, turn = owner_turn(runtime)
     owner = runtime._owner_initiatives()
-    if owner._owner != service.owner_principal_id or owner._binding != service.principal_binding_id:
-        raise ValueError("private conversation authority differs")
+    _check_history_owner(owner, service, turn)
     principals = _principals(service)
     works = service.store.list_owned(**service._owner, limit=64)
     with owner._engine.begin() as conn:
@@ -272,15 +291,14 @@ def conversation_history(runtime):
         private = _private_sources(conn, owner, principals, current)
         rows = traces(conn, owner, principals, current, private)
         _work_steps(conn, owner, works, rows, current)
-    service.validate_authority(turn)
-    if _principals(service) != principals:
-        raise RuntimeError("private alias changed during history read")
+    _recheck_history_access(runtime, service, turn, principals, owner)
     return {"traces": rows}
 
 
 def initiative_history(runtime):
     from eva.bootstrap.dashboard_work_context import owner_turn
     service,turn=owner_turn(runtime);owner=runtime._owner_initiatives();now=datetime.now(UTC).replace(microsecond=0)
+    _check_history_owner(owner, service, turn)
     principals=_principals(service);hashes={hashlib.sha256(p.encode()).hexdigest() for p in principals}
     works=service.store.list_owned(**service._owner,limit=65)
     page=owner.page(now=now,include_result_preview=True)
@@ -320,11 +338,7 @@ def initiative_history(runtime):
         except Exception:content=None;state="unavailable"
         mirrors.append({"state":state,"content":content,"meaning":"Afgeleide communicatiestijl, geen nieuw zelfstandig getoetst feit."})
     def recheck_owner():
-        with owner._engine.begin() as conn:
-            owner._authorize(conn, datetime.now(UTC))
-        service.validate_authority(turn)
-        if _principals(service) != principals:
-            raise RuntimeError("private alias changed during history read")
+        _recheck_history_access(runtime, service, turn, principals, owner)
 
     recheck_owner()
     from eva.data_paths import core_model_provider_dir

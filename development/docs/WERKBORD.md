@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #371 · Het scherm bevestigt een pauze of einde alleen voor de actuele video. De Android-bron is 2.6.2. De bediening op de fysieke wand blijft te testen.
+Volgende stap: 27 december · #184 · De gespreks- en leerhistorie controleren de oorspronkelijke dashboardkoppeling tot en met de laatste privécontrole. De proef met echte kanaaloverdracht blijft open.
 
 ## Voortgang
 
