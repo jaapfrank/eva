@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #100 · De schone Windows-proef controleert herstel na procesuitval via de geregistreerde opstartopdracht. Echte heraanmelding blijft open. Toets vervolgens modelroutes, schermweergave en de gepubliceerde gateway.
+Volgende stap: 27 december · #105 · De interactieve modelwissel A-B-A bereikte per beurt één lokale ontvanger. De overige routes hebben eigen grenzen. Onderzoek eerst het gemeten tijdverlies bij de WebRTC-ontvanger in #353.
 
 ## Voortgang
 
