@@ -712,6 +712,17 @@ def _wall_control(
     }
 
 
+def _wall_states(raw: bytes) -> Any:
+    """Parse UTF-8 bytes directly so one emoji cannot widen the entire inventory."""
+    from pydantic_core import from_json
+
+    try:
+        return from_json(raw, cache_strings=False)
+    except ValueError:
+        # Preserve the existing replacement policy for broken device labels.
+        return json.loads(raw.decode("utf-8", errors="replace"))
+
+
 def build_wall_dashboard_snapshot(
     *,
     store: WallDashboardStore,
@@ -782,7 +793,7 @@ def build_wall_dashboard_snapshot(
         try:
             st, raw = ha_requester("GET", "/api/states", 2.5)
             if st == 200 and raw:
-                states = json.loads(raw.decode("utf-8", errors="replace"))
+                states = _wall_states(raw)
                 if isinstance(states, list):
                     ha_connected = True
                     if lighting_registry is not None:

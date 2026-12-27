@@ -91,3 +91,18 @@ De achtergrondwerker is een apart proces. De instelling van de kern geldt daar n
 Bij een synthetische inventarisproef met zes threads en dertig antwoorden per proces bleef met de standaardinstelling 95,8 en 96,9 MiB in gebruik. Met twee pools was dat 85,8 en 80,4 MiB. Alle antwoorden hadden dezelfde controlewaarde. Deze proef meet alleen de inventariscode. Vergelijk ook het rustverbruik na vergelijkbaar achtergrondwerk op de installatie zelf.
 
 Bewaar de oorspronkelijke configuratie. Plaats het profiel alleen bij een vrije bestandsnaam onder `/etc/systemd/system/eva2-local-worker.service.d/80-worker-memory.conf`. Herlaad systemd en wacht met herstarten tot lopend werk, gesprekken en modelbeoordelingen zijn afgerond. Controleer daarna de procesomgeving, de gezondheid en de gedeelde werkprofielen van kern en werker. Verwijder bij achteruitgang alleen het toegevoegde bestand en herhaal de controles na een herstart bij rust.
+
+## Tijdelijke buffers op de schermserver
+
+De Android-app toont het bord en bedient microfoon en luidspreker. De Linux-dienst bouwt het actuele overzicht op uit onder meer Home Assistant. De wand leest de inventaris rechtstreeks uit UTF-8-bytes. Zo hoeft één emoji geen brede tekstkopie van de hele inventaris te veroorzaken. De gegevens van het antwoord worden niet in een nieuwe tekstcache bewaard.
+
+Vergelijk de geheugeninstelling in afzonderlijke processen op Linux met glibc. De proef start een tijdelijke lokale HTTP-server met 2.200 verzonnen lampen en controleert alle 160 schermantwoorden per proces. Dezelfde korte controlewaarde in alle runs betekent dat de resultaten gelijk zijn.
+
+```sh
+env -u MALLOC_MMAP_THRESHOLD_ MALLOC_ARENA_MAX=2 PYTHONPATH=src python development/tools/measure_wall_http_memory.py
+MALLOC_MMAP_THRESHOLD_=262144 MALLOC_ARENA_MAX=2 PYTHONPATH=src python development/tools/measure_wall_http_memory.py
+```
+
+Op 27 december behield het eerdere schermproces in deze proef 84,5 tot 87,7 MiB bij een looptijd van 1,42 tot 1,48 seconden. Met de nieuwe verwerking en het profiel was dat 71,2 tot 71,5 MiB en 1,05 tot 1,10 seconden. De verwerking zonder extra instelling was sneller en behield 82,8 tot 83,7 MiB. Dit zijn drie reeksen per variant. De RSS-meting omvat ook de tijdelijke HTTP-server en zijn threads. Het resultaat zegt niets over het werkgeheugen op Android of over het volledige verbruik tijdens een spraakgesprek.
+
+Het optionele schermprofiel zet de glibc-drempel voor grote toewijzingen op 256 KiB. Controleer bestaande instellingen vóór installatie en bewaar de vorige versie. Controleer na een herstart bij rust beide waarden in het proces en vergelijk het geheugen na langdurig gebruik. Herstel bij achteruitgang het eerdere profiel, herlaad systemd en herstart de schermdienst bij rust.
