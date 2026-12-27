@@ -12,12 +12,18 @@ class Superseded(str):
 
 
 @dataclass(eq=False)
+class _Boundary:
+    pending: bool = True
+
+
+@dataclass(eq=False)
 class _Chain:
     submitted: str
     latest: str
     busy: bool = True
     failed: bool = True
     finished: float = 0
+    boundary: _Boundary | None = None
 
 
 _CHANGED = threading.Condition()
@@ -39,10 +45,10 @@ def note_guest_turn(call):
     extensions = getattr(call, "extensions", None)
     if isinstance(extensions, dict):
         with _CHANGED:
-            extensions[_UNBOUND] = True
+            extensions[_UNBOUND] = _Boundary()
 
 
-def deliver_once(service, call, prompt, audience, member, heard, deadline, verify, submit):
+def deliver_once(service, call, prompt, audience, member, heard, deadline, verify, submit, *, accept=None):
     """Never debounce ordinary speech. Keep one waiting tail per active prefix.
 
     The first request may already have changed the world. Once it finishes,
@@ -53,26 +59,46 @@ def deliver_once(service, call, prompt, audience, member, heard, deadline, verif
     # replay its content in the legacy speculative handoff cache.
     completed = "core_turns" in getattr(call, "extensions", {})
 
+    # Keep one opaque marker per call, without guest text or a person identifier.
+    extensions = getattr(call, "extensions", None)
+    if not isinstance(extensions, dict) or audience not in {"owner", "household_member"}:
+        extensions = {}
+    with _CHANGED:
+        boundary = extensions.get(_UNBOUND)
+        marked = boundary is not None and boundary.pending and heard and prompt.endswith(heard)
+        if marked:
+            from eva.application.direct_contact import UNBOUND_TURN, mark_unbound_turn
+            prompt = mark_unbound_turn(prompt, heard)
+            if len(prompt.encode("utf-8")) > 4096:
+                prompt = UNBOUND_TURN + heard
+                if len(prompt.encode("utf-8")) > 4096:
+                    return None, "message_too_long"
+
+    def current():
+        if time.monotonic() >= deadline:
+            return False
+        with _CHANGED:
+            return extensions.get(_UNBOUND) is boundary
+
     def send(text):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None, "timeout"
-        return submit(service, text, audience_mode=audience, member_id=member,
-                      session_id=None if completed else call.session_id, utterance=heard, wait_seconds=remaining)
-
-    # Keep one bit on this call only. Never copy a guest utterance into
-    # someone's private journal or treat a later match as retrospective consent.
-    extensions = getattr(call, "extensions", None)
-    if isinstance(extensions, dict) and audience in {"owner", "household_member"}:
+        if not current():
+            return None, "unconfirmed"
+        reply, error = submit(service, text, audience_mode=audience, member_id=member,
+                              session_id=None if completed else call.session_id, utterance=heard,
+                              wait_seconds=remaining, **({"speaker_epoch": boundary} if boundary else {}),
+                              **({"accept": accept} if accept is not None else {}))
+        if not current():
+            return None, "unconfirmed"
         with _CHANGED:
-            if extensions.get(_UNBOUND) and heard and prompt.endswith(heard):
-                from eva.application.direct_contact import UNBOUND_TURN, mark_unbound_turn
-                prompt = mark_unbound_turn(prompt, heard)
-                if len(prompt.encode("utf-8")) > 4096:
-                    prompt = UNBOUND_TURN + heard
-                    if len(prompt.encode("utf-8")) > 4096:
-                        return None, "message_too_long"
-                del extensions[_UNBOUND]
+            if extensions.get(_UNBOUND) is not boundary:
+                return None, "unconfirmed"
+            if (boundary is not None and marked and not error and isinstance(reply, str)
+                    and reply.strip() and not isinstance(reply, Superseded)):
+                boundary.pending = False
+        return reply, error
 
     if (completed or audience not in {"owner", "household_member"} or (audience != "owner" and not member)
             or not heard or not prompt.endswith(heard) or len(heard) < 48 or len(heard.split()) < 7):
@@ -91,9 +117,11 @@ def deliver_once(service, call, prompt, audience, member, heard, deadline, verif
         if chain is None:
             if len(active) >= 32:
                 return None, "busy"
-            chain = _Chain(heard, heard)
+            chain = _Chain(heard, heard, boundary=boundary)
             active.append(chain)
         else:
+            if chain.boundary is not boundary:
+                return None, "unconfirmed"
             if chain.latest != chain.submitted and chain.latest.startswith(heard):
                 return Superseded(), None
             chain.latest = heard

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 import math
@@ -486,11 +486,19 @@ def run_deduped_voice_core_turn(
     session_id: str | None = None,
     utterance: str | None = None,
     wait_seconds: float = 16.0,
+    speaker_epoch: object | None = None,
+    accept: Callable[[str], bool] | None = None,
 ) -> tuple[str | None, Any]:
     """Coalesce identical rapid/in-flight Codex voice delegations on the same session & audience."""
     sid = str(session_id or "").strip()
+
+    def checked(result):
+        if accept is not None and result[0] and not accept(result[0]):
+            return None, "unconfirmed"
+        return result
+
     if not sid:
-        return (
+        return checked(
             service._try_core_conversation_turn(prompt, audience_mode=audience_mode, member_id=member_id)
             if member_id
             else service._try_core_conversation_turn(prompt, audience_mode=audience_mode)
@@ -504,38 +512,47 @@ def run_deduped_voice_core_turn(
     with _VOICE_DEDUP_LOCK:
         raw_inflight = getattr(service, "_voice_core_inflight", None)
         if isinstance(raw_inflight, dict):
-            inflight: dict[tuple[Any, ...], tuple[threading.Event, list[tuple[str | None, Any]]]] = raw_inflight
+            inflight: dict[tuple[Any, ...], tuple[threading.Event, list[tuple[str | None, Any]], object | None]] = raw_inflight
         else:
             inflight = {}
             service._voice_core_inflight = inflight
         raw_recent = getattr(service, "_voice_core_recent", None)
         if isinstance(raw_recent, dict):
-            recent: dict[tuple[Any, ...], tuple[float, str]] = raw_recent
+            recent: dict[tuple[Any, ...], tuple[float, str | None, object | None]] = raw_recent
         else:
             recent = {}
             service._voice_core_recent = recent
 
         # Prune expired cache entries
-        for rk in [k for k, (ts, _) in recent.items() if (now_m - ts) > _VOICE_DEDUP_WINDOW_S]:
+        for rk in [k for k, (ts, _, _) in recent.items() if (now_m - ts) > _VOICE_DEDUP_WINDOW_S]:
             recent.pop(rk, None)
 
         hit = recent.get(key)
         if hit is not None and (now_m - hit[0]) <= _VOICE_DEDUP_WINDOW_S:
-            return hit[1], None
-
-        existing = inflight.get(key)
-        if existing is not None:
-            wait_ev, box = existing
-            is_leader = False
+            if hit[2] is not speaker_epoch or hit[1] is None:
+                return None, "unconfirmed"
+            cached = hit[1]
         else:
-            wait_ev = threading.Event()
-            box = []
-            inflight[key] = (wait_ev, box)
-            is_leader = True
+            cached = None
 
+        if cached is None:
+            existing = inflight.get(key)
+            if existing is not None:
+                wait_ev, box, original_epoch = existing
+                if original_epoch is not speaker_epoch:
+                    return None, "unconfirmed"
+                is_leader = False
+            else:
+                wait_ev = threading.Event()
+                box = []
+                inflight[key] = (wait_ev, box, speaker_epoch)
+                is_leader = True
+
+    if cached is not None:
+        return checked((cached, None))
     if not is_leader:
         wait_ev.wait(timeout=wait_seconds)
-        return box[0] if box else (None, "timeout")
+        return checked(box[0]) if box else (None, "timeout")
 
     reply: str | None = None
     error: Any = "error"
@@ -545,16 +562,16 @@ def run_deduped_voice_core_turn(
             if member_id
             else service._try_core_conversation_turn(prompt, audience_mode=audience_mode)
         )
-        reply, error = raw_res
+        reply, error = checked(raw_res)
         return reply, error
     finally:
         with _VOICE_DEDUP_LOCK:
             box.append((reply, error))
             inflight.pop(key, None)
-            if not error and reply:
+            if (not error and reply) or error == "unconfirmed":
                 if len(recent) >= _VOICE_DEDUP_MAX_ENTRIES:
                     recent.pop(next(iter(recent)), None)
-                recent[key] = (time.monotonic(), reply)
+                recent[key] = (time.monotonic(), None if error else reply, speaker_epoch)
             wait_ev.set()
 
 
@@ -642,6 +659,7 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             def verify():
                 require_live_microphone(service, call)
                 if _unresolved_probe(service) or prepare(service, clean, session_id=sid)[1:] != (audience, member):
+                    note_guest_turn(call)
                     raise RuntimeError("Speaker changed during continuation")
                 require_live_microphone(service, call)
                 if closed is not None and closed.is_set():
@@ -680,15 +698,30 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                 if len(prompt.encode()) > 4096:
                     result = too_long
                     return
+            refused = False
+
+            def accept(answer):
+                nonlocal refused
+                if time.monotonic() >= deadline or (closed is not None and closed.is_set()):
+                    return False
+                try:
+                    if audience != "guest" and (visual or not isinstance(answer, PublicFact)):
+                        verify()
+                    else:
+                        require_live_microphone(service, call)
+                except Exception:
+                    refused = True
+                    return False
+                return time.monotonic() < deadline and (closed is None or not closed.is_set())
+
             reply, error = deliver_once(service, call, prompt, audience, member, heard, deadline,
-                                        verify, run_deduped_voice_core_turn)
+                                        verify, run_deduped_voice_core_turn, accept=accept)
             if isinstance(reply, Superseded):
                 result = reply
                 return
             require_live_microphone(service, call)
             public = isinstance(reply, PublicFact) and not error and not visual
-            if not public and audience != "guest" and (_unresolved_probe(service)
-                    or prepare(service, clean, session_id=sid)[1:] != (audience, member)):
+            if refused:
                 result = "Ik kan het antwoord hier niet meer veilig delen. Controleer de uitkomst privé."
             else:
                 result = reply if public else (

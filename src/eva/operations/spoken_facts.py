@@ -10,7 +10,6 @@ import threading
 import time
 from zoneinfo import ZoneInfo
 
-from eva.operations.appliance_fastpath import _WEATHER_STATE_NL, ha_daily_forecast
 from eva.operations.spoken_fact_request import FactRequest, parse_fact
 from eva.operations.spoken_numbers import spoken_numbers
 
@@ -91,7 +90,15 @@ def _forecast_row(data, entity, day, zone):
     return None
 
 
+def ha_daily_forecast(url, token, entity):
+    # Ordinary speech must not import the whole appliance gateway for weather.
+    from eva.operations.appliance_fastpath import ha_daily_forecast as forecast
+    return forecast(url, token, entity)
+
+
 def _weather_line(req, now, row, units):
+    from eva.operations.appliance_fastpath import _WEATHER_STATE_NL
+
     if not isinstance(row, dict):
         return None
     current = req.day is None
