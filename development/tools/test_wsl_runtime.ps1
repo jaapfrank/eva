@@ -57,28 +57,48 @@ function Install-FreshEva {
 }
 
 function Get-EvaCiKeeper {
+    param([int]$DisconnectPid = 0)
+    $mode = if ($DisconnectPid -gt 1) { "disconnect $DisconnectPid" } else { 'inspect' }
     # Verify both the kernel lock and the actual holder, never arbitrary command-line text.
     $probe = @'
 import os
 from pathlib import Path
-lock = Path('/run/eva2-wsl-keepalive.lock').stat()
-owners = []
-for line in Path('/proc/locks').read_text().splitlines():
-    fields = line.split()
-    if fields[1:4] != ['FLOCK', 'ADVISORY', 'WRITE']:
-        continue
-    major, minor, inode = fields[5].split(':')
-    if (int(major, 16), int(minor, 16), int(inode)) == (os.major(lock.st_dev), os.minor(lock.st_dev), lock.st_ino):
-        owners.append(int(fields[4]))
-if len(owners) != 1:
-    raise SystemExit('Expected one locked Eva keepalive.')
-pid = owners[0]
-if not Path(f'/proc/{pid}/exe').samefile('/usr/bin/sleep'):
+import select
+import signal
+import sys
+
+def holder():
+    lock = Path('/run/eva2-wsl-keepalive.lock').stat()
+    owners = []
+    for line in Path('/proc/locks').read_text().splitlines():
+        fields = line.split()
+        if fields[1:4] != ['FLOCK', 'ADVISORY', 'WRITE']:
+            continue
+        major, minor, inode = fields[5].split(':')
+        if (int(major, 16), int(minor, 16), int(inode)) == (os.major(lock.st_dev), os.minor(lock.st_dev), lock.st_ino):
+            owners.append(int(fields[4]))
+    if len(owners) != 1:
+        raise SystemExit('Expected one locked Eva keepalive.')
+    return owners[0]
+
+pid = holder()
+# Pin the process before checking ownership again, even if a PID is recycled.
+fd = os.pidfd_open(pid)
+if (holder() != pid or not Path(f'/proc/{pid}/exe').samefile('/usr/bin/sleep')
+        or Path(f'/proc/{pid}/cmdline').read_bytes() != b'/usr/bin/sleep\0infinity\0'):
     raise SystemExit('Wrong keepalive process.')
+if sys.argv[1] == 'disconnect':
+    if pid != int(sys.argv[2]):
+        raise SystemExit('Unexpected keeper replacement.')
+    signal.pidfd_send_signal(fd, signal.SIGTERM)
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    if not poll.poll(5000):
+        raise SystemExit('The test keepalive did not exit.')
 print(pid)
 '@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($probe))
-    $holder = (Invoke-Ubuntu @('/bin/sh', '-c', "echo $encoded | base64 -d | /usr/bin/python3 -I -") | Out-String).Trim()
+    $holder = (Invoke-Ubuntu @('/bin/sh', '-c', "echo $encoded | base64 -d | /usr/bin/python3 -I - $mode") | Out-String).Trim()
     if ($holder -notmatch '^[1-9][0-9]*$') { throw 'No unique Eva keepalive PID.' }
     return $holder
 }
@@ -116,6 +136,22 @@ function Confirm-EvaCiRecovery {
         $previous = $holder
     }
     Write-Output 'Disposable WSL2 guest recovered. Two Windows launches retained pairing and one lock holder.'
+
+    # Exercise the actual sign-in command after losing only its Linux keeper.
+    # This runs solely in the disposable, already paired GitHub guest above.
+    $auto = Join-Path ([Environment]::GetFolderPath('Startup')) 'Start-Eva-Always-On.cmd'
+    $expectedCommand = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $start + '" -NoBrowser'
+    $lines = [IO.File]::ReadAllLines($auto)
+    if (($lines -join "`n").Trim() -cne ("@echo off`n" + $expectedCommand)) {
+        throw 'Unexpected Windows startup command.'
+    }
+    if ((Get-EvaCiKeeper -DisconnectPid $previous) -cne $previous) { throw 'Unexpected keeper replacement.' }
+    & $auto *> $null
+    if ($LASTEXITCODE -ne 0) { throw 'The registered startup command failed after connection loss.' }
+    Start-Sleep -Seconds 12
+    if ((Invoke-WebRequest @PairedOptions).StatusCode -ne 200) { throw 'Lost pairing after keeper loss.' }
+    Get-EvaCiKeeper | Out-Null
+    Write-Output 'After keeper loss the Windows startup command restored one lock holder and retained pairing.'
 
     # Also exercise the actual stop entry point. Query the Windows list twice
     # without entering the guest. The second pause must not start it again.
