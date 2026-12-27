@@ -8,7 +8,7 @@ const vm = require('node:vm');
 test('only the requested clip advancing in the official player confirms playback', () => {
   const html = fs.readFileSync(path.join(__dirname,
     '../../../deploy/unifi-display-apk/app/src/main/assets/video.html'), 'utf8');
-  let events, muted = false, clip = 'abcdefghijk', time = 0;
+  let events, muted = false, clip = 'abcdefghijk', time = 0, playerState = 1;
   const context = {window: {}, YT: {
     PlayerState: {PLAYING:1, PAUSED:2, ENDED:0, BUFFERING:3},
     Player: function (_, settings) {
@@ -16,7 +16,7 @@ test('only the requested clip advancing in the official player confirms playback
       this.mute = () => { muted = true; };
       this.playVideo = () => {};
       this.getVideoData = () => ({video_id:clip});
-      this.getPlayerState = () => 1;
+      this.getPlayerState = () => playerState;
       this.getCurrentTime = () => time;
     }
   }};
@@ -36,10 +36,28 @@ test('only the requested clip advancing in the official player confirms playback
   clip = 'zyxwvutsrqp';
   time += 0.4;
   assert.equal(context.evaPlayback(), 'error-2');
-  events.onStateChange({data:2});
-  assert.equal(context.evaPlayback(), 'paused');
-  events.onStateChange({data:0});
-  assert.equal(context.evaPlayback(), 'ended');
+  // A stale event must never pause or close the requested clip.
+  for (const [state, expected] of [[2, 'paused'], [0, 'ended']]) {
+    clip = 'zyxwvutsrqp';
+    playerState = state;
+    events.onStateChange({data:state});
+    assert.equal(context.evaPlayback(), 'error-2', expected);
+    clip = '';
+    assert.equal(context.evaPlayback(), 'loading');
+    clip = 'abcdefghijk';
+    playerState = 1;
+    assert.equal(context.evaPlayback(), 'loading');
+    playerState = state;
+    assert.equal(context.evaPlayback(), expected);
+    if (state === 2) {
+      playerState = 1;
+      events.onStateChange({data:1});
+      time += 5;
+      assert.equal(context.evaPlayback(), 'loading');
+      time += 0.4;
+      assert.equal(context.evaPlayback(), 'playing');
+    }
+  }
   events.onError({data:101});
   assert.equal(context.evaPlayback(), 'error-101');
 });

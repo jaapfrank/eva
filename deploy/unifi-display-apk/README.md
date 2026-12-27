@@ -10,9 +10,11 @@ De nieuwe versie van het gezinsbord en de server bevestigen beide `display_audio
 
 Test met meerdere vervolgvragen, een onderbreking en een nieuw gesprek. Vergelijk bij normale afsluiting de tellers `submitted`, `core_replies` en `played_replies`. Een geslaagde browsertest bewijst nog geen stabiliteit op het fysieke scherm.
 
-## Eva Spraak 2.6.1 voor UniFi Connect
+## Eva Spraak 2.6.2 voor UniFi Connect
 
-Werk **Eva Spraak** bij met dezelfde pakketnaam `nl.jaapfrank.eva.display.voice` en dezelfde ondertekeningssleutel. De versiecode gaat van 9 naar 10. Laat de app en de appgegevens staan om de bestaande koppeling te behouden. Eva Hoofdscherm heeft een andere pakketnaam.
+Bij pauzeren en aan het einde controleert de videospeler of de video en de gemelde toestand overeenkomen. Een vertraagd eindbericht van een andere video mag het scherm niet sluiten.
+
+Werk **Eva Spraak** bij met dezelfde pakketnaam `nl.jaapfrank.eva.display.voice` en dezelfde ondertekeningssleutel. De versiecode gaat van 10 naar 11. Laat de app en de appgegevens staan om de bestaande koppeling te behouden. Eva Hoofdscherm heeft een andere pakketnaam.
 
 Bij tijdelijk verbindingsverlies, een serverfout of een ontbrekend spraakscript probeert de app de opgeslagen bestemming opnieuw. Een Android-foutpagina annuleert deze poging niet meer. Installeren via UniFi Connect blijft nodig voor dit herstel. De server bepaalt wanneer een extra voorlezer nodig is.
 

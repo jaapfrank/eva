@@ -75,13 +75,17 @@ function onYouTubeIframeAPIReady(){
 function evaPlayback() {
   var f=evaPlayback,s=window.evaState,l="loading",id,t,p=f.t;
   f.t=null;
-  if(s!=="playing")return s||l;
+  if(s!=="playing"&&s!=="paused"&&s!=="ended")return s||l;
   try{
     if(!player)return l;
     id=player.getVideoData().video_id;
     if(!id)return l;
     if(id!==clip)return "error-2";
-    if(player.getPlayerState&&player.getPlayerState()!==1)return l;
+    // A delayed end event closes the Android view. Require the current clip
+    // and its actual state to agree before acknowledging it or a pause.
+    var expected=s==="playing"?1:s==="paused"?2:0;
+    if(player.getPlayerState()!==expected)return l;
+    if(s!=="playing")return s;
     t=player.getCurrentTime();
     if(typeof t!=="number"||!isFinite(t)||t<0)return l;
     if(f.clip!==clip||f.player!==player)p=null;
