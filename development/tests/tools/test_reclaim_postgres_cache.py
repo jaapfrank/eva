@@ -278,3 +278,18 @@ def test_departed_python_child_defers_without_masking_a_missing_executable(scope
     cache.run(True, if_needed=True)
     assert "helper busy, skipped" in capsys.readouterr().out
     assert not (scope / "memory.reclaim").exists()
+
+
+def test_native_worker_running_executor_is_busy(scope, local_units):
+    group = scope / "eva2-local-worker.service"
+    (group / "cgroup.procs").write_text("2\n7\n")
+    (local_units / "2/comm").write_text("eva-worker-rs\n")
+    (local_units / "2/status").write_text("PPid:\t1\nVmRSS: 1800 kB\n")
+    child = local_units / "7"
+    child.mkdir()
+    (child / "status").write_text("PPid:\t2\nVmRSS: 152000 kB\n")
+    (child / "cgroup").write_text("0::/system.slice/" + group.name + "\n")
+    assert not cache.pressure(scope)
+    (local_units / "2/comm").write_text("other\n")
+    with pytest.raises(RuntimeError, match="unexpected service helper"):
+        cache.pressure(scope)

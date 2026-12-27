@@ -86,6 +86,9 @@ def _rss(scope: Path, comm: str | None = None) -> int:
         roots = [pid for pid in pids if parents[pid] == "1"]
         if len(roots) != 1 or any(parents[pid] != roots[0] for pid in pids if pid != roots[0]):
             raise RuntimeError("unexpected service process tree")
+        if (scope.name == "eva2-local-worker.service"
+                and (_PROC / roots[0] / "comm").read_text().strip() == "eva-worker-rs"):
+            raise BlockingIOError("worker executor busy")
         if scope.name != "eva2-appliance-wizard.service":
             raise RuntimeError("unexpected service helper")
         children = [pid for pid in pids if pid != roots[0]]

@@ -15,7 +15,7 @@ import tempfile
 import time
 from contextlib import asynccontextmanager, suppress
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -115,6 +115,7 @@ class DelegatedWorkServiceSettings:
     poll_interval_seconds: float = 0.25
     concurrency: int = 1
     health_port: int | None = None
+    native_mode: Literal["plan", "drain"] | None = None
 
     def __post_init__(self) -> None:
         if self.health_port is not None and (type(self.health_port) is not int or not 1 <= self.health_port <= 65535):
@@ -325,6 +326,7 @@ class DelegatedWorkService:
         health_port: int | None = None,
         health_probe: Callable[[], bool] | None = None,
         health_refresh_seconds: float = _HEALTH_CACHE_REFRESH_SECONDS,
+        drain_after: float | None = None,
         health_cache_cleanup: Callable[[], None] | None = None,
     ) -> None:
         if not 0.05 <= poll_interval_seconds <= 5:
@@ -336,6 +338,7 @@ class DelegatedWorkService:
             raise ValueError("delegated worker health port must be 1..65535")
         if health_refresh_seconds <= 0:
             raise ValueError("delegated worker health refresh interval must be positive")
+        self._drain_after = drain_after
         self._health_port = health_port
         self._health_probe = health_probe
         self._health_refresh_seconds = health_refresh_seconds
@@ -366,15 +369,18 @@ class DelegatedWorkService:
 
         polling = asyncio.Lock()
         multi = len(self._workers) > 1 and not once
+        busy = 0
+        idle_since = loop.time()
         idle_streak = 0
         delays = worker_idle_delays(self._poll_interval_seconds, multi)
 
         async def lane(worker):
-            nonlocal idle_streak
+            nonlocal idle_streak, busy, idle_since
             owns_poll = False
 
             def claimed():
-                nonlocal owns_poll, idle_streak
+                nonlocal owns_poll, idle_streak, busy
+                busy += 1
                 idle_streak = 0
                 owns_poll = False
                 polling.release()
@@ -389,6 +395,17 @@ class DelegatedWorkService:
                         if stop.is_set():
                             return
                         disposition = await worker.run_once(cancellation_event=stop, on_claim=claimed)
+                    if multi and not owns_poll:
+                        busy -= 1
+                        idle_since = loop.time()
+                    elif disposition != "idle":
+                        idle_since = loop.time()
+                    elif (self._drain_after is not None and not busy
+                          and loop.time() - idle_since >= self._drain_after):
+                        # We own the only queue poll. No other lane can acquire
+                        # a claim between the last idle check and the drain.
+                        stop.set()
+                        return
                     if once:
                         return
                     if disposition == "idle" and (owns_poll or not multi):
@@ -413,6 +430,20 @@ class DelegatedWorkService:
 
         tasks = [asyncio.create_task(lane(worker))
                  for worker in (self._workers[:1] if once else self._workers)]
+
+        async def report_lanes() -> None:
+            # stdin is a private socket inherited from the native parent.
+            # Report actual liveness from the same event loop as the providers.
+            os.set_blocking(0, False)
+            while not stop.is_set():
+                try:
+                    os.write(0, bytes([sum(not task.done() for task in tasks)]))
+                except OSError:
+                    stop.set()
+                    return
+                await asyncio.sleep(0.5)
+
+        heartbeat = asyncio.create_task(report_lanes()) if self._drain_after is not None else None
 
         async def maintain_health_cache() -> None:
             while not stop.is_set():
@@ -451,6 +482,10 @@ class DelegatedWorkService:
                 raise
             return "stopped" if stop.is_set() else "completed"
         finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat
             if health_task is not None:
                 health_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -528,6 +563,24 @@ async def serve_delegated_work_service(
                     household_authority=getattr(runner, "household_authority", None))
                 bound_runner = DigitalEnabledDelegatedRunner(bound_runner, digital_runner)
                 lane_release = (release if isinstance(release, tuple) else (release,)) + (digital_runner.profile.release,)
+            if selected.native_mode is not None:
+                # A changed release can only wake a newly validated generation.
+                # Compare every composed slot before any lane can claim work.
+                import json
+                releases = lane_release if isinstance(lane_release, tuple) else (lane_release,)
+                plan = {
+                    "tenant": str(selected.scope.tenant_id),
+                    "installation": str(selected.scope.installation_id),
+                    "lanes": lane_count,
+                    "interval": selected.poll_interval_seconds,
+                    "port": selected.health_port,
+                    "profiles": [asdict(item) for item in releases],
+                }
+                if selected.native_mode == "plan":
+                    print(json.dumps(plan))
+                    return "completed"
+                if json.loads(os.environ["EVA_NATIVE_WORK_PLAN"]) != plan:
+                    raise SystemExit(75)
             worker_id = (selected.worker_id if lane_count == 1 else
                          f"{selected.worker_id[:112]}:slot-{index + 1}")
             workers.append(DelegatedWorkWorker(
@@ -545,7 +598,8 @@ async def serve_delegated_work_service(
             workers[0],
             additional_workers=tuple(workers[1:]),
             poll_interval_seconds=selected.poll_interval_seconds,
-            health_port=selected.health_port,
+            health_port=None if selected.native_mode == "drain" else selected.health_port,
+            drain_after=15.0 if selected.native_mode == "drain" else None,
             health_probe=(
                 (lambda: _probe_live_worker_health(
                     engine=engine,
@@ -679,13 +733,13 @@ def main(arguments: list[str] | None = None) -> int:
     if selected_arguments == ["--check"]:
         check_openai_delegated_work()
         return 0
-    if selected_arguments:
+    if selected_arguments not in ([], ["--native-plan"], ["--native-drain"]):
         raise RuntimeError("delegated worker arguments are invalid")
-    asyncio.run(
-        serve_openai_delegated_work(
-            OpenAIDelegatedWorkSettings.from_environment()
-        )
-    )
+    settings = OpenAIDelegatedWorkSettings.from_environment()
+    if selected_arguments:
+        mode = "plan" if selected_arguments == ["--native-plan"] else "drain"
+        settings = replace(settings, service=replace(settings.service, native_mode=mode))
+    asyncio.run(serve_openai_delegated_work(settings))
     return 0
 
 
