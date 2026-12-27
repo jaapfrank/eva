@@ -34,7 +34,8 @@ def run_js(script):
 
 @pytest.mark.parametrize("html, end", [(STAGE, "        await pc.setRemoteDescription"),
                                        (WALL, "    sess.connectTimer = setTimeout")], ids=["stage", "wall"])
-def test_speech_is_never_an_action_receipt_or_retry(html, end):
+@pytest.mark.parametrize("gemini", [False, True], ids=["codex", "gemini"])
+def test_speech_is_never_an_action_receipt_or_retry(html, end, gemini):
     start = html.index("dc.onmessage = async")
     handler = html[start:html.index(end, start)]
     promise = STAGE.split("const UNBACKED_PROMISE_RE = ", 1)[1].splitlines()[0]
@@ -47,6 +48,7 @@ def test_speech_is_never_an_action_receipt_or_retry(html, end):
       fetchSnapshot = resolved, refreshStage = resolved, pollBackgroundWorkReturns = resolved,
       drainLiveVoiceFollowups = resolved, waitForWebrtcPlaybackDrain = resolved,
       setTimeout = fn => timers.push(fn), clearTimeout = noop, $ = () => ({}), window = {};
+    let gemini = """ + json.dumps(gemini) + """;
     const isPocketMode = false, displayCall = true, sess = {ready: true, protocol: 'codex_v3', claimedToolCalls: new Set()}, evaClientId = 'client', wallClientId = 'wall';
     const wire = {liveSess: sess, micActive: true, evaTranscriptBuf: '', claimedToolCalls: new Set()};
     const dc = {readyState:'open', send: msg => sent.push(JSON.parse(msg))};
@@ -72,8 +74,9 @@ def test_speech_is_never_an_action_receipt_or_retry(html, end):
       await emit('delegation.created');
       await timers.pop()();
       assert.equal(stopped, 1);
-      isCodexV3 = false;
-      sess.protocol = 'direct';
+      // Switch to the direct OpenAI handler for duplicate function calls.
+      gemini = isCodexV3 = false;
+      sess.protocol = 'openai_realtime';
       const action = {name:'vraag_eva',call_id:'abc',arguments:'{"verzoek":"Lees de temperatuur"}'};
       await emit('response.function_call_arguments.done', action);
       await emit('response.function_call_arguments.done', action);

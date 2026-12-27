@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #339 · Scherm en kern controleren de opgeslagen gaststand vóór eigenaarstoegang. De stijlkeuze is behouden. Hoorbare timing en herkenbaarheid vragen nog gewone gesprekken.
+Volgende stap: 27 december · #353 · De browserproef controleert beide spraakdiensten op beide schermen en voorkomt dubbele verzoeken in de directe route. De tijd tot een hoorbare reactie op het apparaat blijft te meten.
 
 ## Voortgang
 
