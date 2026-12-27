@@ -16,7 +16,8 @@ def check(ok, step):
 
 
 def exercise(root: Path):
-    from eva.adapters.connectors.telegram import _EvaAiogramSession, _private_quotation
+    from eva.adapters.connectors.telegram import _private_quotation
+    from eva.adapters.connectors.telegram_session import _EvaAiogramSession
     from eva.operations import doorbell_reflex as reflex
     from eva.operations.local_face_enrollment import LocalFaceEnrollmentStore
     from eva.bootstrap import camera_correction
@@ -61,9 +62,15 @@ def exercise(root: Path):
             return result
 
         def trigger(score, camera):
-            engine.extract_faces.return_value = [dict(
-                embedding=[score, math.sqrt(1 - score**2)] + [0.] * 510, bbox=[1, 1, 101, 101],
-                oppervlak=10000, sharpness=.8, det_score=.9, frontal_pose=.9)]
+            def extract(raw, *args, **kwargs):
+                # Vary the viewing angle per shutter while keeping each similarity exact.
+                angle = 0.0 if camera == "duplicate" else raw[3] * .25
+                spread = math.sqrt(1 - score**2)
+                vector = [score, spread * math.cos(angle), spread * math.sin(angle)] + [0.] * 509
+                return [dict(embedding=vector, bbox=[1, 1, 101, 101], oppervlak=10000,
+                             sharpness=.8, det_score=.9, frontal_pose=.9)]
+
+            engine.extract_faces.side_effect = extract
             with patch.object(store, "analyze_image_bytes_with_embeddings", observe):
                 return controller.handle_camera_person_trigger(
                     entity_id="binary_sensor." + camera, burst_offsets=(.001, .002))
@@ -74,8 +81,11 @@ def exercise(root: Path):
         check(weak["status"] == "camera_quiet_person_observed" and "person" not in weak
               and not (root / "proactive-inbox.json").exists()
               and not ring.list_recent()[0]["scene_description"], "weak match must not name a visitor")
+        duplicate = trigger(.75, "duplicate")
+        check(duplicate["status"] == "camera_quiet_person_observed" and not sent,
+              "repeated identical vectors must stay local")
         strong = trigger(.75, "fixture_b_person")
-        check(observed == [380000] * 3 + [750000] * 3 and strong.get("person") == visitor["display_name"]
+        check(observed == [380000] * 3 + [750000] * 6 and strong.get("person") == visitor["display_name"]
               and strong.get("telegram_sent") == len(sent) == 1, "one delivery per clear burst")
         method, payload, photo, receipt = sent[0]
         check(method == "sendPhoto" and payload["chat_id"] == "777"
@@ -116,7 +126,7 @@ def main():
           patch("socket.socket.connect_ex", blocked), patch("socket.socket.sendto", blocked)):
         exercise(Path(tmp))
         check(not blocked.called, "unexpected network attempt")
-    print("OK: 3 weak frames quiet, 3 strong frames, 1 simulated delivery, reply binding and corrected profile, offline")
+    print("OK: weak and duplicate frames quiet, 3 distinct strong frames, 1 simulated delivery, reply binding and corrected profile, offline")
 
 
 if __name__ == "__main__":

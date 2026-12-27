@@ -35,6 +35,7 @@ from eva.application.telegram_ingress import (
 )
 
 if TYPE_CHECKING:
+    from eva.adapters.connectors.telegram_http import TelegramJsonSession
     from aiogram import Bot, Dispatcher
     from eva.adapters.connectors.telegram_session import _EvaAiogramSession
 
@@ -453,7 +454,7 @@ class TelegramPollingSession:
         self._lock = Lock()
         self._owner: TelegramBotApiAdapter | None = None
         self._runner: asyncio.Runner | None = None
-        self._client: tuple[Bot, _EvaAiogramSession] | None = None
+        self._client: TelegramJsonSession | None = None
         self._closed = False
         self._active: asyncio.Task[Any] | None = None
 
@@ -473,17 +474,17 @@ class TelegramPollingSession:
         if self._runner is None:
             self._runner = asyncio.Runner()
         if self._client is None:
-            self._client = owner.create_bot(timeout_seconds=timeout)
-        return self._runner.run(self._updates(*self._client, payload, timeout))
+            self._client = owner.json_session()
+        return self._runner.run(self._updates(self._client, payload, timeout))
 
-    async def _updates(self, bot: Bot, session: _EvaAiogramSession,
+    async def _updates(self, session: TelegramJsonSession,
                        payload: dict[str, object], timeout: float) -> object:
         with self._lock:
             if self._closed:
                 raise RuntimeError("Telegram polling session closed")
             self._active = asyncio.current_task()
         try:
-            return await session.call_raw(bot, "getUpdates", payload, timeout_seconds=timeout)
+            return await session.call("getUpdates", payload, timeout_seconds=timeout)
         except asyncio.CancelledError:
             raise RuntimeError("Telegram polling session closed") from None
         finally:
@@ -494,7 +495,7 @@ class TelegramPollingSession:
         if self._runner is not None:
             try:
                 if self._client is not None:
-                    self._runner.run(self._client[1].close())
+                    self._runner.run(self._client.close())
             finally:
                 self._runner.close()
                 self._client = None
@@ -567,6 +568,11 @@ class TelegramBotApiAdapter:
         )
         return Bot(token=self._bot_token, session=session), session
 
+    def json_session(self) -> TelegramJsonSession:
+        from eva.adapters.connectors.telegram_http import TelegramJsonSession
+
+        return TelegramJsonSession(self._api_base_url, self._bot_token)
+
     async def _async_call(
         self,
         method: str,
@@ -580,6 +586,13 @@ class TelegramBotApiAdapter:
         if type(maximum_response_bytes) is not int or not 1 <= maximum_response_bytes <= 1_048_576:
             raise ValueError("Telegram response bound is invalid")
         eff_timeout = float(self._timeout + 2 if timeout_seconds is None else timeout_seconds)
+        if document is None and photo is None:
+            client = self.json_session()
+            try:
+                return await client.call(method, payload, timeout_seconds=eff_timeout,
+                                         maximum_response_bytes=maximum_response_bytes)
+            finally:
+                await client.close()
         bot, session = self.create_bot(timeout_seconds=eff_timeout)
         try:
             return await session.call_raw(

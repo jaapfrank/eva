@@ -106,3 +106,11 @@ MALLOC_MMAP_THRESHOLD_=262144 MALLOC_ARENA_MAX=2 PYTHONPATH=src python -m develo
 Op 27 december behield het eerdere schermproces in deze proef 84,5 tot 87,7 MiB bij een looptijd van 1,42 tot 1,48 seconden. Met de nieuwe verwerking en het profiel was dat 71,2 tot 71,5 MiB en 1,05 tot 1,10 seconden. De verwerking zonder extra instelling was sneller en behield 82,8 tot 83,7 MiB. Dit zijn drie reeksen per variant. De RSS-meting omvat ook de tijdelijke HTTP-server en zijn threads. Het resultaat zegt niets over het werkgeheugen op Android of over het volledige verbruik tijdens een spraakgesprek.
 
 Het optionele schermprofiel zet de glibc-drempel voor grote toewijzingen op 256 KiB. Controleer bestaande instellingen vóór installatie en bewaar de vorige versie. Controleer na een herstart bij rust beide waarden in het proces en vergelijk het geheugen na langdurig gebruik. Herstel bij achteruitgang het eerdere profiel, herlaad systemd en herstart de schermdienst bij rust.
+
+## Telegram in de kern
+
+De eerste controle op berichten laadde ook alle aiogram-modellen. Na het sluiten van de verbinding bleven die in het geheugen. Voor gewone JSON-berichten gebruikt de bestaande adapter nu direct dezelfde HTTP-bibliotheek. Bestandsverkeer, de installatiecontrole en expliciet gebruik van de dispatcher laden aiogram wanneer nodig. Vanaf dat moment kunnen de modellen weer in het geheugen blijven.
+
+Een afzonderlijk Linux-proces met de kernimports en een lokale HTTP-server doorliep vijftig lege controles. Het resident geheugen steeg eerst van 162 naar 288 MiB, met de wijziging van 162 naar 173 MiB. Dit is een proef van de berichtenroute. Het totaal van de draaiende installatie bevat ook andere diensten, achtergrondwerk en caches. Gebruik voor procesvergelijkingen op Linux de PSS-waarde uit `/proc/<pid>/smaps_rollup` om gedeelde pagina’s naar rato te tellen. De bestaande rustgrens en de berekening daarvan blijven ongewijzigd.
+
+De tests gebruiken een lokale server voor onder meer gesplitste antwoorden, onderbreken, opnieuw verbinden, limieten en weigeren van doorverwijzingen. De offline cameracontrole controleert zowel dubbele waarnemingen als onafhankelijke bevestiging van een gesimuleerde bezoeker.
