@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
 from eva.operations.spoken_fact_request import FactRequest, wall_followup
@@ -57,6 +57,16 @@ class InactiveTurn(RuntimeError):
         super().__init__("Deze spreekbeurt is niet meer actief.")
 
 
+class _ReaderVoice(NamedTuple):
+    """Public transport settings pinned to one validated microphone lease."""
+
+    protocol: str
+    requested_model: str
+    resolved_model: str
+    voice: str
+    language: str
+
+
 class CoreTurns:
     """Transport bookkeeping lives only on the lease. Never keep a second transcript."""
 
@@ -80,6 +90,7 @@ class CoreTurns:
         self.last_public: tuple[FactRequest, float] | None = None
         self.public_fact = False
         self.render_scope: tuple[str, ...] = ()
+        self.reader_voice: _ReaderVoice | None = None
         self.reader: Any = None
         self.reader_setup = threading.Lock()
         self.current: str | None = None
@@ -283,12 +294,36 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
 
     live = live_microphone_offer(service, payload)
     render = payload.get("media") == "render" and not live
-    parent = None
-    if render:
-        parent, _ = microphone(service._realtime_hub, payload)
-    reader_prefix = "tail_" if payload.get("tail") is True else "read_"
     if payload.get("core_voice") == 1 and payload.get("for_live_call") and not live:
         raise ApplianceSetupError("Deze microfoonverbinding is niet actief.", status_code=409)
+    if render:
+        parent, parent_turns = microphone(service._realtime_hub, payload)
+        fixed = parent_turns.reader_voice
+        if fixed is None:
+            raise InactiveTurn()
+        # A Codex reader never needs a vault lookup. A paid parent still
+        # requires current opt-in; its credential never lives on the lease.
+        key = None
+        if fixed.protocol == "openai_realtime":
+            key = service._find_realtime_api_key("openai")
+            if not key or key.strip() in {"", "eva-local-keyless-endpoint"}:
+                raise InactiveTurn()
+        parent.check_live()
+        reader_prefix = "tail_" if payload.get("tail") is True else "read_"
+        response = service._realtime_hub.negotiate_openai_or_codex_webrtc(
+            offer_sdp=str(payload.get("offer_sdp") or ""), model=fixed.requested_model,
+            voice=fixed.voice, stage_snapshot={"household": {
+                "guest_mode_active": True, "language": fixed.language}},
+            openai_api_key=key, codex_lease_path=service.runtime_root / "model-lease" / "auth.json",
+            codex_fallback_auth_path=service.codex_auth_file, media="render",
+            client_id=reader_prefix + parent.session_id,
+        )
+        if (response.get("protocol") != fixed.protocol or response.get("model", fixed.resolved_model) != fixed.resolved_model
+                or response.get("voice", fixed.voice) != fixed.voice):
+            if response.get("session_id"):
+                service._realtime_hub.stop_session(response["session_id"])
+            raise InactiveTurn()
+        return False, response
     state = service._load_state()
     choice = live_choice(state)
     dialogue = live and payload.get("direct_dialogue") is True and payload.get("core_voice") == 1
@@ -323,20 +358,26 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
             display = configured()
         surface = voice_surface(state, display=display, wall=wall)
         snap = {**snap, "direct_dialogue": True, "voice_surface": surface}
-    mode = "input" if live else "render" if render else "script"
+    mode = "input" if live else "script"
     lease_path = service.runtime_root / "model-lease" / "auth.json"
     response = service._realtime_hub.negotiate_openai_or_codex_webrtc(
         offer_sdp=offer_sdp, model=req_model, voice=req_voice, stage_snapshot=snap,
         openai_api_key=service._find_realtime_api_key("openai"), codex_lease_path=lease_path,
         codex_fallback_auth_path=service.codex_auth_file,
         media=mode,
-        client_id=(reader_prefix + parent.session_id if parent else str(payload.get("client_id") or "").strip() or None),
+        client_id=str(payload.get("client_id") or "").strip() or None,
     )
     if live and response.get("media") == "input" and payload.get("core_voice") != 1:
         service._realtime_hub.stop_session(response["session_id"])
         raise ApplianceSetupError("Vernieuw het scherm voor de verbinding met Eva.", status_code=409)
-    if live and response.get("media") == "input" and response.get("protocol") == "codex_v3":
+    if live and response.get("media") == "input" and response.get("protocol") in {"codex_v3", "openai_realtime"}:
         _, turns = microphone(service._realtime_hub, response)
+        fixed = turns.reader_voice = _ReaderVoice(
+            response["protocol"], req_model, response.get("model", req_model),
+            response.get("voice", req_voice), str((state.get("profile") or {}).get("language") or "nl-NL"),
+        )
+        if fixed.protocol != "codex_v3":
+            return live, response
         zone = (state.get("profile") or {}).get("time_zone")
         turns.zone = zone if isinstance(zone, str) else None
         if dialogue:
@@ -345,7 +386,7 @@ def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str
             turns.surface = surface
             if display:
                 turns.server_audio = True
-                turns.render_scope = (req_model, req_voice, str((state.get("profile") or {}).get("language")),
+                turns.render_scope = (fixed.resolved_model, fixed.voice, fixed.language,
                                       str(payload.get("client_id") or "")[:128], _reader_delivery())
                 response["display_audio"] = True
                 if payload.get("display_pcm") is True:

@@ -87,7 +87,7 @@ fn pitch(frame: &[u8]) -> Option<f64> {
     Some(16000.0 / lag)
 }
 
-fn extract(raw: &[u8]) -> Option<[f64; 69]> {
+pub(super) fn extract(raw: &[u8]) -> Option<[f64; 69]> {
     let t = tables();
     let mut features: Vec<[f64; 16]> = Vec::new();
     let mut energy = Vec::new();

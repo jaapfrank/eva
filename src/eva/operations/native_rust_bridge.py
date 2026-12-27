@@ -160,6 +160,12 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                     if wait is not None:
                         wait.argtypes = [ctypes.c_double, ctypes.c_uint8, ctypes.c_uint8]
                         wait.restype = ctypes.c_double
+                    match = getattr(lib, "eva_live_speaker_v1", None)
+                    if match is not None:
+                        doubles = ctypes.POINTER(ctypes.c_double)
+                        match.argtypes = [doubles, ctypes.c_double, doubles, ctypes.c_size_t,
+                                          ctypes.c_char_p, ctypes.c_size_t, doubles]
+                        match.restype = ctypes.c_int32
                     voiceprint = getattr(lib, "eva_voiceprint_s16le_v1", None)
                     if voiceprint is not None:
                         voiceprint.argtypes = [ctypes.c_char_p, ctypes.c_size_t,
@@ -418,6 +424,20 @@ def worker_idle_delays(interval: float, multi: bool) -> tuple[float, ...]:
     ceiling = max(interval, 0.75) if multi else 2.5
     return tuple(interval if interval < 0.2 or i <= 4 else min(ceiling, interval * 1.5 ** (i - 4))
                  for i in range(11))
+
+
+def live_speaker_score(features: Sequence[float], pitch: float, references: list[float],
+                       pcm: bytes) -> tuple[int, float, float] | None:
+    """Return a local row index, similarity and margin. Never keep speech across turns."""
+    match = getattr(get_native_rust_lib(), "eva_live_speaker_v1", None)
+    if match is None or len(features) != 64 or not 0 < len(references) <= 64 * 11 * 66:
+        return None
+    data = (ctypes.c_double * 64)(*features)
+    refs = (ctypes.c_double * len(references))(*references)
+    result = (ctypes.c_double * 3)()
+    if match(data, pitch, refs, len(refs), pcm, len(pcm), result) != 0:
+        return None
+    return int(result[0]), result[1], result[2]
 
 
 def native_voiceprint(pcm: bytes) -> tuple[tuple[float, ...], dict[str, int | float | None]] | None:

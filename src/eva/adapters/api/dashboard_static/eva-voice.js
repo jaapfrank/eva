@@ -1581,7 +1581,7 @@
         if (stopped || sealed || !bytes.length || bytes.length%2 || bytes.length>3840)
           throw Error('Invalid wall packet');
         const buf=ctx.createBuffer(1,bytes.length/2,24000);
-        const channel=buf.getChannelData(0), view=new DataView(bytes.buffer);
+        const channel=buf.getChannelData(0), view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
         for (let i=0;i<channel.length;i++) channel[i]=view.getInt16(2*i,true)/32768;
         const voiced=!heard && channel.some(x=>Math.abs(x)>0.001);
         const node=ctx.createBufferSource();
@@ -1594,9 +1594,11 @@
           if (sealed && !active.size) finish(!stopped && heard);
         };
         active.add(node);
-        // Keep a small lead for HTTP jitter. Never reschedule a block that
-        // was already heard when the next packet arrives late.
-        if (next<=ctx.currentTime) next=ctx.currentTime+0.085;
+        // Buffer the opening once. A late packet resumes at the next audio
+        // quantum without adding another full startup delay to the sentence.
+        const now=ctx.currentTime;
+        if (!next) next=now+0.085;
+        else if (next<now) next=now+128/(ctx.sampleRate || 24000);
         node.start(next);
         next+=buf.duration;
       },

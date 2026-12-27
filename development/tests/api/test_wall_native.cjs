@@ -234,3 +234,27 @@ test('only similar queued speech overlaps on the sender and the speaker check re
   assert.equal(sent.at(-1).rate,1);
   native.finish();
 });
+
+test('wall speech buffers once and never adds another startup delay for a late packet',()=>{
+  const window={}, times=[], values=[];
+  vm.runInNewContext(src,{window, location:{pathname:'/wand'}, atob,btoa,AbortController,setTimeout,clearTimeout});
+  const ctx={
+    currentTime:0, sampleRate:48000,
+    createBuffer(_,len,rate){const a=new Float32Array(len);return {getChannelData:()=>a,duration:len/rate};},
+    createBufferSource(){return {connect(){},start(t){times.push(t);values.push(this.buffer.getChannelData()[0]);},
+      stop(){},disconnect(){}};}
+  };
+  const player=window.evaBrowserPcm({context:ctx});
+  const samples=new Int16Array(1922); samples[2]=16384;
+  const bytes=new Uint8Array(samples.buffer,4,3840);
+  player.append(bytes);
+  ctx.currentTime=.165;player.append(bytes);
+  ctx.currentTime=.246;player.append(bytes);
+  ctx.currentTime=.250;player.append(bytes);
+  assert.deepEqual(values,[.5,.5,.5,.5]);
+  assert.equal(times[0],.085);
+  assert.equal(times[1],.165);
+  assert.ok(times[2]>=.246 && times[2]<.25);
+  assert.equal(times[3],times[2]+.08);
+  player.disconnect();
+});

@@ -831,7 +831,8 @@ class LocalSpeakerBiometrics:
                 if obs_f0 is not None:
                     ecapa_res["f0_median_hz"] = round(obs_f0, 1)
                 return ecapa_res
-        res = self._match_vector(vec, space="dsp64", now=ts, observed_f0_hz=obs_f0, require_f0=True)
+        res = self._match_vector(vec, space="dsp64", now=ts, observed_f0_hz=obs_f0, require_f0=True,
+                                 live_pcm=eval_pcm)
         res["voiced_frames"] = voiced_frames
         if obs_f0 is not None:
             res["f0_median_hz"] = round(obs_f0, 1)
@@ -860,6 +861,7 @@ class LocalSpeakerBiometrics:
         now: datetime,
         observed_f0_hz: float | None = None,
         require_f0: bool = False,
+        live_pcm: bytes | None = None,
     ) -> dict[str, Any]:
         dim = len(vec)
         allowed = self._active_household_map(now)
@@ -879,6 +881,34 @@ class LocalSpeakerBiometrics:
         configured_count = len(eligible_entries)
         if configured_count == 0:
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
+
+        if live_pcm is not None and space == "dsp64" and require_f0 and observed_f0_hz is not None:
+            from eva.operations.native_rust_bridge import live_speaker_score
+
+            refs: list[float] = []
+            for index, (_, entry, sp) in enumerate(eligible_entries):
+                f0 = sp.get("f0_median_hz") or entry.get("f0_median_hz")
+                pitch = float(f0) if isinstance(f0, (float, int)) and 65 <= f0 <= 380 else 0.0
+                refs.extend((index, pitch, *_normalize_vector(sp["vector"], dim)))
+                for ex in sp.get("exemplars") or []:
+                    if isinstance(ex, list) and len(ex) == dim:
+                        refs.extend((index, -1.0, *_normalize_vector(ex, dim)))
+            hit = live_speaker_score(vec, observed_f0_hz, refs, live_pcm)
+            if hit is not None:
+                index, score, gap = hit
+                if index == -3:
+                    return {"status": "unknown_voice", "reason": "ambiguous_household",
+                            "evidence_kind": VOICE_EVIDENCE_KIND}
+                if index == -2:
+                    return {"status": "unknown_voice", "reason": "f0_pitch_mismatch",
+                            "evidence_kind": VOICE_EVIDENCE_KIND}
+                if not 0 <= index < configured_count or not 0.82 <= score <= 1 or gap < 0.085:
+                    return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
+                mid = eligible_entries[index][0]
+                return {"status": "household_voice_candidate", "member_id": mid,
+                        "display_name": str(allowed[mid]["display_name"]), "space": space,
+                        "similarity_ppm": round(score * 1_000_000), "margin_ppm": round(gap * 1_000_000),
+                        "evidence_kind": VOICE_EVIDENCE_KIND}
 
         scored: list[tuple[float, str, str]] = []
         for mid, entry, sp in eligible_entries:
@@ -911,6 +941,8 @@ class LocalSpeakerBiometrics:
         margin = 1.0 if len(scored) == 1 else (best_cos - scored[1][0])
         min_cos = 0.82 if space == "dsp64" else 0.56
         min_margin = 0.085 if len(scored) > 1 else 0.0
+        if live_pcm is not None and space == "dsp64" and len(scored) > 1 and scored[1][0] >= min_cos and margin < min_margin:
+            return {"status": "unknown_voice", "reason": "ambiguous_household", "evidence_kind": VOICE_EVIDENCE_KIND}
         if best_cos < min_cos or margin < min_margin:
             return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
         return {
@@ -1213,6 +1245,9 @@ class BiometricPresenceFusion:
         """Apply one locally verified observation without re-running inference under the live lock."""
         ts = _utc_now(now)
         with self._mem_lock:
+            if match.get("status") in {"unverified", "unknown_voice"}:
+                self._last_household_candidate = None
+                self._last_household_seen_at = None
             if match.get("status") == "unknown_voice":
                 voice_until = ts + timedelta(seconds=SHIELD_HOLD_SECONDS)
                 visual_active = (self._shield_until is not None and ts < self._shield_until
