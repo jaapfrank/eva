@@ -25,14 +25,15 @@ fi
 snap(){
  local dir=$1
  mkdir -m700 "$dir"
- docker exec "$pg" pg_dump -h /tmp -U postgres -d eva2 -Fc -Z0 -w </dev/null >"$dir/eva2.dump"
+ # Compare timestamp text in the same zone even when the clusters have different defaults.
+ docker exec -e PGTZ=UTC "$pg" pg_dump -h /tmp -U postgres -d eva2 -Fc -Z0 -w </dev/null >"$dir/eva2.dump"
  docker exec "$pg" pg_dumpall -h /tmp -U postgres --roles-only --no-role-passwords </dev/null |grep -E '^(CREATE|ALTER) ROLE eva_(backup|migrator|runtime|dbos)\b' >"$dir/roles.sql"
  test "$(wc -l <"$dir/roles.sql")" -eq 8
  docker exec -i "$hs" python - <<'PY' >"$dir/hindsight.dump"
 import os,subprocess,json,pathlib,sys
 cfg=json.loads((pathlib.Path.home()/'.pg0/instances/hindsight/instance.json').read_text())
 bin=pathlib.Path.home()/'.pg0/installation/18.1.0/bin/pg_dump'
-sys.exit(subprocess.run([bin,'-h','127.0.0.1','-p','5432','-U',cfg['username'],'-d',cfg['database'],'-w','--no-owner','--no-acl','-Fc','-Z0'],env={**os.environ,'PGPASSWORD':cfg['password']}).returncode)
+sys.exit(subprocess.run([bin,'-h','127.0.0.1','-p','5432','-U',cfg['username'],'-d',cfg['database'],'-w','--no-owner','--no-acl','-Fc','-Z0'],env={**os.environ,'PGPASSWORD':cfg['password'],'PGTZ':'UTC'}).returncode)
 PY
  test -s "$dir/hindsight.dump"
  test -s "$dir/eva2.dump"
@@ -60,7 +61,7 @@ SQL
  for db in eva2 hindsight;do
   test "$(sql "$db" -c "select count(*) from pg_index where not indisvalid or not indisready" </dev/null)" = 0
   docker exec -i "$target" pg_restore --data-only --file=- <"$dir/$db.dump" |python3 "$here/inventory.py" >"$dir/$db.src"
-  docker exec "$target" pg_dump -U postgres -d "$db" -w --data-only </dev/null |python3 "$here/inventory.py" >"$dir/$db.dst"
+  docker exec -e PGTZ=UTC "$target" pg_dump -U postgres -d "$db" -w --data-only </dev/null |python3 "$here/inventory.py" >"$dir/$db.dst"
   cmp "$dir/$db.src" "$dir/$db.dst"
   sql "$db" -c 'ANALYZE' </dev/null
  done
