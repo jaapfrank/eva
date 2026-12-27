@@ -28,3 +28,23 @@ assert TelegramBotApiAdapter(bot_token="654321:example").dispatcher is not dispa
 """, module], env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[3] / "src")},
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
+
+
+def test_poll_and_plain_json_requests_leave_multipart_models_unloaded():
+    result = subprocess.run([sys.executable, "-c", """
+import sys
+from test_telegram_polling import adapter, endpoint, telegram
+with endpoint("split", "ok", "ok") as (url, seen):
+    polling = telegram.TelegramPollingSession()
+    client = adapter(url, polling=polling)
+    try:
+        assert client.poll(offset=2) == ()
+        assert client.poll_control(offset=3) == ()
+        assert client._call("sendMessage", {"text":"fixture"}) == []
+    finally:
+        polling.close()
+    assert [r[1] for r in seen] == ["getUpdates", "getUpdates", "sendMessage"]
+assert "aiogram" not in sys.modules
+"""], cwd=Path(__file__).parent, env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[3] / "src")},
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr

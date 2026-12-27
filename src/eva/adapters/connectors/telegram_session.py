@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import socket
 import sys
 from typing import Any
@@ -14,7 +13,7 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.methods import SendDocument, SendPhoto
 from aiogram.types import BufferedInputFile
 
-from eva.application.telegram_ingress import TelegramProviderRateLimited
+from eva.adapters.connectors.telegram_http import bounded_post
 
 
 class _EvaAiogramSession(AiohttpSession):
@@ -88,67 +87,11 @@ class _EvaAiogramSession(AiohttpSession):
                 "timeout": req_timeout,
             }
         else:
-            encoded = json.dumps(
-                payload,
-                ensure_ascii=False,
-                allow_nan=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            post_kwargs = {
-                "data": encoded,
-                "headers": {"Content-Type": "application/json"},
-                "timeout": req_timeout,
-            }
-
-        attempts = 2 if method_name == "getUpdates" and document is None else 1
-        status = 0
-        raw = b""
-        for attempt in range(attempts):
-            try:
-                async with session.post(url, allow_redirects=False, **post_kwargs) as resp:
-                    status = resp.status
-                    if 300 <= status < 400:
-                        raise RuntimeError(f"Telegram {method_name} redirect refused")
-                    # read(n) may return just the first TCP segment. Stop at
-                    # the original bound even for a chunked, untrusted response.
-                    try:
-                        raw = await resp.content.readexactly(maximum_response_bytes + 1)
-                    except asyncio.IncompleteReadError as end:
-                        raw = end.partial
-                break
-            except (TimeoutError, ClientError, ConnectionResetError, OSError) as exc:
-                if attempt + 1 < attempts:
-                    try:
-                        await self.close()
-                    except Exception:
-                        pass
-                    session = await self.create_session()
-                    continue
-                raise RuntimeError(f"Telegram {method_name} failed") from exc
-
-        if len(raw) > maximum_response_bytes:
-            raise RuntimeError(f"Telegram {method_name} receipt is too large")
+            raise ValueError("Telegram upload missing")
         try:
-            decoded = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"Telegram {method_name} receipt is invalid") from exc
-        if not isinstance(decoded, dict):
-            raise RuntimeError(f"Telegram {method_name} receipt is invalid")
-        if status >= 400 and decoded.get("ok") is True:
-            raise RuntimeError(f"Telegram {method_name} HTTP error contradicts its receipt")
-        if decoded.get("ok") is not True:
-            parameters = decoded.get("parameters")
-            retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
-            if (
-                status == 429 and decoded.get("ok") is False and "result" not in decoded
-                and decoded.get("error_code") == 429
-                and type(retry_after) is int
-                and 1 <= retry_after <= 86_400
-            ):
-                raise TelegramProviderRateLimited(retry_after)
-            raise RuntimeError(f"Telegram {method_name} was not accepted")
-        return decoded.get("result")
+            return await bounded_post(session, url, method_name, post_kwargs, maximum_response_bytes)
+        except (TimeoutError, ClientError, OSError):
+            raise RuntimeError(f"Telegram {method_name} failed") from None
 
     async def download_bounded(
         self,
