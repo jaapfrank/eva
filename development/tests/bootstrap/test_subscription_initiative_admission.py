@@ -1,12 +1,17 @@
 """Scoped subscription admission; model-free and no credential reads."""
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import cast
+from unittest.mock import create_autospec
 
 import pytest
 
 from eva.adapters.model.pydantic_conversation import PydanticConversationModel
 from eva.application.conversation import IdentityProfile
-from eva.application.free_will import FreeWillDecision, SensoryDecisionClaim, SensoryDecisionWorker
+from eva.application.free_will import (
+    FreeWillDecision, FreeWillMemoryPort, FreeWillModelPort, FreeWillStorePort,
+    SensoryDecisionClaim, SensoryDecisionWorker,
+)
 from eva.application.sensory import SensoryEvent
 from eva.bootstrap.idle_capacity import idle_capacity_available
 from eva.bootstrap.native_initiative_work import subscription_initiative_available
@@ -80,6 +85,7 @@ def test_private_subscription_callback_cannot_admit_household_review():
     claim = SensoryDecisionClaim(event, "sensory:household:source", "household:source", 1, 0)
     decisions, reservations = [], []
     class Store:
+        def context_review_claim_is_current(self, actual, **kwargs): return actual is claim
         def claim_next(self, **kwargs): return claim
         def mark_model_started(self, actual, **kwargs): return actual
         def complete(self, actual, decision, **kwargs): decisions.append(decision)
@@ -87,29 +93,40 @@ def test_private_subscription_callback_cannot_admit_household_review():
     def reserve(**kwargs):
         reservations.append(kwargs)
         return SimpleNamespace(admitted=False)
-    def native_callback(*args, **kwargs):
-        raise AssertionError("private route used for household")
-    worker = SensoryDecisionWorker(Store(), object(), object(),
+    from eva.bootstrap.native_initiative_work import InitiativeMandateDenied, admit_initiative_review
+    from tests.bootstrap.test_household_initiative_loop import configured_loop
+
+    authority = SimpleNamespace(owner=SimpleNamespace(_owner="owner"), policy=lambda: ({}, "fixture"))
+    loop = configured_loop()
+    loop.budget = SimpleNamespace(admit_background_reflection=reserve)
+    with pytest.raises(InitiativeMandateDenied, match="private review differs"):
+        admit_initiative_review(authority, loop.model, loop.budget, claim, now=now)
+    assert not reservations
+    store = Store()
+    def household_admission(actual, *, now):
+        return loop._admit_review(store, actual, now=now)
+    model = create_autospec(FreeWillModelPort, instance=True, spec_set=True)
+    memory = create_autospec(FreeWillMemoryPort, instance=True, spec_set=True)
+    worker = SensoryDecisionWorker(cast(FreeWillStorePort, store), model, memory,
         IdentityProfile("Eva", "Fixture", ("Be honest",), 80),
         tenant_id="tenant", installation_id="home", principal_id="owner",
-        context_review_authorizer=lambda: None, context_review_admission=native_callback,
-        context_review_budget=SimpleNamespace(admit_background_reflection=reserve),
+        context_review_authorizer=lambda: None, context_review_admission=household_admission,
+        context_review_budget=loop.budget,
         household_context=lambda *_: (_ for _ in ()).throw(AssertionError("no recall")))
     assert worker.run_once(now=now) == "waiting_for_budget"
     assert len(reservations) == len(decisions) == 1
+    assert reservations[0]["reservation_id"] == claim.thread_id
+    model.evaluate_sensory_event.assert_not_called()
+    memory.recall_for_presence.assert_not_called()
     assert decisions[0].provider == "eva:background-budget"
 
 
-@pytest.mark.parametrize("worker_name,source", [
-    ("decision_worker", "home-assistant"),
-    ("context_decision_worker", "initiative-review"),
-])
-def test_background_runtime_reads_canonical_owner_with_guarded_live_aliases(
-        monkeypatch, worker_name, source):
-    """Execute the factory assignment without starting its DB, threads or providers."""
-    import ast
+@pytest.mark.parametrize("source", ["home-assistant", "initiative-review"])
+def test_background_runtime_reads_canonical_owner_with_guarded_live_aliases(monkeypatch, source):
+    """Exercise the private heartbeat factory and the standalone passive event worker."""
     from dataclasses import replace
-    from pathlib import Path
+    from threading import Event
+    from eva.bootstrap import private_followup
     from uuid import UUID
 
     from eva.adapters.postgres.private_owner import PostgresPrivateOwnerResolver
@@ -134,6 +151,9 @@ def test_background_runtime_reads_canonical_owner_with_guarded_live_aliases(
     context = object()
 
     class Store:
+        private_followups_only = source == "initiative-review"
+        def refresh_private_family(self, now): pass
+        def schedule_context_review(self, **kwargs): return "scheduled"
         def claim_next(self, **kwargs): return claim
         def mark_model_started(self, actual, **kwargs): return actual
         def context_review_claim_is_current(self, actual, **kwargs): return True
@@ -148,33 +168,35 @@ def test_background_runtime_reads_canonical_owner_with_guarded_live_aliases(
 
     class Model:
         def autonomous_admission_blocker(self): return None
+        def credential_status(self): return SimpleNamespace(ready=True)
         def evaluate_sensory_event(self, actual, identity, memory, attention=None, **kwargs):
             assert memory is context
             return FreeWillDecision("silence", "Fixture", 0, "fixture")
 
+    identity = IdentityProfile("Eva", "Fixture", ("Be honest",), 80)
     store = Store()
-    authority = SimpleNamespace(policy=lambda: None)
-    namespace = dict(
-        SensoryDecisionWorker=SensoryDecisionWorker,
-        settings=SimpleNamespace(background_tenant_id="tenant", background_installation_id="home",
-            background_principal_id=str(owner), telegram_principal_bindings_file="fixture",
-            dashboard_principal_binding_id=str(binding)),
-        sensory_store=store, context_review_store=store, model=Model(), memory=Memory(),
-        identity=IdentityProfile("Eva", "Fixture", ("Be honest",), 80),
-        provider_bundle=None, reflection_budget=object(),
-        runtime=SimpleNamespace(_initiative_authority=lambda: authority),
-        admit_initiative_review=lambda *args, **kwargs: SimpleNamespace(admitted=True),
-        load_principal_bindings=lambda _: bindings, UUID=UUID, datetime=datetime, UTC=UTC,
-    )
-    # Compile the actual factory expression, not a second hand-written composition.
-    runtime_path = Path(__file__).resolve().parents[3] / "src/eva/bootstrap/runtime.py"
-    tree = ast.parse(runtime_path.read_text())
-    matches = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == worker_name for target in node.targets)]
-    assert len(matches) == 1
-    exec(compile(ast.Module(body=matches, type_ignores=[]), str(runtime_path), "exec"), namespace)
-    worker = namespace[worker_name]
-    assert worker.run_once(now=now) == "silence"
+    if source == "initiative-review":
+        tick = Event()
+        tick.set()
+        runtime = SimpleNamespace(_initiative_authority=lambda: SimpleNamespace(policy=lambda: ({}, "fixture")),
+            _cold_path=SimpleNamespace(foreground_active=False), _initiative_source_outcomes=lambda **_: ())
+        monkeypatch.setattr(private_followup, "private_window_open", lambda _: True)
+        monkeypatch.setattr(private_followup, "private_initiative_day_context", lambda *a, **kw: None)
+        monkeypatch.setattr(private_followup, "admit_initiative_review",
+                            lambda *args, **kwargs: SimpleNamespace(admitted=True))
+        consider = private_followup.build_private_followup(
+            tick=tick, runtime=lambda: runtime, model=Model(), store=store, memory=Memory(),
+            budget=object(), identity=identity, clock=lambda: now,
+            settings=SimpleNamespace(background_work_enabled=True, background_tenant_id="tenant",
+                background_installation_id="home", background_principal_id=str(owner)))
+        assert consider() == "silence"
+        assert not tick.is_set() and consider() == "idle"
+    else:
+        worker = SensoryDecisionWorker(
+            cast(FreeWillStorePort, store), cast(FreeWillModelPort, Model()),
+            cast(FreeWillMemoryPort, Memory()), identity,
+            tenant_id="tenant", installation_id="home", principal_id=str(owner))
+        assert worker.run_once(now=now) == "silence"
     assert len(queries) == len(decisions) == 1
     query = queries[0]
     assert query.principal_id == str(owner) and query.subject_ids == (str(owner),)
