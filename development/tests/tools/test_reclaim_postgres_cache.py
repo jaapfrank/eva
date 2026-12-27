@@ -233,3 +233,48 @@ def test_parallel_helpers_defer_reclaim_until_single_helper_remains(scope, local
     assert not (scope / "memory.reclaim").exists()
     members.write_text("7\n3\n")
     assert cache.pressure(scope)
+
+
+@pytest.mark.parametrize("with_codex", [False, True])
+def test_wizard_python_child_defers_reclaim_even_when_sleeping(scope, local_units, capsys, with_codex):
+    import shutil
+
+    group = _wizard_helper(scope, local_units)
+    (local_units / "3/exe").touch()
+    (local_units / "7/comm").write_text("python\n")
+    os.link(local_units / "3/exe", local_units / "7/exe")
+    if with_codex:
+        shutil.copytree(local_units / "7", local_units / "9")
+        (local_units / "9/comm").write_text("codex\n")
+        (group / "cgroup.procs").write_text("9\n3\n7\n")
+    cache.run(True, if_needed=True)
+    assert "helper busy, skipped" in capsys.readouterr().out
+    assert not (scope / "memory.reclaim").exists()
+
+    # An unrelated executable cannot opt into the busy path by changing its name.
+    (local_units / "7/exe").unlink()
+    (local_units / "7/exe").touch()
+    with pytest.raises(RuntimeError, match="wizard helper"):
+        cache.run(True, if_needed=True)
+    assert not (scope / "memory.reclaim").exists()
+
+
+def test_departed_python_child_defers_without_masking_a_missing_executable(scope, local_units, capsys, monkeypatch):
+    group = _wizard_helper(scope, local_units)
+    (local_units / "7/comm").write_text("python3.12\n")
+    (local_units / "3/exe").touch()
+    with pytest.raises(FileNotFoundError):
+        cache.run(True, if_needed=True)
+    assert not (scope / "memory.reclaim").exists()
+    assert "helper busy" not in capsys.readouterr().out
+
+    original = cache.Path.samefile
+
+    def depart(path, other):
+        (group / "cgroup.procs").write_text("3\n")
+        return original(path, other)
+
+    monkeypatch.setattr(cache.Path, "samefile", depart)
+    cache.run(True, if_needed=True)
+    assert "helper busy, skipped" in capsys.readouterr().out
+    assert not (scope / "memory.reclaim").exists()
