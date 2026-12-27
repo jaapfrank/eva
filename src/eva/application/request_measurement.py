@@ -16,30 +16,62 @@ class _Series:
     group: int = field(default_factory=lambda: randbits(53))
     phase: int = 0
     request: int = 0
+    completed: int = 0
     previous: tuple[bytes, ...] | None = None
 
 
 _current: ContextVar[_Series | None] = ContextVar("request_series", default=None)
 
 
+@dataclass
+class _Phase:
+    index: int
+    requests: int = 0
+
+
+_phase: ContextVar[_Phase | None] = ContextVar("request_phase", default=None)
+
+
+def _emit(event: str, series: _Series, **counts: int) -> None:
+    try:
+        print(json.dumps(dict(event=event, request_group=series.group, **counts)), flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 @contextmanager
-def request_series() -> Iterator[None]:
-    token = _current.set(_Series())
+def request_series(*, conversation: bool = False) -> Iterator[None]:
+    series = _Series()
+    token = _current.set(series)
+    outer = _phase.set(None)
     try:
         yield
+        if conversation and series.request:
+            _emit("eva_model_turn", series, requests=series.request, completed_phases=series.completed)
     finally:
+        _phase.reset(outer)
         _current.reset(token)
 
 
 @contextmanager
 def request_phase() -> Iterator[None]:
     series = _current.get() or _Series()
+    phase = _Phase(series.phase)
     series.phase += 1
     token = _current.set(series)
+    outer = _phase.set(phase)
+    started = monotonic()
+    completed = 0
     try:
         yield
+        completed = 1
     finally:
+        _phase.reset(outer)
         _current.reset(token)
+        if phase.requests:
+            series.completed += completed
+            _emit("eva_model_phase", series, phase_index=phase.index, requests=phase.requests,
+                  completed=completed, duration_ms=round((monotonic() - started) * 1000))
 
 
 def _digest(value: object) -> bytes:
@@ -61,6 +93,10 @@ class RequestMeasurement:
     def __init__(self, body: dict[str, Any], *, route: str) -> None:
         series = _current.get() or _Series()
         series.request += 1
+        phase = _phase.get()
+        if phase is not None:
+            phase.requests += 1
+        instructions = body.get("instructions")
         tools = body.get("tools") or []
         catalog = list(_tools(tools))
         names = [_digest((t.get("type"), t.get("name"))) for t in catalog]
@@ -70,10 +106,11 @@ class RequestMeasurement:
         self.fields: dict[str, Any] = {
             "request_group": series.group,
             "request_index": series.request,
-            "phase_index": max(0, series.phase - 1),
+            "phase_index": phase.index if phase is not None else max(0, series.phase - 1),
             "route": route if route in ("sdk", "direct", "research") else None,
             "model": model if model in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "gpt-6-sol",
                                        "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-luna", "gpt-5.4-mini") else None,
+            "instruction_characters": len(instructions) if type(instructions) is str else None,
             "tool_count": len(catalog),
             "tools_changed": None if previous is None else int(current[0] != previous[0]),
             "tool_set_changed": None if previous is None else int(current[1] != previous[1]),

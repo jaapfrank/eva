@@ -734,7 +734,7 @@ def _codex_compatible_request(
                     else:
                         item.pop("namespace", None)
     if projected is not None:
-        projected.update(model=body.get("model"), tools=body["tools"])
+        projected.update(model=body.get("model"), tools=body["tools"], instructions=body["instructions"])
     encoded = canonical_json_bytes(body)
     headers = dict(request.headers)
     headers.pop("content-length", None)

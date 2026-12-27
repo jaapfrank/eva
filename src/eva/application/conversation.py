@@ -958,7 +958,7 @@ class LivingConversation:
         self._history_search = history_search
         self._outcome_advisor = outcome_advisor or getattr(actions, "outcome_advisor", None)
 
-    @request_series()
+    @request_series(conversation=True)
     def respond(
         self,
         turn: ConversationTurn,

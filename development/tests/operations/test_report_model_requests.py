@@ -163,3 +163,14 @@ def test_real_measurement_dispatches_do_not_substitute_retry_after_route_change(
     assert report["phase_one_pairs"] == 0
     assert report["follow_up"]["cache_hits"] == 2
     assert all(part["phase_one"]["cache_hits"] is None for part in report["by_model_route"])
+
+
+def test_measurement_coverage_legacy_invalid_and_zero_are_distinct():
+    report = summarize([row(), row(2, instruction_characters=True), row(3, instruction_characters=0),
+                        row(4, instruction_characters=-1), row(5, instruction_characters=123),
+                        row(6, event="eva_model_phase", completed=True, requests=1),
+                        row(7, event="eva_model_turn", completed_phases=2, requests=1)])
+    assert report["all"]["instructions_known"] == 2
+    assert report["all"]["instruction_characters_sum"] == 123
+    assert report["follow_up"]["instruction_characters_sum"] is None
+    assert report["model_phases"]["initial"]["phases"] == report["completed_turns"]["turns"] == 0
