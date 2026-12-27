@@ -779,7 +779,7 @@ def test_context_review_resumes_model_admission_without_ha_revalidation(costless
     assert reviews.claim_next_revalidation(now=NOW + timedelta(days=1)) is None
 
 
-@pytest.mark.parametrize("outcome", ["silence", "budget", "adopted", "refused"])
+@pytest.mark.parametrize("outcome", ["silence", "unchanged", "budget", "adopted", "refused"])
 def test_owner_sees_private_review_before_adoption(postgres_engine, outcome):
     label = "review-view-" + outcome
     authority, _, binding = _seed_authority(postgres_engine, label)
@@ -803,10 +803,13 @@ def test_owner_sees_private_review_before_adoption(postgres_engine, outcome):
     proposal = PersonalInitiativeProposal("Own idea", "Useful", "Explore") if outcome in ("adopted", "refused") else None
     allow[0] = outcome != "refused"
     source.complete(claim, FreeWillDecision("silence", "No further action needed", 0,
-        "eva:background-budget" if outcome == "budget" else "fixture", initiative=proposal), now=NOW)
+        {"budget": "eva:background-budget", "unchanged": "eva:private-context-unchanged"}.get(outcome, "fixture"), initiative=proposal), now=NOW)
     page = control.page(now=NOW)
     review = page["latest_review"]
-    assert review["state"] == {"budget": "waiting", "refused": "not_admitted"}.get(outcome, outcome)
+    assert review["state"] == {"budget": "waiting", "refused": "not_admitted", "unchanged": "silence"}.get(outcome, outcome)
+    if review["state"] == "silence":
+        assert review["source_at"] == NOW.isoformat()
+        assert review.get("silence_cause") == ("private_unchanged" if outcome == "unchanged" else None)
     assert review["updated_at"] == NOW.isoformat()
     assert review["reason"] == "No further action needed"
     assert review["blocker"] == {"budget": "background_budget", "refused": "initiative_mandate_unavailable"}.get(outcome)

@@ -15,7 +15,13 @@ def _public_review_status(page, runtime):
             blocker = "unavailable"
         fields = ("state", "phase", "updated_at", "intent_id", "thread_id", "revision",
                   "source_payload_sha256", "payload_sha256")
-        return {**{key: value[key] for key in fields if key in value}, "reason": None, "blocker": blocker}
+        status = {**{key: value[key] for key in fields if key in value}, "reason": None, "blocker": blocker}
+        if value.get("state") == "silence" and value.get("phase") == "will_decided":
+            if "source_at" in value:
+                status["source_at"] = value["source_at"]
+            if value.get("silence_cause") in ("private_unchanged", "household_empty"):
+                status["silence_cause"] = value["silence_cause"]
+        return status
 
     from eva.bootstrap.private_followup import private_followup_check
     result = dict(page)
