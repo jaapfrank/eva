@@ -263,3 +263,18 @@ def test_format_omitted_inherited_overridden_and_null(key, kind):
             else:
                 with pytest.raises(ValueError):
                     asyncio.run(consume(wire, native))
+
+
+@pytest.mark.parametrize("kind,key,raw", [
+    ("audio-start", "rate", "16000"), ("audio-chunk", "width", "2"),
+    ("audio-start", "channels", "1"), ("transcribe", "language", '"en"'),
+])
+def test_object_cannot_represent_a_scalar_field(listener, kind, key, raw):
+    address, service = listener
+    wire = (_metadata(kind, {key: {"$serde_json::private::RawValue": raw}}, {})
+            + encode("audio-chunk", payload=b"xx") + encode("audio-stop"))
+    with socket.create_connection(address, timeout=3) as sock:
+        sock.sendall(wire)
+        sock.shutdown(socket.SHUT_WR)
+        assert not sock.recv(1)
+    service.transcribe_voice_pe_pcm16.assert_not_called()

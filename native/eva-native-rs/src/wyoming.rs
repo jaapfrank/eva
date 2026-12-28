@@ -2,7 +2,17 @@
 //! connection. No socket, callback, speaker identity or retained conversation.
 use super::Object;
 use serde::Deserialize;
-use serde_json::Value;
+// Only scalar metadata has meaning. Consume other values as invalid without
+// letting any key in an arbitrary object select a serde_json representation.
+#[derive(Deserialize, Default)]
+#[serde(untagged)]
+enum Field {
+    #[default]
+    Null,
+    Integer(u64),
+    Text(String),
+    Invalid(serde::de::IgnoredAny),
+}
 
 const HEADER_LIMIT: usize = 65_536;
 const DATA_LIMIT: usize = 262_144;
@@ -11,20 +21,20 @@ const MAX_TURN: usize = 45 * 16_000 * 2;
 
 // Keep absent keys distinct from explicit null. Extra metadata replaces
 // inline data before interpreting only the fields of the current event type.
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Field>, D::Error> {
+    Field::deserialize(d).map(Some)
 }
 
 #[derive(Default, Deserialize)]
 struct Fields {
     #[serde(default, deserialize_with = "present")]
-    language: Option<Value>,
+    language: Option<Field>,
     #[serde(default, deserialize_with = "present")]
-    rate: Option<Value>,
+    rate: Option<Field>,
     #[serde(default, deserialize_with = "present")]
-    width: Option<Value>,
+    width: Option<Field>,
     #[serde(default, deserialize_with = "present")]
-    channels: Option<Value>,
+    channels: Option<Field>,
 }
 
 #[derive(Deserialize)]
@@ -57,10 +67,11 @@ impl Default for Format {
 
 impl Format {
     fn update(self, inline: Fields, extra: Fields) -> Option<Self> {
-        fn integer(value: Option<Value>, default: usize) -> Option<usize> {
+        fn integer(value: Option<Field>, default: usize) -> Option<usize> {
             match value {
                 None => Some(default),
-                Some(v) => usize::try_from(v.as_u64()?).ok(),
+                Some(Field::Integer(v)) => usize::try_from(v).ok(),
+                _ => None,
             }
         }
         let f = Self {
@@ -96,9 +107,9 @@ pub(super) fn normalize(raw: &[u8], rate: u32, width: u32, channels: u32) -> Opt
     let fmt = Format::default().update(
         Fields::default(),
         Fields {
-            rate: Some(rate.into()),
-            width: Some(width.into()),
-            channels: Some(channels.into()),
+            rate: Some(Field::Integer(rate.into())),
+            width: Some(Field::Integer(width.into())),
+            channels: Some(Field::Integer(channels.into())),
             language: None,
         },
     )?;
@@ -219,7 +230,11 @@ impl Decoder {
             "describe" => return Some(1),
             "transcribe" | "asr-start" => {
                 let value = extra.language.or(inline.language).unwrap_or_default();
-                let language = if value.is_null() { "" } else { value.as_str()? };
+                let language = match &value {
+                    Field::Null => "",
+                    Field::Text(s) => s.as_str(),
+                    _ => return None,
+                };
                 if language.len() > 64 || language.chars().any(char::is_control) {
                     return None;
                 }
