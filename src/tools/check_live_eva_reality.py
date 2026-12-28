@@ -1,7 +1,7 @@
 """Zero-mock post-deploy live reality verifier for Eva2 (#71).
 
 Runs directly on the installed host (`/opt/eva2`, `/var/lib/eva2-local`) using
-Python stdlib only (no heavy imports) and reports honest PASS/FAIL gates across:
+stdlib probes and an isolated Eva decision check and reports honest PASS/FAIL gates across:
   1. deploy_parity         - git HEAD matches synced commit, core units active, 0 orphan codex
   2. rust_edge_active      - eva-edge-rs & libeva_native_rs.so installed and actually running
   3. resources_idle_budget - total Eva + Docker RSS and idle wake-word CPU/RAM within bounds
@@ -309,6 +309,12 @@ def check_voice_and_transport(repo_root: Path) -> dict[str, Any]:
 def _motion_filter_works(repo_root: Path) -> bool:
     """Probe the deployed decision path in isolation, without a model, bus or actuator."""
     src = repo_root / "src"
+    interpreter = sys.executable
+    if repo_root.resolve() == Path("/opt/eva2"):
+        rc, unit, _ = _run(["systemctl", "show", "-p", "ExecStart", "--value", "eva2-local-core.service"])
+        path = re.search(r"path=(/[^ ;]+/bin/python[0-9.]*) ", unit)
+        if rc == 0 and path:
+            interpreter = path.group(1)
     probe = """
 from datetime import UTC, datetime
 from pathlib import Path
@@ -332,9 +338,10 @@ if not (motion.disposition == "silence" and motion.usage is None
         and decide("binary_sensor.motion", "safety") is None
         and decide("binary_sensor.smoke_motion", "motion") is None):
     raise SystemExit(1)
+print("motion-filter-ok")
 """
-    rc, _, _ = _run([sys.executable, "-IB", "-c", probe, str(src)])
-    return rc == 0
+    rc, out, _ = _run([interpreter, "-IB", "-c", probe, str(src)])
+    return rc == 0 and out == "motion-filter-ok"
 
 
 def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str, Any]:

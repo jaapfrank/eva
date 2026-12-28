@@ -108,6 +108,7 @@ def test_check_rust_edge_active_and_live_consolidation_probe() -> None:
         assert SleepTimeConsolidator._probe_live_rust_edge_active() is True
 
 
+@mock.patch.object(mod, "_motion_filter_works", new=lambda _: True)
 def test_check_proactive_and_tokens_handles_hosts_with_and_without_telegram(
     tmp_path: Path,
 ) -> None:
@@ -230,6 +231,7 @@ def test_empty_stdout_line_and_binary_encoded_message_do_not_make_the_journal_un
             assert mod.check_brain_and_persona(repo, runtime)["metrics"]["core_failure_events_15m"] is None
 
 
+@mock.patch.object(mod, "_motion_filter_works", new=lambda _: True)
 def test_proactive_budget_reports_missing_or_invalid_metering_without_false_green(tmp_path: Path) -> None:
     rt = tmp_path / "rt"
     (rt / "private").mkdir(parents=True)
@@ -242,6 +244,7 @@ def test_proactive_budget_reports_missing_or_invalid_metering_without_false_gree
         assert "database down" not in repr(gate)
 
 
+@mock.patch.object(mod, "_motion_filter_works", new=lambda _: True)
 def test_proactive_meter_counts_prepared_expressions_and_accepts_real_zero(tmp_path: Path) -> None:
     rt = tmp_path / "rt"
     (rt / "private").mkdir(parents=True)
@@ -404,6 +407,8 @@ def test_motion_probe_rejects_missing_or_overbroad_filter(tmp_path: Path) -> Non
     (app / "__init__.py").touch()
     (app / "sensory.py").write_text("def SensoryEvent(*args): return args[-1]\n")
     policy = app / "free_will.py"
+    policy.write_text("raise SystemExit(0)\n")
+    assert not mod._motion_filter_works(tmp_path)
     for condition, expected in [
         ("True", False),
         ("False", False),
