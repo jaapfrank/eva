@@ -1,4 +1,6 @@
 """Measure the real knowledge-bank read paths on a synthetic local store."""
+
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
@@ -189,3 +191,98 @@ def test_hindsight_pooled_http_and_semantic_kb_recall_74(tmp_path: Path, monkeyp
         srv.shutdown()
         srv.server_close()
 
+
+SAVE = {"action": "opslaan", "titel": "Baktijd", "inhoud_of_zoekterm": "Mix, bak 12 minuten en laat rusten.",
+        "categorie": "recept"}
+
+
+def test_default_test_routes_never_open_memory_client(tmp_path, monkeypatch):
+    from eva.adapters.projection import hindsight
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Live HTTP client requested by test fixture")
+    monkeypatch.setattr(hindsight, "_get_pooled_hindsight_client", forbidden)
+    hub = UniversalIntegrationHub(tmp_path)
+    assert hub.handle_knowledge_bank_tool(SAVE)["projection"] == "unconfirmed"
+    assert hub.handle_knowledge_bank_tool(dict(action="zoeken", query="Mix"))["aantal_gevonden"] == 1
+    assert hub.handle_knowledge_bank_tool(dict(action="verwijder", titel="Baktijd"))["ok"]
+
+
+def test_duplicate_writers_pending_completion_and_targeted_correction(tmp_path, monkeypatch):
+    posts = []
+    state = ["pending"]
+
+    def memory(method, path, body=None, **options):
+        if method == "POST":
+            assert body is not None
+            posts.append(body)
+            return 202, dict(success=True, items_count=1, operation_id=body["operation_id"], **{"async": True})
+        assert path.endswith("/operations/" + posts[-1]["operation_id"])
+        return 200, dict(status=state[0], operation_id=posts[-1]["operation_id"])
+
+    monkeypatch.setattr(household_tools.HouseholdToolsMixin, "_hindsight_kb_request", staticmethod(memory))
+    hubs = [UniversalIntegrationHub(tmp_path) for _ in range(4)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda hub: hub.handle_knowledge_bank_tool(SAVE), hubs))
+    assert len(posts) == 1 and sum(r["unchanged"] for r in results) == 3
+    assert all(r["projection"] == "queued" and not r["hindsight_1_3_synced"] for r in results)
+    state[0] = "completed"
+    change = UniversalIntegrationHub(tmp_path).handle_knowledge_bank_tool
+    assert change(SAVE)["projection"] == "completed" and len(posts) == 1
+    patch = dict(action="corrigeer", titel="Baktijd", oude_tekst="12", inhoud_of_zoekterm="18")
+    for bad in [dict(oude_tekst="e"), dict(oude_tekst="13"), dict(inhoud_of_zoekterm=None)]:
+        assert not change({**patch, **bad})["ok"]
+    assert change(patch)["projection"] == "queued"
+    assert len(posts) == 2 and posts[0]["operation_id"] != posts[1]["operation_id"]
+    assert posts[0]["items"][0]["document_id"] == posts[1]["items"][0]["document_id"]
+    assert not change(patch)["ok"]
+    row = json.loads(hubs[0].knowledge_bank_file.read_bytes())["items"]["baktijd"]
+    assert row["content"] == "Mix, bak 18 minuten en laat rusten." and row["category"] == "recept"
+    assert not change({**SAVE, "titel": "Baktijd!"})["ok"]
+    assert not change(dict(action="verwijder", titel="Baktijd!"))["ok"]
+
+
+def test_lost_ack_reuses_key_and_failed_projection_can_be_resubmitted(tmp_path, monkeypatch):
+    posts = []
+    state = ["missing"]
+    def transport(method, path, body=None, **options):
+        if method == "GET":
+            if state[0] == "missing":
+                return 404, {}
+            return 200, {"status": state[0], "operation_id": posts[-1]}
+        assert body is not None
+        posts.append(body["operation_id"])
+        return 0, {}
+    monkeypatch.setattr(household_tools.HouseholdToolsMixin, "_hindsight_kb_request", staticmethod(transport))
+    hub = UniversalIntegrationHub(tmp_path)
+    assert hub.handle_knowledge_bank_tool(SAVE)["projection"] == "unconfirmed"
+    hub.handle_knowledge_bank_tool(SAVE)
+    assert posts[0] == posts[1]
+    state[0] = "failed"
+    hub.handle_knowledge_bank_tool(SAVE)
+    assert posts[2] != posts[1]
+
+
+def test_replayed_expansion_and_obsolete_remote_projection(tmp_path, monkeypatch):
+    def stale(method, path, body=None, **options):
+        if path.endswith("/recall"):
+            return 200, {"results": [{"document_id": "kb_baktijd", "text": "old"},
+                                     {"text": "unattributed"}]}
+        return 503, {}
+    monkeypatch.setattr(household_tools.HouseholdToolsMixin, "_hindsight_kb_request", staticmethod(stale))
+    run = UniversalIntegrationHub(tmp_path).handle_knowledge_bank_tool
+    run(SAVE)
+    run({**SAVE, "titel": "Ander"})
+    patch = dict(action="corrigeer", titel="Baktijd", oude_tekst="Mix", inhoud_of_zoekterm="Mix langzaam")
+    assert run(patch)["ok"] and run(patch)["unchanged"]
+    def remote():
+        return run(dict(action="zoeken", query="old"))["hindsight_knowledge_hits"]
+    assert [r["tekst"] for r in remote()] == ["Mix langzaam, bak 12 minuten en laat rusten."]
+    assert not run(dict(action="verwijder", titel="Baktijd"))["remote_delete_acknowledged"]
+    assert remote() == []
+
+
+def test_destructive_target_must_not_be_truncated(tmp_path):
+    run = UniversalIntegrationHub(tmp_path).handle_knowledge_bank_tool
+    assert run({**SAVE, "titel": "a" * 120})["ok"]
+    assert not run(dict(action="verwijder", titel="a" * 120 + "!"))["ok"]
+    assert run(dict(action="overzicht"))["aantal"] == 1

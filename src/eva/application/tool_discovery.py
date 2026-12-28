@@ -135,6 +135,8 @@ def inventory_answer(receipts):
     if not discovery_only(receipts):
         return None
     names = {}
+    references = {}
+    overview = ""
     seen = False
     for receipt in receipts:
         if not _verified(receipt) or receipt_failures(receipt):
@@ -146,6 +148,35 @@ def inventory_answer(receipts):
             return None
         tools = result.get("tools")
         connectors = result.get("connectors")
+        # discovery_only already verified the gateway operation as a catalog read.
+        if (receipt.call.name in ("discover_tools", "use_connector_tool")
+                and result.get("ok") is True and isinstance(result.get("query"), str)
+                and isinstance(tools, list) and result.get("count") == len(tools)):
+            # References have no tool schema or execution authority. Never echo titles,
+            # descriptions, category labels, source links or the document itself.
+            if "skill_error" in result:
+                return None
+            if "skill_categories" in result:
+                catalog = _mapping(result.get("skill_catalog"))
+                total = catalog.get("total")
+                local = catalog.get("local_count")
+                categories = catalog.get("category_count")
+                if (type(total) is not int or type(local) is not int or type(categories) is not int
+                        or not 0 <= local <= total <= 10_000 or not 0 <= categories <= total):
+                    return None
+                overview = (f"De naslagbibliotheek bevat {total} verwijzingen in {categories} categorieën. "
+                            f"Daarvan zijn er {local} lokaal leesbaar.")
+            rows = [result["skill"]] if "skill" in result else result.get("skills", [])
+            if not isinstance(rows, list) or len(rows) > 4:
+                return None
+            for row in rows:
+                item = _mapping(row)
+                key = item.get("id")
+                if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,104}", key):
+                    return None
+                if item.get("review") not in ("reference_only", "unreviewed_external"):
+                    return None
+                references[key] = None
         if receipt.call.name == "list_reusable_procedures":
             candidates = result.get("candidates")
             if (result.get("contract") != "ProcedureReferenceAction/v1" or result.get("status") != "candidates"
@@ -176,8 +207,15 @@ def inventory_answer(receipts):
             names[name] = None
     if not seen:
         return None
-    if not names:
-        return "In het geraadpleegde overzicht staan geen passende hulpmiddelen."
-    shown = list(names)[:30]
-    more = f" en nog {len(names) - len(shown)} andere" if len(names) > len(shown) else ""
-    return "In het geraadpleegde overzicht vond ik " + ", ".join(shown) + more + "."
+    lines = []
+    if names:
+        shown = list(names)[:30]
+        more = f" en nog {len(names) - len(shown)} andere" if len(names) > len(shown) else ""
+        lines.append("In het geraadpleegde overzicht vond ik " + ", ".join(shown) + more + ".")
+    if overview:
+        lines.append(overview)
+    if references:
+        shown = list(references)[:12]
+        more = f" en nog {len(references) - len(shown)} andere" if len(references) > len(shown) else ""
+        lines.append("Alleen als naslag vond ik " + ", ".join(shown) + more + ".")
+    return " ".join(lines) or "In het geraadpleegde overzicht staan geen passende hulpmiddelen."

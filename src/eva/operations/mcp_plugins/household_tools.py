@@ -1,8 +1,9 @@
-"""Verbatim Household Knowledge Bank, Follow-up Goals & Spatial UI Cards (< 230 LOC)."""
+"""Verbatim Household Knowledge Bank, Follow-up Goals & Spatial UI Cards (< 300 LOC)."""
 
 from __future__ import annotations
 
 from heapq import nlargest
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,9 +11,11 @@ import re
 import threading
 from typing import Any, Mapping
 from urllib.parse import quote
+from uuid import uuid4
 
 from eva.adapters.projection.hindsight import hindsight_http_json_request
 from eva.operations.hermes_working_memory import HermesWorkingMemoryStore
+from eva.operations.task_ledger_lock import task_ledger_mutation
 from eva.operations.mcp_plugins.common import read_private_json, slugify_id, utc_now_iso, write_private_json
 from eva.operations.personal_calendar_routes import _is_guest_mode
 
@@ -64,7 +67,7 @@ class HouseholdToolsMixin:
 
     def handle_knowledge_bank_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
         action = str(args.get("action") or "zoeken").strip().lower()
-        titel = str(args.get("titel") or args.get("title") or "").strip()[:120]
+        titel = str(args.get("titel") or args.get("title") or "").strip()
         body_or_q = str(args.get("inhoud_of_zoekterm") or args.get("content") or args.get("query") or "").strip()[:16000]
         cat = str(args.get("categorie") or args.get("category") or "overig").strip().lower()
         cat = cat if cat in {"handleiding", "code_of_serienummer", "recept", "garantie", "huisinfo", "overig"} else "overig"
@@ -73,33 +76,15 @@ class HouseholdToolsMixin:
         if action == "overzicht":
             rows = self.list_knowledge_bank_items()
             return {"ok": True, "aantal": len(rows), "items": [{"item_id": r["item_id"], "titel": r["title"], "categorie": r["category"], "voorbeeld": r["preview"], "hindsight_synced": r["hindsight_synced"], "updated_at": r["updated_at"]} for r in rows]}
-        if action == "opslaan":
-            if not titel or not body_or_q:
-                return {"ok": False, "message_nl": "Geef `titel` en `inhoud_of_zoekterm` mee."}
-            item_id, now_iso = slugify_id(titel, fallback="kennis_item"), utc_now_iso()
-            st_mem, _ = self._hindsight_kb_request("POST", f"{bank_path}/memories", {"async": True, "items": [{"content": f"[{titel} — {cat}]\n{body_or_q}", "timestamp": "unset", "context": f"Gezins-Kennisbank ({cat}): {titel}", "document_id": f"kb_{item_id}", "tags": ["gezins_kennisbank", cat]}]})
-            hs_ok = 200 <= st_mem < 300
-            with self._lock:
-                items = dict(read_private_json(self.knowledge_bank_file, {"items": {}}).get("items") or {})
-                items[item_id] = {"item_id": item_id, "title": titel, "category": cat, "content": body_or_q, "hindsight_synced": hs_ok, "updated_at": now_iso}
-                write_private_json(self.knowledge_bank_file, {"items": items})
-            self._sync_unified_skills_index()
-            return {"ok": True, "status": "saved", "item_id": item_id, "titel": titel, "categorie": cat, "hindsight_1_3_synced": hs_ok}
-        if action == "verwijder":
-            target_key, removed_id = slugify_id(titel or body_or_q, fallback=""), ""
-            with self._lock:
-                items = dict(read_private_json(self.knowledge_bank_file, {"items": {}}).get("items") or {})
-                for k, rec in list(items.items()):
-                    if k in {target_key, titel} or (isinstance(rec, dict) and str(rec.get("title") or "").lower() == titel.lower()):
-                        removed_id = k
-                        items.pop(k, None)
-                        break
-                if removed_id:
-                    write_private_json(self.knowledge_bank_file, {"items": items})
-            if not removed_id:
-                return {"ok": False, "message_nl": f"Geen kennisbank-item gevonden voor '{titel or body_or_q}'."}
-            self._hindsight_kb_request("DELETE", f"{bank_path}/documents/kb_{quote(removed_id)}", timeout=2.0)
-            return {"ok": True, "status": "deleted", "item_id": removed_id}
+        if action in {"opslaan", "corrigeer", "verwijder"}:
+            if len(titel) > 120 or len(str(args.get("inhoud_of_zoekterm") or args.get("content") or args.get("query") or "").strip()) > 16000:
+                return {"ok": False, "message_nl": "Maximaal 120 tekens voor de titel en 16.000 voor de inhoud."}
+            # One transaction across gateway instances, including read/modify/write.
+            with task_ledger_mutation(self.knowledge_bank_file):
+                result = self._change_knowledge(action, titel, body_or_q, cat, bank_path, args)
+            if result["ok"] and not result.get("unchanged"):
+                self._sync_unified_skills_index()
+            return result
         if action in {"zoeken", "zoek_vervolgdoelen", "zoek_gespreksgeschiedenis"}:
             query = (body_or_q or titel).strip()
             if action != "zoeken":
@@ -109,7 +94,8 @@ class HouseholdToolsMixin:
                         "message_nl": "Alleen koppeldoelen, geen gespreksgeschiedenis."}
             if not query:
                 return {"ok": True, "resultaten": self.list_knowledge_bank_items(limit=8)}
-            items = read_private_json(self.knowledge_bank_file, {"items": {}}).get("items") or {}
+            bank_data = read_private_json(self.knowledge_bank_file, {})
+            items = bank_data.get("items") or {}
             q_low = query.lower()
             q_toks = [w for w in re.split(r"\W+", q_low) if len(w) >= 2 and w not in {"de", "het", "een", "van", "voor", "wat", "waar", "hoe"}]
             scored = []
@@ -122,7 +108,7 @@ class HouseholdToolsMixin:
             scored.sort(key=lambda p: -p[0])
             res = [{"item_id": str(r.get("item_id") or ""), "titel": str(r.get("title") or ""), "categorie": str(r.get("category") or "overig"), "exacte_inhoud": str(r.get("content") or ""), "updated_at": str(r.get("updated_at") or "")} for _, r in scored[:6]]
             hs_hits: list[dict[str, Any]] = []
-            if not self._is_guest_mode_active():
+            if items and not self._is_guest_mode_active():
                 st_hs, hs_data = self._hindsight_kb_request(
                     "POST", f"{bank_path}/memories/recall",
                     {"query": query[:240], "budget": "low", "max_tokens": 512}, timeout=1.2,
@@ -135,14 +121,101 @@ class HouseholdToolsMixin:
                             continue
                         doc_id = str(item.get("document_id") or "")
                         txt = str(item.get("text") or "").strip()
-                        if not txt or (doc_id and doc_id in seen_docs):
+                        if not doc_id.startswith("kb_") or doc_id in seen_docs:
                             continue
+                        key = doc_id[3:]
+                        if hashlib.sha256(key.encode()).hexdigest() in bank_data.get("removed", {}):
+                            continue
+                        # A semantic hit is a pointer. Prefer current verbatim
+                        # content over an older projection of a local document.
+                        if key in items:
+                            txt = str(items[key].get("content") or "")
+                        if not txt:
+                            continue
+                        seen_docs.add(doc_id)
                         hs_hits.append({"document_id": doc_id, "tekst": txt[:600], "bron": "hindsight"})
                         if len(hs_hits) >= 5:
                             break
             goals = self._search_connection_goals(query, limit=6)
             return {"ok": True, "zoekvraag": query, "aantal_gevonden": len(res) + len(hs_hits) + len(goals), "resultaten": res, "hindsight_knowledge_hits": hs_hits, "vervolgdoelen": goals}
         return {"ok": False, "message_nl": f"Onbekende kennisbank-actie: {action}"}
+
+    def _change_knowledge(self, action, title, content, category, bank, args):
+        data = read_private_json(self.knowledge_bank_file, {})
+        if self.knowledge_bank_file.exists() and not isinstance(data.get("items"), dict):
+            return {"ok": False, "message_nl": "De kennisbank kon niet veilig worden gelezen."}
+        items = data.setdefault("items", {})
+        item_id = slugify_id(title, fallback="kennis_item")
+        if action != "opslaan":
+            target = title or content
+            matches = [k for k, v in items.items() if k == target or (
+                isinstance(v, dict) and str(v.get("title", "")).casefold() == target.casefold())]
+            if len(matches) != 1:
+                return {"ok": False, "message_nl": "Geen uniek item gevonden. Geef de exacte titel of itemcode."}
+            item_id = matches[0]
+        old = items.get(item_id, {})
+        digest = hashlib.sha256(item_id.encode()).hexdigest()
+        if action == "verwijder":
+            data.setdefault("removed", {})[digest] = old.get("operation_id")
+            del items[item_id]
+            write_private_json(self.knowledge_bank_file, data)
+            status, _ = self._hindsight_kb_request("DELETE", f"{bank}/documents/kb_{quote(item_id, safe='')}", timeout=2.0)
+            return {"ok": True, "status": "deleted", "item_id": item_id,
+                    "remote_delete_acknowledged": 200 <= status < 300 or status == 404}
+        if old and (not isinstance(old, dict) or any(not isinstance(old.get(k), str)
+                                                   for k in ("title", "category", "content"))):
+            return {"ok": False, "message_nl": "Dit kennisbankitem is beschadigd."}
+        change = None
+        if action == "corrigeer":
+            replacement = args.get("inhoud_of_zoekterm") or args.get("content")
+            if not isinstance(replacement, str) or not replacement.strip():
+                return {"ok": False, "message_nl": "Geef de vervangende tekst op."}
+            span = args.get("oude_tekst")
+            text = old["content"]
+            if not title or not isinstance(span, str) or not span.strip() or text.find(span) < 0 or text.find(span) != text.rfind(span):
+                return {"ok": False, "message_nl": "De oude tekst moet exact één keer in dit item staan."}
+            change = hashlib.sha256(json.dumps([span, replacement]).encode()).hexdigest()
+            content = text if change == old.get("last_correction") else text.replace(span, replacement, 1)
+            title, category = old["title"], old["category"]
+        if not title or not content.strip() or len(content) > 16000:
+            return {"ok": False, "message_nl": "Geef een titel en maximaal 16.000 tekens inhoud."}
+        if old and old["title"].casefold() != title.casefold():
+            return {"ok": False, "message_nl": "Kies een onderscheidende titel om overschrijven te voorkomen."}
+        same = old and (old["title"], old["category"], old["content"]) == (title, category, content)
+        row = old if same else {"item_id": item_id, "title": title, "category": category,
+                                "content": content, "updated_at": utc_now_iso(), "hindsight_synced": False}
+        if change:
+            row["last_correction"] = change
+        data.get("removed", {}).pop(digest, None)
+        operation = row.get("operation_id")
+        if operation and not row["hindsight_synced"]:
+            code, info = self._hindsight_kb_request("GET", f"{bank}/operations/{quote(operation, safe='')}")
+            if code == 200 and info.get("operation_id") == operation:
+                if info.get("status") == "completed":
+                    row["hindsight_synced"] = True
+                    write_private_json(self.knowledge_bank_file, data)
+                elif info.get("status") == "failed":
+                    operation = None
+            elif code == 404:
+                # Replay a lost request with its original idempotency key.
+                row.pop("submitted", None)
+        if not row.get("hindsight_synced") and (not operation or not row.get("submitted")):
+            row["operation_id"] = operation or str(uuid4())
+            row["submitted"] = False
+            items[item_id] = row
+            write_private_json(self.knowledge_bank_file, data)
+            code, ack = self._hindsight_kb_request("POST", f"{bank}/memories", {
+                "async": True, "operation_id": row["operation_id"], "items": [{
+                    "content": f"[{title} — {category}]\n{content}", "timestamp": "unset",
+                    "context": f"Gezins-Kennisbank ({category}): {title}", "document_id": f"kb_{item_id}",
+                    "tags": ["gezins_kennisbank", category]}]})
+            if (200 <= code < 300 and ack.get("success") is True and ack.get("async") is True
+                    and ack.get("items_count") == 1 and ack.get("operation_id") == row["operation_id"]):
+                row["submitted"] = True
+                write_private_json(self.knowledge_bank_file, data)
+        return {"ok": True, "status": "saved", "item_id": item_id, "titel": title, "categorie": category,
+                "unchanged": bool(same), "hindsight_1_3_synced": bool(row.get("hindsight_synced")),
+                "projection": "completed" if row.get("hindsight_synced") else "queued" if row.get("submitted") else "unconfirmed"}
 
     def _is_guest_mode_active(self) -> bool:
         if _is_guest_mode(self.runtime_root):

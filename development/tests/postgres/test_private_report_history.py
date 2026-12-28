@@ -1,5 +1,8 @@
 """An ordinary report can be cited across private channels without package authority."""
 
+from datetime import UTC, datetime, timedelta
+from tests.postgres.test_private_history_reply_search import _history, NOW
+
 from dataclasses import replace
 
 import pytest
@@ -35,3 +38,18 @@ def test_reopen_report_in_telegram_for_new_private_followup(database, monkeypatc
     assert type(stored.spec) is DelegatedDigitalWorkSpec
     assert stored.spec.task == task and stored.spec.source.conversation_id == telegram.conversation_id
     assert old.reopen().execute("get", telegram, work_id=old.work_id, request_key="read")["work"]["result"]["output"] == report
+
+
+def test_private_history_local_dates_precede_limit_and_preserve_scope(database, monkeypatch):
+    monkeypatch.setenv("EVA_TIMEZONE", "Europe/Amsterdam")
+    exchange, caller, reader, *_ = _history(database, "private-history-window")
+    # 22:00 UTC is midnight the following day here.
+    day = datetime(2026, 8, 18, 22, tzinfo=UTC)
+    for n in (-1, 0, 1, 2, 3, 4):
+        exchange("day" + str(n), age=NOW - day - timedelta(days=n))
+    exchange("other", principal="other-person", conversation="telegram:909",
+             age=NOW - day - timedelta(hours=1))
+    exchange("erased", erased_source=True, age=NOW - day - timedelta(hours=2))
+    hits = reader.search_private_history(caller, "since:2026-08-19 warmtepomp before:2026-08-20",
+                                         now=NOW, limit=1)
+    assert [doc.occurred_at for doc, _ in hits] == ["2026-08-18T22:00:00Z"]

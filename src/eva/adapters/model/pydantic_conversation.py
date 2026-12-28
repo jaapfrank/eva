@@ -439,11 +439,11 @@ _MEMORY_SEARCH_TOOL: dict[str, Any] = _tool(
         "de minimale oorspronkelijke naam; geen synoniemenlijst, speculatieve termen of "
         "volledige vraag. Verzin nooit het gezochte antwoord. Een vraag wat de gebruiker "
         "eerder zelf vond, wilde, koos of zei verplicht deze zoeking als dat feit ontbreekt. "
-        "Gebruik dit ook om een eerder privégesprek of eerder antwoord van Eva terug "
-        "te vinden. Kies daarvoor een kenmerkend onderwerpwoord; bewaarde uitwisselingen "
-        "zijn begrensde bronfragmenten en eerdere modelantwoorden zijn geen bewezen feiten."
+        "Zoek ook eerdere privégesprekken en antwoorden op onderwerpwoord. "
+        "Eerdere antwoorden zijn geen bewezen feiten."
     ),
-    query_text=_schema(maxLength=1_024),
+    query_text=_schema("Optioneel voor gesprekken since:JJJJ-MM-DD (vanaf) en before:JJJJ-MM-DD (exclusief), lokale tijd. "
+                       "Deze datums filteren alleen gespreksfragmenten, geen losse feiten.", maxLength=1_024),
 )
 _REPOSITORY_PROPOSAL_TOOL: dict[str, Any] = _tool(
     _REPOSITORY_PROPOSAL_ACTION,

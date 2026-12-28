@@ -2,17 +2,53 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import re
 import threading
 from typing import Any, Mapping
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from eva.operations.mcp_plugins.common import read_private_json, slugify_id, utc_now_iso, write_private_json
+from eva.operations.mcp_plugins.common import slugify_id, utc_now_iso, write_private_json
+from eva.operations.mcp_plugins.scheduled_automation_store import (
+    ExecutionUnavailable, InvalidScheduleStore, execution_lock, load_schedules, update_plan,
+)
+from eva.operations.task_ledger_lock import task_ledger_mutation
 
 _TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+
+
+def _instant(value: Any) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(str(value))
+        return dt.astimezone(UTC) if dt.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _due_slot(item, now, slots):
+    """Collapse recent missed times to one run. Never backfill before planning or resuming."""
+    if not item.get("enabled", True):
+        return None
+    times = item.get("dagelijks_om") or ()
+    updated = _instant(item.get("updated_at"))
+    previous = str(item.get("last_run_slot") or "")
+    for instant, local in slots:
+        if updated and instant < updated.replace(second=0, microsecond=0):
+            break
+        if local[-5:] in times and local > previous:
+            return local
+    try:
+        interval = int(item.get("interval_minuten") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if interval >= 5:
+        last = _instant(item.get("last_run_at"))
+        if last is None or (now - last).total_seconds() >= interval * 60:
+            return slots[0][1]
+    return None
 
 
 class ScheduledAutomationsMixin:
@@ -25,9 +61,7 @@ class ScheduledAutomationsMixin:
     finish_task_entry: Any
 
     def _load_automations_unlocked(self) -> list[dict[str, Any]]:
-        raw = read_private_json(self.automations_file, {"contract": "EvaScheduledAutomations/v1", "automations": []})
-        rows = raw.get("automations") if isinstance(raw, dict) else []
-        return [dict(r) for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict) and r.get("automation_id")][:24]
+        return load_schedules(self.automations_file)
 
     def _save_automations_unlocked(self, items: list[dict[str, Any]]) -> None:
         write_private_json(
@@ -35,20 +69,29 @@ class ScheduledAutomationsMixin:
             {"contract": "EvaScheduledAutomations/v1", "updated_at": utc_now_iso(), "automations": items[:24]},
         )
 
-    def list_scheduled_automations(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return self._load_automations_unlocked()
+    def list_scheduled_automations(self, *, strict=False) -> list[dict[str, Any]]:
+        with self._lock, task_ledger_mutation(self.automations_file):
+            try:
+                return self._load_automations_unlocked()
+            except InvalidScheduleStore:
+                if strict:
+                    raise
+                # A damaged ledger must not disable the dashboard or private briefings.
+                return []
 
     @staticmethod
     def _parse_daily_times(raw: str) -> list[str]:
         out: list[str] = []
         for piece in re.split(r"[\s,;]+", str(raw or "").strip()):
-            m = _TIME_RE.match(piece.strip())
-            if m:
-                t = f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
-                if t not in out:
-                    out.append(t)
-        return sorted(out)[:6]
+            if not piece:
+                continue
+            m = _TIME_RE.fullmatch(piece)
+            if not m:
+                return []
+            t = f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+            if t not in out:
+                out.append(t)
+        return sorted(out) if len(out) <= 6 else []
 
     def _execute_automation_item(self, item: Mapping[str, Any]) -> dict[str, Any]:
         aid = str(item.get("automation_id") or "auto")
@@ -112,9 +155,15 @@ class ScheduledAutomationsMixin:
             return {"ok": False, "summary_nl": err}
 
     def handle_scheduled_automations_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            return self._handle_schedule(args)
+        except InvalidScheduleStore as exc:
+            return {"ok": False, "message_nl": str(exc)}
+
+    def _handle_schedule(self, args):
         actie = str(args.get("actie") or "overzicht").strip().lower()
         if actie == "overzicht":
-            items = self.list_scheduled_automations()
+            items = self.list_scheduled_automations(strict=True)
             return {"ok": True, "aantal": len(items), "automations": items, "summary_nl": f"{len(items)} geplande automatisering(en)."}
 
         if actie in {"stuur_persoonlijke_briefing", "stel_briefing_voorkeur_in"}:
@@ -124,7 +173,7 @@ class ScheduledAutomationsMixin:
 
         aid = slugify_id(str(args.get("automation_id") or args.get("titel") or args.get("doel") or "automatisering"), fallback="auto")[:48]
         if actie in {"verwijder", "pauzeer", "hervat"}:
-            with self._lock:
+            with self._lock, task_ledger_mutation(self.automations_file):
                 items = self._load_automations_unlocked()
                 if actie == "verwijder":
                     kept = [i for i in items if i.get("automation_id") != aid]
@@ -141,23 +190,7 @@ class ScheduledAutomationsMixin:
                 return {"ok": True, "automation": hit, "summary_nl": f"Automatisering '{aid}' {'hervat' if hit['enabled'] else 'gepauzeerd'}."}
 
         if actie == "nu_uitvoeren":
-            with self._lock:
-                items = self._load_automations_unlocked()
-                hit = next((i for i in items if i.get("automation_id") == aid), None)
-            if hit is None:
-                return {"ok": False, "message_nl": f"Automatisering '{aid}' niet gevonden."}
-            run_res = self._execute_automation_item(hit)
-            now_iso = utc_now_iso()
-            with self._lock:
-                items = self._load_automations_unlocked()
-                for it in items:
-                    if it.get("automation_id") == aid:
-                        it["last_run_at"] = now_iso
-                        it["last_ok"] = bool(run_res.get("ok"))
-                        it["last_summary"] = str(run_res.get("summary_nl") or "")[:200]
-                        break
-                self._save_automations_unlocked(items)
-            return {"ok": bool(run_res.get("ok")), "automation_id": aid, "summary_nl": run_res.get("summary_nl", "")}
+            return self._run_automation(aid) or {"ok": False, "message_nl": f"Automatisering '{aid}' niet gevonden."}
 
         if actie == "plan":
             titel = re.sub(r"\s+", " ", str(args.get("titel") or aid)).strip()[:120]
@@ -167,13 +200,15 @@ class ScheduledAutomationsMixin:
             doel = str(args.get("doel") or "").strip()[:1000]
             if not doel and soort in {"capability", "commando"}:
                 return {"ok": False, "message_nl": "Geef een `doel` (skill-id of commando) op."}
-            dagelijks_om = self._parse_daily_times(str(args.get("dagelijks_om") or ""))
+            raw_times = str(args.get("dagelijks_om") or "").strip()
+            dagelijks_om = self._parse_daily_times(raw_times)
+            if raw_times and not dagelijks_om:
+                return {"ok": False, "message_nl": "Geef maximaal zes geldige tijden op, bijvoorbeeld 07:30, 17:00."}
             interval_raw = int(args.get("interval_minuten") or 0)
             interval_min = max(5, min(1440, interval_raw)) if interval_raw > 0 else 0
             if not dagelijks_om and interval_min <= 0:
                 dagelijks_om = ["07:30", "17:00"]
             params_json = str(args.get("params_json") or "{}").strip()[:2000] or "{}"
-            now_iso = utc_now_iso()
             rec = {
                 "automation_id": aid,
                 "titel": titel,
@@ -182,71 +217,75 @@ class ScheduledAutomationsMixin:
                 "params_json": params_json,
                 "dagelijks_om": dagelijks_om,
                 "interval_minuten": interval_min,
-                "enabled": True,
-                "last_run_at": "",
-                "last_run_slot": "",
-                "last_ok": None,
-                "last_summary": "",
-                "updated_at": now_iso,
             }
-            with self._lock:
-                items = [i for i in self._load_automations_unlocked() if i.get("automation_id") != aid]
-                items.insert(0, rec)
+            with self._lock, task_ledger_mutation(self.automations_file):
+                items = self._load_automations_unlocked()
+                unchanged = update_plan(items, rec)
+                if unchanged is not None:
+                    return {"ok": True, "automation": unchanged, "summary_nl": f"Automatisering '{titel}' is ongewijzigd."}
+                rec["updated_at"] = utc_now_iso()
                 self._save_automations_unlocked(items)
+            if not rec["enabled"]:
+                return {"ok": True, "automation": rec, "summary_nl": f"Automatisering '{titel}' gewijzigd en nog gepauzeerd."}
             sched_txt = ", ".join(dagelijks_om) if dagelijks_om else f"elke {interval_min} min"
             return {"ok": True, "automation": rec, "summary_nl": f"Automatisering '{titel}' ingepland ({sched_txt})."}
 
         return {"ok": False, "message_nl": f"Onbekende actie: {actie}"}
 
-    def run_due_scheduled_automations(self, *, tz_name: str = "Europe/Amsterdam") -> list[dict[str, Any]]:
-        """Execute any due scheduled daily/interval automations deterministically (0 LLM tokens)."""
-        now_utc = datetime.now(UTC)
+    def _run_automation(self, aid, *, expected=None, slot=None):
         try:
-            now_local = now_utc.astimezone(ZoneInfo(tz_name))
-        except Exception:
-            now_local = now_utc
-        cur_hhmm = now_local.strftime("%H:%M")
-        cur_day_slot = f"{now_local.strftime('%Y-%m-%d')}T{cur_hhmm}"
+            with execution_lock(self.automations_file, aid):
+                return self._run_exclusive(aid, expected, slot)
+        except ExecutionUnavailable as exc:
+            return None if expected is not None else {"ok": False, "message_nl": str(exc)}
 
-        due: list[tuple[dict[str, Any], str]] = []
-        with self._lock:
+    def _run_exclusive(self, aid, expected, slot):
+        # The heartbeat and wizard each construct independent hubs. Persist the
+        # slot before any external effect, then release only the ledger lock.
+        token = uuid4().hex
+        with self._lock, task_ledger_mutation(self.automations_file):
+            items = self._load_automations_unlocked()
+            hit = next((i for i in items if i["automation_id"] == aid), None)
+            if hit is None or (expected is not None and hit != expected):
+                return None
+            if slot is not None:
+                hit["last_run_slot"] = max(slot, str(hit.get("last_run_slot") or ""))
+            hit.update(run_id=token, last_run_at=utc_now_iso(), last_ok=None,
+                       last_summary="Uitvoering gestart, resultaat nog niet bevestigd.")
+            self._save_automations_unlocked(items)
+
+        result = self._execute_automation_item(hit)
+        ok, summary = bool(result.get("ok")), str(result.get("summary_nl") or "")
+        with self._lock, task_ledger_mutation(self.automations_file):
             items = self._load_automations_unlocked()
             for item in items:
-                if not item.get("enabled", True):
-                    continue
-                times = item.get("dagelijks_om") or []
-                if cur_hhmm in times and item.get("last_run_slot") != cur_day_slot:
-                    due.append((dict(item), cur_day_slot))
-                    continue
-                interval_min = int(item.get("interval_minuten") or 0)
-                if interval_min >= 5:
-                    last_raw = str(item.get("last_run_at") or "").strip()
-                    if not last_raw:
-                        due.append((dict(item), cur_day_slot))
-                    else:
-                        try:
-                            prev = datetime.fromisoformat(last_raw.replace("Z", "+00:00"))
-                            if (now_utc - prev).total_seconds() >= interval_min * 60:
-                                due.append((dict(item), cur_day_slot))
-                        except ValueError:
-                            due.append((dict(item), cur_day_slot))
+                if item["automation_id"] == aid and item.get("run_id") == token:
+                    del item["run_id"]
+                    item.update(last_run_at=utc_now_iso(), last_ok=ok, last_summary=summary[:200])
+                    self._save_automations_unlocked(items)
+                    break
+        return {"automation_id": aid, "ok": ok, "summary_nl": summary}
 
+    def run_due_scheduled_automations(self, *, tz_name: str = "Europe/Amsterdam") -> list[dict[str, Any]]:
+        """Run at most four scheduled actions per heartbeat, without model calls."""
+        now = datetime.fromisoformat(utc_now_iso())
+        try:
+            zone = ZoneInfo(tz_name)
+        except (ValueError, KeyError):
+            zone = UTC
+        # 24 actions / four per minute, with one tick of scheduling slack.
+        # Walk real UTC minutes to skip nonexistent local times during DST.
+        minutes = (now.replace(second=0) - timedelta(minutes=n) for n in range(7))
+        slots = [(at, at.astimezone(zone).strftime("%Y-%m-%dT%H:%M")) for at in minutes]
         ran: list[dict[str, Any]] = []
-        for item, slot in due[:4]:
-            aid = str(item["automation_id"])
-            res = self._execute_automation_item(item)
-            now_iso = utc_now_iso()
-            with self._lock:
-                items = self._load_automations_unlocked()
-                for it in items:
-                    if it.get("automation_id") == aid:
-                        it["last_run_at"] = now_iso
-                        it["last_run_slot"] = slot
-                        it["last_ok"] = bool(res.get("ok"))
-                        it["last_summary"] = str(res.get("summary_nl") or "")[:200]
+        for item in self.list_scheduled_automations():
+            slot = _due_slot(item, now, slots)
+            if slot is not None:
+                result = self._run_automation(item["automation_id"], expected=item, slot=slot)
+                if result is not None:
+                    ran.append(result)
+                    if len(ran) == 4:
                         break
-                self._save_automations_unlocked(items)
-            ran.append({"automation_id": aid, "ok": bool(res.get("ok")), "summary_nl": res.get("summary_nl", "")})
 
         try:
             from eva.operations.personal_briefing_daemon import PersonalBriefingService

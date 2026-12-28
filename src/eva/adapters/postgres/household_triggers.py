@@ -110,9 +110,13 @@ class HouseholdTriggerStore(Protocol):
         self, *, principal_id: str | None = None, status: str | None = None, trigger_kind: str | None = None
     ) -> list[HouseholdTrigger]: ...
 
+    def reschedule(self, expected: HouseholdTrigger, *, fire_at: datetime, cron_expr: str | None,
+                   timezone_name: str, now: datetime) -> HouseholdTrigger | None: ...
+
     def set_status(
         self, trigger_id: str, status: str, *, principal_id: str | None = None, now: datetime | None = None,
         fire_at: datetime | None = None, update_fire_at: bool = False,
+        expected: HouseholdTrigger | None = None,
     ) -> HouseholdTrigger | None: ...
 
     def remove_trigger(self, trigger_id: str, *, principal_id: str | None = None) -> bool: ...
@@ -277,9 +281,26 @@ class PostgresHouseholdTriggerStore:
             rows = conn.execute(sa.select(_triggers).where(*clauses).order_by(_triggers.c.created_at.asc())).mappings().all()
             return [_row_to_trigger(r) for r in rows]
 
+    def reschedule(self, expected: HouseholdTrigger, *, fire_at: datetime, cron_expr: str | None,
+                   timezone_name: str, now: datetime) -> HouseholdTrigger | None:
+        # Match the entire authorized snapshot under lock, even if a concurrent
+        # edit/claim happened within the same clock tick.
+        key = _triggers.c.trigger_id == UUID(expected.trigger_id)
+        with self.engine.begin() as conn:
+            self._apply(conn)
+            row = conn.execute(sa.select(_triggers).where(self._where, key)
+                               .with_for_update()).mappings().one_or_none()
+            if row is None or _row_to_trigger(row) != expected:
+                return None
+            changed = conn.execute(_triggers.update().where(self._where, key).values(
+                fire_at=fire_at, cron_expr=cron_expr, timezone_name=timezone_name,
+                updated_at=now).returning(_triggers)).mappings().one()
+            return _row_to_trigger(changed)
+
     def set_status(
         self, trigger_id: str, status: str, *, principal_id: str | None = None, now: datetime | None = None,
         fire_at: datetime | None = None, update_fire_at: bool = False,
+        expected: HouseholdTrigger | None = None,
     ) -> HouseholdTrigger | None:
         _validate("cron", "deterministic", status)
         tid = _parse_uuid(trigger_id)
@@ -298,6 +319,8 @@ class PostgresHouseholdTriggerStore:
             self._apply(conn)
             row = conn.execute(sa.select(_triggers).where(*clauses).with_for_update()).mappings().one_or_none()
             if row is None:
+                return None
+            if expected is not None and _row_to_trigger(row) != expected:
                 return None
             if status == "active" and spent_once(_row_to_trigger(row)):
                 return None
@@ -487,13 +510,26 @@ class InMemoryHouseholdTriggerStore:
         return sorted(items, key=lambda i: i.created_at)
 
     @_locked
+    def reschedule(self, expected: HouseholdTrigger, *, fire_at: datetime, cron_expr: str | None,
+                   timezone_name: str, now: datetime) -> HouseholdTrigger | None:
+        if self._rows.get(expected.trigger_id) != expected:
+            return None
+        updated = replace(expected, fire_at=fire_at, cron_expr=cron_expr,
+                          timezone_name=timezone_name, updated_at=now)
+        self._rows[expected.trigger_id] = updated
+        return updated
+
+    @_locked
     def set_status(
         self, trigger_id: str, status: str, *, principal_id: str | None = None, now: datetime | None = None,
         fire_at: datetime | None = None, update_fire_at: bool = False,
+        expected: HouseholdTrigger | None = None,
     ) -> HouseholdTrigger | None:
         _validate("cron", "deterministic", status)
         item = self._rows.get(trigger_id)
         if item is None or (principal_id is not None and item.principal_id != str(principal_id)):
+            return None
+        if expected is not None and item != expected:
             return None
         if status == "active" and spent_once(item):
             return None

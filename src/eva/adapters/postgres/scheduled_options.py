@@ -16,11 +16,19 @@ def repetition() -> dict:
     minutes = {"type": "integer", "minimum": 1, "maximum": 43200}
     return {
         "description": "Null for one start. For requested repetitions use the interval in minutes. "
-                       "After downtime run once for missed slots. Only when the owner specifies a "
-                       "lateness limit use {minutes, grace_minutes} for ordinary recurring work.",
+                       "For a daily local time use {daily_at, timezone, grace_minutes} with matching UTC run_at. "
+                       "Use null grace unless a lateness limit was requested. For a fixed interval "
+                       "with a lateness limit use {minutes, grace_minutes}. Catch up once after downtime.",
         "anyOf": [minutes, {"type": "object", "additionalProperties": False,
                             "required": ["minutes", "grace_minutes"],
                             "properties": {"minutes": minutes.copy(), "grace_minutes": minutes.copy()}},
+                  {"type": "object", "additionalProperties": False,
+                   "required": ["daily_at", "timezone", "grace_minutes"],
+                   "properties": {
+                       "daily_at": {"type": "string", "description": "Local 24-hour HH:MM, e.g. 08:00."},
+                       "timezone": {"type": "string", "maxLength": 128, "description": "IANA name, e.g. Europe/Amsterdam."},
+                       "grace_minutes": {"anyOf": [minutes.copy(), {"type": "null"}]},
+                   }},
                   {"type": "null"}],
     }
 

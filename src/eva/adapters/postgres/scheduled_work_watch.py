@@ -113,6 +113,10 @@ def view(conn, scope, row, request):
 
 def next_slot(deadline, minutes, now):
     """Skip missed checks without shifting subsequent ones."""
+    if isinstance(minutes, dict):
+        from eva.adapters.postgres.scheduled_calendar import next_daily
+
+        return next_daily(minutes, max(deadline, now))
     step = timedelta(minutes=minutes)
     return deadline + (1 + max(0, (now - deadline) // step)) * step
 

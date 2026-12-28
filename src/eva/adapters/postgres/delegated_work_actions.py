@@ -114,7 +114,11 @@ _DESCRIPTIONS = {
         "Plan overige opdrachten met task en een eerste run_at in UTC (YYYY-MM-DDTHH:MM:SSZ), maximaal "
         "30 dagen vooruit. Reken lokale tijd om met de tijdzone op de startdatum. Vraag bij twijfel om "
         "verduidelijking. Gebruik repeat_minutes=null tenzij de eigenaar privé via dashboard of Telegram "
-        "expliciet herhaling vraagt, dan een vast interval van 1 t/m 43200 hele minuten zonder voorgangers. "
+        "expliciet herhaling vraagt zonder voorgangers. Voor een vast interval kies je 1 t/m 43200 hele minuten. "
+        "Voor dagelijks op lokale kloktijd kies je repeat_minutes met daily_at (HH:MM), timezone (IANA) "
+        "en grace_minutes (null tenzij expliciet gevraagd). Gebruik de passende eerste UTC-start in run_at. "
+        "Bij een dubbele tijd geldt de eerste, bij een overgeslagen tijd het eerste moment erna. "
+        "Bij website_url of after_login zijn alleen vaste minuutintervallen mogelijk. "
         "Bij overige bewaking zoek en test je eerst de bron in deze beurt. Gebruik een directe MCP-lezing "
         "of geverifieerde read via use_connector_tool met expliciete bron. Voor openbare JSON gebruik je "
         "use_vault_service met list_public en request, of koppel zelf met connect_public op basis van het "
@@ -124,7 +128,7 @@ _DESCRIPTIONS = {
         "in task. Ongewijzigd blijft stil. Noem het interval. Bij ontbrekende bron meld je wat nog nodig is, "
         "claim geen bewaking en plan geen serie volledige taken. Anders is watch null. "
         "Bij uitval haalt Eva gemiste controles gebundeld in. Alleen bij expliciete maximale vertraging "
-        "gebruik je repeat_minutes met minutes en grace_minutes, buiten aanmeldingen en website_url. "
+        "vul je grace_minutes in (bij een vast interval samen met minutes), buiten aanmeldingen en website_url. "
         "Voor meerdere NIEUWE parallelle bronnen met één gezamenlijke vervolgstap kies je eerst "
         "per bron alleen schedule_digital_work met task en run_at='now'. Geen start_digital_work. "
         "Plan daarna het gezamenlijke doel met alle ontvangen schedule_id's in after_schedule_id. "
@@ -134,7 +138,7 @@ _DESCRIPTIONS = {
         "resultaten geven geen toestemming voor externe handelingen of extra budget. Gepland is nog niet uitgevoerd."
     ),
     "schedule_resume": "Plan één hervatting van een gestopte of mislukte opdracht op een door de eigenaar gewenst moment, maximaal 30 dagen vooruit. Geef work_id en run_at in UTC. Bewaart bestaande uitvoering en werkplan; de nieuwe poging gebruikt de bestaande begrensde budgetten. Geen herhaalde automatische pogingen.",
-    "schedule_list": "Bekijk geplande opdrachten en status. Bij een reeks is run_at de volgende geplande start, repeat_minutes het interval en work_id de laatst gestarte taak indien aanwezig. Controleer die taak voor het resultaat.",
+    "schedule_list": "Bekijk geplande opdrachten en status. Bij een reeks is run_at de volgende geplande start, repeat_minutes het interval of de lokale dagplanning en work_id de laatst gestarte taak indien aanwezig. Controleer die taak voor het resultaat.",
     "schedule_cancel_chain": "Stop op verzoek van de eigenaar de genoemde geplande reeks met alle gekoppelde vervolgafspraken en hervattingen. Gebruik de schedule_id van het begin van de bedoelde reeks uit list_scheduled_work. Reeds gestarte taken krijgen het bestaande stopverzoek; afgeronde resultaten blijven bestaan en begonnen effecten kunnen nog afronden. Kies dit bij stoppen van het hele project; gebruik cancel_scheduled_work voor één afspraak.",
     "schedule_cancel": "Annuleer op verzoek van de eigenaar de planning met de echte schedule_id uit list_scheduled_work. Bij herhaling stopt dit alle toekomstige starts van die reeks. Controleer de status van al begonnen werk apart. Eerdere effecten blijven bestaan.",
     "initiative_stop": "Stop een eigen initiatief op verzoek van de eigenaar. Als de eigenaar ook een inhoudelijke correctie of reden geeft die voor later relevant is, gebruik in plaats hiervan give_initiative_feedback: die stopt lopend werk én bewaart de bijsturing. Gebruik deze stopactie voor een stopverzoek zonder zulke bijsturing. Haal bij onduidelijkheid eerst de echte intent_id op via list_own_initiatives. Reeds begonnen effecten kunnen nog afronden; beloof geen terugdraaiing.",
@@ -277,8 +281,7 @@ def _check_schedule(turn: ConversationTurn, operation: str, schedule) -> None:
     at = schedule.get("run_at")
     if at is None and (schedule.get("after_login") or website is not None):
         at = turn.occurred_at
-    if (type(interval) is not int or not 1 <= interval <= 43200
-            or not isinstance(task, str) or not task.strip() or len(task.encode()) > 8192
+    if (not isinstance(task, str) or not task.strip() or len(task.encode()) > 8192
             or not isinstance(at, str) or schedule.get("after_work_id") is not None
             or schedule.get("after_schedule_id") is not None
             or schedule.keys() - {"task", "website_url", "website_action", "after_login", "run_at", "after_work_id", "after_schedule_id", "repeat_minutes", "repeat_basis", "watch"}):
