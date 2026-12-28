@@ -21,7 +21,6 @@ from eva.application.cron_schedule import (
 )
 
 MAX_AGENT_TOKENS = 400
-_PRESENCE_DOMAINS = ("person.", "device_tracker.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,51 +73,6 @@ def _safe_int(raw: Any, default: int) -> int:
         return int(raw)
     except (TypeError, ValueError):
         return default
-
-
-def _match_text(needle: Any, haystack: str) -> bool:
-    return True if not needle else str(needle).strip().lower() in haystack.lower()
-
-
-def _ha_event_matches(cfg: dict[str, Any], entity_id: str, old_state: str, new_state: str) -> bool:
-    want_e = str(cfg.get("entity_id") or "").strip().lower()
-    if (not want_e or entity_id.strip().lower() != want_e
-            or new_state.strip().lower() in ("", "unknown", "unavailable")):
-        return False
-    want_to = str(cfg.get("to_state") or "").strip().lower()
-    if want_to and new_state.strip().lower() != want_to:
-        return False
-    want_from = str(cfg.get("from_state") or "").strip().lower()
-    if want_from and old_state.strip().lower() != want_from:
-        return False
-    return True
-
-
-def _arrival_matches(cfg: dict[str, Any], payload: dict[str, Any]) -> bool:
-    want_e = str(cfg.get("entity_id") or "").strip().lower()
-    want_m = str(cfg.get("member_id") or "").strip().lower()
-    want_n = str(cfg.get("person_name") or "").strip().lower()
-    if not (want_e or want_m or want_n):
-        return False
-    eid = str(payload.get("entity_id") or "").strip().lower()
-    member_id = str(payload.get("member_id") or "").strip().lower()
-    person_name = str(payload.get("person_name") or "").strip().lower()
-    new_s = str(payload.get("new_state") or "").strip().lower()
-    old_s = str(payload.get("old_state") or "").strip().lower()
-
-    # Only accept presence-state transitions (never match `light.lola_bedroom` turning `on`)
-    if eid and not want_e and not eid.startswith(_PRESENCE_DOMAINS):
-        return False
-    valid_home = {"home", "arrived", "present"} | ({"on"} if want_e.startswith("binary_sensor.") else set())
-    if new_s not in valid_home or old_s in valid_home or old_s in ("", "unknown", "unavailable"):
-        return False
-    if want_e and eid != want_e:
-        return False
-    if want_m:
-        return member_id == want_m
-    if want_e:
-        return True
-    return want_n == (person_name or eid.partition(".")[2])
 
 
 class EvaHeartbeatEngine:

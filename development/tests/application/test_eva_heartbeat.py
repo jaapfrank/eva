@@ -400,13 +400,24 @@ def test_runtime_contact_model_shares_heartbeat_tools_with_primary_model() -> No
 
 
 def test_arrival_requires_exact_person_and_known_transition():
-    from eva.application.eva_heartbeat import _arrival_matches
+    def delivered(criteria, payload):
+        now = datetime(2026, 3, 29, 1, tzinfo=timezone.utc)
+        store = InMemoryHouseholdTriggerStore()
+        store.add_trigger(
+            principal_id=str(uuid4()), name="Arrival", trigger_kind="arrival",
+            match_config=criteria, action_payload={"message": "Welcome"}, now=now,
+        )
+        engine = EvaHeartbeatEngine(store, deliver_fn=lambda *_: True)
+        fired = engine.ingest_event("ha_state", payload, now=now)
+        assert len(fired) <= 1
+        return bool(fired) and fired[0].delivered
+
     event = {"entity_id": "person.joann", "old_state": "not_home", "new_state": "home"}
-    assert not _arrival_matches({"person_name": "ann"}, event)
-    assert _arrival_matches({"person_name": "joann"}, event)
-    assert not _arrival_matches({"person_name": "joann", "member_id": "a"}, dict(event, member_id="b"))
+    assert not delivered({"person_name": "ann"}, event)
+    assert delivered({"person_name": "joann"}, event)
+    assert not delivered({"person_name": "joann", "member_id": "a"}, dict(event, member_id="b"))
     for prior in ("unknown", "unavailable", ""):
-        assert not _arrival_matches({"person_name": "joann"}, dict(event, old_state=prior))
+        assert not delivered({"person_name": "joann"}, dict(event, old_state=prior))
 
 
 def test_push_replay_and_new_edge_after_missed_change(monkeypatch):
