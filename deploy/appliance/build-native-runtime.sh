@@ -46,7 +46,9 @@ assert backend.INITIATIVE_VERSION == 1 and callable(backend.initiative_once)
 assert callable(backend.state_key) and callable(backend.idle_capacity)
 assert backend.SENSORY_AGE_VERSION == 1 and callable(backend.stale_batch)
 assert backend.RECALL_SIZE_VERSION == 1 and callable(eva_text_rs.validated_size)
-assert eva_text_rs.MEMORY_RECOVERY_VERSION == 1 and eva_text_rs.memory_recover and eva_text_rs.memory_accept_completed
+assert eva_text_rs.MEMORY_RECOVERY_VERSION == 1 and all(callable(getattr(eva_text_rs, name)) for name in (
+    "memory_recover", "memory_read_late", "memory_accept_completed", "memory_settle_erasure",
+))
 assert memory_background._background is eva_text_rs and eva_text_rs.MEMORY_BACKGROUND_VERSION == 1
 assert all(callable(getattr(eva_text_rs, "memory_" + task)) for task in (
     "run", "services", "dream", "immediate", "reflect",

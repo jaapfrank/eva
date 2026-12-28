@@ -197,3 +197,15 @@ def test_stale_batch_normalizes_stored_utc_without_changing_history(compare):
             return PostgresSensoryEventStore.stale_historical_observation(store, claim, now=NOW)
         assert compare(stale) == expected
         assert rows == saved
+
+
+def test_original_recall_callback_and_count_only_protocol_agree():
+    from eva.contracts.canonical_json import canonical_json_bytes, canonical_json_size
+    engine = task_runtime.engine
+    if engine is None or getattr(engine, "RECALL_SIZE_VERSION", None) != 1:
+        pytest.skip("native recall counter unavailable")
+    facts = [{"text": "é" * 800}] * 16
+    def bounded(callback):
+        result = {"recalled_context": list(facts), "omitted_count": 0, "truncated": False}
+        return engine.fit_private_recall(result, facts, callback)
+    assert bounded(canonical_json_bytes) == bounded(canonical_json_size)

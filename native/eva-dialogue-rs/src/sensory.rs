@@ -14,7 +14,16 @@ pub(super) fn fit_private_recall<'py>(
     facts: &Bound<'py, PyList>,
     measure: &Obj<'py>,
 ) -> PyResult<Obj<'py>> {
-    let fits = || -> PyResult<bool> { Ok(measure.call1((envelope,))?.extract::<usize>()? <= 8192) };
+    let fits = || -> PyResult<bool> {
+        // TASK_RUNTIME_VERSION=1 also permits the original bytes callback.
+        let measured = measure.call1((envelope,))?;
+        let size = if measured.is_instance_of::<pyo3::types::PyBytes>() {
+            measured.len()?
+        } else {
+            measured.extract::<usize>()?
+        };
+        Ok(size <= 8192)
+    };
     if fits()? {
         return Ok(envelope.clone().into_any());
     }
