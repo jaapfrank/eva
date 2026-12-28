@@ -1842,19 +1842,18 @@ class PydanticConversationModel:
         initial_output_limit = background_model_output_limit(turn)
         if initial_output_limit is None and self._resource_budget is not None and set(available_actions).intersection({"maak_en_publiceer_creatie", "beheer_wandscherm", "build_and_run_capability", "beheer_eva_extensies", "voer_systeem_en_engineering_uit", "aide2_zelfontwikkeling_en_herstel"}):
             initial_output_limit = max(self._resource_budget.max_output_tokens, 8192)
-        task_output_limit = (None if initial_output_limit is None else lambda: initial_output_limit if background_model_output_limit(turn) is None else background_model_output_limit(turn))
+        task_output_limit = (None if initial_output_limit is None else lambda: initial_output_limit if (limit := background_model_output_limit(turn)) is None else limit)
         usages: list[ConversationModelUsage] = []
         timings: list[ConversationModelTiming] = []
-        text, action_call, usage, timing = self._run_pydantic_phase(
-            prompt=prompt,
-            instructions=instructions,
-            tools=pydantic_catalog,
-            completed_action=completed_action,
-            prior_actions=prior_actions,
-            cache_key=self._cache_key(turn),
-            output_tokens_limit=task_output_limit,
-            timeout_seconds_limit=lambda: background_model_time_limit(turn),
-        )
+        def run_phase(guidance: str):
+            return self._run_pydantic_phase(
+                prompt=prompt, instructions=guidance, tools=pydantic_catalog,
+                completed_action=completed_action, prior_actions=prior_actions,
+                cache_key=self._cache_key(turn), output_tokens_limit=task_output_limit,
+                timeout_seconds_limit=lambda: background_model_time_limit(turn),
+            )
+
+        text, action_call, usage, timing = run_phase(instructions)
         usages.append(usage)
         timings.append(timing)
         if (
@@ -1871,21 +1870,12 @@ class PydanticConversationModel:
                 raise ConversationModelError(
                     "conversation input budget exhausted before language repair", model_usage=used,
                 )
-            text, action_call, usage, timing = self._run_pydantic_phase(
-                prompt=prompt,
-                instructions=(
-                    instructions
-                    + "\n\nJe vorige formulering bevatte onverwacht tekens uit een "
-                    "andere schrifttaal. Formuleer het antwoord opnieuw, volledig "
-                    "in natuurlijk Nederlands en zonder de inhoud of bewijsgrenzen "
-                    "te veranderen."
-                ),
-                tools=pydantic_catalog,
-                completed_action=completed_action,
-                prior_actions=prior_actions,
-                cache_key=self._cache_key(turn),
-                output_tokens_limit=task_output_limit,
-                timeout_seconds_limit=lambda: background_model_time_limit(turn),
+            text, action_call, usage, timing = run_phase(
+                instructions
+                + "\n\nJe vorige formulering bevatte onverwacht tekens uit een "
+                "andere schrifttaal. Formuleer het antwoord opnieuw, volledig "
+                "in natuurlijk Nederlands en zonder de inhoud of bewijsgrenzen "
+                "te veranderen."
             )
             usages.append(usage)
             timings.append(timing)
