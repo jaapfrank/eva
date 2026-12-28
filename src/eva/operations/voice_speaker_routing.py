@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any
 
+from eva.application import task_runtime
 from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
 
 _SPEAKER_STATE_LOCK = threading.Lock()
@@ -141,7 +142,6 @@ def record_live_speaker_match(
             and gate is not None and speaker_turn not in gate.retired
             and getattr(service, "_voice_call_client_bindings", {}).get(sid) == cid
         )
-        from eva.operations.voice_gate import publication
 
         # A tagged result cannot be reinterpreted as an unbound wake sample
         # after teardown, on a different device, or after its input was retired.
@@ -158,7 +158,7 @@ def record_live_speaker_match(
                 kind = 2
         elif match.get("matched") is not False and match.get("member_id"):
             kind = 1
-        decision = publication(
+        decision = task_runtime.engine().publication(
             started_at, prev_started, getattr(service, "_voice_latest_probe_start", 0.0), now,
             gate.confirmed_at if gate else -1., _DEFAULT_SHARED_VOICE_TTL_S, kind, bool(bound),
             bool(previous and prior_turn.startswith(sid + ":") and previous[1].get("client_id") == cid),
@@ -347,7 +347,6 @@ def finish_speaker_turn(service: Any, session_id: str | None, *, input_id: str |
 
 def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = False, speaker_turn=None) -> str | float | None:
     """Bound each delegation's wait for input and for verification independently."""
-    from eva.operations.voice_gate import sample_decision
 
     with _SPEAKER_CHANGED:
         gates = getattr(service, "_voice_sample_gates", {})
@@ -378,7 +377,7 @@ def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = F
                     deadline = time.monotonic() + _FIRST_PROBE_WAIT_S
                     waiting = True
             remaining = deadline - time.monotonic()
-            decision = sample_decision(
+            decision = task_runtime.engine().sample_decision(
                 latest, gate.required_since, gate.claimed_at,
                 1 if source == cid else (2 if source else 0),
                 speaker_turn == getattr(service, "_latest_live_speaker_turn", None)

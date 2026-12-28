@@ -138,8 +138,13 @@ pub extern "C" fn eva_voice_publication_v1(
     {
         return IGNORE;
     }
-    let age = now - confirmed;
-    let recent = bound == 1 && continuing == 1 && confirmed >= 0. && age >= 0. && age <= ttl;
+    // Match the exact inclusive deadline without subtracting rounded timestamps.
+    let recent = bound == 1
+        && continuing == 1
+        && confirmed >= 0.
+        && ttl >= 0.
+        && now >= confirmed
+        && now <= confirmed + ttl;
     if started < latest.max(probe) {
         return if same_input == 0 && (kind == 3 || (kind == 2 && recent)) {
             CANCEL_INPUT
@@ -177,4 +182,13 @@ fn only_fresh_evidence_extends_a_display_lease() {
         eva_voice_publication_v1(1., 2., 0., 3., 1., 35., 2, 1, 1, 1),
         0
     );
+}
+
+#[test]
+fn ambiguous_voice_is_held_exactly_through_the_deadline() {
+    let confirmed = 111.11_f64;
+    let end = confirmed + 35.;
+    let check = |now| eva_voice_publication_v1(now, 0., 0., now, confirmed, 35., 2, 1, 1, 0);
+    assert_eq!(check(end), 4);
+    assert_eq!(check(f64::from_bits(end.to_bits() + 1)), 2);
 }

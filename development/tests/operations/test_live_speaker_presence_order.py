@@ -257,18 +257,19 @@ def test_silence_only_concludes_its_own_bound_input(live):
     assert live.service._recent_live_speaker_match() is None
 
 
-def test_native_gate_and_fallback_agree_on_all_microphone_states(monkeypatch):
+def test_core_and_audio_library_agree_on_all_microphone_states():
     from itertools import product
-    from eva.operations import voice_gate
+    from eva.application.task_runtime import engine
+    from eva.operations.native_rust_bridge import get_native_rust_lib
 
-    lib = voice_gate.get_native_rust_lib()
-    if not getattr(lib, "eva_voice_gate_v1", None):
+    lib = get_native_rust_lib()
+    if lib is None or not getattr(lib, "eva_voice_gate_v1", None):
         pytest.skip("native microphone gate unavailable")
-    def outcomes():
-        for latest, claimed, source in product((0., 1., 2.), (0., 1., 2.), range(3)):
-            for flags in product((False, True), repeat=6):
-                yield voice_gate.sample_decision(latest, 1., claimed, source, *flags)
-
-    native = list(outcomes())
-    monkeypatch.setattr(voice_gate, "get_native_rust_lib", lambda: None)
-    assert native == list(outcomes())
+    outcomes = ("wait", "ready", "other_client", "probe_no_result", "probe_timeout",
+                "sample_expired", "different_turn", "sample_already_used", "no_sample")
+    for latest, claimed, source in product((0., 1., 2.), (0., 1., 2.), range(3)):
+        for flags in product((False, True), repeat=6):
+            args = (latest, 1., claimed, source, *flags)
+            code = lib.eva_voice_gate_v1(*args)
+            assert 0 <= code < len(outcomes)
+            assert engine().sample_decision(*args) == outcomes[code]

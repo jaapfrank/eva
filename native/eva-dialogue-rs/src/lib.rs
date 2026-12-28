@@ -12,6 +12,8 @@ mod channel;
 mod context_plan;
 mod cycle;
 mod deferred_reads;
+mod gate;
+mod microphone;
 mod preparation;
 mod receipt_index;
 mod receipt_input;
@@ -34,6 +36,7 @@ const CONTEXT: &str = "eva.bootstrap.dialogue_runtime";
 fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     runtime_tasks::register(module)?;
     rooms::register(module)?;
+    microphone::register(module)?;
     module.add("ROOM_SIGNAL_VERSION", 1)?;
     context_plan::register(module)?;
     module.add("INTERFACE_VERSION", 2)?;
