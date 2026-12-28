@@ -9,6 +9,7 @@ def engine():
     if native.INTERFACE_VERSION != 2 or any(
         getattr(native, feature, None) != 1 for feature in (
             "CONSOLIDATION_VERSION", "STAGE_PROJECTION_VERSION",
+            "OBSERVATION_VERSION", "WALL_PROJECTION_VERSION", "ACTIONS_VERSION",
             "TASK_RUNTIME_VERSION", "SENSORY_AGE_VERSION", "INITIATIVE_VERSION",
             "HEARTBEAT_CONDITION_VERSION", "ROOM_SIGNAL_VERSION", "MICROPHONE_VERSION",
             "RECALL_SIZE_VERSION", "RECORDER_VERSION",
@@ -22,6 +23,9 @@ def engine():
             "consolidation_strings", "consolidation_memory", "consolidation_knowledge",
             "consolidation_tasks", "consolidation_history", "consolidation_metrics",
             "stage_providers", "stage_tasks", "stage_welcomes",
+            "observation_key", "observation_members", "observation_history", "wall_entities",
+            "action_names", "action_available", "action_providers", "action_continuations",
+            "action_step", "action_pending", "action_execute",
             "worker_release_orders", "worker_idle_delays",
             "work_claim", "work_start", "work_terminal", "work_row", "work_result", "work_usage", "work_card", "work_effect",
             "client_permitted", "restore_sessions", "persist_sessions", "renew_session",
@@ -51,7 +55,7 @@ def require_runtime() -> None:
         getattr(text, key, None) != 1 for key in ("WYOMING_VERSION", "SPEECH_PCM_VERSION", "BIOMETRICS_VERSION", "MODEL_ADAPTER_VERSION")
     ) or any(
         not callable(getattr(text, name, None)) for name in (
-            "collect_research_events", "inventory_projection", "presence_lookup", "presence_store", "presence_forget",
+            "collect_conversation_events", "collect_research_events", "inventory_projection", "presence_lookup", "presence_store", "presence_forget",
             "memory_run", "memory_recover", "memory_reflection_candidates",
             "voiceprint", "speaker_spaces", "speaker_score", "enroll_vectors",
             "pcm_peak", "pcm_wake", "pcm_edges", "pcm_level", "pcm_floats", "pcm_cadence",

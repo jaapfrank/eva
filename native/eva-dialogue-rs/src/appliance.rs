@@ -10,6 +10,8 @@ use std::collections::HashSet;
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("APPLIANCE_VERSION", 1)?;
     m.add("STAGE_PROJECTION_VERSION", 1)?;
+    m.add("WALL_PROJECTION_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(wall_entities, m)?)?;
     m.add_function(wrap_pyfunction!(stage_providers, m)?)?;
     m.add_function(wrap_pyfunction!(stage_tasks, m)?)?;
     m.add_function(wrap_pyfunction!(stage_welcomes, m)?)?;
@@ -475,4 +477,187 @@ fn stage_tasks<'p>(rows: &Bound<'p, PyList>) -> PyResult<Dict<'p>> {
     result.set_item("active_count", active)?;
     result.set_item("items", items)?;
     Ok(result)
+}
+
+type WallList<'p> = Bound<'p, PyList>;
+type WallText<'p> = Bound<'p, PyString>;
+
+// Only resolve friendly names for entities actually shown on the wall.
+fn wall_item<'p>(id: &WallText<'p>, attrs: &Dict<'p>, label_key: &str) -> PyResult<Dict<'p>> {
+    let py = id.py();
+    let item = PyDict::new(py);
+    let name = attrs.call_method1(
+        pyo3::intern!(py, "get"),
+        (pyo3::intern!(py, "friendly_name"),),
+    )?;
+    item.set_item(pyo3::intern!(py, "entity_id"), id)?;
+    item.set_item(
+        label_key,
+        if name.is_truthy()? {
+            name.str()?
+        } else {
+            id.clone()
+        },
+    )?;
+    Ok(item)
+}
+
+fn wall_switch<'p>(
+    id: &WallText<'p>,
+    attrs: &Dict<'p>,
+    state: &WallText<'p>,
+    domain: &str,
+    pinned: bool,
+) -> PyResult<Dict<'p>> {
+    let item = wall_item(id, attrs, "label")?;
+    item.set_item("domain", domain)?;
+    item.set_item("state", state)?;
+    item.set_item("pinned", pinned)?;
+    Ok(item)
+}
+
+type WallProjection<'p> = (
+    Dict<'p>,
+    WallList<'p>,
+    WallList<'p>,
+    WallList<'p>,
+    WallList<'p>,
+    WallList<'p>,
+);
+
+/// The input is the decoded HA inventory. Keep at most eight candidate lights,
+/// and use them only when no available pinned control exists. The existing
+/// media validator is shared with the separate artwork endpoint.
+#[pyfunction]
+fn wall_entities<'p>(
+    states: &WallList<'p>,
+    pins: &Bound<'p, PySet>,
+    validate_art: &Obj<'p>,
+) -> PyResult<WallProjection<'p>> {
+    let py = states.py();
+    let empty = pyo3::intern!(py, "");
+    let missing = PyDict::new(py);
+    let mut weather = PyDict::new(py);
+    weather.set_item("available", false)?;
+    let calendars = PyList::empty(py);
+    let controls = PyList::empty(py);
+    let timers = PyList::empty(py);
+    let players = PyList::empty(py);
+    let people = PyList::empty(py);
+    let mut fallback = Vec::new();
+    for row in states.iter() {
+        let Ok(row) = row.cast::<PyDict>() else {
+            continue;
+        };
+        let id = text_or(row, pyo3::intern!(py, "entity_id"), empty)?;
+        let Some((domain, _)) = id.to_str()?.split_once('.') else {
+            continue;
+        };
+        let state = text_or(row, pyo3::intern!(py, "state"), empty)?;
+        let value = state.to_str()?;
+        let attrs = || -> PyResult<Dict<'p>> {
+            Ok(row
+                .get_item(pyo3::intern!(py, "attributes"))?
+                .and_then(|v| v.cast_into::<PyDict>().ok())
+                .unwrap_or_else(|| missing.clone()))
+        };
+        match domain {
+            "light" | "switch" | "scene" if value != "unavailable" => {
+                if pins.contains(&id)? {
+                    controls.append(wall_switch(&id, &attrs()?, &state, domain, true)?)?;
+                } else if domain == "light" && controls.is_empty() && fallback.len() < 8 {
+                    fallback.push((id, state, attrs()?));
+                }
+            }
+            "weather"
+                if !weather.contains("entity_id")?
+                    && !matches!(value, "unknown" | "unavailable") =>
+            {
+                let attrs = &attrs()?;
+                weather = wall_item(&id, attrs, "label")?;
+                weather.set_item("available", true)?;
+                weather.set_item("condition", state)?;
+                weather.set_item("temperature", attrs.get_item("temperature")?)?;
+                weather.set_item(
+                    "temperature_unit",
+                    text_or(
+                        attrs,
+                        pyo3::intern!(py, "temperature_unit"),
+                        pyo3::intern!(py, "°C"),
+                    )?,
+                )?;
+                weather.set_item("humidity", attrs.get_item("humidity")?)?;
+            }
+            "calendar" => calendars.append(wall_item(&id, &attrs()?, "label")?)?,
+            "person" => {
+                let item = wall_item(&id, &attrs()?, "name")?;
+                item.set_item("state", state)?;
+                people.append(item)?;
+            }
+            "timer" if matches!(value, "active" | "paused") => {
+                let attrs = &attrs()?;
+                let item = wall_item(&id, attrs, "label")?;
+                item.set_item("state", state)?;
+                for key in [
+                    pyo3::intern!(py, "remaining"),
+                    pyo3::intern!(py, "finishes_at"),
+                ] {
+                    item.set_item(key, text_or(attrs, key, empty)?)?;
+                }
+                timers.append(item)?;
+            }
+            "media_player" if matches!(value, "playing" | "paused") => {
+                let attrs = &attrs()?;
+                let title = text_or(attrs, pyo3::intern!(py, "media_title"), empty)?;
+                if !title.is_truthy()? {
+                    continue;
+                }
+                let item = wall_item(&id, attrs, "label")?;
+                item.set_item("state", state)?;
+                for (key, field, limit) in [
+                    ("title", title, 96),
+                    (
+                        "artist",
+                        text_or(attrs, pyo3::intern!(py, "media_artist"), empty)?,
+                        80,
+                    ),
+                    (
+                        "album",
+                        text_or(attrs, pyo3::intern!(py, "media_album_name"), empty)?,
+                        80,
+                    ),
+                ] {
+                    item.set_item(
+                        key,
+                        field.get_item(pyo3::types::PySlice::new(py, 0, limit, 1))?,
+                    )?;
+                }
+                let picture = text_or(attrs, pyo3::intern!(py, "entity_picture"), empty)?;
+                let valid = match validate_art.call1((picture, "http://127.0.0.1:8123")) {
+                    Ok(path) => !path.is_none(),
+                    Err(e) if e.is_instance_of::<PyValueError>(py) => false,
+                    Err(e) => return Err(e),
+                };
+                item.set_item(
+                    "art_url",
+                    if valid {
+                        format!(
+                            "/internal/v1/appliance/wall-dashboard/media-art?entity_id={}",
+                            id.to_str()?
+                        )
+                    } else {
+                        String::new()
+                    },
+                )?;
+                players.append(item)?;
+            }
+            _ => {}
+        }
+    }
+    if controls.is_empty() {
+        for (id, state, attrs) in fallback {
+            controls.append(wall_switch(&id, &attrs, &state, "light", false)?)?;
+        }
+    }
+    Ok((weather, calendars, controls, timers, players, people))
 }

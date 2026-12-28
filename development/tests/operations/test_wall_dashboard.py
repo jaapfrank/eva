@@ -736,3 +736,67 @@ def test_wall_states_preserves_invalid_label_handling():
     assert _wall_states(b'[{"label":"A\xffB"}]') == [{"label": "A\ufffdB"}]
     with pytest.raises(ValueError):
         _wall_states(b'[{"label":"broken"}')
+
+
+def test_wall_native_projection_preserves_public_fields_and_validates_art() -> None:
+    from eva.application.task_runtime import engine
+    from eva.operations.wall_dashboard_boards import validated_ha_media_picture_path
+
+    native = engine()
+    assert native.WALL_PROJECTION_VERSION == 1
+    rows = [
+        {"entity_id": "weather.offline", "state": "unknown"},
+        {"entity_id": "weather.test", "state": "rainy", "attributes": {"temperature": 0, "humidity": 83}},
+        {"entity_id": "weather.later", "state": "sunny"},
+        {"entity_id": "calendar.home", "attributes": {"friendly_name": "Gezin"}},
+        {"entity_id": "light.fixture", "state": "off"},
+        {"entity_id": "switch.fixture", "state": "on"},
+        {"entity_id": "timer.idle", "state": "idle"},
+        {"entity_id": "timer.test", "state": "paused", "attributes": {"remaining": "00:00:12"}},
+        {"entity_id": "person.fixture", "state": "home", "attributes": {"latitude": 51}},
+        {"entity_id": "media_player.test", "state": "playing",
+         "attributes": {"media_title": "🎧" * 100, "media_artist": "é" * 85,
+                        "entity_picture": "/api/media_player_proxy/media_player.test?token=private"}},
+        {"entity_id": "media_player.other", "state": "paused",
+         "attributes": {"media_title": "Fixture", "entity_picture": "https://other.invalid/private"}},
+    ]
+    result = native.wall_entities(rows, {"switch.fixture"}, validated_ha_media_picture_path)
+    weather, calendars, controls, timers, media, presence = result
+    assert weather == {"entity_id": "weather.test", "label": "weather.test", "available": True,
+                       "condition": "rainy", "temperature": 0, "temperature_unit": "°C", "humidity": 83}
+    assert calendars == [{"entity_id": "calendar.home", "label": "Gezin"}]
+    assert [row["entity_id"] for row in controls] == ["switch.fixture"]
+    assert timers == [{"entity_id": "timer.test", "label": "timer.test", "state": "paused",
+                       "remaining": "00:00:12", "finishes_at": ""}]
+    assert presence == [{"entity_id": "person.fixture", "name": "person.fixture", "state": "home"}]
+    assert media[0]["title"] == "🎧" * 96 and media[0]["artist"] == "é" * 80
+    assert media[0]["art_url"].endswith("?entity_id=media_player.test")
+    assert media[1]["art_url"] == "" and "private" not in repr(result)
+
+
+def test_wall_releases_inventory_before_waiting_for_calendars(tmp_path: Path, monkeypatch) -> None:
+    import weakref
+
+    from eva.operations import wall_dashboard as wall
+
+    class Inventory(list):
+        pass
+
+    references = []
+    released = []
+
+    def decode(_raw):
+        rows = Inventory([{"entity_id": "calendar.home", "state": "on"}])
+        references.append(weakref.ref(rows))
+        return rows
+
+    def request(method, path, timeout):
+        if path == "/api/states":
+            return 200, b"[]"
+        released.append(references[0]() is None)
+        return 200, b"[]"
+
+    monkeypatch.setattr(wall, "_wall_states", decode)
+    build_wall_dashboard_snapshot(store=WallDashboardStore(tmp_path / "wall.json"),
+                                  family_board={}, ha_requester=request, family_calendar_entity="calendar.home")
+    assert released == [True]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine as _actions
+
 import asyncio
 import base64
 from contextlib import contextmanager
@@ -250,62 +252,13 @@ class PostgresConversationActions:
 
     @property
     def action_names(self) -> tuple[str, ...]:
-        actions = [_ACTION, _DOCUMENT_TASK_ACTION]
-        actions.extend(self._external_tool_by_action)
-        if self._research is not None:
-            actions.append(_CURRENT_RESEARCH_ACTION)
-        if self._file_batch is not None:
-            actions.append(_FILE_BATCH_ACTION)
-        if self._validated_file_edit is not None:
-            actions.append(_VALIDATED_FILE_EDIT_ACTION)
-        if self._repository_improvement is not None:
-            actions.append(_REPOSITORY_IMPROVEMENT_ACTION)
-        if self._fanout_delivery is not None:
-            actions.append(_FANOUT_DELIVERY_ACTION)
-        if self._durable_goal_provider is not None:
-            actions.extend((_DURABLE_GOAL_ACTION, _DURABLE_GOAL_CANCEL_ACTION))
-        return tuple(actions)
+        return _actions().action_names(self)
 
     def available_action_names(self, turn: ConversationTurn) -> tuple[str, ...]:
-        if turn.audience.kind == "telegram_group":
-            return ()
-        household = turn.audience.kind == "household"
-        scope = _TOOL_SCOPE.get()
-        if scope is None:
-            providers = self._external_tools
-            actions = list(self._external_tool_by_action if household else self.action_names)
-        else:
-            providers = self._step_tools(turn)
-            actions = [name for provider in providers for name in provider.action_names]
-        for provider in providers:
-            selector = getattr(provider, "available_action_names", None)
-            available = getattr(provider, "available_for", None)
-            if callable(selector):
-                blocked = set(provider.action_names) - set(selector(turn))
-                actions = [name for name in actions if name not in blocked]
-            elif (callable(available) and not available(turn)) or (household and not callable(available)):
-                blocked = set(provider.action_names)
-                actions = [name for name in actions if name not in blocked]
-        if scope is None and turn.observation_binding is not None:
-            actions.append(_OBSERVATION_IDENTITY_CORRECTION_ACTION)
-        from eva.application.initiative_execution import require_initiative_context
-        guard = require_initiative_context(turn)
-        return tuple(name for name in actions if guard is None or guard.action_allowed(name))
+        return _actions().action_available(self, turn)
 
     def _step_tools(self, turn: ConversationTurn):
-        if turn.audience.kind == "telegram_group":
-            return ()
-        scope = _TOOL_SCOPE.get()
-        if scope is not None:
-            return tuple(p for p in self._external_tools if p.action_names and scope.issuperset(p.action_names))
-        if turn.audience.kind == "household":
-            allowed = set(self.available_action_names(turn))
-            return tuple(provider for provider in self._external_tools
-                         if allowed.intersection(provider.action_names))
-        from eva.application.initiative_execution import require_initiative_context
-        native = require_initiative_context(turn)
-        research_steps = self._native_research if native is not None else self._owner_research_steps
-        return self._external_tools + ((research_steps,) if research_steps is not None else ())
+        return _actions().action_providers(self, turn)
 
     requires_bound_read = True
 
@@ -332,38 +285,17 @@ class PostgresConversationActions:
         return tuple(dict.fromkeys(values))
 
     def continuation_action_names(self, turn: ConversationTurn) -> tuple[str, ...]:
-        allowed = set(self.available_action_names(turn))
-        return tuple(
-            name
-            for provider in self._step_tools(turn)
-            if getattr(provider, "supports_indexed_steps", False)
-            for name in provider.action_names
-            if name in allowed
-        )
+        return _actions().action_continuations(self, turn)
 
     def pending_step(
         self, turn: ConversationTurn, *, step_index: int
     ) -> ConversationActionReceipt | None:
-        if type(step_index) is not int or step_index < 1:
-            raise ValueError("continuation step index must be a positive integer")
-        for provider in self._step_tools(turn):
-            if getattr(provider, "supports_indexed_steps", False):
-                receipt = provider.pending(turn, step_index=step_index)
-                if receipt is not None:
-                    return receipt
-        return None
+        return _actions().action_step(self, turn, step_index, None, True)
 
     def execute_step(
         self, turn: ConversationTurn, call: ConversationActionCall, *, step_index: int
     ) -> ConversationActionReceipt:
-        if type(step_index) is not int or step_index < 1:
-            raise ValueError("continuation step index must be a positive integer")
-        if call.name not in self.continuation_action_names(turn):
-            raise ConversationConflict("conversation continuation action is unavailable")
-        provider = next(p for p in self._step_tools(turn) if call.name in p.action_names)
-        return provider.execute(
-            turn, call, step_index=step_index,
-        )
+        return _actions().action_step(self, turn, step_index, call, False)
 
     def silent_completion_allowed(self, turn, receipts):
         if len(receipts) != 1:
@@ -481,88 +413,7 @@ class PostgresConversationActions:
         return ()
 
     def pending(self, turn: ConversationTurn) -> ConversationActionReceipt | None:
-        if turn.audience.kind != "private_person" or _TOOL_SCOPE.get() is not None:
-            for provider in self._step_tools(turn):
-                receipt = provider.pending(turn)
-                if receipt is not None:
-                    return receipt
-            return None
-        durable_goal_receipt = self._pending_durable_goal(turn)
-        if durable_goal_receipt is not None:
-            return durable_goal_receipt
-        fanout_receipt = self._pending_fanout(turn)
-        if fanout_receipt is not None:
-            return fanout_receipt
-        for provider in self._step_tools(turn):
-            external_receipt = provider.pending(turn)
-            if external_receipt is not None:
-                return external_receipt
-        from eva.application.initiative_execution import require_initiative_context
-        if require_initiative_context(turn) is not None:
-            return None
-        timeline = self._timeline(turn)
-        corr_tid = self._observation_identity_correction_thread_id(turn)
-        impr_tid = self._repository_improvement_thread_id(turn)
-        edit_tid = self._validated_file_edit_thread_id(turn)
-        batch_tid = self._file_batch_thread_id(turn)
-        doc_tid = self._document_episode_thread_id(turn)
-        res_tid = self._research_thread_id(turn)
-        native_intent_tid = "intent:" + self._native_intent_id(turn)
-        owner_intent_tid = "intent:" + self._intent_id(turn)
-        batch_check = getattr(timeline, "existing_threads", None)
-        raw_present = (
-            batch_check(
-                (corr_tid, impr_tid, edit_tid, batch_tid, doc_tid, res_tid, native_intent_tid, owner_intent_tid)
-            )
-            if callable(batch_check)
-            else None
-        )
-        present: frozenset[str] | None = raw_present if isinstance(raw_present, frozenset) else None
-        if present is not None and not present:
-            return None
-        correction_events = () if (present is not None and corr_tid not in present) else timeline.events(corr_tid)
-        if correction_events:
-            return self._observation_identity_correction_receipt(
-                turn, correction_events
-            )
-        improvement_events = () if (present is not None and impr_tid not in present) else timeline.events(impr_tid)
-        if improvement_events:
-            if improvement_events[-1].event_type not in (
-                _REPOSITORY_IMPROVEMENT_TERMINAL_EVENTS
-            ):
-                self._resume_repository_improvement(turn, improvement_events)
-                improvement_events = timeline.events(impr_tid)
-            return self._repository_improvement_receipt(turn, improvement_events)
-        edit_events = () if (present is not None and edit_tid not in present) else timeline.events(edit_tid)
-        if edit_events:
-            if edit_events[-1].event_type not in _VALIDATED_FILE_EDIT_TERMINAL_EVENTS:
-                self._resume_validated_file_edit(turn, edit_events)
-                edit_events = timeline.events(edit_tid)
-            return self._validated_file_edit_receipt(turn, edit_events)
-        batch_events = () if (present is not None and batch_tid not in present) else timeline.events(batch_tid)
-        if batch_events:
-            if batch_events[-1].event_type not in _FILE_BATCH_TERMINAL_EVENTS:
-                self._resume_file_batch(turn, batch_events)
-                batch_events = timeline.events(batch_tid)
-            return self._file_batch_receipt(turn, batch_events)
-        document_events = () if (present is not None and doc_tid not in present) else timeline.events(doc_tid)
-        document_receipt = self._document_receipt_for_turn(turn, document_events) if document_events else None
-        if document_receipt is not None:
-            return document_receipt
-        research_events = () if (present is not None and res_tid not in present) else timeline.events(res_tid)
-        if research_events:
-            state = timeline.load(res_tid)
-            if state.status not in {"completed", "needs_help"}:
-                self._resume_research(turn, research_events)
-                research_events = timeline.events(res_tid)
-            return self._research_receipt(turn, research_events)
-        for intent_tid in (native_intent_tid, owner_intent_tid):
-            if present is not None and intent_tid not in present:
-                continue
-            events = timeline.events(intent_tid)
-            if events:
-                return self._receipt_from_event(turn, events[0], disposition="already_adopted")
-        return None
+        return _actions().action_pending(self, turn)
 
     def active_context(self, turn: ConversationTurn) -> tuple[str, ...]:
         from eva.adapters.postgres.conversation_grounding import recent_tool_context
@@ -762,40 +613,11 @@ class PostgresConversationActions:
     def execute(
         self, turn: ConversationTurn, call: ConversationActionCall
     ) -> ConversationActionReceipt:
-        if ((turn.audience.kind != "private_person" or _TOOL_SCOPE.get() is not None)
-                and call.name not in self.available_action_names(turn)):
-            raise ConversationConflict("conversation action is unavailable for this audience")
-        from eva.application.initiative_execution import authorize_initiative_action
-        authorize_initiative_action(turn, call.name)
-        from eva.application.initiative_execution import require_initiative_context
-        if (require_initiative_context(turn) is not None
-                and call.name == _CURRENT_RESEARCH_ACTION):
-            if self._native_research is None:
-                raise ConversationConflict("native research route is unavailable")
-            return self._native_research.execute(turn, call)
-        external_tool = self._external_tool_by_action.get(call.name)
-        if external_tool is not None:
-            return external_tool.execute(turn, call)
-        if call.name == _OBSERVATION_IDENTITY_CORRECTION_ACTION:
-            return self._execute_observation_identity_correction(turn, call)
-        if call.name == _VALIDATED_FILE_EDIT_ACTION:
-            return self._execute_validated_file_edit(turn, call)
-        if call.name == _REPOSITORY_IMPROVEMENT_ACTION:
-            return self._execute_repository_improvement(turn, call)
-        if call.name == _DOCUMENT_TASK_ACTION:
-            return self._execute_document_task(turn, call)
-        if call.name == _FILE_BATCH_ACTION:
-            return self._execute_file_batch(turn, call)
-        if call.name == _CURRENT_RESEARCH_ACTION:
-            return self._execute_research(turn, call)
-        if call.name == _DURABLE_GOAL_ACTION:
-            return self._execute_durable_goal(turn, call)
-        if call.name == _DURABLE_GOAL_CANCEL_ACTION:
-            return self._execute_durable_goal_cancellation(turn, call)
-        if call.name == _FANOUT_DELIVERY_ACTION:
-            return self._execute_fanout(turn, call)
-        if call.name != _ACTION:
-            raise ConversationConflict(f"unsupported conversation action {call.name!r}")
+        return _actions().action_execute(self, turn, call)
+
+    def _execute_personal_interest(
+        self, turn: ConversationTurn, call: ConversationActionCall
+    ) -> ConversationActionReceipt:
         arguments = self._validated_arguments(call.arguments)
         timeline = self._timeline(turn)
         legacy = timeline.events(self._intent_thread_id(turn))

@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 type Obj<'py> = Bound<'py, PyAny>;
+mod actions;
 mod appliance;
 mod artifact_pages;
 mod authority;
@@ -41,6 +42,7 @@ const CONTEXT: &str = "eva.bootstrap.dialogue_runtime";
 
 #[pymodule]
 fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    actions::register(module)?;
     appliance::register(module)?;
     consolidation::register(module)?;
     authority::register(module)?;

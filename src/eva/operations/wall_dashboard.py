@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from eva.adapters.connectors.home_assistant_family_calendar import configured_family_calendar_entity
+from eva.application.task_runtime import engine as _appliance_engine
 from eva.operations.installer_identity_storage import atomic_write_private
 from eva.operations.widget_presentation import guide, parse_style, receipts, valid_style
 
@@ -695,23 +696,6 @@ def _parse_ha_calendar_time(value: Any) -> tuple[str, str, bool]:
     return "", "", True
 
 
-def _state_attributes(row: Mapping[str, Any]) -> Mapping[str, Any]:
-    value = row.get("attributes")
-    return value if isinstance(value, Mapping) else {}
-
-
-def _wall_control(
-    eid: str, domain: str, state: str, row: Mapping[str, Any], *, pinned: bool
-) -> dict[str, Any]:
-    return {
-        "entity_id": eid,
-        "label": str(_state_attributes(row).get("friendly_name") or eid),
-        "domain": domain,
-        "state": state,
-        "pinned": pinned,
-    }
-
-
 def _wall_states(raw: bytes) -> Any:
     """Parse UTF-8 bytes directly so one emoji cannot widen the entire inventory."""
     from pydantic_core import from_json
@@ -803,71 +787,14 @@ def build_wall_dashboard_snapshot(
                         registry = lighting_registry()
                         lighting = {"rooms": project_rooms(states, registry), "registry_available": registry is not None,
                                     "allow_effects": allow_effects}
-                    pinned_set = set(cfg.get("ha_pinned_entities") or [])
-                    fallback_lights: list[tuple[str, str, Mapping[str, Any]]] = []
-                    for row in states:
-                        if not isinstance(row, Mapping):
-                            continue
-                        eid = str(row.get("entity_id") or "")
-                        domain, dot, _ = eid.partition(".")
-                        if not dot or domain not in {
-                            "weather", "calendar", "person", "timer", "media_player", "light", "switch", "scene",
-                        }:
-                            continue
-                        state_val = str(row.get("state") or "")
-                        if domain in {"light", "switch", "scene"}:
-                            if state_val != "unavailable":
-                                if eid in pinned_set:
-                                    ha_controls.append(_wall_control(eid, domain, state_val, row, pinned=True))
-                                elif domain == "light" and len(fallback_lights) < 8:
-                                    fallback_lights.append((eid, state_val, row))
-                            continue
-                        attrs = _state_attributes(row)
-                        fname = str(attrs.get("friendly_name") or eid)
+                    from eva.operations.wall_dashboard_boards import validated_ha_media_picture_path
 
-                        if domain == "weather" and not weather.get("available") and state_val not in {"unknown", "unavailable"}:
-                            weather = {
-                                "available": True,
-                                "entity_id": eid,
-                                "label": fname,
-                                "condition": state_val,
-                                "temperature": attrs.get("temperature"),
-                                "temperature_unit": str(attrs.get("temperature_unit") or "°C"),
-                                "humidity": attrs.get("humidity"),
-                            }
-                        elif domain == "calendar":
-                            ha_calendars.append({"entity_id": eid, "label": fname})
-                        elif domain == "person":
-                            ha_presence.append({"entity_id": eid, "name": fname, "state": state_val})
-                        elif domain == "timer" and state_val in {"active", "paused"}:
-                            ha_timers.append(
-                                {
-                                    "entity_id": eid,
-                                    "label": fname,
-                                    "state": state_val,
-                                    "remaining": str(attrs.get("remaining") or ""),
-                                    "finishes_at": str(attrs.get("finishes_at") or ""),
-                                }
-                            )
-                        elif domain == "media_player" and state_val in {"playing", "paused"} and attrs.get("media_title"):
-                            from eva.operations.wall_dashboard_boards import validated_ha_media_picture_path
-
-                            raw_pic = str(attrs.get("entity_picture") or "")
-                            has_art = validated_ha_media_picture_path(raw_pic, "http://127.0.0.1:8123") is not None
-                            ha_media_players.append(
-                                {
-                                    "entity_id": eid,
-                                    "label": fname,
-                                    "state": state_val,
-                                    "title": str(attrs.get("media_title") or "")[:96],
-                                    "artist": str(attrs.get("media_artist") or "")[:80],
-                                    "album": str(attrs.get("media_album_name") or "")[:80],
-                                    "art_url": f"/internal/v1/appliance/wall-dashboard/media-art?entity_id={eid}" if has_art else "",
-                                }
-                            )
-                    if not ha_controls:
-                        ha_controls = [_wall_control(eid, "light", state, row, pinned=False)
-                                       for eid, state, row in fallback_lights]
+                    (weather, ha_calendars, ha_controls, ha_timers, ha_media_players,
+                     ha_presence) = _appliance_engine().wall_entities(
+                        states, set(cfg.get("ha_pinned_entities") or []), validated_ha_media_picture_path,
+                    )
+                    # Release the inventory before issuing calendar requests.
+                    del states, raw
 
                     shared = configured_family_calendar_entity(family_calendar_entity or "")
                     # Explicit member sources remain; a configured family source replaces auto-discovery.

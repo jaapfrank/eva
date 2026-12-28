@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 28 december · Test de Rust-verwerking van modelstromen, schermgegevens, de inventaris, werkers en nachtelijk geheugenbeheer op de geïnstalleerde route. Volg het werkelijke geheugengebruik en zet de resterende Python-onderdelen per uitvoerroute verder om.
+Volgende stap: 28 december · Test de Rust-selectie van waarnemingen en gespreksacties, de weergave van apparaten en de verwerking van modelantwoorden. Controleer de geactiveerde bibliotheken, meet het geheugengebruik en vervolg de omzetting van de resterende Python-onderdelen.
 
 ## Voortgang
 

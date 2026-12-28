@@ -319,6 +319,13 @@ def _descriptor_tool(descriptor: ConversationToolDescriptor) -> dict[str, Any]:
     }
 
 
+class _CapturedEvents:
+    """Expose the exact decoded frames that passed usage validation."""
+
+    def __init__(self, frames: Iterator[tuple[bytes, str | None, dict[str, Any] | None]]) -> None:
+        self.frames = frames
+
+
 def _iter_sse_lines(
     response: Iterable[bytes], label: str,
 ) -> Iterator[tuple[bytes, str, str | None, dict[str, Any] | None]]:
@@ -365,63 +372,37 @@ def _parse_legacy_conversation_events(
 ) -> Any:
     """Parse only the remaining cold-path urllib stream until it is retired."""
 
-    deltas: list[str] = []
-    completed_parts: list[str] = []
-    action_call: ConversationActionCall | None = None
+    from importlib import import_module
+
     first_content_ms: int | None = None
-    for kind, data in events:
-        if kind in {"response.output_text.delta", "response.text.delta"}:
-            delta = data.get("delta")
-            if not isinstance(delta, str):
-                raise ConversationModelError("conversation text delta is invalid")
-            if delta and started_at is not None and first_content_ms is None:
-                first_content_ms = round((monotonic() - started_at) * 1000)
-            publish_conversation_text(delta, tools_disabled=tools_disabled)
-            deltas.append(delta)
-            continue
-        if kind == "response.output_item.done":
-            item = data.get("item")
-            if not isinstance(item, dict):
-                continue
-            if item.get("type") == "function_call":
-                if action_call is not None:
-                    raise ConversationModelError(
-                        "conversation model returned multiple actions"
-                    )
-                call_id = item.get("call_id")
-                name = item.get("name")
-                encoded = item.get("arguments")
-                if not all(
-                    isinstance(value, str) for value in (call_id, name, encoded)
-                ):
-                    raise ConversationModelError("conversation action frame is invalid")
-                try:
-                    arguments = json.loads(encoded)
-                except json.JSONDecodeError as error:
-                    raise ConversationModelError(
-                        "conversation action arguments are invalid JSON"
-                    ) from error
-                if not isinstance(arguments, dict):
-                    raise ConversationModelError(
-                        "conversation action arguments are not an object"
-                    )
-                try:
-                    action_call = ConversationActionCall(call_id, name, arguments)
-                except ValueError as error:
-                    raise ConversationModelError(
-                        "conversation action arguments are invalid"
-                    ) from error
-                continue
-            content = item.get("content")
-            if isinstance(content, list):
-                completed_parts.extend(
-                    part["text"]
-                    for part in content
-                    if isinstance(part, dict) and isinstance(part.get("text"), str)
-                )
-        elif kind == "response.failed":
-            raise ConversationModelError("conversation provider reported failure")
-    text = "".join(deltas) if deltas else "".join(completed_parts)
+
+    def publish(delta: str) -> None:
+        nonlocal first_content_ms
+        if delta and started_at is not None and first_content_ms is None:
+            first_content_ms = round((monotonic() - started_at) * 1000)
+        publish_conversation_text(delta, tools_disabled=tools_disabled)
+
+    def action(call_id: str, name: str, encoded: str) -> ConversationActionCall:
+        try:
+            arguments = json.loads(encoded)
+        except json.JSONDecodeError as error:
+            raise ConversationModelError(
+                "conversation action arguments are invalid JSON"
+            ) from error
+        if not isinstance(arguments, dict):
+            raise ConversationModelError(
+                "conversation action arguments are not an object"
+            )
+        try:
+            return ConversationActionCall(call_id, name, arguments)
+        except ValueError as error:
+            raise ConversationModelError(
+                "conversation action arguments are invalid"
+            ) from error
+
+    text, action_call = import_module("eva_text_rs").collect_conversation_events(
+        events, publish, action, ConversationModelError
+    )
     if started_at is None:
         return text, action_call
     completed_ms = max(0, round((monotonic() - started_at) * 1000))
@@ -2954,7 +2935,14 @@ class PydanticConversationModel:
                             )
                             capture_finished = True
 
-                        stream = captured_stream()
+                        frames = captured_stream()
+                        # Native collectors consume the already decoded events.
+                        # Other parsers still receive the original HTTP lines.
+                        stream = (
+                            _CapturedEvents(frames)
+                            if parser is self._parse_sse or parser is self._parse_research_sse
+                            else (raw for raw, _, _ in frames)
+                        )
                         try:
                             parsed = (
                                 parser(
@@ -3168,7 +3156,7 @@ class PydanticConversationModel:
         response: Any, retained: list[tuple[int, int]], *,
         hosted_search_ids: set[str] | None = None,
         measurement: RequestMeasurement | None = None, observe_only: bool = False,
-    ) -> Any:
+    ) -> Iterator[tuple[bytes, str | None, dict[str, Any] | None]]:
         def retain_search(item: Any) -> None:
             if (hosted_search_ids is None or not isinstance(item, dict)
                     or item.get("type") != "web_search_call"
@@ -3184,7 +3172,7 @@ class PydanticConversationModel:
         for raw, line, kind, data in _iter_sse_lines(response, "conversation"):
             if completed and observe_only and line not in {"", "data: [DONE]"}:
                 measurement = None
-                yield raw
+                yield raw, kind, data
                 continue
             if completed:
                 if kind == "response.completed" and data is not None:
@@ -3210,21 +3198,21 @@ class PydanticConversationModel:
                             or completed_response.get("error") is not None):
                         if not observe_only:
                             raise ConversationModelError("conversation provider completion status is invalid")
-                        yield raw
+                        yield raw, kind, data
                         continue
                     try:
                         receipt, cached = RawUsageAttestation.read(completed_response.get("usage"))
                     except (TypeError, ValueError):
                         if not observe_only:
                             raise _ProviderUsageError("conversation provider usage is invalid") from None
-                        yield raw
+                        yield raw, kind, data
                         continue
                     retained.append((receipt.input_tokens, receipt.output_tokens))
                     output = completed_response.get("output")
                     if hosted_search_ids is not None and isinstance(output, list):
                         for item in output:
                             retain_search(item)
-            yield raw
+            yield raw, kind, data
         if measurement is not None and len(retained) == 1:
             measurement.usage(*retained[0], cached)
 
@@ -3294,8 +3282,13 @@ class PydanticConversationModel:
 
     @staticmethod
     def _iter_sse_events(
-        response: Iterable[bytes], label: str,
+        response: Iterable[bytes] | _CapturedEvents, label: str,
     ) -> Iterator[tuple[str | None, dict[str, Any]]]:
+        if isinstance(response, _CapturedEvents):
+            for _, kind, data in response.frames:
+                if data is not None:
+                    yield kind, data
+            return
         for _, _, kind, data in _iter_sse_lines(response, label):
             if data is not None:
                 yield kind, data
