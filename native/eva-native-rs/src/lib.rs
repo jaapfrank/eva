@@ -29,17 +29,18 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 
 // The existing appliance and CI source stamp both include lib.rs. Bind the
 // split modules to it so the release check rejects stale prebuilt binaries.
-// Refresh with: cat src/{inventory,schedule,voiceprint,speaker,speech_pcm,neural,silero}.rs | tr -d '\r' | sha256sum
+// Refresh with: cat src/{inventory,schedule,voiceprint,speaker,speech_pcm,neural,silero,enroll}.rs | tr -d '\r' | sha256sum
 #[test]
 fn native_release_includes_split_sources() {
     use sha2::{Digest, Sha256};
     let mut sha = Sha256::new();
-    for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs"), include_str!("neural.rs"), include_str!("silero.rs")] {
+    for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs"), include_str!("neural.rs"), include_str!("silero.rs"), include_str!("enroll.rs")] {
         sha.update(source.replace('\r', "").as_bytes());
     }
-    assert_eq!(format!("{:x}", sha.finalize()), "8c97335b3d374db2ccc65d5068357e0f2e89373917027542d88b4ae2ab76d360");
+    assert_eq!(format!("{:x}", sha.finalize()), "debc48705283f7336b051552bd54a8355813dd6cd77df91108afc37325c81e31");
 }
 
+mod enroll;
 mod silero;
 mod neural;
 mod voiceprint;

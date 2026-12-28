@@ -208,6 +208,12 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                     if edges is not None:
                         edges.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
                         edges.restype = ctypes.c_int32
+                    enroll = getattr(lib, "eva_enroll_vectors_v1", None)
+                    if enroll is not None:
+                        doubles = ctypes.POINTER(ctypes.c_double)
+                        enroll.argtypes = [doubles, ctypes.c_size_t, ctypes.c_size_t,
+                                           ctypes.c_size_t, doubles, ctypes.c_size_t]
+                        enroll.restype = ctypes.c_int32
                     spaces = getattr(lib, "eva_speaker_spaces_v1", None)
                     neural = getattr(lib, "eva_neural_speaker_v1", None)
                     snapshot = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
@@ -545,6 +551,38 @@ def native_speaker_edges(pcm: bytes) -> bytes | None:
 
 
 _SPEAKER_SPACES = ("dsp64", "ecapa192", "sherpa192", "sherpa256", "sherpa512")
+
+
+def native_enroll_vectors(
+    vector: tuple[float, ...], previous: list[float] | None,
+    examples: list[list[float]], count: int,
+) -> tuple[list[float], list[float], int] | None:
+    """Return only the updated centroid, changed exemplar and its slot."""
+    from array import array
+
+    enroll = getattr(get_native_rust_lib(), "eva_enroll_vectors_v1", None)
+    dim = len(vector)
+    if enroll is None or dim not in (64, 192, 256, 512) or not 1 <= count <= 32:
+        return None
+    if any(type(x) not in (int, float) for x in vector):
+        return None
+    if (previous is None) != (not examples) or len(examples) > 10:
+        return None
+    flat = array("d", vector)
+    if previous is not None:
+        if len(previous) != dim or any(type(x) not in (int, float) for x in previous):
+            return None
+        flat.extend(previous)
+        for example in examples:
+            if len(example) != dim:
+                return None
+            flat.extend(example)
+    source = (ctypes.c_double * len(flat)).from_buffer(flat)
+    result = (ctypes.c_double * (2 * dim))()
+    slot = enroll(source, len(flat), dim, count, result, len(result))
+    if (previous is None and slot != 11) or (previous is not None and slot != 10 and not 0 <= slot < len(examples)):
+        return None
+    return result[:dim], result[dim:], slot
 
 
 def native_speaker_spaces(snapshot: bytes, active: tuple[str, ...]) -> set[str] | None:

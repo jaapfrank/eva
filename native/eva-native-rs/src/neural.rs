@@ -78,7 +78,7 @@ fn normalize(raw: &RawValue, buf: &mut [f64]) -> Option<()> {
     Some(())
 }
 
-fn dot(x: &[f64], y: &[f64]) -> f64 {
+pub(super) fn dot(x: &[f64], y: &[f64]) -> f64 {
     // Match the compensated float sum() used by Python 3.12+.
     let (mut sum, mut correction) = (0.0_f64, 0.0_f64);
     for (&a, &b) in x.iter().zip(y) {
