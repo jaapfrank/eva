@@ -42,25 +42,27 @@ async def fixture():
     from eva.operations.delegated_work_worker import DelegatedWorkWorker
 
     root = Path.cwd()
-    marker = root / "claim"
+    markers = tuple(root / f"claim-{i}" for i in range(6))
     with (root / "starts").open("a") as stream:
         print(os.getpid(), file=stream)
 
     class Lane:
         async def run_once(self, *, cancellation_event, on_claim):
-            if not marker.exists():
+            marker = next((path for path in markers if path.exists()), None)
+            if marker is None:
                 return "idle"
             marker.unlink()
             on_claim()
-            (root / "busy").touch()
+            (root / ("busy-" + marker.name)).touch()
             while not (root / "release").exists() and not cancellation_event.is_set():
                 await asyncio.sleep(.025)
-            (root / ("cancelled" if cancellation_event.is_set() else "complete")).touch()
+            outcome = "cancelled-" if cancellation_event.is_set() else "complete-"
+            (root / (outcome + marker.name)).touch()
             return "succeeded"
 
     lanes = [cast(DelegatedWorkWorker, Lane()) for _ in range(6)]
     await DelegatedWorkService(lanes[0], additional_workers=tuple(lanes[1:]),
-                               poll_interval_seconds=.05, drain_after=.25).serve()
+                               poll_interval_seconds=.05, drain_after=15.0).serve()
 
 
 def verify(binary, container, root, password):
@@ -156,12 +158,14 @@ def verify(binary, container, root, password):
                 assert not (root / "starts").exists()
                 rollup = Path(f"/proc/{worker.pid}/smaps_rollup").read_text()
                 print("standby", next(x for x in rollup.splitlines() if x.startswith("Pss:")))
-                (root / "claim").touch()
+                (root / "claim-0").touch()
+                for i in range(1, 6):
+                    (root / f"claim-{i}").touch()
                 db.execute("UPDATE eva_core.delegated_work_runs SET lease_expires_at='yesterday' WHERE lease_owner='locked'")
-                wait_for(lambda: (root / "busy").exists() and phase("executing"))
+                wait_for(lambda: len(list(root.glob("busy-*"))) == 6 and phase("executing"))
                 db.execute("DELETE FROM eva_core.delegated_work_runs")
                 time.sleep(.75)
-                assert phase("executing") and not (root / "cancelled").exists()
+                assert phase("executing") and not list(root.glob("cancelled-*"))
                 child = int((root / "starts").read_text())
                 os.kill(child, signal.SIGSTOP)
                 try:
@@ -169,12 +173,18 @@ def verify(binary, container, root, password):
                 finally:
                     os.kill(child, signal.SIGCONT)
                 wait_for(lambda: phase("executing"))
+                (root / "observed").unlink(missing_ok=True)
+                release_at = time.monotonic()
                 (root / "release").touch()
-                wait_for(lambda: (root / "complete").exists() and phase("standby"))
+                wait_for(lambda: len(list(root.glob("complete-*"))) == 6 and phase("standby"))
+                print("six lanes to standby, seconds", round(time.monotonic() - release_at, 2))
+                # Empty queue must not compose another provider generation.
+                assert not (root / "observed").exists()
                 assert len((root / "starts").read_text().splitlines()) == 1
-                for file in ("release", "busy", "complete"):
-                    (root / file).unlink()
-                (root / "claim").touch()
+                (root / "release").unlink()
+                for file in [*root.glob("busy-*"), *root.glob("complete-*")]:
+                    file.unlink()
+                (root / "claim-0").touch()
                 rotated = release | {"worker_program_sha256": "a" * 64}
                 # A row arrives before the catalog changes. After one
                 # complete old-plan recheck, rotate only the catalog.
@@ -182,12 +192,15 @@ def verify(binary, container, root, password):
                 db.execute(insert, (tenant, installation, "admitted", None, None, Jsonb(rotated)))
                 wait_for(lambda: (root / "observed").exists() and phase("standby"))
                 time.sleep(.15)
-                assert not (root / "busy").exists()
+                assert not (root / "busy-claim-0").exists()
                 (root / "rotated").write_text(json.dumps(plan | {"profiles": [rotated]}))
-                wait_for(lambda: (root / "busy").exists() and phase("executing"), seconds=16)
+                wait_for(lambda: (root / "busy-claim-0").exists() and phase("executing"), seconds=16)
+                # Five empty lanes cannot drain a sixth, busy one.
+                time.sleep(2.35)
+                assert phase("executing") and not list(root.glob("cancelled-*"))
                 worker.terminate()
                 assert worker.wait(timeout=8) == 0
-                assert (root / "cancelled").exists()
+                assert (root / "cancelled-claim-0").exists()
             finally:
                 if worker.poll() is None:
                     worker.terminate()
@@ -217,6 +230,31 @@ def verify(binary, container, root, password):
                 parent.settimeout(8)
                 assert parent.recv(1) == bytes([6])
                 assert drain.wait(timeout=20) == 0
+            finally:
+                if drain.poll() is None:
+                    drain.terminate()
+                    drain.wait(timeout=8)
+        # Repeat on the versioned socket with a real, scoped store. The
+        # executor may poll only the requested lane and must report it empty.
+        parent, child = socket.socketpair()
+        with parent, child, subprocess.Popen(
+            [sys.executable, "-m", "eva.bootstrap.delegated_work_service", "--native-drain"],
+            stdin=child.fileno(), cwd=root,
+            env=env | {"PYTEST_CURRENT_TEST": "isolated", "EVA_NATIVE_WORK_SCHEDULER": "1",
+                       "EVA_NATIVE_WORK_PLAN": json.dumps(plan)},
+        ) as drain:
+            try:
+                parent.settimeout(8)
+                assert parent.recv(1) == bytes([0x86])
+                for lane in (5, 0, 3):
+                    parent.sendall(bytes([lane]))
+                    for _ in range(16):
+                        status = parent.recv(1)
+                        if status != bytes([0x86]):
+                            break
+                    assert status == bytes([0x20 + lane])
+                parent.sendall(bytes([0xFF]))
+                assert drain.wait(timeout=8) == 0
             finally:
                 if drain.poll() is None:
                     drain.terminate()

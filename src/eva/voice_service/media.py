@@ -3,6 +3,7 @@ from uuid import uuid4
 from livekit import rtc
 from livekit.agents import stt, tts, tokenize
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
+from eva.voice_service.pcm import native_cadence
 from eva.adapters.connectors.home_assistant_voice import NoSpeechRecognized
 
 class InternalDigitalSilence:
@@ -23,6 +24,12 @@ class InternalDigitalSilence:
         from array import array
         if len(data) % 2:
             raise ValueError("Speech PCM must contain whole int16 samples")
+        state = (int(self.seen_signal), self.zeros, self.pending, self.removed_samples)
+        native = native_cadence(bytes(data), self.limit, state)
+        if native is not None:
+            result, (seen, self.zeros, self.pending, self.removed_samples) = native
+            self.seen_signal = bool(seen)
+            return result
         samples = array('h'); samples.frombytes(data)
         output = array('h')
         for value in samples:

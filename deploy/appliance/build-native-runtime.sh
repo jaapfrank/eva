@@ -10,7 +10,11 @@ test "$(uname -s)" = Linux
 dest=${1:?Supply an unused output directory}
 mkdir -m 700 "$dest"
 dest=$(realpath "$dest")
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$dest/build}"
+# Only reuse builds for the identical native source tree. Cargo's mtime
+# checks alone cannot distinguish multiple worktrees of the same version.
+source_key=$(sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
+    native/eva-dialogue-rs/src/{cycle,preparation}/*.rs | sha256sum | cut -d' ' -f1)
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$dest/build}/$source_key"
 for package in eva-dialogue-rs eva-text-rs eva-worker-rs; do
     cargo build --locked --release --manifest-path "native/$package/Cargo.toml"
 done
@@ -31,11 +35,12 @@ assert eva_text_rs.ProviderStream and eva_text_rs.rank_tools
 assert hasattr(eva_text_rs.Vocabulary, "bound_recall")
 assert Path(backend.__file__).samefile(Path(sys.argv[1]) / "eva_dialogue_rs.so")
 assert backend.INTERFACE_VERSION == 2
+assert backend.RECEIPT_INDEX_VERSION == 1 and backend.ReceiptIndex and backend.literal_view
 ' "$dest"
 sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
     native/eva-dialogue-rs/src/{cycle,preparation}/*.rs \
     src/eva/contracts/{base,canonical_json}.py \
     src/eva/application/{conversation,conversation_cycle,conversation_cycle_compat,conversation_preparation,conversation_preparation_compat,conversation_guidance}.py \
-    src/eva/adapters/{local_tokenizer,model/pydantic_conversation,model/openai_codex_provider,model/tool_relevance,projection/hindsight}.py \
+    src/eva/adapters/{local_tokenizer,model/pydantic_conversation,model/receipt_context,model/openai_codex_provider,model/tool_relevance,projection/hindsight}.py \
     src/eva/bootstrap/{delegated_work_service,dialogue_channels,dialogue_runtime,dialogue_compat,runtime}.py > "$dest/sources.sha256"
 (cd "$dest" && sha256sum eva-worker-rs eva_dialogue_rs.so eva_text_rs.so > artifacts.sha256)

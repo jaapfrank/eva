@@ -76,17 +76,14 @@ def _wake_retry_audio(pcm: bytes, text: str, reason: str, pair: bool) -> str:
             return ""
     else:
         return ""
-    import array
-    samples = array.array("h", pcm[:len(pcm) & ~1])
-    if sys.byteorder != "little":
-        samples.byteswap()
+    from eva.operations.native_rust_bridge import peak_s16le
     # UniFi retains 400 ms before onset. Keep a 10 ms margin and recheck
     # the complete utterance, never a partial command.
-    lead = 390 * 16
-    peak = max(map(abs, samples[lead:]))
-    if peak < 900 or max(map(abs, samples[:lead])) * 4 > peak:
+    lead = 390 * 16 * 2
+    peak = peak_s16le(pcm[lead:])
+    if peak < 900 or peak_s16le(pcm[:lead]) * 4 > peak:
         return ""
-    return base64.b64encode(pcm[lead * 2:] + bytes(9600)).decode("ascii")
+    return base64.b64encode(pcm[lead:] + bytes(9600)).decode("ascii")
 
 
 def _dutch_opening(text: str, acoustic_pair: bool) -> tuple[bool, str, str]:
@@ -127,6 +124,11 @@ import json
 import os
 import sys
 
+try:
+    from eva.operations.native_rust_bridge import native_wake_gain
+except ImportError:
+    native_wake_gain = None
+
 vosk_model_path = sys.argv[1] if len(sys.argv) > 1 else ""
 whisper_dir = sys.argv[2] if len(sys.argv) > 2 else ""
 
@@ -136,6 +138,10 @@ def _normalize_far_field_pcm16(raw_pcm: bytes, *, wake_numpy=None) -> tuple[byte
     n_bytes = len(raw_pcm) - (len(raw_pcm) % 2)
     if n_bytes < 4:
         return raw_pcm, 0
+    if native_wake_gain is not None:
+        normalized = native_wake_gain(raw_pcm)
+        if normalized is not None:
+            return normalized
     if wake_numpy is not None:
         samples = wake_numpy.frombuffer(raw_pcm, dtype="<i2", count=n_bytes // 2)
         peak = max(abs(int(samples.min())), abs(int(samples.max())))
@@ -663,27 +669,14 @@ class LocalDutchWakeWordDaemon:
 
     @staticmethod
     def _silero_vad_trim_pcm16(raw_pcm: bytes) -> tuple[bool, bytes]:
-        """Zero-dependency (<0.1ms, 0 MB RAM) PCM16 peak energy pre-gate (#77).
+        """Reject quiet frames before invoking the isolated Silero wake worker."""
+        from eva.operations.native_rust_bridge import peak_s16le
 
-        Real Silero VAD ONNX runs inside the isolated `eva-edge-rs wake-worker` subprocess so
-        `eva2-appliance-wizard` never loads `libctranslate2`, `onnxruntime`, or `numpy` in-process.
-        """
-        try:
-            import array
-
-            n_b = len(raw_pcm) - (len(raw_pcm) % 2)
-            if n_b < 3200:
-                return False, raw_pcm
-            samples = array.array("h")
-            samples.frombytes(raw_pcm[:n_b])
-            if sys.byteorder != "little":
-                samples.byteswap()
-            peak = max(abs(min(samples)), abs(max(samples))) if samples else 0
-            if peak < 320:
-                return False, b""
-            return True, raw_pcm
-        except Exception:
-            return True, raw_pcm
+        if len(raw_pcm) < 3200:
+            return False, raw_pcm
+        if peak_s16le(raw_pcm) < 320:
+            return False, b""
+        return True, raw_pcm
 
     def check_pcm16_b64(
         self,

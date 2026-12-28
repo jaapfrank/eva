@@ -210,3 +210,143 @@ mod tests {
         assert_eq!(dst, [1f32; 3200]);
     }
 }
+
+fn peak(raw: &[u8]) -> u16 {
+    samples(raw)
+        .map(i16::unsigned_abs)
+        .max()
+        .unwrap_or_default()
+}
+
+/// Maximum absolute amplitude for wake, transcription and playback.
+/// # Safety
+/// Caller supplies len readable bytes, ending at a whole sample.
+#[no_mangle]
+pub unsafe extern "C" fn eva_pcm_peak_v1(raw: *const u8, len: usize) -> i32 {
+    if raw.is_null() || len > MAX_PLAYBACK || len % 2 != 0 {
+        return -1;
+    }
+    i32::from(peak(unsafe { slice::from_raw_parts(raw, len) }))
+}
+
+/// Far-field gain for the offline decoder. Preserve the *original* peak for
+/// the separate quiet-wake and prompt-echo checks. Truncate toward zero.
+/// # Safety
+/// Caller supplies len readable bytes and len non-overlapping writable bytes.
+/// The output is populated only when the original peak is in 320..18000.
+#[no_mangle]
+pub unsafe extern "C" fn eva_wake_gain_v1(raw: *const u8, len: usize, output: *mut u8) -> i32 {
+    if raw.is_null() || output.is_null() || !(4..=640_000).contains(&len) || len % 2 != 0 {
+        return -1;
+    }
+    let input = unsafe { slice::from_raw_parts(raw, len) };
+    let original = peak(input);
+    if (320..18000).contains(&original) {
+        let factor = (21000. / f64::from(original)).min(6.);
+        let out = unsafe { slice::from_raw_parts_mut(output, len) };
+        for (sample, dest) in samples(input).zip(out.chunks_exact_mut(2)) {
+            dest.copy_from_slice(&((f64::from(sample) * factor) as i16).to_le_bytes());
+        }
+    }
+    i32::from(original)
+}
+
+/// Bound internal digital zeros without deciding whether a pending run is a
+/// trailing pause. Only an actual signal commits a removal. The caller emits
+/// the remaining tail on EOF and discards it on cancellation.
+/// # Safety
+/// Caller supplies len readable bytes, len writable bytes and four aligned
+/// writable u64 counters (seen, zeros, pending, removed), all disjoint.
+#[no_mangle]
+pub unsafe extern "C" fn eva_pcm_cadence_v1(
+    raw: *const u8,
+    len: usize,
+    limit: u64,
+    state: *mut u64,
+    output: *mut u8,
+) -> isize {
+    if raw.is_null() || state.is_null() || output.is_null() || len > MAX_PLAYBACK || len % 2 != 0 {
+        return -1;
+    }
+    let counters = unsafe { slice::from_raw_parts_mut(state, 4) };
+    let mut seen = counters[0];
+    let mut zeros = counters[1];
+    let mut pending = counters[2];
+    let mut removed = counters[3];
+    let count = (len / 2) as u64;
+    if seen > 1
+        || pending > zeros
+        || (seen == 0 && zeros > 0)
+        || zeros.checked_add(count).is_none()
+        || removed
+            .checked_add(pending)
+            .and_then(|n| n.checked_add(count))
+            .is_none()
+    {
+        return -1;
+    }
+    let pcm = unsafe { slice::from_raw_parts(raw, len) };
+    let out = unsafe { slice::from_raw_parts_mut(output, len) };
+    let mut used = 0;
+    for pair in pcm.chunks_exact(2) {
+        if pair != [0, 0] {
+            seen = 1;
+            removed += pending;
+            pending = 0;
+            zeros = 0;
+        } else if seen != 0 {
+            zeros += 1;
+            if zeros > limit {
+                pending += 1;
+                continue;
+            }
+        }
+        out[used..used + 2].copy_from_slice(pair);
+        used += 2;
+    }
+    counters.copy_from_slice(&[seen, zeros, pending, removed]);
+    used as isize
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+
+    #[test]
+    fn wake_gain_boundaries_and_negative_full_scale() {
+        for value in [i16::MIN, -18000, -17999, -3501, 0, 319, 320, 17999, 18000] {
+            let pcm = [value, -123].map(i16::to_le_bytes).concat();
+            let mut out = [42; 4];
+            let original = unsafe { eva_wake_gain_v1(pcm.as_ptr(), pcm.len(), out.as_mut_ptr()) };
+            assert_eq!(original, unsafe {
+                eva_pcm_peak_v1(pcm.as_ptr(), pcm.len())
+            });
+            assert_eq!(original, i32::from(value).abs().max(123));
+            if (320..18000).contains(&original) {
+                let gain = (21000. / f64::from(original)).min(6.);
+                assert_eq!(out[2..], ((-123. * gain) as i16).to_le_bytes());
+            } else {
+                assert_eq!(out, [42; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn cadence_commits_only_on_a_signal_and_rejects_bad_state() {
+        let mut state = [0; 4];
+        let mut out = [0; 10];
+        let pcm = [0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let push = |c: &mut [u64; 4], output: &mut [u8; 10], n| unsafe {
+            eva_pcm_cadence_v1(pcm.as_ptr(), n, 1, c.as_mut_ptr(), output.as_mut_ptr())
+        };
+        assert_eq!(push(&mut state, &mut out, 10), 6);
+        assert_eq!(state, [1, 3, 2, 0]);
+        assert_eq!(push(&mut state, &mut out, 4), 2);
+        assert_eq!(&out[..2], &[1, 0]);
+        assert_eq!(state, [1, 0, 0, 3]);
+        assert_eq!(push(&mut state, &mut out, 3), -1);
+        state[1] = u64::MAX;
+        assert_eq!(push(&mut state, &mut out, 2), -1);
+        assert_eq!(state, [1, u64::MAX, 0, 3]);
+    }
+}

@@ -11,6 +11,7 @@ from uuid import UUID, uuid4, uuid5
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, AudioStreamTrack
 from av import AudioFrame, AudioResampler
 from livekit import rtc
+from eva.voice_service.pcm import peak_s16le
 from eva.voice_service.codex_backend import EvaVoiceBackend
 from eva.voice_service.codex_session import CodexVoiceSession, normalize_realtime_v3_voice
 
@@ -133,12 +134,10 @@ class MicrophoneTrack(AudioStreamTrack):
         data = None
         if self.enabled:
             if self.catching_up:
-                import struct
                 # Preserve speech captured during connection setup. Catch up only
                 # across quiet frames, never by discarding the opening utterance.
                 while self.frames.qsize()>3:
-                    values=struct.unpack('<960h',self.frames._queue[0])
-                    if max(abs(v) for v in values)>40:break
+                    if peak_s16le(self.frames._queue[0])>40:break
                     self.frames.get_nowait()
                 if self.frames.qsize()<=3:self.catching_up=False
             try:data = self.frames.get_nowait()
@@ -959,8 +958,10 @@ class CodexMediaSession:
             frame=await track.recv();self.current()
             for pcm in resampler.resample(frame):
                 self.audio_received+=1
-                output=rtc.AudioFrame(bytes(pcm.planes[0])[:pcm.samples*2],48000,1,pcm.samples)
-                signal=max((abs(v) for v in output.data),default=0)>80
+                raw=bytes(pcm.planes[0])[:pcm.samples*2]
+                output=rtc.AudioFrame(raw,48000,1,pcm.samples)
+                peak=peak_s16le(raw)
+                signal=peak>80
                 if self.output_suppressed:
                     self.audio_suppressed+=1
                     if self._render_drain_needed:
@@ -976,7 +977,7 @@ class CodexMediaSession:
                         self.diagnostic('turn_first_output_audio',gate_to_audio_ms=(
                             None if self.output_gate_opened_at is None else
                             round((time.monotonic()-self.output_gate_opened_at)*1000)))
-                    if not self.first_audio and max((abs(v) for v in output.data),default=0)>200:
+                    if not self.first_audio and peak>200:
                         self.first_audio=True
                         self.diagnostic('first_output_audio')
                     await self.source.capture_frame(output)

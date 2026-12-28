@@ -48,7 +48,7 @@ De optionele instelling staat in `deploy/appliance/core-memory.conf`. Controleer
 Bij een meting na langdurig gebruik stond PostgreSQL nog op 64 MB gedeelde buffers en bevatte de Linux-geheugengroep van die container ruim 400 MiB actieve bestandscache. Voor deze situatie is er een handmatige optie. Gebruik die alleen bij hoge geheugendruk. Na nieuwe leesvragen kan de cache weer groeien.
 
 ```sh
-python3 -I -S src/tools/reclaim_postgres_cache.py
+/usr/local/bin/eva-edge-rs cache-check
 ```
 
 Standaard toont het programma uitsluitend de huidige omvang, het swapgebruik en de mogelijke aanvraag. Het ondersteunt de lokale Docker-installatie met systemd, cgroup v2 en de optie `swappiness` voor [memory.reclaim](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files). De omvang van de hele geheugengroep is een andere meting dan het containerverbruik in de rustcontrole.
@@ -65,10 +65,10 @@ De automatische modus telt het resident geheugen van kern, worker, schermservice
 
 Bij minder dan 2.550 MiB blijft de cache ongemoeid. Daarboven gelden dezelfde rustcontroles als bij de losse opdracht. Geplande starts verder dan drie minuten in de toekomst mogen blijven staan. Werk dat al aan de beurt is, recente activiteit en lopende claims blokkeren de vrijgave. De controle meet de druk opnieuw en trekt voor de aanvraag ook de inactieve bestandscache af. De kernel bepaalt welke pagina’s werkelijk vrijkomen. Dit garandeert geen bovengrens bij een grote actieve werkset of tijdens uitvoering.
 
-Controleer de meting eerst met `python3 -IS src/tools/reclaim_postgres_cache.py --if-needed`. Beoordeel als beheerder de drie bestanden en controleer of de installatiepaden nog vrij zijn. De service draait als root voor toegang tot de lokale Docker-socket en de geheugengroep. Gebruik uitsluitend een vertrouwde lokale installatie en bescherm de bestanden tegen wijzigingen door andere gebruikers.
+Controleer de meting eerst met `/usr/local/bin/eva-edge-rs cache-check --if-needed`. Installeer eerst de bijbehorende Rust-versie van eva-edge-rs. Beoordeel als beheerder de twee systemd-bestanden en controleer of de installatiepaden nog vrij zijn. De service draait als root voor toegang tot de lokale Docker-socket en de geheugengroep. Gebruik uitsluitend een vertrouwde lokale installatie en bescherm de bestanden tegen wijzigingen door andere gebruikers.
 
 ```sh
-install -o root -g root -m 0644 src/tools/reclaim_postgres_cache.py /usr/libexec/eva2-cache-check.py
+/usr/local/bin/eva-edge-rs cache-check --if-needed
 install -o root -g root -m 0644 deploy/appliance/eva2-cache-check.service deploy/appliance/eva2-cache-check.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl start eva2-cache-check.service
@@ -114,3 +114,9 @@ De eerste controle op berichten laadde ook alle aiogram-modellen. Na het sluiten
 Een afzonderlijk Linux-proces met de kernimports en een lokale HTTP-server doorliep vijftig lege controles. Het resident geheugen steeg eerst van 162 naar 288 MiB, met de wijziging van 162 naar 173 MiB. Dit is een proef van de berichtenroute. Het totaal van de draaiende installatie bevat ook andere diensten, achtergrondwerk en caches. Gebruik voor procesvergelijkingen op Linux de PSS-waarde uit `/proc/<pid>/smaps_rollup` om gedeelde pagina’s naar rato te tellen. De bestaande rustgrens en de berekening daarvan blijven ongewijzigd.
 
 De tests gebruiken een lokale server voor onder meer gesplitste antwoorden, onderbreken, opnieuw verbinden, limieten en weigeren van doorverwijzingen. De offline cameracontrole controleert zowel dubbele waarnemingen als onafhankelijke bevestiging van een gesimuleerde bezoeker.
+
+### Werkelijk procesgeheugen op de lokale Linux-installatie
+
+Voer als beheerder `/usr/local/bin/eva-edge-rs memory` uit voor een alleen-lezen momentopname in KiB. Deze opdracht telt de PSS uit `smaps_rollup` voor de actieve Eva-services en beide gezonde Docker-containers. Ook tijdelijke hulpprocessen en de datumherkenner van Hindsight tellen mee. De opdracht stopt met een fout bij ontbrekende rechten of een wisseling van processen tijdens een groepsmeting. Herhaal de meting dan zodra de installatie stabiel is.
+
+`total_pss_kib` verdeelt gedeelde pagina’s naar rato. `cgroup_kib` omvat ook kernelgeheugen en bestandscache. Tel de twee waarden niet bij elkaar op. De Windows-werkset van WSL omvat ook andere Linux-programma’s en ongebruikte VM-pagina’s. De bestaande automatische drempel blijft gebaseerd op de oorspronkelijke drukmeting.

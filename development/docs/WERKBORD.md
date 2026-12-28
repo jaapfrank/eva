@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 27 december · #353 · De meetontvanger toetst op 48 kHz de volledige openingszin, de hervatte microfoon en vervolgbeurten. Fysieke hoorproef blijft open. Controleer de gecombineerde GitHub-versie, de video en de gepubliceerde gateway.
+Volgende stap: 28 december · Rust in gesprekscontext, PCM-audio, actieve taakverdeling en cachecontrole. Controleer bij uitrol de geladen bibliotheken, de lokale aanpassingen, werkprofielen en PSS na gebruik. Verdere Python-migratie en de fysieke hoorproef blijven open. 27 december · #353 · De meetontvanger toetst op 48 kHz de volledige openingszin, de hervatte microfoon en vervolgbeurten. Fysieke hoorproef blijft open. Controleer de gecombineerde GitHub-versie, de video en de gepubliceerde gateway.
 
 ## Voortgang
 

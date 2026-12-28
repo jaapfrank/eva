@@ -993,120 +993,7 @@ class PydanticConversationModel:
             protected = PydanticConversationModel._referenced_calls(newest)
         # Index only literal retained values in earlier verified outputs. References
         # may not point forward, into another person's history, or to another reference.
-        literals: dict[str, tuple[bytes, dict[str, Any]]] = {}
-        slice_literals: dict[str, tuple[str, dict[str, Any]]] = {}
-
-        def compress(value: Any, path: str, anchors: set[str]) -> Any:
-            if any(path == anchor or path.startswith(anchor + "/")
-                   or anchor.startswith(path + "/") for anchor in anchors):
-                return value
-            if isinstance(value, (dict, list, str)):
-                encoded = canonical_json_bytes(value)
-                digest = hashlib.sha256(encoded).hexdigest()
-                found = literals.get(digest)
-                if found is not None and found[0] == encoded:
-                    reference = found[1]
-                    if len(canonical_json_bytes(reference)) < len(encoded):
-                        return reference
-            if isinstance(value, dict):
-                if "model_view_reference" in value:
-                    return value
-                return {key: compress(item, path + "/" + key.replace("~", "~0").replace("/", "~1"), anchors)
-                        for key, item in value.items()}
-            if isinstance(value, list):
-                return [compress(item, f"{path}/{index}", anchors) for index, item in enumerate(value)]
-            return value
-
-        def encoded_string_view(value: Any) -> Any:
-            if isinstance(value, dict):
-                if "model_view_reference" in value or "model_view_encoding" in value:
-                    return value
-                return {key: encoded_string_view(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [encoded_string_view(item) for item in value]
-            if not isinstance(value, str):
-                return value
-            parts: list[Any] = [value]
-            # Saved JSON text can repeat escaped literal code or observations.
-            # Encode that text with exact earlier strings, preserving every byte.
-            strings = []
-            for encoded, reference in literals.values():
-                literal = json.loads(encoded)
-                if isinstance(literal, str):
-                    escaped = json.dumps(literal, ensure_ascii=False)[1:-1]
-                    strings.append((escaped, reference))
-            for escaped, reference in sorted(strings, key=lambda item: len(item[0]), reverse=True):
-                replacement = {**reference, "model_view_fragment_encoding": "json_escape_content_v1"}
-                if not escaped or len(canonical_json_bytes(replacement)) >= len(escaped.encode("utf-8")):
-                    continue
-                next_parts = []
-                for part in parts:
-                    if not isinstance(part, str) or escaped not in part:
-                        next_parts.append(part)
-                        continue
-                    fragments = part.split(escaped)
-                    for index, fragment in enumerate(fragments):
-                        if index:
-                            next_parts.append(replacement)
-                        if fragment:
-                            next_parts.append(fragment)
-                parts = next_parts
-            if not any(isinstance(part, dict) for part in parts):
-                return value
-            view = {
-                "model_view_encoding": "json_string_fragments_v1",
-                "parts": parts,
-                "string_sha256": hashlib.sha256(value.encode("utf-8")).hexdigest(),
-            }
-            return view if len(canonical_json_bytes(view)) < len(canonical_json_bytes(value)) else value
-
-        def retain(value: Any, path: str, call_id: str, receipt_sha: str, slice_source: bool) -> bool:
-            if isinstance(value, dict) and "model_view_reference" in value:
-                return False
-            literal = True
-            if isinstance(value, dict):
-                for key, item in value.items():
-                    pointer = key.replace("~", "~0").replace("/", "~1")
-                    literal = retain(item, f"{path}/{pointer}", call_id, receipt_sha, slice_source) and literal
-            elif isinstance(value, list):
-                for index, item in enumerate(value):
-                    literal = retain(item, f"{path}/{index}", call_id, receipt_sha, slice_source) and literal
-            if literal and path and isinstance(value, (dict, list, str)):
-                encoded = canonical_json_bytes(value)
-                digest = hashlib.sha256(encoded).hexdigest()
-                reference = {
-                    "model_view_call_id": call_id,
-                    "model_view_reference": path,
-                    "value_sha256": digest,
-                    "source_receipt_sha256": receipt_sha,
-                }
-                if len(canonical_json_bytes(reference)) < len(encoded):
-                    literals.setdefault(digest, (encoded, reference))
-                    if slice_source and isinstance(value, str):
-                        slice_literals.setdefault(digest, (value, reference))
-            return literal
-
-        def literal_slice_view(value: Any) -> Any:
-            """Encode exact overlap with visible earlier strings, in Unicode characters."""
-            if isinstance(value, (dict, list, str)):
-                encoded = canonical_json_bytes(value)
-                found = literals.get(hashlib.sha256(encoded).hexdigest())
-                if found is not None and found[0] == encoded:
-                    # Exact-value deduplication is cheaper and keeps literal anchors.
-                    return value
-            if isinstance(value, dict):
-                if "model_view_reference" in value or "model_view_encoding" in value:
-                    return value
-                return {key: literal_slice_view(item)
-                        if key == "text" or isinstance(item, (dict, list)) else item
-                        for key, item in value.items()}
-            if isinstance(value, list):
-                return [literal_slice_view(item) for item in value]
-            if not isinstance(value, str):
-                return value
-
-            return receipt_context.literal_view(value, slice_literals)
-
+        index = receipt_context.literal_index()
         views = []
         for receipt, local in zip(receipts, local_views, strict=True):
             if receipt.output.get("status") != "verified":
@@ -1119,7 +1006,7 @@ class PydanticConversationModel:
                     and receipt.call.call_id not in protected and slice_source):
                 # Presentation already verified the source, exact manifest and page
                 # contract. Index only earlier literal text; never an opaque reader.
-                local = literal_slice_view(local)
+                local = index.literal_slice_view(local)
             proof = local.get("proof")
             original_proof = receipt.output.get("proof")
             observation = proof.get("observed") if isinstance(proof, dict) else None
@@ -1131,7 +1018,7 @@ class PydanticConversationModel:
                     and receipt.output.get("durable") is True
                     and isinstance(observation, dict)
                     and observation.get("model_view_reference") == "/proof/expected"):
-                expected_view = encoded_string_view(proof["expected"])
+                expected_view = index.encoded_string_view(proof["expected"])
                 if canonical_json_bytes(expected_view) != canonical_json_bytes(proof["expected"]):
                     local = {**local, "proof": {
                         **proof, "expected": expected_view,
@@ -1141,26 +1028,10 @@ class PydanticConversationModel:
                     }}
             # Local proof references and encoding hashes already bind their target
             # representation. Keep those subtrees literal, including their ancestors.
-            anchors: set[str] = set()
-            def find_anchors(value: Any) -> None:
-                if isinstance(value, dict):
-                    if "model_view_reference" in value and "model_view_call_id" not in value:
-                        pointer = value["model_view_reference"]
-                        if isinstance(pointer, str) and pointer.startswith("/"):
-                            anchors.add(pointer)
-                    else:
-                        for item in value.values():
-                            find_anchors(item)
-                elif isinstance(value, list):
-                    for item in value:
-                        find_anchors(item)
-            find_anchors(local)
-            # Keep every receipt's top-level status, scope and authority visible.
-            viewed = {key: compress(value, "/" + key.replace("~", "~0").replace("/", "~1"), anchors)
-                      for key, value in local.items()}
+            viewed = index.compress(local)
             views.append(viewed)
             if receipt is not receipts[-1]:
-                retain(viewed, "", receipt.call.call_id, hashlib.sha256(
+                index.retain(viewed, "", receipt.call.call_id, hashlib.sha256(
                     canonical_json_bytes(receipt.output)
                 ).hexdigest(), slice_source)
         return tuple(views)

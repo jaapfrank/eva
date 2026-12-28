@@ -156,3 +156,75 @@ def test_wrong_library_fails_before_context_selection(monkeypatch):
     )
     with pytest.raises(ImportError, match="receipt selection"):
         selection._load()
+
+
+def test_receipt_index_matches_nested_anchors_escapes_and_slices(monkeypatch):
+    native = selection._engine
+    if getattr(native, "RECEIPT_INDEX_VERSION", None) != 1:
+        pytest.skip("Build eva-dialogue-rs with RECEIPT_INDEX_VERSION=1")
+    text = 'observed "value" 🧠 / ~\n' * 90
+    other = "another λ" * 140
+    local = {"proof": {"model_view_reference": "/a~1b~0c/0"}, "a/b~c": [text], "copy": text}
+    document = json.dumps([other, text, other], ensure_ascii=False)
+
+    def render(engine):
+        monkeypatch.setattr(selection, "_engine", engine)
+        index = selection.literal_index()
+        if engine is not None:
+            assert isinstance(index, engine.ReceiptIndex)
+        source = {"ref": {"model_view_reference": "/source"}, "a/b~c": [text], "other": other}
+        # A reference disqualifies its parent, never its literal siblings.
+        assert not index.retain(source, "", "first", "a" * 64, True)
+        assert not index.retain(source, "", "second", "b" * 64, True)
+        exact = index.compress(local)
+        assert exact["a/b~c"] == [text]
+        assert exact["copy"]["model_view_reference"] == "/a~1b~0c/0"
+        assert exact["copy"]["model_view_call_id"] == "first"
+        encoded = index.encoded_string_view({"content": document})
+        assert len(encoded["content"]["parts"]) == 7
+        sliced = index.literal_slice_view({"text": text[10:], "title": text[10:]})
+        assert isinstance(sliced["text"], dict)
+        assert sliced["title"] == text[10:]
+        return canonical_json_bytes([exact, encoded, sliced])
+
+    assert render(None) == render(native)
+
+
+def test_request_key_released_without_waiting_for_cycle_collection(engine):
+    import gc
+    import weakref
+
+    class Key(str):
+        pass
+
+    def render():
+        call_id = Key("request-key")
+        source = SimpleNamespace(
+            call=SimpleNamespace(name="read", call_id=call_id),
+            output={"status": "verified", "result": [{"text": "source" * 300}]},
+            model_output=None,
+        )
+        Model._receipt_model_views((source, _latest()))
+        return weakref.ref(call_id)
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        assert render()() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def test_index_selection_rejects_unknown_binary_before_request(monkeypatch):
+    library = SimpleNamespace(
+        INTERFACE_VERSION=2,
+        CONTEXT_SELECTION_VERSION=1,
+        receipt_slice_candidates=lambda: None,
+        rank_working_reads=lambda: None,
+    )
+    monkeypatch.setattr(selection, "import_module", lambda _: library)
+    assert selection._load() is library  # A previous v2 binary still works.
+    library.RECEIPT_INDEX_VERSION = 2
+    with pytest.raises(ImportError, match="receipt index"):
+        selection._load()

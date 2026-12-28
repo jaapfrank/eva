@@ -1,9 +1,15 @@
 # Lokale werkdienst
 
-De Rust-dienst vervangt de altijd actieve Python-werker op WSL. De bestaande
-uitvoerder verwerkt opdrachten nog steeds in Python. Eén generatie voert alle
-ingestelde taken uit. Na vijftien seconden zonder actieve of nieuwe claim stopt
-de uitvoerder. Een volgende opdracht heeft daardoor extra opstarttijd.
+Op WSL beheert Rust zowel de wachtrij in rust als de verdeling over de actieve
+werkplekken. Python stelt bij het starten de geïnstalleerde profielen samen.
+Tijdens uitvoering verzorgt Python de beveiligde PostgreSQL-transacties,
+modelaanroepen en aflevering. De werkplekken delen één uitvoerproces.
+
+Zodra alle claims zijn afgerond en de wachtrij leeg blijkt, houdt Rust het
+uitvoerproces nog twee seconden beschikbaar. Een nieuwe claim zet de teller
+terug. Na een laatste lege controle stopt het proces. Een latere opdracht
+heeft daardoor extra opstarttijd. Een oude combinatie van uitvoerder en
+toezichthouder behoudt de oorspronkelijke wachttijd van vijftien seconden.
 
 Bouw en controleer vanuit de bronmap van Eva in de ontwikkelomgeving.
 
@@ -14,9 +20,10 @@ python native/eva-worker-rs/verify_local.py "${CARGO_TARGET_DIR:-native/eva-work
 ```
 
 De proef gebruikt Docker met een lokaal aanwezig testimage. De tijdelijke
-database luistert uitsluitend via loopback. De proef simuleert uitvoering,
-controleert de echte opdrachtregel met een lege wachtrij en test een
-profielwisseling waarbij de opdracht eerder aankomt dan de nieuwe catalogus.
+database luistert uitsluitend via loopback. De proef simuleert zes gelijktijdige
+opdrachten, meet de terugkeer naar rust, controleert de echte opdrachtregel
+met een lege wachtrij en test een profielwisseling waarbij de opdracht eerder
+aankomt dan de nieuwe catalogus.
 
 Gebruik dezelfde gebruiker, werkmap en omgevingsbestanden als voor de bestaande
 dienst. Start `eva-worker-rs --python /absoluut/pad/naar/python`. Met
@@ -32,9 +39,17 @@ controleren. Bij uitvoering telt de actieve Python-gebeurtenislus haar eigen
 werkplekken. Tijdens overdracht of uitblijvende signalen meldt de dienst
 tijdelijk 503. Alleen de bestaande uitvoerder mag claims schrijven. Hij
 controleert vóór de eerste claim per werkplek of de geïnstalleerde profielen
-nog overeenkomen. Na iedere uitvoering en bij nieuwe onbekende kandidaten
-volgt hercontrole. Voor blijvend onbekende kandidaten loopt de tijd tussen
-hercontroles op van 5 tot maximaal 120 seconden.
+nog overeenkomen. Zolang er na uitvoering geen kandidaten meer zijn, slaat
+Rust het opnieuw starten van Python voor de profielcontrole over. Bij een
+nieuwe onbekende kandidaat of profielafwijking volgt hercontrole. Voor blijvend
+onbekende kandidaten loopt de tijd tussen hercontroles op van 5 tot maximaal
+120 seconden.
+
+De eigen Unix-socket over stdin vervoert uitsluitend de werkpleknummers,
+de overgangen tussen zoeken, uitvoeren en afronden en het aantal levende
+werkplekken. Rust geeft telkens één werkplek toestemming om te zoeken.
+Zodra de opslag een claim heeft bevestigd, mag de volgende vrije werkplek
+zoeken. Een actieve claim blijft bezet tot de uitvoerder is teruggekeerd.
 
 Behoud in systemd `KillMode=control-group`, `TimeoutStopSec=25s` en
 `SendSIGKILL=yes`. SIGTERM bereikt de uitvoerder direct. Rust wacht tot
