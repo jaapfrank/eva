@@ -131,8 +131,15 @@ impl<'a> Household<'a> {
         Some(mask)
     }
 
-    fn conflict(&self, vector: &[f64], pitch: f64, candidate: usize) -> Option<bool> {
+    fn dsp_veto(
+        &self,
+        vector: &[f64],
+        pitch: f64,
+        candidate: usize,
+        live_score: Option<f64>,
+    ) -> Option<Option<f64>> {
         let mut refs = Vec::new();
+        let mut paired_pitch = None;
         let mut buf = [0.; 64];
         for (i, member) in self.members() {
             let Some(Object(row)) = member.spaces.get("dsp64") else {
@@ -142,6 +149,9 @@ impl<'a> Household<'a> {
                 return None;
             }
             let f0 = row.pitch(member)?;
+            if i == candidate {
+                paired_pitch = Some(f0);
+            }
             for (n, raw) in row.rows().enumerate() {
                 normalize(raw, &mut buf)?;
                 refs.extend_from_slice(&[i as f64, if n == 0 { f0 } else { -1.0 }]);
@@ -149,7 +159,23 @@ impl<'a> Household<'a> {
             }
         }
         let scores = profile_scores(vector, pitch, &refs)?;
-        Some(scores.iter().any(|&s| s >= 0.82 && s > scores[candidate]))
+        let proposed = scores[candidate];
+        if scores.iter().any(|&s| s >= 0.82 && s > proposed) {
+            return Some(Some(-3.));
+        }
+        // A missing competitor is not positive evidence for the proposed
+        // person. Only enforce corroboration when a DSP enrollment exists.
+        if let (Some(score), Some(f0)) = (live_score, paired_pitch) {
+            // A weak spectral match needs both a neural result at least
+            // one margin above the minimum and pitch within one semitone.
+            // This can only veto an existing match, never create one.
+            if proposed < 0.82
+                && (score < 0.56 + 0.085 || f0 <= 0.0 || 12. * (pitch / f0).log2().abs() > 1.)
+            {
+                return Some(Some(-1.));
+            }
+        }
+        Some(None)
     }
 
     fn compare(
@@ -199,8 +225,20 @@ impl<'a> Household<'a> {
             return Some([-1., 0., 0.]);
         }
         if let Some(vector) = dsp {
-            if pitch > 0. && self.conflict(vector, pitch, index)? {
-                return Some([-3., 0., 0.]);
+            if require_pitch == 2
+                && pitch == 0.
+                && self
+                    .members()
+                    .any(|(i, m)| i == index && m.spaces.contains_key("dsp64"))
+            {
+                return Some([-1., 0., 0.]);
+            }
+            if pitch > 0. {
+                if let Some(code) =
+                    self.dsp_veto(vector, pitch, index, (require_pitch == 2).then_some(score))?
+                {
+                    return Some([code, 0., 0.]);
+                }
             }
         }
         Some([index as f64, score, gap])
@@ -240,7 +278,9 @@ pub unsafe extern "C" fn eva_speaker_spaces_v1(
 
 /// # Safety
 /// Caller provides readable JSON slices, dim input doubles and optionally 64
-/// DSP doubles. Output holds three disjoint writable doubles. No data escapes.
+/// DSP doubles. Pitch mode 2 additionally requires support from a paired
+/// DSP reference on live speech. Older implementations reject this mode.
+/// Output holds three disjoint writable doubles. No data escapes.
 #[no_mangle]
 pub unsafe extern "C" fn eva_neural_speaker_v1(
     raw: *const u8,
@@ -258,7 +298,8 @@ pub unsafe extern "C" fn eva_neural_speaker_v1(
     if !valid_inputs(raw, len, ids, n)
         || input.is_null()
         || out.is_null()
-        || require_pitch > 1
+        || require_pitch > 2
+        || (require_pitch == 2 && dsp.is_null())
         || space == 0
         || space as usize >= SPACES.len()
         || SPACES[space as usize].1 != dim

@@ -21,6 +21,33 @@ _NATIVE_LIB: ctypes.CDLL | None = None
 _POLICY_ABI_READY = False
 
 
+class SileroFunctions(ctypes.Structure):
+    """Borrowed C entry points in eva_silero_vad_v1 ABI order."""
+
+    _fields_ = [(name, ctypes.c_void_p) for name in (
+        "reset", "accept", "flush", "empty", "front", "destroy", "pop",
+    )]
+    owner: ctypes.CDLL
+
+
+def bind_silero(api: ctypes.CDLL) -> SileroFunctions | None:
+    """Only direct symbols of the loaded detector library may cross the FFI."""
+    if type(api) is not ctypes.CDLL or getattr(get_native_rust_lib(), "eva_silero_vad_v1", None) is None:
+        return None
+    prefix = "SherpaOnnxVoiceActivityDetector"
+    try:
+        table = SileroFunctions(*(
+            ctypes.cast(api[name], ctypes.c_void_p) for name in (
+                prefix + "Reset", prefix + "AcceptWaveform", prefix + "Flush", prefix + "Empty",
+                prefix + "Front", "SherpaOnnxDestroySpeechSegment", prefix + "Pop",
+            )
+        ))
+    except (AttributeError, TypeError, ctypes.ArgumentError):
+        return None
+    table.owner = api
+    return table
+
+
 def _candidate_library_paths() -> list[Path]:
     env_override = os.environ.get("EVA_NATIVE_RS_LIB", "").strip()
     cands: list[Path] = []
@@ -167,6 +194,11 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                                           ctypes.c_double, ctypes.c_double, ctypes.c_double,
                                           ctypes.POINTER(ctypes.c_char)]
                         level.restype = ctypes.c_int32
+                    silero = getattr(lib, "eva_silero_vad_v1", None)
+                    if silero is not None:
+                        silero.argtypes = [ctypes.POINTER(SileroFunctions), ctypes.c_void_p, ctypes.c_char_p,
+                                           ctypes.c_size_t, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t]
+                        silero.restype = ctypes.c_int32
                     prepare = getattr(lib, "eva_sherpa_input_v1", None)
                     if prepare is not None:
                         prepare.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint8,
@@ -467,6 +499,25 @@ def native_speech_level(pcm: bytes, target: float, upper: float, lower: float, c
     return out.raw if rc == 1 else pcm if rc == 0 else None
 
 
+def native_silero_vad(pcm: bytes, functions: SileroFunctions, detector: ctypes.c_void_p) -> bytes | None:
+    """The owner must hold the detector lock throughout this synchronous call."""
+    silero = getattr(get_native_rust_lib(), "eva_silero_vad_v1", None)
+    if silero is None:
+        return None
+    size = min(len(pcm) & ~1, 320_000)
+    if size < 6400 or not detector:
+        return b""
+    source = bytes(pcm[:size])
+    capacity = size // 2
+    scratch = (ctypes.c_float * capacity)()
+    written = silero(ctypes.byref(functions), detector, source, size, scratch, capacity)
+    if written == -1:
+        return None
+    if not 0 < written <= size or written % 2:
+        return b""
+    return bytes(memoryview(scratch).cast("B")[:written])
+
+
 def native_sherpa_input(pcm: bytes, *, detector: bool, margin: int) -> ctypes.Array[ctypes.c_float] | None:
     """Return a Sherpa-ready array, an empty array for silence or None for fallback."""
     prepare = getattr(get_native_rust_lib(), "eva_sherpa_input_v1", None)
@@ -510,7 +561,7 @@ def native_speaker_spaces(snapshot: bytes, active: tuple[str, ...]) -> set[str] 
 
 def native_neural_speaker(snapshot: bytes, active: tuple[str, ...], space: str, features: Sequence[float],
                           pitch: float | None, require_pitch: bool,
-                          dsp: Sequence[float] | None) -> tuple[int, float, float] | None:
+                          dsp: Sequence[float] | None, *, require_support: bool = False) -> tuple[int, float, float] | None:
     """Return a local active-list index or a rejection code, with no cross-turn state."""
     compare = getattr(get_native_rust_lib(), "eva_neural_speaker_v1", None)
     if (compare is None or len(active) > 64 or space not in _SPEAKER_SPACES[1:]
@@ -521,7 +572,7 @@ def native_neural_speaker(snapshot: bytes, active: tuple[str, ...], space: str, 
     aux = (ctypes.c_double * 64)(*dsp) if dsp is not None else None
     out = (ctypes.c_double * 3)()
     rc = compare(snapshot, len(snapshot), ids, len(ids), _SPEAKER_SPACES.index(space), vec, len(vec),
-                 pitch if pitch is not None and 65 <= pitch <= 380 else 0.0, require_pitch, aux, out)
+                 pitch if pitch is not None and 65 <= pitch <= 380 else 0.0, 2 if require_support else require_pitch, aux, out)
     if rc or not -4 <= out[0] < len(active) or not out[0].is_integer():
         return None
     return int(out[0]), out[1], out[2]

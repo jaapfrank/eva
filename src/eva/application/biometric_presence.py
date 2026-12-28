@@ -535,21 +535,25 @@ def _dsp_references(entries: list[tuple[str, dict[str, Any], dict[str, Any]]]) -
     return refs
 
 
-def _contradicts_candidate(
+def _speaker_veto(
     vector: tuple[float, ...], pitch: float, refs: list[float], candidate: int,
-) -> bool:
-    """A competing active voice can veto a neural hit. It cannot inherit it."""
+    *, live_score: float | None = None,
+) -> str | None:
+    """Reject unsupported matches without ever selecting a different person."""
     from eva.operations.native_rust_bridge import native_speaker_conflict
 
-    native = native_speaker_conflict(vector, pitch, refs, candidate)
+    native = None if live_score is not None else native_speaker_conflict(vector, pitch, refs, candidate)
     if native is not None:
-        return native
+        return "ambiguous_household" if native else None
+    paired_pitch = None
     scores: dict[int, float] = {}
     width = NATIVE_VOICEPRINT_DIM + 2
     eligible = False
     for start in range(0, len(refs), width):
         idx = int(refs[start])
         f0 = refs[start + 1]
+        if idx == candidate and f0 >= 0:
+            paired_pitch = f0
         ref = refs[start + 2:start + width]
         if f0 > 0:
             eligible = abs(12 * math.log2(pitch / f0)) <= MAX_F0_SEMITONE_DIFF
@@ -560,7 +564,13 @@ def _contradicts_candidate(
             similarity = sum(a * b for a, b in zip(vector, ref))
             scores[idx] = max(scores.get(idx, -1.0), min(1.0, similarity))
     proposed = scores.get(candidate, -1.0)
-    return any(score >= 0.82 and score > proposed for score in scores.values())
+    if any(score >= 0.82 and score > proposed for score in scores.values()):
+        return "ambiguous_household"
+    if live_score is not None and paired_pitch is not None and proposed < 0.82:
+        if (live_score < 0.56 + 0.085 or paired_pitch <= 0
+                or abs(12 * math.log2(pitch / paired_pitch)) > 1.0):
+            return "unsupported"
+    return None
 
 
 class LocalSpeakerBiometrics:
@@ -890,7 +900,7 @@ class LocalSpeakerBiometrics:
             sherpa_hit = None
         if sherpa_hit is not None:
             s_vec, s_space = sherpa_hit
-            s_res = self._match_vector(s_vec, space=s_space, now=ts, observed_f0_hz=obs_f0, require_f0=True, dsp_vector=vec)
+            s_res = self._match_vector(s_vec, space=s_space, now=ts, observed_f0_hz=obs_f0, require_f0=True, dsp_vector=vec, require_support=True)
             if s_res.get("status") != "unconfigured":
                 s_res["voiced_frames"] = voiced_frames
                 if obs_f0 is not None:
@@ -898,7 +908,7 @@ class LocalSpeakerBiometrics:
                 return s_res
         ecapa_vec = extract_ecapa192_onnx_if_available(eval_pcm) if "ecapa192" in spaces else None
         if ecapa_vec is not None:
-            ecapa_res = self._match_vector(ecapa_vec, space="ecapa192", now=ts, observed_f0_hz=obs_f0, require_f0=True, dsp_vector=vec)
+            ecapa_res = self._match_vector(ecapa_vec, space="ecapa192", now=ts, observed_f0_hz=obs_f0, require_f0=True, dsp_vector=vec, require_support=True)
             if ecapa_res.get("status") != "unconfigured":
                 ecapa_res["voiced_frames"] = voiced_frames
                 if obs_f0 is not None:
@@ -954,6 +964,7 @@ class LocalSpeakerBiometrics:
         require_f0: bool = False,
         live_pcm: bytes | None = None,
         dsp_vector: tuple[float, ...] | None = None,
+        require_support: bool = False,
     ) -> dict[str, Any]:
         dim = len(vec)
         allowed = self._active_household_map(now)
@@ -968,7 +979,8 @@ class LocalSpeakerBiometrics:
             with self._locked():
                 snapshot = self._snapshot_unlocked()
             active = tuple(allowed)
-            hit = native_neural_speaker(snapshot, active, space, vec, observed_f0_hz, require_f0, dsp_vector)
+            hit = native_neural_speaker(snapshot, active, space, vec, observed_f0_hz, require_f0, dsp_vector,
+                                        require_support=require_support)
             if hit is not None:
                 return self._native_result(hit, active, allowed, space)
             state = self._decode_snapshot(snapshot)
@@ -1029,6 +1041,11 @@ class LocalSpeakerBiometrics:
             return {"status": "unknown_voice", "reason": "ambiguous_household", "evidence_kind": VOICE_EVIDENCE_KIND}
         if best_cos < min_cos or margin < min_margin:
             return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
+        # A short or unpitched clip cannot bypass a paired enrollment's
+        # corroboration merely because more than one profile is active.
+        if require_support and not (observed_f0_hz is not None and 65 <= observed_f0_hz <= 380):
+            if "dsp64" in (profiles[best_id].get("spaces") or {}):
+                return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
         if dsp_vector is not None and observed_f0_hz is not None and 65 <= observed_f0_hz <= 380:
             # Compare the same snapshot and the same audio. Ignore unregistered
             # or inactive people and any space without a DSP reference.
@@ -1040,13 +1057,20 @@ class LocalSpeakerBiometrics:
                 if isinstance(dsp, dict) and isinstance(dsp.get("vector"), list) and len(dsp["vector"]) == NATIVE_VOICEPRINT_DIM:
                     dsp_entries.append((mid, entry, dsp))
             ids = [row[0] for row in dsp_entries]
+            if require_support and best_id not in ids and "dsp64" in (profiles[best_id].get("spaces") or {}):
+                # A damaged paired enrollment cannot become a neural-only one.
+                return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
             # A neural-only enrollment gets a distinct unused index. It must
             # never be mistaken for the first available DSP profile.
             index = ids.index(best_id) if best_id in ids else len(ids)
-            if ids and _contradicts_candidate(
-                dsp_vector, observed_f0_hz, _dsp_references(dsp_entries), index
-            ):
-                return {"status": "unknown_voice", "reason": "ambiguous_household", "evidence_kind": VOICE_EVIDENCE_KIND}
+            if ids:
+                refs = _dsp_references(dsp_entries)
+                veto = _speaker_veto(dsp_vector, observed_f0_hz, refs, index,
+                                     live_score=best_cos if require_support else None)
+                if veto == "ambiguous_household":
+                    return {"status": "unknown_voice", "reason": veto, "evidence_kind": VOICE_EVIDENCE_KIND}
+                if veto:
+                    return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
         return {
             "status": "household_voice_candidate",
             "member_id": best_id,
