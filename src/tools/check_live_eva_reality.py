@@ -1,7 +1,7 @@
 """Zero-mock post-deploy live reality verifier for Eva2 (#71).
 
 Runs directly on the installed host (`/opt/eva2`, `/var/lib/eva2-local`) using
-Python stdlib only (no heavy imports) and reports honest PASS/FAIL gates across:
+stdlib probes and an isolated Eva decision check and reports honest PASS/FAIL gates across:
   1. deploy_parity         - git HEAD matches synced commit, core units active, 0 orphan codex
   2. rust_edge_active      - eva-edge-rs & libeva_native_rs.so installed and actually running
   3. resources_idle_budget - total Eva + Docker RSS and idle wake-word CPU/RAM within bounds
@@ -306,6 +306,44 @@ def check_voice_and_transport(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def _motion_filter_works(repo_root: Path) -> bool:
+    """Probe the deployed decision path in isolation, without a model, bus or actuator."""
+    src = repo_root / "src"
+    interpreter = sys.executable
+    if repo_root.resolve() == Path("/opt/eva2"):
+        rc, unit, _ = _run(["systemctl", "show", "-p", "ExecStart", "--value", "eva2-local-core.service"])
+        path = re.search(r"path=(/[^ ;]+/bin/python[0-9.]*) ", unit)
+        if rc == 0 and path:
+            interpreter = path.group(1)
+    probe = """
+from datetime import UTC, datetime
+from pathlib import Path
+import sys
+
+src = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(src))
+from eva.application import free_will
+from eva.application.sensory import SensoryEvent
+
+if not Path(free_will.__file__).resolve().is_relative_to(src):
+    raise SystemExit(1)
+
+def decide(entity, device):
+    payload = dict(entity_id=entity, device_class=device, old_state="off", new_state="on")
+    event = SensoryEvent("home_assistant", "diagnostic", "state_changed", datetime.now(UTC), payload)
+    return free_will._bounded_routine_decision(event)
+
+motion = decide("binary_sensor.motion", "motion")
+if not (motion.disposition == "silence" and motion.usage is None
+        and decide("binary_sensor.motion", "safety") is None
+        and decide("binary_sensor.smoke_motion", "motion") is None):
+    raise SystemExit(1)
+print("motion-filter-ok")
+"""
+    rc, out, _ = _run([interpreter, "-IB", "-c", probe, str(src)])
+    return rc == 0 and out == "motion-filter-ok"
+
+
 def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str, Any]:
     issues: list[str] = []
     env_map = _parse_env_file(runtime_root / "runtime.env")
@@ -344,9 +382,8 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
     if pc_p.is_file() and "event.source_event_id.encode()).hexdigest()[:32]" in pc_p.read_text(encoding="utf-8", errors="replace"):
         issues.append("evaluate_sensory_event hasht unieke source_event_id in prompt_cache_key (#67)")
 
-    fw_p = repo_root / "src" / "eva" / "application" / "free_will.py"
-    if fw_p.is_file() and "_is_routine_binary_sensor" not in fw_p.read_text(encoding="utf-8", errors="replace"):
-        issues.append("free_will.py mist 0-token binary_sensor motion-prefilter (#67)")
+    if not _motion_filter_works(repo_root):
+        issues.append("Bewegingsfilter ontbreekt, faalt of onderdrukt een veiligheidsmelding (#67)")
 
     will_1h_count: int | None = None
     will_1h_tokens: int | None = None
