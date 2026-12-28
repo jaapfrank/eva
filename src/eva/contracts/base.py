@@ -1,7 +1,8 @@
 """Shared, framework-free primitives for Eva's durable contracts.
 
 This package deliberately depends on the Python standard library and Pydantic
-only.  Contract instances are immutable and reject fields that are not part of
+only, with an optional native encoder for validated values. Contract
+instances are immutable and reject fields that are not part of
 their declared wire version.
 """
 
@@ -12,6 +13,8 @@ import math
 import re
 import unicodedata
 from datetime import datetime
+from importlib import import_module
+from types import ModuleType
 from typing import Annotated, Any, Literal, TypeAlias
 
 from pydantic import (
@@ -23,6 +26,23 @@ from pydantic import (
     model_validator,
 )
 
+
+
+def _native_json() -> ModuleType | None:
+    try:
+        native = import_module("eva_text_rs")
+    except ModuleNotFoundError as exc:
+        if exc.name != "eva_text_rs":
+            raise
+        return None
+    if native.INTERFACE_VERSION != 1:
+        raise RuntimeError("unsupported eva_text_rs interface")
+    if all(hasattr(native, name) for name in ("encode_validated", "model_fits", "permitted_scalars")):
+        return native
+    return None
+
+
+_NATIVE_JSON = _native_json()
 CANONICAL_JSON_PROFILE = "EvaCanonicalJSON/v1"
 MAX_CONTRACT_BYTES = 1_048_576
 MAX_NESTING_DEPTH = 64
@@ -136,6 +156,8 @@ def _validate_unicode(value: str) -> None:
         return
     if not unicodedata.is_normalized("NFC", value):
         raise ValueError("all strings and object keys must be NFC normalized")
+    if _NATIVE_JSON is not None and _NATIVE_JSON.permitted_scalars(value):
+        return
     match = _FORBIDDEN_UNICODE_RE.search(value)
     if match is not None:
         codepoint = ord(match.group(0))
@@ -210,8 +232,13 @@ class ContractModel(BaseModel):
 
     @model_validator(mode="after")
     def _guard_direct_construction_size(self) -> "ContractModel":
+        payload = self.model_dump(mode="json")
+        if _NATIVE_JSON is not None and _NATIVE_JSON.model_fits(
+            payload, MAX_CONTRACT_BYTES, MAX_NESTING_DEPTH
+        ):
+            return self
         encoded = json.dumps(
-            self.model_dump(mode="json"),
+            payload,
             ensure_ascii=False,
             allow_nan=False,
             sort_keys=True,
