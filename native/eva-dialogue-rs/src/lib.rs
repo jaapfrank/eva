@@ -8,6 +8,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 type Obj<'py> = Bound<'py, PyAny>;
 mod boundary;
 mod channel;
+mod cycle;
 mod retention;
 mod telegram;
 const CANCEL: &str = "eva.application.cancellation";
@@ -19,6 +20,8 @@ const CONTEXT: &str = "eva.bootstrap.dialogue_runtime";
 fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("INTERFACE_VERSION", 2)?;
     module.add("CHANNEL_VERSION", 1)?;
+    module.add("MODEL_CYCLE_VERSION", 1)?;
+    module.add_function(wrap_pyfunction!(cycle::run_model_cycle, module)?)?;
     module.add_function(wrap_pyfunction!(channel::build_shared_room_turn, module)?)?;
     module.add_function(wrap_pyfunction!(channel::shared_room_turn, module)?)?;
     module.add_function(wrap_pyfunction!(channel::dashboard_turn, module)?)?;

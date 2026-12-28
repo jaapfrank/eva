@@ -20,7 +20,7 @@ impl Hit {
     }
 }
 
-fn profile_scores(input: &[f64], pitch: f64, refs: &[f64]) -> Option<[f64; 64]> {
+pub(super) fn profile_scores(input: &[f64], pitch: f64, refs: &[f64]) -> Option<[f64; 64]> {
     if !(65.0..=380.0).contains(&pitch) {
         return None;
     }
@@ -66,7 +66,11 @@ fn profile_scores(input: &[f64], pitch: f64, refs: &[f64]) -> Option<[f64; 64]> 
 }
 
 fn rank(input: &[f64], pitch: f64, refs: &[f64]) -> Option<Hit> {
-    let scores = profile_scores(input, pitch, refs)?;
+    let (index, score, gap) = strongest(profile_scores(input, pitch, refs)?)?;
+    Some(Hit { index, score, gap })
+}
+
+pub(super) fn strongest(scores: [f64; 64]) -> Option<(usize, f64, f64)> {
     let mut best = None;
     let mut second = f64::NEG_INFINITY;
     for (index, score) in scores
@@ -83,14 +87,16 @@ fn rank(input: &[f64], pitch: f64, refs: &[f64]) -> Option<Hit> {
             _ => second = second.max(score),
         }
     }
-    best.map(|(index, score)| Hit {
-        index,
-        score,
-        gap: if second.is_finite() {
-            score - second
-        } else {
-            1.0
-        },
+    best.map(|(index, score)| {
+        (
+            index,
+            score,
+            if second.is_finite() {
+                score - second
+            } else {
+                1.0
+            },
+        )
     })
 }
 

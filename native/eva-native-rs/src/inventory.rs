@@ -4,27 +4,7 @@
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-// Serde structs also accept positional arrays. HA requires JSON objects:
-// never turn an invalid row into an actionable control.
-struct Object<T>(T);
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Map<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Map<T> {
-            type Value = Object<T>;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Self::Value, A::Error> {
-                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
-            }
-        }
-        d.deserialize_map(Map(std::marker::PhantomData))
-    }
-}
+use super::Object;
 
 #[derive(Deserialize)]
 struct Message<'a> {

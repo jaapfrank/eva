@@ -114,10 +114,31 @@ class _LocalEncoding:
         return self._backend.decode_bytes(tokens)
 
 
+def native_recall_text(tokenizer: Any, text: str, limit: int) -> str | None:
+    if isinstance(tokenizer, _LocalEncoding) and hasattr(tokenizer._backend, "bound_recall"):
+        return tokenizer._backend.bound_recall(text, limit)
+    return None
+
+
 def ordinary_length(tokenizer: Any, text: str) -> int:
     if isinstance(tokenizer, _LocalEncoding):
         return tokenizer.count_ordinary(text)
     return len(tokenizer.encode_ordinary(text))
+
+
+def native_text() -> Any:
+    """Optional extension shared by local text, catalog and provider processing."""
+    from importlib import import_module
+
+    try:
+        native = import_module("eva_text_rs")
+    except ModuleNotFoundError as error:
+        if error.name != "eva_text_rs":
+            raise
+        return None
+    if native.INTERFACE_VERSION != 1:
+        raise RuntimeError("unsupported local tokenizer interface")
+    return native
 
 
 def from_verified_bytes(data: bytes, *, name: str) -> Any:
@@ -127,16 +148,8 @@ def from_verified_bytes(data: bytes, *, name: str) -> Any:
         pattern, special = CL100K_PATTERN, CL100K_SPECIAL
     else:
         raise ValueError("unsupported local tokenizer")
-    from importlib import import_module
-
-    try:
-        native = import_module("eva_text_rs")
-    except ModuleNotFoundError as exc:
-        if exc.name != "eva_text_rs":
-            raise
-    else:
-        if native.INTERFACE_VERSION != 1:
-            raise RuntimeError("unsupported local tokenizer interface")
+    native = native_text()
+    if native is not None:
         count = 199998 if name == "o200k_base" else 100256
         return _LocalEncoding(native.Vocabulary(data, count, pattern), name, pattern, special)
 

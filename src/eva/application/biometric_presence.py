@@ -605,11 +605,22 @@ class LocalSpeakerBiometrics:
                 allowed[str(m["member_id"])] = m
         return allowed
 
+    def _snapshot_unlocked(self) -> bytes:
+        if not self.state_file.is_file():
+            return b""
+        try:
+            return self.state_file.read_bytes()
+        except OSError:
+            return b""
+
     def _read_unlocked(self) -> dict[str, Any]:
         if not self.state_file.is_file():
             return {"contract": "EvaLocalVoiceprints/v1", "profiles": {}}
+        return self._decode_snapshot()
+
+    def _decode_snapshot(self, data: bytes | None = None) -> dict[str, Any]:
         try:
-            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+            raw = json.loads(self.state_file.read_text(encoding="utf-8") if data is None else data.decode("utf-8"))
             if isinstance(raw, dict) and raw.get("contract") == "EvaLocalVoiceprints/v1":
                 return raw
         except Exception:
@@ -804,8 +815,14 @@ class LocalSpeakerBiometrics:
         allowed = self._active_household_map(ts)
         if not self.state_file.is_file():
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
+        from eva.operations.native_rust_bridge import native_speaker_spaces
+
         with self._locked():
-            spaces = _enrolled_household_spaces(self._read_unlocked(), allowed)
+            snapshot = self._snapshot_unlocked()
+        spaces = native_speaker_spaces(snapshot, tuple(allowed))
+        if spaces is None:
+            spaces = _enrolled_household_spaces(self._decode_snapshot(snapshot), allowed)
+        del snapshot
         if not spaces:
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
 
@@ -909,6 +926,24 @@ class LocalSpeakerBiometrics:
         vec = _normalize_vector(embedding, dim)
         return self._match_vector(vec, space=space, now=ts)
 
+    @staticmethod
+    def _native_result(hit: tuple[int, float, float], active: tuple[str, ...],
+                       allowed: dict[str, dict[str, Any]], space: str) -> dict[str, Any]:
+        index, score, gap = hit
+        if index == -4:
+            return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
+        if index in (-3, -2):
+            reason = "ambiguous_household" if index == -3 else "f0_pitch_mismatch"
+            return {"status": "unknown_voice", "reason": reason, "evidence_kind": VOICE_EVIDENCE_KIND}
+        minimum = 0.82 if space == "dsp64" else 0.56
+        if not 0 <= index < len(active) or not minimum <= score <= 1 or not 0.085 <= gap <= 2:
+            return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
+        mid = active[index]
+        return {"status": "household_voice_candidate", "member_id": mid,
+                "display_name": str(allowed[mid]["display_name"]), "space": space,
+                "similarity_ppm": round(score * 1_000_000), "margin_ppm": round(gap * 1_000_000),
+                "evidence_kind": VOICE_EVIDENCE_KIND}
+
     def _match_vector(
         self,
         vec: tuple[float, ...],
@@ -924,8 +959,20 @@ class LocalSpeakerBiometrics:
         allowed = self._active_household_map(now)
         if not self.state_file.is_file():
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
-        with self._locked():
-            state = self._read_unlocked()
+        if space == "dsp64":
+            with self._locked():
+                state = self._read_unlocked()
+        else:
+            from eva.operations.native_rust_bridge import native_neural_speaker
+
+            with self._locked():
+                snapshot = self._snapshot_unlocked()
+            active = tuple(allowed)
+            hit = native_neural_speaker(snapshot, active, space, vec, observed_f0_hz, require_f0, dsp_vector)
+            if hit is not None:
+                return self._native_result(hit, active, allowed, space)
+            state = self._decode_snapshot(snapshot)
+            del snapshot
         profiles = state.get("profiles") or {}
         eligible_entries: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
         for mid, entry in profiles.items():
@@ -945,20 +992,7 @@ class LocalSpeakerBiometrics:
             refs = _dsp_references(eligible_entries)
             hit = live_speaker_score(vec, observed_f0_hz, refs, live_pcm)
             if hit is not None:
-                index, score, gap = hit
-                if index == -3:
-                    return {"status": "unknown_voice", "reason": "ambiguous_household",
-                            "evidence_kind": VOICE_EVIDENCE_KIND}
-                if index == -2:
-                    return {"status": "unknown_voice", "reason": "f0_pitch_mismatch",
-                            "evidence_kind": VOICE_EVIDENCE_KIND}
-                if not 0 <= index < configured_count or not 0.82 <= score <= 1 or gap < 0.085:
-                    return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
-                mid = eligible_entries[index][0]
-                return {"status": "household_voice_candidate", "member_id": mid,
-                        "display_name": str(allowed[mid]["display_name"]), "space": space,
-                        "similarity_ppm": round(score * 1_000_000), "margin_ppm": round(gap * 1_000_000),
-                        "evidence_kind": VOICE_EVIDENCE_KIND}
+                return self._native_result(hit, tuple(row[0] for row in eligible_entries), allowed, space)
 
         scored: list[tuple[float, str, str]] = []
         for mid, entry, sp in eligible_entries:

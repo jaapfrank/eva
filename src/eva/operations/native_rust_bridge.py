@@ -9,6 +9,7 @@ compiled `.dll`).
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 from pathlib import Path
 import threading
@@ -175,6 +176,17 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                     if edges is not None:
                         edges.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
                         edges.restype = ctypes.c_int32
+                    spaces = getattr(lib, "eva_speaker_spaces_v1", None)
+                    neural = getattr(lib, "eva_neural_speaker_v1", None)
+                    snapshot = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
+                    if spaces is not None:
+                        spaces.argtypes = snapshot
+                        spaces.restype = ctypes.c_int32
+                    if neural is not None:
+                        doubles = ctypes.POINTER(ctypes.c_double)
+                        neural.argtypes = [*snapshot, ctypes.c_uint8, doubles, ctypes.c_size_t, ctypes.c_double,
+                                           ctypes.c_uint8, doubles, doubles]
+                        neural.restype = ctypes.c_int32
                     conflict = getattr(lib, "eva_speaker_conflict_v1", None)
                     if conflict is not None:
                         doubles = ctypes.POINTER(ctypes.c_double)
@@ -479,6 +491,40 @@ def native_speaker_edges(pcm: bytes) -> bytes | None:
     if start % 2 or end % 2 or not (0 <= start <= end - 8000 and end <= len(pcm)):
         return None
     return pcm[start:end]
+
+
+_SPEAKER_SPACES = ("dsp64", "ecapa192", "sherpa192", "sherpa256", "sherpa512")
+
+
+def native_speaker_spaces(snapshot: bytes, active: tuple[str, ...]) -> set[str] | None:
+    """Discover relevant models without allocating Python objects for every stored sample."""
+    spaces = getattr(get_native_rust_lib(), "eva_speaker_spaces_v1", None)
+    if spaces is None or len(active) > 64:
+        return None
+    ids = json.dumps(active).encode("ascii")
+    mask = spaces(snapshot, len(snapshot), ids, len(ids))
+    if not 0 <= mask < 1 << len(_SPEAKER_SPACES):
+        return None
+    return {space for i, space in enumerate(_SPEAKER_SPACES) if mask & (1 << i)}
+
+
+def native_neural_speaker(snapshot: bytes, active: tuple[str, ...], space: str, features: Sequence[float],
+                          pitch: float | None, require_pitch: bool,
+                          dsp: Sequence[float] | None) -> tuple[int, float, float] | None:
+    """Return a local active-list index or a rejection code, with no cross-turn state."""
+    compare = getattr(get_native_rust_lib(), "eva_neural_speaker_v1", None)
+    if (compare is None or len(active) > 64 or space not in _SPEAKER_SPACES[1:]
+            or len(features) not in (192, 256, 512) or (dsp is not None and len(dsp) != 64)):
+        return None
+    ids = json.dumps(active).encode("ascii")
+    vec = (ctypes.c_double * len(features))(*features)
+    aux = (ctypes.c_double * 64)(*dsp) if dsp is not None else None
+    out = (ctypes.c_double * 3)()
+    rc = compare(snapshot, len(snapshot), ids, len(ids), _SPEAKER_SPACES.index(space), vec, len(vec),
+                 pitch if pitch is not None and 65 <= pitch <= 380 else 0.0, require_pitch, aux, out)
+    if rc or not -4 <= out[0] < len(active) or not out[0].is_integer():
+        return None
+    return int(out[0]), out[1], out[2]
 
 
 def native_speaker_conflict(features: Sequence[float], pitch: float, references: list[float],
