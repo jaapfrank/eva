@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer
+from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, ordinary_length
 from eva.adapters.model.tool_namespaces import direct_tool_hints, function_defer_loading
 from eva.adapters.model.tool_relevance import compact_catalog, preference_for_turn
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
@@ -1893,8 +1893,8 @@ class PydanticConversationModel:
         body = self._phase_admission_body(prompt=prompt, instructions=instructions,
             tools=tools, prior_actions=prior_actions, completed_action=completed_action)
         tokenizer = _input_tokenizer()
-        space = budget.max_input_tokens - _INPUT_FRAMING_RESERVE_TOKENS - len(
-            tokenizer.encode_ordinary(canonical_json_bytes(body).decode("utf-8")))
+        space = budget.max_input_tokens - _INPUT_FRAMING_RESERVE_TOKENS - ordinary_length(
+            tokenizer, canonical_json_bytes(body).decode("utf-8"))
         restored_groups = []
         for rows in candidates:
             pairs = []
@@ -1904,7 +1904,7 @@ class PydanticConversationModel:
                      "arguments": canonical_json_bytes(self._receipt_arguments(receipt, ancestor=True)).decode("utf-8")},
                     {"type": "function_call_output", "call_id": receipt.call.call_id,
                      "output": canonical_json_bytes(self._receipt_presentation(receipt, ancestor=True)).decode("utf-8")}])
-            cost = len(tokenizer.encode_ordinary(canonical_json_bytes(pairs).decode("utf-8")))
+            cost = ordinary_length(tokenizer, canonical_json_bytes(pairs).decode("utf-8"))
             if cost <= space:
                 restored_groups.append({r.call.call_id for r in rows})
                 space -= cost
@@ -3957,9 +3957,7 @@ class PydanticConversationModel:
             # treating each UTF-8 byte as a token. Include the entire deferred
             # catalog conservatively; never drop receipts to make it fit.
             local_input_token_estimate = (
-                len(_input_tokenizer().encode_ordinary(
-                    canonical_json_bytes(body).decode("utf-8")
-                ))
+                ordinary_length(_input_tokenizer(), canonical_json_bytes(body).decode("utf-8"))
                 + _INPUT_FRAMING_RESERVE_TOKENS
             )
         except (TypeError, ValueError) as error:

@@ -27,8 +27,32 @@ import wave
 
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 from eva.data_paths import runtime_data_dir
+from eva.operations import native_rust_bridge
 
 SHERPA_ALLOWED_DIMS: frozenset[int] = frozenset({192, 256, 512})
+
+
+def _sherpa_input(pcm: bytes, *, detector: bool, margin: int = 0) -> ctypes.Array[ctypes.c_float] | None:
+    """Feed Sherpa directly from a bounded float32 buffer, even for the padded VAD retry."""
+    native = native_rust_bridge.native_sherpa_input(pcm, detector=detector, margin=margin)
+    if native is not None:
+        return native if len(native) else None
+    if detector:
+        pcm = normalize_pcm16_loudness(pcm, target_rms=4800.0, max_gain=5.0)
+    samples = array("h", pcm)
+    if array("h", [1]).tobytes() != b"\x01\x00":
+        samples.byteswap()
+    peak = max(abs(min(samples)), abs(max(samples))) if samples else 0
+    if peak < 320:
+        return None
+    out = (ctypes.c_float * (len(samples) + margin * 2))()
+    if detector:
+        out[margin:margin + len(samples)] = [s / 32768.0 for s in samples]
+    else:
+        gain = min(5.0, 20000.0 / float(peak)) if peak < 16000 else 1.0
+        scale = gain / 32768.0
+        out[:] = [max(-1.0, min(1.0, float(s) * scale)) for s in samples]
+    return out
 
 
 class _SherpaSpeakerExtractorConfig(ctypes.Structure):
@@ -203,19 +227,11 @@ class SherpaSileroVadGate:
         n_bytes = min(320_000, len(pcm_bytes) - (len(pcm_bytes) % 2))
         if sample_rate != 16000 or n_bytes < 6400 or self._vad is None or self._api is None:
             return b""
-        norm_bytes = normalize_pcm16_loudness(pcm_bytes[:n_bytes], target_rms=4800.0, max_gain=5.0)
-        samples_i16 = array("h")
-        samples_i16.frombytes(norm_bytes[:n_bytes])
-        if array("h", [1]).tobytes() != b"\x01\x00":
-            samples_i16.byteswap()
-        peak = max(abs(min(samples_i16)), abs(max(samples_i16))) if samples_i16 else 0
-        if peak < 320:
+        f_buf = _sherpa_input(pcm_bytes[:n_bytes], detector=True, margin=margin)
+        if f_buf is None:
             return b""
-        original = len(samples_i16)
-        n_samples = original + margin * 2
-        FloatBuf = ctypes.c_float * n_samples
-        f_buf = FloatBuf()
-        f_buf[margin:margin + original] = [s / 32768.0 for s in samples_i16]
+        original = n_bytes // 2
+        n_samples = len(f_buf)
         elem_size = ctypes.sizeof(ctypes.c_float)
 
         spans: list[tuple[int, int]] = []
@@ -342,19 +358,10 @@ class SherpaSpeakerExtractor:
         n_bytes = len(pcm_bytes) - (len(pcm_bytes) % 2)
         if n_bytes < 6400 or self._extractor is None or self._api is None:
             return None
-        samples_i16 = array("h")
-        samples_i16.frombytes(pcm_bytes[:n_bytes])
-        if sys_is_big_endian := (array("h", [1]).tobytes() != b"\x01\x00"):
-            _ = sys_is_big_endian
-            samples_i16.byteswap()
-        peak = max(abs(min(samples_i16)), abs(max(samples_i16))) if samples_i16 else 0
-        if peak < 320:
+        f_buf = _sherpa_input(pcm_bytes[:n_bytes], detector=False)
+        if f_buf is None:
             return None
-        gain = min(5.0, 20000.0 / float(peak)) if peak < 16000 else 1.0
-        scale = gain / 32768.0
-        n_samples = len(samples_i16)
-        FloatBuf = ctypes.c_float * n_samples
-        f_buf = FloatBuf(*(max(-1.0, min(1.0, float(s) * scale)) for s in samples_i16))
+        n_samples = len(f_buf)
 
         with self._lock:
             api = self._api
@@ -495,6 +502,9 @@ def _trim_speaker_edges(speech: bytes, sample_rate: int) -> bytes:
     minimum = sample_rate // 4 * 2  # 250 ms of original PCM16
     if sample_rate != 16000 or len(speech) <= minimum or len(speech) % 2:
         return speech
+    native = native_rust_bridge.native_speaker_edges(speech)
+    if native is not None:
+        return native
     samples = array("h", speech)
     if array("h", [1]).tobytes() != b"\x01\x00":
         samples.byteswap()
@@ -553,6 +563,11 @@ def normalize_pcm16_loudness(
     n_bytes = len(pcm_bytes) - (len(pcm_bytes) % 2)
     if n_bytes < 64:
         return pcm_bytes
+    native = native_rust_bridge.native_speech_level(
+        pcm_bytes[:n_bytes], target_rms, max_gain, min_gain, peak_ceiling
+    )
+    if native is not None:
+        return native
     samples = array("h")
     samples.frombytes(pcm_bytes[:n_bytes])
     if array("h", [1]).tobytes() != b"\x01\x00":
