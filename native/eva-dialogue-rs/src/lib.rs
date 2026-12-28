@@ -7,6 +7,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 
 type Obj<'py> = Bound<'py, PyAny>;
 mod actions;
+mod action_jobs;
 mod appliance;
 mod artifact_pages;
 mod authority;

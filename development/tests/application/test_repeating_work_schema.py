@@ -287,7 +287,7 @@ def test_rejected_website_does_not_suggest_credentials_in_another_tool(bound):
     "Wijzig het veld Projectnaam op de website in Zomertuin en sla op.",
 ])
 def test_private_login_surfaces_the_schedule_alongside_other_tools(text):
-    from eva.adapters.model.tool_relevance import direct_candidates
+    from eva.adapters.model.tool_namespaces import direct_candidates
 
     tools = actions.PostgresDelegatedWorkActions.conversation_tools(include_digital=True)
     descriptors = {tool.name: tool for tool in tools}
@@ -436,7 +436,7 @@ WITHDRAW = ConversationActionCall("id", REVOKE, {"website_url": SITE})
 
 @pytest.mark.parametrize(("channel", "status"), [("dashboard:demo", "revoked"), ("telegram:123", "not_granted")])
 def test_owner_can_revoke_directly_from_private_tools(bound, monkeypatch, channel, status):
-    from eva.adapters.model.tool_relevance import direct_candidates
+    from eva.adapters.model.tool_namespaces import direct_candidates
     from eva.adapters.postgres import scheduled_website
     from eva.adapters.postgres.conversation_actions import PostgresConversationActions
     from eva.adapters.postgres.scoped_delegated_work_actions import ScopedDelegatedWorkActions

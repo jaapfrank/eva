@@ -170,9 +170,10 @@ def test_no_fallback_on_internal_import_error(monkeypatch):
     def broken(name):
         raise ModuleNotFoundError(name="broken_dependency")
 
-    monkeypatch.setattr(dialogue_runtime, "import_module", broken)
+    from eva.application import task_runtime
+    monkeypatch.setattr(task_runtime, "import_module", broken)
     with pytest.raises(ModuleNotFoundError):
-        dialogue_runtime._load()
+        task_runtime.engine.__wrapped__()
 
 
 @pytest.fixture(params=["household", "telegram_group"])

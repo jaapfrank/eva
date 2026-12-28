@@ -41,6 +41,7 @@ sys.path.insert(0, sys.argv[1])
 import eva_text_rs as pcm
 assert Path(pcm.__file__).samefile(Path(sys.argv[1]) / "eva_text_rs.so")
 assert pcm.SPEECH_PCM_VERSION == 1 and pcm.pcm_peak(bytes([0,128])) == 32768
+assert all(callable(getattr(pcm, name)) for name in ("clean_text_for_tts", "PcmPacketizer", "DisplaySpeechWindow"))
 ' "$tmp"
   mv -T "$tmp/eva_text_rs.so" "$target/eva_text_rs.so"
   exit 0

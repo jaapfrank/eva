@@ -7,7 +7,7 @@ import pytest
 
 from eva.adapters.model.openai_codex_provider import _codex_compatible_request
 from eva.adapters.model.pydantic_conversation import PydanticConversationModel
-from eva.adapters.model.tool_namespaces import function_defer_loading
+from eva.adapters.model.tool_namespaces import presentation_rules
 from eva.application.conversation import (
     ConversationActionCall, ConversationActionReceipt, ConversationToolDescriptor,
 )
@@ -66,7 +66,7 @@ def phase(tmp_path, monkeypatch, text, *, completed=None, prior=(), expected=Non
     assert capture_record.offered_tool_names == selected
     assert tuple(t["name"] for t in tools if t["type"] == "function") == selected
     assert REVOKED.name not in repr(tools) and REVOKED.name not in (capture_record.instructions or "")
-    assert function_defer_loading(METER.name)
+    assert METER.name not in presentation_rules()[1]
     if expected:
         assert result.action_call is not None and result.action_call.name == expected
         direct, = [t for t in tools if t.get("name") == expected]
@@ -170,7 +170,7 @@ def test_revoked_tool_does_not_return_via_verified_prior_receipt(tmp_path, monke
     ("Tot hoe laat moet ik morgen werken?", set()),
 ))
 def test_offered_gateway_uses_same_documented_purposes_as_search(text, expected):
-    from eva.adapters.model.tool_relevance import direct_candidates
+    from eva.adapters.model.tool_namespaces import direct_candidates
     from eva.operations.mcp_plugins.catalog import BUILTIN_TOOL_DEFINITIONS
 
     descriptors = {row["name"]: descriptor(row["name"], row["description"]) for row in BUILTIN_TOOL_DEFINITIONS}
@@ -178,3 +178,22 @@ def test_offered_gateway_uses_same_documented_purposes_as_search(text, expected)
     assert not direct_candidates(text, descriptors, (), None)
     without_source = tuple(n for n in descriptors if n != "read_personal_source")
     assert "read_personal_source" not in direct_candidates(text, descriptors, without_source, None)
+
+
+def test_admission_resolves_optional_providers_once_per_envelope(monkeypatch):
+    from eva.adapters.model import tool_namespaces
+    calls = []
+    original = tool_namespaces._presentation
+    def counted():
+        calls.append(1)
+        return original()
+
+    monkeypatch.setattr(tool_namespaces, "_presentation", counted)
+    tools = tuple({"name": f"tool_{i}"} for i in range(120))
+    body = PydanticConversationModel._phase_admission_body(prompt="ok", instructions="", tools=tools)
+    assert len(calls) == 1
+    assert body["tools"][0] == {"execution": "server", "type": "tool_search"}
+    assert all(t["defer_loading"] for t in body["tools"][1:])
+    with tool_namespaces.direct_tool_hints(frozenset({"tool_0"})):
+        second = PydanticConversationModel._phase_admission_body(prompt="ok", instructions="", tools=tools)
+    assert len(calls) == 2 and second["tools"][1]["defer_loading"] is False

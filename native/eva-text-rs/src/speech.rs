@@ -1,7 +1,7 @@
 //! Streaming speech segmentation shared by wall, vision and appliance turns.
 //! All length limits refer to Unicode scalar values, never UTF-8 bytes.
-use fancy_regex::Regex;
 use pyo3::prelude::*;
+use regex::Regex;
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
@@ -11,55 +11,78 @@ fn space(ch: char) -> bool {
 
 #[pyfunction]
 pub(super) fn spoken_text(text: &str) -> String {
-    clean_markup(text, false)
+    clean_markup(text, Markup::Caption)
 }
 
-fn clean_markup(text: &str, neural: bool) -> String {
-    static RULES: LazyLock<[(Regex, &str); 6]> = LazyLock::new(|| {
-        [
-            (r"(?s)\x60\x60\x60.*?\x60\x60\x60", " "),
-            (r"\x60([^\x60]+)\x60", "$1"),
-            (r"\*\*([^*]+)\*\*", "$1"),
-            (r"\*([^*]+)\*", "$1"),
-            (r"(?m)^#+[\s\x1c-\x1f]*", ""),
-            (r"\[([^\]]+)\]\([^)]+\)", "$1"),
-        ]
-        .map(|(pattern, replacement)| (Regex::new(pattern).unwrap(), replacement))
-    });
-    static NEURAL: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
-        [
-            (r"\[([^\]]+)\]\(https?://[^)]+\)", "$1"),
-            (r"https?://[^\s\x1c-\x1f]+", ""),
-            (
-                r"[\u{1F1E6}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]+",
-                " ",
-            ),
-        ]
-        .map(|(pattern, replacement)| (Regex::new(pattern).unwrap(), replacement))
-    });
+#[pyfunction]
+pub(super) fn clean_text_for_tts(text: &str) -> String {
+    let cleaned = clean_markup(text, Markup::Service);
+    if cleaned.is_empty() {
+        text.to_owned()
+    } else {
+        cleaned
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Markup {
+    Caption,
+    Neural,
+    Service,
+}
+
+fn clean_markup(text: &str, profile: Markup) -> String {
     let mut cleaned = Cow::Borrowed(text);
-    if neural || text.contains(['\x60', '*', '#', '[']) {
-        let mut apply = |rules: &[(Regex, &str)]| {
-            for (regex, replacement) in rules {
-                if let Cow::Owned(next) = regex.replace_all(&cleaned, *replacement) {
-                    cleaned = Cow::Owned(next);
-                }
+    // Compile each rule once, only when its output profile needs it. On a
+    // non-match, keep borrowing the previous buffer without another copy.
+    macro_rules! apply {
+        ($pattern:literal, $replacement:literal) => {{
+            static RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new($pattern).unwrap());
+            if let Cow::Owned(next) = RULE.replace_all(&cleaned, $replacement) {
+                cleaned = Cow::Owned(next);
             }
-        };
-        if neural {
-            // Neural TTS removes URLs before emphasis, then strips pictographs.
-            // Live captions retain bare URLs and accept relative Markdown links.
-            apply(&RULES[..2]);
-            apply(&NEURAL[..2]);
-            apply(&RULES[2..5]);
-            apply(&NEURAL[2..]);
+        }};
+    }
+    if profile != Markup::Caption || text.contains(['\x60', '*', '#', '[']) {
+        apply!(r"(?s)\x60\x60\x60.*?\x60\x60\x60", " ");
+        if profile == Markup::Service {
+            apply!(
+                r"(?is)[\s\x1c-\x1f]*#+[\s\x1c-\x1f]*(?:Bronnen|Sources)(?:[^\p{L}\p{N}_].*)?$",
+                ""
+            );
+        }
+        apply!(r"\x60([^\x60]+)\x60", "$1");
+        if profile != Markup::Caption {
+            apply!(r"\[([^\]]+)\]\(https?://[^)]+\)", "$1");
+            if profile == Markup::Service {
+                apply!(
+                    r"\([\s\x1c-\x1f]*https?://[^\s\x1c-\x1f)]+[\s\x1c-\x1f]*\)",
+                    ""
+                );
+            }
+            apply!(r"https?://[^\s\x1c-\x1f]+", "");
+        }
+        apply!(r"\*\*([^*]+)\*\*", "$1");
+        if profile == Markup::Service {
+            apply!(r"\*([^\s\x1c-\x1f](?:[^*]*?[^\s\x1c-\x1f])?)\*", "$1");
         } else {
-            apply(&RULES[..]);
+            apply!(r"\*([^*]+)\*", "$1");
+        }
+        apply!(r"(?m)^#+[\s\x1c-\x1f]*", "");
+        match profile {
+            Markup::Caption => apply!(r"\[([^\]]+)\]\([^)]+\)", "$1"),
+            Markup::Neural => apply!(
+                r"[\u{1F1E6}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]+",
+                " "
+            ),
+            Markup::Service => (),
         }
     }
     let mut out = String::with_capacity(cleaned.len());
     for word in cleaned.split(space).filter(|s| !s.is_empty()) {
-        if !out.is_empty() {
+        if !out.is_empty()
+            && !(profile == Markup::Service && word.starts_with(['.', ',', '!', '?', ';', ':']))
+        {
             out.push(' ');
         }
         out.push_str(word);
@@ -280,7 +303,7 @@ fn sentence_spaces(text: &str) -> impl DoubleEndedIterator<Item = usize> + '_ {
 
 #[pyfunction]
 pub(super) fn clean_spoken_dutch(text: &str, max_chars: isize) -> String {
-    let mut clean = clean_markup(text, true);
+    let mut clean = clean_markup(text, Markup::Neural);
     if !clean
         .chars()
         .any(|c| c.is_ascii_alphanumeric() || ('À'..='ÿ').contains(&c))

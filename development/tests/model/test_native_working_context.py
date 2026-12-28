@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from eva.adapters.model import receipt_context as context
+from eva.application import task_runtime
 from eva.adapters.model.contracts import ConversationModelError, ConversationModelInputBudgetExceeded
 from eva.adapters.model.pydantic_conversation import PydanticConversationModel as Model
 from tests.model.test_authored_artifact_context import _latest, _raw, _version, _working_note
@@ -12,7 +12,7 @@ from tests.model.test_authored_artifact_context import _latest, _raw, _version, 
 
 @pytest.fixture
 def engine():
-    return context.working_engine()
+    return task_runtime.engine()
 
 
 @pytest.fixture

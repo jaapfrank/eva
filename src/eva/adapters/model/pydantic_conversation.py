@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, ordinary_length
-from eva.adapters.model.tool_namespaces import direct_tool_hints, function_defer_loading
-from eva.adapters.model.tool_relevance import compact_catalog, preference_for_turn
+from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, ordinary_length, native_text
+from eva.adapters.model.tool_namespaces import direct_tool_hints, preference_for_turn, presentation_rules
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
 from eva.application.character_style import PRIVATE_FILE, dialogue_direction, has_selected_style, personal_style, resolve_character
 from eva.adapters.model.private_contact import conversation_prompt, spoken_message, DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
@@ -19,7 +18,7 @@ import base64
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 import hashlib
-from eva.adapters.model import receipt_context
+from eva.application.task_runtime import engine
 import json
 import logging
 import os
@@ -787,7 +786,7 @@ class PydanticConversationModel:
     @staticmethod
     def _receipt_model_view(output: dict[str, Any]) -> dict[str, Any]:
         """Losslessly reference duplicates in model input; keep durable receipts intact."""
-        return receipt_context.renderer().receipt_projection(output, canonical_json_bytes, hashlib.sha256)
+        return engine().receipt_projection(output, canonical_json_bytes, hashlib.sha256)
 
     @staticmethod
     def _receipt_presentation(receipt: ConversationActionReceipt, *, ancestor: bool = False) -> dict[str, Any]:
@@ -835,8 +834,6 @@ class PydanticConversationModel:
             return PydanticConversationModel._ancestor_pair(receipt, receipt.model_output["ancestor_model_projection"])[0]
         return receipt.call.arguments
 
-    _referenced_calls = staticmethod(receipt_context.referenced_calls)
-
     @staticmethod
     def _receipt_model_views(
         receipts: tuple[ConversationActionReceipt, ...], *, _literal_slices: bool = True,
@@ -850,16 +847,13 @@ class PydanticConversationModel:
         )
         if len(set(call_ids)) != len(call_ids):
             return local_views
-        return receipt_context.renderer().render_receipts(
+        return engine().render_receipts(
             receipts, local_views, _literal_slices, canonical_json_bytes, hashlib.sha256)
 
     @staticmethod
     def _deferred_read_index(sources: list[dict[str, Any]], reads: list[dict[str, Any]]) -> dict[str, Any]:
         """Share field names and pointers, preserving every authorized read value."""
-        return receipt_context.planner().deferred_read_index(sources, reads, canonical_json_bytes)
-
-    _research_checkpoint_due = staticmethod(receipt_context.research_checkpoint_due)
-    _saved_work_progress = staticmethod(receipt_context.saved_work_progress)
+        return engine().deferred_read_index(sources, reads, canonical_json_bytes)
 
     @staticmethod
     def _checkpoint_source_read(receipt: ConversationActionReceipt) -> dict[str, Any] | None:
@@ -949,22 +943,6 @@ class PydanticConversationModel:
                 "source_receipt_sha256": hashlib.sha256(canonical_json_bytes(output)).hexdigest()}
 
     @staticmethod
-    def _working_artifact_page_calls(
-        receipts: tuple[ConversationActionReceipt, ...],
-    ) -> set[str]:
-        """Keep observed pages of Eva's active authored artifact across checkpoints.
-
-        This retains existing receipt bytes, not a new observation or permission.
-        Ordinary research pages continue to use their authorized source archive.
-        """
-        return receipt_context.planner().working_artifact_page_calls(receipts)
-
-    @staticmethod
-    def _context_selection_rows(receipts, protected, defer_local_reads, archive_discovery_reads):
-        return receipt_context.planner().context_selection_rows(
-            PydanticConversationModel, receipts, protected, defer_local_reads, archive_discovery_reads)
-
-    @staticmethod
     def _receipt_context_selection(
         receipts: tuple[ConversationActionReceipt, ...], *, defer_local_reads: bool = False,
         archive_discovery_reads: bool = False,
@@ -976,16 +954,16 @@ class PydanticConversationModel:
             return receipts, ""
         baseline_latest = PydanticConversationModel._receipt_model_views(
             receipts, _literal_slices=False)[-1]
-        protected = PydanticConversationModel._referenced_calls(baseline_latest)
+        protected = engine().referenced_calls(baseline_latest)
         # During input pressure, earlier local document pages use the same
         # exact scoped archive as other local reads. The write receipts and
         # latest result stay selected; restoring any pages still uses the full
         # input gate. Archiving a read does not undo it or certify completion.
         if not defer_local_reads:
-            protected.update(PydanticConversationModel._working_artifact_page_calls(receipts))
+            protected.update(engine().working_artifact_page_calls(receipts))
         (selected, overviews, deferred_reads, superseded_progress, checkpoint_sources,
-         discovery_reads, deferred_sources, checkpoint) = PydanticConversationModel._context_selection_rows(
-            receipts, protected, defer_local_reads, archive_discovery_reads)
+         discovery_reads, deferred_sources, checkpoint) = engine().context_selection_rows(
+            PydanticConversationModel, receipts, protected, defer_local_reads, archive_discovery_reads)
         if not overviews and not deferred_reads and not superseded_progress and not checkpoint_sources and not discovery_reads:
             return receipts, ""
         # A directory-only archive must pay for its reader, instructions and page map.
@@ -1083,7 +1061,7 @@ class PydanticConversationModel:
         budget = self._resource_budget
         if budget is None:
             return prior_actions
-        return receipt_context.working_engine().retain_working_reads(
+        return engine().retain_working_reads(
             self, receipts, prior_actions, completed_action, prompt, instructions, tools)
 
     @staticmethod
@@ -1098,15 +1076,16 @@ class PydanticConversationModel:
         """One envelope shared by context selection and final admission."""
 
         receipts = prior_actions + (() if completed_action is None else (completed_action,))
-        admission_input = receipt_context.phase_input(PydanticConversationModel, receipts, prompt)
+        direct = presentation_rules()[1] if tools else ()
+        admission_input = engine().receipt_phase_input(PydanticConversationModel, receipts, prompt, canonical_json_bytes, hashlib.sha256)
         return {
             "input": admission_input,
             "instructions": instructions,
             "store": False,
             "tools": (
                 ([{"execution": "server", "type": "tool_search"}]
-                 if any(function_defer_loading(tool["name"]) for tool in tools) else [])
-                + [{**tool, "defer_loading": function_defer_loading(tool["name"])} for tool in tools]
+                 if any(tool["name"] not in direct for tool in tools) else [])
+                + [{**tool, "defer_loading": tool["name"] not in direct} for tool in tools]
                 if tools
                 else []
             ),
@@ -1204,6 +1183,8 @@ class PydanticConversationModel:
                             )
 
             active_tools = () if force_plain_text else tools
+            defer = injected_backend is not None and getattr(injected_backend, "supports_deferred_loading", True)
+            direct = presentation_rules()[1] if active_tools and defer else ()
             definitions = [
                 ToolDefinition(
                     name=tool["name"],
@@ -1212,7 +1193,7 @@ class PydanticConversationModel:
                     strict=True,
                     # The owned provider defers full definitions in namespaces.
                     # Injected backends retain their framework-native discovery.
-                    defer_loading=injected_backend is not None and getattr(injected_backend, "supports_deferred_loading", True) and function_defer_loading(tool["name"]),
+                    defer_loading=defer and tool["name"] not in direct,
                 )
                 for tool in active_tools
             ]
@@ -1228,7 +1209,8 @@ class PydanticConversationModel:
             if completed_action is not None:
                 call = completed_action.call
                 message_history = [ModelRequest(parts=[UserPromptPart(prompt)])]
-                history_arguments, receipt_views = receipt_context.input_pairs(self, prior_actions + (completed_action,))
+                history_arguments, receipt_views = engine().receipt_pairs(
+                    self, prior_actions + (completed_action,), canonical_json_bytes, hashlib.sha256)
                 for receipt, args, viewed in zip(prior_actions, history_arguments[:-1], receipt_views[:-1], strict=True):
                     previous = receipt.call
                     message_history.extend([
@@ -1761,8 +1743,8 @@ class PydanticConversationModel:
             read_overview = self._archive_read_overview(turn, read_overview, archive)
             prior_actions = selected_receipts[:-1]
             self_context = (*self_context, read_overview)
-        checkpoint_due = self._research_checkpoint_due(receipts, available_actions)
-        available_actions, discovery_guidance = compact_catalog(
+        checkpoint_due = engine().research_checkpoint_due(receipts, available_actions)
+        available_actions, discovery_guidance = native_text().compact_catalog(
             available_actions, self._discoverable_action_names, receipts, preferred)
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
         offer_memory = not guest and not social and (not receipts or all(
@@ -3070,9 +3052,10 @@ class PydanticConversationModel:
                 # byte cap rejected valid owner catalogs as maintained tools grew.
                 # Exact descriptor checks below precede input BPE accounting; neither
                 # caller-supplied tools nor their bytes can enlarge this allowance.
+                direct = presentation_rules()[1]
                 catalog_limit = len(canonical_json_bytes([
                     tool_search,
-                    *[{**tool, "defer_loading": function_defer_loading(tool["name"])} for tool in expected.values()],
+                    *[{**tool, "defer_loading": tool["name"] not in direct} for tool in expected.values()],
                 ]))
                 has_search = tools[:1] == [tool_search]
                 deferred = tools[1:] if has_search else tools
@@ -3085,10 +3068,10 @@ class PydanticConversationModel:
                     or len(set(names)) != len(names)
                     or any(
                         name not in expected
-                        or item != {**expected[name], "defer_loading": function_defer_loading(name)}
+                        or item != {**expected[name], "defer_loading": name not in direct}
                         for name, item in zip(names, deferred, strict=True)
                     )
-                    or has_search != any(function_defer_loading(name) for name in names)
+                    or has_search != any(name not in direct for name in names)
                     or len(canonical_json_bytes(tools)) > catalog_limit
                 ):
                     raise ConversationModelError(

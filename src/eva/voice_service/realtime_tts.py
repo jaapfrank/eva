@@ -20,7 +20,7 @@ from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
 
 from eva.voice_service.codex_media import open_webrtc_speech_wire, speech_parts
 from eva.voice_service.codex_session import normalize_realtime_v3_voice
-from eva.voice_service.pcm import peak_s16le
+from eva.voice_service.pcm import peak_s16le, plane_s16le
 from eva.voice_service.media import clean_text_for_tts
 
 _QUIET_SAMPLES_24K = 3360  # 140 ms of quiet 24 kHz mono PCM
@@ -174,7 +174,7 @@ class _RealtimeSpeechEngine:
                     n_samples = pcm_frame.samples
                     if n_samples <= 0:
                         continue
-                    pcm_bytes = bytes(pcm_frame.planes[0])[: n_samples * 2]
+                    pcm_bytes = plane_s16le(pcm_frame)
                     has_signal = peak_s16le(pcm_bytes) > _QUIET_SIGNAL_THRESHOLD
                     q = self._active_pcm_queue
                     if q is not None and not self._post_done_flushed:
@@ -434,5 +434,5 @@ class _RealtimeChunkedStream(tts.ChunkedStream):
                         af.time_base = Fraction(1, frame.sample_rate)
                         af.planes[0].update(bytes(frame.data))
                         for out_f in resampler.resample(af):
-                            output_emitter.push(bytes(out_f.planes[0])[: out_f.samples * 2])
+                            output_emitter.push(plane_s16le(out_f))
         output_emitter.flush()

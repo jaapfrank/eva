@@ -5,7 +5,7 @@ import time
 from weakref import WeakSet
 from av import AudioFrame, AudioResampler
 from livekit import rtc
-from eva.voice_service.pcm import peak_s16le
+from eva.voice_service.pcm import peak_s16le, plane_s16le
 
 class SpeakerSource:
     def __init__(self,sink,diagnostic=None):
@@ -122,7 +122,7 @@ class SpeakerSource:
         value=AudioFrame(format='s16',layout='mono',samples=frame.samples_per_channel)
         value.sample_rate=48000;value.planes[0].update(bytes(frame.data))
         for pcm in self.resampler.resample(value):
-            raw=bytes(pcm.planes[0])[:pcm.samples*2]
+            raw=plane_s16le(pcm)
             output=rtc.AudioFrame(raw,24000,1,pcm.samples)
             audible=peak_s16le(raw)>80
             if audible:

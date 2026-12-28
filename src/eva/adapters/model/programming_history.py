@@ -18,10 +18,10 @@ _PROGRAMMING = frozenset({"list_programming_tools", "use_programming_tool",
 def archive_recovered_programming(turn, prior_actions, completed_action, *, recovered_call_ids, archive):
     if archive is None or completed_action is None or not recovered_call_ids:
         return prior_actions, ()
-    from eva.adapters.model.pydantic_conversation import PydanticConversationModel
+    from eva.application.task_runtime import engine
     receipts = (*prior_actions, completed_action)
     checkpoints = [(receipt, saved) for receipt in receipts
-                   if (saved := PydanticConversationModel._saved_work_progress(receipt)) is not None]
+                   if (saved := engine().saved_work_progress(receipt)) is not None]
     if not checkpoints:
         return prior_actions, ()
     checkpoint, (revision, step_ids) = checkpoints[-1]

@@ -3,7 +3,7 @@ from uuid import uuid4
 from livekit import rtc
 from livekit.agents import stt, tts, tokenize
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
-from eva.voice_service.pcm import native_cadence
+from eva.voice_service.pcm import native_cadence, plane_s16le
 from eva.adapters.connectors.home_assistant_voice import NoSpeechRecognized
 
 class InternalDigitalSilence:
@@ -79,19 +79,9 @@ class HomeAssistantSTT(stt.STT):
 
 def clean_text_for_tts(text: str) -> str:
     """Strip markdown syntax and raw URLs before neural synthesis while keeping plain words."""
-    import re
-    cleaned = re.sub(r"```[\s\S]*?```", " ", text)
-    cleaned = re.sub(r"\s*#+\s*(?:Bronnen|Sources)\b[\s\S]*$", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
-    cleaned = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", cleaned)
-    cleaned = re.sub(r"\(\s*https?://[^\s)]+\s*\)", "", cleaned)
-    cleaned = re.sub(r"https?://\S+", "", cleaned)
-    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
-    cleaned = re.sub(r"\*(\S(?:[^*]*?\S)?)\*", r"\1", cleaned)
-    cleaned = re.sub(r"^#+\s*", "", cleaned, flags=re.MULTILINE)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
-    return cleaned or text
+    from importlib import import_module
+
+    return import_module("eva_text_rs").clean_text_for_tts(text)
 
 
 class HomeAssistantTTS(tts.TTS):
@@ -158,7 +148,7 @@ class TempoChunkedStream(tts.ChunkedStream):
                 except (av.error.BlockingIOError, av.error.EOFError):
                     return
                 # Filter planes can include aligned padding beyond actual PCM.
-                output_emitter.push(bytes(frame.planes[0])[:frame.samples * 2])
+                output_emitter.push(plane_s16le(frame))
 
         position = 0
         def push_pcm(pcm_bytes: bytes):

@@ -12,7 +12,7 @@ from tests.postgres.test_scheduled_failure_return import database as database  #
 from tests.postgres.test_scheduled_tool_nullability import configured, strict_arguments
 from tests.postgres.test_scheduled_work_watch import NEW, case
 
-from eva.adapters.postgres import scheduled_catchup as catchup
+from eva.application.task_runtime import engine
 from eva.adapters.postgres import scheduled_work
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.adapters.postgres.delegated_work_actions import PostgresDelegatedWorkActions
@@ -41,13 +41,13 @@ def _schedule(service, turn, due, interval=INTERVAL):
 ])
 def test_interval_is_strict(value):
     with pytest.raises(ValueError):
-        catchup.normalize({"repeat_minutes": value})
+        engine().schedule_normalize({"repeat_minutes": value})
 
 
 @pytest.mark.parametrize("extra", [{"grace_minutes": 1}, {"after_login": "source"}, {"website_url": "site"}])
 def test_private_grace_does_not_change_sign_in_or_accept_a_second_limit(extra):
     with pytest.raises(ValueError):
-        catchup.normalize({"repeat_minutes": INTERVAL, **extra})
+        engine().schedule_normalize({"repeat_minutes": INTERVAL, **extra})
 
 
 def test_repeated_local_hour_is_two_real_utc_slots():
@@ -56,7 +56,7 @@ def test_repeated_local_hour_is_two_real_utc_slots():
     zone = ZoneInfo("Europe/Amsterdam")
     assert due.astimezone(zone).hour == now.astimezone(zone).hour == 2
     assert due.astimezone(zone).fold == 0 and now.astimezone(zone).fold == 1
-    window = catchup._window(due, {"repeat_minutes": 60, "grace_minutes": 5}, now)
+    window = engine().schedule_window(due, {"repeat_minutes": 60, "grace_minutes": 5}, now)
     assert window == {
         "from_utc": utc(due), "latest_utc": utc(now), "due_count": 2, "expired_count": 1, "decision": "catch_up",
     }
@@ -236,9 +236,24 @@ def test_skip_retains_the_previous_job_for_the_next_valid_round(database):
     assert "Processed item 49" in fresh.spec.task and len(_runs(service)) == 2
 
 
-def test_native_window_keeps_microsecond_grace_and_original_reservation():
-    from eva.application.task_runtime import engine
+def test_receipt_requires_a_full_missed_minute_and_annotation_respects_bytes_and_marker():
+    native = engine()
+    due = parse_utc_timestamp("2026-03-28T07:00:00Z")
+    rule = {"repeat_minutes": 10}
+    assert native.schedule_receipt(due, {}, due + MINUTE) == {}
+    assert native.schedule_receipt(due, rule, due + MINUTE - timedelta(microseconds=1)) == {}
+    saved = native.schedule_receipt(due, rule, due + MINUTE)
+    assert saved == {"catch_up": native.schedule_window(due, rule, due + MINUTE)}
+    marker = "[private]"
+    assert native.schedule_annotate(marker, saved, marker) == marker
+    suffix = native.schedule_annotate("", saved, marker)
+    assert "het moment van " + utc(due) in suffix
+    task = "é" + "x" * (16_382 - len(suffix.encode()))
+    assert native.schedule_annotate(task, saved, marker) == task + suffix
+    assert native.schedule_annotate(task + "x", saved, marker) == task + "x"
 
+
+def test_native_window_keeps_microsecond_grace_and_original_reservation():
     due = parse_utc_timestamp("2026-03-28T07:00:00Z")
     next_day = parse_utc_timestamp("2026-03-29T06:00:00Z")
     calendar = {"repeat_minutes": {"daily_at": "08:00", "timezone": "Europe/Amsterdam", "grace_minutes": 5}}
@@ -246,12 +261,12 @@ def test_native_window_keeps_microsecond_grace_and_original_reservation():
     assert engine().SCHEDULING_VERSION == 1
     for request in (calendar, interval):
         boundary = next_day + 5 * MINUTE
-        assert catchup.expired(due, request, boundary, boundary) is None
+        assert engine().schedule_expired(due, request, boundary, boundary) is None
         late = boundary + timedelta(microseconds=1)
-        assert catchup.expired(due, request, boundary, late) == {
+        assert engine().schedule_expired(due, request, boundary, late) == {
             "from_utc": utc(due), "latest_utc": utc(next_day), "expired_count": 2,
             "due_count": 2, "decision": "skipped",
         }
-        assert catchup._window(due, request, late)["expired_count"] == 2
-        frozen = catchup.expired(due, request, due, next_day)
+        assert engine().schedule_window(due, request, late)["expired_count"] == 2
+        frozen = engine().schedule_expired(due, request, due, next_day)
         assert frozen["latest_utc"] == utc(due) and frozen["due_count"] == 1

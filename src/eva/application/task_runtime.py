@@ -3,13 +3,26 @@ from functools import cache
 from importlib import import_module
 
 
+RECEIPT_FEATURES = {
+    "CONTEXT_SELECTION_VERSION": ("receipt_slice_candidates", "rank_working_reads"),
+    "RECEIPT_INDEX_VERSION": ("ReceiptIndex", "literal_view"),
+    "CONTEXT_PLAN_VERSION": (
+        "research_checkpoint_due", "saved_work_progress", "progress_snapshots",
+        "context_selection_rows", "working_artifact_page_calls", "deferred_read_index",
+    ),
+    "RECEIPT_RENDER_VERSION": ("receipt_projection", "render_receipts", "referenced_calls"),
+    "RECEIPT_INPUT_VERSION": ("receipt_pairs", "receipt_phase_input"),
+    "WORKING_CONTEXT_VERSION": ("retain_working_reads",),
+}
+
+
 @cache
 def engine():
     native = import_module("eva_dialogue_rs")
-    if native.INTERFACE_VERSION != 2 or any(
+    if getattr(native, "INTERFACE_VERSION", None) != 2 or getattr(native, "ACTIONS_VERSION", None) != 2 or any(
         getattr(native, feature, None) != 1 for feature in (
-            "CONSOLIDATION_VERSION", "STAGE_PROJECTION_VERSION",
-            "OBSERVATION_VERSION", "WALL_PROJECTION_VERSION", "ACTIONS_VERSION",
+            "CHANNEL_VERSION", "CONSOLIDATION_VERSION", "STAGE_PROJECTION_VERSION",
+            "OBSERVATION_VERSION", "WALL_PROJECTION_VERSION",
             "TASK_RUNTIME_VERSION", "SENSORY_AGE_VERSION", "INITIATIVE_VERSION",
             "HEARTBEAT_CONDITION_VERSION", "ROOM_SIGNAL_VERSION", "MICROPHONE_VERSION",
             "RECALL_SIZE_VERSION", "RECORDER_VERSION",
@@ -25,14 +38,14 @@ def engine():
             "stage_providers", "stage_tasks", "stage_welcomes",
             "observation_key", "observation_members", "observation_history", "wall_entities",
             "action_names", "action_available", "action_providers", "action_continuations",
-            "action_step", "action_pending", "action_execute",
+            "action_step", "action_pending", "action_execute", "action_explicit", "action_reuse",
             "worker_release_orders", "worker_idle_delays",
             "work_claim", "work_start", "work_terminal", "work_row", "work_result", "work_usage", "work_card", "work_effect",
             "client_permitted", "restore_sessions", "persist_sessions", "renew_session",
             "wall_health", "asset_not_modified",
             "policy_access", "policy_budget", "policy_owner_edge", "policy_home", "policy_domain", "policy_cloud",
             "guest_turn", "private_text", "return_route", "whatsapp",
-            "schedule_normalize", "schedule_window", "schedule_next", "schedule_expired",
+            "schedule_normalize", "schedule_window", "schedule_next", "schedule_expired", "schedule_receipt", "schedule_annotate",
             "automation_times", "automation_rows", "automation_due", "automation_update", "automation_claim", "automation_finish",
             "timeline_payload", "timeline_state", "timeline_event", "timeline_restore", "timeline_load",
             "timeline_history", "timeline_group", "timeline_verify", "timeline_rebuild", "timeline_values", "timeline_recovery", "timeline_isolation",
@@ -43,6 +56,11 @@ def engine():
         )
     ):
         raise ImportError("Incompatible Eva background task library")
+    for version, functions in RECEIPT_FEATURES.items():
+        if getattr(native, version, None) != 1 or any(
+            not callable(getattr(native, name, None)) for name in functions
+        ):
+            raise ImportError(f"Incompatible Eva receipt library: {version}")
     return native
 
 
@@ -51,7 +69,7 @@ def require_runtime() -> None:
     dialogue = engine()
     text = import_module("eva_text_rs")
     versions = getattr(dialogue, "DIRECT_CYCLE_VERSION", None), getattr(text, "RENDER_PARTS_VERSION", None)
-    if versions != (1, 1) or any(
+    if versions != (1, 1) or getattr(text, "SELECTION_VERSION", None) != 2 or any(
         getattr(text, key, None) != 1 for key in ("WYOMING_VERSION", "SPEECH_PCM_VERSION", "BIOMETRICS_VERSION", "MODEL_ADAPTER_VERSION")
     ) or any(
         not callable(getattr(text, name, None)) for name in (
@@ -59,7 +77,8 @@ def require_runtime() -> None:
             "memory_run", "memory_recover", "memory_reflection_candidates",
             "voiceprint", "speaker_spaces", "speaker_score", "enroll_vectors",
             "pcm_peak", "pcm_wake", "pcm_edges", "pcm_level", "pcm_floats", "pcm_cadence",
-            "WyomingDecoder", "pcm_normalize", "clean_spoken_dutch", "split_spoken_dutch_chunks", "direct_tools",
+            "WyomingDecoder", "pcm_normalize", "clean_spoken_dutch", "split_spoken_dutch_chunks", "direct_tools", "compact_catalog",
+            "PcmPacketizer", "DisplaySpeechWindow", "clean_text_for_tts",
             "voice_request", "voice_created", "voice_completion",
             "SpeechChunks", "spoken_text", "render_parts", "literal_parts",
         )
