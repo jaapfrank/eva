@@ -36,7 +36,17 @@ class _SampleGate:
     required_since: float = -1.0
     claimed_at: float = -1.0
     untagged_since: float = -1.0
+    inconclusive: set[str] = field(default_factory=set)
     retired: set[str] = field(default_factory=set)
+    saturated: bool = False
+
+    def reject_input(self, turn: str) -> None:
+        # Match the call's 512-input limit. If a broken client publishes
+        # more probes than turns, require a new lease rather than evicting.
+        if len(self.inconclusive) >= 512 and turn not in self.inconclusive:
+            self.saturated = True
+        else:
+            self.inconclusive.add(turn)
 
 
 class _SpeakerProbe(threading.Event):
@@ -111,7 +121,8 @@ def record_live_speaker_match(
     speaker_turn: Any = None,
 ) -> bool:
     """Thread-safe, start-time-ordered speaker match update (prevents older probes clobbering newer)."""
-    if match.get("status") not in {"household_voice_candidate", "unknown_voice"}:
+    silent = match.get("status") == "no_speech"
+    if not silent and match.get("status") not in {"household_voice_candidate", "unknown_voice"}:
         return False
     cid = _clean_client_id(client_id)
     stored = dict(match)
@@ -120,8 +131,6 @@ def record_live_speaker_match(
         stored["client_id"] = cid
     with _SPEAKER_STATE_LOCK:
         prev_started = float(getattr(service, "_latest_live_speaker_started_at", 0.0) or 0.0)
-        if started_at < max(prev_started, getattr(service, "_voice_latest_probe_start", 0.0)):
-            return False
         # A single tie between two qualifying household profiles is not evidence
         # of a visitor. Keep the existing board, but revoke this turn's access.
         # Only the immediately preceding verified turn on this microphone counts.
@@ -129,16 +138,38 @@ def record_live_speaker_match(
         previous = getattr(service, "_latest_live_speaker_match", None)
         prior_turn = getattr(service, "_latest_live_speaker_turn", None) or ""
         gate = getattr(service, "_voice_sample_gates", {}).get(sid)
-        ambiguous = (
-            match.get("status") == "unknown_voice" and match.get("reason") == "ambiguous_household"
-            and cid and sid and turn and len(speaker_turn) <= 256 and prior_turn.startswith(sid + ":")
-            and prior_turn != speaker_turn and gate is not None and speaker_turn not in gate.retired
+        bound = (
+            cid and sid and turn and len(speaker_turn) <= 256
+            and gate is not None and speaker_turn not in gate.retired
             and getattr(service, "_voice_call_client_bindings", {}).get(sid) == cid
+        )
+        # Untagged ambient noise must not change the board. A completed
+        # measurement for this exact input can stop waiting, without admitting
+        # the previous speaker or dispatching a second conversation.
+        if silent and not bound:
+            return False
+        if started_at < max(prev_started, getattr(service, "_voice_latest_probe_start", 0.0)):
+            # A late silence can cancel only its own unresolved input. Never
+            # replace a newer measurement or a newer result for that input.
+            if silent and gate is not None and prior_turn != speaker_turn:
+                gate.reject_input(speaker_turn)
+                _SPEAKER_CHANGED.notify_all()
+            return False
+        ambiguous = silent or (
+            bound and match.get("status") == "unknown_voice" and match.get("reason") == "ambiguous_household"
+            and prior_turn.startswith(sid + ":") and prior_turn != speaker_turn
             and previous and previous[1].get("client_id") == cid
             and previous[1].get("status") == "household_voice_candidate"
             and previous[1].get("matched") is not False and previous[1].get("member_id")
             and 0 <= time.monotonic() - previous[0] <= _DEFAULT_SHARED_VOICE_TTL_S
         )
+        # A newer probe on another turn can replace the global result before
+        # dispatch. Keep only the negative decision until this input ends.
+        if bound and gate is not None:
+            if ambiguous:
+                gate.reject_input(speaker_turn)
+            else:
+                gate.inconclusive.discard(speaker_turn)
         service._latest_live_speaker_started_at = started_at
         try:
             commit = getattr(match, "commit_presence", None)
@@ -293,6 +324,8 @@ def finish_speaker_turn(service: Any, session_id: str | None, *, input_id: str |
             # A late end for A must never retire B's fresh measurement.
             # Only exact-bound requests consult this set. Untagged callers
             # still have to clear the original time barrier.
+            if input_id:
+                gate.inconclusive.discard(f"{session_id}:{input_id}")
             if input_id and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", input_id) and len(gate.retired) < 512:
                 gate.retired.add(f"{session_id}:{input_id}")
                 gate.untagged_since = time.monotonic()
@@ -303,6 +336,8 @@ def finish_speaker_turn(service: Any, session_id: str | None, *, input_id: str |
 
 def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = False, speaker_turn=None) -> str | float | None:
     """Bound each delegation's wait for input and for verification independently."""
+    from eva.operations.voice_gate import sample_decision
+
     with _SPEAKER_CHANGED:
         gates = getattr(service, "_voice_sample_gates", {})
         bindings = getattr(service, "_voice_call_client_bindings", {})
@@ -317,6 +352,8 @@ def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = F
             if speaker_turn is None:
                 gate.required_since = max(gate.required_since, gate.untagged_since)
             probe = _pending_probe(service)
+            if gate.saturated or (probe is None and speaker_turn in gate.inconclusive):
+                return "inconclusive"
             latest = getattr(service, "_latest_live_speaker_started_at", 0.0)
             source = getattr(service, "_latest_live_speaker_client_id", "")
             if probe is not None:
@@ -329,29 +366,19 @@ def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = F
                 if not waiting:
                     deadline = time.monotonic() + _FIRST_PROBE_WAIT_S
                     waiting = True
-            elif (source == cid and latest >= gate.required_since and not _unresolved_probe(service)
-                  and (speaker_turn is None or speaker_turn == getattr(service, "_latest_live_speaker_turn", None))):
-                if not claim or latest > gate.claimed_at:
-                    if claim:
-                        gate.claimed_at = latest
-                    return latest
-                # A second request can race ahead of the browser's final probe.
-                # Wait for the new sample. Rechecking an admitted reply never consumes it.
-            elif waiting:
-                return "other_client" if source and source != cid else "probe_no_result"
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                if waiting:
-                    return "probe_timeout"
-                if _unresolved_probe(service):
-                    return "probe_no_result"
-                if latest < gate.required_since:
-                    return "sample_expired"
-                if speaker_turn and getattr(service, "_latest_live_speaker_turn", None) != speaker_turn:
-                    return "different_turn"
-                if claim and source == cid and latest <= gate.claimed_at:
-                    return "sample_already_used"
-                return "other_client" if source and source != cid else "no_sample"
+            decision = sample_decision(
+                latest, gate.required_since, gate.claimed_at,
+                1 if source == cid else (2 if source else 0),
+                speaker_turn is None or speaker_turn == getattr(service, "_latest_live_speaker_turn", None),
+                claim, probe is not None, _unresolved_probe(service), waiting, remaining <= 0,
+            )
+            if decision == "ready":
+                if claim:
+                    gate.claimed_at = latest
+                return latest
+            if decision != "wait":
+                return decision
             # Legacy probes may set their events outside our condition.
             legacy = probe is not None and not hasattr(probe, "probe_started_at")
             _SPEAKER_CHANGED.wait(min(remaining, 0.04) if legacy else remaining)
@@ -671,13 +698,12 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             if audience == "guest":
                 note_guest_turn(call)
                 with _SPEAKER_STATE_LOCK:
-                    last = getattr(service, "_latest_live_speaker_match", None)
-                    if (gated and speaker_turn and last and last[1].get("status") == "unverified"
-                            and speaker_turn == getattr(service, "_latest_live_speaker_turn", None)
-                            and not _unresolved_probe(service)):
+                    gate = getattr(service, "_voice_sample_gates", {}).get(sid)
+                    if gated and gate and (gate.saturated or speaker_turn in gate.inconclusive):
                         # Neither submit a second guest conversation nor replay a
                         # previous command. Wait for a freshly recognized reply.
-                        result = "Ik twijfel even wie er spreekt. Zeg je dat nog eens?"
+                        result = ("Open een nieuw spraakgesprek." if gate.saturated
+                                  else "Ik twijfel even wie er spreekt. Zeg je dat nog eens?")
                         return
             if not prompt or len(prompt.encode("utf-8")) > 4096:
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"

@@ -499,3 +499,94 @@ def test_contradictory_or_weak_voice_never_keeps_a_previous_person(service, reas
         routing.record_live_speaker_match(service, sample, client_id="wall", started_at=monotonic(), speaker_turn=token)
         delegate(service, replace(call, speaker_turn=token), key)
     assert [c.kwargs["audience_mode"] for c in service._try_core_conversation_turn.call_args_list] == ["owner", "guest"]
+
+
+def test_silent_wall_sample_never_starts_another_conversation(service, monkeypatch):
+    from dataclasses import replace
+    from eva.application.direct_contact import after_unbound_turn
+
+    call = start(service)
+    call.extensions["core_turns"] = object()
+
+    def turn(key, data):
+        bound = replace(call, speaker_turn=f"{call.session_id}:{key}")
+        event, stamp = routing.begin_speaker_probe(service)
+        try:
+            routing.record_live_speaker_match(service, data, client_id="wall", started_at=stamp,
+                                              speaker_turn=bound.speaker_turn)
+        finally:
+            routing.finish_speaker_probe(service, event)
+        try:
+            return delegate(service, bound, key)
+        finally:
+            routing.finish_speaker_turn(service, call.session_id, input_id=key)
+
+    owner = {"status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Test"}
+    assert turn("begin", owner) == "Bevestigd."
+    waits = []
+    original = routing._SPEAKER_CHANGED.wait
+
+    def track(timeout):
+        waits.append(timeout)
+        return original(timeout)
+
+    monkeypatch.setattr(routing._SPEAKER_CHANGED, "wait", track)
+    for key in ("stil", "ruis"):
+        result = turn(key, {"status": "no_speech", "reason": "silero_vad_no_speech"})
+        assert service._try_core_conversation_turn.call_count == 1, (waits, result)
+        assert not waits
+        assert "nog eens" in result
+        assert service._recent_live_speaker_match() is None
+    assert turn("vervolg", owner) == "Bevestigd."
+    calls = service._try_core_conversation_turn.call_args_list
+    assert [c.kwargs for c in calls] == [{"audience_mode": "owner"}] * 2
+    assert after_unbound_turn(calls[-1].args[0])
+    assert turn("bezoek", {"status": "unknown_voice"}) == "Bevestigd."
+    assert calls[-1].kwargs == {"audience_mode": "guest"}
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_silent_input_does_not_dispatch_when_another_turn_overtakes_it(service, late):
+    from dataclasses import replace
+
+    call = start(service)
+    call.extensions["core_turns"] = object()
+    sid = call.session_id
+    silent = replace(call, speaker_turn=f"{sid}:first")
+    later = replace(call, speaker_turn=f"{sid}:second")
+    stamp = monotonic()
+
+    def silence():
+        routing.record_live_speaker_match(service, {"status": "no_speech"}, client_id="wall",
+                                          started_at=stamp, speaker_turn=silent.speaker_turn)
+
+    if not late:
+        silence()
+    routing.record_live_speaker_match(service, {
+        "status": "household_voice_candidate", "member_id": "owner-test",
+    }, started_at=monotonic(), client_id="wall", speaker_turn=later.speaker_turn)
+    if late:
+        silence()
+    assert "nog eens" in delegate(service, silent)
+    service._try_core_conversation_turn.assert_not_called()
+    routing.finish_speaker_turn(service, sid, input_id="first")
+    assert not service._voice_sample_gates[sid].inconclusive
+    assert delegate(service, later) == "Bevestigd."
+    assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "owner"}
+
+
+def test_unfinished_probe_overflow_requires_a_new_call(service):
+    from dataclasses import replace
+
+    call = start(service)
+    call.extensions["core_turns"] = object()
+    sid = call.session_id
+    gate = service._voice_sample_gates[sid]
+    for i in range(513):
+        gate.reject_input(f"{sid}:t{i}")
+    assert len(gate.inconclusive) == 512
+    routing.finish_speaker_turn(service, sid, input_id="t0")
+    assert "nieuw spraakgesprek" in delegate(service, replace(call, speaker_turn=f"{sid}:t512"))
+    service._try_core_conversation_turn.assert_not_called()
+    routing.clear_live_speaker_match(service, session_id=sid)
+    assert sid not in service._voice_sample_gates
