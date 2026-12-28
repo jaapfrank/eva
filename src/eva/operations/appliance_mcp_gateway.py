@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import inspect
 import json
 import socket
 import ssl
 import time
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 from urllib.parse import parse_qs
 
-from mcp.server.mcpserver import MCPServer
-from mcp.types import ToolAnnotations
 import uvicorn
 from eva.adapters.connectors.mcp_gateway import register_inprocess_gateway_dispatcher, unregister_inprocess_gateway_dispatcher
 from eva.operations.mcp_plugins import UniversalIntegrationHub
@@ -20,6 +19,9 @@ from eva.operations.mcp_plugins.atelier_and_missions import validate_capability_
 from eva.operations.mcp_plugins.catalog import BUILTIN_TOOL_DEFINITIONS, build_appliance_gateway_catalog, gateway_tool_rows
 from eva.operations.mcp_plugins.common import canonical_safe_value, detect_local_unifi_console, ensure_gateway_runtime_files
 from eva.operations.mcp_plugins.http_access import GatewayAccess
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
 
 _HANDLERS = {item["name"]: item["handler"] for item in BUILTIN_TOOL_DEFINITIONS}
 
@@ -30,21 +32,17 @@ def dispatch_hub_tool(hub: UniversalIntegrationHub, tool_name: str, arguments: d
     if tool_name == "use_vault_service" and str(arguments.get("operation", "")).strip().lower() == "send_email":
         return {"ok": False, "status": "approval_required", "message_nl": "Maak een concept met prepare_eva_email en bevestig het in de eigenaar-cockpit."}
     step_id, auto_tid = "", ""
-    try:
+    with suppress(Exception):
         step_id, auto_tid = hub.begin_task_step(tool_name=tool_name, arguments=arguments)
-    except Exception:
-        pass
     t0 = time.monotonic()
     out = canonical_safe_value(_invoke_raw(hub, tool_name, arguments))
     elapsed_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
-    try:
+    with suppress(Exception):
         res_map = out if isinstance(out, Mapping) else {"ok": True}
         if step_id:
             hub.complete_task_step(step_id, auto_task_id=auto_tid, tool_name=tool_name, arguments=arguments, result=res_map, elapsed_ms=elapsed_ms)
         else:
             hub.append_task_step(tool_name=tool_name, arguments=arguments, result=res_map, elapsed_ms=elapsed_ms)
-    except Exception:
-        pass
     raw_txt = json.dumps(out, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if len(raw_txt.encode("utf-8")) > 60_000:
         return {"ok": bool(out.get("ok", True)) if isinstance(out, dict) else True, "truncated": True, "preview": raw_txt[:48_000]}
@@ -59,6 +57,10 @@ def _invoke_raw(hub: UniversalIntegrationHub, tool_name: str, args: dict[str, An
 
 
 def create_fastmcp_server(hub: UniversalIntegrationHub) -> MCPServer:
+    # The wall uses the hub directly without running an MCP server.
+    from mcp.server.mcpserver import MCPServer
+    from mcp.types import ToolAnnotations
+
     mcp = MCPServer("eva-appliance-gateway")
     py_types = {"string": str, "boolean": bool, "integer": int}
     for spec in BUILTIN_TOOL_DEFINITIONS:
@@ -179,10 +181,8 @@ class ApplianceMcpGatewayServer:
         await _send_json(send, 404, {"error": "not_found"})
 
     def _close_sock(self) -> None:
-        try:
+        with suppress(OSError):
             self._sock.close()
-        except OSError:
-            pass
 
     def serve_forever(self) -> None:
         try:

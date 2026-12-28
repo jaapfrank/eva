@@ -412,6 +412,8 @@ jobs:
             development/tests/operations/test_wsl_fresh_install_staging.py \
             development/tests/operations/test_appliance_release_evidence.py \
             development/tests/operations/test_aiogram_and_core_consolidation.py \
+            development/tests/api/test_memory_api.py \
+            development/tests/application/test_durable_goal_project_contract.py \
             development/tests/operations/test_fastmcp_gateway.py \
             development/tests/operations/test_vault_imap_read.py \
             development/tests/operations/test_imap_header_batch.py \
