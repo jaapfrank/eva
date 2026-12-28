@@ -47,7 +47,7 @@ fn native_release_includes_split_sources() {
     for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs"), include_str!("neural.rs"), include_str!("silero.rs"), include_str!("enroll.rs"), include_str!("gate.rs"), include_str!("wyoming.rs")] {
         sha.update(source.replace('\r', "").as_bytes());
     }
-    assert_eq!(hex_digest(&sha.finalize()), "997c4885de6ebce802b21ca5dc204a8ab1101a318c583304e69fb512029862af");
+    assert_eq!(hex_digest(&sha.finalize()), "3ad15ce9806909cbbc3df9d25ba8d231ac2ad67642ae1ce19e57857ab495ea2f");
 }
 
 mod wyoming;
