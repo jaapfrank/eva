@@ -160,3 +160,88 @@ def test_real_household_lock_held_for_publication(store, monkeypatch):
     monkeypatch.setattr(store, "_write_unlocked", publish)
     store.enroll_pcm(member_id=owner, pcm_bytes=bytes(32000))
     assert store.state_file.exists()
+
+
+def test_a_single_spectral_example_cannot_supply_missing_centroid_support(
+    store, monkeypatch
+):
+    enroll(store)
+    state = store._read_unlocked()
+    dsp = state["profiles"]["first"]["spaces"]["dsp64"]
+    dsp["vector"] = [0.8, 0.6] + [0.0] * 62
+    store._write_unlocked(state)
+    monkeypatch.setattr(
+        bio,
+        "extract_pcm16_voiceprint",
+        lambda _: (
+            (1.0,) + (0.0,) * 63,
+            dict(
+                f0_median_hz=119, voiced_frames=50, pitched_frames=40, voicing_ratio=0.8
+            ),
+        ),
+    )
+    actual = store.match_pcm(bytes(32000))
+    with patch.object(bridge, "get_native_rust_lib", return_value=None):
+        assert actual == store.match_pcm(bytes(32000))
+    assert actual["status"] == "unknown_voice" and "member_id" not in actual
+
+
+@pytest.mark.parametrize("support,accepted", [(2, False), (3, True)])
+def test_marginal_live_candidate_requires_a_majority_of_enrolled_examples(
+    store, monkeypatch, support, accepted
+):
+    enroll(store)
+    state = store._read_unlocked()
+    row = state["profiles"]["first"]["spaces"]["sherpa512"]
+    row["vector"] = [0.6, 0.8] + [0.0] * 510
+    row["exemplars"] = [row["vector"]] * support + [[0.0, 1.0] + [0.0] * 510] * (
+        4 - support
+    )
+    store._write_unlocked(state)
+    monkeypatch.setattr(
+        bio,
+        "extract_pcm16_voiceprint",
+        lambda _: (
+            (1.0,) + (0.0,) * 63,
+            dict(
+                f0_median_hz=100, voiced_frames=50, pitched_frames=40, voicing_ratio=0.8
+            ),
+        ),
+    )
+    actual = store.match_pcm(bytes(32000))
+    with patch.object(bridge, "get_native_rust_lib", return_value=None):
+        assert actual == store.match_pcm(bytes(32000))
+    assert ("member_id" in actual) is accepted
+
+
+def test_one_example_cannot_cancel_a_stronger_competing_centroid(store, monkeypatch):
+    enroll(store)
+    state = store._read_unlocked()
+    dsp = state["profiles"]["first"]["spaces"]["dsp64"]
+    dsp["vector"] = [0.75, (1 - 0.75**2) ** 0.5] + [0.0] * 62
+    store.household_settings.status.return_value["members"].append(
+        dict(member_id="second", display_name="Second", status="active", role="gezin")
+    )
+    state["profiles"]["second"] = {
+        "spaces": {
+            "dsp64": {
+                "vector": [0.95, (1 - 0.95**2) ** 0.5] + [0.0] * 62,
+                "f0_median_hz": 100.0,
+            }
+        }
+    }
+    store._write_unlocked(state)
+    monkeypatch.setattr(
+        bio,
+        "extract_pcm16_voiceprint",
+        lambda _: (
+            (1.0,) + (0.0,) * 63,
+            dict(
+                f0_median_hz=100, voiced_frames=50, pitched_frames=40, voicing_ratio=0.8
+            ),
+        ),
+    )
+    actual = store.match_pcm(bytes(32000))
+    with patch.object(bridge, "get_native_rust_lib", return_value=None):
+        assert actual == store.match_pcm(bytes(32000))
+    assert actual["reason"] == "ambiguous_household" and "member_id" not in actual

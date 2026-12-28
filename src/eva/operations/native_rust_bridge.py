@@ -610,7 +610,7 @@ def native_neural_speaker(snapshot: bytes, active: tuple[str, ...], space: str, 
     aux = (ctypes.c_double * 64)(*dsp) if dsp is not None else None
     out = (ctypes.c_double * 3)()
     rc = compare(snapshot, len(snapshot), ids, len(ids), _SPEAKER_SPACES.index(space), vec, len(vec),
-                 pitch if pitch is not None and 65 <= pitch <= 380 else 0.0, 2 if require_support else require_pitch, aux, out)
+                 pitch if pitch is not None and 65 <= pitch <= 380 else 0.0, 3 if require_support else require_pitch, aux, out)
     if rc or not -4 <= out[0] < len(active) or not out[0].is_integer():
         return None
     return int(out[0]), out[1], out[2]

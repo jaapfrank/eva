@@ -140,6 +140,7 @@ impl<'a> Household<'a> {
     ) -> Option<Option<f64>> {
         let mut refs = Vec::new();
         let mut paired_pitch = None;
+        let mut centers = [f64::NEG_INFINITY; 64];
         let mut buf = [0.; 64];
         for (i, member) in self.members() {
             let Some(Object(row)) = member.spaces.get("dsp64") else {
@@ -154,13 +155,23 @@ impl<'a> Household<'a> {
             }
             for (n, raw) in row.rows().enumerate() {
                 normalize(raw, &mut buf)?;
+                if n == 0 {
+                    centers[i] = dot(vector, &buf);
+                }
                 refs.extend_from_slice(&[i as f64, if n == 0 { f0 } else { -1.0 }]);
                 refs.extend_from_slice(&buf);
             }
         }
         let scores = profile_scores(vector, pitch, &refs)?;
         let proposed = scores[candidate];
-        if scores.iter().any(|&s| s >= 0.82 && s > proposed) {
+        let centroid = centers[candidate];
+        // Preserve the best-example veto and compare eligible centroids
+        // separately. An isolated high example cannot silence a stronger
+        // competing centroid. A candidate cannot veto itself.
+        if scores.iter().enumerate().any(|(i, &s)| {
+            i != candidate && s >= 0.82 && (s > proposed ||
+                (live_score.is_some() && centers[i] >= 0.82 && centers[i] > centroid))
+        }) {
             return Some(Some(-3.));
         }
         // A missing competitor is not positive evidence for the proposed
@@ -169,7 +180,10 @@ impl<'a> Household<'a> {
             // A weak spectral match needs both a neural result at least
             // one margin above the minimum and pitch within one semitone.
             // This can only veto an existing match, never create one.
-            if proposed < 0.82
+            // Do not combine a lucky neural exemplar with an unrelated
+            // spectral exemplar. Only the centroid can corroborate a match.
+            // Keep the original competitor veto over all exemplars.
+            if proposed.min(centroid) < 0.82
                 && (score < 0.56 + 0.085 || f0 <= 0.0 || 12. * (pitch / f0).log2().abs() > 1.)
             {
                 return Some(Some(-1.));
@@ -194,6 +208,7 @@ impl<'a> Household<'a> {
             return Some([-4., 0., 0.]);
         }
         let mut scores = [f64::NEG_INFINITY; 64];
+        let mut divided = [false; 64];
         let mut buf = [0.; 512];
         for (i, member) in self.members() {
             let Some(Object(row)) = member.spaces.get(space) else {
@@ -212,10 +227,14 @@ impl<'a> Household<'a> {
                 continue;
             }
             let mut score = dot(v, buf);
+            let mut supporting = 0;
             for raw in &row.exemplars {
                 normalize(raw, buf)?;
-                score = score.max(dot(v, buf));
+                let example = dot(v, buf);
+                supporting += usize::from(example >= 0.56);
+                score = score.max(example);
             }
+            divided[i] = row.exemplars.len() >= 2 && supporting * 2 <= row.exemplars.len();
             scores[i] = score;
         }
         let Some((index, score, gap)) = strongest(scores) else {
@@ -224,8 +243,13 @@ impl<'a> Household<'a> {
         if score < 0.56 || gap < 0.085 {
             return Some([-1., 0., 0.]);
         }
+        // Veto only after ranking. Reject a marginal hit when the actual
+        // examples do not agree. Never promote the runner-up instead.
+        if require_pitch >= 2 && score < 0.56 + 0.085 && divided[index] {
+            return Some([-1., 0., 0.]);
+        }
         if let Some(vector) = dsp {
-            if require_pitch == 2
+            if require_pitch >= 2
                 && pitch == 0.
                 && self
                     .members()
@@ -235,7 +259,7 @@ impl<'a> Household<'a> {
             }
             if pitch > 0. {
                 if let Some(code) =
-                    self.dsp_veto(vector, pitch, index, (require_pitch == 2).then_some(score))?
+                    self.dsp_veto(vector, pitch, index, (require_pitch >= 2).then_some(score))?
                 {
                     return Some([code, 0., 0.]);
                 }
@@ -279,7 +303,8 @@ pub unsafe extern "C" fn eva_speaker_spaces_v1(
 /// # Safety
 /// Caller provides readable JSON slices, dim input doubles and optionally 64
 /// DSP doubles. Pitch mode 2 additionally requires support from a paired
-/// DSP reference on live speech. Older implementations reject this mode.
+/// DSP reference on live speech. Mode 3 requests the current multi-example
+/// check, so a client loading a previous binary will fall back safely.
 /// Output holds three disjoint writable doubles. No data escapes.
 #[no_mangle]
 pub unsafe extern "C" fn eva_neural_speaker_v1(
@@ -298,8 +323,8 @@ pub unsafe extern "C" fn eva_neural_speaker_v1(
     if !valid_inputs(raw, len, ids, n)
         || input.is_null()
         || out.is_null()
-        || require_pitch > 2
-        || (require_pitch == 2 && dsp.is_null())
+        || require_pitch > 3
+        || (require_pitch >= 2 && dsp.is_null())
         || space == 0
         || space as usize >= SPACES.len()
         || SPACES[space as usize].1 != dim

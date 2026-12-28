@@ -37,7 +37,7 @@ fn native_release_includes_split_sources() {
     for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs"), include_str!("neural.rs"), include_str!("silero.rs"), include_str!("enroll.rs")] {
         sha.update(source.replace('\r', "").as_bytes());
     }
-    assert_eq!(format!("{:x}", sha.finalize()), "debc48705283f7336b051552bd54a8355813dd6cd77df91108afc37325c81e31");
+    assert_eq!(format!("{:x}", sha.finalize()), "a1255d7802f7bfbdafa58ab584609d2e7e3bf985a780c6c43c04c3943b99e236");
 }
 
 mod enroll;

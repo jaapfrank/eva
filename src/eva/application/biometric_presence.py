@@ -555,6 +555,7 @@ def _speaker_veto(
     if native is not None:
         return "ambiguous_household" if native else None
     paired_pitch = None
+    centers: dict[int, float] = {}
     scores: dict[int, float] = {}
     width = NATIVE_VOICEPRINT_DIM + 2
     eligible = False
@@ -571,11 +572,21 @@ def _speaker_veto(
             eligible = gap <= 0.065 and (vector[49] * ref[49] >= 0 or gap <= 0.035)
         if eligible:
             similarity = sum(a * b for a, b in zip(vector, ref))
+            if f0 >= 0:
+                centers[idx] = min(1.0, similarity)
             scores[idx] = max(scores.get(idx, -1.0), min(1.0, similarity))
     proposed = scores.get(candidate, -1.0)
-    if any(score >= 0.82 and score > proposed for score in scores.values()):
+    centroid = centers.get(candidate, -1.0)
+    if any(
+        idx != candidate and score >= 0.82 and (
+            score > proposed or (
+                live_score is not None and centers.get(idx, -1.0) >= 0.82 and centers[idx] > centroid
+            )
+        )
+        for idx, score in scores.items()
+    ):
         return "ambiguous_household"
-    if live_score is not None and paired_pitch is not None and proposed < 0.82:
+    if live_score is not None and paired_pitch is not None and min(centroid, proposed) < 0.82:
         if (live_score < 0.56 + 0.085 or paired_pitch <= 0
                 or abs(12 * math.log2(pitch / paired_pitch)) > 1.0):
             return "unsupported"
@@ -1069,6 +1080,7 @@ class LocalSpeakerBiometrics:
                 return self._native_result(hit, tuple(row[0] for row in eligible_entries), allowed, space)
 
         scored: list[tuple[float, str, str]] = []
+        divided: set[str] = set()
         for mid, entry, sp in eligible_entries:
             ref = _normalize_vector(sp["vector"], dim)
             ref_f0 = sp.get("f0_median_hz") or entry.get("f0_median_hz")
@@ -1085,12 +1097,17 @@ class LocalSpeakerBiometrics:
                 if (vec[49] * ref[49] < 0.0 and abs(vec[49] - ref[49]) > 0.035) or abs(vec[49] - ref[49]) > 0.065:
                     continue
             cosine = max(-1.0, min(1.0, sum(a * b for a, b in zip(vec, ref))))
-            for ex in sp.get("exemplars") or []:
+            examples = sp.get("exemplars") or []
+            supporting = 0
+            for ex in examples:
                 if isinstance(ex, list) and len(ex) == dim:
                     ex_ref = _normalize_vector(ex, dim)
                     ex_cos = max(-1.0, min(1.0, sum(a * b for a, b in zip(vec, ex_ref))))
+                    supporting += int(ex_cos >= 0.56)
                     if ex_cos > cosine:
                         cosine = ex_cos
+            if require_support and len(examples) >= 2 and supporting * 2 <= len(examples):
+                divided.add(mid)
             scored.append((cosine, mid, str(allowed[mid]["display_name"])))
         if not scored:
             return {"status": "unknown_voice", "reason": "f0_pitch_mismatch", "evidence_kind": VOICE_EVIDENCE_KIND}
@@ -1101,7 +1118,7 @@ class LocalSpeakerBiometrics:
         min_margin = 0.085 if len(scored) > 1 else 0.0
         if live_pcm is not None and space == "dsp64" and len(scored) > 1 and scored[1][0] >= min_cos and margin < min_margin:
             return {"status": "unknown_voice", "reason": "ambiguous_household", "evidence_kind": VOICE_EVIDENCE_KIND}
-        if best_cos < min_cos or margin < min_margin:
+        if best_cos < min_cos or margin < min_margin or (best_id in divided and best_cos < 0.56 + 0.085):
             return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
         # A short or unpitched clip cannot bypass a paired enrollment's
         # corroboration merely because more than one profile is active.
