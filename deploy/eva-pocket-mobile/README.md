@@ -2,6 +2,13 @@
 
 Lichte Capacitor-schil rond **Eva Pocket** (`/?pocket=1`) zonder hardcoded IP-adressen en zonder eigen Mac nodig om te bouwen.
 
+## Vereisten voor de app
+
+Capacitor 9 vereist in deze build Android 8 (API 26) of iOS 16 en hoger.
+Voor een lokale build gebruik je Node.js 24 en `npm ci --ignore-scripts`.
+De Android-build gebruikt Java 21 en Android SDK 37.
+De webversie blijft onafhankelijk van deze app-build beschikbaar.
+
 ## Automatisch bouwen via GitHub Actions
 Open in GitHub **Actions → `Build Eva Pocket Mobile (.apk & unsigned .ipa)` → Run workflow**.
 Na ~3–5 minuten staan er twee kant-en-klare artifacts klaar:
