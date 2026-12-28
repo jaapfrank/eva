@@ -10,6 +10,7 @@ mod reflection;
 mod selection;
 mod plain;
 mod projection;
+mod presence;
 mod events;
 mod reader;
 mod relevance;
@@ -287,6 +288,9 @@ fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MEMORY_SELECTION_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(selection::memory_reflection_candidates, m)?)?;
     m.add("MEMORY_BACKGROUND_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(presence::presence_lookup, m)?)?;
+    m.add_function(wrap_pyfunction!(presence::presence_store, m)?)?;
+    m.add_function(wrap_pyfunction!(presence::presence_forget, m)?)?;
     m.add("MEMORY_RECOVERY_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(recovery::memory_read_late, m)?)?;
     m.add_function(wrap_pyfunction!(recovery::memory_recover, m)?)?;

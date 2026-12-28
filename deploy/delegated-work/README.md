@@ -32,3 +32,27 @@ and memory extraction, Sol/none only for the existing simple-contact route.
 Provider selection, optional channels, stored tasks and current identity belong
 to the same core. No provider account, speech configuration or live memory model
 is changed merely by editing these future build defaults.
+
+### Offline Rust modules
+
+The core build context also needs the tracked
+`deploy/appliance/runtime-linux-x86_64.sha256` and a `rust-runtime/` directory.
+On a connected Linux x86_64 preparation host, use the same source revision as
+the build context. From the repository root, run
+
+```bash
+set -eu
+pins=deploy/appliance/runtime-linux-x86_64.sha256
+key=$(head -1 "$pins" | cut -d' ' -f2)
+mkdir rust-runtime
+for module in eva_dialogue_rs.so eva_text_rs.so; do
+    curl -fsSL --proto '=https' --proto-redir '=https' \
+        "https://github.com/jaapfrank/eva/releases/download/rust-runtime-${key:0:16}/$module" \
+        -o "rust-runtime/$module"
+done
+grep '  eva_.*[.]so$' "$pins" | (cd rust-runtime && sha256sum --strict -c -)
+```
+
+Include the verified directory in the sealed build context. The image checks
+both digests again before importing the modules. Rebuild the core and its
+worker whenever the pins change. A source refresh inherits its parent's modules.

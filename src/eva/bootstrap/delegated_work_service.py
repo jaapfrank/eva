@@ -31,6 +31,11 @@ if (__name__ == "__main__" and len(sys.argv) == 1
     worker = str(Path(sys.executable).with_name("eva-worker-rs"))
     os.execv(worker, [worker, "--python", sys.executable])
 
+if __name__ == "__main__":
+    from eva.application.task_runtime import require_runtime
+
+    require_runtime()
+
 _HEALTH_CACHE_FILE = Path("/tmp/eva-delegated-work-check.cache")
 _HEALTH_CACHE_TTL_SECONDS = 120.0
 _HEALTH_CACHE_REFRESH_SECONDS = 45.0

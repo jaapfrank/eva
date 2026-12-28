@@ -131,10 +131,24 @@ class Block(importlib.abc.MetaPathFinder):
  def find_spec(self,name,*args):
   if 'home_assistant' in name:raise AssertionError('disabled module imported')
 sys.meta_path.insert(0,Block())
-from eva.adapters.model.tool_namespaces import function_defer_loading,deferred_namespaces
-assert function_defer_loading('search_public_info') is False
-result,mapping=deferred_namespaces([{'type':'function','name':'calendar_read','description':'Read calendar','parameters':{}}])
-assert mapping=={'calendar_read':'calendar_read'}
+from eva.adapters.model.tool_namespaces import function_defer_loading
+import json
+import httpx2
+from eva.adapters.model.codex_projection import project
+
+assert function_defer_loading("search_public_info") is False
+definition = {"type": "function", "name": "calendar_read", "description": "Read calendar", "parameters": {}}
+call = {"type": "function_call", "name": "calendar_read", "call_id": "previous", "arguments": "{}"}
+request = httpx2.Request("POST", "https://example.invalid/responses", json={
+    "store": False, "stream": True, "instructions": "Review.", "input": [call], "tools": [definition],
+})
+wire, _, _ = project(request, True, None)
+body = json.loads(wire)
+assert body["input"] == [{**call, "namespace": "calendar_read"}]
+search, group = body["tools"]
+assert search == {"type": "tool_search"}
+assert group["name"] == "calendar_read"
+assert group["tools"] == [{**definition, "defer_loading": True}]
 print('other-tool-without-disabled-module')
 """
     env = {k:v for k,v in os.environ.items() if not k.startswith("EVA_")}

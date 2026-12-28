@@ -1,17 +1,13 @@
-"""Parity at the provider, authorized catalog and retrieval boundaries."""
+"""Native provider, authorized catalog and retrieval boundaries."""
 import json
 from random import Random
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
 from eva.adapters.model import openai_codex_provider as provider
 from eva.adapters.model import tool_relevance as relevance
 from eva.adapters.projection import hindsight
-from eva.application.tool_vocabulary import TOOL_PURPOSES
-
-native = pytest.importorskip("eva_text_rs")
-pytestmark = pytest.mark.skipif(not hasattr(native, "ProviderStream"), reason="older optional text extension")
 
 
 def _frame(kind, **fields):
@@ -31,18 +27,18 @@ def test_native_stream_keeps_the_same_receipt_across_chunks(cut):
         _frame("response.output_text.delta", delta="🌍 café") +
         _done(input_tokens=8, output_tokens=5, total_tokens=13,
               input_tokens_details=dict(cached_tokens=4)).rstrip() + b"\n\ndata: [DONE]")
-    reference = provider._PythonSseUsageAttestor()
     actual = provider._RawSseUsageAttestor()
-    assert isinstance(actual, provider._NativeSseUsageAttestor)
+    receipt = provider.RawUsageAttestation(8, 5, 13)
+    end = payload.index(b"\n\ndata: [DONE]") + 1
     for pos in range(0, len(payload), cut):
-        for stream in (reference, actual):
-            stream.feed(payload[pos:pos + cut])
-        assert actual.terminal == reference.terminal
+        actual.feed(payload[pos:pos + cut])
+        assert actual.terminal == (receipt if pos + cut >= end else None)
     seen = actual.terminal
-    assert actual.finish() == reference.finish()
+    assert actual.finish() == receipt
     assert seen is actual.terminal
-    assert actual.cached_tokens == reference.cached_tokens == 4
-    assert actual.event_counts == reference.event_counts
+    assert actual.cached_tokens == 4
+    assert actual.event_counts == dict(sse_events=3, text_deltas=1, tool_argument_deltas=0,
+                                       reasoning_deltas=0, completed_events=1)
 
 
 @pytest.mark.parametrize("wire", [
@@ -55,10 +51,10 @@ def test_native_stream_keeps_the_same_receipt_across_chunks(cut):
     _done(input_tokens=1, output_tokens=1, total_tokens=2) + _frame("response.output_text.delta"),
 ])
 def test_malformed_provider_data_never_produces_a_receipt(wire):
-    for instance in (provider._PythonSseUsageAttestor(), provider._RawSseUsageAttestor()):
-        with pytest.raises(provider.CodexProviderError, match="protocol"):
-            instance.feed(wire)
-        assert instance.terminal is None
+    instance = provider._RawSseUsageAttestor()
+    with pytest.raises(provider.CodexProviderError, match="protocol"):
+        instance.feed(wire)
+    assert instance.terminal is None
 
 
 def test_completion_without_newline_and_late_error_invalidate_authority():
@@ -75,19 +71,24 @@ def test_completion_without_newline_and_late_error_invalidate_authority():
 
 def test_selection_preserves_authorized_order_and_unicode_semantics():
     rng = Random(31)
-    terms = ["hôtel", "netwerk", "café", "kalender", "vergadering", "bonnen",
-             "fiets", "mail", "blauw", "AGENDA", "x2_y3", "ßeta", "日本語の文章"]
-    catalog = {name: SimpleNamespace(description=text) for name, text in TOOL_PURPOSES.items()}
-    for n in range(12):
-        catalog[f"tool_{n}"] = SimpleNamespace(description=" ".join(rng.choices(terms, k=3)))
+    descriptions = ["hôtel fiets", "HOTEL FIETS", "fiets hôtel", "日本語の文章",
+                    "Straße", "bonnen", "kalender"]
+    catalog = {f"tool_{i}": SimpleNamespace(description=text) for i, text in enumerate(descriptions)}
     for _ in range(120):
-        available = {name: catalog[name] for name in rng.sample(list(catalog), rng.randrange(len(catalog)))}
-        text = " ".join(rng.choices(terms, k=4))
-        query = relevance._words(text)
-        assert relevance._rank(text, available) == relevance._rank_terms(query, available)
+        names = rng.sample(list(catalog), rng.randrange(len(catalog) + 1))
+        available = {name: catalog[name] for name in names}
+        if rng.randrange(2):
+            available = MappingProxyType(available)
+        assert relevance._rank("HOTEL fiets", available) == [
+            name for name in names if name in {"tool_0", "tool_1", "tool_2"}
+        ]
+        assert relevance._rank("strasse 日本語の文章", available) == [
+            name for name in names if name in {"tool_3", "tool_4"}
+        ]
+        assert relevance._rank("tool_5", available) == (["tool_5"] if "tool_5" in names else [])
 
 
-def test_native_query_preserves_edges_and_unicode_boundaries(monkeypatch):
+def test_native_query_preserves_edges_and_unicode_boundaries():
     rng = Random(401)
     samples = ["🚲" * 511, "a" * 24000, "korte vraag", "試験\n" * 170, "e\u0301" * 999,
                "<|endoftext|>" * 900, "tel " * 499, "tel " * 500]
@@ -96,9 +97,13 @@ def test_native_query_preserves_edges_and_unicode_boundaries(monkeypatch):
     for sample in samples:
         answer = hindsight._bounded_recall_query(sample)
         assert len(encoding.encode_ordinary(answer)) <= 500
-        with monkeypatch.context() as patch:
-            patch.setattr(hindsight, "native_recall_text", lambda *_: None)
-            assert answer == hindsight._bounded_recall_query(sample)
+        tokens = encoding.encode_ordinary(sample)
+        if len(tokens) <= 500:
+            assert answer == sample
+        else:
+            head = encoding.decode_bytes(tokens[:246]).decode("utf-8", errors="ignore")
+            tail = encoding.decode_bytes(tokens[-246:]).decode("utf-8", errors="ignore")
+            assert answer == head + "\n…\n" + tail
 
 
 @pytest.mark.parametrize("separator", [b"\r", b"\n", b"\r\n"])
@@ -115,9 +120,9 @@ def test_optional_sse_space_cannot_hide_a_contradiction(separator, pattern):
 
         wire = message("commentary").replace(b"data: ", b"data:") + message("final_answer") + done
     wire = wire.replace(b"\r\n", separator)
-    for instance in (provider._PythonSseUsageAttestor(), provider._RawSseUsageAttestor()):
-        with pytest.raises(provider.CodexProviderError, match="protocol"):
-            for byte in wire:
-                instance.feed(bytes([byte]))
-            instance.finish()
-        assert instance.terminal is None
+    instance = provider._RawSseUsageAttestor()
+    with pytest.raises(provider.CodexProviderError, match="protocol"):
+        for byte in wire:
+            instance.feed(bytes([byte]))
+        instance.finish()
+    assert instance.terminal is None

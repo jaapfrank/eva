@@ -37,6 +37,7 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("CHANNEL_VERSION", 1)?;
     module.add("MODEL_CYCLE_VERSION", 1)?;
     module.add("PREPARATION_VERSION", 1)?;
+    module.add("DIRECT_CYCLE_VERSION", 1)?;
     module.add("CONTEXT_SELECTION_VERSION", 1)?;
     module.add("RECEIPT_INDEX_VERSION", 1)?;
     module.add("RECEIPT_RENDER_VERSION", 1)?;

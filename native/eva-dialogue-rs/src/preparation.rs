@@ -88,8 +88,7 @@ pub(crate) fn prepare_conversation<'py>(py: Python<'py>, ports: Obj<'py>) -> PyR
     state.ports.setattr("completed", &state.completed)?;
     state.ports.setattr("names", &state.names)?;
     state.ports.setattr("seen", &state.seen)?;
-    py.import("eva.application.conversation_cycle")?
-        .call_method1("run_model_cycle", (state.ports,))
+    super::cycle::run_model_cycle(py, state.ports)
 }
 
 impl<'py> Preparation<'py> {

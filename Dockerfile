@@ -34,6 +34,6 @@ ENV PYTHONPATH=/opt/eva/src HOME=/var/lib/eva
 COPY --from=native /build/target/release/libeva_dialogue_rs.so /usr/local/lib/python3.12/site-packages/eva_dialogue_rs.so
 COPY --from=native /build/target/release/libeva_text_rs.so /usr/local/lib/python3.12/site-packages/eva_text_rs.so
 USER 10001:10001
-RUN python -c "from eva.application import task_runtime, memory_background as m; import eva_dialogue_rs as d, eva_text_rs as t; assert task_runtime.engine is d and m._background is t and t.VOICE_VERSION == 1"
+RUN python -c "from eva.application.task_runtime import require_runtime; require_runtime()"
 ENTRYPOINT ["python", "-m", "eva.bootstrap.compose_appliance"]
 CMD ["wizard"]

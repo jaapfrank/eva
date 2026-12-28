@@ -90,7 +90,6 @@ def test_native_ordinary_text_differential(
 ) -> None:
     from random import Random
 
-    pytest.importorskip("eva_text_rs")
     cache = Path(__file__).resolve().parents[3] / "src/eva/adapters/model/tokenizer_data"
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
     local = acquire()
@@ -116,7 +115,7 @@ def test_native_ordinary_text_differential(
 
 
 def test_native_rejects_malformed_tables() -> None:
-    native = pytest.importorskip("eva_text_rs")
+    native = local_tokenizer.native_text()
     for data in (b"", b"AA== 2", b"AA== 0\nAA== 1", b"bad 0", b"AA== 0"):
         with pytest.raises(ValueError):
             native.Vocabulary(data, 100256, local_tokenizer.CL100K_PATTERN)

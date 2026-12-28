@@ -61,12 +61,12 @@ def test_only_the_registered_receipt_owner_can_opt_in():
 
 @pytest.mark.parametrize("name", ["set_home_assistant_light", "set_home_assistant_switch"])
 def test_available_composite_action_needs_no_model_discovery_round(name):
-    from eva.adapters.model.tool_namespaces import deferred_namespaces
+    from tests.model.test_tool_namespaces import project_tools
     definition = {"type": "function", "name": name, "parameters": {"type": "object"}}
-    offered, namespaces = deferred_namespaces([definition])
+    offered, namespaces = project_tools([definition])
     assert offered == [{**definition, "defer_loading": False}]
     assert namespaces == {}
-    assert deferred_namespaces([]) == ([], {})
+    assert project_tools([]) == ([], {})
 
 
 def partial_receipt():

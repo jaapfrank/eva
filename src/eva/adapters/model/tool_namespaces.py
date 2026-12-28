@@ -70,31 +70,3 @@ def presentation_rules():
 def function_defer_loading(name):
     """Expose common authorized household/public tools without a discovery round."""
     return name not in presentation_rules()[1]
-
-
-def deferred_namespaces(tools):
-    """Preserve every definition and native tool; return replay namespace mapping."""
-    by_function, direct = presentation_rules()
-    names = {tool["name"] for tool in tools if tool.get("type") == "function"}
-    occupied = names | {tool.get("name") for tool in tools if tool.get("type") == "namespace"}
-    result, groups, mapping = [], {}, {}
-    for tool in tools:
-        if tool.get("type") != "function":
-            result.append(tool)
-            continue
-        name = tool["name"]
-        if name in direct:
-            # Direct functions do not need a discovery namespace. Keep their
-            # native flat shape, including when replaying a retained tool call.
-            result.append({**tool, "defer_loading": False})
-            continue
-        namespace, description = by_function.get(name, (name, name.replace("_", " ")))
-        if namespace != name and namespace in occupied:
-            namespace, description = name, name.replace("_", " ")
-        mapping[name] = namespace
-        if namespace not in groups:
-            groups[namespace] = {"type": "namespace", "name": namespace,
-                                 "description": description, "tools": []}
-            result.append(groups[namespace])
-        groups[namespace]["tools"].append({**tool, "defer_loading": True})
-    return result, mapping

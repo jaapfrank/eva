@@ -100,7 +100,20 @@ def test_legitimate_erasure_does_not_hide_another_broken_history(people_memory_e
 def test_real_clock_regression_gets_specific_diagnostic_without_becoming_green(people_memory_engine):
     document, outbox, overview = _setup(people_memory_engine, "backwards")
     job = outbox.enqueue(document)
-    outbox.begin(job, now=NOW - timedelta(seconds=1))
+    # Today's outbox clamps a slow worker clock. Recreate an older broken
+    # timeline directly so the reader must still diagnose the regression.
+    outbox._timeline.transition(
+        thread_id=job.state.thread_id,
+        expected_revision=job.state.revision,
+        checkpoint_id=job.state.thread_id + ":attempt:1",
+        operation_id=job.state.operation_id,
+        occurred_at=job.state.updated_at - timedelta(seconds=1),
+        data={"document_id": document.document_id, "attempt": 1},
+        event_type="MEMORY_RETAIN_ATTEMPTED",
+        phase="memory_retaining",
+        status="waiting_for_proof",
+        retry_count=1,
+    )
     result = overview.snapshot(now=NOW, hindsight_state="ready")
     assert result.memory_flow == "unavailable"
     assert result.hindsight == "ready"

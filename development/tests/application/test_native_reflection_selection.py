@@ -3,12 +3,12 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
 
 from eva.adapters.postgres import memory_outbox as outbox
-from eva.adapters.postgres import memory_selection_compat as source
 from eva.application.memory_audience import MemoryAudience
 from tests.application.test_memory_background import _document
 
@@ -48,16 +48,19 @@ def test_receipt_identity_legacy_reservations_and_claim_fence(recovery):
     store = SimpleNamespace(_tenant_id=document.tenant_id, _installation_id=document.installation_id,
                             _document_from_data=outbox.conversation_memory_document_from_outbox_data)
     reserved = {sha256(b"legacy").hexdigest(): NOW}
-    expected = source.memory_reflection_candidates(store, _events(), reserved, NOW, recovery)
+    native = import_module("eva_text_rs")
+    assert native.MEMORY_SELECTION_VERSION == 1
+    actual = native.memory_reflection_candidates(store, _events(), reserved, NOW, recovery)
     if recovery:
-        assert expected == (["anna", "zoe"], [])
+        assert actual == (["anna", "zoe"], [])
     else:
         claimed = [(f"thread-{index:02}", sha256(doc_id.encode()).hexdigest())
                    for index, doc_id in ((0, "good"), (1, "duplicate_person"), (2, "reserved"), (10, "second"))]
-        assert expected == ([], claimed)
-    native = pytest.importorskip("eva_text_rs")
-    if not hasattr(native, "MEMORY_SELECTION_VERSION"):
-        pytest.skip("needs native reflection selection")
-    assert outbox._selection is native
-    assert native.MEMORY_SELECTION_VERSION == 1
-    assert native.memory_reflection_candidates(store, _events(), reserved, NOW, recovery) == expected
+        assert actual == ([], claimed)
+
+
+def test_reflection_fails_before_sql_with_outdated_selection(monkeypatch):
+    stale = SimpleNamespace(INTERFACE_VERSION=1, MEMORY_SELECTION_VERSION=0)
+    monkeypatch.setattr(outbox, "import_module", lambda _: stale)
+    with pytest.raises(ImportError, match="Incompatible Eva reflection selection"):
+        object.__new__(outbox.PostgresMemoryOutbox)._reflection_candidates(None, now=NOW)

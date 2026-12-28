@@ -1,4 +1,4 @@
-"""Cross-engine preparation tests through the public conversation boundary."""
+"""Native preparation tests through the public conversation boundary."""
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -6,7 +6,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from eva.application import conversation_cycle as cycle
 from eva.application import conversation_preparation as preparation
 from eva.application.cancellation import (
     CancellationSignal,
@@ -40,20 +39,9 @@ class Actions(BaseActions):
         return ("Alex", "regio")
 
 
-@pytest.fixture(params=["python", "rust"])
-def engine(request, monkeypatch):
-    if request.param == "python":
-        from eva.application import (
-            conversation_cycle_compat,
-            conversation_preparation_compat,
-        )
-
-        monkeypatch.setattr(preparation, "engine", conversation_preparation_compat)
-        monkeypatch.setattr(
-            cycle, "run_model_cycle", conversation_cycle_compat.run_model_cycle
-        )
-    elif preparation.engine.__name__ != "eva_dialogue_rs":
-        pytest.skip("Build eva-dialogue-rs with PREPARATION_VERSION=1")
+@pytest.fixture
+def engine():
+    assert preparation.engine.PREPARATION_VERSION == 1
 
 
 def test_bound_project_photo_overrides_deferred_contact(engine):
@@ -221,8 +209,19 @@ def test_provider_failure_never_reopens_a_request(engine, individual):
 
 def test_partial_module_is_rejected_before_receipt_recovery(monkeypatch):
     library = SimpleNamespace(
-        INTERFACE_VERSION=2, MODEL_CYCLE_VERSION=1, PREPARATION_VERSION=1
+        INTERFACE_VERSION=2, MODEL_CYCLE_VERSION=1, PREPARATION_VERSION=1, DIRECT_CYCLE_VERSION=1
     )
     monkeypatch.setattr(preparation, "import_module", lambda _: library)
     with pytest.raises(ImportError, match="Incomplete"):
         preparation._load()
+
+
+def test_previous_library_requiring_the_retired_cycle_is_rejected(monkeypatch):
+    legacy = Mock(wraps=preparation.engine, spec=preparation.engine)
+    legacy.INTERFACE_VERSION = 2
+    legacy.MODEL_CYCLE_VERSION = legacy.PREPARATION_VERSION = 1
+    del legacy.DIRECT_CYCLE_VERSION
+    monkeypatch.setattr(preparation, "import_module", lambda _: legacy)
+    with pytest.raises(ImportError, match="Incomplete"):
+        preparation._load()
+    legacy.prepare_conversation.assert_not_called()

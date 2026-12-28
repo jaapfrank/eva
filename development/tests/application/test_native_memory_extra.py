@@ -1,26 +1,16 @@
-"""Cross-check late proofs and erasure against the source-only worker."""
+"""Test native receipt recovery and erasure at every durable boundary."""
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
 from eva.application import memory_background as module
-from eva.application import memory_background_compat as source
 from eva.application.memory import MemoryRetentionReceipt
 from tests.application.test_memory_background import _document
-
-
-@pytest.fixture
-def native():
-    extension = pytest.importorskip("eva_text_rs")
-    if not hasattr(extension, "MEMORY_RECOVERY_VERSION"):
-        pytest.skip("needs native memory recovery")
-    assert module._recovery is extension
-    assert extension.MEMORY_RECOVERY_VERSION == 1
-    return extension
 
 
 def _exercise(case, erasing):
@@ -99,30 +89,47 @@ def _exercise(case, erasing):
     return result, calls, tuple(worker._dream_pending)
 
 
-@pytest.mark.parametrize("erasing,case", [
-    (False, "completed"), (False, "failed"), (False, "processing"), (False, "bound"),
-    (False, "not_found"), (False, "mismatch"), (False, "revoked"), (False, "missing"),
-    (False, "foreign"), (False, "duplicate"), (True, "completed"), (True, "failed"),
-    (True, "processing"), (True, "unbound"), (True, "not_found"), (True, "missing"),
+PENDING = tuple(f"telegram:jaap:exchange:{i}" for i in range(3))
+CHECKS = ["check"] * 3
+PROOF = ["bind", "success-2", "mark-1", "success-1"]
+INVALID_RECEIPTS = "settled dream receipts differ from exact cohort"
+
+
+@pytest.mark.parametrize("case", ["completed", "bound"])
+def test_completed_recovery_records_only_outstanding_sources(case):
+    result, calls, pending = _exercise(case, False)
+    settle = [] if case == "bound" else ["settle"]
+    assert result is True and not pending
+    assert calls == CHECKS + settle + ["read"] + CHECKS + PROOF + ["mark-0", "success-0", "finish"]
+
+
+@pytest.mark.parametrize("case,expected,after_check", [
+    ("failed", "dream operation has no completed proof", ["settle"]),
+    ("processing", "dream operation has no completed proof", ["settle"]),
+    ("not_found", False, ["settle"] + CHECKS),
+    ("mismatch", "dream operation no longer matches the original sources", []),
+    ("revoked", "dream storage is no longer available", ["settle", "read", "check"]),
+    *((case, INVALID_RECEIPTS, ["settle", "read"] + CHECKS) for case in ("missing", "foreign", "duplicate")),
 ])
-def test_recovery_and_erasure_have_exactly_the_same_effects(native, monkeypatch, erasing, case):
-    actual = _exercise(case, erasing)
-    monkeypatch.setattr(module, "_recovery", source)
-    assert actual == _exercise(case, erasing)
-    result, calls, pending = actual
-    if case in ("missing", "foreign", "duplicate", "mismatch", "revoked", "processing"):
-        assert isinstance(result, str) and "bind" not in calls and len(pending) == 3
-    if case == "bound":
-        assert "settle" not in calls
-    if case == "completed":
-        assert ("mark-0" in calls) != erasing
-        assert "mark-1" in calls and "mark-2" not in calls
-        assert not pending and calls[-1] == "finish"
-    if case == "not_found" and not erasing:
-        assert result is False and calls.count("check") == 6
+def test_unproven_recovery_leaves_the_queue_intact(case, expected, after_check):
+    result, calls, pending = _exercise(case, False)
+    assert result == expected and calls == CHECKS + after_check and pending == PENDING
 
 
-def test_late_poll_advances_before_failed_read(native, monkeypatch):
+@pytest.mark.parametrize("case,expected,calls,pending", [
+    ("completed", None, ["block", "settle", "read"] + PROOF + ["success-0", "finish"], ()),
+    ("failed", None, ["block", "settle"], PENDING[1:]),
+    ("processing", "native dream operation has not safely settled", ["block", "settle"], PENDING),
+    ("unbound", None, ["cancel"], PENDING[1:]),
+    ("not_found", None, ["block", "settle", "absent"], PENDING[1:]),
+    *((case, INVALID_RECEIPTS, ["block", "settle", "read"], PENDING)
+      for case in ("missing", "foreign", "duplicate")),
+])
+def test_erasure_never_marks_the_erased_source_retained(case, expected, calls, pending):
+    assert _exercise(case, True) == (expected, calls, pending)
+
+
+def test_late_poll_advances_before_failed_read(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
     find = []
@@ -142,3 +149,24 @@ def test_late_poll_advances_before_failed_read(native, monkeypatch):
     clock[0] += 1
     worker._read_late_receipts()
     assert find == ["", "blocked"]
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("replayed,count", [(True, 0), (False, 1), (False, 2), (True, 1), (False, 0), (False, 3)])
+def test_erasure_receipts_enforce_source_count_and_replay(raw, replayed, count):
+    receipt = SimpleNamespace(
+        operation_sha256="a" * 64, principal_sha256="b" * 64,
+        message_sha256=sha256(b"message").hexdigest(),
+        document_sha256=sha256(b"document").hexdigest(),
+        replayed=replayed, redacted_event_count=count,
+    )
+    validate = module.HindsightColdPathWorker._validate_erasure_receipt
+    kwargs: dict[str, Any] = dict(operation_sha256="a" * 64, principal_sha256="b" * 64, raw=raw)
+    source = "message" if raw else "document"
+    if (replayed, count) in ((True, 0), (False, 1)) or (raw and not replayed and count == 2):
+        validate(receipt, source=source, **kwargs)
+    else:
+        with pytest.raises(RuntimeError, match="erasure receipt is invalid"):
+            validate(receipt, source=source, **kwargs)
+    with pytest.raises(RuntimeError, match="erasure receipt is invalid"):
+        validate(receipt, source="different", **kwargs)

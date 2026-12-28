@@ -17,6 +17,10 @@ import espeakng_loader  # pyright: ignore[reportMissingImports]
 from fastapi.testclient import TestClient
 from playwright.sync_api import sync_playwright  # pyright: ignore[reportMissingImports]
 
+from tests.native_runtime import prepare_native_tests
+
+prepare_native_tests()
+
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
 from eva.operations.appliance_realtime_voice import _LoopbackEvaVoiceBridge
 from test_wall_voice_browser import clip_bytes, injection, instrument_wall
