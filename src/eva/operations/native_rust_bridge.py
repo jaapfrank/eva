@@ -7,6 +7,8 @@ library exposes the same policy kernel for native clients and diagnostics.
 from __future__ import annotations
 
 import ctypes
+from functools import cache
+from importlib import import_module
 import os
 from pathlib import Path
 import threading
@@ -105,23 +107,29 @@ def has_native_policy_abi() -> bool:
 
 
 def native_inventory(raw: str | bytes, *, wall: bool) -> bytes | None:
-    from importlib import import_module
-
     if not 1 <= len(raw) <= 8_388_608:
         return None
     data = raw.encode("utf-8") if isinstance(raw, str) else raw
     return import_module("eva_text_rs").inventory_projection(data, wall)
 
 
+@cache
+def _pcm():
+    native = import_module("eva_text_rs")
+    if getattr(native, "SPEECH_PCM_VERSION", None) != 1 or not all(
+        callable(getattr(native, symbol, None))
+        for symbol in ("pcm_peak", "PcmPacketizer", "DisplaySpeechWindow", "clean_text_for_tts")
+    ):
+        raise ImportError("Install the matching Eva PCM runtime")
+    return native
+
+
 def peak_s16le(pcm: bytes) -> int:
-    from eva.voice_service.pcm import peak_s16le as peak
-    return peak(pcm)
+    return _pcm().pcm_peak(pcm)
 
 
 def _floats(pcm: bytes, whisper: bool, detector: bool, margin: int):
-    from importlib import import_module
-
-    data, status = import_module("eva_text_rs").pcm_floats(pcm, whisper, detector, margin)
+    data, status = _pcm().pcm_floats(pcm, whisper, detector, margin)
     return (ctypes.c_float * (len(data) // 4)).from_buffer(data), status
 
 
@@ -133,9 +141,7 @@ def native_whisper_input(pcm: bytes) -> tuple[ctypes.Array[ctypes.c_float], int]
 
 
 def native_speech_level(pcm: bytes, target: float, upper: float, lower: float, ceiling: int) -> bytes:
-    from importlib import import_module
-
-    return import_module("eva_text_rs").pcm_level(bytes(pcm), target, upper, lower, ceiling)
+    return _pcm().pcm_level(bytes(pcm), target, upper, lower, ceiling)
 
 
 def native_silero_vad(pcm: bytes, functions: SileroFunctions, detector: ctypes.c_void_p) -> bytes | None:
@@ -165,6 +171,4 @@ def native_sherpa_input(pcm: bytes, *, detector: bool, margin: int) -> ctypes.Ar
 
 
 def native_speaker_edges(pcm: bytes) -> bytes:
-    from importlib import import_module
-
-    return import_module("eva_text_rs").pcm_edges(bytes(pcm))
+    return _pcm().pcm_edges(bytes(pcm))

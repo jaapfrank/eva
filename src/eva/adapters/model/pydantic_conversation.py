@@ -5,7 +5,7 @@ from __future__ import annotations
 from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, ordinary_length, native_text
 from eva.adapters.model.tool_namespaces import direct_tool_hints, preference_for_turn, presentation_rules
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
-from eva.application.character_style import PRIVATE_FILE, dialogue_direction, has_selected_style, personal_style, resolve_character
+from eva.application.character_style import PRIVATE_FILE, profile_reader, dialogue_direction, has_selected_style, personal_style, resolve_character
 from eva.adapters.model.private_contact import conversation_prompt, spoken_message, DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup, prepare_family_contact,
@@ -1760,6 +1760,7 @@ class PydanticConversationModel:
         )
         if current_voice_context() is not None and SPEAK_DESCRIPTOR.name in available_actions:
             pydantic_catalog = tuple(_voice_preamble_tool(tool) for tool in pydantic_catalog)
+        prompt = conversation_prompt(turn)
         selected_recent = recent_messages[-12:]
         # Unanswered retries can follow the latest assistant proposal. Keep that
         # proposal, its preceding user message and every subsequent message.
@@ -1808,7 +1809,7 @@ class PydanticConversationModel:
                 )
             try:
                 self._admit_request(self._phase_admission_body(
-                    prompt=conversation_prompt(turn), instructions=instructions,
+                    prompt=prompt, instructions=instructions,
                     tools=pydantic_catalog, completed_action=completed_action,
                     prior_actions=prior_actions,
                 ), autonomous=False)
@@ -1837,23 +1838,22 @@ class PydanticConversationModel:
                 omitted = True
         if read_overview and archive is not None and completed_action is not None:
             prior_actions = self._retain_working_reads(receipts, prior_actions, completed_action,
-                prompt=conversation_prompt(turn), instructions=instructions, tools=pydantic_catalog)
+                prompt=prompt, instructions=instructions, tools=pydantic_catalog)
         initial_output_limit = background_model_output_limit(turn)
         if initial_output_limit is None and self._resource_budget is not None and set(available_actions).intersection({"maak_en_publiceer_creatie", "beheer_wandscherm", "build_and_run_capability", "beheer_eva_extensies", "voer_systeem_en_engineering_uit", "aide2_zelfontwikkeling_en_herstel"}):
             initial_output_limit = max(self._resource_budget.max_output_tokens, 8192)
-        task_output_limit = (None if initial_output_limit is None else lambda: initial_output_limit if background_model_output_limit(turn) is None else background_model_output_limit(turn))
+        task_output_limit = (None if initial_output_limit is None else lambda: initial_output_limit if (limit := background_model_output_limit(turn)) is None else limit)
         usages: list[ConversationModelUsage] = []
         timings: list[ConversationModelTiming] = []
-        text, action_call, usage, timing = self._run_pydantic_phase(
-            prompt=conversation_prompt(turn),
-            instructions=instructions,
-            tools=pydantic_catalog,
-            completed_action=completed_action,
-            prior_actions=prior_actions,
-            cache_key=self._cache_key(turn),
-            output_tokens_limit=task_output_limit,
-            timeout_seconds_limit=lambda: background_model_time_limit(turn),
-        )
+        def run_phase(guidance: str):
+            return self._run_pydantic_phase(
+                prompt=prompt, instructions=guidance, tools=pydantic_catalog,
+                completed_action=completed_action, prior_actions=prior_actions,
+                cache_key=self._cache_key(turn), output_tokens_limit=task_output_limit,
+                timeout_seconds_limit=lambda: background_model_time_limit(turn),
+            )
+
+        text, action_call, usage, timing = run_phase(instructions)
         usages.append(usage)
         timings.append(timing)
         if (
@@ -1870,21 +1870,12 @@ class PydanticConversationModel:
                 raise ConversationModelError(
                     "conversation input budget exhausted before language repair", model_usage=used,
                 )
-            text, action_call, usage, timing = self._run_pydantic_phase(
-                prompt=conversation_prompt(turn),
-                instructions=(
-                    instructions
-                    + "\n\nJe vorige formulering bevatte onverwacht tekens uit een "
-                    "andere schrifttaal. Formuleer het antwoord opnieuw, volledig "
-                    "in natuurlijk Nederlands en zonder de inhoud of bewijsgrenzen "
-                    "te veranderen."
-                ),
-                tools=pydantic_catalog,
-                completed_action=completed_action,
-                prior_actions=prior_actions,
-                cache_key=self._cache_key(turn),
-                output_tokens_limit=task_output_limit,
-                timeout_seconds_limit=lambda: background_model_time_limit(turn),
+            text, action_call, usage, timing = run_phase(
+                instructions
+                + "\n\nJe vorige formulering bevatte onverwacht tekens uit een "
+                "andere schrifttaal. Formuleer het antwoord opnieuw, volledig "
+                "in natuurlijk Nederlands en zonder de inhoud of bewijsgrenzen "
+                "te veranderen."
             )
             usages.append(usage)
             timings.append(timing)
@@ -3769,8 +3760,7 @@ class PydanticConversationModel:
         )
 
 
-_LIVE_CHARACTER_CACHE_LOCK = threading.Lock()
-_LIVE_CHARACTER_CACHE: dict[str, tuple[float, int, dict[str, Any]]] = {}
+_read_live_json_cached = profile_reader(16, objects_only=True)
 _TECH_HOUSEHOLD_RULE_PREFIXES = (
     "het kerngezin bestaat uitsluitend uit",
     "andere personen (buren, familie, bezoekers",
@@ -3785,29 +3775,6 @@ _TECH_HOUSEHOLD_RULE_PREFIXES = (
     "eigen eva-modules",
     "volledige omgevingscontrole",
 )
-
-
-def _read_live_json_cached(path: Path) -> dict[str, Any] | None:
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    key = str(path)
-    with _LIVE_CHARACTER_CACHE_LOCK:
-        hit = _LIVE_CHARACTER_CACHE.get(key)
-        if hit is not None and hit[0] == st.st_mtime and hit[1] == st.st_size:
-            return hit[2]
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    with _LIVE_CHARACTER_CACHE_LOCK:
-        if len(_LIVE_CHARACTER_CACHE) > 16:
-            _LIVE_CHARACTER_CACHE.clear()
-        _LIVE_CHARACTER_CACHE[key] = (st.st_mtime, st.st_size, parsed)
-    return parsed
 
 
 def _live_eva_profile_instructions(memory: PresenceMemory | None = None, scene: str = "") -> str:

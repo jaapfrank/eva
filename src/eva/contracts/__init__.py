@@ -4,6 +4,8 @@ Import contract types from their focused modules.  The closed registry and
 canonical reader are exported here for wire boundaries and schema generation.
 """
 
+from typing import TYPE_CHECKING
+
 from .base import (
     CANONICAL_JSON_PROFILE,
     JSON_SAFE_INTEGER_MAX,
@@ -22,9 +24,24 @@ from .canonical_json import (
     parse_contract_bytes,
     require_canonical_bytes,
 )
-from .registry import CONTRACT_REGISTRY, schema_filename
 
-read_contract_bytes = contract_reader(CONTRACT_REGISTRY)
+if TYPE_CHECKING:
+    from .registry import CONTRACT_REGISTRY, read_contract_bytes, schema_filename
+
+
+def __getattr__(name: str):
+    # Basic JSON helpers are used throughout Eva. Only wire boundaries need all schemas.
+    if name not in {"CONTRACT_REGISTRY", "read_contract_bytes", "schema_filename"}:
+        raise AttributeError(name)
+    from . import registry
+    value = getattr(registry, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()).union(__all__))
+
 
 __all__ = [
     "CANONICAL_JSON_PROFILE",

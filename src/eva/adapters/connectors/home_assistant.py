@@ -82,27 +82,8 @@ def _conversation_schema(
     return schema
 
 
-def _conversation_tool(
-    name: str,
-    description: str,
-    properties: dict[str, dict[str, JsonValue]],
-    completion_guidance: str,
-) -> ConversationToolDescriptor:
-    return ConversationToolDescriptor(
-        name=name,
-        description=description,
-        input_schema={
-            "additionalProperties": False,
-            "properties": properties,
-            "required": list(properties),
-            "type": "object",
-        },
-        completion_guidance=completion_guidance,
-    )
-
-
 _CONVERSATION_TOOLS = (
-    _conversation_tool(
+    ConversationToolDescriptor.with_required_fields(
         "set_home_assistant_light",
         (
             "Zet een bestaande lamp of de lampen in een genoemde ruimte/groep aan of uit. Gebruik het doel "
@@ -130,7 +111,7 @@ _CONVERSATION_TOOLS = (
             "techniek tenzij daar expliciet om wordt gevraagd."
         ),
     ),
-    _conversation_tool(
+    ConversationToolDescriptor.with_required_fields(
         "set_home_assistant_switch",
         (
             "Zet precies één bestaand aan/uit-apparaat aan of uit, bijvoorbeeld "
@@ -161,7 +142,7 @@ _CONVERSATION_TOOLS = (
             "techniek tenzij daar expliciet om wordt gevraagd."
         ),
     ),
-    _conversation_tool(
+    ConversationToolDescriptor.with_required_fields(
         "read_home_assistant_history",
         (
             "Lees de echte providerhistorie van één genoemde lamp, schakelaar of "
@@ -194,7 +175,7 @@ _CONVERSATION_TOOLS = (
             "overgang is gevonden. Noem geen interne ID of techniek."
         ),
     ),
-    _conversation_tool(
+    ConversationToolDescriptor.with_required_fields(
         "read_home_assistant_state",
         (
             "Lees de actuele echte toestand van precies één lamp of schakelaar bij "

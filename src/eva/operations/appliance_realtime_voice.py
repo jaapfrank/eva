@@ -42,7 +42,7 @@ from eva.data_paths import model_provider_dir
 from eva.operations import realtime_voice_codec as voice_codec
 from eva.operations.voice_core_session import CoreTurns, media_instructions
 from eva.operations.realtime_dial import Dial, remaining, retire, send
-from eva.application.character_style import PRIVATE_FILE, personal_style, resolve_character
+from eva.application.character_style import PRIVATE_FILE, profile_reader, personal_style, resolve_character
 from eva.operations.voice_character import (
     CODEX_HANDOFF, PUBLIC_CODEX, SPOKEN_TURN, VOICE_DIRECTION, VOICE_IDENTITY, WARM_VOICE_ROLE,
     dialogue_cue, profile_direction, profile_name, public_voice,
@@ -108,29 +108,7 @@ _NEURAL_TTS_IN_FLIGHT: dict[tuple[str, str], Future[tuple[bytes, str] | None]] =
 _NEURAL_TTS_JOIN_TIMEOUT_S = 1.0
 _MAX_TTS_CACHE_ITEMS = 72
 
-_PERSON_CARD_VOICE_CACHE_LOCK = threading.Lock()
-_PERSON_CARD_VOICE_CACHE: dict[str, tuple[float, int, Any]] = {}
-
-
-def _read_voice_json_mtime_cached(path: Path) -> Any:
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    key = str(path)
-    with _PERSON_CARD_VOICE_CACHE_LOCK:
-        hit = _PERSON_CARD_VOICE_CACHE.get(key)
-        if hit is not None and hit[0] == st.st_mtime and hit[1] == st.st_size:
-            return hit[2]
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    with _PERSON_CARD_VOICE_CACHE_LOCK:
-        if len(_PERSON_CARD_VOICE_CACHE) > 24:
-            _PERSON_CARD_VOICE_CACHE.clear()
-        _PERSON_CARD_VOICE_CACHE[key] = (st.st_mtime, st.st_size, parsed)
-    return parsed
+_read_voice_json_mtime_cached = profile_reader(24)
 
 
 _HINDSIGHT_META_SUFFIX_RE = re.compile(
