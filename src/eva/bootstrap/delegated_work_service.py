@@ -388,7 +388,7 @@ class DelegatedWorkService:
             ) from error
         # Only one lane looks for work while the queue is empty. A successful
         # claim passes the polling turn on immediately, before the model runs.
-        from eva.operations.native_rust_bridge import worker_idle_delays
+        from eva.application.task_runtime import engine as task_engine
 
         native = self._drain_after is not None and os.environ.get("EVA_NATIVE_WORK_SCHEDULER") == "1"
         polling = asyncio.Lock()
@@ -396,7 +396,7 @@ class DelegatedWorkService:
         busy = 0
         idle_since = loop.time()
         idle_streak = 0
-        delays = () if native else worker_idle_delays(self._poll_interval_seconds, multi)
+        delays = () if native else task_engine().worker_idle_delays(self._poll_interval_seconds, multi)
 
         async def lane(worker):
             nonlocal idle_streak, busy, idle_since

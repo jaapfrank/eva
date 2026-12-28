@@ -12,6 +12,7 @@ mod authority;
 pub mod policy;
 mod boundary;
 mod channel;
+mod consolidation;
 mod context_plan;
 mod cycle;
 mod deferred_reads;
@@ -41,6 +42,7 @@ const CONTEXT: &str = "eva.bootstrap.dialogue_runtime";
 #[pymodule]
 fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     appliance::register(module)?;
+    consolidation::register(module)?;
     authority::register(module)?;
     runtime_tasks::register(module)?;
     scheduling::register(module)?;

@@ -92,3 +92,36 @@ def test_legacy_items_without_ids_preserve_identical_text():
     item = {"type": "message", "content": [{"text": "Again.", "annotations": []}]}
     event = {"type": "response.output_item.done", "item": item}
     assert parse_events([event, event])[0] == "Again.Again."
+
+
+def test_research_snapshots_replace_text_but_preserve_source_priority():
+    other = {"url": "https://example.com/other", "title": " Other "}
+    search = {"type": "web_search_call", "action": {"sources": [CITATION, other]}}
+    nested = {"url_citation": {**CITATION, "title": " " + "x" * 510}}
+    text, cited, consulted = parse_events([
+        {"type": "response.output_item.done", "item": search},
+        {"type": "response.output_text.annotation.added", "annotation": nested},
+        {"type": "response.completed", "response": {"output": [ITEM]}},
+        {"type": "response.completed", "response": {"output": [
+            {"type": "message", "content": [{"text": "Laatste."}]}
+        ]}},
+    ])
+    assert text == "Laatste."
+    assert [(s.url, s.title) for s in cited] == [(CITATION["url"], "x" * 500)]
+    assert [(s.url, s.title) for s in consulted] == [(other["url"], "Other")]
+
+
+def test_empty_delta_suppresses_fallback_and_bad_delta_fails():
+    from eva.adapters.model.pydantic_conversation import ConversationModelError
+
+    fallback = {"type": "response.output_item.done", "item": ITEM}
+    delta = {"type": "response.text.delta", "delta": ""}
+    assert parse_events([fallback, delta])[0] == ""
+    with pytest.raises(ConversationModelError, match="research text delta is invalid"):
+        parse_events([fallback, {**delta, "delta": 1}])
+
+
+def test_delta_preserves_unicode_and_escaped_surrogates_without_normalizing():
+    chunks = ["café", "\ud800", "🌿", "\udfff", "Z"]
+    events = [{"type": "response.output_text.delta", "delta": s} for s in chunks]
+    assert parse_events(events)[0] == "".join(chunks)

@@ -3,12 +3,16 @@
 use super::Obj;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PySet, PyString};
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("APPLIANCE_VERSION", 1)?;
+    m.add("STAGE_PROJECTION_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(stage_providers, m)?)?;
+    m.add_function(wrap_pyfunction!(stage_tasks, m)?)?;
+    m.add_function(wrap_pyfunction!(stage_welcomes, m)?)?;
     m.add_function(wrap_pyfunction!(client_permitted, m)?)?;
     m.add_function(wrap_pyfunction!(restore_sessions, m)?)?;
     m.add_function(wrap_pyfunction!(persist_sessions, m)?)?;
@@ -298,4 +302,177 @@ fn wall_health(value: &Obj<'_>) -> PyResult<String> {
         }
     }
     Ok(out.join(" "))
+}
+
+// Both the installer and the paired screen share this allowlist. A spoken
+// reply needs only readiness, so never project endpoints or labels there.
+#[pyfunction]
+fn stage_providers<'p>(
+    settings: &Dict<'p>,
+    logged_in: bool,
+    reply_only: bool,
+) -> PyResult<(bool, Bound<'p, PyList>)> {
+    let py = settings.py();
+    let out = PyList::empty(py);
+    let mut ready = logged_in;
+    if reply_only && ready {
+        return Ok((ready, out));
+    }
+    let Some(rows) = dict_field(settings, "connections")? else {
+        return Ok((ready, out));
+    };
+    let selected = settings.get_item("selected_id")?;
+    let fields = [
+        pyo3::intern!(py, "kind"),
+        pyo3::intern!(py, "label"),
+        pyo3::intern!(py, "model"),
+        pyo3::intern!(py, "endpoint"),
+    ];
+    for (id, value) in rows.iter() {
+        let Ok(row) = value.cast::<PyDict>() else {
+            continue;
+        };
+        let Some(enabled) = row.get_item(pyo3::intern!(py, "enabled"))? else {
+            continue;
+        };
+        if !enabled.is_truthy()? {
+            continue;
+        }
+        let state = row.get_item(pyo3::intern!(py, "check_state"))?;
+        if let Some(ref s) = state {
+            ready |= s.eq(pyo3::intern!(py, "ready"))?;
+        }
+        if reply_only {
+            if ready {
+                break;
+            }
+            continue;
+        }
+        let item = PyDict::new(py);
+        item.set_item(pyo3::intern!(py, "id"), &id)?;
+        for key in fields {
+            item.set_item(key, row.get_item(key)?)?;
+        }
+        item.set_item(pyo3::intern!(py, "check_state"), state)?;
+        item.set_item(
+            pyo3::intern!(py, "selected"),
+            match &selected {
+                Some(key) => key.eq(&id)?,
+                None => id.is_none(),
+            },
+        )?;
+        out.append(item)?;
+    }
+    Ok((ready, out))
+}
+
+fn text_or<'p>(
+    row: &Dict<'p>,
+    key: &Bound<'p, PyString>,
+    default: &Bound<'p, PyString>,
+) -> PyResult<Bound<'p, PyString>> {
+    if let Some(value) = row.get_item(key)? {
+        if value.is_truthy()? {
+            return value.str();
+        }
+    }
+    Ok(default.clone())
+}
+
+#[pyfunction]
+fn stage_welcomes<'p>(records: &Obj<'p>, now: i64) -> PyResult<Bound<'p, PyList>> {
+    let py = records.py();
+    let out = PyList::empty(py);
+    let empty = pyo3::intern!(py, "");
+    let pending = pyo3::intern!(py, "pending");
+    let status = pyo3::intern!(py, "status");
+    let completed = pyo3::intern!(py, "completed_at");
+    let keys = [
+        (pyo3::intern!(py, "welcome_id"), empty),
+        (pyo3::intern!(py, "member_name"), empty),
+        (pyo3::intern!(py, "role"), pyo3::intern!(py, "gezin")),
+    ];
+    for value in records.try_iter()? {
+        let value = value?;
+        let Ok(row) = value.cast::<PyDict>() else {
+            continue;
+        };
+        let expired = match row.get_item(pyo3::intern!(py, "expires_epoch"))? {
+            None => now >= 0,
+            Some(epoch) if epoch.is_instance_of::<PyInt>() => epoch.le(now)?,
+            Some(epoch) => py.get_type::<PyInt>().call1((epoch,))?.le(now)?,
+        };
+        let item = PyDict::new(py);
+        for (key, default) in keys {
+            item.set_item(key, text_or(row, key, default)?)?;
+        }
+        let expired_pending = expired
+            && match row.get_item(status)? {
+                Some(s) => s.eq(pending)?,
+                None => false,
+            };
+        item.set_item(
+            status,
+            if expired_pending {
+                pyo3::intern!(py, "expired").clone()
+            } else {
+                text_or(row, status, pending)?
+            },
+        )?;
+        let created = pyo3::intern!(py, "created_at");
+        item.set_item(created, text_or(row, created, empty)?)?;
+        item.set_item(completed, row.get_item(completed)?)?;
+        out.append(item)?;
+        if out.len() == 16 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+// The host must request the stage-only ledger first. Preserve stable ordering
+// on exact ties, count all unique running IDs, copy only displayed rows.
+#[pyfunction]
+fn stage_tasks<'p>(rows: &Bound<'p, PyList>) -> PyResult<Dict<'p>> {
+    let py = rows.py();
+    let mut order = Vec::with_capacity(rows.len());
+    for row in rows.iter() {
+        let row = row.cast_into::<PyDict>()?;
+        let running = match row.get_item(pyo3::intern!(py, "status"))? {
+            Some(s) => s.eq(pyo3::intern!(py, "running"))?,
+            None => false,
+        };
+        let started: i64 = match row.get_item(pyo3::intern!(py, "started_epoch_ms"))? {
+            Some(n) if n.is_truthy()? => {
+                if n.is_instance_of::<PyInt>() {
+                    n.extract()?
+                } else {
+                    py.get_type::<PyInt>().call1((n,))?.extract()?
+                }
+            }
+            _ => 0,
+        };
+        order.push((!running, Reverse(started), row));
+    }
+    order.sort_by_key(|(done, time, _)| (*done, *time));
+    let seen = PySet::empty(py)?;
+    let mut active = 0;
+    let items = PyList::empty(py);
+    for (done, _, row) in order {
+        let id = text_or(&row, pyo3::intern!(py, "task_id"), pyo3::intern!(py, ""))?;
+        if !id.is_truthy()? || seen.contains(&id)? {
+            continue;
+        }
+        seen.add(id)?;
+        if !done {
+            active += 1;
+        }
+        if items.len() < 18 {
+            items.append(row.copy()?)?;
+        }
+    }
+    let result = PyDict::new(py);
+    result.set_item("active_count", active)?;
+    result.set_item("items", items)?;
+    Ok(result)
 }

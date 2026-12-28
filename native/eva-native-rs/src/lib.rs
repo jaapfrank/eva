@@ -24,7 +24,7 @@ fn native_release_includes_split_sources() {
     for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs"), include_str!("neural.rs"), include_str!("silero.rs"), include_str!("enroll.rs"), include_str!("../../eva-dialogue-rs/src/gate.rs"), include_str!("wyoming.rs"), include_str!("../../eva-dialogue-rs/src/policy.rs")] {
         sha.update(source.replace('\r', "").as_bytes());
     }
-    assert_eq!(hex_digest(&sha.finalize()), "d72f62bebaf4dfae591688a62d4ae29732a5601c4ea4f411535095a33e93f23d");
+    assert_eq!(hex_digest(&sha.finalize()), "6275bcf09986ae66f9b23565f9b0f6dc834dfaee42bd83fac4dfb7a646fceda0");
 }
 
 mod wyoming;

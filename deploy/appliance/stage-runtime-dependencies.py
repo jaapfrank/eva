@@ -23,6 +23,7 @@ def export_sources(repo: Path, revision: str, dest: Path) -> None:
         subprocess.run([
             "git", "-c", f"safe.directory={repo}", "-C", str(repo), "archive", revision, "--",
             "src/eva", "native/eva-native-rs/src/wyoming.rs",
+            "native/eva-native-rs/src/inventory.rs", "native/eva-native-rs/src/schedule.rs",
             "native/eva-native-rs/src/voiceprint.rs",
             "native/eva-native-rs/src/speaker.rs",
             "native/eva-native-rs/src/enroll.rs",

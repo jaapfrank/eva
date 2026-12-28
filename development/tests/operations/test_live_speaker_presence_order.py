@@ -262,9 +262,13 @@ def test_core_and_audio_library_agree_on_all_microphone_states():
     from eva.application.task_runtime import engine
     from eva.operations.native_rust_bridge import get_native_rust_lib
 
+    import ctypes
+
     lib = get_native_rust_lib()
     if lib is None or not getattr(lib, "eva_voice_gate_v1", None):
         pytest.skip("native microphone gate unavailable")
+    lib.eva_voice_gate_v1.argtypes = [ctypes.c_double] * 3 + [ctypes.c_uint8] * 7
+    lib.eva_voice_gate_v1.restype = ctypes.c_int32
     outcomes = ("wait", "ready", "other_client", "probe_no_result", "probe_timeout",
                 "sample_expired", "different_turn", "sample_already_used", "no_sample")
     for latest, claimed, source in product((0., 1., 2.), (0., 1., 2.), range(3)):

@@ -161,3 +161,76 @@ def test_duplicate_earliest_night_breaks_streak_on_read_and_next_write(tracker):
     current = service.status(now=NIGHT + timedelta(days=6))["fase5b_acceptance"]
     assert current["consecutive_healthy_days"] == 6 and not current["ready_for_owner_signoff"]
     assert nightly(service, ledger, 6)["consecutive_healthy_days"] == 6
+
+
+def test_native_deduplication_preserves_threshold_spelling_and_character_budget():
+    from eva.application.task_runtime import engine
+
+    assert engine().CONSOLIDATION_VERSION == 1
+    words = [f"word{i}" for i in range(20)]
+    first = " ".join(words)
+    same = "\t".join(words[:17]).upper()
+    distinct = " ".join(words[:16])
+    assert engine().consolidation_strings([first, same, distinct], 16, None) == ([first, distinct], 1)
+    assert engine().consolidation_strings(
+        ["\x1c猫😀 ", "toolong", "é", "É"], 16, 6
+    ) == (["猫😀", "é"], 2)
+
+
+def test_native_memory_filters_finished_work_and_keeps_each_person_separate(tracker):
+    from eva.application.task_runtime import engine
+    from eva.operations.hermes_working_memory import normalize_person_key
+
+    doc = {
+        "environment_and_active_jobs": ["[X] oude taak", "(Klaar) project", "  open   werk", "Open werk"],
+        "person_preferences": {"owner": ["Thee"], "eigenaar": ["THEE", "Water"],
+                               "person:guest": ["Thee", "Koffie"], "guest": ["KOFFIE"]},
+    }
+    assert engine().consolidation_memory(doc, (12, 1200), (10, 900), normalize_person_key) == 5
+    assert doc == {
+        "environment_and_active_jobs": ["open werk"],
+        "person_preferences": {"owner": ["Thee", "Water"], "person:guest": ["Thee", "Koffie"]},
+    }
+
+
+def test_native_knowledge_deduplication_keeps_original_signature_and_metadata(tracker):
+    service, _, _ = tracker
+    path = service.mp_dir / "knowledge-bank.json"
+    first = {"title": " A B", "content": "Voorbeeld", "category": "Algemeen", "meta": "first"}
+    second = {**first, "title": "A  B"}
+    path.write_text(json.dumps({"items": {
+        "1": first, "2": {**first, "title": "a b", "meta": "later"},
+        "3": second, "4": {**first, "title": r"a\ssb"}, "bad": None,
+    }}))
+    assert service._consolidate_knowledge_bank() == 3
+    assert json.loads(path.read_text()) == {"items": {"1": first, "3": second}}
+    assert service._consolidate_knowledge_bank() == 0
+
+
+def test_native_task_retention_has_inclusive_cutoff_and_preserves_only_status(tracker):
+    service, _, _ = tracker
+    cutoff = int((NIGHT - timedelta(hours=48)).timestamp() * 1000)
+    path = service.mp_dir / "task-ledger.json"
+    rows = [
+        {"task_id": "expired", "status": "failed", "updated_epoch_ms": cutoff - 1},
+        {"task_id": "edge", "status": "completed", "updated_epoch_ms": cutoff, "prompt": "not retained"},
+        {"task_id": "active", "status": "running", "updated_epoch_ms": cutoff - 1},
+        *({"task_id": f"job-{i}", "status": "running"} for i in range(50)),
+    ]
+    path.write_text(json.dumps({"tasks": rows}))
+    assert service._consolidate_tasks(NIGHT) == len(rows) - 36
+    saved = json.loads(path.read_text())["tasks"]
+    assert [row["task_id"] for row in saved] == ["edge", "active", *(f"job-{i}" for i in range(34))]
+    assert "prompt" not in saved[0]
+    assert service._consolidate_tasks(NIGHT) == 0
+
+
+def test_native_day_history_retains_last_fourteen_and_merges_same_day_counts():
+    from eva.application.task_runtime import engine
+
+    days = [{"date": f"2026-10-{day:02}", "consolidation_pruned": 1} for day in range(20, 0, -1)]
+    entry = {"date": "2026-10-20", "consolidation_pruned": 3}
+    kept = engine().consolidation_history(days + [days[1]], entry, True)
+    assert len(kept) == 14 and kept[0]["date"] == "2026-10-07"
+    assert kept[-2] == {"date": "2026-10-19", "day_healthy": False, "duplicate": True}
+    assert kept[-1] is entry and entry["consolidation_pruned"] == 4
