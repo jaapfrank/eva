@@ -111,3 +111,19 @@ def test_claim_transition_never_replays_dispatch(compare, failure):
         return effects, report
 
     compare(simulate)
+
+
+def test_webhook_topic_keeps_case_and_python_whitespace(compare):
+    from eva.adapters.postgres.household_triggers import InMemoryHouseholdTriggerStore
+
+    def send(topic, configured):
+        store = InMemoryHouseholdTriggerStore()
+        store.add_trigger(principal_id="00000000-0000-0000-0000-000000000001",
+                          trigger_kind="webhook", name="news", match_config={"topic": configured},
+                          action_payload={"message": "test"}, now=NOW)
+        engine = EvaHeartbeatEngine(store, deliver_fn=lambda *_: True)
+        return [r.outcome for r in engine.ingest_event("webhook", {"topic": topic}, now=NOW)]
+
+    assert compare(send, "news\x1f", "news") == ["delivered"]
+    assert compare(send, "news", "\x1cnews") == ["delivered"]
+    assert compare(send, "News", "news") == []

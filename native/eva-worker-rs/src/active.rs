@@ -14,6 +14,7 @@ pub struct Active {
     selector: Selection,
     handshake: Option<bool>,
     waiting: Option<u8>,
+    pub hint_lost: bool,
     retry: Option<u8>,
     request: mpsc::SyncSender<()>,
     response: mpsc::Receiver<Result<u8>>,
@@ -33,6 +34,7 @@ impl Active {
             selector: Selection::new(profiles),
             handshake: None,
             waiting: None,
+            hint_lost: false,
             retry: None,
             request,
             response,
@@ -75,6 +77,12 @@ impl Active {
         }
         if let Some(lane) = self.waiting {
             let mask = match self.response.try_recv() {
+                Ok(Err(crate::queue::HINT_LOST)) => {
+                    self.waiting = None;
+                    self.hint_lost = true;
+                    self.schedule.quiesce(lane)?;
+                    return Ok(self.schedule.command(now));
+                }
                 Ok(result) => result?,
                 Err(TryRecvError::Empty) => return Ok(None),
                 Err(TryRecvError::Disconnected) => return Err("active queue lane stopped"),
@@ -141,6 +149,46 @@ mod tests {
         turn.try_recv().unwrap();
         result.send(Ok(0)).unwrap();
         assert_eq!(a.command(t), Ok(Some(DRAIN)));
+    }
+
+    #[test]
+    fn hint_loss_blocks_dispatch_until_every_claim_finishes() {
+        for failure in [
+            crate::queue::HINT_LOST,
+            "scope rejected",
+            "restore activation required",
+        ] {
+            let (send, turn) = mpsc::sync_channel(1);
+            let (result, receive) = mpsc::sync_channel(1);
+            let mut active = Active::new(3, 0.25, 1, send, receive);
+            let now = Instant::now();
+            active.event(0x93, now).unwrap();
+            for lane in 0..2 {
+                assert_eq!(active.command(now), Ok(None));
+                turn.try_recv().unwrap();
+                result.send(Ok(1)).unwrap();
+                assert_eq!(active.command(now), Ok(Some(0x40 + lane)));
+                active.event(CLAIMED + lane, now).unwrap();
+            }
+            assert_eq!(active.command(now), Ok(None));
+            turn.try_recv().unwrap();
+            result.send(Err(failure)).unwrap();
+            if failure != crate::queue::HINT_LOST {
+                assert_eq!(active.command(now), Err(failure));
+                assert!(!active.hint_lost);
+                continue;
+            }
+            assert_eq!(active.command(now), Ok(None));
+            assert!(active.hint_lost);
+            let later = now + Duration::from_secs(60);
+            active.event(0x31, later).unwrap();
+            assert_eq!(active.command(later), Ok(None));
+            assert_eq!(active.event(0x93, later), Ok(true));
+            active.event(0x30, later).unwrap();
+            assert_eq!(active.command(later), Ok(Some(DRAIN)));
+            assert_eq!(active.command(later), Ok(None));
+            assert!(turn.try_recv().is_err());
+        }
     }
 
     #[test]

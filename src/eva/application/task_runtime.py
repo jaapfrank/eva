@@ -19,6 +19,7 @@ def _load():
             "cron_next", "cron_parse",
             "routine_decision", "fit_private_recall",
             "heartbeat_tick", "execute_trigger", "ingest_event",
+            "mail", "calendar",
         )
     ):
         raise ImportError("Incompatible Eva background task library")

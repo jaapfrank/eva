@@ -4,6 +4,8 @@ use super::{Obj, PyDict, PyException};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
+#[path = "sources.rs"]
+pub(super) mod sources;
 const HEART: &str = "eva.application.eva_heartbeat";
 fn ordinary<T>(py: Python<'_>, r: PyResult<T>) -> PyResult<Option<T>> {
     match r {
@@ -169,6 +171,14 @@ pub(super) fn heartbeat_tick<'py>(
     w: &Obj<'py>,
     ts: &Obj<'py>,
 ) -> PyResult<Obj<'py>> {
+    // Record first use in the service journal, without task or household data.
+    static ENTERED: std::sync::Once = std::sync::Once::new();
+    ENTERED.call_once(|| {
+        if std::env::var_os("JOURNAL_STREAM").is_some() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "Eva Rust active: scheduled actions");
+        }
+    });
     let results = PyList::empty(py);
     // Each polling source has a separate error boundary. Preserve earlier
     // receipts if a later record fails or a source is temporarily offline.
@@ -218,9 +228,11 @@ fn raw(dict: &Obj<'_>, key: &str) -> PyResult<String> {
         value.str()?.extract()
     }
 }
-fn normal(s: &str) -> String {
+fn strip(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
-        .to_lowercase()
+}
+fn normal(s: &str) -> String {
+    strip(s).to_lowercase()
 }
 fn missing(s: &str) -> bool {
     matches!(s, "" | "unknown" | "unavailable")
@@ -297,7 +309,7 @@ pub(super) fn ingest_event<'py>(
     };
     let store = w.getattr("store")?;
     let (eid, old, new, topic, event_id) = if kind == "webhook" {
-        let topic = raw(payload, "topic")?.trim().to_owned();
+        let topic = strip(&raw(payload, "topic")?).to_owned();
         let mut id = raw(payload, "event_id")?;
         if id.is_empty() {
             id = format!("{topic}:{}", ts.call_method0("isoformat")?.str()?)
@@ -325,7 +337,7 @@ pub(super) fn ingest_event<'py>(
             let cfg = trig.getattr("match_config")?;
             let fp = if tk == "webhook" {
                 let target = raw(&cfg, "topic")?;
-                if !target.trim().is_empty() && target.trim() != topic {
+                if !strip(&target).is_empty() && strip(&target) != topic {
                     continue;
                 }
                 format!("webhook:{event_id}")

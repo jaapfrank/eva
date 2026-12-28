@@ -180,15 +180,41 @@ const READY: &str = "
           AND w.state = 'admitted'
           AND (w.lease_owner IS NULL OR w.lease_expires_at < date_trunc('second', now()))";
 
+pub const HINT_LOST: &str = "read-only queue connection unavailable";
+
+// Only transport loss or a cancelled read may quiesce the current generation.
+// Missing scope rows, invalid restore state and permission errors are fatal.
+fn read_error(error: postgres::Error, context: &'static str) -> &'static str {
+    use postgres::error::SqlState;
+    use std::error::Error;
+    if error.is_closed()
+        || matches!(
+            error.code(),
+            Some(
+                &SqlState::ADMIN_SHUTDOWN
+                    | &SqlState::CRASH_SHUTDOWN
+                    | &SqlState::CONNECTION_FAILURE
+                    | &SqlState::CONNECTION_EXCEPTION
+                    | &SqlState::QUERY_CANCELED
+            )
+        )
+        || (error.code().is_none() && error.source().is_some_and(|e| e.is::<std::io::Error>()))
+    {
+        HINT_LOST
+    } else {
+        context
+    }
+}
+
 pub fn pending(client: &mut Client, plan: &Plan) -> Result<(u8, Option<String>)> {
     let mut tx = client
         .build_transaction()
         .read_only(true)
         .start()
-        .map_err(|_| "read transaction failed")?;
+        .map_err(|e| read_error(e, "read transaction failed"))?;
     let active = tx
         .query_one(ACTIVATED, &[])
-        .map_err(|_| "restore verification failed")?;
+        .map_err(|e| read_error(e, "restore verification failed"))?;
     if !active
         .try_get::<_, bool>(0)
         .map_err(|_| "restore status invalid")?
@@ -196,10 +222,10 @@ pub fn pending(client: &mut Client, plan: &Plan) -> Result<(u8, Option<String>)>
         return Err("restore activation required");
     }
     tx.batch_execute("SET LOCAL ROLE eva_runtime")
-        .map_err(|_| "scoped role unavailable")?;
+        .map_err(|e| read_error(e, "scoped role unavailable"))?;
     let ids = tx
         .query_one(SCOPE, &[&plan.tenant, &plan.installation])
-        .map_err(|_| "scope rejected")?;
+        .map_err(|e| read_error(e, "scope rejected"))?;
     if ids.try_get::<_, &str>(0).ok() != Some(plan.tenant.as_str())
         || ids.try_get::<_, &str>(1).ok() != Some(plan.installation.as_str())
     {
@@ -207,8 +233,9 @@ pub fn pending(client: &mut Client, plan: &Plan) -> Result<(u8, Option<String>)>
     }
     let row = tx
         .query_one(READY, &[&plan.tenant, &plan.installation, &plan.selectors])
-        .map_err(|_| "queue unavailable")?;
-    tx.commit().map_err(|_| "read transaction lost")?;
+        .map_err(|e| read_error(e, "queue unavailable"))?;
+    tx.commit()
+        .map_err(|e| read_error(e, "read transaction lost"))?;
     Ok((
         u8::try_from(
             row.try_get::<_, i32>(0)

@@ -232,7 +232,17 @@ class EvaHeartbeatEngine:
                 text = text.replace("{" + key + "}", str(val))
         return text
 
+    def _reserve_mail_poll(self, ts: datetime) -> bool:
+        with self._state_lock:
+            if self._last_mail_poll is not None and (ts - self._last_mail_poll).total_seconds() < self._mail_poll_interval:
+                return False
+            self._last_mail_poll = ts
+            return True
+
     def _tick_agentmail(self, ts: datetime, results: list[TriggerFireResult]) -> None:
+        if task_runtime.engine is not None:
+            task_runtime.engine.mail(self, ts, results)
+            return
         if self._agentmail_reader is None or self._agentmail_owner_principal_id is None:
             return
         # Strictly owner-scoped: never leak owner's private AgentMail inbox to other principals
@@ -243,10 +253,8 @@ class EvaHeartbeatEngine:
         )
         if not mail_triggers:
             return
-        with self._state_lock:
-            if self._last_mail_poll is not None and (ts - self._last_mail_poll).total_seconds() < self._mail_poll_interval:
-                return
-            self._last_mail_poll = ts
+        if not self._reserve_mail_poll(ts):
+            return
         try:
             messages = self._agentmail_reader(5) or []
         except Exception:
@@ -271,6 +279,9 @@ class EvaHeartbeatEngine:
                     results.append(self._execute_trigger(fired, now=ts, event_context={"message_id": mid, "sender": sender, "subject": subject}))
 
     def _tick_calendar(self, ts: datetime, results: list[TriggerFireResult]) -> None:
+        if task_runtime.engine is not None:
+            task_runtime.engine.calendar(self, ts, results)
+            return
         if self._calendar_reader is None:
             return
         cal_triggers = self.store.list_triggers(status="active", trigger_kind="calendar")

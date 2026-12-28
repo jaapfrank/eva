@@ -14,6 +14,7 @@ const KEEP_WARM: Duration = Duration::from_secs(2);
 enum Phase {
     Waiting,
     Active,
+    Quiescing,
     Drain,
     Closing,
 }
@@ -58,7 +59,10 @@ impl Dispatch {
             return Ok(true);
         }
         let lane = byte & 15;
-        if self.phase != Phase::Active || lane >= self.lanes {
+        if lane >= self.lanes
+            || !(self.phase == Phase::Active
+                || (self.phase == Phase::Quiescing && byte & 0xf0 == FINISHED))
+        {
             return Err("invalid executor state");
         }
         match byte & 0xf0 {
@@ -99,8 +103,19 @@ impl Dispatch {
         Ok(false)
     }
 
+    /// The reserved poll has not reached the executor. Retire that poll
+    /// and wait for every *confirmed* claim to finish before sending DRAIN.
+    pub fn quiesce(&mut self, lane: u8) -> Result<()> {
+        if self.phase != Phase::Active || self.polling != Some(lane) {
+            return Err("unmatched queue read");
+        }
+        self.polling = None;
+        self.phase = Phase::Quiescing;
+        Ok(())
+    }
+
     pub fn command(&mut self, now: Instant) -> Option<u8> {
-        if self.phase == Phase::Drain {
+        if self.phase == Phase::Drain || (self.phase == Phase::Quiescing && self.busy == 0) {
             self.phase = Phase::Closing;
             return Some(DRAIN);
         }

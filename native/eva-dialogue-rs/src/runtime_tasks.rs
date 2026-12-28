@@ -21,6 +21,8 @@ mod sensory;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TASK_RUNTIME_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(heartbeat::sources::mail, m)?)?;
+    m.add_function(wrap_pyfunction!(heartbeat::sources::calendar, m)?)?;
     m.add_function(wrap_pyfunction!(sensory::routine_decision, m)?)?;
     m.add_function(wrap_pyfunction!(sensory::fit_private_recall, m)?)?;
     m.add_function(wrap_pyfunction!(heartbeat::execute_trigger, m)?)?;
@@ -86,6 +88,14 @@ fn blocker<'py>(w: &Obj<'py>) -> PyResult<Obj<'py>> {
 
 #[pyfunction]
 fn sensory_once<'py>(py: Python<'py>, w: &Obj<'py>, now: &Obj<'py>) -> PyResult<Obj<'py>> {
+    // Record first use in the service journal, without task or household data.
+    static ENTERED: std::sync::Once = std::sync::Once::new();
+    ENTERED.call_once(|| {
+        if std::env::var_os("JOURNAL_STREAM").is_some() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "Eva Rust active: sensory checks");
+        }
+    });
     let now = w.call_method1("_current_time", (now,))?;
     if !w.getattr("_context_review_authorizer")?.is_none()
         && !w.call_method0("_model_access_ready")?.is_truthy()?

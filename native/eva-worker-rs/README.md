@@ -64,6 +64,12 @@ Rust geeft telkens één werkplek toestemming om te zoeken.
 Zodra de opslag een claim heeft bevestigd, mag de volgende vrije werkplek
 zoeken. Een actieve claim blijft bezet tot de uitvoerder is teruggekeerd.
 
+Bij verlies van de alleen-lezen verbinding tijdens de uitvoering geeft de
+dienst HTTP 503 en start hij geen nieuwe claims. Lopende opdrachten mogen
+afronden. Daarna opent Rust de verbinding opnieuw en controleert de
+herstelstatus en de tenant en installatie vóór de volgende opdracht.
+Een afgewezen bevoegdheid of een herstelblokkade stopt de uitvoering direct.
+
 Behoud in systemd `KillMode=control-group`, `TimeoutStopSec=25s` en
 `SendSIGKILL=yes`. SIGTERM bereikt de uitvoerder direct. Rust wacht tot
 23 seconden op afronding en geeft een vastgelopen proces na SIGKILL nog

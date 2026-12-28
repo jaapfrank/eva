@@ -89,7 +89,7 @@ fn execute(
     health: &Health,
     stop: &AtomicBool,
     db: &mut postgres::Client,
-) -> Result<()> {
+) -> Result<bool> {
     thread::scope(|scope| {
         let (send, turn) = mpsc::sync_channel(1);
         let (result, receive) = mpsc::sync_channel(1);
@@ -104,8 +104,10 @@ fn execute(
                 }
             })
             .map_err(|_| "cannot start active queue lane")?;
-        let dispatch = active::Active::new(plan.lanes, plan.interval, plan.count(), send, receive);
-        monitor(python, plan, health, stop, dispatch)
+        let mut dispatch =
+            active::Active::new(plan.lanes, plan.interval, plan.count(), send, receive);
+        monitor(python, plan, health, stop, &mut dispatch)?;
+        Ok(dispatch.hint_lost)
     })
 }
 
@@ -114,7 +116,7 @@ fn monitor(
     plan: &Plan,
     health: &Health,
     stop: &AtomicBool,
-    mut dispatch: active::Active,
+    dispatch: &mut active::Active,
 ) -> Result<()> {
     health.update(Phase::Attention, Duration::ZERO);
     let (mut heartbeats, channel) = UnixStream::pair().map_err(|_| "heartbeat unavailable")?;
@@ -186,7 +188,10 @@ fn monitor(
         let now = Instant::now();
         for &byte in &status[..count] {
             match dispatch.event(byte, now) {
-                Ok(true) => health.update(Phase::Executing, Duration::from_secs(2)),
+                Ok(true) if !dispatch.hint_lost => {
+                    health.update(Phase::Executing, Duration::from_secs(2))
+                }
+                Ok(true) => {}
                 Ok(false) => {}
                 Err(message) => {
                     terminate(&mut child);
@@ -202,6 +207,9 @@ fn monitor(
                     return Err(message);
                 }
             };
+            if dispatch.hint_lost {
+                health.update(Phase::Attention, Duration::ZERO);
+            }
             if let Some(command) = command {
                 if heartbeats.write_all(&[command]).is_err() {
                     terminate(&mut child);
@@ -303,13 +311,16 @@ fn run(stop: &AtomicBool) -> Result<()> {
             initial = false;
             observed = generation;
             if eligible || recheck {
-                if eligible {
-                    execute(&python, &plan, &health, stop, &mut db)?;
-                }
+                let reconnect = eligible && execute(&python, &plan, &health, stop, &mut db)?;
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
                 health.update(Phase::Attention, Duration::ZERO);
+                if reconnect {
+                    // The old executor has exited. Reopen the protected DSN,
+                    // then check restore, scope and eligibility from scratch.
+                    db = queue::startup(stop, false)?;
+                }
                 // Avoid composing a second Python generation just to refresh
                 // an empty queue. Future tasks still undergo full release
                 // validation in the executor before any lane may claim.

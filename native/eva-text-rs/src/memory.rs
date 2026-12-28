@@ -126,6 +126,14 @@ fn recover(w: &Obj<'_>, queue: &Obj<'_>) -> PyResult<bool> {
 
 #[pyfunction]
 pub(super) fn memory_run(w: &Obj<'_>) -> PyResult<()> {
+    // Record first use in the service journal, without task or household data.
+    static ENTERED: std::sync::Once = std::sync::Once::new();
+    ENTERED.call_once(|| {
+        if std::env::var_os("JOURNAL_STREAM").is_some() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "Eva Rust active: memory queue");
+        }
+    });
     let idle = w.getattr("_idle_seconds")?.extract::<f64>()?;
     let queue = w.getattr("_queue")?;
     let empty = w.py().import("queue")?.getattr("Empty")?;
@@ -182,6 +190,14 @@ pub(super) fn memory_run(w: &Obj<'_>) -> PyResult<()> {
 
 #[pyfunction]
 pub(super) fn memory_services(w: &Obj<'_>, tasks: &Obj<'_>) -> PyResult<()> {
+    // Record first use in the service journal, without task or household data.
+    static ENTERED: std::sync::Once = std::sync::Once::new();
+    ENTERED.call_once(|| {
+        if std::env::var_os("JOURNAL_STREAM").is_some() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "Eva Rust active: service loop");
+        }
+    });
     let mut streak: u8 = 0;
     let sentinel = (
         w.py().None(),

@@ -219,9 +219,34 @@ def verify(binary, container, root, password):
                 assert phase("executing") and not list(root.glob("cancelled-*"))
                 attempts = (root / "attempts").read_text().splitlines()
                 assert set(attempts[6:]) == {"3"}
+                # Drop the *read-only hint* session only in this disposable
+                # fixture. Do not lose or re-run the existing provider call.
+                terminated = db.execute("""
+                    SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                    WHERE application_name = 'eva-worker-rs' AND datname = current_database()
+                """).fetchall()
+                assert terminated == [(True,)]
+                wait_for(lambda: phase("attention"))
+                (root / "claim-1").touch()
+                db.execute(insert, (tenant, installation, "admitted", None, None, Jsonb(rotated)))
+                time.sleep(2.35)
+                assert phase("attention") and worker.poll() is None
+                assert not list(root.glob("cancelled-*"))
+                assert not (root / "busy-claim-1").exists()
+                assert (root / "attempts").read_text().splitlines() == attempts
+                db.execute("DELETE FROM eva_core.delegated_work_runs")
+                (root / "release").touch()
+                wait_for(lambda: (root / "complete-claim-0").exists() and phase("standby"))
+                assert len((root / "starts").read_text().splitlines()) == 2
+                assert not list(root.glob("cancelled-*"))
+                assert (root / "attempts").read_text().splitlines() == attempts
+                print("hint disconnected: no new claim, active call finished, standby reconnected")
+                (root / "release").unlink()
+                db.execute(insert, (tenant, installation, "admitted", None, None, Jsonb(rotated)))
+                wait_for(lambda: (root / "busy-claim-1").exists() and phase("executing"))
                 worker.terminate()
                 assert worker.wait(timeout=8) == 0
-                assert (root / "cancelled-claim-0").exists()
+                assert (root / "cancelled-claim-1").exists()
             finally:
                 if worker.poll() is None:
                     worker.terminate()
@@ -284,7 +309,7 @@ def verify(binary, container, root, password):
         db.execute("INSERT INTO eva_core.restore_activation VALUES (true, NULL, 0)")
         assert subprocess.run(cmd + ["--check"], cwd=root, env=env,
                               capture_output=True, check=False, timeout=15).returncode != 0
-        assert len((root / "starts").read_text().splitlines()) == 2
+        assert len((root / "starts").read_text().splitlines()) == 3
 
 
 def main():
