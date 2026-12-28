@@ -234,3 +234,23 @@ def test_native_day_history_retains_last_fourteen_and_merges_same_day_counts():
     assert len(kept) == 14 and kept[0]["date"] == "2026-10-07"
     assert kept[-2] == {"date": "2026-10-19", "day_healthy": False, "duplicate": True}
     assert kept[-1] is entry and entry["consolidation_pruned"] == 4
+
+
+def test_unpaired_surrogates_do_not_erase_records_or_abort_other_nightly_work(tracker):
+    service, ledger, _ = tracker
+    files = {
+        service.mp_dir / "owner-person-card.json": {"facts": ["one", "one", "\ud800"]},
+        service.mp_dir / "knowledge-bank.json": {"items": {"1": {"title": "\udfff"}}},
+        service.fase5b_file: {"daily_log": [{"date": "\ud800", "day_healthy": True}]},
+    }
+    for path, data in files.items():
+        path.write_text(json.dumps(data))
+    result = nightly(service, ledger, 0)
+    assert result["consecutive_healthy_days"] == 0
+    assert result["daily_log"][-1]["day_healthy"] is False
+    assert all(path.read_text() == json.dumps(data) for path, data in files.items())
+    # A legitimate escaped surrogate pair decodes to an ordinary emoji.
+    owner = service.mp_dir / "owner-person-card.json"
+    owner.write_text(json.dumps({"facts": ["😀", "😀"]}))
+    assert service._consolidate_owner_person_card() == 1
+    assert json.loads(owner.read_text()) == {"facts": ["😀"]}

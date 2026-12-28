@@ -79,7 +79,12 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     if not path.is_file() or path.is_symlink():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        # Escaped unpaired surrogates survive json.loads but cannot be written
+        # as UTF-8. Leave the entire document untouched, including other rows.
+        if r"\ud" in raw or r"\uD" in raw:
+            json.dumps(data, ensure_ascii=False).encode("utf-8")
         return data if isinstance(data, dict) else None
     except Exception:
         return None
@@ -471,7 +476,9 @@ class SleepTimeConsolidator:
             "rust_edge_active": rust_edge_live,
         }
 
-        existing = _read_json(self.fase5b_file) or {}
+        existing = _read_json(self.fase5b_file)
+        damaged = existing is None and self.fase5b_file.exists()
+        existing = existing or {}
         ordered_days = engine().consolidation_history(existing.get("daily_log") or [], day_entry, persist)
         snap = {
             "contract": "EvaFase5BAcceptance/v1",
@@ -481,7 +488,10 @@ class SleepTimeConsolidator:
         }
         self._verify_streak(snap, now_utc, recording=persist)
         day_entry["day_healthy"] = bool(snap["consecutive_healthy_days"])
-        if persist:
+        if damaged:
+            snap.update(consecutive_healthy_days=0, ready_for_owner_signoff=False)
+            day_entry["day_healthy"] = False
+        elif persist:
             _atomic_write_json_0600(self.fase5b_file, snap)
         return snap
 
