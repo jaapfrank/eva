@@ -717,3 +717,20 @@ def test_security_review_regressions_c01_c02_h01_h04_m01_m02(
     )
     assert unavailable.status_code == 503
     assert "cam_unbound" not in hp.vault.list_metadata()
+
+
+def test_motion_updates_pulse_without_reading_dashboard_or_vault(tmp_path, monkeypatch) -> None:
+    pulse = LivingEntityPulseEngine()
+    monkeypatch.setattr(LivingEntityPulseEngine, "_singleton", pulse)
+    manager = HomeProprioceptionManager(tmp_path)
+    monkeypatch.setattr(manager, "status", lambda **kw: pytest.fail("unnecessary dashboard read"))
+    monkeypatch.setattr(PreLlmCredentialVault, "list_metadata", lambda self: pytest.fail("unexpected vault read"))
+    start = datetime(2026, 12, 1, tzinfo=UTC)
+    for seconds, room, value, peak in ((0, "a", 1, 0.92), (0, "b", 0, 0.92), (600, "b", 0, 0)):
+        before = pulse.snapshot().drives.anticipation
+        manager.ingest_signal_sample(
+            room_id=room, source_id="pir", metric_kind="motion_binary", value=value,
+            now=start + timedelta(seconds=seconds),
+        )
+        expected = 0.7 * before + 0.3 * (0.30 + 0.55 * peak)
+        assert pulse.snapshot().drives.anticipation == pytest.approx(expected)

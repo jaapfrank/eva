@@ -28,3 +28,13 @@
 !native/eva-dialogue-rs/src/**
 !native/eva-text-rs/src/**
 native/*/target/
+!deploy/voice-session/
+!deploy/voice-session/requirements*.lock
+!deploy/voice-session/vendor/livekit-client.js
+!deploy/voice-session/vendor/livekit-1.13.6/**
+!deploy/voice-session/livekit-source/go.*
+!deploy/native-speaker/codex_service.py
+!deploy/native-speaker/speaker_endpoint.py
+!deploy/home-assistant/custom_components/eva2_voice/client.py
+!development/archive/history/eva2/experiments/native-duplex-v1/*.py
+!wheels/*.whl

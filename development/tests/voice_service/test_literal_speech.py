@@ -323,3 +323,26 @@ async def test_oversized_late_token_is_rejected_before_any_partial_output():
         assert not session._literal_tts.texts and not session.source.frames
         assert handle.interrupted
     finally:await session.aclose()
+
+
+def test_literal_offers_have_a_hard_unicode_limit_and_no_clause_preference():
+    from eva.voice_service.literal_speech import literal_parts
+    line = 'Één, ' + '🎙' * 1994 + '\u2003'
+    assert literal_parts(line + 'einde') == (line, 'einde')
+    first = 'Klaar!”)\x1e\u2009'
+    assert literal_parts(first + line) == (first, line)
+    assert ''.join(literal_parts('a b ' * 4096)) == 'a b ' * 4096
+
+
+@pytest.mark.parametrize('text', [None, '', '\x1c\u2003', 'ab' * 8192 + 'a'])
+def test_literal_rejects_empty_or_out_of_range_before_offering(text):
+    from eva.voice_service.literal_speech import literal_parts
+    with pytest.raises(ValueError, match='exceeds its bound'):
+        literal_parts(text)
+
+
+@pytest.mark.parametrize('text', ['a' + ' ' * 2000, ' ' * 2000 + 'a', '🎙' * 2001])
+def test_literal_rejects_a_whitespace_only_offer_or_oversized_token(text):
+    from eva.voice_service.literal_speech import literal_parts
+    with pytest.raises(ValueError, match='no safe word boundary'):
+        literal_parts(text)

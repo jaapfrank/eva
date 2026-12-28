@@ -1010,3 +1010,21 @@ async def test_retired_render_without_matching_terminal_closes_before_next_offer
     assert renderer.closed and renderer.output_suppressed
     assert sent.empty()
     await renderer.aclose()
+
+
+def test_realtime_parts_count_unicode_and_keep_quote_and_whitespace_runs():
+    from eva.voice_service.codex_media import speech_parts
+    first = '🎙 Éva?”)\x1e\u2009'
+    later = 'Dan, verder praten.'
+    assert list(speech_parts(first + later, limit=len(first) + 5)) == [
+        first, 'Dan, ', 'verder praten.'
+    ]
+    text = 'ééé \u2002🎙\x1cwoord  verder'
+    assert list(speech_parts(text, word_limit=2)) == ['ééé \u2002🎙\x1c', 'woord  verder']
+    assert list(speech_parts('🎙🎙🎙\t\n😀', limit=3)) == ['🎙🎙🎙\t\n', '😀']
+    assert list(speech_parts('')) == []
+
+
+def test_realtime_native_offer_budget_can_end_inside_a_whitespace_run():
+    from eva.voice_service.codex_media import speech_parts
+    assert list(speech_parts('Nu!  Later', limit=4)) == ['Nu! ', ' ', 'Later']

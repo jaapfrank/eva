@@ -104,6 +104,18 @@ mod tests {
     }
 }
 
+// Compare to the inclusive deadline. Subtraction can turn a 35 s interval
+// into 35.000000000000014 on a host with a short uptime.
+pub(super) fn fresh(stamp: f64, now: f64, ttl: f64) -> bool {
+    stamp.is_finite()
+        && now.is_finite()
+        && ttl.is_finite()
+        && stamp >= 0.
+        && ttl >= 0.
+        && now >= stamp
+        && now <= stamp + ttl
+}
+
 /// Decide whether a new observation can replace the display state.
 /// 0 = ordinary unknown, 1 = verified household candidate, 2 = household
 /// tie, 3 = silence. Only an independent verification can start a window.
@@ -138,8 +150,7 @@ pub extern "C" fn eva_voice_publication_v1(
     {
         return IGNORE;
     }
-    let age = now - confirmed;
-    let recent = bound == 1 && continuing == 1 && confirmed >= 0. && age >= 0. && age <= ttl;
+    let recent = bound == 1 && continuing == 1 && fresh(confirmed, now, ttl);
     if started < latest.max(probe) {
         return if same_input == 0 && (kind == 3 || (kind == 2 && recent)) {
             CANCEL_INPUT
@@ -177,4 +188,13 @@ fn only_fresh_evidence_extends_a_display_lease() {
         eva_voice_publication_v1(1., 2., 0., 3., 1., 35., 2, 1, 1, 1),
         0
     );
+}
+
+#[test]
+fn ambiguous_voice_is_held_exactly_through_the_deadline() {
+    let confirmed = 111.11_f64;
+    let end = confirmed + 35.;
+    let check = |now| eva_voice_publication_v1(now, 0., 0., now, confirmed, 35., 2, 1, 1, 0);
+    assert_eq!(check(end), 4);
+    assert_eq!(check(f64::from_bits(end.to_bits() + 1)), 2);
 }

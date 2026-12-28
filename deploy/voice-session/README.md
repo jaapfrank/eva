@@ -24,6 +24,8 @@ Voer vanuit eva2 `python deploy/voice-session/fetch_vendor.py` uit. Het script c
 
 LiveKit Agents, de server en de browserclient worden hergebruikt onder hun upstreamlicenties; Silero VAD wordt via de officiële LiveKit-plugin geladen. fetch_vendor.py bevat de exacte release-URL’s en integriteitswaarden. Distribueer upstreamlicenties en notices mee wanneer deze lokale installatie als pakket wordt verspreid.
 
+Alle drie de media-images bouwen de Rust-bibliotheek voor de tekstverdeling uit de vastgelegde bronversies. De basis controleert de gewone spraakroute. Bouw de optionele lagen in volgorde van de basis via `Dockerfile.speaker` naar `Dockerfile.codex`. Geef elke laag de onveranderlijke image-ID van de voorgaande laag als `EVA_VOICE_MEDIA_BASE`. De laatste laag verwacht de Linux-wheels uit `requirements-codex.lock` in `wheels/` onder de projectmap. Alleen deze laag heeft de extra WebRTC-afhankelijkheden nodig. De bouw controleert de geladen bibliotheek en beide manieren om tekst te verdelen. Gebruik voor een offline bouw dezelfde vooraf gevulde Docker-cache voor de Rust-laag.
+
 ## Configuratie
 
 compose.yaml verwacht EVA_LIVEKIT_IMAGE en EVA_VOICE_MEDIA_IMAGE als onveranderlijke lokale image-ID, EVA_VOICE_STATE als private permanente map, en EVA_VOICE_CORE_SLOT_DIRECTORY als de actieve beheerde kernslotmap. Geheimen horen niet in git of commandoregeluitvoer. De permanente map bevat media-config.json, livekit-secret, livekit.yaml en policy/current.json. Gebruik eigenaar UID 65532, maprechten 0700 en bestandsrechten 0600.

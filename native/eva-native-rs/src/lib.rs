@@ -39,19 +39,20 @@ pub fn hex_digest(bytes: &[u8]) -> String {
 
 // The existing appliance and CI source stamp both include lib.rs. Bind the
 // split modules to it so the release check rejects stale prebuilt binaries.
-// Refresh with: cat src/{inventory,schedule,voiceprint,speaker,speech_pcm,neural,silero,enroll,gate,wyoming}.rs | tr -d '\r' | sha256sum
+// Refresh with: cat src/{inventory,schedule,voiceprint,speaker,speech_pcm,neural,silero,enroll}.rs ../eva-dialogue-rs/src/gate.rs src/wyoming.rs | tr -d '\r' | sha256sum
 #[test]
 fn native_release_includes_split_sources() {
     use sha2::{Digest, Sha256};
     let mut sha = Sha256::new();
-    for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs"), include_str!("neural.rs"), include_str!("silero.rs"), include_str!("enroll.rs"), include_str!("gate.rs"), include_str!("wyoming.rs")] {
+    for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs"), include_str!("neural.rs"), include_str!("silero.rs"), include_str!("enroll.rs"), include_str!("../../eva-dialogue-rs/src/gate.rs"), include_str!("wyoming.rs")] {
         sha.update(source.replace('\r', "").as_bytes());
     }
-    assert_eq!(hex_digest(&sha.finalize()), "3ad15ce9806909cbbc3df9d25ba8d231ac2ad67642ae1ce19e57857ab495ea2f");
+    assert_eq!(hex_digest(&sha.finalize()), "c66733388abb1a1197c1e413333a43fb13418f53933f86c99e9c6a8608210588");
 }
 
 mod wyoming;
 mod enroll;
+#[path = "../../eva-dialogue-rs/src/gate.rs"]
 mod gate;
 mod silero;
 mod neural;

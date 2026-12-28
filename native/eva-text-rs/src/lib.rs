@@ -287,6 +287,9 @@ fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INTERFACE_VERSION", 1)?;
     voice::register(m)?;
     m.add_class::<speech::SpeechChunks>()?;
+    m.add("RENDER_PARTS_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(speech::render_parts, m)?)?;
+    m.add_function(wrap_pyfunction!(speech::literal_parts, m)?)?;
     m.add_function(wrap_pyfunction!(speech::spoken_text, m)?)?;
     m.add("MEMORY_SELECTION_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(selection::memory_reflection_candidates, m)?)?;

@@ -1,10 +1,18 @@
 # Supply an already verified media image by immutable digest. No new providers.
 ARG EVA_VOICE_MEDIA_BASE
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS text
+WORKDIR /build
+COPY native/eva-text-rs native/eva-text-rs
+ENV PYO3_NO_PYTHON=1 CARGO_TARGET_DIR=/build/target
+RUN cargo build --locked --release --manifest-path native/eva-text-rs/Cargo.toml
+
 FROM ${EVA_VOICE_MEDIA_BASE}
 ARG EVA_SOURCE_REVISION
 LABEL org.opencontainers.image.revision=$EVA_SOURCE_REVISION
 COPY src/eva /app/eva
-COPY experiments/native-duplex-v1 /app/speaker
+COPY development/archive/history/eva2/experiments/native-duplex-v1/*.py /app/speaker/
 COPY deploy/home-assistant/custom_components/eva2_voice/client.py /app/deploy/home-assistant/custom_components/eva2_voice/client.py
-ENV PYTHONPATH=/app:/app/speaker
+COPY --from=text /build/target/release/libeva_text_rs.so /opt/eva/src/eva_text_rs.so
+ENV PYTHONPATH=/app:/app/speaker:/opt/eva/src
+RUN ["/usr/local/bin/python", "-B", "-c", "import eva_text_rs as t; from eva.voice_service import server, literal_speech; assert t.RENDER_PARTS_VERSION == 1 and t.render_parts('a b', 2, 25) == ['a ', 'b'] and t.literal_parts('ab') == ['ab']"]
 CMD ["/app/speaker/speaker_livekit_service.py", "--config", "/run/speaker/config.json", "--policy", "/run/speaker/policy/current.json", "--household-token", "/run/speaker/household-token", "--identity", "/run/speaker/identity/identity-pack.json"]

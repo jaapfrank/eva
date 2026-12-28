@@ -5,7 +5,7 @@ Zero-bloat, capability-safe substrate allowing Eva to:
    without requiring Home Assistant.
 2. Store device passwords/tokens in an AES-256-GCM vault (`0o600`) completely outside LLM prompts, logs, and journals.
 3. Sense room-level motion & occupancy (`SpatialPresenceField`) from RF/LQI/RTT variance and sensor deltas at 0 LLM tokens,
-   feeding Eva's C/SIMD Liquid Time-Constant (`dx/dt`) core.
+   updating the dashboard from measured motion.
 4. Bind approved devices through deterministic native or AST-sandboxed capability-pinned micro-drivers ("Digital Organs").
 """
 
@@ -1268,7 +1268,7 @@ class HomeProprioceptionManager(_PrivateFileStore):
             state["scanned_subnets"] = list(used_subnets)
             self._write_unlocked(state, current)
 
-        self._sync_pulse_from_presence(now=current)
+        self._sync_pulse_from_presence(state["rooms"], now=current)
         return self.status(now=current)
 
     def set_device_consent(
@@ -1407,25 +1407,13 @@ class HomeProprioceptionManager(_PrivateFileStore):
                 now=current,
             )
             self._write_unlocked(state, current)
-        self._sync_pulse_from_presence(now=current)
+        self._sync_pulse_from_presence(state["rooms"], now=current)
         return room_snap
 
     def _decay_room_unlocked(self, room: dict[str, Any], now: datetime) -> dict[str, Any]:
-        updated_str = str(room.get("updated_at") or _iso(now))
-        try:
-            dt_sec = max(0.0, (now - _parse_iso(updated_str)).total_seconds())
-        except ValueError:
-            dt_sec = 0.0
-        # Exponential decay: motion fades with tau=90s, occupancy probability with tau=240s
-        motion_decay = math.exp(-min(dt_sec, 86_400.0) / 90.0)
-        occ_decay = math.exp(-min(dt_sec, 86_400.0) / 240.0)
-        motion = round(_finite_float(room.get("motion_energy", 0.0), 0.0, lo=0.0, hi=1.0) * motion_decay, 4)
-        occ = round(_finite_float(room.get("occupancy_probability", 0.0), 0.0, lo=0.0, hi=1.0) * occ_decay, 4)
-        return {
-            **room,
-            "motion_energy": 0.0 if motion < 0.01 else min(1.0, motion),
-            "occupancy_probability": 0.0 if occ < 0.01 else min(1.0, occ),
-        }
+        from eva.application import task_runtime
+
+        return task_runtime.engine().room_decay(room, now)
 
     def _ingest_signal_unlocked(
         self,
@@ -1437,112 +1425,20 @@ class HomeProprioceptionManager(_PrivateFileStore):
         value: float,
         now: datetime,
     ) -> dict[str, Any]:
-        f_val = _finite_float(value, 0.0, lo=-500.0, hi=100_000.0)
-        rooms = state["rooms"]
-        raw_room = rooms.get(
-            room_id,
-            {
-                "room_id": room_id,
-                "occupancy_probability": 0.0,
-                "motion_energy": 0.0,
-                "signal_variance": 0.0,
-                "sources": {},
-                "last_motion_at": None,
-                "updated_at": _iso(now),
-            },
-        )
-        decayed = self._decay_room_unlocked(raw_room, now)
-        sources: dict[str, Any] = dict(decayed.get("sources") or {})
-        src_key = f"{metric_kind}:{source_id}"
-        prev = sources.get(src_key)
+        from eva.application import task_runtime
 
-        impulse = 0.0
-        variance = _finite_float(decayed.get("signal_variance", 0.0), 0.0, lo=0.0, hi=1_000_000.0) * 0.85
+        return task_runtime.engine().room_ingest(state, room_id, source_id, metric_kind, value, now)
 
-        if metric_kind == "motion_binary":
-            if f_val >= 0.5:
-                impulse = 0.92
-        elif metric_kind == "light_state":
-            if prev is not None and abs(f_val - _finite_float(prev.get("last_value", f_val), f_val)) >= 0.5:
-                impulse = 0.78
-        elif metric_kind == "zigbee_lqi":
-            # Hue / Zigbee LQI (0..255) or RSSI (-100..-20 dBm): human body crossing Fresnel zone causes LQI ripple >= 4.5
-            if prev is not None:
-                mean = _finite_float(prev.get("ema", f_val), f_val)
-                delta = min(1_000.0, abs(f_val - mean))
-                ema = mean + 0.25 * (f_val - mean)
-                prev_var = _finite_float(prev.get("var", 0.0), 0.0, lo=0.0, hi=1_000_000.0)
-                variance = min(1_000_000.0, round(0.75 * prev_var + 0.25 * (delta * delta), 4))
-                if delta >= 4.5:
-                    impulse = min(0.88, 0.25 + (delta - 4.5) * 0.055)
-            else:
-                ema = f_val
-            sources[src_key] = {"last_value": f_val, "ema": round(ema, 3), "var": variance, "seen_at": _iso(now)}
-        elif metric_kind == "wifi_rtt_ms":
-            if prev is not None:
-                mean = _finite_float(prev.get("ema", f_val), f_val)
-                delta = min(1_000.0, abs(f_val - mean))
-                ema = mean + 0.3 * (f_val - mean)
-                prev_var = _finite_float(prev.get("var", 0.0), 0.0, lo=0.0, hi=1_000_000.0)
-                variance = min(1_000_000.0, round(0.75 * prev_var + 0.25 * (delta * delta), 4))
-                if delta >= 3.5:
-                    impulse = min(0.65, 0.18 + (delta - 3.5) * 0.04)
-            else:
-                ema = f_val
-            sources[src_key] = {"last_value": f_val, "ema": round(ema, 3), "var": variance, "seen_at": _iso(now)}
-
-        if metric_kind in ("motion_binary", "light_state"):
-            sources[src_key] = {"last_value": f_val, "ema": f_val, "var": round(variance, 4), "seen_at": _iso(now)}
-
-        # Trim source history per room to max 24 sensors
-        if len(sources) > 24:
-            sorted_keys = sorted(sources.keys(), key=lambda k: sources[k].get("seen_at", ""), reverse=True)[:24]
-            sources = {k: sources[k] for k in sorted_keys}
-
-        motion = min(1.0, round(max(float(decayed["motion_energy"]), impulse), 4))
-        occ = min(
-            1.0,
-            round(
-                max(float(decayed["occupancy_probability"]), min(0.98, impulse * 1.05)),
-                4,
-            ),
-        )
-        now_str = _iso(now)
-        room_record = {
-            "room_id": room_id,
-            "occupancy_probability": occ,
-            "motion_energy": motion,
-            "signal_variance": round(min(1_000_000.0, variance), 4),
-            "sources": sources,
-            "active_modalities": sorted({k.split(":", 1)[0] for k in sources}),
-            "last_motion_at": now_str if impulse >= 0.20 else decayed.get("last_motion_at"),
-            "updated_at": now_str,
-        }
-        rooms[room_id] = room_record
-        if len(rooms) > 32:
-            keep_rooms = sorted(rooms.keys(), key=lambda rk: str(rooms[rk].get("updated_at") or ""), reverse=True)[:32]
-            state["rooms"] = {rk: rooms[rk] for rk in keep_rooms}
-        return room_record
-
-    def _sync_pulse_from_presence(self, *, now: datetime) -> None:
-        """Feed zero-token household motion energy directly into Eva's C/SIMD Liquid ODE (`dx/dt`)."""
+    def _sync_pulse_from_presence(self, rooms: dict[str, Any], *, now: datetime) -> None:
+        """Use the just-committed sample without rebuilding the dashboard or opening the vault."""
         try:
-            st = self.status(now=now)
-            rooms = st.get("rooms") or []
-            peak_motion = max((float(r.get("motion_energy", 0.0)) for r in rooms), default=0.0)
-            pending_count = sum(1 for d in st.get("devices", []) if d.get("consent_status") == "pending_consent")
             from eva.application.living_entity_pulse import LivingEntityPulseEngine
 
-            engine = LivingEntityPulseEngine.get()
-            engine.evolve(
-                now=now,
-                sensory_input={
-                    "arousal": min(1.0, 0.30 + 0.55 * peak_motion),
-                    "epistemic_curiosity": min(1.0, 0.35 + (0.25 if pending_count > 0 else 0.0) + 0.20 * peak_motion),
-                    "anticipatory_drive": min(1.0, 0.25 + 0.50 * peak_motion),
-                    "calm_stability": max(0.20, 0.85 - 0.35 * peak_motion),
-                },
+            peak = max(
+                (self._decay_room_unlocked(r, now)["motion_energy"] for r in rooms.values() if isinstance(r, dict)),
+                default=0.0,
             )
+            LivingEntityPulseEngine.get().evolve(now=now, sensory_input={"arousal": 0.30 + 0.55 * peak})
         except Exception:
             pass
 

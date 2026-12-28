@@ -41,42 +41,15 @@ def test_resident_feedback_updates_only_the_matching_person() -> None:
     assert engine.record_resident_signal(principal_id=two.principal_id, actual_receptivity=1.5).social_receptivity == 1
 
 
-def test_native_fastpath_and_pydantic_v2_cortex_routes(tmp_path, monkeypatch) -> None:
+def test_dashboard_reports_only_active_engines_and_keeps_v1_routes(tmp_path, monkeypatch) -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
     from eva.adapters.api.dashboard_access import DashboardAccess
     from eva.adapters.api.dashboard_cortex import install_dashboard_cortex
-    from eva.application.native_fastpath import (
-        NATIVE_ACCELERATOR_ACTIVE,
-        compute_active_inference_fast,
-        compute_homeostatic_step_fast,
-        fast_canonical_sha256,
-    )
 
     monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
     monkeypatch.setenv("EVA_SUBSCRIPTION_STATE_FILE", str(tmp_path / "subscription-llm-state.json"))
-
-    assert NATIVE_ACCELERATOR_ACTIVE is True
-    drives, norm = compute_homeostatic_step_fast(
-        0.75,
-        0.60,
-        0.55,
-        0.85,
-        0.40,
-        hour_of_day=15.0,
-        hours_since_interaction=3.0,
-        pending_tasks=1,
-        unresolved_alerts=0,
-        dt_hours=0.5,
-    )
-    assert len(drives) == 5
-    assert 0.0 <= norm <= 2.0
-
-    inf = compute_active_inference_fast(0.80, 0.85, 0.4, 0.85, "brief_or_busy")
-    assert inf[1] < 0.85  # receptivity lowered
-    assert inf[3] > 0.30  # prediction error recorded
-    assert len(fast_canonical_sha256({"a": 1, "b": "Eva"})) == 64
 
     class DummyRuntime:
         pass
@@ -93,6 +66,8 @@ def test_native_fastpath_and_pydantic_v2_cortex_routes(tmp_path, monkeypatch) ->
     assert res_state.status_code == 200
     body = res_state.json()
     assert body["contract"] == "EvaLivingCortexState/v1"
+    assert body["architecture"]["native_c_simd_fastpath"] is False
+    assert body["architecture"]["pydantic_v2_rust_core"] is True
     assert body["subscriptions"]["api_keys_required"] is False
     assert len(body["subscriptions"]["providers"]) == 3
 
@@ -297,40 +272,7 @@ def test_retired_controls_never_report_success_or_increment_any_counter(tmp_path
         assert len(client.get(base + "state").json()["cloud_providers"]["presets"]) >= 14
 
 
-def test_expected_free_energy_and_cognitive_salience() -> None:
-    from eva.application.native_fastpath import (
-        compute_cognitive_salience_fast,
-        compute_expected_free_energy_fast,
-    )
-    # 1. Karl Friston Expected Free Energy G(π) & Boltzmann posterior P(π)
-    winner_id, policies = compute_expected_free_energy_fast(
-        0.78, 0.72, 0.65, 0.88, 0.45,
-        max_receptivity=0.80,
-        mean_uncertainty=0.15,
-    )
-    assert isinstance(winner_id, str)
-    assert len(policies) == 5
-    assert abs(sum(p["posterior_probability"] for p in policies) - 1.0) < 1e-3
-    assert any(p["selected"] for p in policies)
-
-    # 2. ACT-R + Stanford Generative Agents Tri-Factor Salience
-    s_high = compute_cognitive_salience_fast(
-        lexical_relevance=0.95,
-        age_hours=1.0,
-        trust_weight=0.95,
-        is_correction_or_routine=True,
-    )
-    s_low = compute_cognitive_salience_fast(
-        lexical_relevance=0.20,
-        age_hours=120.0,
-        trust_weight=0.35,
-        is_correction_or_routine=False,
-    )
-    assert s_high > s_low
-    assert 0.0 <= s_high <= 1.0
-
-
-def test_jepa_world_model_titans_synaptic_memory_sleep_consolidation_and_multi_brain_cloud_failover(
+def test_sleep_consolidation_and_cloud_failover(
     tmp_path, monkeypatch
 ) -> None:
     import json
@@ -343,51 +285,10 @@ def test_jepa_world_model_titans_synaptic_memory_sleep_consolidation_and_multi_b
     from eva.adapters.api.dashboard_cortex import install_dashboard_cortex
     from eva.adapters.model.contracts import ConversationModelError
     from eva.adapters.model.pydantic_conversation import PydanticConversationModel
-    from eva.application.native_fastpath import (
-        compute_concept_vector_fast,
-        simulate_world_model_fast,
-        update_titans_synaptic_memory_fast,
-    )
     from eva.bootstrap.optional_model_providers import OptionalConversationModel, OptionalModelProviders
     from tests.model.test_pydantic_conversation_model import _identity, _memory, _turn
 
-    # 1. C/SIMD JEPA Causal World Model simulation
-    wm_action, wm_trajs, wm_next = simulate_world_model_fast(
-        energy=0.82,
-        receptivity=0.86,
-        cognitive_load=0.18,
-        task_urgency=0.78,
-        friction=0.42,
-        trust=0.92,
-    )
-    assert wm_action == "stage_action_jarvis"
-    assert len(wm_trajs) == 5
-    assert wm_next["task_urgency"] < 0.78
-    assert wm_next["friction"] < 0.42
-
-    # 2. C/SIMD Titans O(1) 8x8 fast-weights surprise-gated synaptic convergence
-    m = [0.0] * 64
-    s = [0.0] * 64
-    k_vec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    v_vec = [0.0, 0.9, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0]
-    m, s, pred0, surp0, frob0 = update_titans_synaptic_memory_fast(m, s, k_vec, v_vec)
-    assert surp0 > 0.10
-    assert frob0 > 0.0
-    for _ in range(14):
-        m, s, pred1, surp1, frob1 = update_titans_synaptic_memory_fast(m, s, k_vec, v_vec)
-    assert surp1 < surp0
-    assert pred1[1] > 0.75
-
-    # 3. Language-agnostic 8D Concept Space & Neuro-Symbolic Guard
-    for social_txt in ("Hi", "Bonjour!", "Hola Eva", "Hoe is het?", "How are you?"):
-        c = compute_concept_vector_fast(social_txt)
-        assert c["is_non_task_social"] is True
-        assert c["requires_memory_lookup"] is False
-    c_q = compute_concept_vector_fast("Wat weet je uit ons geheugen over Lola op maandag?")
-    assert c_q["is_non_task_social"] is False
-    assert c_q["requires_memory_lookup"] is True
-
-    # 4. Sleep Consolidation ("Dromen"), Jarvis Staged Actions & Persistence
+    # Sleep Consolidation ("Dromen"), Jarvis Staged Actions & Persistence
     persist_file = tmp_path / "living-cortex-jarvis.json"
     engine = LivingEntityPulseEngine(persist_path=persist_file)
     engine.record_turn(principal_id="person:jaap", user_text="Hoe is het?")
@@ -398,7 +299,7 @@ def test_jepa_world_model_titans_synaptic_memory_sleep_consolidation_and_multi_b
     reloaded = LivingEntityPulseEngine(persist_path=persist_file).snapshot()
     assert reloaded.last_analysis is None and reloaded.jarvis_staged_actions == ()
 
-    # 5. Cortex Cockpit UI & Endpoints (no fake "1-Klik Zonder API-Key" text, real Cloud Configurator)
+    # Cortex Cockpit UI & Endpoints (no fake "1-Klik Zonder API-Key" text, real Cloud Configurator)
     mp_dir = tmp_path / "mp-cortex"
     monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(mp_dir))
     monkeypatch.setenv("EVA_SUBSCRIPTION_STATE_FILE", str(mp_dir / "subscription-llm-state.json"))
@@ -456,7 +357,7 @@ def test_jepa_world_model_titans_synaptic_memory_sleep_consolidation_and_multi_b
     )
     assert res_jarvis.status_code == 409
 
-    # 6. Multi-Brain Cloud Failover: when primary OpenAI Codex hits 429, fail over to verified Gemini Cloud!
+    # Multi-Brain Cloud Failover: when primary OpenAI Codex hits 429, fail over to verified Gemini Cloud!
     gemini_calls = []
 
     def gemini_mock_handler(request):
@@ -557,7 +458,7 @@ def test_jepa_world_model_titans_synaptic_memory_sleep_consolidation_and_multi_b
     assert "Google Gemini Cloud" in failover_res.text
 
 
-def test_fase1_liquid_ode_rk4_and_household_head_regie_end_to_end(tmp_path) -> None:
+def test_household_head_regie_end_to_end(tmp_path) -> None:
     import json
     from dataclasses import replace
     from fastapi import FastAPI
@@ -570,40 +471,8 @@ def test_fase1_liquid_ode_rk4_and_household_head_regie_end_to_end(tmp_path) -> N
         DEFAULT_OWNER_TELEGRAM_ID,
         HouseholdHeadSettings,
     )
-    from eva.application.native_fastpath import evolve_liquid_ode_fast
     from eva.operations.model_provider_settings import ModelProviderSettings
 
-    # 1. Liquid Time-Constant (dx/dt) Neural ODE: calm vs sensory stimulus tau contraction
-    calm_state = evolve_liquid_ode_fast(
-        (0.32, 0.72, 0.54, 0.80, 0.44, 0.86),
-        dt_seconds=12.0,
-        hour_of_day=14.0,
-        stimulus_intensity=0.0,
-    )
-    excited_state = evolve_liquid_ode_fast(
-        (0.32, 0.72, 0.54, 0.80, 0.44, 0.86),
-        dt_seconds=12.0,
-        hour_of_day=14.0,
-        stimulus_intensity=0.95,
-        house_activity=0.80,
-        unresolved_tension=0.35,
-    )
-    assert excited_state["mean_tau_seconds"] < calm_state["mean_tau_seconds"]
-    assert excited_state["phase_velocity"] > calm_state["phase_velocity"]
-    assert excited_state["state"]["arousal"] > calm_state["state"]["arousal"]
-    assert all(
-        0.0 <= excited_state["state"][k] <= 1.0
-        for k in (
-            "arousal",
-            "social_attunement",
-            "epistemic_drive",
-            "home_proprioception",
-            "temporal_anticipation",
-            "affective_coherence",
-        )
-    )
-
-    # The independent numerical routine does not run inside the compatibility facade.
     persist_file = tmp_path / "living-ode.json"
     engine1 = LivingEntityPulseEngine(persist_path=persist_file)
     engine1.apply_sensory_stimulus(kind="conversation_turn", intensity=0.85)
@@ -613,7 +482,7 @@ def test_fase1_liquid_ode_rk4_and_household_head_regie_end_to_end(tmp_path) -> N
     engine2 = LivingEntityPulseEngine(persist_path=persist_file)
     assert engine2.snapshot().synaptic_memory.updates_count == 0
 
-    # 2. Unprovisioned read-only invariant (must NOT create storage directory!)
+    # Unprovisioned read-only invariant (must NOT create storage directory!)
     unprov_dir = tmp_path / "unprovisioned-hh"
     hh_ro = HouseholdHeadSettings(unprov_dir)
     ro_status = hh_ro.status()
@@ -621,7 +490,7 @@ def test_fase1_liquid_ode_rk4_and_household_head_regie_end_to_end(tmp_path) -> N
     member_names = [m["display_name"] for m in ro_status["members"]]
     assert member_names == ["Jaap", "Lola"]
 
-    # 3. 256-bit single-use Telegram invite: sha256-only on disk, single-use burn, guest privacy boundary
+    # 256-bit single-use Telegram invite: sha256-only on disk, single-use burn, guest privacy boundary
     hh_dir = tmp_path / "provisioned-hh"
     hh = HouseholdHeadSettings(hh_dir)
     hh.register_bot_username("EvaThuisBot")
@@ -674,22 +543,6 @@ def test_fase1_liquid_ode_rk4_and_household_head_regie_end_to_end(tmp_path) -> N
     assert stranger_ctx["allowed"] is False
     assert hh.resolve_telegram_sender(123123123)["admitted"] is False
 
-    # NaN / Inf & 6-hour RK4 stability check
-    nan_ode = evolve_liquid_ode_fast(
-        (float("nan"), float("inf"), -float("inf"), 0.5, 0.5, 0.5),
-        dt_seconds=float("nan"),
-        hour_of_day=float("nan"),
-        stimulus_intensity=float("inf"),
-    )
-    assert all(0.0 <= v <= 1.0 for v in nan_ode["state"].values())
-    long_ode = evolve_liquid_ode_fast(
-        (0.32, 0.72, 0.54, 0.80, 0.44, 0.86),
-        dt_seconds=21600.0,
-        hour_of_day=14.0,
-        stimulus_intensity=0.95,
-    )
-    assert long_ode["rk4_substeps"] == 1800
-
     # Hard runtime tool stripping for guests + no household resident pollution
     from eva.adapters.model.pydantic_conversation import PydanticConversationModel
     from eva.application.memory_audience import MemoryAudience
@@ -738,7 +591,7 @@ def test_fase1_liquid_ode_rk4_and_household_head_regie_end_to_end(tmp_path) -> N
     )
     assert rb_reply is not None and "teruggezet" in rb_reply.lower()
 
-    # 4. Dashboard Cortex Household-Head API endpoint
+    # Dashboard Cortex Household-Head API endpoint
     class DummyControl:
         def __init__(self, directory):
             self.settings = ModelProviderSettings(directory)

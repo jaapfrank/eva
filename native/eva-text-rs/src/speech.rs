@@ -159,3 +159,88 @@ impl SpeechChunks {
         }
     }
 }
+
+// Look only as far as the first character or word outside the offer. Scanning
+// every word in the entire remaining answer on each offer used quadratic time.
+fn offer_end(text: &str, limit: usize, word_limit: usize, literal: bool) -> PyResult<usize> {
+    let (mut sentence, mut clause, mut word) = (0, 0, 0);
+    let mut words = 0;
+    let mut in_word = false;
+    let mut mark = ' ';
+    for (count, (i, ch)) in text.char_indices().enumerate() {
+        let blank = space(ch);
+        if count == limit || (!blank && !in_word && words == word_limit) {
+            if sentence != 0 {
+                return Ok(sentence);
+            }
+            if clause != 0 && !literal {
+                return Ok(clause);
+            }
+            if word != 0 {
+                return Ok(word);
+            }
+            if literal {
+                return Err(no_boundary());
+            }
+            // Realtime keeps an exceptional token and its trailing whitespace
+            // intact. The literal provider would silently truncate such a token.
+            let rest = text
+                .trim_start_matches(|c| !space(c))
+                .trim_start_matches(space);
+            return Ok(text.len() - rest.len());
+        }
+        if blank {
+            word = i + ch.len_utf8();
+            match mark {
+                '.' | '!' | '?' => sentence = word,
+                ',' | ';' | ':' => clause = word,
+                _ => {}
+            }
+        } else {
+            if !in_word {
+                words += 1;
+                mark = ' ';
+            }
+            if !matches!(ch, '"' | '\'' | '’' | '”' | ')') {
+                mark = ch;
+            }
+        }
+        in_word = !blank;
+    }
+    Ok(text.len())
+}
+
+fn no_boundary() -> PyErr {
+    pyo3::exceptions::PyValueError::new_err("Literal speech has no safe word boundary")
+}
+
+#[pyfunction]
+pub(super) fn render_parts(mut text: &str, limit: usize, word_limit: usize) -> PyResult<Vec<&str>> {
+    let mut parts = Vec::new();
+    while !text.is_empty() {
+        let end = offer_end(text, limit, word_limit, false)?;
+        parts.push(&text[..end]);
+        text = &text[end..];
+    }
+    Ok(parts)
+}
+
+#[pyfunction]
+pub(super) fn literal_parts(mut text: &str) -> PyResult<Vec<&str>> {
+    if text.chars().nth(16384).is_some() || text.trim_matches(space).is_empty() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Literal speech text exceeds its bound",
+        ));
+    }
+    let mut parts = Vec::new();
+    while !text.is_empty() {
+        let end = offer_end(text, 2000, usize::MAX, true)?;
+        let part = &text[..end];
+        if part.trim_matches(space).is_empty() {
+            return Err(no_boundary());
+        }
+        parts.push(part);
+        text = &text[end..];
+    }
+    Ok(parts)
+}

@@ -1,5 +1,11 @@
 # Optional Codex voice layer over the existing, immutable EVA media image.
 ARG EVA_VOICE_MEDIA_BASE
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS text
+WORKDIR /build
+COPY native/eva-text-rs native/eva-text-rs
+ENV PYO3_NO_PYTHON=1 CARGO_TARGET_DIR=/build/target
+RUN cargo build --locked --release --manifest-path native/eva-text-rs/Cargo.toml
+
 FROM ${EVA_VOICE_MEDIA_BASE}
 USER 0:0
 COPY deploy/voice-session/requirements-codex.lock /tmp/requirements-codex.lock
@@ -9,5 +15,7 @@ COPY src/eva/voice_service/ /opt/eva/src/eva/voice_service/
 COPY src/eva/voice_service/ /app/eva/voice_service/
 COPY deploy/native-speaker/codex_service.py /opt/eva/codex_speaker_service.py
 COPY deploy/native-speaker/speaker_endpoint.py /opt/eva/speaker_endpoint.py
+COPY --from=text /build/target/release/libeva_text_rs.so /opt/eva/src/eva_text_rs.so
 ENV PYTHONPATH=/opt/eva-voice-deps:/app:/app/speaker:/opt/eva/src
+RUN ["/usr/local/bin/python", "-B", "-c", "import eva_text_rs as t; from eva.voice_service import codex_media; assert t.RENDER_PARTS_VERSION == 1 and t.render_parts('a b', 2, 25) == ['a ', 'b'] and t.literal_parts('ab') == ['ab']"]
 USER 65532:65532

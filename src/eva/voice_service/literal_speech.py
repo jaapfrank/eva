@@ -1,6 +1,6 @@
 """Render approved Eva text through the already configured HA TTS adapter."""
 import asyncio
-import re
+from importlib import import_module
 from pathlib import Path
 from uuid import uuid4
 from livekit import rtc
@@ -27,25 +27,9 @@ def literal_parts(text):
     each request below that limit and validate all boundaries before speaking.
     A single oversized token cannot be split safely and is rejected upfront.
     """
-    if not isinstance(text,str) or not text.strip() or len(text)>16384:
-        raise ValueError('Literal speech text exceeds its bound')
-    parts=[]
-    while len(text)>2000:
-        head=text[:2000]
-        endings=list(re.finditer(r"[.!?][\"'’”)]*\s+",head))
-        if not endings:endings=list(re.finditer(r"\s+",head))
-        if not endings:raise ValueError('Literal speech has no safe word boundary')
-        boundary=endings[-1].end()
-        if not text[:boundary].strip():
-            raise ValueError('Literal speech has no safe word boundary')
-        parts.append(text[:boundary]);text=text[boundary:]
-    if text:
-        if not text.strip():
-            if not parts or len(parts[-1])+len(text)>2000:
-                raise ValueError('Literal speech has no safe word boundary')
-            parts[-1]+=text
-        else:parts.append(text)
-    return tuple(parts)
+    if not isinstance(text, str):
+        raise ValueError("Literal speech text exceeds its bound")
+    return tuple(import_module("eva_text_rs").literal_parts(text))
 
 
 def start_literal_renderer(session):

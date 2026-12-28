@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any
 
+from eva.application import task_runtime
 from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
 
 _SPEAKER_STATE_LOCK = threading.Lock()
@@ -67,6 +68,26 @@ def _unresolved_probe(service) -> bool:
     return (_pending_probe(service) is not None
             or getattr(service, "_voice_latest_probe_start", 0.0)
             > getattr(service, "_latest_live_speaker_started_at", 0.0))
+
+
+def recent_live_speaker_match(service: Any, max_age_s: float) -> dict[str, Any] | None:
+    inflight = getattr(service, "_voice_check_inflight", None)
+    if isinstance(inflight, threading.Event) and not inflight.wait(timeout=0.35):
+        return None
+    rec = getattr(service, "_latest_live_speaker_match", None)
+    if not isinstance(rec, tuple) or len(rec) != 2:
+        return None
+    stamp, match = rec
+    if not isinstance(stamp, (float, int)) or not task_runtime.engine().speaker_fresh(stamp, time.monotonic(), max_age_s):
+        return None
+    if not isinstance(match, dict) or match.get("status") not in {"household_voice_candidate", "unknown_voice"}:
+        return None
+    # Never use the earlier result if another probe overtook the one we waited for.
+    current = getattr(service, "_voice_check_inflight", None)
+    if ((current is not None and current is not inflight) or _unresolved_probe(service)
+            or rec is not getattr(service, "_latest_live_speaker_match", None)):
+        return None
+    return dict(match)
 
 
 def sanitize_speaker_display_name(raw: Any) -> str:
@@ -141,7 +162,6 @@ def record_live_speaker_match(
             and gate is not None and speaker_turn not in gate.retired
             and getattr(service, "_voice_call_client_bindings", {}).get(sid) == cid
         )
-        from eva.operations.voice_gate import publication
 
         # A tagged result cannot be reinterpreted as an unbound wake sample
         # after teardown, on a different device, or after its input was retired.
@@ -158,7 +178,7 @@ def record_live_speaker_match(
                 kind = 2
         elif match.get("matched") is not False and match.get("member_id"):
             kind = 1
-        decision = publication(
+        decision = task_runtime.engine().publication(
             started_at, prev_started, getattr(service, "_voice_latest_probe_start", 0.0), now,
             gate.confirmed_at if gate else -1., _DEFAULT_SHARED_VOICE_TTL_S, kind, bool(bound),
             bool(previous and prior_turn.startswith(sid + ":") and previous[1].get("client_id") == cid),
@@ -347,7 +367,6 @@ def finish_speaker_turn(service: Any, session_id: str | None, *, input_id: str |
 
 def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = False, speaker_turn=None) -> str | float | None:
     """Bound each delegation's wait for input and for verification independently."""
-    from eva.operations.voice_gate import sample_decision
 
     with _SPEAKER_CHANGED:
         gates = getattr(service, "_voice_sample_gates", {})
@@ -378,7 +397,7 @@ def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = F
                     deadline = time.monotonic() + _FIRST_PROBE_WAIT_S
                     waiting = True
             remaining = deadline - time.monotonic()
-            decision = sample_decision(
+            decision = task_runtime.engine().sample_decision(
                 latest, gate.required_since, gate.claimed_at,
                 1 if source == cid else (2 if source else 0),
                 speaker_turn == getattr(service, "_latest_live_speaker_turn", None)

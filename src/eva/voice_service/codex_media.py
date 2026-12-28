@@ -68,24 +68,10 @@ def speech_parts(text, limit=RENDER_SPEECH_MAX_CHARACTERS,
     An individual token longer than the character budget remains intact; the
     transport's separate maximum still applies.
     """
-    while text:
-        words=list(re.finditer(r"\S+",text))
-        if len(text)<=limit and len(words)<=word_limit:
-            yield text
-            return
-        cap=min(limit,words[word_limit].start() if len(words)>word_limit else len(text))
-        head=text[:cap]
-        endings=list(re.finditer(r"[.!?][\"'’”)]*\s+",head))
-        if not endings:endings=list(re.finditer(r"[,;:][\"'’”)]*\s+",head))
-        if not endings:endings=list(re.finditer(r"\s+",head))
-        if endings:
-            boundary=endings[-1].end()
-        else:
-            # No word boundary fits: preserve the entire exceptional token.
-            ending=re.search(r"\s+",text)
-            boundary=ending.end() if ending else len(text)
-        yield text[:boundary]
-        text=text[boundary:]
+    if text:
+        from importlib import import_module
+
+        yield from import_module("eva_text_rs").render_parts(text, limit, word_limit)
 
 
 def access_lease(path):

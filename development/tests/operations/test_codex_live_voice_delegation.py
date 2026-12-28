@@ -698,3 +698,12 @@ def test_unfinished_probe_overflow_requires_a_new_call(service):
     service._try_core_conversation_turn.assert_not_called()
     routing.clear_live_speaker_match(service, session_id=sid)
     assert sid not in service._voice_sample_gates
+
+@pytest.mark.parametrize("stamp, age, allowed", [
+    (111.11, 35., True), (111.11, 35.001, False), (111.11, -1., False),
+    (float("nan"), 1., False), (float("inf"), 1., False),
+])
+def test_speaker_match_uses_same_inclusive_deadline(service, monkeypatch, stamp, age, allowed):
+    monkeypatch.setattr(routing, "time", Mock(monotonic=Mock(return_value=111.11 + age)))
+    service._latest_live_speaker_match = (stamp, {"status": "household_voice_candidate"})
+    assert (service._recent_live_speaker_match(max_age_s=35.) is not None) is allowed
