@@ -58,19 +58,23 @@ def _presentation():
     return by_function, direct
 
 
+def presentation_rules():
+    """One view of installed metadata and direct hints for the current phase."""
+    groups, direct = _presentation()
+    return groups, direct | _DIRECT_HINTS.get() | {
+        "find_codex_sessions", "continue_codex_sessions", "discover_tools", "speak_and_continue",
+        "search_public_info", "set_household_work_destination", "manage_holostage",
+    }
+
+
 def function_defer_loading(name):
     """Expose common authorized household/public tools without a discovery round."""
-    if name in _DIRECT_HINTS.get():
-        return False
-    _, direct = _presentation()
-    return name not in (
-        direct | {"find_codex_sessions", "continue_codex_sessions", "discover_tools", "speak_and_continue", "search_public_info", "set_household_work_destination", "manage_holostage"}
-    )
+    return name not in presentation_rules()[1]
 
 
 def deferred_namespaces(tools):
     """Preserve every definition and native tool; return replay namespace mapping."""
-    by_function, _ = _presentation()
+    by_function, direct = presentation_rules()
     names = {tool["name"] for tool in tools if tool.get("type") == "function"}
     occupied = names | {tool.get("name") for tool in tools if tool.get("type") == "namespace"}
     result, groups, mapping = [], {}, {}
@@ -79,7 +83,7 @@ def deferred_namespaces(tools):
             result.append(tool)
             continue
         name = tool["name"]
-        if not function_defer_loading(name):
+        if name in direct:
             # Direct functions do not need a discovery namespace. Keep their
             # native flat shape, including when replaying a retained tool call.
             result.append({**tool, "defer_loading": False})
@@ -92,5 +96,5 @@ def deferred_namespaces(tools):
             groups[namespace] = {"type": "namespace", "name": namespace,
                                  "description": description, "tools": []}
             result.append(groups[namespace])
-        groups[namespace]["tools"].append({**tool, "defer_loading": function_defer_loading(name)})
+        groups[namespace]["tools"].append({**tool, "defer_loading": True})
     return result, mapping

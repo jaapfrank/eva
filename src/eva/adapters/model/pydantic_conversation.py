@@ -19,7 +19,7 @@ import base64
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 import hashlib
-import bisect
+from eva.adapters.model import receipt_context
 import json
 import logging
 import os
@@ -994,7 +994,7 @@ class PydanticConversationModel:
         # Index only literal retained values in earlier verified outputs. References
         # may not point forward, into another person's history, or to another reference.
         literals: dict[str, tuple[bytes, dict[str, Any]]] = {}
-        slice_literals: dict[str, tuple[bytes, dict[str, Any]]] = {}
+        slice_literals: dict[str, tuple[str, dict[str, Any]]] = {}
 
         def compress(value: Any, path: str, anchors: set[str]) -> Any:
             if any(path == anchor or path.startswith(anchor + "/")
@@ -1083,7 +1083,7 @@ class PydanticConversationModel:
                 if len(canonical_json_bytes(reference)) < len(encoded):
                     literals.setdefault(digest, (encoded, reference))
                     if slice_source and isinstance(value, str):
-                        slice_literals.setdefault(digest, (encoded, reference))
+                        slice_literals.setdefault(digest, (value, reference))
             return literal
 
         def literal_slice_view(value: Any) -> Any:
@@ -1105,97 +1105,7 @@ class PydanticConversationModel:
             if not isinstance(value, str):
                 return value
 
-            def overlap(left: str, right: str) -> tuple[int, int, int]:
-                best = (0, 0, 0)
-                maximum_overlap = min(len(left), len(right))
-                # Seeds only find candidates; the whole matched span is compared.
-                # Missing a shorter overlap leaves its exact text literal.
-                for position in range(0, len(right) - 63, 64):
-                    if best[1] <= position and position + 64 <= best[1] + best[2]:
-                        continue
-                    seed = right[position:position + 64]
-                    found = left.find(seed)
-                    while found >= 0:
-                        source_start, target_start = found, position
-                        while (source_start and target_start
-                               and left[source_start - 1] == right[target_start - 1]):
-                            source_start -= 1
-                            target_start -= 1
-                        end = 64
-                        while (found + end < len(left) and position + end < len(right)
-                               and left[found + end] == right[position + end]):
-                            end += 1
-                        size = found + end - source_start
-                        if size > best[2]:
-                            best = (source_start, target_start, size)
-                            # No later match can be longer; ties retain this first match.
-                            if size == maximum_overlap:
-                                return best
-                        found = left.find(seed, found + 1)
-                return best
-
-            def boundaries(text: str) -> list[int]:
-                points = [0]
-                for character in text:
-                    points.append(points[-1] + len(json.dumps(character, ensure_ascii=False)[1:-1]))
-                return points
-
-            best = value
-            for encoded, reference in slice_literals.values():
-                previous = json.loads(encoded)
-                if not isinstance(previous, str):
-                    continue
-                for mode in ("literal_string_slice_v1", "json_escape_string_slice_v1",
-                             "json_unescape_string_slice_v1"):
-                    prior = json.dumps(previous, ensure_ascii=False)[1:-1] if mode == "json_escape_string_slice_v1" else previous
-                    target = json.dumps(value, ensure_ascii=False)[1:-1] if mode == "json_unescape_string_slice_v1" else value
-                    start, target_start, size = overlap(prior, target)
-                    if not size:
-                        continue
-                    end, target_end = start + size, target_start + size
-                    if mode == "json_escape_string_slice_v1":
-                        points = boundaries(previous)
-                        source_start = bisect.bisect_left(points, start)
-                        source_end = bisect.bisect_right(points, end) - 1
-                        target_start += points[source_start] - start
-                        target_end -= end - points[source_end]
-                    elif mode == "json_unescape_string_slice_v1":
-                        points = boundaries(value)
-                        logical_start = bisect.bisect_left(points, target_start)
-                        logical_end = bisect.bisect_right(points, target_end) - 1
-                        source_start = start + points[logical_start] - target_start
-                        source_end = end - (target_end - points[logical_end])
-                        target_start, target_end = logical_start, logical_end
-                    else:
-                        source_start, source_end = start, end
-                    if target_start >= target_end:
-                        continue
-                    text = value[target_start:target_end]
-                    literal = previous[source_start:source_end]
-                    if mode == "json_escape_string_slice_v1":
-                        literal = json.dumps(literal, ensure_ascii=False)[1:-1]
-                    elif mode == "json_unescape_string_slice_v1":
-                        try:
-                            literal = json.loads('"' + literal + '"')
-                        except ValueError:
-                            continue
-                    if literal != text:
-                        continue
-                    # The earlier call/pointer already belongs to this validated
-                    # request. Raw receipt/source hashes remain bound server-side.
-                    fragment = {"model_view_call_id": reference["model_view_call_id"],
-                        "model_view_reference": reference["model_view_reference"],
-                        "model_view_fragment_encoding": mode,
-                        "start": source_start, "characters": source_end - source_start,
-                        "fragment_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
-                    parts = ([value[:target_start]] if target_start else []) + [fragment]
-                    if target_end < len(value):
-                        parts.append(value[target_end:])
-                    candidate = {"model_view_encoding": "json_string_fragments_v1", "parts": parts,
-                        "string_sha256": hashlib.sha256(value.encode("utf-8")).hexdigest()}
-                    if len(canonical_json_bytes(candidate)) < len(canonical_json_bytes(best)):
-                        best = candidate
-            return best
+            return receipt_context.literal_view(value, slice_literals)
 
         views = []
         for receipt, local in zip(receipts, local_views, strict=True):
@@ -1800,11 +1710,11 @@ class PydanticConversationModel:
             if isinstance(manifest, dict) and isinstance(manifest.get("reader"), dict):
                 origins[manifest["reader"]["tool_id"]] = (operation, position)
         seen: set[tuple[str, str, bytes]] = set()
-        coverage: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
-        groups: dict[str, list[ConversationActionReceipt]] = {}
-        observed_readers: set[str] = set()
+        # Pass one batch of validated pages to the selector. A group ID is
+        # local to this call and binds the exact source version and selectors.
+        group_ids: dict[tuple[Any, ...], int] = {}
+        reads: list[receipt_context.Read] = []
         positions = {r.call.call_id: i for i, r in enumerate(receipts)}
-        last_read: dict[str, int] = {}
         for receipt in (*selected, *receipts):
             projection = (receipt.model_output or {}).get("ancestor_model_projection")
             output = receipt.output
@@ -1816,114 +1726,87 @@ class PydanticConversationModel:
                 continue
             self._receipt_presentation(receipt, ancestor=True)
             result = output["result"]
-            pages = result.get("pages") or [result]
-            if any(page.get("found") is not True or not page.get("text") for page in pages):
-                continue
             reader = receipt.call.arguments["tool_id"]
-            observed_readers.add(reader)
-            last_read[reader] = max(last_read.get(reader, -1), positions[receipt.call.call_id])
+            argument_data = receipt.call.arguments["arguments_json"]
+            if not isinstance(result, dict) or not isinstance(reader, str) or not isinstance(argument_data, str):
+                raise ConversationModelError("retained action body projection differs")
+            pages = result.get("pages") or [result]
+            if not isinstance(pages, list):
+                raise ConversationModelError("retained action body projection differs")
+            if any(not isinstance(page, dict) or page.get("found") is not True or not page.get("text") for page in pages):
+                continue
+            position = positions[receipt.call.call_id]
             key = (reader, ingress, canonical_json_bytes(result))
             if key in seen:
+                # A repeat still identifies the last source actually used.
+                reads.append((position, reader, True, []))
                 continue
             seen.add(key)
-            arguments = json.loads(receipt.call.arguments["arguments_json"])
+            arguments = json.loads(argument_data)
             selections = arguments.get("selections", [arguments])
-            page_groups = [(reader, ingress, page["sha256"], page["byte_length"],
-                page["pointer"], page["selection_length"],
-                canonical_json_bytes({k: selection[k] for k in ("query", "json_filter") if k in selection}))
-                for page, selection in zip(pages, selections, strict=True)]
-            covered = True
-            for page, page_group in zip(pages, page_groups, strict=True):
-                cursor, end = page["offset"], page["next_offset"]
-                while cursor < end:
-                    previous = [p for p in coverage.get(page_group, ())
-                        if p["offset"] <= cursor < p["next_offset"]]
-                    if not previous:
-                        covered = False
-                        break
-                    earlier = max(previous, key=lambda p: p["next_offset"])
-                    stop = min(end, earlier["next_offset"])
-                    if (page["text"][cursor-page["offset"]:stop-page["offset"]]
-                            != earlier["text"][cursor-earlier["offset"]:stop-earlier["offset"]]):
-                        covered = False
-                        break
-                    cursor = stop
-                if not covered:
-                    break
-            if covered:
-                continue
-            for page, page_group in zip(pages, page_groups, strict=True):
-                coverage.setdefault(page_group, []).append(page)
-            if receipt.call.call_id not in selected_ids:
-                groups.setdefault(reader, []).append(receipt)
-        # A successful newer read of the same exact operation supersedes the old
-        # source only once its own pages have actually been observed. Raw versions
-        # stay in the scoped archive; no current-state claim is made from a page.
-        newest: dict[bytes, int] = {}
-        for reader in observed_readers:
-            if reader in origins:
-                operation, position = origins[reader]
-                newest[operation] = max(position, newest.get(operation, -1))
-        # A reader can hold much more material than the available input space.
-        # Admit exact observed receipts separately so an oversized old section
-        # cannot hide a small, recently used section of that same source.
-        candidates = [[receipt] for reader, rows in groups.items() if reader in origins
-            and origins[reader][1] == newest[origins[reader][0]] for receipt in rows]
+            spans: list[receipt_context.Page] = []
+            for page, selection in zip(pages, selections, strict=True):
+                if not isinstance(page, dict):
+                    raise ConversationModelError("retained action body projection differs")
+                filters = {k: selection[k] for k in ("query", "json_filter") if k in selection}
+                group = (reader, ingress, page["sha256"], page["byte_length"],
+                         page["pointer"], page["selection_length"], canonical_json_bytes(filters))
+                offset, end, text = page["offset"], page["next_offset"], page["text"]
+                if (type(offset) is not int or type(end) is not int or not isinstance(text, str)
+                        or offset < 0 or end <= offset):
+                    raise ConversationModelError("retained action body projection differs")
+                spans.append((group_ids.setdefault(group, len(group_ids)), offset, end, text))
+            reads.append((position, reader, receipt.call.call_id in selected_ids, spans))
+        if not reads:
+            return prior_actions
+        # Only a complete plan revision can close a previous source phase.
         checkpoints = [(i, saved) for i, receipt in enumerate(receipts)
                        if (saved := self._saved_work_progress(receipt)) is not None]
+        boundary = None
+        authored: set[int] = set()
         if checkpoints:
-            boundary, (revision, step_ids) = checkpoints[-1]
+            latest, (revision, step_ids) = checkpoints[-1]
             if all(old_revision < revision and old_ids.issubset(step_ids)
                    for _, (old_revision, old_ids) in checkpoints[:-1]):
-                # Free input space is not a reason to replay every historical
-                # source. Keep the current observation phase and active authored
-                # material. At a just-saved checkpoint, keep the last used source
-                # available for synthesis even if its facts are absent from notes.
-                authored = self._working_artifact_page_calls(receipts)
-                recent = any(position > boundary for position in last_read.values())
-                last_source = max(last_read, key=last_read.get) if last_read else None
-                candidates = [rows for rows in candidates
-                    if rows[0].call.call_id in authored
-                    or (positions[rows[0].call.call_id] > boundary if recent
-                        else rows[0].call.arguments["tool_id"] == last_source)]
-        candidates.sort(key=lambda rows: (last_read[rows[0].call.arguments["tool_id"]],
-            positions[rows[0].call.call_id]), reverse=True)
-        if not candidates:
-            return prior_actions
-        body = self._phase_admission_body(prompt=prompt, instructions=instructions,
-            tools=tools, prior_actions=prior_actions, completed_action=completed_action)
-        tokenizer = _input_tokenizer()
-        space = budget.max_input_tokens - _INPUT_FRAMING_RESERVE_TOKENS - ordinary_length(
-            tokenizer, canonical_json_bytes(body).decode("utf-8"))
-        restored_groups = []
-        for rows in candidates:
-            pairs = []
-            for receipt in rows:
-                pairs.extend([{"type": "function_call", "call_id": receipt.call.call_id,
+                boundary = latest
+                authored = {positions[key] for key in self._working_artifact_page_calls(receipts)}
+
+        current = None
+        def measure(ordered: list[int]) -> tuple[int, list[int]]:
+            nonlocal current
+            body = self._phase_admission_body(prompt=prompt, instructions=instructions,
+                tools=tools, prior_actions=prior_actions, completed_action=completed_action)
+            current = body["input"][-2:]
+            tokenizer = _input_tokenizer()
+            space = budget.max_input_tokens - _INPUT_FRAMING_RESERVE_TOKENS - ordinary_length(
+                tokenizer, canonical_json_bytes(body).decode("utf-8"))
+            costs = []
+            for position in ordered:
+                receipt = receipts[position]
+                pairs: list[Any] = [{"type": "function_call", "call_id": receipt.call.call_id,
                      "name": receipt.call.name,
                      "arguments": canonical_json_bytes(self._receipt_arguments(receipt, ancestor=True)).decode("utf-8")},
                     {"type": "function_call_output", "call_id": receipt.call.call_id,
-                     "output": canonical_json_bytes(self._receipt_presentation(receipt, ancestor=True)).decode("utf-8")}])
-            cost = ordinary_length(tokenizer, canonical_json_bytes(pairs).decode("utf-8"))
-            if cost <= space:
-                restored_groups.append({r.call.call_id for r in rows})
-                space -= cost
-        restored = set().union(*restored_groups)
-        # Final full-envelope admission also preserves the newest result's exact
-        # rendering and literal anchors; estimates never enlarge a request grant.
-        while restored:
-            enriched = tuple(r for r in receipts[:-1]
-                if r.call.call_id in selected_ids or r.call.call_id in restored)
+                     "output": canonical_json_bytes(self._receipt_presentation(receipt, ancestor=True)).decode("utf-8")}]
+                costs.append(ordinary_length(tokenizer, canonical_json_bytes(pairs).decode("utf-8")))
+            return space, costs
+
+        admitted = receipt_context.rank_working_reads(reads, origins, boundary, authored, measure)
+        restored = set(admitted)
+        # Recheck the complete envelope and latest call pair. An estimate
+        # cannot enlarge the grant or replace the newest literal anchors.
+        while admitted:
+            enriched = tuple(r for i, r in enumerate(receipts[:-1])
+                             if r.call.call_id in selected_ids or i in restored)
             candidate = self._phase_admission_body(prompt=prompt, instructions=instructions,
                 tools=tools, prior_actions=enriched, completed_action=completed_action)
-            if candidate["input"][-2:] != body["input"][-2:]:
+            if candidate["input"][-2:] != current:
                 return prior_actions
             try:
                 self._admit_request(candidate, autonomous=False)
                 return enriched
             except ConversationModelInputBudgetExceeded:
-                restored_groups.pop()
-                restored = set().union(*restored_groups)
+                restored.remove(admitted.pop())
         return prior_actions
 
     @staticmethod

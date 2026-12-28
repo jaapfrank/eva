@@ -10,8 +10,10 @@ mod boundary;
 mod channel;
 mod cycle;
 mod preparation;
+mod receipt_slices;
 mod retention;
 mod telegram;
+mod working_reads;
 const CANCEL: &str = "eva.application.cancellation";
 const CONVERSATION: &str = "eva.application.conversation";
 const INITIATIVE: &str = "eva.application.initiative_execution";
@@ -23,6 +25,12 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("CHANNEL_VERSION", 1)?;
     module.add("MODEL_CYCLE_VERSION", 1)?;
     module.add("PREPARATION_VERSION", 1)?;
+    module.add("CONTEXT_SELECTION_VERSION", 1)?;
+    module.add_function(wrap_pyfunction!(
+        receipt_slices::receipt_slice_candidates,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(working_reads::rank_working_reads, module)?)?;
     module.add_function(wrap_pyfunction!(
         preparation::provider::conversation_generate,
         module

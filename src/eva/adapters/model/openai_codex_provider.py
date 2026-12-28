@@ -22,7 +22,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 
 import httpx2
-from eva.application.request_measurement import RequestMeasurement
+from eva.application.request_measurement import RequestMeasurement, RequestShape
 from pydantic_ai import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
@@ -30,7 +30,6 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 
 from eva.adapters.model.openai_endpoint import responses_base_url
-from eva.contracts.canonical_json import canonical_json_bytes
 
 
 CredentialLoader = Callable[[], tuple[str, str]]
@@ -635,14 +634,10 @@ class _CodexTransport(httpx2.AsyncBaseTransport):
             self._model_requests += 1
             if self._model_requests != 1:
                 raise CodexProviderError("protocol")
-            projected: dict[str, Any] = {}
-            request = _codex_compatible_request(
-                request, namespace_functions=self._namespace_functions, projected=projected
-            )
+            request, shape = _project_sdk_request(request, self._namespace_functions)
             if len(request.content) > self._maximum_request_bytes:
                 raise CodexProviderError("request_too_large")
-            self.measurement = RequestMeasurement(projected, route="sdk")
-            del projected
+            self.measurement = RequestMeasurement(shape, route="sdk")
         try:
             async with asyncio.timeout(_remaining(self._deadline)):
                 self._network_started_ms = round((monotonic() - self._started_at) * 1000)
@@ -701,103 +696,17 @@ def _codex_compatible_request(
 ) -> httpx2.Request:
     """Project Pydantic's public Responses request onto the Codex endpoint."""
 
-    try:
-        body = json.loads(request.content)
-    except (httpx2.RequestNotRead, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise CodexProviderError("configuration") from error
-    allowed = {
-        "include",
-        "input",
-        "instructions",
-        "model",
-        "parallel_tool_calls",
-        "prompt_cache_key",
-        "reasoning",
-        "store",
-        "stream",
-        "text",
-        "tool_choice",
-        "tools",
-    }
-    if not isinstance(body, dict) or set(body) - allowed:
-        raise CodexProviderError("configuration")
-    if body.get("store") is not False or body.get("stream") is not True:
-        raise CodexProviderError("configuration")
-    if body.get("parallel_tool_calls") not in {None, False}:
-        raise CodexProviderError("configuration")
-    raw_input = body.get("input")
-    if not isinstance(raw_input, list) or not raw_input:
-        raise CodexProviderError("configuration")
-    instructions: list[str] = []
-    existing_instructions = body.get("instructions")
-    if existing_instructions is not None:
-        if not isinstance(existing_instructions, str) or not existing_instructions:
-            raise CodexProviderError("configuration")
-        instructions.append(existing_instructions)
-    projected_input: list[dict[str, Any]] = []
-    for item in raw_input:
-        if not isinstance(item, dict):
-            raise CodexProviderError("configuration")
-        if set(item) == {"content", "role"}:
-            content, role = item.get("content"), item.get("role")
-            if not isinstance(content, str) or not content:
-                raise CodexProviderError("configuration")
-            if role == "system":
-                instructions.append(content)
-            elif role in {"user", "assistant"}:
-                # SDK history includes assistant text before deferred tool results.
-                # Preserve its role and position instead of rejecting a valid continuation.
-                projected_input.append(
-                    {"content": content, "role": role, "type": "message"}
-                )
-            else:
-                raise CodexProviderError("configuration")
-            continue
-        if item.get("type") not in {"function_call", "function_call_output"}:
-            raise CodexProviderError("configuration")
-        projected_input.append(item)
-    if not projected_input or not instructions:
-        raise CodexProviderError("configuration")
-    tools = body.get("tools", [])
-    if not isinstance(tools, list):
-        raise CodexProviderError("configuration")
-    body["input"] = projected_input
-    body["instructions"] = "\n\n".join(instructions)
-    body.pop("text", None)
-    body["parallel_tool_calls"] = False
-    body.setdefault("tool_choice", "auto" if tools else "none")
-    body.setdefault("tools", tools)
-    if namespace_functions:
-        # Pydantic 2.37 only discovers flat function search results. Keep the
-        # authorized ExternalToolset registered locally, and defer descriptions
-        # at the provider boundary. No tool or execution authority is added.
-        from eva.adapters.model.tool_namespaces import deferred_namespaces
-        names = {tool["name"] for tool in tools if tool.get("type") == "function"}
-        if names:
-            body["tools"], namespaces = deferred_namespaces(tools)
-            has_deferred = any(
-                tool.get("defer_loading") is True
-                or (tool.get("type") == "namespace" and any(
-                    child.get("defer_loading") is True
-                    for child in tool.get("tools", [])
-                ))
-                for tool in body["tools"]
-            )
-            if not has_deferred:
-                body["tools"] = [
-                    tool for tool in body["tools"] if tool.get("type") != "tool_search"
-                ]
-            elif not any(tool.get("type") == "tool_search" for tool in body["tools"]):
-                body["tools"].insert(0, {"type": "tool_search"})
-            for item in projected_input:
-                if item.get("type") == "function_call" and item.get("name") in names:
-                    if item["name"] in namespaces:
-                        item["namespace"] = namespaces[item["name"]]
-                    else:
-                        item.pop("namespace", None)
-    if projected is not None:
-        projected.update(model=body.get("model"), tools=body["tools"], instructions=body["instructions"])
-    encoded = canonical_json_bytes(body)
+    # Explicit callers inspecting the full projected dictionary still receive
+    # its original fields. The transport only needs anonymous counters.
+    return _project_sdk_request(request, namespace_functions, projected)[0]
+
+
+def _project_sdk_request(
+    request: httpx2.Request, namespace_functions: bool, projected: dict[str, Any] | None = None,
+) -> tuple[httpx2.Request, RequestShape]:
+    from eva.adapters.model.codex_projection import project
+
+    encoded, cache_key, shape = project(request, namespace_functions, projected)
     headers = dict(request.headers)
     headers.pop("content-length", None)
     # The pinned Codex client routes ChatGPT's prompt cache by session-id,
@@ -805,12 +714,6 @@ def _codex_compatible_request(
     # that affinity even when Eva supplies a stable, authorized cache scope.
     # This header is routing only; every request still carries its full context
     # and current credential. No previous_response_id or stored state is used.
-    cache_key = body.get("prompt_cache_key")
-    if cache_key is not None and (
-        not isinstance(cache_key, str) or not 1 <= len(cache_key) <= 256
-        or any(not 33 <= ord(char) <= 126 for char in cache_key)
-    ):
-        raise CodexProviderError("configuration")
     headers.pop("session_id", None)
     headers["session-id"] = cache_key if cache_key is not None else str(uuid4())
     return httpx2.Request(
@@ -819,7 +722,7 @@ def _codex_compatible_request(
         headers=headers,
         content=encoded,
         extensions=request.extensions,
-    )
+    ), shape
 
 
 class _UsedAccessToken:
