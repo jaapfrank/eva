@@ -306,6 +306,37 @@ def check_voice_and_transport(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def _motion_filter_works(repo_root: Path) -> bool:
+    """Probe the deployed decision path in isolation, without a model, bus or actuator."""
+    src = repo_root / "src"
+    probe = """
+from datetime import UTC, datetime
+from pathlib import Path
+import sys
+
+src = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(src))
+from eva.application import free_will
+from eva.application.sensory import SensoryEvent
+
+if not Path(free_will.__file__).resolve().is_relative_to(src):
+    raise SystemExit(1)
+
+def decide(entity, device):
+    payload = dict(entity_id=entity, device_class=device, old_state="off", new_state="on")
+    event = SensoryEvent("home_assistant", "diagnostic", "state_changed", datetime.now(UTC), payload)
+    return free_will._bounded_routine_decision(event)
+
+motion = decide("binary_sensor.motion", "motion")
+if not (motion.disposition == "silence" and motion.usage is None
+        and decide("binary_sensor.motion", "safety") is None
+        and decide("binary_sensor.smoke_motion", "motion") is None):
+    raise SystemExit(1)
+"""
+    rc, _, _ = _run([sys.executable, "-IB", "-c", probe, str(src)])
+    return rc == 0
+
+
 def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str, Any]:
     issues: list[str] = []
     env_map = _parse_env_file(runtime_root / "runtime.env")
@@ -344,9 +375,8 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
     if pc_p.is_file() and "event.source_event_id.encode()).hexdigest()[:32]" in pc_p.read_text(encoding="utf-8", errors="replace"):
         issues.append("evaluate_sensory_event hasht unieke source_event_id in prompt_cache_key (#67)")
 
-    fw_p = repo_root / "src" / "eva" / "application" / "free_will.py"
-    if fw_p.is_file() and "_is_routine_binary_sensor" not in fw_p.read_text(encoding="utf-8", errors="replace"):
-        issues.append("free_will.py mist 0-token binary_sensor motion-prefilter (#67)")
+    if not _motion_filter_works(repo_root):
+        issues.append("Bewegingsfilter ontbreekt, faalt of onderdrukt een veiligheidsmelding (#67)")
 
     will_1h_count: int | None = None
     will_1h_tokens: int | None = None

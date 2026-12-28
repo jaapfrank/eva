@@ -394,3 +394,26 @@ def test_rehearsal_database_uses_one_usage_value_and_never_its_limit():
     assert len(groups) == 2 and databases == {db}
     rows = f"{db} 1.5GiB / 4GiB\neva2-local-postgres 512KiB / 8GiB\nother 123MiB / 4GiB"
     assert postgres_usage(rows, databases) == (0.5, 1536)
+
+
+def test_motion_probe_rejects_missing_or_overbroad_filter(tmp_path: Path) -> None:
+    assert not mod._motion_filter_works(tmp_path)
+    app = tmp_path / "src" / "eva" / "application"
+    app.mkdir(parents=True)
+    (app.parent / "__init__.py").touch()
+    (app / "__init__.py").touch()
+    (app / "sensory.py").write_text("def SensoryEvent(*args): return args[-1]\n")
+    policy = app / "free_will.py"
+    for condition, expected in [
+        ("True", False),
+        ("False", False),
+        ("event['device_class'] == 'motion'", False),
+        ("event['entity_id'] == 'binary_sensor.motion'", False),
+        ("event['entity_id'] == 'binary_sensor.motion' and event['device_class'] == 'motion'", True),
+    ]:
+        policy.write_text(
+            "from types import SimpleNamespace\n"
+            "def _bounded_routine_decision(event):\n"
+            f"    if {condition}: return SimpleNamespace(disposition='silence', usage=None)\n"
+        )
+        assert mod._motion_filter_works(tmp_path) is expected
