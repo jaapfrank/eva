@@ -19,6 +19,8 @@ assert Path(eva_text_rs.__file__).samefile(Path(sys.argv[1]) / "eva_text_rs.so")
 assert eva_text_rs.INTERFACE_VERSION == 1
 assert backend.CHANNEL_VERSION == backend.MODEL_CYCLE_VERSION == backend.PREPARATION_VERSION == 1
 assert backend.DIRECT_CYCLE_VERSION == 1
+assert backend.HEARTBEAT_CONDITION_VERSION == 1
+assert eva_text_rs.SpeechChunks and eva_text_rs.spoken_text
 assert backend.prepare_conversation and backend.conversation_generate and eva_text_rs.decode_contract
 assert eva_text_rs.encode_validated and eva_text_rs.model_fits and eva_text_rs.permitted_scalars
 assert eva_text_rs.ProviderStream and eva_text_rs.rank_tools
@@ -77,9 +79,9 @@ install -m 644 "$CARGO_TARGET_DIR/release/libeva_text_rs.so" "$dest/eva_text_rs.
 verify "$dest" "$dest/eva-worker-rs"
 sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
     native/eva-dialogue-rs/src/{cycle,preparation}/*.rs \
-    src/eva/application/{task_runtime,personal_interests,cron_schedule,free_will,eva_heartbeat,memory_background}.py \
+    src/eva/application/{task_runtime,personal_interests,cron_schedule,free_will,eva_heartbeat,holostage,memory_background}.py \
     src/eva/adapters/postgres/{memory_outbox,sensory_events,conversation_actions}.py \
-    src/eva/adapters/api/app.py src/eva/adapters/connectors/home_assistant.py src/eva/operations/{appliance_realtime_voice,realtime_voice_codec}.py \
+    src/eva/adapters/api/{app,dashboard_holostage}.py src/eva/adapters/connectors/home_assistant.py src/eva/operations/{appliance_realtime_voice,realtime_voice_codec}.py \
     src/eva/contracts/{base,canonical_json}.py \
     src/eva/application/{conversation,conversation_preparation,conversation_guidance}.py \
     src/eva/adapters/{local_tokenizer,model/pydantic_conversation,model/receipt_context,model/codex_projection,model/tool_namespaces,model/openai_codex_provider,model/tool_relevance,projection/hindsight}.py \

@@ -57,15 +57,6 @@ def _to_utc(dt: datetime | None) -> datetime:
     return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _safe_float(raw: Any, default: float = 0.0) -> float:
-    if isinstance(raw, bool) or raw is None:
-        return default
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        return default
-
-
 def _safe_int(raw: Any, default: int) -> int:
     if isinstance(raw, bool) or raw is None:
         return default
@@ -149,98 +140,6 @@ class EvaHeartbeatEngine:
         return self.store.update_pending_since(trig.trigger_id, expected=trig, now=ts,
             pending_since=since,
             observation={**evidence, "status": status, "checked_at": ts.isoformat()})
-
-    def _arm(self, trig, ts, entity, value, binding, changed):
-        try:
-            if (not binding or self._condition_source.condition_binding(entity) != binding
-                    or changed is None or changed > ts):
-                self._condition(trig, ts, "missed")
-                return
-        except (AttributeError, ValueError, OSError):
-            self._condition(trig, ts, "missed")
-            return
-        resumed = source_event_time(trig.match_config.get("_condition_after"))
-        if resumed and changed <= resumed:
-            return
-        if changed < trig.created_at or (trig.last_fired_at and changed <= trig.last_fired_at):
-            return
-        self._condition(trig, ts, "waiting", since=changed, entity=entity, value=value.strip().lower(), binding=binding)
-
-    def _confirm_duration(self, trig, ts, reads):
-        # A silent websocket does not prove a continuous state. One independent
-        # read must cover the original interval, even across a restart.
-        prior = trig.match_config.get("_condition", {})
-        if prior.get("status") == "uncertain" and (ts - trig.updated_at).total_seconds() < 60:
-            return False
-        entity, target, binding = (prior.get(k) for k in ("entity", "value", "binding"))
-        try:
-            if (not entity or not target or not binding
-                    or self._condition_source.condition_binding(entity) != binding):
-                self._condition(trig, ts, "missed")
-                return False
-        except (AttributeError, ValueError, OSError):
-            self._condition(trig, ts, "missed")
-            return False
-        try:
-            if binding not in reads:
-                if len(reads) >= 2:
-                    return False
-                reads[binding] = None
-                try:
-                    reads[binding] = self._condition_source.condition_state(entity, binding)
-                except PermissionError:
-                    reads[binding] = "denied"
-            if reads[binding] == "denied":
-                raise PermissionError
-            if reads[binding] is None:
-                raise ValueError("No current state")
-            state, changed = reads[binding]
-            if changed > ts:
-                raise ValueError("Future condition timestamp")
-        except PermissionError:
-            self._condition(trig, ts, "missed")
-            return False
-        except (ValueError, KeyError, TypeError, OSError, RuntimeError):
-            self._condition(trig, ts, "uncertain", since=trig.pending_since, entity=entity, value=target, binding=binding)
-            return False
-        if state != target:
-            self._condition(trig, ts, "not_met")
-            return False
-        if changed != trig.pending_since:
-            self._condition(trig, ts, "interrupted")
-            return False
-        return True
-
-    def _tick_hysteresis(self, ts: datetime, results: list[TriggerFireResult]) -> None:
-        reads = {}
-        pending = [trig for kind in ("ha_state", "arrival")
-                   for trig in self.store.list_triggers(status="active", trigger_kind=kind)
-                   if trig.pending_since is not None]
-        for trig in sorted(pending, key=lambda row: row.updated_at):
-            kind = trig.trigger_kind
-            if trig.pending_since is None:
-                continue
-            for_secs = max(0.0, _safe_float(trig.match_config.get("for_seconds"), 0.0))
-            if (ts - _to_utc(trig.pending_since)).total_seconds() < for_secs:
-                continue
-            if not self._confirm_duration(trig, ts, reads):
-                continue
-            evidence = trig.match_config["_condition"]
-            fp = f"{kind}:{trig.trigger_id}:{_to_utc(trig.pending_since).isoformat()}"
-            one_shot = bool(trig.match_config.get("one_shot_on_fire", kind == "arrival"))
-            fired = self.store.record_event_fire(trig.trigger_id, fingerprint=fp, now=ts, complete=one_shot, expected=trig)
-            if fired is not None:
-                results.append(
-                    self._execute_trigger(
-                        fired,
-                        now=ts,
-                        event_context={
-                            "entity_id": evidence["entity"],
-                            "new_state": evidence["value"],
-                            "person_name": trig.match_config.get("person_name", ""),
-                        },
-                    )
-                )
 
     def _count_agent_call(self) -> None:
         with self._state_lock:

@@ -4,6 +4,8 @@ use super::{Obj, PyDict, PyException};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
+#[path = "conditions.rs"]
+mod conditions;
 #[path = "sources.rs"]
 pub(super) mod sources;
 const HEART: &str = "eva.application.eva_heartbeat";
@@ -195,9 +197,10 @@ pub(super) fn heartbeat_tick<'py>(
             Ok(())
         })(),
     )?;
-    for method in ["_tick_agentmail", "_tick_calendar", "_tick_hysteresis"] {
+    for method in ["_tick_agentmail", "_tick_calendar"] {
         ordinary(py, w.call_method1(method, (ts, &results)))?;
     }
+    ordinary(py, conditions::tick(w, ts, &results))?;
     let house = w.call_method1("_reserve_house_hook", (ts,))?.is_truthy()?
         && ordinary(py, w.getattr("_house_hooks")?.call1((ts,)))?.is_some();
     let (mut llm, mut deterministic, mut agent) = (0usize, 0usize, 0usize);
@@ -355,7 +358,7 @@ pub(super) fn ingest_event<'py>(
                         continue;
                     }
                     if matched && !changed.is_none() {
-                        w.call_method1("_arm", (&trig, ts, &eid, &new, binding, changed))?;
+                        conditions::arm(w, &trig, ts, &eid, &value, binding, changed)?;
                     } else if missing(&value) {
                         let evidence = kw!(py,"since"=>pending,"entity"=>&eid,"value"=>prior.call_method1("get",("value",))?,
                             "binding"=>prior.call_method1("get",("binding",))?);
@@ -368,15 +371,8 @@ pub(super) fn ingest_event<'py>(
                 if !matched {
                     continue;
                 }
-                if py
-                    .import(HEART)?
-                    .call_method1(
-                        "_safe_float",
-                        (cfg.call_method1("get", ("for_seconds",))?, 0.0),
-                    )?
-                    .gt(0.0)?
-                {
-                    w.call_method1("_arm", (&trig, ts, &eid, &new, binding, changed))?;
+                if conditions::duration(&cfg)? > 0.0 {
+                    conditions::arm(w, &trig, ts, &eid, &value, binding, changed)?;
                     continue;
                 }
                 let stamp = ts

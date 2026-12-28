@@ -25,6 +25,7 @@ mod history;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TASK_RUNTIME_VERSION", 1)?;
+    m.add("HEARTBEAT_CONDITION_VERSION", 1)?;
     m.add("INITIATIVE_VERSION", 1)?;
     m.add("SENSORY_AGE_VERSION", 1)?;
     m.add("RECORDER_VERSION", 1)?;

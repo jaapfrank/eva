@@ -21,9 +21,9 @@ import json
 import os
 from pathlib import Path
 from queue import SimpleQueue
-from threading import Thread
+from threading import Lock, Thread
 import time
-from typing import Any, Iterator, Literal
+from typing import Any, Callable, Iterator, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -2665,6 +2665,7 @@ HOLOSTAGE_HTML = """<!doctype html>
       const sh = st.privacy_shield || {};
       $('shield-pill').hidden = !sh.active;
       if (sh.active) {
+        stopNeuralSpeechQueue();
         closeCameraPip(false);
       }
 
@@ -2725,6 +2726,44 @@ HOLOSTAGE_HTML = """<!doctype html>
       } catch (_e) {}
     }
 
+    async function consumeStageStream(body, turnId, stateEvent) {
+      const reader = body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let acc = '';
+      let finalReply = '';
+      let queuedClauses = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\\n');
+        buf = lines.pop() || '';
+        for (const ln of lines) {
+          if (!ln.trim()) continue;
+          const msg = JSON.parse(ln);
+          if (msg.type === 'stage_delta') {
+            acc += msg.text;
+            upsertTranscript(turnId + ':e', 'eva', acc);
+          } else if (msg.type === 'speech_clause' && msg.text) {
+            queuedClauses += 1;
+            playNeuralSpeech(msg.text, false);
+          } else if (msg.type === stateEvent && msg.stage) {
+            renderState(msg.stage);
+          } else if (msg.type === 'final') {
+            if (msg.shield_interrupted) {
+              stopNeuralSpeechQueue();
+              acc = '';
+            }
+            finalReply = msg.text || acc;
+            upsertTranscript(turnId + ':e', 'eva', finalReply);
+            if (msg.stage) renderState(msg.stage);
+          }
+        }
+      }
+      if (finalReply && queuedClauses === 0) playNeuralSpeech(finalReply, true);
+    }
+
     // --- 6. Text Input: Routes Through LiveKit Voice Room If Active, Else Streaming Core + Neural Audio ---
     $('chat-form').onsubmit = async ev => {
       ev.preventDefault();
@@ -2778,40 +2817,7 @@ HOLOSTAGE_HTML = """<!doctype html>
           method: 'POST', headers: hdrs, body: JSON.stringify({ text, mode: currentMode })
         });
         if (!res.ok || !res.body) return;
-        const reader = res.body.getReader();
-        const dec = new TextDecoder();
-        let buf = '';
-        let acc = '';
-        let finalReply = '';
-        let queuedClauses = 0;
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          const lines = buf.split('\\n');
-          buf = lines.pop() || '';
-          for (const ln of lines) {
-            if (!ln.trim()) continue;
-            const msg = JSON.parse(ln);
-            if (msg.type === 'stage_delta') {
-              acc += msg.text;
-              upsertTranscript(turnId + ':e', 'eva', acc);
-            } else if (msg.type === 'speech_clause' && msg.text) {
-              queuedClauses += 1;
-              playNeuralSpeech(msg.text, false);
-            } else if (msg.type === 'stage_state' && msg.stage) {
-              renderState(msg.stage);
-            } else if (msg.type === 'final') {
-              if (msg.shield_interrupted) {
-                stopNeuralSpeechQueue();
-              }
-              finalReply = msg.text || acc;
-              upsertTranscript(turnId + ':e', 'eva', finalReply);
-              if (msg.stage) renderState(msg.stage);
-            }
-          }
-        }
-        if (finalReply && queuedClauses === 0) playNeuralSpeech(finalReply, true);
+        await consumeStageStream(res.body, turnId, 'stage_state');
       } catch (_e) {}
     };
 
@@ -2940,38 +2946,7 @@ HOLOSTAGE_HTML = """<!doctype html>
         if (!res.body) return;
         const turnId = 'vis-' + Date.now();
         upsertTranscript(turnId + ':u', 'user', typedPrompt ? `📷 ${typedPrompt}` : '📷 [Camerabeeld getoond]');
-        const reader = res.body.getReader();
-        const dec = new TextDecoder();
-        let buf = '';
-        let acc = '';
-        let finalReply = '';
-        let queuedClauses = 0;
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          const lines = buf.split('\\n');
-          buf = lines.pop() || '';
-          for (const ln of lines) {
-            if (!ln.trim()) continue;
-            const msg = JSON.parse(ln);
-            if (msg.type === 'vision_ack' && msg.stage) {
-              renderState(msg.stage);
-            } else if (msg.type === 'stage_delta') {
-              acc += msg.text;
-              upsertTranscript(turnId + ':e', 'eva', acc);
-            } else if (msg.type === 'speech_clause' && msg.text) {
-              queuedClauses += 1;
-              playNeuralSpeech(msg.text, false);
-            } else if (msg.type === 'final') {
-              if (msg.shield_interrupted) stopNeuralSpeechQueue();
-              finalReply = msg.text || acc;
-              upsertTranscript(turnId + ':e', 'eva', finalReply);
-              if (msg.stage) renderState(msg.stage);
-            }
-          }
-        }
-        if (finalReply && queuedClauses === 0) playNeuralSpeech(finalReply, true);
+        await consumeStageStream(res.body, turnId, 'vision_ack');
       } catch (_e) {
         setVoicePill('⚠️ Camerabeeld kon niet worden verwerkt', !!liveSession);
       } finally {
@@ -3093,6 +3068,153 @@ HOLOSTAGE_HTML = """<!doctype html>
 </body>
 </html>
 """
+
+
+_StageQueue = SimpleQueue[dict[str, Any] | None]
+
+
+def _stage_stream(
+    produce: Callable[[_StageQueue], None], *, vision: bool = False,
+    shield_notice: Callable[[], dict[str, Any] | None] | None = None,
+) -> StreamingResponse:
+    queue: _StageQueue = SimpleQueue()
+
+    def run() -> None:
+        try:
+            produce(queue)
+        finally:
+            queue.put(None)
+
+    def ndjson() -> Iterator[bytes]:
+        name = "eva-holostage-vision-stream" if vision else "eva-holostage-stream"
+        Thread(target=run, name=name, daemon=True).start()
+        finished = False
+        while True:
+            item = queue.get()
+            # A slow client may still have the entire private response pending.
+            # Check even at EOF if the producer stopped without publishing a reply.
+            if not finished:
+                notice = shield_notice() if shield_notice is not None else None
+                event = notice or item
+                if event is not None:
+                    finished = event["type"] in {"final", "error"}
+                    yield json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+            if item is None:
+                return
+
+    return StreamingResponse(
+        ndjson(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+def _owner_stage_stream(
+    runtime: Any, mgr: HoloStageManager, viewer: _StageViewer, mode: StageFormFactor,
+    *, prompt: str, speaker_text: str, effects: list[str], obs_ledger: Any,
+    speaker_match: dict[str, Any] | None = None, vision_ack: dict[str, Any] | None = None,
+) -> StreamingResponse:
+    vision = vision_ack is not None
+
+    interrupted = False
+    shield_lock = Lock()
+
+    def blocked(state: dict[str, Any] | None = None) -> bool:
+        # Both the producer and the transport can trip this latch. Never
+        # resume the same private turn, even when the shield lifts again.
+        nonlocal interrupted
+        with shield_lock:
+            if not interrupted and (
+                (state is not None and state["privacy_shield"]["active"])
+                or mgr.biometrics.is_privacy_shield_active()[0]
+            ):
+                interrupted = True
+                if vision:
+                    mgr.clear_ephemeral_visual_context()
+            return interrupted
+
+    def stage(*, redacted: bool = False) -> dict[str, Any]:
+        return mgr.build_stage_state(
+            viewer_kind="ambient_stage" if redacted else viewer.kind,
+            viewer_label=viewer.label,
+            form_factor=mode,
+            allow_owner_voice=viewer.allow_owner_voice and not redacted,
+        )
+
+    def shield_notice() -> dict[str, Any] | None:
+        if not blocked():
+            return None
+        message = (
+            "Het privéschild is zojuist geactiveerd doordat een omstander in beeld of gehoor kwam. "
+            + ("Het antwoord en de cameracontext zijn direct afgeschermd." if vision
+               else "Het persoonlijke antwoord is direct afgeschermd.")
+        )
+        return {"type": "final", "text": message, "shield_interrupted": True, "stage": stage(redacted=True)}
+
+    def produce(queue: _StageQueue) -> None:
+        started = time.monotonic()
+        turn: ConversationTurn | None = None
+        stage_name = "respond"
+
+        def speak(clauses: list[str]) -> None:
+            for clause in clauses:
+                if blocked():
+                    return
+                queue.put({"type": "speech_clause", "text": clause,
+                           "elapsed_ms": round((time.monotonic() - started) * 1000)})
+
+        def _on_delta(delta: str) -> None:
+            if not blocked():
+                queue.put({"type": "stage_delta", "text": delta})
+                speak(chunker.feed(delta))
+
+        try:
+            chunker = SentenceBoundaryChunker()
+            if blocked(vision_ack["stage"] if vision_ack is not None else None):
+                return
+            if vision_ack is not None:
+                queue.put(vision_ack)
+            else:
+                if speaker_match is not None:
+                    queue.put({"type": "speaker_candidate", "match": speaker_match})
+                if effects:
+                    initial = stage()
+                    if blocked(initial):
+                        return
+                    queue.put({"type": "stage_state", "effects": effects, "stage": initial})
+
+            with silent_completion_scope(), stream_conversation_text(_on_delta):
+                turn_res, reply = runtime.dashboard_turn(prompt)
+            if not isinstance(turn_res, ConversationTurn) or not isinstance(reply, GroundedReply):
+                raise ValueError("owner vision conversation result is invalid" if vision
+                                 else "owner conversation result is invalid")
+            turn = turn_res
+            if not blocked():
+                mgr.record_stage_utterance(
+                    eva_text=reply.text, speaker_text=speaker_text, privacy_level="private_household",
+                )
+                speak(chunker.flush())
+                final_stage = stage()
+                if not blocked(final_stage):
+                    queue.put({"type": "final", "text": reply.text, "reply": grounded_reply_wire(reply),
+                               "stage": final_stage})
+            stage_name = "after_response"
+            runtime.after_response(turn, reply)
+        except Exception as exc:
+            if stage_name == "respond":
+                code = "holostage_vision_turn_failed" if vision else "holostage_turn_failed"
+                queue.put({"type": "error", "code": code})
+            if obs_ledger is not None:
+                try:
+                    obs_ledger.record_runtime_fault(critical=False)
+                except Exception:
+                    pass
+            try:
+                record_conversation_failure(exc, turn, stage_name)
+            except Exception:
+                pass
+
+    return _stage_stream(produce, vision=vision, shield_notice=shield_notice)
 
 
 def install_dashboard_holostage(
@@ -3631,7 +3753,7 @@ def install_dashboard_holostage(
         req_mode = _parse_mode(str(payload.get("mode") or viewer.form_factor), viewer.form_factor)
         pcm_b64 = payload.get("audio_pcm_b64")
 
-        def _prepare_turn_sync() -> tuple[dict[str, Any] | None, bool, list[str]]:
+        def _prepare_turn_sync() -> tuple[dict[str, Any] | None, bool, list[str], float]:
             sp_match: dict[str, Any] | None = None
             if viewer.kind in ("owner", "private_stage") and isinstance(pcm_b64, str) and pcm_b64.strip():
                 try:
@@ -3728,175 +3850,58 @@ def install_dashboard_holostage(
 
             await asyncio.to_thread(_record_holostage_obs)
 
-        queue: SimpleQueue[dict[str, Any] | None] = SimpleQueue()
+        if can_use_owner_runtime:
+            return _owner_stage_stream(
+                runtime, mgr, viewer, req_mode, prompt=raw_text, speaker_text=raw_text,
+                effects=side_effects, obs_ledger=obs_ledger, speaker_match=speaker_match,
+            )
 
-        def _produce_owner_stream() -> None:
-            t_start = time.monotonic()
-            chunker = SentenceBoundaryChunker()
-            turn: ConversationTurn | None = None
-            stage_name = "respond"
-            shield_tripped_midstream = False
-            try:
-                if speaker_match is not None and not mgr.biometrics.is_privacy_shield_active()[0]:
-                    queue.put({"type": "speaker_candidate", "match": speaker_match})
-                if side_effects:
-                    queue.put(
-                        {
-                            "type": "stage_state",
-                            "effects": side_effects,
-                            "stage": mgr.build_stage_state(
-                                viewer_kind=viewer.kind,
-                                viewer_label=viewer.label,
-                                form_factor=req_mode,
-                                allow_owner_voice=viewer.allow_owner_voice,
-                            ),
-                        }
-                    )
-
-                def _on_delta(delta: str) -> None:
-                    nonlocal shield_tripped_midstream
-                    if shield_tripped_midstream or mgr.biometrics.is_privacy_shield_active()[0]:
-                        shield_tripped_midstream = True
-                        return
-                    queue.put({"type": "stage_delta", "text": delta})
-                    for clause in chunker.feed(delta):
-                        queue.put(
-                            {
-                                "type": "speech_clause",
-                                "text": clause,
-                                "elapsed_ms": round((time.monotonic() - t_start) * 1000),
-                            }
-                        )
-
-                with silent_completion_scope(), stream_conversation_text(_on_delta):
-                    turn_res, reply_res = runtime.dashboard_turn(raw_text)
-                if not isinstance(turn_res, ConversationTurn) or not isinstance(reply_res, GroundedReply):
-                    raise ValueError("owner conversation result is invalid")
-                turn = turn_res
-
-                if shield_tripped_midstream or mgr.biometrics.is_privacy_shield_active()[0]:
-                    chunker.flush()
-                    shield_notice = (
-                        "Het privéschild is zojuist geactiveerd doordat een omstander in beeld of gehoor kwam. "
-                        "Het persoonlijke antwoord is direct afgeschermd."
-                    )
-                    queue.put(
-                        {
-                            "type": "final",
-                            "text": shield_notice,
-                            "shield_interrupted": True,
-                            "stage": mgr.build_stage_state(
-                                viewer_kind=viewer.kind,
-                                viewer_label=viewer.label,
-                                form_factor=req_mode,
-                                allow_owner_voice=viewer.allow_owner_voice,
-                            ),
-                        }
-                    )
-                else:
-                    mgr.record_stage_utterance(
-                        eva_text=reply_res.text,
-                        speaker_text=raw_text,
-                        privacy_level="private_household",
-                    )
-                    for rem_clause in chunker.flush():
-                        queue.put(
-                            {
-                                "type": "speech_clause",
-                                "text": rem_clause,
-                                "elapsed_ms": round((time.monotonic() - t_start) * 1000),
-                            }
-                        )
-                    queue.put(
-                        {
-                            "type": "final",
-                            "text": reply_res.text,
-                            "reply": grounded_reply_wire(reply_res),
-                            "stage": mgr.build_stage_state(
-                                viewer_kind=viewer.kind,
-                                viewer_label=viewer.label,
-                                form_factor=req_mode,
-                                allow_owner_voice=viewer.allow_owner_voice,
-                            ),
-                        }
-                    )
-                stage_name = "after_response"
-                runtime.after_response(turn_res, reply_res)
-            except Exception as exc:
-                if stage_name == "respond":
-                    queue.put({"type": "error", "code": "holostage_turn_failed"})
-                if obs_ledger is not None:
-                    try:
-                        obs_ledger.record_runtime_fault(critical=False)
-                    except Exception:
-                        pass
-                try:
-                    record_conversation_failure(exc, turn, stage_name)
-                except Exception:
-                    pass
-            finally:
-                queue.put(None)
-
-        def _produce_shared_stage_stream() -> None:
-            try:
-                st = mgr.build_stage_state(
-                    viewer_kind=viewer.kind,
-                    viewer_label=viewer.label,
-                    form_factor=req_mode,
-                    allow_owner_voice=viewer.allow_owner_voice,
+        def _produce_shared_stage_stream(queue: _StageQueue) -> None:
+            st = mgr.build_stage_state(
+                viewer_kind=viewer.kind,
+                viewer_label=viewer.label,
+                form_factor=req_mode,
+                allow_owner_voice=viewer.allow_owner_voice,
+            )
+            if side_effects:
+                spoken = f"Staat erop! Ik heb {', '.join(e.lstrip('+- ') for e in side_effects)} bijgewerkt."
+            elif "boodschap" in raw_text.lower():
+                unchecked = [x["label"] for x in st["cards"]["shopping_list"] if not x.get("checked")]
+                spoken = (
+                    f"Op de boodschappenlijst staat nu: {', '.join(unchecked)}."
+                    if unchecked
+                    else "De boodschappenlijst is op dit moment leeg."
                 )
-                if side_effects:
-                    spoken = f"Staat erop! Ik heb {', '.join(e.lstrip('+- ') for e in side_effects)} bijgewerkt."
-                elif "boodschap" in raw_text.lower():
-                    unchecked = [x["label"] for x in st["cards"]["shopping_list"] if not x.get("checked")]
-                    spoken = (
-                        f"Op de boodschappenlijst staat nu: {', '.join(unchecked)}."
-                        if unchecked
-                        else "De boodschappenlijst is op dit moment leeg."
-                    )
-                elif shield_active:
-                    spoken = (
-                        "Het privéschild staat nu aan omdat er een omstander of onbekende stem aanwezig is. "
-                        "Gedeelde kaarten zoals de boodschappenlijst werken gewoon; privézaken blijven afgeschermd."
-                    )
-                else:
-                    spoken = (
-                        "Dit scherm staat in gedeelde huiskamermodus. Zeg bijvoorbeeld wat ik op de boodschappenlijst "
-                        "mag zetten, of gebruik Start gesprek op je pc voor een volledig gesprek."
-                    )
-                mgr.record_stage_utterance(eva_text=spoken, speaker_text=raw_text, privacy_level="shared")
-                st = mgr.build_stage_state(
-                    viewer_kind=viewer.kind,
-                    viewer_label=viewer.label,
-                    form_factor=req_mode,
-                    allow_owner_voice=viewer.allow_owner_voice,
+            elif shield_active:
+                spoken = (
+                    "Het privéschild staat nu aan omdat er een omstander of onbekende stem aanwezig is. "
+                    "Gedeelde kaarten zoals de boodschappenlijst werken gewoon; privézaken blijven afgeschermd."
                 )
-                queue.put({"type": "stage_delta", "text": spoken})
-                queue.put({"type": "speech_clause", "text": spoken, "elapsed_ms": 4})
-                queue.put({"type": "stage_state", "effects": side_effects, "stage": st})
-                queue.put({"type": "final", "text": spoken, "stage": st})
-            finally:
-                queue.put(None)
+            else:
+                spoken = (
+                    "Dit scherm staat in gedeelde huiskamermodus. Zeg bijvoorbeeld wat ik op de boodschappenlijst "
+                    "mag zetten, of gebruik Start gesprek op je pc voor een volledig gesprek."
+                )
+            # A private prompt routed to the shared fallback must not become
+            # a household transcript when an owner is behind the shield.
+            private_prompt = (viewer.kind == "owner" or viewer.allow_owner_voice) and (
+                shield_active or mgr.biometrics.is_privacy_shield_active()[0]
+            )
+            mgr.record_stage_utterance(
+                eva_text=spoken, speaker_text="" if private_prompt else raw_text, privacy_level="shared",
+            )
+            st = mgr.build_stage_state(
+                viewer_kind=viewer.kind,
+                viewer_label=viewer.label,
+                form_factor=req_mode,
+                allow_owner_voice=viewer.allow_owner_voice,
+            )
+            queue.put({"type": "stage_delta", "text": spoken})
+            queue.put({"type": "speech_clause", "text": spoken, "elapsed_ms": 4})
+            queue.put({"type": "stage_state", "effects": side_effects, "stage": st})
+            queue.put({"type": "final", "text": spoken, "stage": st})
 
-        target_fn = _produce_owner_stream if can_use_owner_runtime else _produce_shared_stage_stream
-
-        def _ndjson_iter() -> Iterator[bytes]:
-            Thread(target=target_fn, name="eva-holostage-stream", daemon=True).start()
-            while True:
-                item = queue.get()
-                if item is None:
-                    return
-                yield json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-
-        return StreamingResponse(
-            _ndjson_iter(),
-            media_type="application/x-ndjson",
-            headers={
-                "Cache-Control": "no-store",
-                "X-Accel-Buffering": "no",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        return _stage_stream(_produce_shared_stage_stream)
 
     @app.post("/internal/v1/dashboard/holostage/vision-turn", response_model=None)
     async def holostage_vision_turn(request: Request) -> Response:
@@ -4032,6 +4037,11 @@ def install_dashboard_holostage(
             await asyncio.to_thread(_record_vis_obs)
 
         if context_only:
+            if initial_stage["privacy_shield"]["active"] or (
+                await asyncio.to_thread(mgr.biometrics.is_privacy_shield_active)
+            )[0]:
+                await asyncio.to_thread(mgr.clear_ephemeral_visual_context)
+                raise HTTPException(status_code=403, detail="Privéschild geactiveerd tijdens camerawaarneming — beeldcontext direct gewist")
             return JSONResponse(
                 {
                     "contract": "EvaHoloStageVisionTurn/v1",
@@ -4053,127 +4063,18 @@ def install_dashboard_holostage(
             if user_text
             else "Kijk even mee naar wat ik je nu via mijn camera laat zien en reageer kort en behulpzaam."
         )
-        queue: SimpleQueue[dict[str, Any] | None] = SimpleQueue()
-
-        def _produce_vision_stream() -> None:
-            t_start = time.monotonic()
-            chunker = SentenceBoundaryChunker()
-            turn: ConversationTurn | None = None
-            stage_name = "respond"
-            shield_tripped_midstream = False
-            try:
-                queue.put(
-                    {
-                        "type": "vision_ack",
-                        "observation_id": vis_ctx["observation_id"],
-                        "expires_at": vis_ctx["expires_at"],
-                        "vision_backend": receipt.backend,
-                        "vision_latency_ms": receipt.latency_ms,
-                        "effects": side_effects,
-                        "stage": initial_stage,
-                    }
-                )
-
-                def _on_delta(delta: str) -> None:
-                    nonlocal shield_tripped_midstream
-                    if shield_tripped_midstream or mgr.biometrics.is_privacy_shield_active()[0]:
-                        shield_tripped_midstream = True
-                        return
-                    queue.put({"type": "stage_delta", "text": delta})
-                    for clause in chunker.feed(delta):
-                        queue.put(
-                            {
-                                "type": "speech_clause",
-                                "text": clause,
-                                "elapsed_ms": round((time.monotonic() - t_start) * 1000),
-                            }
-                        )
-
-                with silent_completion_scope(), stream_conversation_text(_on_delta):
-                    turn_res, reply_res = runtime.dashboard_turn(turn_prompt)
-                if not isinstance(turn_res, ConversationTurn) or not isinstance(reply_res, GroundedReply):
-                    raise ValueError("owner vision conversation result is invalid")
-                turn = turn_res
-
-                if shield_tripped_midstream or mgr.biometrics.is_privacy_shield_active()[0]:
-                    chunker.flush()
-                    mgr.clear_ephemeral_visual_context()
-                    shield_notice = (
-                        "Het privéschild is zojuist geactiveerd doordat een omstander in beeld of gehoor kwam. "
-                        "Het antwoord en de cameracontext zijn direct afgeschermd."
-                    )
-                    queue.put(
-                        {
-                            "type": "final",
-                            "text": shield_notice,
-                            "shield_interrupted": True,
-                            "stage": mgr.build_stage_state(
-                                viewer_kind=viewer.kind,
-                                viewer_label=viewer.label,
-                                form_factor=req_mode,
-                                allow_owner_voice=viewer.allow_owner_voice,
-                            ),
-                        }
-                    )
-                else:
-                    mgr.record_stage_utterance(
-                        eva_text=reply_res.text,
-                        speaker_text=user_text or "[Camerabeeld getoond]",
-                        privacy_level="private_household",
-                    )
-                    for rem_clause in chunker.flush():
-                        queue.put(
-                            {
-                                "type": "speech_clause",
-                                "text": rem_clause,
-                                "elapsed_ms": round((time.monotonic() - t_start) * 1000),
-                            }
-                        )
-                    queue.put(
-                        {
-                            "type": "final",
-                            "text": reply_res.text,
-                            "reply": grounded_reply_wire(reply_res),
-                            "stage": mgr.build_stage_state(
-                                viewer_kind=viewer.kind,
-                                viewer_label=viewer.label,
-                                form_factor=req_mode,
-                                allow_owner_voice=viewer.allow_owner_voice,
-                            ),
-                        }
-                    )
-                stage_name = "after_response"
-                runtime.after_response(turn_res, reply_res)
-            except Exception as exc:
-                if stage_name == "respond":
-                    queue.put({"type": "error", "code": "holostage_vision_turn_failed"})
-                if obs_ledger is not None:
-                    try:
-                        obs_ledger.record_runtime_fault(critical=False)
-                    except Exception:
-                        pass
-                try:
-                    record_conversation_failure(exc, turn, stage_name)
-                except Exception:
-                    pass
-            finally:
-                queue.put(None)
-
-        def _ndjson_vision_iter() -> Iterator[bytes]:
-            Thread(target=_produce_vision_stream, name="eva-holostage-vision-stream", daemon=True).start()
-            while True:
-                item = queue.get()
-                if item is None:
-                    return
-                yield json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-
-        return StreamingResponse(
-            _ndjson_vision_iter(),
-            media_type="application/x-ndjson",
-            headers={
-                "Cache-Control": "no-store",
-                "X-Accel-Buffering": "no",
-                "X-Content-Type-Options": "nosniff",
+        return _owner_stage_stream(
+            runtime, mgr, viewer, req_mode,
+            prompt=turn_prompt, speaker_text=user_text or "[Camerabeeld getoond]",
+            effects=side_effects, obs_ledger=obs_ledger,
+            vision_ack={
+                "type": "vision_ack",
+                "observation_id": vis_ctx["observation_id"],
+                "expires_at": vis_ctx["expires_at"],
+                "vision_backend": receipt.backend,
+                "vision_latency_ms": receipt.latency_ms,
+                "effects": side_effects,
+                "stage": initial_stage,
             },
         )
 

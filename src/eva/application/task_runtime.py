@@ -9,6 +9,7 @@ def engine():
     if native.INTERFACE_VERSION != 2 or any(
         getattr(native, feature, None) != 1 for feature in (
             "TASK_RUNTIME_VERSION", "SENSORY_AGE_VERSION", "INITIATIVE_VERSION",
+            "HEARTBEAT_CONDITION_VERSION",
             "RECALL_SIZE_VERSION", "RECORDER_VERSION",
         )
     ) or not all(
@@ -35,6 +36,7 @@ def require_runtime() -> None:
             "presence_lookup", "presence_store", "presence_forget",
             "memory_run", "memory_recover", "memory_reflection_candidates",
             "voice_request", "voice_created", "voice_completion",
+            "SpeechChunks", "spoken_text",
         )
     ):
         raise ImportError("Install the matching Eva Rust runtime before starting the service")
