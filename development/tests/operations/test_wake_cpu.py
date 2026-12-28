@@ -82,7 +82,9 @@ def test_whisper_inputs_match_scalar_normalization_at_every_boundary(monkeypatch
         raw = struct.pack("<4h", -peak, -min(137, peak), min(79, peak), min(peak, 32767))
         for clip in (raw, raw + b"x"):
             reference, expected = scope["_normalize_far_field_pcm16"](clip)
-            values, original = native_whisper_input(clip)
+            converted = native_whisper_input(clip)
+            assert converted is not None
+            values, original = converted
             assert original == expected
             assert list(values) == [v / 32768 for v in struct.unpack("<4h", reference[:8])]
     assert native_whisper_input(bytes(3)) is None
@@ -105,7 +107,8 @@ def test_second_recognizer_is_lazy_and_loaded_at_most_once(tmp_path, monkeypatch
     monkeypatch.setitem(sys.modules, "vosk", SimpleNamespace(
         Model=load, SetLogLevel=Mock(), KaldiRecognizer=Mock(return_value=pair),
     ))
-    scope = dict(os=os, json=json, whisper_model=object(), vosk_model_path=str(tmp_path))
+    from typing import Any
+    scope: dict[str, Any] = dict(os=os, json=json, whisper_model=object(), vosk_model_path=str(tmp_path))
     code = _VOSK_WORKER_SCRIPT.split("# Optional Dutch pronunciation check", 1)[1]
     exec(code.split("\n", 1)[1].split("rec_gram = None", 1)[0], scope)
     load.assert_not_called()
