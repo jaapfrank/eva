@@ -20,7 +20,7 @@ def engine():
             "expression_once", "sensory_once", "revalidate_once",
             "cron_next", "cron_parse",
             "consolidation_strings", "consolidation_memory", "consolidation_knowledge",
-            "consolidation_tasks", "consolidation_history",
+            "consolidation_tasks", "consolidation_history", "consolidation_metrics",
             "stage_providers", "stage_tasks", "stage_welcomes",
             "worker_release_orders", "worker_idle_delays",
             "work_claim", "work_start", "work_terminal", "work_row", "work_result", "work_usage", "work_card", "work_effect",

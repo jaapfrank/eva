@@ -10,6 +10,7 @@ type Dict<'p> = Bound<'p, PyDict>;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CONSOLIDATION_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(consolidation_metrics, m)?)?;
     m.add_function(wrap_pyfunction!(consolidation_strings, m)?)?;
     m.add_function(wrap_pyfunction!(consolidation_memory, m)?)?;
     m.add_function(wrap_pyfunction!(consolidation_tasks, m)?)?;
@@ -315,4 +316,88 @@ fn consolidation_history<'p>(
     }
     let skip = days.len().saturating_sub(14);
     PyList::new(py, days.into_values().skip(skip))
+}
+
+// Count directly in the loaded documents. A missing log on a new installation
+// is distinct from a log whose results cannot be verified.
+#[pyfunction]
+fn consolidation_metrics<'p>(
+    card: &Dict<'p>,
+    work: &Dict<'p>,
+    skills: &Dict<'p>,
+    voices: &Dict<'p>,
+    ledger: &Dict<'p>,
+    readable: bool,
+    cutoff: i64,
+) -> PyResult<Dict<'p>> {
+    let py = card.py();
+    let result = PyDict::new(py);
+    let version = card.get_item("contract")?;
+    let field = if version.is_some_and(|s| s.eq("EvaOwnerPersonCard/v2").unwrap_or(false)) {
+        "entries"
+    } else {
+        "facts"
+    };
+    for (name, doc, key, list) in [
+        ("person_card_facts", card, field, true),
+        (
+            "working_memory_jobs",
+            work,
+            "environment_and_active_jobs",
+            true,
+        ),
+        ("learned_skills", skills, "skills", false),
+        ("enrolled_voiceprint_members", voices, "profiles", false),
+    ] {
+        let n = match doc.get_item(key)? {
+            Some(v)
+                if (list && v.is_instance_of::<PyList>())
+                    || (!list && v.is_instance_of::<PyDict>()) =>
+            {
+                v.len()?
+            }
+            _ => 0,
+        };
+        result.set_item(name, n)?;
+    }
+    let mut verified = readable;
+    let mut failed = 0;
+    if let Some(rows) = ledger.get_item("tasks")? {
+        if let Ok(rows) = rows.cast::<PyList>() {
+            for task in rows.iter() {
+                let Ok(task) = task.cast::<PyDict>() else {
+                    verified = false;
+                    continue;
+                };
+                if !task
+                    .get_item("status")?
+                    .is_some_and(|v| v.eq("failed").unwrap_or(false))
+                {
+                    continue;
+                }
+                let timestamp = task.get_item("updated_epoch_ms")?;
+                let Some(at) = timestamp.filter(|v| v.is_truthy().unwrap_or(false)) else {
+                    verified = false;
+                    continue;
+                };
+                match py.import("builtins")?.call_method1("int", (at,)) {
+                    Ok(t) if t.ge(cutoff)? => failed += 1,
+                    Ok(_) => (),
+                    Err(e)
+                        if e.is_instance_of::<pyo3::exceptions::PyValueError>(py)
+                            || e.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
+                            || e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) =>
+                    {
+                        verified = false
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            verified = false;
+        }
+    }
+    result.set_item("failed_tasks_24h", failed)?;
+    result.set_item("day_healthy", verified && failed == 0)?;
+    Ok(result)
 }

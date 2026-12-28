@@ -254,3 +254,22 @@ def test_unpaired_surrogates_do_not_erase_records_or_abort_other_nightly_work(tr
     owner.write_text(json.dumps({"facts": ["😀", "😀"]}))
     assert service._consolidate_owner_person_card() == 1
     assert json.loads(owner.read_text()) == {"facts": ["😀"]}
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_bad_ledger_never_completes_a_healthy_week(tracker, readable):
+    service, ledger, _ = tracker
+    for offset in range(6):
+        assert nightly(service, ledger, offset)["consecutive_healthy_days"] == offset + 1
+    path = service.mp_dir / "task-ledger.json"
+    timestamp = int((NIGHT + timedelta(days=6, hours=-1)).timestamp() * 1000)
+    raw = json.dumps({"tasks": [{"status": "failed", "updated_epoch_ms": timestamp}],
+                      "other": "\ud800"}) if readable else "{"
+    path.write_text(raw)
+    result = nightly(service, ledger, 6)
+    assert result["consecutive_healthy_days"] == 0
+    assert result["ready_for_owner_signoff"] is False
+    assert result["daily_log"][-1]["day_healthy"] is False
+    if readable:
+        assert result["daily_log"][-1]["failed_tasks_24h"] == 1
+    assert path.read_text() == raw

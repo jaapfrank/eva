@@ -75,7 +75,7 @@ def _ensure_private_dir(path: Path) -> Path:
     return path
 
 
-def _read_json(path: Path) -> dict[str, Any] | None:
+def _read_json(path: Path, *, counts_only: bool = False) -> dict[str, Any] | None:
     if not path.is_file() or path.is_symlink():
         return None
     try:
@@ -83,7 +83,7 @@ def _read_json(path: Path) -> dict[str, Any] | None:
         data = json.loads(raw)
         # Escaped unpaired surrogates survive json.loads but cannot be written
         # as UTF-8. Leave the entire document untouched, including other rows.
-        if r"\ud" in raw or r"\uD" in raw:
+        if not counts_only and (r"\ud" in raw or r"\uD" in raw):
             json.dumps(data, ensure_ascii=False).encode("utf-8")
         return data if isinstance(data, dict) else None
     except Exception:
@@ -436,45 +436,18 @@ class SleepTimeConsolidator:
         self, now_utc: datetime, *, pruned_today: int, persist: bool
     ) -> dict[str, Any]:
         local_date = self._local_dt(now_utc).strftime("%Y-%m-%d")
-        pc_doc = _read_json(self.mp_dir / "owner-person-card.json") or {}
-        hwm_doc = _read_json(self.mp_dir / "hermes-working-memory.json") or {}
-        sk_doc = _read_json(self.mp_dir / "learned-skills-index.json") or {}
-        vp_doc = _read_json(self.mp_dir / "biometric-voiceprints.json") or {}
-        ledger_doc = _read_json(self.mp_dir / "task-ledger.json") or {}
-
-        cutoff_24h_ms = int((now_utc.timestamp() - 24 * 3600) * 1000)
-        failed_24h = sum(
-            1
-            for t in (ledger_doc.get("tasks") or [])
-            if isinstance(t, dict)
-            and t.get("status") == "failed"
-            and int(t.get("updated_epoch_ms") or 0) >= cutoff_24h_ms
+        ledger_path = self.mp_dir / "task-ledger.json"
+        ledger = _read_json(ledger_path, counts_only=True)
+        day_entry = engine().consolidation_metrics(
+            _read_json(self.mp_dir / "owner-person-card.json", counts_only=True) or {},
+            _read_json(self.mp_dir / "hermes-working-memory.json", counts_only=True) or {},
+            _read_json(self.mp_dir / "learned-skills-index.json", counts_only=True) or {},
+            _read_json(self.mp_dir / "biometric-voiceprints.json", counts_only=True) or {},
+            ledger or {}, ledger is not None or not (ledger_path.exists() or ledger_path.is_symlink()),
+            int((now_utc.timestamp() - 24 * 3600) * 1000),
         )
-
-        items = pc_doc.get("entries" if pc_doc.get("contract") == "EvaOwnerPersonCard/v2" else "facts")
-        pc_facts = len(items) if isinstance(items, list) else 0
-        wm_jobs = (
-            len(hwm_doc.get("environment_and_active_jobs") or [])
-            if isinstance(hwm_doc.get("environment_and_active_jobs"), list)
-            else 0
-        )
-        skills_cnt = len(sk_doc.get("skills") or {}) if isinstance(sk_doc.get("skills"), dict) else 0
-        voice_members = len(vp_doc.get("profiles") or {}) if isinstance(vp_doc.get("profiles"), dict) else 0
-        rust_edge_live = self._probe_live_rust_edge_active()
-
-        day_entry = {
-            "date": local_date,
-            "updated_at": _iso(now_utc),
-            "day_healthy": failed_24h == 0,
-            "usage_observed": None,
-            "person_card_facts": pc_facts,
-            "working_memory_jobs": wm_jobs,
-            "learned_skills": skills_cnt,
-            "enrolled_voiceprint_members": voice_members,
-            "failed_tasks_24h": failed_24h,
-            "consolidation_pruned": pruned_today,
-            "rust_edge_active": rust_edge_live,
-        }
+        day_entry.update(date=local_date, updated_at=_iso(now_utc), usage_observed=None,
+                         consolidation_pruned=pruned_today, rust_edge_active=self._probe_live_rust_edge_active())
 
         existing = _read_json(self.fase5b_file)
         damaged = existing is None and self.fase5b_file.exists()
