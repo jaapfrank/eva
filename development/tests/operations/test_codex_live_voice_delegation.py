@@ -463,7 +463,10 @@ def test_bound_household_tie_keeps_call_without_dispatch_or_reusing_authority(se
         bound = replace(call, speaker_turn=f"{call.session_id}:{key}")
         routing.record_live_speaker_match(service, data, client_id="wall", started_at=monotonic(),
                                            speaker_turn=bound.speaker_turn)
-        return delegate(service, bound, key)
+        try:
+            return delegate(service, bound, key)
+        finally:
+            routing.finish_speaker_turn(service, call.session_id, input_id=key)
 
     owner = {"status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Test"}
     tie = Probe(status="unknown_voice", reason="ambiguous_household")
@@ -479,9 +482,114 @@ def test_bound_household_tie_keeps_call_without_dispatch_or_reusing_authority(se
     assert "[Stemherkenning:" in calls[-1].args[0]
     assert after_unbound_turn(calls[-1].args[0])
     assert "twijfel" in turn("twijfel", tie)
-    turn("opnieuw", tie)
-    tie.commit_presence.assert_called_once()
-    assert calls[-1].kwargs == {"audience_mode": "guest"}
+    assert "twijfel" in turn("opnieuw", tie)
+    assert "nog eens" in turn("stil", {"status": "no_speech"})
+    assert "twijfel" in turn("wederom", tie)
+    tie.commit_presence.assert_not_called()
+    assert len(calls) == 2
+    assert service._recent_live_speaker_match() is None
+    assert turn("bevestigd", owner) == "Bevestigd."
+    assert [c.kwargs for c in calls] == [{"audience_mode": "owner"}] * 3
+    assert after_unbound_turn(calls[-1].args[0])
+
+
+def test_rebinding_the_same_session_cannot_replay_finished_speaker_authority(service, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setattr(routing, "_FIRST_SAMPLE_GRACE_S", 0)
+    call = start(service)
+    tag = f"{call.session_id}:first"
+    assert routing.record_live_speaker_match(service, {
+        "status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Test",
+    }, started_at=monotonic(), client_id="wall", speaker_turn=tag)
+    assert delegate(service, replace(call, speaker_turn=tag), "Begin") == "Bevestigd."
+    routing.finish_speaker_turn(service, call.session_id, input_id="first")
+
+    # A replacement connection can arrive before teardown of the old one.
+    replacement = start(service)
+    assert replacement.session_id == call.session_id
+    delegate(service, replace(replacement, speaker_turn=tag), "Andere vraag")
+    calls = service._try_core_conversation_turn.call_args_list
+    assert [c.kwargs for c in calls] == [{"audience_mode": "owner"}, {"audience_mode": "guest"}]
+    assert "[Stemherkenning:" not in calls[-1].args[0]
+
+
+@pytest.mark.parametrize("reuse_id", [True, False])
+def test_probe_started_before_reconnection_cannot_authorize_the_replacement(service, monkeypatch, reuse_id):
+    from dataclasses import replace
+
+    monkeypatch.setattr(routing, "_FIRST_SAMPLE_GRACE_S", 0)
+    original = start(service)
+    tag = f"{original.session_id}:first"
+    event, stamp = routing.begin_speaker_probe(service)
+    try:
+        if not reuse_id:
+            monkeypatch.setattr(service._realtime_hub, "negotiate_openai_or_codex_webrtc",
+                                lambda **kw: {"backend": "chatgpt_codex_webrtc", "session_id": "new-session"})
+        replacement = start(service)
+        assert (replacement.session_id == original.session_id) is reuse_id
+        accepted = routing.record_live_speaker_match(service, {
+            "status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Test",
+        }, client_id="wall", speaker_turn=tag, started_at=stamp)
+    finally:
+        routing.finish_speaker_probe(service, event)
+    if reuse_id:
+        assert not accepted
+        replacement = replace(replacement, speaker_turn=tag)
+    # A legacy call without an input tag can consume a wake probe only,
+    # never the preceding connection's input, even on the same microphone.
+    delegate(service, replacement, "Andere vraag")
+    service._try_core_conversation_turn.assert_called_once()
+    request = service._try_core_conversation_turn.call_args
+    assert request.kwargs == {"audience_mode": "guest"}
+    assert "[Stemherkenning:" not in request.args[0]
+
+
+@pytest.mark.parametrize("event", ["unknown", "session", "client", "reconnect", "expired"])
+def test_guest_route_resumes_after_uncertainty_window_breaks(service, monkeypatch, event):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    clock = Mock(return_value=monotonic())
+    initial = clock.return_value
+    monkeypatch.setattr(routing, "time", SimpleNamespace(monotonic=clock))
+    call = start(service)
+    call.extensions["core_turns"] = object()
+    client = "wall"
+
+    def turn(key, sample):
+        sid = call.session_id
+        bound = replace(call, speaker_turn=f"{sid}:{key}")
+        routing.record_live_speaker_match(service, sample, client_id=client, started_at=clock(),
+                                          speaker_turn=bound.speaker_turn)
+        try:
+            return delegate(service, bound, key)
+        finally:
+            routing.finish_speaker_turn(service, sid, input_id=key)
+
+    owner = {"status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Test"}
+    tie = {"status": "unknown_voice", "reason": "ambiguous_household"}
+    assert turn("begin", owner) == "Bevestigd."
+    clock.return_value = initial + 1
+    assert "twijfel" in turn("herhaal", tie)
+    if event == "expired":
+        clock.return_value = initial + 30
+        assert "nog eens" in turn("stil", {"status": "no_speech"})
+        clock.return_value = initial + 35
+        assert "twijfel" in turn("grens", tie)
+        clock.return_value = initial + 35.01
+    elif event != "unknown":
+        if event == "reconnect":
+            routing.clear_live_speaker_match(service, session_id=call.session_id)
+        elif event == "session":
+            call = replace(call, session_id="second-session")
+        else:
+            client = "other"
+        routing.bind_live_call_client(service, session_id=call.session_id, client_id=client)
+    assert turn("bezoek", {"status": "unknown_voice"} if event == "unknown" else tie) == "Bevestigd."
+    calls = service._try_core_conversation_turn.call_args_list
+    assert [c.kwargs for c in calls] == [{"audience_mode": "owner"}, {"audience_mode": "guest"}]
+    assert "Test" not in calls[-1].args[0] and "[Stemherkenning:" not in calls[-1].args[0]
 
 
 @pytest.mark.parametrize("reason", ["f0_pitch_mismatch", "unvoiced_silero_speech", ""])

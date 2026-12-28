@@ -103,3 +103,78 @@ mod tests {
         }
     }
 }
+
+/// Decide whether a new observation can replace the display state.
+/// 0 = ordinary unknown, 1 = verified household candidate, 2 = household
+/// tie, 3 = silence. Only an independent verification can start a window.
+/// A hold removes the name and denies the turn. It never grants access.
+#[no_mangle]
+pub extern "C" fn eva_voice_publication_v1(
+    started: f64,
+    latest: f64,
+    probe: f64,
+    now: f64,
+    confirmed: f64,
+    ttl: f64,
+    kind: u8,
+    bound: u8,
+    continuing: u8,
+    same_input: u8,
+) -> i32 {
+    const IGNORE: i32 = 0;
+    const CANCEL_INPUT: i32 = 1;
+    const PUBLISH: i32 = 2;
+    const CONFIRM: i32 = 3;
+    const HOLD: i32 = 4;
+    const QUIET: i32 = 5;
+    if ![started, latest, probe, now, confirmed, ttl]
+        .iter()
+        .all(|t| t.is_finite())
+        || kind > 3
+        || bound > 1
+        || continuing > 1
+        || same_input > 1
+        || (kind == 3 && bound == 0)
+    {
+        return IGNORE;
+    }
+    let age = now - confirmed;
+    let recent = bound == 1 && continuing == 1 && confirmed >= 0. && age >= 0. && age <= ttl;
+    if started < latest.max(probe) {
+        return if same_input == 0 && (kind == 3 || (kind == 2 && recent)) {
+            CANCEL_INPUT
+        } else {
+            IGNORE
+        };
+    }
+    match kind {
+        1 if bound == 1 => CONFIRM,
+        2 | 3 if recent => HOLD,
+        3 => QUIET,
+        _ => PUBLISH,
+    }
+}
+
+#[test]
+fn only_fresh_evidence_extends_a_display_lease() {
+    let next = |kind, now, continuing| {
+        eva_voice_publication_v1(now, 0., 0., now, 1., 35., kind, 1, continuing, 0)
+    };
+    assert_eq!(next(1, 1., 0), 3);
+    for kind in [2, 3] {
+        assert_eq!(next(kind, 36., 1), 4);
+        assert_ne!(next(kind, 36.01, 1), 4);
+        assert_ne!(next(kind, 0.99, 1), 4);
+        assert_ne!(next(kind, 2., 0), 4);
+    }
+    assert_eq!(next(0, 2., 1), 2);
+    assert_eq!(next(1, f64::NAN, 1), 0);
+    assert_eq!(
+        eva_voice_publication_v1(1., 2., 0., 3., 1., 35., 2, 1, 1, 0),
+        1
+    );
+    assert_eq!(
+        eva_voice_publication_v1(1., 2., 0., 3., 1., 35., 2, 1, 1, 1),
+        0
+    );
+}

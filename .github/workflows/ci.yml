@@ -206,10 +206,11 @@ jobs:
           native = ctypes.CDLL(os.environ["EVA_NATIVE_RS_LIB"])
           assert native.eva_neural_speaker_v1 and native.eva_silero_vad_v1 and native.eva_enroll_vectors_v1
           assert native.eva_voice_gate_v1 and native.eva_wyoming_open_v1 and native.eva_wyoming_feed_v1
+          assert native.eva_voice_publication_v1
           assert native.eva_wyoming_clear_v1 and native.eva_wyoming_close_v1
           PY
           "$PYO3_PYTHON" -m pytest -q development/tests/bootstrap/test_native_dialogue*.py \
-            development/tests/operations/test_{native_silero_vad,native_wyoming,wyoming_voice_pe,wyoming_binding,live_speaker_presence_order,codex_live_voice_delegation}.py \
+            development/tests/operations/test_{native_silero_vad,voice_publication,native_wyoming,wyoming_voice_pe,wyoming_binding,live_speaker_presence_order,codex_live_voice_delegation}.py \
             development/tests/contract/test_{native_contract_reader,native_canonical_json,canonical_json,contract_corpus,contract_first_use}.py \
             development/tests/application/test_{native_conversation_preparation,native_model_cycle,native_neural_speaker,speaker_consistency,paired_speaker_support,atomic_speaker_enrollment}.py \
             development/tests/model/test_{native_request_projection,native_receipt_context,request_measurement,tool_namespaces,local_tokenizer,native_text_pipeline,tool_relevance,codex_raw_phase_compatibility,openai_codex_provider_shared}.py

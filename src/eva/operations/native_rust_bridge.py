@@ -283,6 +283,10 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                     if gate is not None:
                         gate.argtypes = [ctypes.c_double] * 3 + [ctypes.c_uint8] * 7
                         gate.restype = ctypes.c_int32
+                    publish = getattr(lib, "eva_voice_publication_v1", None)
+                    if publish is not None:
+                        publish.argtypes = [ctypes.c_double] * 6 + [ctypes.c_uint8] * 4
+                        publish.restype = ctypes.c_int32
                     enroll = getattr(lib, "eva_enroll_vectors_v1", None)
                     if enroll is not None:
                         doubles = ctypes.POINTER(ctypes.c_double)
