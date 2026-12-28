@@ -20,11 +20,15 @@ mod heartbeat;
 mod sensory;
 #[path = "initiatives.rs"]
 mod initiatives;
+#[path = "history.rs"]
+mod history;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TASK_RUNTIME_VERSION", 1)?;
     m.add("INITIATIVE_VERSION", 1)?;
     m.add("SENSORY_AGE_VERSION", 1)?;
+    m.add("RECORDER_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(history::recorder_matches, m)?)?;
     m.add_function(wrap_pyfunction!(sensory::stale_batch, m)?)?;
     m.add_function(wrap_pyfunction!(initiatives::idle_capacity, m)?)?;
     m.add_function(wrap_pyfunction!(sensory::state_key, m)?)?;

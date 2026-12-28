@@ -2913,32 +2913,20 @@ class PostgresConversationActions:
         )
 
 
-class _PostgresPersonalClaimStore:
-    """Claim one personal-work stage through the shared durable lease fence."""
+class PostgresPersonalInterestStore:
+    """Lease initiatives and recover durable personal explorations."""
 
     _PREFIX = "intent:personal-interest:"
-    _stage: str
 
     def __init__(self, engine: sa.Engine, *, lease_seconds: int = 90) -> None:
-        lease_name = "product release" if self._stage == "release" else self._stage
         if not 10 <= lease_seconds <= 600:
-            raise ValueError(f"personal {lease_name} lease must be 10..600 seconds")
+            raise ValueError("personal exploration lease must be 10..600 seconds")
         self._actions = PostgresConversationActions(engine)
         self._lease_seconds = lease_seconds
-
-    @staticmethod
-    def _claim_from_events(
-        tenant_id: str,
-        installation_id: str,
-        events: tuple[TimelineEvent, ...],
-        revision: int,
-    ) -> PersonalInterestClaim:
-        raise NotImplementedError
 
     def claim_next(
         self, *, tenant_id: str, installation_id: str, now: datetime
     ) -> PersonalInterestClaim | None:
-        stage = self._stage
         phases = ("intent_adopted", "exploration_claimed")
         statuses = ("active", "failed", "waiting_for_proof")
         event_type = "PERSONAL_EXPLORATION_CLAIMED"
@@ -2978,9 +2966,9 @@ class _PostgresPersonalClaimStore:
                 claimed = timeline.transition(
                     thread_id=state.thread_id,
                     expected_revision=state.revision,
-                    checkpoint_id=f"{state.thread_id}:{stage}:{state.revision + 1}",
+                    checkpoint_id=f"{state.thread_id}:exploration:{state.revision + 1}",
                     operation_id=operation_id,
-                    phase=f"{stage}_claimed",
+                    phase="exploration_claimed",
                     status="waiting_for_proof",
                     event_type=event_type,
                     occurred_at=now,
@@ -3000,9 +2988,6 @@ class _PostgresPersonalClaimStore:
                 revision=claimed.revision,
             )
         return None
-
-    def _interest(self, value: Any) -> PersonalInterestClaim:
-        return value
 
     def _transition(
         self,
@@ -3031,50 +3016,26 @@ class _PostgresPersonalClaimStore:
             data=data,
         )
 
-    def mark_projected(self, completed: Any, *, now: datetime) -> None:
-        interest = self._interest(completed.claim)
-        if self._stage == "exploration":
-            checkpoint = "exploration-projected"
-            phase = "exploration_projected"
-            event_type = "PERSONAL_EXPLORATION_PROJECTED"
-            data = {
-                "document_id": f"{interest.intent_id}:exploration:v1",
-                "exploration_sha256": completed.exploration.text_sha256,
-                "intent_id": interest.intent_id,
-            }
-        elif self._stage == "prototype":
-            checkpoint = "prototype-projected"
-            phase = "prototype_projected"
-            event_type = "PERSONAL_PROTOTYPE_PROJECTED"
-            data = {
-                "content_sha256": completed.prototype.content_sha256,
-                "document_id": f"{interest.intent_id}:prototype:v1",
-                "filename": completed.prototype.filename,
-                "intent_id": interest.intent_id,
-            }
-        else:
-            checkpoint = "release-ready"
-            phase = "release_ready"
-            event_type = "PERSONAL_PRODUCT_RELEASE_READY"
-            data = {
-                "content_sha256": completed.release.content_sha256,
-                "filename": completed.release.filename,
-                "intent_id": interest.intent_id,
-                "publication_status": "unpublished_release_candidate",
-            }
+    def mark_projected(self, completed: CompletedPersonalExploration, *, now: datetime) -> None:
+        interest = completed.claim
+        data = {
+            "document_id": f"{interest.intent_id}:exploration:v1",
+            "exploration_sha256": completed.exploration.text_sha256,
+            "intent_id": interest.intent_id,
+        }
         self._transition(
             interest,
             expected_revision=completed.revision,
-            checkpoint=checkpoint,
-            phase=phase,
+            checkpoint="exploration-projected",
+            phase="exploration_projected",
             status="completed",
-            event_type=event_type,
+            event_type="PERSONAL_EXPLORATION_PROJECTED",
             now=now,
             data=data,
         )
 
-    def record_failure(self, claim: Any, error: Exception, *, now: datetime) -> None:
-        interest = self._interest(claim)
+    def record_failure(self, claim: PersonalInterestClaim, error: Exception, *, now: datetime) -> None:
+        interest = claim
         timeline = self._actions._timeline_for(
             interest.tenant_id, interest.installation_id
         )
@@ -3082,7 +3043,7 @@ class _PostgresPersonalClaimStore:
             thread_id=interest.thread_id,
             expected_revision=claim.revision,
             checkpoint_id=(
-                f"{interest.thread_id}:{self._stage}-failed:{claim.revision + 1}"
+                f"{interest.thread_id}:exploration-failed:{claim.revision + 1}"
             ),
             operation_id=interest.intent_id,
             error_text=f"{type(error).__name__}: {error}",
@@ -3104,77 +3065,13 @@ class _PostgresPersonalClaimStore:
         timeline = self._actions._timeline_for(tenant_id, installation_id)
         states = timeline.list_checkpoints(
             thread_prefix=self._PREFIX,
-            phases=(f"{self._stage}_completed",),
+            phases=("exploration_completed",),
             statuses=("active",),
             updated_before=now,
         )
         if not states:
             return None
         return states[0], timeline.events(states[0].thread_id)
-
-    def _latest_artifact_events(
-        self,
-        *,
-        tenant_id: str,
-        installation_id: str,
-        principal_id: str,
-        now: datetime,
-        intent_id: str | None = None,
-        limit: int = 32,
-    ) -> tuple[str, tuple[TimelineEvent, ...]] | None:
-        phases = (
-            (
-                "prototype_completed",
-                "prototype_projected",
-                "release_claimed",
-                "release_completed",
-                "release_ready",
-            )
-            if self._stage == "prototype"
-            else ("release_completed", "release_ready")
-        )
-        statuses = (
-            ("active", "waiting_for_proof", "completed", "failed", "needs_help")
-            if self._stage == "prototype"
-            else ("active", "completed")
-        )
-        timeline = self._actions._timeline_for(tenant_id, installation_id)
-        states = timeline.list_checkpoints(
-            thread_prefix=self._PREFIX,
-            phases=phases,
-            statuses=statuses,
-            updated_before=now,
-            limit=limit,
-        )
-        for state in states:
-            events = timeline.events(state.thread_id)
-            adopted = next(
-                (
-                    event
-                    for event in events
-                    if event.event_type == "PERSONAL_INTENT_ADOPTED"
-                ),
-                None,
-            )
-            if adopted is None:
-                continue
-            data = PostgresConversationActions._event_data(adopted)
-            if data.get("principal_id") != principal_id:
-                continue
-            candidate_id = data.get("intent_id")
-            if intent_id is not None and candidate_id != intent_id:
-                continue
-            if not isinstance(candidate_id, str) or not candidate_id:
-                label = "product release" if self._stage == "release" else self._stage
-                raise ConversationConflict(f"{label} intent ID is malformed")
-            return candidate_id, events
-        return None
-
-
-class PostgresPersonalInterestStore(_PostgresPersonalClaimStore):
-    """Lease and finish personal exploration through durable checkpoints."""
-
-    _stage = "exploration"
 
     def complete_native(self, claim, reply, *, now):
         if reply.provider in {"runtime:conversation-limit", "runtime:conversation-stop"}:

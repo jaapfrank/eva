@@ -17,8 +17,6 @@ from eva.adapters.connectors.home_assistant import (
 from eva.adapters.postgres.conversation_actions import (
     PostgresConversationActions,
     PostgresPersonalInterestStore,
-    PostgresPersonalPrototypeStore,
-    PostgresPersonalProductReleaseStore,
 )
 from eva.adapters.postgres.external_conversation_tools import (
     PostgresExternalConversationTools,
@@ -33,15 +31,8 @@ from eva.application.conversation import (
 )
 from eva.application.personal_interests import (
     CompletedPersonalExploration,
-    CompletedPersonalProductRelease,
-    CompletedPersonalPrototype,
     PersonalInterestClaim,
     PersonalInterestExploration,
-    PersonalProductListing,
-    PersonalProductRelease,
-    PersonalProductReleaseClaim,
-    PersonalPrototype,
-    PersonalPrototypeClaim,
 )
 from eva.application.delivery import (
     FanoutDeliveryRequest,
@@ -669,7 +660,7 @@ def test_completed_document_accepts_substantive_sections() -> None:
     )
 
 
-def _completed_prototype() -> CompletedPersonalPrototype:
+def _completed_exploration() -> CompletedPersonalExploration:
     interest = PersonalInterestClaim(
         "tenant",
         "installation",
@@ -684,15 +675,8 @@ def _completed_prototype() -> CompletedPersonalPrototype:
         "2026-08-23T13:00:00Z",
         8,
     )
-    exploration = CompletedPersonalExploration(
+    return CompletedPersonalExploration(
         interest, PersonalInterestExploration("Maak een planner.", "model"), 8
-    )
-    return CompletedPersonalPrototype(
-        PersonalPrototypeClaim(exploration, 8),
-        PersonalPrototype(
-            "Planner", "planner.md", "text/markdown", "# Planner\n", "model"
-        ),
-        8,
     )
 
 
@@ -713,18 +697,6 @@ def _personal_event(
 
 
 def _personal_work_events(principal_id: str = "jaap") -> tuple[TimelineEvent, ...]:
-    prototype = _completed_prototype().prototype
-    release = PersonalProductRelease(
-        PersonalProductListing(
-            "Slimme planner",
-            "Een direct bruikbare planner voor thuis.",
-            499,
-            ("planner", "thuis", "template"),
-            "model",
-        ),
-        "slimme-planner.zip",
-        b"zip-bytes",
-    )
     exploration_text = "Maak een planner."
     return (
         _personal_event(
@@ -751,35 +723,6 @@ def _personal_work_events(principal_id: str = "jaap") -> tuple[TimelineEvent, ..
                 "provider": "model",
             },
         ),
-        _personal_event(
-            3,
-            "PERSONAL_PROTOTYPE_COMPLETED",
-            {
-                "content": prototype.content,
-                "content_sha256": prototype.content_sha256,
-                "filename": prototype.filename,
-                "media_type": prototype.media_type,
-                "provider": prototype.provider,
-                "title": prototype.title,
-                "utf8_byte_length": len(prototype.content.encode("utf-8")),
-            },
-        ),
-        _personal_event(
-            4,
-            "PERSONAL_PRODUCT_RELEASE_COMPLETED",
-            {
-                "byte_length": len(release.content),
-                "content_base64": release.content_base64,
-                "content_sha256": release.content_sha256,
-                "description": release.listing.description,
-                "filename": release.filename,
-                "headline": release.listing.headline,
-                "price_eur_cents": release.listing.price_eur_cents,
-                "provider": release.listing.provider,
-                "publication_status": "unpublished_release_candidate",
-                "tags": list(release.listing.tags),
-            },
-        ),
     )
 
 
@@ -787,12 +730,6 @@ def _personal_work_events(principal_id: str = "jaap") -> tuple[TimelineEvent, ..
     ("store_type", "stage", "completed_type"),
     (
         (PostgresPersonalInterestStore, "exploration", CompletedPersonalExploration),
-        (PostgresPersonalPrototypeStore, "prototype", CompletedPersonalPrototype),
-        (
-            PostgresPersonalProductReleaseStore,
-            "release",
-            CompletedPersonalProductRelease,
-        ),
     ),
 )
 def test_personal_completed_work_uses_the_exact_shared_checkpoint_selection(
@@ -829,78 +766,6 @@ def test_personal_completed_work_uses_the_exact_shared_checkpoint_selection(
     assert "limit" not in captured
 
 
-def test_personal_latest_artifacts_share_selection_without_cross_principal_leak() -> (
-    None
-):
-    jaap_events = _personal_work_events()
-    lola_events = _personal_work_events("lola")
-    states = (
-        SimpleNamespace(thread_id="intent:personal-interest:lola"),
-        SimpleNamespace(thread_id=jaap_events[0].thread_id),
-    )
-    calls: list[dict[str, object]] = []
-
-    class Timeline:
-        def list_checkpoints(self, **kwargs):  # type: ignore[no-untyped-def]
-            calls.append(kwargs)
-            return states
-
-        def events(self, thread_id):  # type: ignore[no-untyped-def]
-            return lola_events if thread_id == states[0].thread_id else jaap_events
-
-    class Actions:
-        def _timeline_for(self, tenant_id, installation_id):  # type: ignore[no-untyped-def]
-            assert (tenant_id, installation_id) == ("tenant", "installation")
-            return Timeline()
-
-    prototype_store = object.__new__(PostgresPersonalPrototypeStore)
-    prototype_store._actions = Actions()
-    release_store = object.__new__(PostgresPersonalProductReleaseStore)
-    release_store._actions = Actions()
-
-    prototype = prototype_store.latest(
-        tenant_id="tenant",
-        installation_id="installation",
-        principal_id="jaap",
-        now=NOW,
-    )
-    release = release_store.latest(
-        tenant_id="tenant",
-        installation_id="installation",
-        principal_id="jaap",
-        now=NOW,
-    )
-    assert prototype is not None and prototype.intent_id == "personal-interest:income"
-    assert release is not None and release.intent_id == "personal-interest:income"
-    assert (
-        release_store.exact(
-            tenant_id="tenant",
-            installation_id="installation",
-            principal_id="jaap",
-            intent_id=release.intent_id,
-            release_sha256=release.release.content_sha256,
-            now=NOW,
-        )
-        == release
-    )
-    assert calls[0]["phases"] == (
-        "prototype_completed",
-        "prototype_projected",
-        "release_claimed",
-        "release_completed",
-        "release_ready",
-    )
-    assert calls[0]["statuses"] == (
-        "active",
-        "waiting_for_proof",
-        "completed",
-        "failed",
-        "needs_help",
-    )
-    assert calls[1]["phases"] == ("release_completed", "release_ready")
-    assert calls[2]["limit"] == 128
-
-
 @pytest.mark.parametrize(
     ("store_type", "stage", "source_method", "claim_type", "event_type"),
     (
@@ -910,20 +775,6 @@ def test_personal_latest_artifacts_share_selection_without_cross_principal_leak(
             "_claim_from_events",
             PersonalInterestClaim,
             "PERSONAL_EXPLORATION_CLAIMED",
-        ),
-        (
-            PostgresPersonalPrototypeStore,
-            "prototype",
-            "_exploration_from_events",
-            PersonalPrototypeClaim,
-            "PERSONAL_PROTOTYPE_CLAIMED",
-        ),
-        (
-            PostgresPersonalProductReleaseStore,
-            "release",
-            "_completed_prototype",
-            PersonalProductReleaseClaim,
-            "PERSONAL_PRODUCT_RELEASE_CLAIMED",
         ),
     ),
 )
@@ -935,18 +786,13 @@ def test_personal_work_claim_stages_keep_their_exact_durable_contract(
     claim_type: type,
     event_type: str,
 ) -> None:
-    prototype = _completed_prototype()
-    interest = prototype.claim.completed_exploration.claim
-    source = {
-        "exploration": interest,
-        "prototype": prototype.claim.completed_exploration,
-        "release": prototype,
-    }[stage]
+    interest = _completed_exploration().claim
+    source = interest
     state = SimpleNamespace(
         thread_id=interest.thread_id,
         operation_id=interest.intent_id,
         phase="ready",
-        status="completed" if stage != "exploration" else "active",
+        status="active",
         revision=8,
         retry_count=1,
         last_error_fingerprint="b" * 64,
@@ -1001,20 +847,6 @@ def test_personal_work_claim_stages_keep_their_exact_durable_contract(
             "lease-expired",
             "personal exploration lease expired",
         ),
-        (
-            PostgresPersonalPrototypeStore,
-            "prototype",
-            "_exploration_from_events",
-            "prototype-lease-expired",
-            "personal prototype lease expired",
-        ),
-        (
-            PostgresPersonalProductReleaseStore,
-            "release",
-            "_completed_prototype",
-            "release-lease-expired",
-            "personal product release lease expired",
-        ),
     ),
 )
 def test_personal_work_claim_stages_recover_their_exact_expired_lease(
@@ -1025,13 +857,8 @@ def test_personal_work_claim_stages_recover_their_exact_expired_lease(
     expired_marker: str,
     error_text: str,
 ) -> None:
-    prototype = _completed_prototype()
-    interest = prototype.claim.completed_exploration.claim
-    source = {
-        "exploration": interest,
-        "prototype": prototype.claim.completed_exploration,
-        "release": prototype,
-    }[stage]
+    interest = _completed_exploration().claim
+    source = interest
     waiting = SimpleNamespace(
         thread_id=interest.thread_id,
         operation_id=interest.intent_id,
@@ -1092,21 +919,8 @@ def test_personal_work_claim_stages_recover_their_exact_expired_lease(
 
 
 def test_personal_work_stages_keep_complete_projection_and_failure_contracts() -> None:
-    prototype = _completed_prototype()
-    exploration = prototype.claim.completed_exploration
+    exploration = _completed_exploration()
     interest = exploration.claim
-    release_claim = PersonalProductReleaseClaim(prototype, 8)
-    release = PersonalProductRelease(
-        PersonalProductListing(
-            "Slimme planner",
-            "Een direct bruikbare planner voor thuis.",
-            499,
-            ("planner", "thuis", "template"),
-            "model",
-        ),
-        "slimme-planner.zip",
-        b"zip-bytes",
-    )
     cases = (
         (
             PostgresPersonalInterestStore,
@@ -1117,26 +931,6 @@ def test_personal_work_stages_keep_complete_projection_and_failure_contracts() -
             "PERSONAL_EXPLORATION_COMPLETED",
             "exploration-projected",
             "PERSONAL_EXPLORATION_PROJECTED",
-        ),
-        (
-            PostgresPersonalPrototypeStore,
-            prototype.claim,
-            prototype.prototype,
-            CompletedPersonalPrototype,
-            "prototype",
-            "PERSONAL_PROTOTYPE_COMPLETED",
-            "prototype-projected",
-            "PERSONAL_PROTOTYPE_PROJECTED",
-        ),
-        (
-            PostgresPersonalProductReleaseStore,
-            release_claim,
-            release,
-            CompletedPersonalProductRelease,
-            "release",
-            "PERSONAL_PRODUCT_RELEASE_COMPLETED",
-            "release-ready",
-            "PERSONAL_PRODUCT_RELEASE_READY",
         ),
     )
     for (
@@ -1202,7 +996,7 @@ def test_retry_claim_preserves_error_fingerprint_until_third_identical_failure(
     state = SimpleNamespace(
         thread_id="intent:personal-interest:income",
         operation_id="personal-interest:income",
-        phase="release_claimed",
+        phase="exploration_claimed",
         status="failed",
         revision=8,
         retry_count=2,
@@ -1226,13 +1020,13 @@ def test_retry_claim_preserves_error_fingerprint_until_third_identical_failure(
         def _timeline_for(self, tenant_id, installation_id):  # type: ignore[no-untyped-def]
             return Timeline()
 
-    store = object.__new__(PostgresPersonalProductReleaseStore)
+    store = object.__new__(PostgresPersonalInterestStore)
     store._actions = Actions()  # type: ignore[attr-defined]
     store._lease_seconds = 90  # type: ignore[attr-defined]
     monkeypatch.setattr(
-        PostgresPersonalProductReleaseStore,
-        "_completed_prototype",
-        staticmethod(lambda *args: _completed_prototype()),
+        PostgresPersonalInterestStore,
+        "_claim_from_events",
+        staticmethod(lambda *args: _completed_exploration().claim),
     )
 
     claim = store.claim_next(

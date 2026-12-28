@@ -18,6 +18,7 @@ from eva.adapters.connectors.home_assistant_mcp import (
     HomeAssistantMcpError,
     call_assist_effect,
 )
+from eva.application import task_runtime
 from eva.application.conversation import (
     ConversationActionCall,
     ConversationClarificationRequired,
@@ -1528,26 +1529,31 @@ def _select_history(
     end: datetime,
     time_zone: str,
 ) -> dict[str, JsonValue]:
-    states = _history_states(payload, entity_id)
-    matches: list[dict[str, JsonValue]] = []
-    previous: str | None = None
-    for changed, state in states:
-        is_change = previous is not None and previous != state
-        if (
-            start <= changed < end
-            and is_change
-            and (transition_to == "any" or state == transition_to)
-        ):
-            matches.append(
-                {
-                    "changed_at": changed.astimezone(ZoneInfo(time_zone)).isoformat(
-                        timespec="seconds"
-                    ),
-                    "from": previous,
-                    "to": state,
-                }
-            )
-        previous = state
+    engine = task_runtime.engine
+    if engine is not None and getattr(engine, "RECORDER_VERSION", None) == 1:
+        matches = engine.recorder_matches(
+            [payload], (entity_id,), transition_to, start, end, ZoneInfo(time_zone), False)
+    else:
+        states = _history_states(payload, entity_id)
+        matches: list[dict[str, JsonValue]] = []
+        previous: str | None = None
+        for changed, state in states:
+            is_change = previous is not None and previous != state
+            if (
+                start <= changed < end
+                and is_change
+                and (transition_to == "any" or state == transition_to)
+            ):
+                matches.append(
+                    {
+                        "changed_at": changed.astimezone(ZoneInfo(time_zone)).isoformat(
+                            timespec="seconds"
+                        ),
+                        "from": previous,
+                        "to": state,
+                    }
+                )
+            previous = state
     result: dict[str, JsonValue] = {
         "contract": "EvaHomeAssistantHistory/v1",
         "entity_id": entity_id,
@@ -1615,45 +1621,50 @@ def _select_group_history(
 ) -> dict[str, JsonValue]:
     if len(payloads) != len(entity_ids):
         raise RuntimeError("Home Assistant group history response is incomplete")
-    current: dict[str, str] = {}
-    changes: list[tuple[datetime, str, str]] = []
-    for entity_id, payload in zip(entity_ids, payloads, strict=True):
-        states = _history_states(payload, entity_id)
-        if not states:
-            raise RuntimeError("Home Assistant group member has no history evidence")
-        current[entity_id] = states[0][1]
-        changes.extend(
-            (changed, entity_id, state)
-            for changed, state in states[1:]
-            if start <= changed < end
-        )
-    previous = "on" if any(state == "on" for state in current.values()) else "off"
-    transitions: list[tuple[datetime, str, str]] = []
-    for changed, entity_id, state in sorted(changes):
-        current[entity_id] = state
-        aggregate = "on" if any(value == "on" for value in current.values()) else "off"
-        if aggregate != previous:
-            transitions.append((changed, previous, aggregate))
-            previous = aggregate
-    matches: list[dict[str, JsonValue]] = []
-    for index, (changed, before, after) in enumerate(transitions):
-        stable_until = (
-            transitions[index + 1][0] if index + 1 < len(transitions) else end
-        )
-        duration_seconds = max(0, int((stable_until - changed).total_seconds()))
-        if duration_seconds >= 30 and (
-            transition_to == "any" or after == transition_to
-        ):
-            matches.append(
-                {
-                    "changed_at": changed.astimezone(ZoneInfo(time_zone)).isoformat(
-                        timespec="seconds"
-                    ),
-                    "from": before,
-                    "stable_for_seconds": duration_seconds,
-                    "to": after,
-                }
+    engine = task_runtime.engine
+    if engine is not None and getattr(engine, "RECORDER_VERSION", None) == 1:
+        matches = engine.recorder_matches(
+            payloads, entity_ids, transition_to, start, end, ZoneInfo(time_zone), True)
+    else:
+        current: dict[str, str] = {}
+        changes: list[tuple[datetime, str, str]] = []
+        for entity_id, payload in zip(entity_ids, payloads, strict=True):
+            states = _history_states(payload, entity_id)
+            if not states:
+                raise RuntimeError("Home Assistant group member has no history evidence")
+            current[entity_id] = states[0][1]
+            changes.extend(
+                (changed, entity_id, state)
+                for changed, state in states[1:]
+                if start <= changed < end
             )
+        previous = "on" if any(state == "on" for state in current.values()) else "off"
+        transitions: list[tuple[datetime, str, str]] = []
+        for changed, entity_id, state in sorted(changes):
+            current[entity_id] = state
+            aggregate = "on" if any(value == "on" for value in current.values()) else "off"
+            if aggregate != previous:
+                transitions.append((changed, previous, aggregate))
+                previous = aggregate
+        matches: list[dict[str, JsonValue]] = []
+        for index, (changed, before, after) in enumerate(transitions):
+            stable_until = (
+                transitions[index + 1][0] if index + 1 < len(transitions) else end
+            )
+            duration_seconds = max(0, int((stable_until - changed).total_seconds()))
+            if duration_seconds >= 30 and (
+                transition_to == "any" or after == transition_to
+            ):
+                matches.append(
+                    {
+                        "changed_at": changed.astimezone(ZoneInfo(time_zone)).isoformat(
+                            timespec="seconds"
+                        ),
+                        "from": before,
+                        "stable_for_seconds": duration_seconds,
+                        "to": after,
+                    }
+                )
     result: dict[str, JsonValue] = {
         "aggregation": "any_member_on_all_members_off",
         "contract": "EvaHomeAssistantGroupHistory/v1",

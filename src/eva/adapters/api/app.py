@@ -181,34 +181,6 @@ _PROACTIVE_ACK_KEYS = {
     "revision",
     "thread_id",
 }
-_COMMERCE_PLAN_KEYS = {
-    "installation_id",
-    "mode",
-    "principal_id",
-    "tenant_id",
-}
-_COMMERCE_APPROVAL_KEYS = {
-    "approved_by",
-    "installation_id",
-    "mode",
-    "plan_sha256",
-    "tenant_id",
-}
-_COMMERCE_PUBLISH_KEYS = {
-    "approval_sha256",
-    "installation_id",
-    "mode",
-    "plan_sha256",
-    "tenant_id",
-}
-_COMMERCE_RECONCILE_KEYS = {
-    "approval_sha256",
-    "installation_id",
-    "mode",
-    "plan_sha256",
-    "provider_resource_id",
-    "tenant_id",
-}
 
 
 @dataclass(frozen=True, slots=True)

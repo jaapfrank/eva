@@ -1503,6 +1503,9 @@ class PydanticConversationModel:
         budget = self._resource_budget
         if budget is None:
             return prior_actions
+        if (engine := receipt_context.working_engine()) is not None:
+            return engine.retain_working_reads(
+                self, receipts, prior_actions, completed_action, prompt, instructions, tools)
         selected = (*prior_actions, completed_action)
         selected_ids = {r.call.call_id for r in selected}
         ingress = next((r.model_output["ancestor_model_projection"]["source"]["source_ingress_sha256"]
@@ -1609,11 +1612,7 @@ class PydanticConversationModel:
             for position in ordered:
                 receipt = receipts[position]
                 arguments, output = self._input_pair(receipt, True)
-                pairs: list[Any] = [{"type": "function_call", "call_id": receipt.call.call_id,
-                     "name": receipt.call.name,
-                     "arguments": canonical_json_bytes(arguments).decode("utf-8")},
-                    {"type": "function_call_output", "call_id": receipt.call.call_id,
-                     "output": canonical_json_bytes(output).decode("utf-8")}]
+                pairs = receipt_context.wire_pair(receipt, arguments, output)
                 costs.append(ordinary_length(tokenizer, canonical_json_bytes(pairs).decode("utf-8")))
             return space, costs
 
