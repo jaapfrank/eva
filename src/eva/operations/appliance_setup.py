@@ -4686,7 +4686,11 @@ class ApplianceSetupService:
         if isinstance(inflight, threading.Event) and not inflight.wait(timeout=0.35):
             return None
         rec = getattr(self, "_latest_live_speaker_match", None)
-        if (not isinstance(rec, tuple) or len(rec) != 2 or time.monotonic() - float(rec[0]) > max_age_s
+        from eva.application.task_runtime import engine
+
+        if (not isinstance(rec, tuple) or len(rec) != 2
+                or not isinstance(rec[0], (float, int))
+                or not engine().speaker_fresh(rec[0], time.monotonic(), max_age_s)
                 or not isinstance(rec[1], dict) or rec[1].get("status") not in {"household_voice_candidate", "unknown_voice"}):
             return None
         # A newer probe or result may have overtaken the one we waited for.

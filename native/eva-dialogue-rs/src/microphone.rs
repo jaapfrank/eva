@@ -7,7 +7,13 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MICROPHONE_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(sample_decision, m)?)?;
     m.add_function(wrap_pyfunction!(publication, m)?)?;
+    m.add_function(wrap_pyfunction!(speaker_fresh, m)?)?;
     Ok(())
+}
+
+#[pyfunction]
+fn speaker_fresh(stamp: f64, now: f64, ttl: f64) -> bool {
+    super::gate::fresh(stamp, now, ttl)
 }
 
 #[pyfunction]

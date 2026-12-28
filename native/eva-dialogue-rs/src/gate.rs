@@ -104,6 +104,18 @@ mod tests {
     }
 }
 
+// Compare to the inclusive deadline. Subtraction can turn a 35 s interval
+// into 35.000000000000014 on a host with a short uptime.
+pub(super) fn fresh(stamp: f64, now: f64, ttl: f64) -> bool {
+    stamp.is_finite()
+        && now.is_finite()
+        && ttl.is_finite()
+        && stamp >= 0.
+        && ttl >= 0.
+        && now >= stamp
+        && now <= stamp + ttl
+}
+
 /// Decide whether a new observation can replace the display state.
 /// 0 = ordinary unknown, 1 = verified household candidate, 2 = household
 /// tie, 3 = silence. Only an independent verification can start a window.
@@ -138,13 +150,7 @@ pub extern "C" fn eva_voice_publication_v1(
     {
         return IGNORE;
     }
-    // Match the exact inclusive deadline without subtracting rounded timestamps.
-    let recent = bound == 1
-        && continuing == 1
-        && confirmed >= 0.
-        && ttl >= 0.
-        && now >= confirmed
-        && now <= confirmed + ttl;
+    let recent = bound == 1 && continuing == 1 && fresh(confirmed, now, ttl);
     if started < latest.max(probe) {
         return if same_input == 0 && (kind == 3 || (kind == 2 && recent)) {
             CANCEL_INPUT

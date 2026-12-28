@@ -20,7 +20,7 @@ def engine():
             "routine_decision", "fit_private_recall",
             "heartbeat_tick", "execute_trigger", "ingest_event", "room_decay", "room_ingest",
             "mail", "calendar", "state_key", "stale_batch",
-            "initiative_once", "idle_capacity", "recorder_matches", "sample_decision", "publication",
+            "initiative_once", "idle_capacity", "recorder_matches", "sample_decision", "publication", "speaker_fresh",
         )
     ):
         raise ImportError("Incompatible Eva background task library")

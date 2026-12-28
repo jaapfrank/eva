@@ -21,7 +21,7 @@ assert backend.CHANNEL_VERSION == backend.MODEL_CYCLE_VERSION == backend.PREPARA
 assert backend.DIRECT_CYCLE_VERSION == 1
 assert backend.HEARTBEAT_CONDITION_VERSION == 1
 assert backend.ROOM_SIGNAL_VERSION == 1 and backend.room_ingest and backend.room_decay
-assert backend.MICROPHONE_VERSION == 1 and backend.sample_decision and backend.publication
+assert backend.MICROPHONE_VERSION == 1 and backend.sample_decision and backend.publication and backend.speaker_fresh
 assert eva_text_rs.SpeechChunks and eva_text_rs.spoken_text
 assert eva_text_rs.RENDER_PARTS_VERSION == 1
 assert eva_text_rs.render_parts("a b", 2, 25) == ["a ", "b"] and eva_text_rs.literal_parts("abc") == ["abc"]
