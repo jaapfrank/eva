@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import random
 import socket
@@ -86,6 +87,30 @@ def test_stereo_lasts_longer_than_old_byte_limit(listener):
     assert service.transcribe_voice_pe_pcm16.call_args.args[0] == struct.pack("<h", 100) * (8 * 16000)
 
 
+def _expect_rejection(sock):
+    try:
+        sock.shutdown(socket.SHUT_WR)
+    except OSError as exc:
+        # The listener may already have rejected the header and closed the socket.
+        if exc.errno != errno.ENOTCONN:
+            raise
+    assert sock.recv(1) == b""
+
+
+def test_rejection_still_requires_eof_when_peer_closed_first():
+    sock = Mock()
+    sock.shutdown.side_effect = OSError(errno.ENOTCONN, "already disconnected")
+    sock.recv.return_value = b""
+    _expect_rejection(sock)
+    sock.recv.return_value = b"!"
+    with pytest.raises(AssertionError):
+        _expect_rejection(sock)
+    sock.shutdown.side_effect = OSError(errno.EINVAL, "invalid argument")
+    with pytest.raises(OSError) as exc:
+        _expect_rejection(sock)
+    assert exc.value.errno == errno.EINVAL
+
+
 def test_incomplete_bad_and_disallowed_streams_are_never_transcribed(listener):
     address, service = listener
     for invalid in (
@@ -104,8 +129,7 @@ def test_incomplete_bad_and_disallowed_streams_are_never_transcribed(listener):
         with socket.create_connection(address, timeout=3) as sock:
             try:
                 sock.sendall(invalid)
-                sock.shutdown(socket.SHUT_WR)
-                assert sock.recv(1) == b""
+                _expect_rejection(sock)
             except (BrokenPipeError, ConnectionResetError):
                 pass
     service.client_permitted.return_value = False
@@ -275,6 +299,5 @@ def test_object_cannot_represent_a_scalar_field(listener, kind, key, raw):
             + encode("audio-chunk", payload=b"xx") + encode("audio-stop"))
     with socket.create_connection(address, timeout=3) as sock:
         sock.sendall(wire)
-        sock.shutdown(socket.SHUT_WR)
-        assert not sock.recv(1)
+        _expect_rejection(sock)
     service.transcribe_voice_pe_pcm16.assert_not_called()
