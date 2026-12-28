@@ -152,7 +152,7 @@ def test_unusual_sdk_envelopes_keep_native_output_and_limits(encoding):
     assert projection.project(adapted, True, None) == projection.project(_request(), True, None)
 
 
-def test_only_the_projected_collection_can_exceed_the_input_limit_temporarily():
+def test_many_system_messages_can_collapse_but_output_must_fit_the_limit():
     messages = [{"role": "system", "content": "x"}] * 1025 + [{"role": "user", "content": "test"}]
     wire, _, _ = projection.project(_request(input=messages), True, None)
     assert len(json.loads(wire)["input"]) == 1
@@ -182,3 +182,16 @@ def test_callback_cancellation_is_never_retried(target):
         with pytest.raises(KeyboardInterrupt):
             projection.project(request, True, None)
         interrupted.assert_called_once()
+
+
+def test_normal_projection_keeps_the_request_out_of_python_json():
+    request = _request()
+    with patch.object(projection.json, "loads", side_effect=AssertionError("unexpected Python decode")):
+        wire, _, shape = projection.project(request, False, None)
+    assert shape == RequestShape.from_body(json.loads(wire))
+
+
+def test_unread_sdk_body_is_a_configuration_error():
+    request = httpx2.Request("POST", "https://local.invalid/responses", content=iter([b"{}"]))
+    with pytest.raises(CodexProviderError, match="configuration"):
+        projection.project(request, False, None)

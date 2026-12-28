@@ -38,8 +38,10 @@ def _adapt_sdk_input(raw: bytes, native, rules, limits):
     # Many system messages may collapse into one instruction. The input can
     # therefore exceed the output bounds. Revalidate the actual wire in that case.
     size, depth, items, integer = limits
-    inputs = body.get("input")
-    count = max(items, *(len(v) for v in (inputs, tools) if isinstance(v, list)), 0)
+    count = items
+    for collection in (body.get("input"), tools):
+        if isinstance(collection, list):
+            count = max(count, len(collection))
     try:
         compact = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
     except UnicodeEncodeError:
