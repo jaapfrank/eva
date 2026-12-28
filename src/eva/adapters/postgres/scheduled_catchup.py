@@ -5,65 +5,16 @@ from __future__ import annotations
 from datetime import timedelta
 from types import SimpleNamespace
 
-from eva.adapters.postgres import scheduled_calendar
+from eva.adapters.postgres.scheduled_calendar import expired, normalize as normalize, window as _window
 from eva.adapters.postgres import scheduled_work_watch as watch
 from eva.adapters.postgres.delegated_work import DelegatedWorkNotFound
 from eva.adapters.postgres.operational_timeline import transition_timeline_thread
 from eva.contracts.base import JsonValue
-from eva.contracts.timestamps import format_required_utc_timestamp as utc
 from eva.contracts.timestamps import parse_utc_timestamp
-
-
-def normalize(request: dict) -> dict:
-    """Preserve old integer schedules and the unmodified model call used for replay."""
-    if "grace_minutes" in request:
-        raise ValueError("use the interval object to set a grace period")
-    interval = request.get("repeat_minutes")
-    if not isinstance(interval, dict):
-        if interval is not None and (type(interval) is not int or not 1 <= interval <= 43_200):
-            raise ValueError("invalid repeat interval")
-        return request
-    if any(request.get(k) is not None for k in ("website_url", "website_action", "after_login")):
-        raise ValueError("structured repetition requires independent work")
-    if "daily_at" in interval:
-        scheduled_calendar.validate(interval, request.get("run_at"))
-        return request
-    if (
-        set(interval) != {"minutes", "grace_minutes"}
-        or any(type(value) is not int or not 1 <= value <= 43_200 for value in interval.values())
-    ):
-        raise ValueError("catch-up requires an independent interval and positive grace in minutes")
-    return {**request, "repeat_minutes": interval["minutes"], "grace_minutes": interval["grace_minutes"]}
 
 
 def policy(request):
     return {key: request[key] for key in ("repeat_minutes", "grace_minutes") if key in request}
-
-
-def _interval_window(due, request, now):
-    """Integer arithmetic also handles a long outage or an exact grace boundary."""
-    step = timedelta(minutes=request["repeat_minutes"])
-    span = max(now - due, timedelta(0))
-    count = 1 + span // step
-    latest = due + (count - 1) * step
-    stale = 0
-    if "grace_minutes" in request:
-        delay = max(span - timedelta(minutes=request["grace_minutes"]), timedelta(0))
-        whole, fraction = divmod(delay, step)
-        stale = whole + bool(fraction)
-    return count, latest, stale
-
-
-def _window(due, request, now):
-    rule = request["repeat_minutes"]
-    if isinstance(rule, dict):
-        count, latest, stale = scheduled_calendar.window(due, rule, now)
-    else:
-        count, latest, stale = _interval_window(due, request, now)
-    return {
-        "from_utc": utc(due), "latest_utc": utc(latest), "due_count": count,
-        "expired_count": stale, "decision": "skipped" if stale == count else "catch_up",
-    }
 
 
 def receipt(row, request, now):
@@ -99,9 +50,8 @@ def expire(scheduler, conn, row, request, reserved=None):
     # A previously reserved change belongs to its own time window. A later
     # in-time window needs a fresh observation, not the old reserved source.
     cursor = now if reserved is None else parse_utc_timestamp(reserved["admission_time"])
-    record = _window(row.deadline, request, cursor)
-    latest = parse_utc_timestamp(record["latest_utc"])
-    if now <= latest + timedelta(minutes=grace):
+    record = expired(row.deadline, request, cursor, now)
+    if record is None:
         return False
     previous_id, previous = row.operation_id, row
     if reserved is not None:
@@ -115,7 +65,6 @@ def expire(scheduler, conn, row, request, reserved=None):
             return False
         previous_id = reserved["prior_id"]
         previous = SimpleNamespace(thread_id=row.thread_id, revision=row.revision - 1)
-    record.update(decision="skipped", expired_count=record["due_count"])
     data: dict[str, JsonValue] = {"catch_up": record}
     event = "SCHEDULED_WORK_SKIPPED"
     if "watch" in request:

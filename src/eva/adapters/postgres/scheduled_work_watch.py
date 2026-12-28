@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
-from datetime import timedelta
 
 import sqlalchemy as sa
 
 from eva.adapters.postgres.operational_timeline import operational_events
+from eva.adapters.postgres.scheduled_calendar import next_slot as next_slot
 from eva.application.effect_verification import _pointer_tokens
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
@@ -109,16 +109,6 @@ def view(conn, scope, row, request):
         state = progress(conn, scope, row, request)
         public.update(status=state["status"], checked_at=state["checked_at"])
     return {"watch": public}
-
-
-def next_slot(deadline, minutes, now):
-    """Skip missed checks without shifting subsequent ones."""
-    if isinstance(minutes, dict):
-        from eva.adapters.postgres.scheduled_calendar import next_daily
-
-        return next_daily(minutes, max(deadline, now))
-    step = timedelta(minutes=minutes)
-    return deadline + (1 + max(0, (now - deadline) // step)) * step
 
 
 def instructions(watch, pin=None):

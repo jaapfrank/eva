@@ -14,6 +14,7 @@ mod presence;
 mod events;
 mod reader;
 mod relevance;
+mod audio;
 mod voice;
 mod speech;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -285,12 +286,15 @@ impl Vocabulary {
 #[pymodule]
 fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INTERFACE_VERSION", 1)?;
+    audio::register(m)?;
     voice::register(m)?;
     m.add_class::<speech::SpeechChunks>()?;
     m.add("RENDER_PARTS_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(speech::render_parts, m)?)?;
     m.add_function(wrap_pyfunction!(speech::literal_parts, m)?)?;
     m.add_function(wrap_pyfunction!(speech::spoken_text, m)?)?;
+    m.add_function(wrap_pyfunction!(speech::clean_spoken_dutch, m)?)?;
+    m.add_function(wrap_pyfunction!(speech::split_spoken_dutch_chunks, m)?)?;
     m.add("MEMORY_SELECTION_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(selection::memory_reflection_candidates, m)?)?;
     m.add("MEMORY_BACKGROUND_VERSION", 1)?;
@@ -309,6 +313,7 @@ fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dream::memory_dream, m)?)?;
     m.add_function(wrap_pyfunction!(projection::project_request, m)?)?;
     m.add_function(wrap_pyfunction!(relevance::rank_tools, m)?)?;
+    m.add_function(wrap_pyfunction!(relevance::direct_tools, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::encode_validated, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::validated_size, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::model_fits, m)?)?;

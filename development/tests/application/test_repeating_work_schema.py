@@ -492,3 +492,24 @@ def test_unverified_revocation_does_not_claim_success_or_schedule_work(bound, mo
     receipt = route.execute(person, WITHDRAW)
     assert receipt.output == {"status": "unverified", "operation_result": {"status": "revocation_unverified"}}
     assert not service.execute.called
+
+
+@pytest.mark.parametrize(("principal", "channel"), [
+    ("guest-room-visitor", "dashboard:demo"),
+    ("owner", "household:guest:living-room"),
+])
+@pytest.mark.parametrize("calendar", [False, True])
+def test_guest_identity_cannot_register_calendar_or_website_work(bound, principal, channel, calendar):
+    from eva.application.guest_conversation import guest_turn
+
+    person = ConversationTurn.private(
+        "tenant", "installation", principal, channel, "msg", "Controleer iedere ochtend de planning.",
+        "2026-12-16T08:00:00Z",
+    )
+    assert guest_turn(person)
+    request = (call({"daily_at": "09:00", "timezone": "Europe/Amsterdam", "grace_minutes": None})
+               if calendar else call(None, run_at=None, website_url="https://portal.example.org/"))
+    route, service, entries = bound
+    with pytest.raises(ConversationConflict):
+        route.execute(person, request)
+    assert not entries and not service.execute.called

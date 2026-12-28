@@ -17,6 +17,9 @@ import sys
 import eva_text_rs
 assert Path(eva_text_rs.__file__).samefile(Path(sys.argv[1]) / "eva_text_rs.so")
 assert eva_text_rs.INTERFACE_VERSION == 1
+assert eva_text_rs.WYOMING_VERSION == 1 and eva_text_rs.WyomingDecoder().feed(b"{\"type\":\"describe\"}\n")[1] == 1
+assert eva_text_rs.pcm_normalize(bytes([129]),8000,1,1) == bytes([0,1])*2
+assert backend.POLICY_VERSION == backend.SCHEDULING_VERSION == 1
 assert backend.CHANNEL_VERSION == backend.MODEL_CYCLE_VERSION == backend.PREPARATION_VERSION == 1
 assert backend.DIRECT_CYCLE_VERSION == 1
 assert backend.HEARTBEAT_CONDITION_VERSION == 1
@@ -64,7 +67,7 @@ test "$("$2" --version)" = "eva-worker-rs dispatch/2"
 
 # Only reuse builds for the identical native source tree. Cargo's mtime
 # checks alone cannot distinguish multiple worktrees of the same version.
-source_key=$(sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
+source_key=$(sha256sum native/eva-native-rs/src/wyoming.rs native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
     native/eva-dialogue-rs/src/{cycle,preparation}/*.rs | sha256sum | cut -d' ' -f1)
 case "${1:?Geef een uitvoermap of controleoptie op}" in
   --key) echo "$source_key"; exit ;;
@@ -81,7 +84,7 @@ install -m 755 "$CARGO_TARGET_DIR/release/eva-worker-rs" "$dest/eva-worker-rs"
 install -m 644 "$CARGO_TARGET_DIR/release/libeva_dialogue_rs.so" "$dest/eva_dialogue_rs.so"
 install -m 644 "$CARGO_TARGET_DIR/release/libeva_text_rs.so" "$dest/eva_text_rs.so"
 verify "$dest" "$dest/eva-worker-rs"
-sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
+sha256sum native/eva-native-rs/src/wyoming.rs native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
     native/eva-dialogue-rs/src/{cycle,preparation}/*.rs \
     src/eva/application/{task_runtime,personal_interests,cron_schedule,free_will,eva_heartbeat,holostage,memory_background}.py \
     src/eva/adapters/postgres/{memory_outbox,sensory_events,conversation_actions}.py \

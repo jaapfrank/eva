@@ -23,6 +23,9 @@
 !native/
 !native/eva-dialogue-rs/
 !native/eva-text-rs/
+!native/eva-native-rs/
+!native/eva-native-rs/src/
+!native/eva-native-rs/src/wyoming.rs
 !native/eva-dialogue-rs/Cargo.*
 !native/eva-text-rs/Cargo.*
 !native/eva-dialogue-rs/src/**

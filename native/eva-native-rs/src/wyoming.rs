@@ -1,7 +1,28 @@
 //! Incremental Wyoming STT transport. One decoder belongs to one authorised
 //! connection. No socket, callback, speaker identity or retained conversation.
-use super::Object;
 use serde::Deserialize;
+
+// Both the embedded decoder and the C ABI require JSON objects, never positional arrays.
+pub(super) struct Object<T>(pub(super) T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Map<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Map<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Map(std::marker::PhantomData))
+    }
+}
+
 // Only scalar metadata has meaning. Consume other values as invalid without
 // letting any key in an arbitrary object select a serde_json representation.
 #[derive(Deserialize, Default)]
@@ -206,9 +227,9 @@ pub struct Decoder {
     pending: Option<Header>,
     remaining: usize,
     chunk: bool,
-    language: String,
+    pub(super) language: String,
     turn: Turn,
-    ready: Vec<u8>,
+    pub(super) ready: Vec<u8>,
     failed: bool,
 }
 
@@ -268,7 +289,7 @@ impl Decoder {
 
     // Stop exactly at the first response boundary so Python can preserve
     // request/reply ordering and apply backpressure on a pipelined socket.
-    fn feed(&mut self, bytes: &[u8], used: &mut usize) -> Option<i32> {
+    pub(super) fn feed(&mut self, bytes: &[u8], used: &mut usize) -> Option<i32> {
         let mut complete = false;
         while *used < bytes.len() {
             let rest = &bytes[*used..];

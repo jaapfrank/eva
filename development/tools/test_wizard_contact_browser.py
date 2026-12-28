@@ -12,6 +12,10 @@ from threading import Event, Thread
 from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright  # pyright: ignore[reportMissingImports]
 import uvicorn
 
+from tests.native_runtime import prepare_native_tests
+
+prepare_native_tests()
+
 from eva.adapters.api.appliance_wizard import create_appliance_wizard_app
 from tests.api.test_appliance_wizard import _service
 

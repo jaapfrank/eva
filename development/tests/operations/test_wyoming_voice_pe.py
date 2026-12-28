@@ -529,10 +529,6 @@ def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
         has_native_policy_abi,
         native_cosine_similarity,
         native_fft_power_512,
-        native_pcm_normalize_16k_mono,
-        native_policy_classify_ha_domain,
-        native_policy_decide_cloud_failover,
-        native_policy_decide_smart_home,
     )
 
     repo_root = Path(__file__).resolve().parents[3]
@@ -695,8 +691,16 @@ def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
 
     if get_native_rust_lib() is not None:
         stereo_48k = struct.pack("<6h", 1000, 1000, 2000, 2000, 3000, 3000)
-        rs_pcm = native_pcm_normalize_16k_mono(stereo_48k, sample_rate=48000, width=2, channels=2)
-        assert rs_pcm == struct.pack("<1h", 1000)
+        import ctypes
+        native = get_native_rust_lib()
+        assert native is not None
+        normalize = native.eva_pcm_normalize_16k_mono
+        normalize.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
+                              ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t]
+        normalize.restype = ctypes.c_ssize_t
+        out = ctypes.create_string_buffer(2)
+        assert normalize(stereo_48k, len(stereo_48k), 48000, 2, 2, out, len(out)) == 2
+        assert out.raw == struct.pack("<1h", 1000)
 
         sim = native_cosine_similarity([1.0, 0.0, 0.0], [1.0, 0.0, 0.0])
         assert sim is not None and abs(sim - 1.0) < 1e-9
@@ -706,19 +710,19 @@ def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
         assert pow_spec is not None and len(pow_spec) == 257
         assert pow_spec[16] > 60000.0
 
-        if has_native_policy_abi():
-            assert native_policy_classify_ha_domain("lock.front") == 1
-            assert native_policy_classify_ha_domain("light.kitchen") == 0
-            assert native_policy_decide_smart_home(
-                role_code=2, guest_shield=False, guest_mode=False, domain_class_code=0, is_mutation=True
-            ) == 0
-            assert native_policy_decide_cloud_failover(
-                auto_fallback_enabled=False,
-                primary_on_cooldown=True,
-                is_target_paid_api=True,
-                target_ready=True,
-                explicit_owner_override=False,
-            ) == 0
+        assert has_native_policy_abi()
+        classify = native.eva_policy_classify_ha_domain
+        classify.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        classify.restype = ctypes.c_int32
+        assert classify(b"lock.front", 10) == 1
+        assert classify(b"light.kitchen", 13) == 0
+        for decide, args in (
+            (native.eva_policy_decide_smart_home, (2, 0, 0, 0, 1)),
+            (native.eva_policy_decide_cloud_failover, (0, 1, 1, 1, 0)),
+        ):
+            decide.argtypes = [ctypes.c_uint8] * 5
+            decide.restype = ctypes.c_int32
+            assert decide(*args) == 0
 
 
 def test_sleep_time_consolidation_and_fase5b_acceptance_tracker(tmp_path: Any, monkeypatch: Any) -> None:

@@ -24,18 +24,12 @@ def reply(stream):
 
 
 def decoder():
-    stream = bridge.open_native_wyoming()
-    if stream is None:
-        pytest.skip("Build eva-native-rs for the Wyoming ABI tests")
-    return stream
+    return wy._audio().WyomingDecoder()
 
 
-@pytest.fixture(params=["rust", "python"])
+@pytest.fixture(params=["with_edge_library", "without_edge_library"])
 def listener(request, monkeypatch):
-    native = request.param == "rust"
-    if native:
-        decoder().close()
-    else:
+    if request.param == "without_edge_library":
         monkeypatch.setattr(bridge, "get_native_rust_lib", lambda: None)
     service = Mock()
     service.client_permitted.return_value = True
@@ -214,9 +208,9 @@ def test_upstream_decoder_checks_both_declared_lengths(response, expected):
             server.join(timeout=3)
 
 
-def test_legacy_library_fallback_and_invalid_rate_before_allocation(monkeypatch):
+def test_legacy_library_unneeded_and_invalid_rate_before_allocation(monkeypatch):
     monkeypatch.setattr(bridge, "get_native_rust_lib", lambda: object())
-    assert bridge.open_native_wyoming() is None
+    assert decoder().feed(encode("describe"))[1] == 1
     with pytest.raises(ValueError):
         wy.normalize_pcm_to_16k_mono_s16le(b"x" * 4096, sample_rate=1)
 
@@ -260,17 +254,20 @@ def test_format_omitted_inherited_overridden_and_null(key, kind):
     expected = struct.pack("<4h", 256, 256, -256, -256)
     prefix = encode("audio-start", fmt) if kind == "audio-chunk" else b""
 
-    async def consume(wire, native):
+    async def consume(wire, packet_size):
         reader = asyncio.StreamReader()
-        reader.feed_data(wire)
-        reader.feed_eof()
-        stream = decoder() if native else None
+        async def send():
+            for i in range(0, len(wire), packet_size):
+                reader.feed_data(wire[i:i + packet_size])
+                await asyncio.sleep(0)
+            reader.feed_eof()
+        sender = asyncio.create_task(send())
+        stream = decoder()
         try:
-            requests = wy._native_requests(reader, stream) if stream else wy._reference_requests(reader)
-            return [r async for r in requests]
+            return [r async for r in wy._native_requests(reader, stream)]
         finally:
-            if stream:
-                stream.close()
+            stream.close()
+            await sender
 
     for inline, extra, valid in (
         (fmt, {}, True),
@@ -280,13 +277,13 @@ def test_format_omitted_inherited_overridden_and_null(key, kind):
         ({}, {}, True),
     ):
         wire = prefix + _metadata(kind, inline, extra) + encode("audio-chunk", payload=pcm) + encode("audio-stop")
-        for native in (False, True):
+        for packet_size in (17, len(wire)):
             if valid:
                 audio = pcm if kind == "audio-start" and not inline else expected
-                assert asyncio.run(consume(wire, native)) == [(audio, "nl")]
+                assert asyncio.run(consume(wire, packet_size)) == [(audio, "nl")]
             else:
                 with pytest.raises(ValueError):
-                    asyncio.run(consume(wire, native))
+                    asyncio.run(consume(wire, packet_size))
 
 
 @pytest.mark.parametrize("kind,key,raw", [
@@ -301,3 +298,47 @@ def test_object_cannot_represent_a_scalar_field(listener, kind, key, raw):
         sock.sendall(wire)
         _expect_rejection(sock)
     service.transcribe_voice_pe_pcm16.assert_not_called()
+
+
+def test_missing_audio_extension_fails_before_listening(monkeypatch):
+    monkeypatch.setattr(wy, "import_module", lambda _: object())
+    server = wy.WyomingVoicePeServer(Mock(), host="127.0.0.1", port=0)
+    with pytest.raises(RuntimeError, match="missing or outdated"):
+        server.start_background()
+    assert server.bound_port == 0 and server._thread is None
+    with pytest.raises(RuntimeError, match="missing or outdated"):
+        wy.normalize_pcm_to_16k_mono_s16le(b"\x01\x02")
+
+
+@pytest.mark.parametrize("options", [
+    {"channels": True}, {"sample_rate": 16000.0}, {"width": False},
+    {"channels": 0}, {"width": -2}, {"sample_rate": 2**65}, {"sample_rate": 192001},
+])
+def test_pcm_arguments_never_coerce_bool_float_or_overflow(options):
+    with pytest.raises(ValueError, match="unsupported Wyoming audio format"):
+        wy.normalize_pcm_to_16k_mono_s16le(b"\x00\x00", **options)
+
+
+def test_batch_conversion_preserves_frame_bounds_and_reuses_canonical_audio():
+    raw = bytes(45 * 16000 * 2)
+    assert wy.normalize_pcm_to_16k_mono_s16le(raw) is raw
+    with pytest.raises(ValueError, match="45 seconds"):
+        wy.normalize_pcm_to_16k_mono_s16le(raw + b"\x00")
+    assert wy.normalize_pcm_to_16k_mono_s16le(b"\x80", channels=2) == b""
+    assert wy.normalize_pcm_to_16k_mono_s16le(b"\x81", sample_rate=8000, width=1) == b"\x00\x01" * 2
+    stereo = struct.pack("<4h", -1001, 1000, -32768, 32767)
+    assert wy.normalize_pcm_to_16k_mono_s16le(stereo, channels=2) == b"\xff\xff" * 2
+
+
+def test_native_neural_speech_keeps_its_url_emoji_and_unicode_rules():
+    from eva.operations.appliance_realtime_voice import clean_spoken_dutch, split_spoken_dutch_chunks
+    source = "# Één\n**mooi** [boek](https://example.test) 🎙️ https://example.test  \x1eop tafel."
+    assert clean_spoken_dutch(source) == "Één mooi boek op tafel."
+    assert clean_spoken_dutch("🇳🇱 !?") == ""
+    assert clean_spoken_dutch("Hallo daar! Wat wil je lezen?", max_chars=16) == "Hallo daar!"
+    assert clean_spoken_dutch("a b c d e", max_chars=6) == "a b c"
+    long = "é" * 370
+    assert split_spoken_dutch_chunks(long, max_chunk_chars=2) == ["é" * 120] * 3 + ["é" * 10]
+    part = "a" * 66 + ", "
+    tail = "woord " * 15 + "klaar. Ook goed."
+    assert split_spoken_dutch_chunks(part + tail, max_chunk_chars=120) == [part.strip(), tail]

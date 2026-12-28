@@ -22,6 +22,7 @@ from fastapi.responses import (
 )
 
 from eva.data_paths import runtime_data_dir
+from eva.application.task_runtime import engine as _appliance_engine
 from eva.adapters.api.appliance_recovery import recovery_html, requests_html_document
 from eva.adapters.api.dashboard_work import is_private_work_path
 from eva.adapters.api.runtime_source import install_runtime_source_route
@@ -1420,28 +1421,11 @@ _APP_HTML = """<!doctype html>
 
 
 def _wall_call_health(value: object) -> str:
-    """Only allow bounded counters and protocol states. Never log client strings."""
-    reasons = ("manual", "page", "disconnected", "peer", "channel", "opening_timeout",
-               "opening_failed", "delegation", "dial", "setup", "idle")
-    if not isinstance(value, dict) or value.get("reason") not in reasons:
-        return ""
-    fields = [f"reason={value['reason']}"]
-    if value.get("peer") in ("new", "connecting", "connected", "disconnected", "failed", "closed"):
-        fields.append(f"peer={value['peer']}")
-    for key in ("ready", "provider", "opening", "input", "waiting", "answer", "local_wake", "opening_sent", "user_turn", "early_reply"):
-        if type(value.get(key)) is bool:
-            fields.append(f"{key}={int(value[key])}")
-    for key in ("duration_ms", "received", "sent", "lost", "up_lost", "concealed", "jitter_ms", "core_ms", "queue_ms", "play_ms", "onset_ms", "uplink_ms", "first_onset_ms", "first_uplink_ms", "pcm_blocks", "playback_code", "handoffs", "no_final", "submitted", "core_replies", "played_replies",
-                "live_inputs", "live_starts", "live_finishes", "live_resets", "aec_frames"):
-        if type(number := value.get(key)) is int and 0 <= number <= 120_000_000:
-            fields.append(f"{key}={number}")
-    return " ".join(fields)
+    return _appliance_engine().wall_health(value)
 
 
 def _asset_not_modified(request: Request, etag: str) -> bool:
-    return any(value.strip() == "*" or etag in {
-        tag.strip().removeprefix("W/") for tag in value.split(",")
-    } for value in request.headers.getlist("if-none-match"))
+    return _appliance_engine().asset_not_modified(request.headers.getlist("if-none-match"), etag)
 
 
 def create_appliance_wizard_app(

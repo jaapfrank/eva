@@ -20,8 +20,7 @@ pub(super) fn after_response(
 ) -> PyResult<()> {
     let thread = turn.getattr("conversation_id")?.extract::<String>()?;
     if thread.starts_with("initiative-task:")
-        || thread.starts_with("household:guest:")
-        || turn.getattr("principal_id")?.eq("guest-room-visitor")?
+        || super::authority::guest_turn(turn)?
     {
         return Ok(());
     }

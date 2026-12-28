@@ -6,7 +6,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 type Obj<'py> = Bound<'py, PyAny>;
+mod appliance;
 mod artifact_pages;
+mod authority;
+pub mod policy;
 mod boundary;
 mod channel;
 mod context_plan;
@@ -23,7 +26,9 @@ mod receipt_slices;
 mod retention;
 mod rooms;
 mod runtime_tasks;
+mod scheduling;
 mod telegram;
+mod timeline;
 mod working_budget;
 mod working_context;
 mod working_reads;
@@ -34,7 +39,11 @@ const CONTEXT: &str = "eva.bootstrap.dialogue_runtime";
 
 #[pymodule]
 fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    appliance::register(module)?;
+    authority::register(module)?;
     runtime_tasks::register(module)?;
+    scheduling::register(module)?;
+    timeline::register(module)?;
     rooms::register(module)?;
     microphone::register(module)?;
     module.add("ROOM_SIGNAL_VERSION", 1)?;

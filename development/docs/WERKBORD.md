@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 28 december · #573 · Verplaats bestaande timers, plan digitaal werk op lokale kloktijd, haal gemiste automatiseringen in en blader door vaardigheden. Privégesprekken zijn doorzoekbaar op periode. Correcties in de gezinskennisbank bewaken de oorspronkelijke tekst. Controleer bij uitrol de geladen gereedschappen en werkprofielen. De fysieke hoorproef en vergelijkende praktijkproeven blijven open.
+Volgende stap: 28 december · Eén Rust-route voor toegangsbeleid, privébezorging, audiodecodering en planning. Controleer ook de webinterface, installatie, modelkoppelingen en achtergrondtaken. Behoud functionele tests en verifieer de geleverde bibliotheken op de geïnstalleerde route. Volledige omzetting blijft open.
 
 ## Voortgang
 

@@ -4,8 +4,7 @@ from __future__ import annotations
 from eva.adapters.postgres.login_receipt import LoginReceipts
 from eva.adapters.postgres.scheduled_work_watch import WatchSourceUnavailable, digest
 from eva.application.background_execution import background_execution_namespace
-from eva.application.guest_conversation import guest_turn
-from eva.application.voice_context import current_voice_context
+from eva.application.channel_routes import private_text
 from eva.contracts.canonical_json import canonical_sha256
 from eva.operations.mcp_plugins.login_proof import LoginProof
 from eva.operations.mcp_plugins.login_watch import LoginWatch, validate_selection
@@ -22,14 +21,8 @@ class UnverifiedLogin(WatchSourceUnavailable):
 
 def key(turn, sid) -> str:
     # Each login is one continuation, even on a second model call with a new call ID.
-    channel, _, destination = turn.conversation_id.partition(":")
-    if (turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
-            or turn.project_id is not None or turn.observation_binding is not None or guest_turn(turn)
-            or turn.media_context is not None or turn.media_context_sha256 is not None
-            or current_voice_context() is not None or background_execution_namespace(turn) is not None
-            or not isinstance(sid, str) or not sid.strip()
-            or not (channel == "dashboard" and destination or channel == "telegram"
-                    and destination.isascii() and destination.isdecimal() and not destination.startswith("0"))):
+    if (not private_text(turn) or background_execution_namespace(turn) is not None
+            or not isinstance(sid, str) or not sid.strip()):
         raise UnverifiedLogin("A private owner text request is required")
     return "login:" + canonical_sha256([turn.tenant_id, turn.installation_id, turn.principal_id,
                                          turn.conversation_id, turn.message_id, sid])

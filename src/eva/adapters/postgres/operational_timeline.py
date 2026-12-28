@@ -1,11 +1,11 @@
 """Append-only PostgreSQL timeline and rebuildable checkpoint projection."""
 
 from __future__ import annotations
-from eva.contracts.timestamps import format_required_utc_timestamp as _canonical_timestamp
+from eva.contracts.timestamps import format_required_utc_timestamp as _canonical_timestamp  # noqa: F401 - native timestamp adapter
 from eva.contracts.timestamps import require_utc_second as _require_utc_second
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 import hashlib
 from typing import Any, Iterator, Literal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -14,6 +14,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Engine
 
+from eva.application.task_runtime import engine as _timeline
 from eva.application.episode_repository import TransactionRequired
 from eva.application.conversation import ConversationModelUsage
 from eva.contracts.base import JsonValue, validate_json_value
@@ -219,23 +220,7 @@ class TimelineEvent:
 def _checkpoint_payload(
     state: CheckpointState, data: dict[str, JsonValue]
 ) -> dict[str, JsonValue]:
-    validate_json_value(data)
-    return {
-        "checkpoint": {
-            "checkpoint_id": state.checkpoint_id,
-            "deadline": (
-                None if state.deadline is None else _canonical_timestamp(state.deadline)
-            ),
-            "last_error_fingerprint": state.last_error_fingerprint,
-            "operation_id": state.operation_id,
-            "phase": state.phase,
-            "retry_count": state.retry_count,
-            "revision": state.revision,
-            "status": state.status,
-            "updated_at": _canonical_timestamp(state.updated_at),
-        },
-        "data": data,
-    }
+    return _timeline().timeline_payload(state, data)
 
 
 class PostgresOperationalTimeline:
@@ -375,21 +360,16 @@ class PostgresOperationalTimeline:
             data["model_usage"] = model_usage.to_wire()
         fingerprint = hashlib.sha256(error_text.encode("utf-8")).hexdigest()
         current = self.load(thread_id)
-        if current.revision != expected_revision:
-            raise CheckpointConflict("checkpoint revision changed")
-        retry_count = (
-            min(current.retry_count + 1, 3)
-            if current.last_error_fingerprint == fingerprint
-            else 1
+        retry_count, status, event_type = _timeline().timeline_recovery(
+            current, expected_revision, fingerprint
         )
-        needs_help = retry_count >= 3
         return self.transition(
             thread_id=thread_id,
             expected_revision=expected_revision,
             checkpoint_id=checkpoint_id,
             phase=current.phase,
-            status="needs_help" if needs_help else "failed",
-            event_type=("RECOVERY_NEEDS_HELP" if needs_help else "RECOVERY_FAILED"),
+            status=status,
+            event_type=event_type,
             occurred_at=occurred_at,
             data={"error_fingerprint": fingerprint, "retry_count": retry_count, **data},
             operation_id=operation_id,
@@ -427,17 +407,7 @@ class PostgresOperationalTimeline:
                 ).one_or_none()
                 if row is None:
                     raise TimelineNotFound("thread does not exist")
-                state = _state_from_row(row)
-                last_payload = row.timeline_payload
-                if (
-                    not isinstance(last_payload, dict)
-                    or last_payload.get("checkpoint")
-                    != _checkpoint_payload(state, {})["checkpoint"]
-                ):
-                    raise OperationalTimelineError(
-                        "checkpoint projection differs from append-only timeline"
-                    )
-                return state
+                return _timeline().timeline_load(row)
             finally:
                 transaction.rollback()
 
@@ -472,32 +442,9 @@ class PostgresOperationalTimeline:
                 if not rows:
                     raise TimelineNotFound("thread does not exist")
                 state = _state_from_row(rows[0])
-                events = tuple(TimelineEvent(
-                    event_id=row.history_event_id,
-                    thread_id=row.history_thread_id,
-                    sequence=row.history_sequence,
-                    checkpoint_id=row.history_checkpoint_id,
-                    operation_id=row.history_operation_id,
-                    event_type=row.history_event_type,
-                    payload=row.history_payload,
-                    payload_sha256=bytes(row.history_payload_sha256).hex(),
-                    occurred_at=row.history_occurred_at,
-                ) for row in rows if row.history_event_id is not None)
-                for event in events:
-                    if canonical_sha256(event.payload) != event.payload_sha256:
-                        raise OperationalTimelineError(
-                            "append-only event payload hash differs from its payload"
-                        )
-                if (not events or len(events) != state.revision
-                    or any(event.sequence != index for index, event in enumerate(events, 1))
-                    or _state_from_event(events[-1]) != state):
-                    raise OperationalTimelineError(
-                        "checkpoint projection differs from append-only timeline"
-                    )
-                if (any(later.occurred_at < earlier.occurred_at
-                        for earlier, later in zip(events, events[1:]))
-                        and not _has_verified_chronology_isolation(events)):
-                    raise OperationalTimelineError("timeline time moved backwards")
+                runtime = _timeline()
+                events = runtime.timeline_history(rows, True)
+                runtime.timeline_verify(state, events)
                 return state, events
             finally:
                 transaction.rollback()
@@ -517,13 +464,7 @@ class PostgresOperationalTimeline:
                     )
                     .order_by(operational_events.c.sequence)
                 ).all()
-                events = tuple(_event_from_row(row) for row in rows)
-                for event in events:
-                    if canonical_sha256(event.payload) != event.payload_sha256:
-                        raise OperationalTimelineError(
-                            "append-only event payload hash differs from its payload"
-                        )
-                return events
+                return _timeline().timeline_history(rows, False)
             finally:
                 transaction.rollback()
 
@@ -572,25 +513,11 @@ class PostgresOperationalTimeline:
                             event_columns.thread_id.in_(tuple(by_thread)),
                         ).order_by(event_columns.thread_id, event_columns.sequence)
                     )
-                    for row in event_rows:
-                        event = _event_from_row(row)
-                        if canonical_sha256(event.payload) != event.payload_sha256:
-                            raise OperationalTimelineError(
-                                "append-only event payload hash differs from its payload"
-                            )
-                        by_thread[event.thread_id].append(event)
+                    runtime = _timeline()
+                    runtime.timeline_group(event_rows, by_thread)
                     for state in states:
                         events = tuple(by_thread[state.thread_id])
-                        if (not events or len(events) != state.revision
-                            or any(event.sequence != index for index, event in enumerate(events, 1))
-                            or _state_from_event(events[-1]) != state):
-                            raise OperationalTimelineError(
-                                "checkpoint projection differs from append-only timeline"
-                            )
-                        if (any(later.occurred_at < earlier.occurred_at
-                                for earlier, later in zip(events, events[1:]))
-                                and not _has_verified_chronology_isolation(events)):
-                            raise OperationalTimelineError("timeline time moved backwards")
+                        runtime.timeline_verify(state, events)
                         yield state, events
                     if len(states) < page_size:
                         return
@@ -683,27 +610,7 @@ class PostgresOperationalTimeline:
             ).one_or_none()
             if event_row is None:
                 raise OperationalTimelineError("thread does not exist")
-            event = _event_from_row(event_row)
-            if canonical_sha256(event.payload) != event.payload_sha256:
-                raise OperationalTimelineError(
-                    "append-only event payload hash differs from its payload"
-                )
-            state = _state_from_event(event)
-            values = {
-                "checkpoint_id": state.checkpoint_id,
-                "operation_id": state.operation_id,
-                "phase": state.phase,
-                "status": state.status,
-                "retry_count": state.retry_count,
-                "last_error_fingerprint": (
-                    None
-                    if state.last_error_fingerprint is None
-                    else bytes.fromhex(state.last_error_fingerprint)
-                ),
-                "deadline": state.deadline,
-                "revision": state.revision,
-                "updated_at": state.updated_at,
-            }
+            state, values = _timeline().timeline_rebuild(event_row)
             existing = connection.execute(
                 sa.select(operational_checkpoints.c.thread_id)
                 .where(
@@ -785,15 +692,7 @@ def insert_initial_timeline_thread(
             tenant_id=scope.tenant_id,
             installation_id=scope.installation_id,
             thread_id=thread_id,
-            checkpoint_id=checkpoint_id,
-            operation_id=operation_id,
-            phase=state.phase,
-            status=state.status,
-            retry_count=0,
-            last_error_fingerprint=None,
-            deadline=deadline,
-            revision=1,
-            updated_at=occurred_at,
+            **_timeline().timeline_values(state),
         )
     )
     _insert_event_in_transaction(
@@ -915,21 +814,7 @@ def transition_timeline_thread(
             operational_checkpoints.c.thread_id == thread_id,
             operational_checkpoints.c.revision == expected_revision,
         )
-        .values(
-            checkpoint_id=checkpoint_id,
-            operation_id=operation_id,
-            phase=phase,
-            status=status,
-            retry_count=next_retry,
-            last_error_fingerprint=(
-                None
-                if last_error_fingerprint is None
-                else bytes.fromhex(last_error_fingerprint)
-            ),
-            deadline=deadline,
-            revision=expected_revision + 1,
-            updated_at=occurred_at,
-        )
+        .values(**_timeline().timeline_values(state))
     )
     if result.rowcount != 1:
         raise CheckpointConflict("checkpoint revision changed")
@@ -975,162 +860,19 @@ def _require_identifier(value: str, field: str) -> None:
 
 
 def _state_from_row(row: Any) -> CheckpointState:
-    raw_hash = row.last_error_fingerprint
-    return CheckpointState(
-        thread_id=str(row.thread_id),
-        checkpoint_id=str(row.checkpoint_id),
-        operation_id=None if row.operation_id is None else str(row.operation_id),
-        phase=str(row.phase),
-        status=str(row.status),  # type: ignore[arg-type]
-        retry_count=int(row.retry_count),
-        last_error_fingerprint=(None if raw_hash is None else bytes(raw_hash).hex()),
-        deadline=row.deadline,
-        revision=int(row.revision),
-        updated_at=row.updated_at,
-    )
+    return _timeline().timeline_state(row)
 
 
 def _event_from_row(row: Any) -> TimelineEvent:
-    return TimelineEvent(
-        event_id=row.event_id,
-        thread_id=str(row.thread_id),
-        sequence=int(row.sequence),
-        checkpoint_id=str(row.checkpoint_id),
-        operation_id=None if row.operation_id is None else str(row.operation_id),
-        event_type=str(row.event_type),
-        payload=row.payload,
-        payload_sha256=bytes(row.payload_sha256).hex(),
-        occurred_at=row.occurred_at,
-    )
+    return _timeline().timeline_event(row)
 
 
 def _state_from_event(event: TimelineEvent) -> CheckpointState:
-    raw = event.payload.get("checkpoint")
-    if not isinstance(raw, dict):
-        raise OperationalTimelineError("event lacks a checkpoint snapshot")
-    required = {
-        "checkpoint_id",
-        "deadline",
-        "last_error_fingerprint",
-        "operation_id",
-        "phase",
-        "retry_count",
-        "revision",
-        "status",
-        "updated_at",
-    }
-    if set(raw) != required:
-        raise OperationalTimelineError("event checkpoint snapshot has wrong fields")
-    try:
-        deadline_raw = raw["deadline"]
-        updated_raw = raw["updated_at"]
-        state = CheckpointState(
-            thread_id=event.thread_id,
-            checkpoint_id=str(raw["checkpoint_id"]),
-            operation_id=(
-                None if raw["operation_id"] is None else str(raw["operation_id"])
-            ),
-            phase=str(raw["phase"]),
-            status=str(raw["status"]),  # type: ignore[arg-type]
-            retry_count=int(raw["retry_count"]),
-            last_error_fingerprint=(
-                None
-                if raw["last_error_fingerprint"] is None
-                else str(raw["last_error_fingerprint"])
-            ),
-            deadline=(
-                None
-                if deadline_raw is None
-                else datetime.strptime(str(deadline_raw), "%Y-%m-%dT%H:%M:%SZ").replace(
-                    tzinfo=UTC
-                )
-            ),
-            revision=int(raw["revision"]),
-            updated_at=datetime.strptime(
-                str(updated_raw), "%Y-%m-%dT%H:%M:%SZ"
-            ).replace(tzinfo=UTC),
-        )
-    except (TypeError, ValueError) as error:
-        raise OperationalTimelineError(
-            "event checkpoint snapshot is malformed"
-        ) from error
-    if state.checkpoint_id != event.checkpoint_id:
-        raise OperationalTimelineError("event/checkpoint ID binding differs")
-    if state.operation_id != event.operation_id:
-        raise OperationalTimelineError("event/operation ID binding differs")
-    if state.revision != event.sequence:
-        raise OperationalTimelineError("event revision/sequence binding differs")
-    return state
-
-
-_POST_ISOLATION_RETAIN_EVENTS = frozenset({
-    "MEMORY_REFLECTION_CLAIMED",
-    "MEMORY_RETAIN_ERASED",
-    "MEMORY_RETAIN_RESULT_RECONCILED",
-})
+    return _timeline().timeline_restore(event)
 
 
 def _has_verified_chronology_isolation(events: tuple[TimelineEvent, ...]) -> bool:
-    if len(events) < 2:
-        return False
-    isolated_indices = [
-        index
-        for index, item in enumerate(events)
-        if item.event_type == "MEMORY_RETAIN_CHRONOLOGY_ISOLATED"
-    ]
-    if len(isolated_indices) != 1 or isolated_indices[0] < 1:
-        return False
-    iso_index = isolated_indices[0]
-    isolated_event = events[iso_index]
-    if any(
-        item.event_type not in _POST_ISOLATION_RETAIN_EVENTS
-        for item in events[iso_index + 1:]
-    ):
-        return False
-    data = isolated_event.payload.get("data")
-    if not isinstance(data, dict) or data.get("contract") != "EvaHistoricalChronologyIsolation/v1":
-        return False
-    tail_expected = canonical_sha256([
-        {
-            "event_id": str(item.event_id),
-            "sequence": item.sequence,
-            "event_type": item.event_type,
-            "occurred_at": item.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "payload_sha256": item.payload_sha256,
-        }
-        for item in events[1:iso_index]
-    ])
-    if data.get("tail_history_sha256") != tail_expected:
-        return False
-    first_data = events[0].payload.get("data") if isinstance(events[0].payload, dict) else None
-    if not isinstance(first_data, dict):
-        return False
-    if "content_erasure" not in first_data:
-        compaction = first_data.get("content_compaction")
-        first_hash = (
-            compaction.get("queued_payload_sha256")
-            if isinstance(compaction, dict) and isinstance(compaction.get("queued_payload_sha256"), str)
-            else events[0].payload_sha256
-        )
-        records = [
-            {
-                "event_id": str(item.event_id),
-                "sequence": item.sequence,
-                "event_type": item.event_type,
-                "occurred_at": item.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "payload_sha256": first_hash if index == 0 else item.payload_sha256,
-            }
-            for index, item in enumerate(events[:iso_index])
-        ]
-        if data.get("source_history_sha256") != canonical_sha256(records):
-            return False
-    if isolated_event.occurred_at < max(item.occurred_at for item in events[:iso_index]):
-        return False
-    return all(
-        later.occurred_at >= earlier.occurred_at
-        for earlier, later in zip(events[iso_index:], events[iso_index + 1:])
-    )
-
+    return _timeline().timeline_isolation(events)
 
 
 __all__ = [

@@ -16,6 +16,10 @@ import runpy
 import os
 # Playwright is installed only by the dedicated Chromium fixture job.
 from playwright.sync_api import sync_playwright  # pyright: ignore[reportMissingImports]
+from tests.native_runtime import prepare_native_tests
+
+prepare_native_tests()
+
 repo=Path(__file__).resolve().parents[2]
 clip = repo / 'development/evidence/product/subscription-voice-20261013/synthetic-eva.wav'
 clip_bytes = clip.read_bytes()

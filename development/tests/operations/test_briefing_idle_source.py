@@ -359,3 +359,11 @@ def test_edit_stays_paused_until_explicit_resume(case):
     assert b.plan(when="08:00")["automation"]["enabled"] is False
     clock[0] = "2026-01-03T07:00:00Z"
     assert not a.run_due_scheduled_automations() and not calls
+
+
+def test_daily_times_normalize_deduplicate_and_preserve_clock_grammar():
+    parse = scheduler.ScheduledAutomationsMixin._parse_daily_times
+    assert parse("23:59; 7:05,07:05\n00:00 7:0５") == ["00:00", "07:05", "23:59"]
+    assert parse("7:05, 24:00") == []
+    assert parse("2２:15") == []
+    assert parse("01:00 02:00 03:00 04:00 05:00 06:00 6:00")[-1] == "06:00"
