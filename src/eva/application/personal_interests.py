@@ -107,49 +107,7 @@ class PersonalInterestWorker(_PersonalWorkerBase[PersonalInterestStore]):
         self._execute_native = execute_native
 
     def run_once(self, *, tenant_id: str, installation_id: str, now: datetime) -> str:
-        if task_runtime.engine is not None and getattr(task_runtime.engine, "INITIATIVE_VERSION", None) == 1:
-            return task_runtime.engine.initiative_once(self, tenant_id, installation_id, now)
-        completed = self._store.completed_unprojected(
-            tenant_id=tenant_id, installation_id=installation_id, now=now
-        )
-        if completed is not None:
-            self._project(completed, now=now)
-            return "projected"
-        claim = self._store.claim_next(
-            tenant_id=tenant_id, installation_id=installation_id, now=now
-        )
-        if claim is None:
-            return "idle"
-        if claim.execution_mode == "autonomous_task":
-            try:
-                if self._execute_native is None:
-                    raise RuntimeError("native initiative executor unavailable")
-                reply = self._execute_native(claim)
-                from eva.application.initiative_execution import NativeInitiativeDelegation
-
-                if isinstance(reply, NativeInitiativeDelegation):
-                    return "pending"
-                result = self._store.complete_native(claim, reply, now=now)
-                return (
-                    "completed"
-                    if result is not None and result.phase == "initiative_completed"
-                    else "blocked"
-                )
-            except Exception as error:
-                self._store.block_native(claim, error, now=now)
-                return "blocked"
-        try:
-            exploration = self._model.explore(claim)
-        except Exception as error:
-            self._store.record_failure(claim, error, now=now)
-            return "failed"
-        completed = self._store.complete(claim, exploration, now=now)
-        try:
-            self._project(completed, now=now)
-        except Exception:
-            # The completed result is durable. A later run retries only projection.
-            return "projection_failed"
-        return "completed"
+        return task_runtime.engine().initiative_once(self, tenant_id, installation_id, now)
 
     def _project(
         self, completed: CompletedPersonalExploration, *, now: datetime

@@ -270,129 +270,13 @@ class OpenAICodexProviderSettings:
                 raise ValueError("Codex byte limit is invalid")
 
 
-class _PythonSseUsageAttestor:
-    """Incrementally retain only enough raw SSE to attest terminal usage."""
-
-    def __init__(self) -> None:
-        self._pending = bytearray()
-        self._terminal: RawUsageAttestation | None = None
-        self._completed = False
-        # SDK releases may normalize away repeated item phase metadata. Keep
-        # only bounded identity hashes, never message content or raw item IDs.
-        self._message_phases: dict[bytes, str | None] = {}
-        self.cached_tokens: int | None = None
-        self.failure: dict[str, str | None] | None = None
-        self.event_counts = dict.fromkeys(("sse_events", "text_deltas", "tool_argument_deltas", "reasoning_deltas", "completed_events"), 0)
-
-    def feed(self, chunk: bytes) -> None:
-        # Match the SDK's CR, LF and CRLF boundaries. Empty lines have no
-        # accounting payload, including the second half of a split CRLF.
-        self._pending.extend(chunk.replace(b"\r", b"\n"))
-        while True:
-            newline = self._pending.find(b"\n")
-            if newline < 0:
-                return
-            raw = bytes(self._pending[:newline]).rstrip(b"\r")
-            del self._pending[: newline + 1]
-            self._line(raw)
-
-    def finish(self) -> RawUsageAttestation:
-        if self._pending:
-            raw = bytes(self._pending).rstrip(b"\r")
-            self._pending.clear()
-            self._line(raw)
-        if not self._completed or self._terminal is None:
-            raise CodexProviderError("protocol")
-        return self._terminal
-
-    @property
-    def terminal(self) -> RawUsageAttestation | None:
-        """Return the completed receipt as soon as its whole SSE line was read."""
-
-        return self._terminal
-
-    def _message_phase(self, event: dict[str, object]) -> None:
-        item = event.get("item")
-        if (event.get("type") != "response.output_item.added"
-                or not isinstance(item, dict) or item.get("type") != "message"):
-            return
-        item_id, phase = item.get("id"), item.get("phase")
-        if not isinstance(item_id, str) or not item_id or len(item_id) > 256:
-            raise CodexProviderError("protocol")
-        try:
-            identity_bytes = item_id.encode("utf-8")
-        except UnicodeError as error:
-            raise CodexProviderError("protocol") from error
-        if len(identity_bytes) > 256 or phase not in (None, "commentary", "final_answer"):
-            raise CodexProviderError("protocol")
-        identity = hashlib.sha256(identity_bytes).digest()
-        if identity in self._message_phases:
-            if self._message_phases[identity] != phase:
-                raise CodexProviderError("protocol")
-        else:
-            if len(self._message_phases) >= 1024:
-                raise CodexProviderError("protocol")
-            self._message_phases[identity] = phase
-
-    def _line(self, raw: bytes) -> None:
-        if not raw.startswith(b"data:"):
-            return
-        payload = raw[5:].removeprefix(b" ")
-        if payload == b"[DONE]":
-            return
-        if self._completed:
-            self._terminal = None
-            raise CodexProviderError("protocol")
-        try:
-            event = json.loads(payload)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise CodexProviderError("protocol") from error
-        if not isinstance(event, dict):
-            raise CodexProviderError("protocol")
-        kind = event.get("type")
-        # Fixed counters only: never retain content, tool names or upstream labels.
-        self.event_counts["sse_events"] += 1
-        counter = {
-            "response.output_text.delta": "text_deltas",
-            "response.function_call_arguments.delta": "tool_argument_deltas",
-            "response.reasoning_text.delta": "reasoning_deltas",
-            "response.reasoning_summary_text.delta": "reasoning_deltas",
-            "response.completed": "completed_events",
-        }.get(kind) if isinstance(kind, str) else None
-        if counter is not None:
-            self.event_counts[counter] += 1
-        if isinstance(kind, str) and kind in CodexProviderError._FAILURE_EVENTS:
-            error = CodexProviderError("protocol", provider_event=event)
-            self.failure = error.diagnostic
-            raise error
-        # Enforce raw identity before the SDK can discard a phase update and
-        # before this response chunk reaches any model event consumer.
-        self._message_phase(event)
-        if kind != "response.completed":
-            return
-        if self._terminal is not None:
-            raise CodexProviderError("protocol")
-        response = event.get("response")
-        usage = response.get("usage") if isinstance(response, dict) else None
-        if (
-            not isinstance(response, dict)
-            or response.get("status") != "completed"
-            or response.get("error") is not None
-            or not isinstance(usage, dict)
-        ):
-            raise CodexProviderError("protocol")
-        try:
-            self._terminal, self.cached_tokens = RawUsageAttestation.read(usage)
-        except (TypeError, ValueError) as error:
-            raise CodexProviderError("protocol") from error
-        self._completed = True
-
-
-class _NativeSseUsageAttestor:
+class _RawSseUsageAttestor:
     """The Rust decoder never forwards deltas to Python for accounting."""
 
-    def __init__(self, stream: Any) -> None:
-        self._stream = stream
+    def __init__(self) -> None:
+        from eva.adapters.local_tokenizer import native_text
+
+        self._stream = native_text().ProviderStream()
         self._terminal: RawUsageAttestation | None = None
         self.cached_tokens: int | None = None
         self.failure: dict[str, str | int | float | None] | None = None
@@ -436,16 +320,6 @@ class _NativeSseUsageAttestor:
             self.cached_tokens = None
             self._failed = True
             raise CodexProviderError("protocol") from None
-
-
-def _RawSseUsageAttestor() -> _PythonSseUsageAttestor | _NativeSseUsageAttestor:
-    """Select once per stream. Never replay a rejected frame on the other route."""
-    from eva.adapters.local_tokenizer import native_text
-
-    native = native_text()
-    if hasattr(native, "ProviderStream"):
-        return _NativeSseUsageAttestor(native.ProviderStream())
-    return _PythonSseUsageAttestor()
 
 
 def _remaining(deadline: float) -> float:

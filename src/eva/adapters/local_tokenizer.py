@@ -1,7 +1,6 @@
 """Bound the lifetime of each verified local tokenizer between bursts of work."""
 from __future__ import annotations
 
-import base64
 import ctypes
 from functools import wraps
 from threading import Lock, Timer
@@ -114,10 +113,8 @@ class _LocalEncoding:
         return self._backend.decode_bytes(tokens)
 
 
-def native_recall_text(tokenizer: Any, text: str, limit: int) -> str | None:
-    if isinstance(tokenizer, _LocalEncoding) and hasattr(tokenizer._backend, "bound_recall"):
-        return tokenizer._backend.bound_recall(text, limit)
-    return None
+def native_recall_text(tokenizer: _LocalEncoding, text: str, limit: int) -> str:
+    return tokenizer._backend.bound_recall(text, limit)
 
 
 def ordinary_length(tokenizer: Any, text: str) -> int:
@@ -127,36 +124,20 @@ def ordinary_length(tokenizer: Any, text: str) -> int:
 
 
 def native_text() -> Any:
-    """Optional extension shared by local text, catalog and provider processing."""
+    """Load the required extension when a native text operation first runs."""
     from importlib import import_module
 
-    try:
-        native = import_module("eva_text_rs")
-    except ModuleNotFoundError as error:
-        if error.name != "eva_text_rs":
-            raise
-        return None
-    if native.INTERFACE_VERSION != 1:
+    native = import_module("eva_text_rs")
+    if getattr(native, "INTERFACE_VERSION", None) != 1:
         raise RuntimeError("unsupported local tokenizer interface")
     return native
 
 
-def from_verified_bytes(data: bytes, *, name: str) -> Any:
+def from_verified_bytes(data: bytes, *, name: str) -> _LocalEncoding:
     if name == "o200k_base":
-        pattern, special = O200K_PATTERN, O200K_SPECIAL
+        pattern, special, count = O200K_PATTERN, O200K_SPECIAL, 199998
     elif name == "cl100k_base":
-        pattern, special = CL100K_PATTERN, CL100K_SPECIAL
+        pattern, special, count = CL100K_PATTERN, CL100K_SPECIAL, 100256
     else:
         raise ValueError("unsupported local tokenizer")
-    native = native_text()
-    if native is not None:
-        count = 199998 if name == "o200k_base" else 100256
-        return _LocalEncoding(native.Vocabulary(data, count, pattern), name, pattern, special)
-
-    from tiktoken import Encoding
-
-    ranks: dict[bytes, int] = {}
-    for line in data.splitlines():
-        token, rank = line.split()
-        ranks[base64.b64decode(token)] = int(rank)
-    return Encoding(name, pat_str=pattern, mergeable_ranks=ranks, special_tokens=special)
+    return _LocalEncoding(native_text().Vocabulary(data, count, pattern), name, pattern, special)

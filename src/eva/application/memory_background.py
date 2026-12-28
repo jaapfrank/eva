@@ -165,33 +165,6 @@ class _RetainJob:
     durable_job: object | None = None
 
 
-def _load_background():
-    try:
-        native = import_module("eva_text_rs")
-    except ModuleNotFoundError as error:
-        if error.name != "eva_text_rs":
-            raise
-    else:
-        if native.INTERFACE_VERSION != 1:
-            raise ImportError("Incompatible Eva text library")
-        if getattr(native, "MEMORY_BACKGROUND_VERSION", None) is not None:
-            if native.MEMORY_BACKGROUND_VERSION != 1:
-                raise ImportError("Incompatible Eva memory worker")
-            return native
-    return import_module("eva.application.memory_background_compat")
-
-
-_background = _load_background()
-
-# Select before touching an outbox. Older workers support dispatch only.
-if getattr(_background, "MEMORY_RECOVERY_VERSION", None) is None:
-    _recovery = import_module("eva.application.memory_background_compat")
-elif _background.MEMORY_RECOVERY_VERSION == 1:
-    _recovery = _background
-else:
-    raise ImportError("Incompatible Eva memory recovery")
-
-
 class SemanticMemoryColdPathWorker:
     """Keep retain and maintenance entirely outside the conversational hot path.
 
@@ -254,6 +227,13 @@ class SemanticMemoryColdPathWorker:
     ) -> None:
         if idle_seconds <= 0 or retry_delay_seconds < 0:
             raise ValueError("cold-path timing is invalid")
+        # Validate before touching durable state or starting any worker thread.
+        native = import_module("eva_text_rs")
+        if any(getattr(native, name, None) != 1 for name in (
+            "INTERFACE_VERSION", "MEMORY_BACKGROUND_VERSION", "MEMORY_RECOVERY_VERSION"
+        )):
+            raise ImportError("Incompatible Eva memory worker")
+        self._native = native
         self._memory = memory
         self._idle_seconds = idle_seconds
         self._retry_delay_seconds = retry_delay_seconds
@@ -314,8 +294,7 @@ class SemanticMemoryColdPathWorker:
                 if self._idle_capacity() is not True:
                     return False
             except Exception as error:
-                with self._lock:
-                    self._last_error = f"idle capacity unavailable: {type(error).__name__}"
+                self._remember_error(error, "idle capacity unavailable: ", private=True)
                 return False
         # Capacity/database reads must not conceal a newly arrived conversation.
         return self._idle_due()
@@ -326,13 +305,12 @@ class SemanticMemoryColdPathWorker:
         if not callable(reader):
             return True  # Older budget ports retain their per-scope admission.
         try:
-            available = reader(now=datetime.now(tz=UTC).replace(microsecond=0))
+            available = reader(now=self._now())
             if type(available) is not bool:
                 raise RuntimeError("reflection capacity returned an invalid decision")
             return available
         except Exception as error:
-            with self._lock:
-                self._last_error = f"reflection capacity unavailable: {type(error).__name__}"
+            self._remember_error(error, "reflection capacity unavailable: ", private=True)
             return False
 
     @property
@@ -393,18 +371,17 @@ class SemanticMemoryColdPathWorker:
                 self._stopping = False
 
     def _run_services(self, tasks: tuple[Callable[[], object], ...] | None = None) -> None:
-        _background.memory_services(self, tasks)
+        self._native.memory_services(self, tasks)
 
     def submit(self, document: ConversationMemoryDocument) -> object | None:
         if document.retention_mode == "dream" and not callable(getattr(self._outbox, "prepare_dream_batch", None)):
             raise RuntimeError("dream memory requires the existing durable outbox")
-        with self._lock:
-            self._last_activity = time.monotonic()
+        self._touch()
         admission = None
         if self._storage_budget is not None:
             admission = self._storage_budget.admit_memory(
                 document,
-                now=datetime.now(tz=UTC).replace(microsecond=0),
+                now=self._now(),
             )
             admitted = getattr(admission, "admitted", None)
             retention_until = getattr(admission, "retention_until", None)
@@ -503,6 +480,26 @@ class SemanticMemoryColdPathWorker:
         with self._retention_fence, self._durable_retention_guard():
             self._remove_job_fenced(job, now=now)
 
+    @staticmethod
+    def _validate_erasure_receipt(
+        receipt, *, operation_sha256: str, principal_sha256: str,
+        source: str, raw: bool,
+    ) -> None:
+        field = "message_sha256" if raw else "document_sha256"
+        count = getattr(receipt, "redacted_event_count", None)
+        replayed = getattr(receipt, "replayed", None)
+        if (
+            getattr(receipt, "operation_sha256", None) != operation_sha256
+            or getattr(receipt, "principal_sha256", None) != principal_sha256
+            or getattr(receipt, field, None) != hashlib.sha256(source.encode()).hexdigest()
+            or not isinstance(replayed, bool)
+            or not isinstance(count, int)
+            or not 0 <= count <= (2 if raw else 1)
+            or replayed != (count == 0)
+        ):
+            target = "raw conversation" if raw else "memory outbox"
+            raise RuntimeError(f"{target} erasure receipt is invalid")
+
     def _remove_job_fenced(self, job: object, *, now: datetime) -> None:
         if self._storage_budget is None:
             raise RuntimeError("memory erasure requires a durable storage budget")
@@ -567,20 +564,10 @@ class SemanticMemoryColdPathWorker:
                 operation_sha256=operation_sha256,
                 erased_at=now,
             )
-            expected_message = hashlib.sha256(
-                source_message_id.encode("utf-8")
-            ).hexdigest()
-            if (
-                getattr(receipt, "operation_sha256", None) != operation_sha256
-                or getattr(receipt, "principal_sha256", None) != principal_sha256
-                or getattr(receipt, "message_sha256", None) != expected_message
-                or not isinstance(getattr(receipt, "replayed", None), bool)
-                or not isinstance(getattr(receipt, "redacted_event_count", None), int)
-                or not 0 <= receipt.redacted_event_count <= 2
-                or (receipt.replayed and receipt.redacted_event_count != 0)
-                or (not receipt.replayed and receipt.redacted_event_count == 0)
-            ):
-                raise RuntimeError("raw conversation erasure receipt is invalid")
+            self._validate_erasure_receipt(
+                receipt, operation_sha256=operation_sha256, principal_sha256=principal_sha256,
+                source=source_message_id, raw=True,
+            )
         if self._outbox is not None:
             outbox_receipt = self._outbox.erase_content(
                 principal_sha256=principal_sha256,
@@ -588,31 +575,10 @@ class SemanticMemoryColdPathWorker:
                 operation_sha256=operation_sha256,
                 erased_at=now,
             )
-            expected_document = hashlib.sha256(
-                document_id.encode("utf-8")
-            ).hexdigest()
-            if (
-                getattr(outbox_receipt, "operation_sha256", None)
-                != operation_sha256
-                or getattr(outbox_receipt, "principal_sha256", None)
-                != principal_sha256
-                or getattr(outbox_receipt, "document_sha256", None)
-                != expected_document
-                or not isinstance(getattr(outbox_receipt, "replayed", None), bool)
-                or not isinstance(
-                    getattr(outbox_receipt, "redacted_event_count", None), int
-                )
-                or not 0 <= outbox_receipt.redacted_event_count <= 1
-                or (
-                    outbox_receipt.replayed
-                    and outbox_receipt.redacted_event_count != 0
-                )
-                or (
-                    not outbox_receipt.replayed
-                    and outbox_receipt.redacted_event_count != 1
-                )
-            ):
-                raise RuntimeError("memory outbox erasure receipt is invalid")
+            self._validate_erasure_receipt(
+                outbox_receipt, operation_sha256=operation_sha256, principal_sha256=principal_sha256,
+                source=document_id, raw=False,
+            )
             cancel_failed = getattr(self._outbox, "cancel_settled_failed_dream_batch", None)
             find = getattr(self._outbox, "dream_batches_for_erasure", None)
             if callable(cancel_failed) and callable(find):
@@ -634,11 +600,11 @@ class SemanticMemoryColdPathWorker:
         return self._outbox.pending()
 
     def _run(self) -> None:
-        _background.memory_run(self)
+        self._native.memory_run(self)
 
     def _immediate_fenced(self, job: _RetainJob) -> None:
         with self._retention_fence, self._durable_retention_guard():
-            self._process_immediate(job)
+            self._native.memory_immediate(self, job)
 
     def _queue_dream(self, job: _RetainJob) -> None:
         sub_state = "subscription-llm-state.json"
@@ -665,7 +631,7 @@ class SemanticMemoryColdPathWorker:
     def _settle_subscription_dream_job(self, job: _RetainJob) -> None:
         if self._outbox is None or job.durable_job is None:
             return
-        now = datetime.now(tz=UTC).replace(microsecond=0)
+        now = self._now()
         try:
             claimed = self._outbox.begin(job.durable_job, now=now)
             if claimed is None:
@@ -680,18 +646,14 @@ class SemanticMemoryColdPathWorker:
             )
             self._outbox.succeed(claimed, receipt, now=now)
         except Exception as error:
-            with self._lock:
-                self._last_error = f"{type(error).__name__}: {error}"
-
-    def _process_immediate(self, job: _RetainJob) -> None:
-        _background.memory_immediate(self, job)
+            self._remember_error(error)
 
     def _retain_selected(self, job: _RetainJob) -> None:
         receipt = self._memory.retain_conversation(job.document)
         self._accept_retention(job, receipt)
 
     def _accept_retention(self, active_job: _RetainJob, receipt: MemoryRetentionReceipt) -> None:
-        now = datetime.now(tz=UTC).replace(microsecond=0)
+        now = self._now()
         if self._storage_budget is not None:
             self._storage_budget.mark_retained(active_job.document, receipt, now=now)
         if self._outbox is not None:
@@ -728,21 +690,21 @@ class SemanticMemoryColdPathWorker:
         if self._outbox is None or not callable(getattr(self._outbox, "prepare_dream_batch", None)):
             return
         with self._retention_fence, self._durable_retention_guard():
-            _background.memory_dream(self)
+            self._native.memory_dream(self)
 
     def _dream_failure(self, error, batch_state, stage_started, active) -> None:
         self._remember_error(error, "dream memory: ")
         assert self._outbox is not None
         if batch_state is not None and not stage_started:
             self._outbox.block_dream_batch(batch_state.thread_id, error,
-                now=datetime.now(tz=UTC).replace(microsecond=0))
+                now=self._now())
         for job in active:
             try:
                 state = self._outbox.fail(job.durable_job, error,
-                    now=datetime.now(tz=UTC).replace(microsecond=0))
+                    now=self._now())
                 if state.status == "needs_help" and batch_state is not None:
                     self._outbox.block_dream_batch(batch_state.thread_id, error,
-                        now=datetime.now(tz=UTC).replace(microsecond=0))
+                        now=self._now())
             except Exception:
                 # Keep the immutable manifest and original source claims.
                 # Recovery resumes them rather than constructing new work.
@@ -751,7 +713,7 @@ class SemanticMemoryColdPathWorker:
         self._stop.wait(self._retry_delay_seconds)
 
     def _read_late_receipts(self) -> None:
-        _recovery.memory_read_late(self)
+        self._native.memory_read_late(self)
 
     @staticmethod
     def _utc_now() -> datetime:
@@ -766,16 +728,16 @@ class SemanticMemoryColdPathWorker:
                 raise RuntimeError("dream storage is no longer available")
 
     def _recover_bound_batch(self, batch) -> bool:
-        return _recovery.memory_recover(self, batch)
+        return self._native.memory_recover(self, batch)
 
     def _accept_completed_dream(self, batch, binding, *, now: datetime, erasing: str | None = None) -> None:
-        _recovery.memory_accept_completed(self, batch, binding, now, erasing)
+        self._native.memory_accept_completed(self, batch, binding, now, erasing)
 
     def _settle_dream_erasure(self, *, document_id: str, now: datetime) -> None:
-        _recovery.memory_settle_erasure(self, document_id, now)
+        self._native.memory_settle_erasure(self, document_id, now)
 
     def _schedule_reflection_if_idle(self) -> None:
-        _background.memory_reflect(self)
+        self._native.memory_reflect(self)
 
 
 HindsightColdPathWorker = SemanticMemoryColdPathWorker

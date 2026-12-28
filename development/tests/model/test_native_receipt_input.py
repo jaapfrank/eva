@@ -1,7 +1,7 @@
 """Fresh model-input projections with a single validation per action body."""
 from copy import deepcopy
 from dataclasses import replace
-from types import SimpleNamespace
+from hashlib import sha256
 
 import pytest
 
@@ -16,9 +16,7 @@ from tests.model.test_preparation_efficiency import phase_input, preparation_cas
 
 @pytest.fixture
 def native():
-    if (engine := context.input_engine()) is None:
-        pytest.skip("Build eva-dialogue-rs with RECEIPT_INPUT_VERSION=1")
-    return engine
+    return context.input_engine()
 
 
 def test_native_input_projects_each_ancestor_once_and_rechecks_later_requests(native, monkeypatch):
@@ -52,37 +50,28 @@ def test_native_input_projects_each_ancestor_once_and_rechecks_later_requests(na
     assert calls == [earlier.call.call_id, second.call.call_id] * 2 + [earlier.call.call_id]
 
 
-def test_native_pairs_preserve_latest_document_and_duplicate_call_boundaries(native, monkeypatch):
+def test_native_pairs_preserve_latest_document_and_duplicate_call_boundaries(native):
     source = _version("Synthetic")
     page = source.page("page")
-    for rows in (
+    cases = (
         (source.write, source.read, page, _latest()),
         (source.write, source.write),
         (source.read, source.write),
         preparation_case("short"),
         preparation_case("saved-artifact"),
-    ):
-        monkeypatch.setattr(context, "input_engine", lambda: None)
-        expected = phase_input(Model, rows)
-        monkeypatch.setattr(context, "input_engine", lambda: native)
-        assert canonical_json_bytes(phase_input(Model, rows)) == canonical_json_bytes(expected)
+    )
+    # Exact canonical wire bytes captured before retiring the source encoder.
+    digests = (
+        "520ba508d2ed023ed4c7565327ea51172f071fac5dc508712aaba43978afa994",
+        "c7b96a6d01a86398e57855feda23a5e80df721a6de5bc04615b3ae442c3afb28",
+        "72dff1955b2729317d3f1e7e2f8d293a71ad29a87b58a8e86d811609eab8bf3b",
+        "32eb1cb52c3d8a941619d1717a013c257acf179f8ec07eeb6d1c3c1cd012b6d7",
+        "7a1a947c5b87b1b5c6869edb1f6cec497d184d7efbc5c3b5150fe712a97de1f6",
+    )
+    for rows, expected in zip(cases, digests, strict=True):
+        assert sha256(canonical_json_bytes(phase_input(Model, rows))).hexdigest() == expected
         arguments, _ = context.input_pairs(Model, rows)
         assert arguments[-1] == rows[-1].call.arguments
     assert context.phase_input(Model, (), "Hello") == [
         {"content": "Hello", "role": "user", "type": "message"}
     ]
-
-
-def test_partial_or_future_input_extension_fails_at_import(monkeypatch):
-    module = SimpleNamespace(
-        INTERFACE_VERSION=2, CONTEXT_SELECTION_VERSION=1, RECEIPT_INDEX_VERSION=1,
-        RECEIPT_RENDER_VERSION=1, receipt_slice_candidates=lambda: None,
-        rank_working_reads=lambda: None, ReceiptIndex=lambda: None, literal_view=lambda: None,
-        receipt_projection=lambda: None, render_receipts=lambda: None, referenced_calls=lambda: None,
-    )
-    monkeypatch.setattr(context, "import_module", lambda _: module)
-    assert context._load() is module
-    for version in (1, 2):
-        module.RECEIPT_INPUT_VERSION = version
-        with pytest.raises(ImportError, match="receipt input library"):
-            context._load()

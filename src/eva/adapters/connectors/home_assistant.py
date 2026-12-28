@@ -1529,31 +1529,8 @@ def _select_history(
     end: datetime,
     time_zone: str,
 ) -> dict[str, JsonValue]:
-    engine = task_runtime.engine
-    if engine is not None and getattr(engine, "RECORDER_VERSION", None) == 1:
-        matches = engine.recorder_matches(
-            [payload], (entity_id,), transition_to, start, end, ZoneInfo(time_zone), False)
-    else:
-        states = _history_states(payload, entity_id)
-        matches: list[dict[str, JsonValue]] = []
-        previous: str | None = None
-        for changed, state in states:
-            is_change = previous is not None and previous != state
-            if (
-                start <= changed < end
-                and is_change
-                and (transition_to == "any" or state == transition_to)
-            ):
-                matches.append(
-                    {
-                        "changed_at": changed.astimezone(ZoneInfo(time_zone)).isoformat(
-                            timespec="seconds"
-                        ),
-                        "from": previous,
-                        "to": state,
-                    }
-                )
-            previous = state
+    matches = task_runtime.engine().recorder_matches(
+        [payload], (entity_id,), transition_to, start, end, ZoneInfo(time_zone), False)
     result: dict[str, JsonValue] = {
         "contract": "EvaHomeAssistantHistory/v1",
         "entity_id": entity_id,
@@ -1567,31 +1544,6 @@ def _select_history(
     }
     validate_json_value(result)
     return result
-
-
-def _history_states(payload: JsonValue, entity_id: str) -> list[tuple[datetime, str]]:
-    if not isinstance(payload, list) or len(payload) > 1:
-        raise RuntimeError("Home Assistant history response is invalid")
-    raw_states = [] if not payload else payload[0]
-    if not isinstance(raw_states, list) or len(raw_states) > 10_000:
-        raise RuntimeError("Home Assistant entity history is invalid or too large")
-    states: list[tuple[datetime, str]] = []
-    for raw in raw_states:
-        if not isinstance(raw, dict) or raw.get("entity_id", entity_id) != entity_id:
-            raise RuntimeError("Home Assistant history item is invalid")
-        state = raw.get("state")
-        changed = raw.get("last_changed")
-        if not isinstance(state, str) or not isinstance(changed, str):
-            raise RuntimeError("Home Assistant history item lacks state evidence")
-        try:
-            timestamp = datetime.fromisoformat(changed.replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise RuntimeError("Home Assistant history timestamp is invalid") from exc
-        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-            raise RuntimeError("Home Assistant history timestamp has no time zone")
-        states.append((timestamp, state))
-    states.sort(key=lambda item: item[0])
-    return states
 
 
 def _partition_group_history(payload: JsonValue, entity_ids: tuple[str, ...]) -> list[JsonValue]:
@@ -1621,50 +1573,8 @@ def _select_group_history(
 ) -> dict[str, JsonValue]:
     if len(payloads) != len(entity_ids):
         raise RuntimeError("Home Assistant group history response is incomplete")
-    engine = task_runtime.engine
-    if engine is not None and getattr(engine, "RECORDER_VERSION", None) == 1:
-        matches = engine.recorder_matches(
-            payloads, entity_ids, transition_to, start, end, ZoneInfo(time_zone), True)
-    else:
-        current: dict[str, str] = {}
-        changes: list[tuple[datetime, str, str]] = []
-        for entity_id, payload in zip(entity_ids, payloads, strict=True):
-            states = _history_states(payload, entity_id)
-            if not states:
-                raise RuntimeError("Home Assistant group member has no history evidence")
-            current[entity_id] = states[0][1]
-            changes.extend(
-                (changed, entity_id, state)
-                for changed, state in states[1:]
-                if start <= changed < end
-            )
-        previous = "on" if any(state == "on" for state in current.values()) else "off"
-        transitions: list[tuple[datetime, str, str]] = []
-        for changed, entity_id, state in sorted(changes):
-            current[entity_id] = state
-            aggregate = "on" if any(value == "on" for value in current.values()) else "off"
-            if aggregate != previous:
-                transitions.append((changed, previous, aggregate))
-                previous = aggregate
-        matches: list[dict[str, JsonValue]] = []
-        for index, (changed, before, after) in enumerate(transitions):
-            stable_until = (
-                transitions[index + 1][0] if index + 1 < len(transitions) else end
-            )
-            duration_seconds = max(0, int((stable_until - changed).total_seconds()))
-            if duration_seconds >= 30 and (
-                transition_to == "any" or after == transition_to
-            ):
-                matches.append(
-                    {
-                        "changed_at": changed.astimezone(ZoneInfo(time_zone)).isoformat(
-                            timespec="seconds"
-                        ),
-                        "from": before,
-                        "stable_for_seconds": duration_seconds,
-                        "to": after,
-                    }
-                )
+    matches = task_runtime.engine().recorder_matches(
+        payloads, entity_ids, transition_to, start, end, ZoneInfo(time_zone), True)
     result: dict[str, JsonValue] = {
         "aggregation": "any_member_on_all_members_off",
         "contract": "EvaHomeAssistantGroupHistory/v1",

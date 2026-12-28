@@ -20,12 +20,17 @@ COPY deploy/requirements-4d.lock ./deploy/requirements-4d.lock
 COPY deploy/requirements-optional-models.lock ./deploy/requirements-optional-models.lock
 ARG INSTALL_OPTIONAL_MODELS=0
 COPY wheelhouse ./wheelhouse
+# Same verified binaries as the appliance, provided in the offline context.
+COPY deploy/appliance/runtime-linux-x86_64.sha256 ./runtime-linux-x86_64.sha256
+COPY rust-runtime/eva_dialogue_rs.so rust-runtime/eva_text_rs.so ./
+RUN grep -E '^[0-9a-f]{64}  eva_(dialogue|text)_rs[.]so$' runtime-linux-x86_64.sha256 > modules.sha256 \
+    && test "$(wc -l < modules.sha256)" = 2 && sha256sum --strict -c modules.sha256
 COPY pyproject.toml ./pyproject.toml
 COPY src ./src
 RUN python -m pip install --no-cache-dir --no-index --only-binary=:all: --find-links=./wheelhouse --require-hashes -r deploy/requirements-4d.lock \
     && if [ "$INSTALL_OPTIONAL_MODELS" = "1" ]; then python -m pip install --no-cache-dir --no-index --only-binary=:all: --find-links=./wheelhouse --require-hashes -r deploy/requirements-optional-models.lock; fi \
     && python -m pip install --no-cache-dir --no-index --no-deps --no-build-isolation . \
-    && python -c "from eva.application.skill_packages import AgentSkillPackage; from eva.providers.bundled import bundled_provider_factories; factories=bundled_provider_factories(); assert any(factory.provider_id == 'mcp_gateway' for factory in factories)" \
+    && python -c "from eva.application.task_runtime import require_runtime; require_runtime(); from eva.application.skill_packages import AgentSkillPackage; from eva.providers.bundled import bundled_provider_factories; factories=bundled_provider_factories(); assert any(factory.provider_id == 'mcp_gateway' for factory in factories)" \
     && python -m pip check \
     && python -m pip uninstall -y pip wheel \
     && python -c "import importlib.util; assert importlib.util.find_spec('pip') is None; assert importlib.util.find_spec('wheel') is None" \

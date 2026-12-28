@@ -221,22 +221,7 @@ def _bounded_recall_query(text: str) -> str:
     """
     if len(text) <= _RECALL_QUERY_TOKEN_LIMIT and len(text.encode("utf-8")) <= _RECALL_QUERY_TOKEN_LIMIT:
         return text
-    encoding = _recall_tokenizer()
-    native = native_recall_text(encoding, text, _RECALL_QUERY_TOKEN_LIMIT)
-    if native is not None:
-        return native
-    tokens = encoding.encode(text, disallowed_special=())
-    if len(tokens) <= _RECALL_QUERY_TOKEN_LIMIT:
-        return text
-    width = (_RECALL_QUERY_TOKEN_LIMIT - 8) // 2
-    while width:
-        head = encoding.decode_bytes(tokens[:width]).decode("utf-8", errors="ignore")
-        tail = encoding.decode_bytes(tokens[-width:]).decode("utf-8", errors="ignore")
-        bounded = head + "\n…\n" + tail
-        if len(encoding.encode(bounded, disallowed_special=())) <= _RECALL_QUERY_TOKEN_LIMIT:
-            return bounded
-        width -= 1
-    raise HindsightProjectionProtocolError("recall query could not be bounded")
+    return native_recall_text(_recall_tokenizer(), text, _RECALL_QUERY_TOKEN_LIMIT)
 
 
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -433,6 +418,11 @@ class HindsightMemoryEngine:
         person_card_installation_id: str | None = None,
         skip_unchanged_reflections: bool = False,
     ) -> None:
+        self._presence = importlib.import_module("eva_text_rs")
+        if not all(callable(getattr(self._presence, name, None)) for name in (
+            "presence_lookup", "presence_store", "presence_forget",
+        )):
+            raise ImportError("Incomplete Eva memory cache library")
         self._development_projection = development_projection
         self._private_alias_resolver = private_alias_resolver
         self._private_source_resolver = private_source_resolver
@@ -780,11 +770,8 @@ class HindsightMemoryEngine:
             return self._empty_presence(query)
         principals = self._private_recall_principals(query)
         key = self._fast_presence_key(query) + ":" + canonical_sha256(list(principals))
-        cached_memory = None
         with self._cache_lock:
-            cached = self._fast_presence_cache.get(key)
-            if cached is not None and time.monotonic() - cached[0] <= 30:
-                cached_memory = cached[1]
+            cached_memory = self._presence.presence_lookup(self._fast_presence_cache, key, time.monotonic())
             generation = self._fast_presence_generation
         if cached_memory is not None:
             # An erased/expired source or revoked binding must not survive in
@@ -795,9 +782,7 @@ class HindsightMemoryEngine:
             return self._empty_presence(query)
         with self._cache_lock:
             if generation == self._fast_presence_generation:
-                self._fast_presence_cache[key] = (time.monotonic(), memory)
-                while len(self._fast_presence_cache) > 128:
-                    self._fast_presence_cache.pop(next(iter(self._fast_presence_cache)))
+                self._presence.presence_store(self._fast_presence_cache, key, time.monotonic(), memory)
         return memory
 
     def _with_private_sources(self, query: RecallCurrentFacts, memory: PresenceMemory) -> PresenceMemory:
@@ -2239,9 +2224,7 @@ class HindsightMemoryEngine:
             # rather than retaining a second, potentially stale authority map.
             if self._private_alias_resolver is not None and document.audience.kind == "private_person":
                 self._fast_presence_cache.clear()
-            for key in tuple(self._fast_presence_cache):
-                if key.startswith(audience_key):
-                    self._fast_presence_cache.pop(key, None)
+            self._presence.presence_forget(self._fast_presence_cache, audience_key)
             if selected_count != 0:
                 self._retain_generation_by_bank[bank_id] = self._retain_generation_by_bank.get(bank_id, 0) + 1
         if selected_count != 0:

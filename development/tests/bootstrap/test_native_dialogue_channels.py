@@ -1,4 +1,4 @@
-"""Exercise the same owner, guest, Telegram and outbox boundaries on both routes."""
+"""Exercise the native owner, guest, Telegram and outbox routes."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,14 +11,9 @@ from eva.bootstrap import dialogue_runtime
 from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime as Runtime
 
 
-@pytest.fixture(params=["python", "rust"])
-def runtime(request, monkeypatch):
-    if request.param == "python":
-        from eva.bootstrap import dialogue_channels
-
-        monkeypatch.setattr(dialogue_runtime, "channels", dialogue_channels)
-    elif dialogue_runtime.channels.__name__ != "eva_dialogue_rs":
-        pytest.skip("Add the compiled eva_dialogue_rs.so to PYTHONPATH")
+@pytest.fixture
+def runtime():
+    assert dialogue_runtime.backend.CHANNEL_VERSION == 1
     host = Mock()
     host._runtime_tenant_id = "tenant"
     host._runtime_installation_id = "fixture"

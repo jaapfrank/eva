@@ -1,6 +1,6 @@
 """One validated history, including protected anchors and failed observations."""
 
-from types import SimpleNamespace
+from hashlib import sha256
 
 import pytest
 
@@ -15,12 +15,10 @@ from tests.model.test_preparation_efficiency import phase_input, preparation_cas
 
 @pytest.fixture
 def native():
-    if (engine := context.renderer()) is None:
-        pytest.skip("Build eva-dialogue-rs with RECEIPT_RENDER_VERSION=1")
-    return engine
+    return context.renderer()
 
 
-def test_overlaps_preserve_current_anchors_and_uncertain_outputs(native, monkeypatch):
+def test_overlaps_preserve_current_anchors_and_uncertain_outputs(native):
     page, *_ = _coverage_pages()
     source = page("source", limit=2400)
     overlap = page("overlap", offset=200, limit=1200)
@@ -35,15 +33,18 @@ def test_overlaps_preserve_current_anchors_and_uncertain_outputs(native, monkeyp
         preparation_case("saved-artifact"), preparation_case("wrapped-source"),
     )
 
-    def render(engine, rows):
-        monkeypatch.setattr(context, "renderer", lambda: engine)
-        return canonical_json_bytes(phase_input(Model, rows))
-
-    for rows in histories:
+    # Exact canonical wire bytes captured before retiring the source renderer.
+    digests = (
+        "33434b8f26351cd61e350a4d6358452b1a9f188f095b3efb7b09325bbfcecde3",
+        "17bf9bedc2336f0ec5956c46d17f7e5100715be4fff63df9297a3573e5ae9e3d",
+        "45f5889721852274c496ff5ca03828c2ebdbc91298e67095daafa67b670f017f",
+        "378b3d5ab880dc7deb3de671c51dc03cf279250a2363a701191df3a68e8d7c61",
+        "7a1a947c5b87b1b5c6869edb1f6cec497d184d7efbc5c3b5150fe712a97de1f6",
+        "c9f291b89c70a5c11f8427da75b033f2faabf170d1605676629166e0e8fa878e",
+    )
+    for rows, expected in zip(histories, digests, strict=True):
         original = canonical_json_bytes([[r.output, r.call.arguments, r.model_output] for r in rows])
-        # Only the history renderer changes. The same index and codec run in
-        # both passes, as on a rolling upgrade from the previous release.
-        assert render(None, rows) == render(native, rows)
+        assert sha256(canonical_json_bytes(phase_input(Model, rows))).hexdigest() == expected
         assert original == canonical_json_bytes([[r.output, r.call.arguments, r.model_output] for r in rows])
     assert Model._receipt_model_views((*mixed, exact))[-1]["result"]["model_view_call_id"] == "overlap"
 
@@ -73,16 +74,3 @@ def test_index_failure_is_not_replayed(native):
     with pytest.raises(ValueError, match="invalid canonical value"):
         native.render_receipts(rows, tuple(r.output for r in rows), True, reject, None)
     assert len(calls) == 1
-
-
-def test_incomplete_renderer_fails_at_load_time(monkeypatch):
-    engine = SimpleNamespace(
-        INTERFACE_VERSION=2, CONTEXT_SELECTION_VERSION=1, RECEIPT_INDEX_VERSION=1,
-        receipt_slice_candidates=lambda: None, rank_working_reads=lambda: None,
-        ReceiptIndex=lambda: None, literal_view=lambda: None,
-    )
-    monkeypatch.setattr(context, "import_module", lambda _: engine)
-    assert context._load() is engine
-    engine.RECEIPT_RENDER_VERSION = 1
-    with pytest.raises(ImportError, match="receipt renderer"):
-        context._load()

@@ -2568,3 +2568,24 @@ def test_owner_person_card_materializes_and_clears_on_document_removal(
         principal_sha256=principal_sha,
     )
     assert any(method == "DELETE" and "doc-to-forget" in path for method, path, _ in state.requests)
+
+
+def test_native_presence_cache_expires_across_people_without_renewing_hits():
+    from importlib import import_module
+
+    native = import_module("eva_text_rs")
+    cache = {}
+    memory = object()
+    for i in range(128):
+        native.presence_store(cache, str(i), 10.0, memory)
+    assert native.presence_lookup(cache, "0", 40.0) is memory
+    native.presence_store(cache, "new", 40.0, memory)
+    assert len(cache) == 128 and "1" not in cache and "0" in cache
+    assert native.presence_lookup(cache, "new", 40.01) is memory
+    assert list(cache) == ["new"]
+    native.presence_store(cache, "new", 42.0, memory)
+    native.presence_store(cache, "person:one", 43.0, memory)
+    native.presence_store(cache, "person:two", 44.0, memory)
+    native.presence_forget(cache, "person:")
+    assert cache == {"new": (42.0, memory)}
+    assert native.presence_lookup(cache, "new", 41.0) is None

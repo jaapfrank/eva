@@ -6,6 +6,10 @@ import tempfile
 
 import pytest
 
+from .native_runtime import prepare_native_tests
+
+prepare_native_tests()
+
 
 @pytest.fixture
 def private_tmp_path() -> Iterator[Path]:

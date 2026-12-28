@@ -1,7 +1,8 @@
-"""Parity of installed task decisions with a source-only installation."""
+"""Native tasks against fixed outcomes from the former reference implementation."""
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
+import hashlib
 import random
 
 import pytest
@@ -15,57 +16,43 @@ from eva.application.sensory import SensoryEvent
 NOW = datetime(2026, 3, 29, 0, 10, 4, tzinfo=UTC)
 
 
-@pytest.fixture()
-def compare(monkeypatch):
-    native = task_runtime.engine
-    if native is None:
-        pytest.skip("The native background library is optional for source installations")
-    assert native.TASK_RUNTIME_VERSION == 1
-
-    def both(fn, *args):
-        monkeypatch.setattr(task_runtime, "engine", None)
-        expected = fn(*args)
-        monkeypatch.setattr(task_runtime, "engine", native)
-        actual = fn(*args)
-        assert expected == actual
-        return actual
-
-    return both
-
-
-def test_wall_clock_calendar_leap_and_dst(compare):
+def test_wall_clock_calendar_leap_and_dst():
+    digest = hashlib.sha256()
     rng = random.Random(145)
     for expr in ("0 0 29 2 *", "5/15 0-23/3 * * 0,7", "30 2 * * *",
                  "0,30 1,2 1,31 1,3,10 1-5", "1 0 */2 2 0", "*/8 * * * *", "５ ２ * * 0"):
-        compare(parse_cron_expression, expr)
+        assert parse_cron_expression(expr).minutes
         for tz in ("Europe/Amsterdam", "Australia/Lord_Howe", "Pacific/Apia", "UTC"):
             for day in (NOW, NOW + timedelta(days=210), NOW.replace(tzinfo=None),
                         NOW + timedelta(days=rng.randrange(2000))):
-                compare(next_cron_fire_utc, expr, tz, day)
+                digest.update(next_cron_fire_utc(expr, tz, day).isoformat().encode())
+    assert digest.hexdigest() == "fa7b6b6b48d4461f61c9ae2002086ee6b39ed7a721c343bd366609d48686206f"
 
 
-def test_invalid_calendar_inputs(compare):
+def test_invalid_calendar_inputs():
+    digest = hashlib.sha256()
     def run(expr):
         with pytest.raises(ValueError) as error:
             next_cron_fire_utc(expr, "UTC", NOW)
         return str(error.value)
     for expr in ("0 0 31 2 *", "*/0 4 * * 4", "", "2-1 0 * * *",
                  "60 0 * * *", "1,,3 4 * * *", "* * * * 8", "a 3 2 1 4"):
-        compare(run, expr)
+        digest.update(run(expr).encode())
+    assert digest.hexdigest() == "fc001a46a0b2760891993b3c7090a4cf51d0e8fcbe869b50bd3020ef71fd2048"
 
 
-def test_recall_envelope_preserves_metadata_and_prefix(compare):
+def test_recall_envelope_preserves_metadata_and_prefix():
     def make(n):
         return SimpleNamespace(model_dump=lambda **_: {"text": "é🌷" * n})
     for count, size in [(0, 0), (0, 1800), (1, 1500), (10, 140), (96, 19), (100, 200)]:
         for metadata in (30, 2000):
-            memory = SimpleNamespace(confirmed_facts=[make(size + i) for i in range(count)], recall=make(metadata))
-            rendered = compare(_bounded_private_memory_search_context, memory, "test")
+            memory: Any = SimpleNamespace(confirmed_facts=[make(size + i) for i in range(count)], recall=make(metadata))
+            rendered = _bounded_private_memory_search_context(memory, "test")
             assert rendered["omitted_count"] + len(rendered["recalled_context"]) == count
             assert not rendered["is_execution_permission"]
 
 
-def test_complete_batch_or_no_silence(compare):
+def test_complete_batch_or_no_silence():
     def event(kind, data):
         return SensoryEvent("home_assistant", "sample", kind, NOW, data)
     members = []
@@ -73,15 +60,27 @@ def test_complete_batch_or_no_silence(compare):
                  "binary_sensor.keuken_beweging", "binary_sensor.visitor", "event.camera_motion"):
         for device_class in (None, "motion", "safety"):
             payload = dict(entity_id=name, old_state="off", new_state="on", device_class=device_class)
-            compare(_bounded_routine_decision, event("state_changed", payload))
-            compare(_bounded_routine_decision, event("observation_revalidated", dict(payload, current_state="on")))
+            direct = _bounded_routine_decision(event("state_changed", payload))
+            reviewed = _bounded_routine_decision(event("observation_revalidated", dict(payload, current_state="on")))
+            routine = name == "light.room" or (
+                device_class != "safety" and (
+                    name in {"binary_sensor.motion", "binary_sensor.keuken_beweging"}
+                    or (name == "binary_sensor.visitor" and device_class == "motion")
+                )
+            )
+            for decision in (direct, reviewed):
+                assert (decision is not None) == routine
+                if decision is not None:
+                    assert decision.disposition == "silence"
             members.append(dict(payload=payload, event_type="state_changed"))
-            compare(_bounded_routine_decision, event("historical_observation_batch",
+            batch = _bounded_routine_decision(event("historical_observation_batch",
                 {"historical_observations": members.copy()}))
+            # The sixth member is safety-related. No later batch can be suppressed.
+            assert (batch is not None) == (len(members) < 6)
 
 
 @pytest.mark.parametrize("failure", ["claimed", "executing", "executed", "ack", "suppressed", "bad_id", "none"])
-def test_claim_transition_never_replays_dispatch(compare, failure):
+def test_claim_transition_never_replays_dispatch(failure):
     def simulate():
         effects = []
 
@@ -110,10 +109,10 @@ def test_claim_transition_never_replays_dispatch(compare, failure):
         assert report.fired[0].delivered == (failure == "none")
         return effects, report
 
-    compare(simulate)
+    simulate()
 
 
-def test_webhook_topic_keeps_case_and_python_whitespace(compare):
+def test_webhook_topic_keeps_case_and_python_whitespace():
     from eva.adapters.postgres.household_triggers import InMemoryHouseholdTriggerStore
 
     def send(topic, configured):
@@ -124,12 +123,12 @@ def test_webhook_topic_keeps_case_and_python_whitespace(compare):
         engine = EvaHeartbeatEngine(store, deliver_fn=lambda *_: True)
         return [r.outcome for r in engine.ingest_event("webhook", {"topic": topic}, now=NOW)]
 
-    assert compare(send, "news\x1f", "news") == ["delivered"]
-    assert compare(send, "news", "\x1cnews") == ["delivered"]
-    assert compare(send, "News", "news") == []
+    assert send("news\x1f", "news") == ["delivered"]
+    assert send("news", "\x1cnews") == ["delivered"]
+    assert send("News", "news") == []
 
 
-def test_recall_measurement_validates_even_omitted_rows(compare):
+def test_recall_measurement_validates_even_omitted_rows():
     from eva.contracts.canonical_json import canonical_json_bytes, canonical_json_size
 
     def encoding(value):
@@ -155,26 +154,26 @@ def test_recall_measurement_validates_even_omitted_rows(compare):
         with pytest.raises(ValueError) as err:
             _bounded_private_memory_search_context(memory, "test")
         return str(err.value)
-    compare(rejected)
+    assert rejected()
 
 
-def test_passive_state_keeps_existing_digests_and_last_row_semantics(compare):
+def test_passive_state_keeps_existing_digests_and_last_row_semantics():
     from eva.application.free_will import passive_sensory_state_key
     entity = "binary_sensor.voordeur_é"
     for source in ("home_assistant", "home-assistant", "other"):
         def event(kind, **payload):
             return SensoryEvent(source, "sample", kind, NOW, {"entity_id": entity, **payload})
         for state in ("on", "off", "é🌷", 'quote"\\\n', "", 0, None):
-            direct = compare(passive_sensory_state_key, event("state_changed", new_state=state))
-            assert direct == compare(passive_sensory_state_key, event("observation_revalidated", current_state=state))
+            direct = passive_sensory_state_key(event("state_changed", new_state=state))
+            assert direct == passive_sensory_state_key(event("observation_revalidated", current_state=state))
             history = [{"payload": {"new_state": "old"}}, {"payload": {"new_state": state}}]
-            assert direct == compare(passive_sensory_state_key,
+            assert direct == passive_sensory_state_key(
                                      event("historical_observation_batch", historical_observations=history))
-        assert compare(passive_sensory_state_key, event("historical_observation_batch",
+        assert passive_sensory_state_key(event("historical_observation_batch",
                        historical_observations=[{"payload": {"new_state": "old"}}, None])) is None
 
 
-def test_stale_batch_normalizes_stored_utc_without_changing_history(compare):
+def test_stale_batch_normalizes_stored_utc_without_changing_history():
     from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
     from copy import deepcopy
 
@@ -195,15 +194,13 @@ def test_stale_batch_normalizes_stored_utc_without_changing_history(compare):
         claim: Any = SimpleNamespace(event=event, thread_id="synthetic")
         def stale():
             return PostgresSensoryEventStore.stale_historical_observation(store, claim, now=NOW)
-        assert compare(stale) == expected
+        assert stale() == expected
         assert rows == saved
 
 
 def test_original_recall_callback_and_count_only_protocol_agree():
     from eva.contracts.canonical_json import canonical_json_bytes, canonical_json_size
-    engine = task_runtime.engine
-    if engine is None or getattr(engine, "RECALL_SIZE_VERSION", None) != 1:
-        pytest.skip("native recall counter unavailable")
+    engine = task_runtime.engine()
     facts = [{"text": "é" * 800}] * 16
     def bounded(callback):
         result = {"recalled_context": list(facts), "omitted_count": 0, "truncated": False}

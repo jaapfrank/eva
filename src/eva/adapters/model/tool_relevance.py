@@ -1,7 +1,6 @@
 """Small, local presentation hints for the current authorized conversation catalog."""
 from __future__ import annotations
 
-from collections import Counter
 import re
 import unicodedata
 
@@ -50,51 +49,9 @@ def _rank(text, catalog):
         return []
     from eva.adapters.local_tokenizer import native_text
 
-    native = native_text()
-    if hasattr(native, "rank_tools") and type(catalog) is dict:
-        return native.rank_tools(query, catalog, _PURPOSE_WORDS, _words, _MAX_DIRECT)
-    return _rank_terms(query, catalog)
-
-
-def _rank_terms(query, catalog):
-    matches = {}
-    primary: set[str] = set()
-    for name, tool in catalog.items():
-        title = query & _words(name)
-        purpose = query.intersection(_PURPOSE_WORDS.get(name, ()))
-        terms = title | purpose | (query & _words(tool.description))
-        if terms:
-            matches[name] = (title, terms, purpose)
-            primary.update(purpose)
-    # Only a declared purpose can override incidental description matches.
-    # A word in a tool name alone need not describe the requested operation.
-    frequency = Counter()
-    for title, terms, purpose in matches.values():
-        terms.difference_update(primary - title - purpose)
-        frequency.update(terms)
-    scores = {}
-    for name, (title, terms, purpose) in matches.items():
-        # A single common word should not cause an arbitrary alphabetical choice.
-        if not terms:
-            continue
-        if len(terms) == 1 and not any(frequency[t] == 1 and (t in title or t in purpose or len(t) >= 5) for t in terms):
-            continue
-        scores[name] = (len(terms), len(title), -sum(frequency[t] for t in terms))
-    if not scores:
-        # A shared subject may have complementary readers and writers. Present
-        # both documented choices, never an arbitrary match from help text.
-        pair = [name for name, (_, _, purpose) in matches.items() if purpose]
-        if len(pair) == 2 and matches[pair[0]][2] & matches[pair[1]][2]:
-            return pair
-    best = max(scores.values(), default=None)
-    winners = [name for name, score in scores.items() if score == best]
-    if len(winners) > _MAX_DIRECT:
-        return []
-    # Keep independent goals in view, even when one has more matching words.
-    covered = set().union(*(matches[name][1] for name in winners))
-    independent = [name for name in scores if name not in winners and
-                   any(frequency[t] == 1 for t in matches[name][1] - covered)]
-    return winners + independent if len(winners) + len(independent) <= _MAX_DIRECT else winners
+    # PyO3 takes a concrete dict. Preserve a caller's ordered mapping view.
+    tools = catalog if type(catalog) is dict else dict(catalog.items())
+    return native_text().rank_tools(query, tools, _PURPOSE_WORDS, _words, _MAX_DIRECT)
 
 
 def _verified(receipt):

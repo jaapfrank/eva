@@ -1242,6 +1242,7 @@ class _LoopbackEvaVoiceBridge:
         return cls._build_sse_created_chunk(req_id) + cls._build_sse_completion_chunks(reply_text, req_id, start_seq=1)
 
     def ensure_started(self) -> str:
+        voice_codec.require_native()
         with self._lock:
             if self._server is not None and self.base_url:
                 return self.base_url

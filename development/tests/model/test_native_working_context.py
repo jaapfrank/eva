@@ -12,9 +12,7 @@ from tests.model.test_authored_artifact_context import _latest, _raw, _version, 
 
 @pytest.fixture
 def engine():
-    if (native := context.working_engine()) is None:
-        pytest.skip("Build eva-dialogue-rs with WORKING_CONTEXT_VERSION=1")
-    return native
+    return context.working_engine()
 
 
 @pytest.fixture
@@ -35,15 +33,16 @@ def _restore(model, history, prior):
 def test_order_and_budget_match_across_tight_and_roomy_envelopes(engine, rows, monkeypatch):
     model = object.__new__(Model)
     original = _raw(rows)
-    for prior in ((rows[0], rows[-2]), (rows[0], rows[2], rows[-2])):
-        for maximum in (512, 2048, 3200, 5500, 32768):
+    roomy = (0, 1, 2, 3, 4, 6)
+    for indices, retained in (
+        ((0, 6), ((0, 6), (0, 4, 6), (0, 3, 4, 6), roomy, roomy)),
+        ((0, 2, 6), ((0, 2, 6), (0, 2, 6), (0, 2, 4, 6), roomy, roomy)),
+    ):
+        prior = tuple(rows[i] for i in indices)
+        for maximum, positions in zip((512, 2048, 3200, 5500, 32768), retained, strict=True):
             monkeypatch.setattr(model, "_resource_budget", SimpleNamespace(max_input_tokens=maximum), raising=False)
-            monkeypatch.setattr(context, "working_engine", lambda: None)
-            expected = _restore(model, rows, prior)
-            monkeypatch.setattr(context, "working_engine", lambda: engine)
             actual = _restore(model, rows, prior)
-            assert actual == expected
-            assert all(a is b for a, b in zip(actual, expected, strict=True))
+            assert all(receipt is rows[i] for receipt, i in zip(actual, positions, strict=True))
             assert rows[-3] not in actual
     assert _raw(rows) == original
 

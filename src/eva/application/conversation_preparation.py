@@ -27,31 +27,25 @@ from eva.contracts.memory import MemoryRecall
 
 
 def _load():
-    try:
-        native = import_module("eva_dialogue_rs")
-    except ModuleNotFoundError as error:
-        if error.name != "eva_dialogue_rs":
-            raise
-    else:
-        if native.INTERFACE_VERSION != 2:
-            raise ImportError("Incompatible Eva dialogue library")
-        version = getattr(native, "PREPARATION_VERSION", None)
-        if version is not None:
-            if version != 1 or getattr(native, "MODEL_CYCLE_VERSION", None) != 1:
-                raise ImportError("Incompatible Eva conversation preparation")
-            required = (
-                "prepare_conversation",
-                "run_model_cycle",
-                "recall_conversation",
-                "conversation_continuations",
-                "conversation_requires_read",
-                "conversation_commentary",
-                "conversation_generate",
-            )
-            if any(not callable(getattr(native, name, None)) for name in required):
-                raise ImportError("Incomplete Eva conversation preparation")
-            return native
-    return import_module("eva.application.conversation_preparation_compat")
+    native = import_module("eva_dialogue_rs")
+    if native.INTERFACE_VERSION != 2:
+        raise ImportError("Incompatible Eva dialogue library")
+    if getattr(native, "PREPARATION_VERSION", None) != 1 or getattr(native, "MODEL_CYCLE_VERSION", None) != 1:
+        raise ImportError("Incompatible Eva conversation preparation")
+    required = (
+        "prepare_conversation",
+        "run_model_cycle",
+        "recall_conversation",
+        "conversation_continuations",
+        "conversation_requires_read",
+        "conversation_commentary",
+        "conversation_generate",
+    )
+    if getattr(native, "DIRECT_CYCLE_VERSION", None) != 1 or any(
+        not callable(getattr(native, name, None)) for name in required
+    ):
+        raise ImportError("Incomplete Eva conversation preparation")
+    return native
 
 
 engine = _load()

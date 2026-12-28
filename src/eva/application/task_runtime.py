@@ -1,29 +1,40 @@
 """Choose the installed task engine before any claim or external effect."""
+from functools import cache
 from importlib import import_module
 
 
-def _load():
-    try:
-        native = import_module("eva_dialogue_rs")
-    except ModuleNotFoundError as error:
-        if error.name != "eva_dialogue_rs":
-            raise
-        return None
-    version = getattr(native, "TASK_RUNTIME_VERSION", None)
-    if version is None:
-        return None  # Source installations and previous v2 builds.
-    if native.INTERFACE_VERSION != 2 or version != 1 or not all(
+@cache
+def engine():
+    native = import_module("eva_dialogue_rs")
+    if native.INTERFACE_VERSION != 2 or any(
+        getattr(native, feature, None) != 1 for feature in (
+            "TASK_RUNTIME_VERSION", "SENSORY_AGE_VERSION", "INITIATIVE_VERSION",
+            "RECALL_SIZE_VERSION", "RECORDER_VERSION",
+        )
+    ) or not all(
         callable(getattr(native, name, None))
         for name in (
             "expression_once", "sensory_once", "revalidate_once",
             "cron_next", "cron_parse",
             "routine_decision", "fit_private_recall",
             "heartbeat_tick", "execute_trigger", "ingest_event",
-            "mail", "calendar",
+            "mail", "calendar", "state_key", "stale_batch",
+            "initiative_once", "idle_capacity", "recorder_matches",
         )
     ):
         raise ImportError("Incompatible Eva background task library")
     return native
 
 
-engine = _load()
+def require_runtime() -> None:
+    """Reject mixed releases before acknowledging work or a cached health probe."""
+    dialogue = engine()
+    text = import_module("eva_text_rs")
+    if getattr(dialogue, "DIRECT_CYCLE_VERSION", None) != 1 or any(
+        not callable(getattr(text, name, None)) for name in (
+            "presence_lookup", "presence_store", "presence_forget",
+            "memory_run", "memory_recover", "memory_reflection_candidates",
+            "voice_request", "voice_created", "voice_completion",
+        )
+    ):
+        raise ImportError("Install the matching Eva Rust runtime before starting the service")

@@ -1,4 +1,4 @@
-"""Run the same channel, replay and authority boundaries through both loops."""
+"""Exercise native channel, replay and authority boundaries."""
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -32,13 +32,9 @@ ANSWER = GroundedReply(TURN.conversation_id, TURN.message_id, "Voorbeeld.", (),
                        TURN.occurred_at, "fixture", USAGE)
 
 
-@pytest.fixture(params=["python", "rust"])
-def case(request, monkeypatch):
-    if request.param == "python":
-        from eva.bootstrap import dialogue_compat
-        monkeypatch.setattr(dialogue_runtime, "backend", dialogue_compat)
-    elif dialogue_runtime.backend.__name__ != "eva_dialogue_rs":
-        pytest.skip("Build eva-dialogue-rs and add eva_dialogue_rs.so to PYTHONPATH")
+@pytest.fixture
+def case(monkeypatch):
+    assert dialogue_runtime.backend.__name__ == "eva_dialogue_rs"
     runtime = Mock()
     journal = runtime._journal.return_value
     journal.execution.return_value = nullcontext()

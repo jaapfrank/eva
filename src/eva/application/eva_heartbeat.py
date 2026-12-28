@@ -167,61 +167,7 @@ class EvaHeartbeatEngine:
     def _execute_trigger(
         self, trigger: HouseholdTrigger, *, now: datetime, event_context: dict[str, Any]
     ) -> TriggerFireResult:
-        if task_runtime.engine is not None:
-            return task_runtime.engine.execute_trigger(self, trigger, now, event_context)
-        payload = trigger.action_payload or {}
-        used_llm = False
-        rendered = ""
-        outcome = "uncertain"
-
-        def advance(expected: str, target: str) -> bool:
-            nonlocal outcome
-            if self.store.advance_fire(trigger, expected, target, now=now):
-                outcome = target
-                return True
-            outcome = "uncertain"
-            return False
-
-        try:
-            if trigger.execution_mode == "agent" and self._agent_fn is None:
-                advance("claimed", "unavailable")
-            elif advance("claimed", "executing"):
-                try:
-                    if trigger.execution_mode == "agent" and self._agent_fn is not None:
-                        prompt = str(payload.get("prompt") or payload.get("message") or trigger.name).strip()
-                        budget = max(32, min(_safe_int(payload.get("max_tokens"), MAX_AGENT_TOKENS), MAX_AGENT_TOKENS))
-                        used_llm = True
-                        self._count_agent_call()
-                        result = self._agent_fn(trigger, prompt, budget, event_context)
-                        if isinstance(result, str) and result.strip().casefold() != prompt.casefold():
-                            rendered = result.strip()
-                    elif not payload.get("prompt"):
-                        template = str(payload.get("message") or trigger.name).strip()
-                        rendered = self._render_deterministic(template, event_context)
-                except Exception:
-                    rendered = ""
-                if not rendered:
-                    advance("executing", "failed")
-                elif advance("executing", "executed"):
-                    delivery = "unavailable"
-                    if self._deliver_fn is not None:
-                        try:
-                            confirmed = self._deliver_fn(trigger, rendered, event_context)
-                            delivery = "delivered" if confirmed is True else "uncertain"
-                        except TriggerSuppressed:
-                            delivery = "suppressed"
-                        except Exception:
-                            delivery = "uncertain"
-                    advance("executed", delivery)
-        except Exception:
-            # Unknown transaction result. Never send or repeat after lost acknowledgement.
-            outcome = "uncertain"
-        return TriggerFireResult(
-            trigger_id=trigger.trigger_id, principal_id=trigger.principal_id,
-            name=trigger.name, trigger_kind=trigger.trigger_kind,
-            execution_mode=trigger.execution_mode, fired_at=now,
-            rendered_text=rendered, used_llm=used_llm, delivered=outcome == "delivered", outcome=outcome,
-        )
+        return task_runtime.engine().execute_trigger(self, trigger, now, event_context)
 
     @staticmethod
     def _render_deterministic(template: str, ctx: dict[str, Any]) -> str:
@@ -240,85 +186,10 @@ class EvaHeartbeatEngine:
             return True
 
     def _tick_agentmail(self, ts: datetime, results: list[TriggerFireResult]) -> None:
-        if task_runtime.engine is not None:
-            task_runtime.engine.mail(self, ts, results)
-            return
-        if self._agentmail_reader is None or self._agentmail_owner_principal_id is None:
-            return
-        # Strictly owner-scoped: never leak owner's private AgentMail inbox to other principals
-        mail_triggers = self.store.list_triggers(
-            principal_id=self._agentmail_owner_principal_id,
-            status="active",
-            trigger_kind="agentmail",
-        )
-        if not mail_triggers:
-            return
-        if not self._reserve_mail_poll(ts):
-            return
-        try:
-            messages = self._agentmail_reader(5) or []
-        except Exception:
-            return
-        for msg in messages:
-            mid = str(msg.get("message_id") or "").strip()
-            if not mid:
-                continue
-            sender = str(msg.get("sender") or msg.get("from") or "")
-            subject = str(msg.get("subject") or "")
-            combined = f"{sender} {subject} {msg.get('snippet') or msg.get('preview') or ''}"
-            for trig in mail_triggers:
-                cfg = trig.match_config
-                if not (_match_text(cfg.get("sender_contains"), sender)
-                        and _match_text(cfg.get("subject_contains"), subject)
-                        and _match_text(cfg.get("keyword"), combined)):
-                    continue
-                fired = self.store.record_event_fire(
-                    trig.trigger_id, fingerprint=f"mail:{mid}", now=ts, complete=bool(cfg.get("one_shot_on_fire", False))
-                )
-                if fired is not None:
-                    results.append(self._execute_trigger(fired, now=ts, event_context={"message_id": mid, "sender": sender, "subject": subject}))
+        task_runtime.engine().mail(self, ts, results)
 
     def _tick_calendar(self, ts: datetime, results: list[TriggerFireResult]) -> None:
-        if task_runtime.engine is not None:
-            task_runtime.engine.calendar(self, ts, results)
-            return
-        if self._calendar_reader is None:
-            return
-        cal_triggers = self.store.list_triggers(status="active", trigger_kind="calendar")
-        if not cal_triggers:
-            return
-        by_principal: dict[str, list[dict[str, Any]]] = {}
-        for trig in cal_triggers:
-            events = by_principal.get(trig.principal_id)
-            if events is None:
-                try:
-                    events = self._calendar_reader(trig.principal_id, ts) or []
-                except Exception:
-                    events = []
-                by_principal[trig.principal_id] = events
-            lead_min = max(1, min(_safe_int(trig.match_config.get("lead_minutes"), 15), 1440))
-            for ev in events:
-                start_raw = ev.get("start") or ev.get("start_utc")
-                if not start_raw:
-                    continue
-                try:
-                    ev_start = _to_utc(start_raw if isinstance(start_raw, datetime) else datetime.fromisoformat(str(start_raw)))
-                except (TypeError, ValueError):
-                    continue
-                if not (0.0 <= (ev_start - ts).total_seconds() / 60.0 <= lead_min):
-                    continue
-                summary = str(ev.get("summary") or ev.get("title") or "")
-                if not _match_text(trig.match_config.get("keyword"), summary):
-                    continue
-                uid = str(ev.get("uid") or ev.get("id") or summary)[:48]
-                fired = self.store.record_event_fire(
-                    trig.trigger_id,
-                    fingerprint=f"cal:{uid}:{ev_start.isoformat()}",
-                    now=ts,
-                    complete=bool(trig.match_config.get("one_shot_on_fire", False)),
-                )
-                if fired is not None:
-                    results.append(self._execute_trigger(fired, now=ts, event_context={"summary": summary, "start": ev_start.isoformat(), "uid": uid}))
+        task_runtime.engine().calendar(self, ts, results)
 
     def _condition(self, trig, ts, status, *, since=None, **evidence):
         return self.store.update_pending_since(trig.trigger_id, expected=trig, now=ts,
@@ -433,101 +304,13 @@ class EvaHeartbeatEngine:
     def tick(self, now: datetime | None = None) -> HeartbeatTickReport:
         """Run one deterministic heartbeat cycle (0 LLM calls unless an agent trigger fires)."""
         ts = _to_utc(now or self._clock())
-        if task_runtime.engine is not None:
-            return task_runtime.engine.heartbeat_tick(self, ts)
-        results: list[TriggerFireResult] = []
-        house_ran = False
-
-        # Blocking I/O runs outside `_state_lock` so concurrent `ingest_event()` calls never stall!
-        try:
-            for trig in self.store.claim_due_time_triggers(ts, self._compute_next):
-                results.append(self._execute_trigger(trig, now=ts, event_context={"scheduled_at": ts.isoformat()}))
-        except Exception:
-            pass
-        try:
-            self._tick_agentmail(ts, results)
-        except Exception:
-            pass
-        try:
-            self._tick_calendar(ts, results)
-        except Exception:
-            pass
-        try:
-            self._tick_hysteresis(ts, results)
-        except Exception:
-            pass
-
-        if self._reserve_house_hook(ts) and self._house_hooks is not None:
-            try:
-                self._house_hooks(ts)
-                house_ran = True
-            except Exception:
-                pass
-
-        llm_calls = sum(1 for r in results if r.used_llm)
-        return HeartbeatTickReport(
-            checked_at=ts,
-            fired=tuple(results),
-            llm_calls=llm_calls,
-            deterministic_fires=sum(r.execution_mode == "deterministic" for r in results),
-            agent_fires=sum(r.execution_mode == "agent" for r in results),
-            house_hooks_ran=house_ran,
-        )
+        return task_runtime.engine().heartbeat_tick(self, ts)
 
     def ingest_event(self, kind: str, payload: dict[str, Any], *, now: datetime | None = None,
                      binding: str | None = None, changed: datetime | None = None) -> list[TriggerFireResult]:
         """Ingest a webhook, HA state_changed, or arrival event with duration hysteresis."""
         ts = _to_utc(now or self._clock())
-        if task_runtime.engine is not None:
-            return task_runtime.engine.ingest_event(self, kind, payload, ts, binding, changed)
-        fired_results: list[TriggerFireResult] = []
-        if kind == "webhook":
-            topic = str(payload.get("topic") or "").strip()
-            event_id = str(payload.get("event_id") or f"{topic}:{ts.isoformat()}")
-            for trig in self.store.list_triggers(status="active", trigger_kind="webhook"):
-                want_topic = str(trig.match_config.get("topic") or "").strip()
-                if want_topic and want_topic != topic:
-                    continue
-                fired = self.store.record_event_fire(
-                    trig.trigger_id, fingerprint=f"webhook:{event_id}", now=ts, complete=bool(trig.match_config.get("one_shot_on_fire", False))
-                )
-                if fired is not None:
-                    fired_results.append(self._execute_trigger(fired, now=ts, event_context=dict(payload)))
-            return fired_results
-
-        if kind in ("ha_state", "arrival"):
-            eid = str(payload.get("entity_id") or "")
-            old_s = str(payload.get("old_state") or "")
-            new_s = str(payload.get("new_state") or "")
-            for tk in (("ha_state", "arrival") if kind == "ha_state" else ("arrival",)):
-                for trig in self.store.list_triggers(status="active", trigger_kind=tk):
-                    matched = _ha_event_matches(trig.match_config, eid, old_s, new_s) if tk == "ha_state" else _arrival_matches(trig.match_config, payload)
-                    if trig.pending_since is not None:
-                        observation = trig.match_config.get("_condition", {})
-                        if observation.get("entity") == eid and observation.get("binding") == binding:
-                            if changed is not None and changed <= trig.pending_since:
-                                continue
-                            if matched and changed is not None:
-                                self._arm(trig, ts, eid, new_s, binding, changed)
-                                continue
-                            value = new_s.strip().lower()
-                            if value in ("", "unknown", "unavailable"):
-                                self._condition(trig, ts, "uncertain", since=trig.pending_since, entity=eid,
-                                    value=observation.get("value"), binding=observation.get("binding"))
-                            elif value != observation.get("value"):
-                                self._condition(trig, ts, "not_met")
-                        continue
-                    if not matched:
-                        continue
-                    if max(0.0, _safe_float(trig.match_config.get("for_seconds"), 0.0)) > 0.0:
-                        self._arm(trig, ts, eid, new_s, binding, changed)
-                        continue
-                    fp = f"{tk}:{eid or trig.trigger_id}:{new_s}:{ts.replace(microsecond=0).isoformat()}"
-                    one_shot = bool(trig.match_config.get("one_shot_on_fire", tk == "arrival"))
-                    fired = self.store.record_event_fire(trig.trigger_id, fingerprint=fp, now=ts, complete=one_shot)
-                    if fired is not None:
-                        fired_results.append(self._execute_trigger(fired, now=ts, event_context=dict(payload)))
-        return fired_results
+        return task_runtime.engine().ingest_event(self, kind, payload, ts, binding, changed)
 
 
 _ACTIVE_LOCK = threading.Lock()

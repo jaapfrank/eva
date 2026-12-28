@@ -615,8 +615,8 @@ class PostgresHindsightMemoryRuntime:
 
     def dashboard_stop_conversation(self) -> int:
         """Stop unfinished turns in the server-bound owner's dashboard chat."""
-        from eva.bootstrap.dialogue_runtime import channels
-        return channels.dashboard_stop_conversation(self)
+        from eva.bootstrap.dialogue_runtime import backend
+        return backend.dashboard_stop_conversation(self)
 
     def build_shared_room_turn(
         self,
@@ -626,8 +626,8 @@ class PostgresHindsightMemoryRuntime:
         member_id: str | None = None,
     ) -> ConversationTurn:
         """Build a strict non-owner room/guest turn isolated from private owner memory & tools."""
-        from eva.bootstrap.dialogue_runtime import channels
-        return channels.build_shared_room_turn(self, text, audience_mode, member_id)
+        from eva.bootstrap.dialogue_runtime import backend
+        return backend.build_shared_room_turn(self, text, audience_mode, member_id)
 
     def shared_room_turn(
         self,
@@ -636,8 +636,8 @@ class PostgresHindsightMemoryRuntime:
         audience_mode: str = "guest",
         member_id: str | None = None,
     ) -> tuple[ConversationTurn, GroundedReply]:
-        from eva.bootstrap.dialogue_runtime import channels
-        return channels.shared_room_turn(self, text, audience_mode, member_id)
+        from eva.bootstrap.dialogue_runtime import backend
+        return backend.shared_room_turn(self, text, audience_mode, member_id)
 
     def dashboard_turn(self, text: str) -> tuple[ConversationTurn, GroundedReply]:
         """Create one private owner turn without trusting browser-supplied scope.
@@ -647,14 +647,14 @@ class PostgresHindsightMemoryRuntime:
         all of those are bound here to the configured runtime owner.
         """
 
-        from eva.bootstrap.dialogue_runtime import channels
-        return channels.dashboard_turn(self, text)
+        from eva.bootstrap.dialogue_runtime import backend
+        return backend.dashboard_turn(self, text)
 
     def dashboard_erase_conversation_message(self, message_id: str) -> bool:
         """Erase one owner-dashboard exchange without accepting browser scope."""
 
-        from eva.bootstrap.dialogue_runtime import channels
-        return channels.dashboard_erase_conversation_message(self, message_id)
+        from eva.bootstrap.dialogue_runtime import backend
+        return backend.dashboard_erase_conversation_message(self, message_id)
 
     def recall(self, query: RecallCurrentFacts) -> PresenceMemory:
         return self._memory.recall_for_presence(query)
@@ -690,8 +690,8 @@ class PostgresHindsightMemoryRuntime:
         return backend.respond_admitted(self, turn, recent_messages)
 
     def request_turn_stop(self, turn: ConversationTurn, *, request_message_id: str | None = None) -> str:
-        from eva.bootstrap.dialogue_runtime import channels
-        return channels.request_turn_stop(self, turn, request_message_id)
+        from eva.bootstrap.dialogue_runtime import backend
+        return backend.request_turn_stop(self, turn, request_message_id)
 
     def respond_telegram_delegated_work(
         self,
@@ -702,14 +702,14 @@ class PostgresHindsightMemoryRuntime:
     ) -> GroundedReply | None:
         """Handle owner work commands on Eva1's existing private bridge."""
 
-        from eva.bootstrap.dialogue_runtime import channels
-        return channels.respond_telegram_delegated_work(self, turn, telegram_user_id, chat_id)
+        from eva.bootstrap.dialogue_runtime import backend
+        return backend.respond_telegram_delegated_work(self, turn, telegram_user_id, chat_id)
 
     def after_response(self, turn: ConversationTurn, reply: GroundedReply) -> None:
         """Queue semantic retention only after the reply is durably committed."""
 
-        from eva.bootstrap.dialogue_runtime import channels
-        channels.after_response(self, turn, reply)
+        from eva.bootstrap.dialogue_runtime import backend
+        backend.after_response(self, turn, reply)
 
     def latest_current_research(
         self, tenant_id: str, installation_id: str, principal_id: str
@@ -762,6 +762,8 @@ def _build_proactive_delivery(
 
 
 def create_runtime_app() -> FastAPI:
+    from eva.application.task_runtime import require_runtime
+    require_runtime()
     from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
     from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
     from eva.adapters.api.app import create_app

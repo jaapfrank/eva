@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from copy import deepcopy
 from datetime import datetime
-from typing import Any, Callable, Literal, Mapping, Protocol
+from typing import Any, Callable, Literal, Protocol
 
 from eva.application import task_runtime
 from eva.application.conversation import ConversationModelUsage, IdentityProfile
@@ -13,8 +13,8 @@ from eva.application.memory import PresenceMemory, RecallCurrentFacts
 from eva.application.memory_audience import MemoryAudience
 from eva.application.sensory import (
     SensoryEvent,
-    SensoryEventRevalidatorPort, protected_sensor, routine_motion_event,
-    SensoryObservationCurrentlyUnavailable,
+    SensoryEventRevalidatorPort, protected_sensor as protected_sensor, routine_motion_event as routine_motion_event,
+    SensoryObservationCurrentlyUnavailable as SensoryObservationCurrentlyUnavailable,
 )
 from eva.application.resident_attention import ResidentAttentionDecision, NextAttention
 
@@ -237,33 +237,7 @@ class ProactiveExpressionWorker:
         self._before_send = before_send
 
     def run_once(self, *, now: datetime) -> str:
-        if task_runtime.engine is not None:
-            return task_runtime.engine.expression_once(self, now)
-        claim = self._store.claim_next_expression(now=now)
-        if claim is None:
-            return "idle"
-        if self._before_send is not None:
-            try:
-                self._before_send(claim)
-            except Exception as error:
-                reject = getattr(self._store, "fail_before_expression_send", None)
-                if callable(reject):
-                    reject(claim, error, now=now)
-                else:
-                    self._store.fail_expression(claim, error, now=now)
-                return "failed"
-        try:
-            provider_message_id = self._delivery.deliver(claim)
-            self._store.acknowledge_expression(
-                claim,
-                channel=self._channel,
-                provider_message_id=provider_message_id,
-                now=now,
-            )
-            return "delivered"
-        except Exception as error:
-            self._store.fail_expression(claim, error, now=now)
-            return "failed"
+        return task_runtime.engine().expression_once(self, now)
 
 
 class FreeWillStorePort(Protocol):
@@ -405,24 +379,7 @@ class SensoryDecisionWorker:
             return False
 
     def run_once(self, *, now: datetime) -> str:
-        if task_runtime.engine is not None:
-            return task_runtime.engine.sensory_once(self, now)
-        now = self._current_time(now)
-        if self._context_review_authorizer is not None and not self._model_access_ready():
-            return "waiting_for_model_access"
-        blocker = None if self._admission_blocker is None else self._admission_blocker()
-        if self._prefer_revalidation and blocker is None and self._revalidator is not None:
-            self._prefer_revalidation = False
-            recovered = self._revalidate_once(now=now)
-            if recovered != "idle":
-                return recovered
-        claim = self._store.claim_next(now=now, include_waiting=blocker is None)
-        if claim is None:
-            if blocker is None and self._revalidator is not None:
-                return self._revalidate_once(now=now)
-            return "idle"
-        self._prefer_revalidation = True
-        return self._decide_claim(claim, now=now, blocker=blocker)
+        return task_runtime.engine().sensory_once(self, now)
 
     def _decide_claim(
         self, claim: SensoryDecisionClaim, *, now: datetime,
@@ -892,57 +849,7 @@ class SensoryDecisionWorker:
         return False
 
     def _revalidate_once(self, *, now: datetime) -> str:
-        if task_runtime.engine is not None:
-            return task_runtime.engine.revalidate_once(self, now)
-        claim = self._store.claim_next_revalidation(now=now)
-        if claim is None:
-            return "idle"
-        try:
-            bounded_decision = _bounded_routine_decision(claim.event)
-            if bounded_decision is not None:
-                self._store.complete(claim, bounded_decision, now=now)
-                return bounded_decision.disposition
-            stale_check = getattr(self._store, "stale_historical_observation", None)
-            if callable(stale_check) and stale_check(claim, now=now):
-                self._store.complete(
-                    claim,
-                    FreeWillDecision(
-                        "silence",
-                        "Verouderde of herhaald teruggeplaatste sensorhistorie vraagt geen nieuwe modelbeoordeling.",
-                        0,
-                        "eva:stale-sensory-history",
-                    ),
-                    now=now,
-                )
-                return "silence"
-            assert self._revalidator is not None
-            event = self._revalidator.revalidate(claim.event, now=now)
-            now = self._current_time(now)
-            self._store.complete_revalidation(claim, event, now=now)
-        except SensoryObservationCurrentlyUnavailable:
-            self._store.complete(
-                claim,
-                FreeWillDecision(
-                    "silence",
-                    "De historische waarneming is verouderd en het apparaat rapporteert nu geen actuele toestand.",
-                    0,
-                    "eva:revalidation-state-unavailable",
-                ),
-                now=self._current_time(now),
-            )
-            return "silence"
-        except Exception as error:
-            self._store.fail(claim, error, now=self._current_time(now))
-            return "failed"
-        # Continue only this exact durable read, without another idle interval
-        # or an unbounded worker loop. A competing/restarted worker must win
-        # the same revision claim before any recall/model work can happen.
-        now = self._current_time(now)
-        decision_claim = self._store.claim_revalidated(claim, now=now)
-        if decision_claim is None:
-            return "revalidated"
-        blocker = None if self._admission_blocker is None else self._admission_blocker()
-        return self._decide_claim(decision_claim, now=now, blocker=blocker)
+        return task_runtime.engine().revalidate_once(self, now)
 
 
 
@@ -1099,71 +1006,19 @@ def _private_review_recall_context(event: SensoryEvent) -> str:
 def _bounded_private_memory_search_context(memory: PresenceMemory, query_text: str) -> dict:
     """Retain exact recall provenance within the existing private context budget."""
     import hashlib
-    from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+    from eva.contracts.canonical_json import canonical_json_size, canonical_sha256
     facts = [fact.model_dump(mode="json") for fact in memory.confirmed_facts]
     recall = memory.recall.model_dump(mode="json")
     result = {"result_count": len(facts), "recalled_context": list(facts), "recall": recall,
         "recall_sha256": canonical_sha256(recall),
         "query_sha256": hashlib.sha256(query_text.encode("utf-8")).hexdigest(),
         "is_execution_permission": False, "truncated": False, "omitted_count": 0}
-    if task_runtime.engine is not None:
-        if getattr(task_runtime.engine, "RECALL_SIZE_VERSION", None) == 1:
-            from eva.contracts.canonical_json import canonical_json_size
-            return task_runtime.engine.fit_private_recall(result, facts, canonical_json_size)
-        return task_runtime.engine.fit_private_recall(result, facts, canonical_json_bytes)
-    while len(canonical_json_bytes(result)) > 8192 and result["recalled_context"]:
-        result["recalled_context"].pop()
-        result["omitted_count"] += 1
-        result["truncated"] = True
-    if len(canonical_json_bytes(result)) > 8192:
-        result["recall"] = {"sha256": result["recall_sha256"], "metadata_omitted": True}
-        result["recalled_context"] = list(facts)
-        result["omitted_count"] = 0
-        result["truncated"] = True
-        while len(canonical_json_bytes(result)) > 8192 and result["recalled_context"]:
-            result["recalled_context"].pop()
-            result["omitted_count"] += 1
-    return result
+    return task_runtime.engine().fit_private_recall(result, facts, canonical_json_size)
 
 
 def passive_sensory_state_key(event: SensoryEvent) -> tuple[str, str] | None:
     """Return deterministic `(entity_id, state_digest)` for passive Home Assistant events."""
-    if task_runtime.engine is not None and getattr(task_runtime.engine, "INITIATIVE_VERSION", None) == 1:
-        return task_runtime.engine.state_key(event)
-    import hashlib
-    import json
-
-    if event.source not in {"home-assistant", "home_assistant"}:
-        return None
-    entity_id = event.payload.get("entity_id")
-    if not isinstance(entity_id, str) or not entity_id.strip():
-        return None
-    effective_state: str | None = None
-    if event.event_type == "observation_revalidated":
-        cur = event.payload.get("current_state")
-        if isinstance(cur, str) and cur:
-            effective_state = cur
-    elif event.event_type == "state_changed":
-        new_st = event.payload.get("new_state")
-        if isinstance(new_st, str) and new_st:
-            effective_state = new_st
-    elif event.event_type == "historical_observation_batch":
-        members = event.payload.get("historical_observations")
-        if isinstance(members, list) and members:
-            last_member = members[-1]
-            member_payload = last_member.get("payload") if isinstance(last_member, dict) else None
-            if isinstance(member_payload, dict):
-                new_st = member_payload.get("new_state")
-                if isinstance(new_st, str) and new_st:
-                    effective_state = new_st
-    if effective_state is None:
-        return None
-    encoded = json.dumps(
-        {"entity_id": entity_id, "state": effective_state},
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return entity_id, hashlib.sha256(encoded).hexdigest()
+    return task_runtime.engine().state_key(event)
 
 
 _ROUTINE_BINARY_SENSOR_CLASSES = frozenset({
@@ -1174,94 +1029,9 @@ _LEGACY_NL_ROUTINE_BINARY_SENSOR_TOKENS = frozenset({
 })
 
 
-def _is_routine_binary_sensor(entity_id: str, payload: Mapping[str, Any]) -> bool:
-    if not entity_id.startswith("binary_sensor."):
-        return False
-    if payload.get("camera_observation") is not None:
-        return False
-    low = entity_id.lower()
-    if protected_sensor(low):
-        return False
-    # Prefer Home Assistant's canonical classification (independent of locale).
-    # If metadata names a different class, never silence it based on its alias.
-    device_class = payload.get("device_class")
-    if isinstance(device_class, str) and device_class.strip():
-        return device_class.strip().lower() in _ROUTINE_BINARY_SENSOR_CLASSES
-    return any(token in low for token in _ROUTINE_BINARY_SENSOR_CLASSES) or bool(
-        _LEGACY_NL_ROUTINE_BINARY_SENSOR_TOKENS.intersection(low.split(".", 1)[1].split("_"))
-    )
-
-
 def _bounded_routine_decision(event: SensoryEvent) -> FreeWillDecision | None:
     """Silence ordinary actuator & routine motion telemetry without spending recall/model budget."""
-    if task_runtime.engine is not None:
-        return task_runtime.engine.routine_decision(event)
-
-    if event.event_type == "historical_observation_batch":
-        members = event.payload.get("historical_observations")
-        if not isinstance(members, list) or not members:
-            return None
-        for member in members:
-            if (not isinstance(member, dict) or member.get("event_type") != "state_changed"
-                    or not isinstance(member.get("payload"), dict)):
-                return None
-            decision = _bounded_routine_decision(SensoryEvent(
-                event.source, event.source_event_id, "state_changed", event.occurred_at,
-                member["payload"],
-            ))
-            if decision is None:
-                return None
-        return decision  # Every original already qualified for the same no-model silence.
-
-    entity_id = event.payload.get("entity_id")
-    if event.event_type == "observation_revalidated":
-        current_state = event.payload.get("current_state")
-        if (
-            isinstance(entity_id, str)
-            and (
-                entity_id.split(".", 1)[0] in {"light", "switch"}
-                or _is_routine_binary_sensor(entity_id, event.payload)
-            )
-            and current_state in {"on", "off"}
-        ):
-            return FreeWillDecision(
-                "silence",
-                "Gewone lamp-, schakelaar- of routinematige bewegingssensor vraagt niet om aandacht.",
-                0,
-                "eva:bounded-prefilter",
-            )
-        return None
-
-    old_state = event.payload.get("old_state")
-    new_state = event.payload.get("new_state")
-    if (
-        event.event_type == "state_changed"
-        and isinstance(old_state, str)
-        and old_state
-        and old_state == new_state
-    ):
-        return FreeWillDecision(
-            "silence",
-            "Ongewijzigde sensortoestand vraagt niet om aandacht.",
-            0,
-            "eva:bounded-prefilter",
-        )
-    if routine_motion_event(event) or (
-        isinstance(entity_id, str)
-        and (
-            entity_id.split(".", 1)[0] in {"light", "switch"}
-            or _is_routine_binary_sensor(entity_id, event.payload)
-        )
-        and old_state in {"on", "off", None}
-        and new_state in {"on", "off"}
-    ):
-        return FreeWillDecision(
-            "silence",
-            "Gewone lamp-, schakelaar- of routinematige bewegingssensor vraagt niet om aandacht.",
-            0,
-            "eva:bounded-prefilter",
-        )
-    return None
+    return task_runtime.engine().routine_decision(event)
 
 
 __all__ = [

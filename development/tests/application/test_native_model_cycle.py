@@ -1,11 +1,11 @@
-"""Cross-engine tests through LivingConversation, using local synthetic ports."""
+"""Native model cycle tests through LivingConversation, using local synthetic ports."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from eva.application import conversation_cycle as cycle
+from eva.application import conversation_preparation as cycle
 from eva.application.cancellation import (
     CancellationSignal,
     WorkInterrupted,
@@ -29,14 +29,9 @@ class Actions(BaseActions):
         return ()
 
 
-@pytest.fixture(params=["python", "rust"])
-def engine(request, monkeypatch):
-    if request.param == "python":
-        from eva.application.conversation_cycle_compat import run_model_cycle
-
-        monkeypatch.setattr(cycle, "run_model_cycle", run_model_cycle)
-    elif cycle.run_model_cycle.__module__ != "eva_dialogue_rs":
-        pytest.skip("Build eva-dialogue-rs with MODEL_CYCLE_VERSION=1")
+@pytest.fixture
+def engine():
+    assert cycle.engine.MODEL_CYCLE_VERSION == 1
 
 
 @pytest.mark.parametrize("failure", ["stop", "journal", "tool", "guard"])
@@ -175,15 +170,17 @@ def test_wrong_continuation_receipt_stops_before_another_model_call(engine):
     assert len(model.calls) == 2
 
 
-def test_loader_only_accepts_missing_or_known_versions(monkeypatch):
+def test_loader_rejects_missing_or_unknown_versions(monkeypatch):
     library = SimpleNamespace(INTERFACE_VERSION=2)
     monkeypatch.setattr(cycle, "import_module", lambda _: library)
-    assert cycle._native_cycle() is None
+    with pytest.raises(ImportError):
+        cycle._load()
+    library.PREPARATION_VERSION = 1
     library.MODEL_CYCLE_VERSION = 3
     with pytest.raises(ImportError):
-        cycle._native_cycle()
+        cycle._load()
     monkeypatch.setattr(
         cycle, "import_module", Mock(side_effect=ModuleNotFoundError(name="dependency"))
     )
     with pytest.raises(ModuleNotFoundError):
-        cycle._native_cycle()
+        cycle._load()
