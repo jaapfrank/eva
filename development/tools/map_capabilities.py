@@ -172,7 +172,8 @@ def collect(root: Path, paths: set[str]) -> list[list[str]]:
                 if key in _DESCRIPTOR:
                     kind, param = _DESCRIPTOR[key]
                     add(kind, _values(_arg(node, param), env))
-                if key in wrappers:
+                if key in wrappers or (key == "with_required_fields" and isinstance(node.func, ast.Attribute)
+                                       and _name(node.func.value) == "ConversationToolDescriptor"):
                     add("Gesprekstool", _values(_arg(node, "name"), env))
                 if key in {"_tool", "tool"} and "/adapters/model/" in path:
                     add("Modeltool", _values(_arg(node, "name"), env))

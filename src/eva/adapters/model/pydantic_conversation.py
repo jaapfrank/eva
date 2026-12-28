@@ -5,7 +5,7 @@ from __future__ import annotations
 from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, ordinary_length, native_text
 from eva.adapters.model.tool_namespaces import direct_tool_hints, preference_for_turn, presentation_rules
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
-from eva.application.character_style import PRIVATE_FILE, dialogue_direction, has_selected_style, personal_style, resolve_character
+from eva.application.character_style import PRIVATE_FILE, profile_reader, dialogue_direction, has_selected_style, personal_style, resolve_character
 from eva.adapters.model.private_contact import conversation_prompt, spoken_message, DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
 from eva.adapters.model.private_conversation_followup import (
     ORIENTATION_GUIDANCE, allowed_followup, prepare_followup, prepare_family_contact,
@@ -3760,8 +3760,7 @@ class PydanticConversationModel:
         )
 
 
-_LIVE_CHARACTER_CACHE_LOCK = threading.Lock()
-_LIVE_CHARACTER_CACHE: dict[str, tuple[float, int, dict[str, Any]]] = {}
+_read_live_json_cached = profile_reader(16, objects_only=True)
 _TECH_HOUSEHOLD_RULE_PREFIXES = (
     "het kerngezin bestaat uitsluitend uit",
     "andere personen (buren, familie, bezoekers",
@@ -3776,29 +3775,6 @@ _TECH_HOUSEHOLD_RULE_PREFIXES = (
     "eigen eva-modules",
     "volledige omgevingscontrole",
 )
-
-
-def _read_live_json_cached(path: Path) -> dict[str, Any] | None:
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    key = str(path)
-    with _LIVE_CHARACTER_CACHE_LOCK:
-        hit = _LIVE_CHARACTER_CACHE.get(key)
-        if hit is not None and hit[0] == st.st_mtime and hit[1] == st.st_size:
-            return hit[2]
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    with _LIVE_CHARACTER_CACHE_LOCK:
-        if len(_LIVE_CHARACTER_CACHE) > 16:
-            _LIVE_CHARACTER_CACHE.clear()
-        _LIVE_CHARACTER_CACHE[key] = (st.st_mtime, st.st_size, parsed)
-    return parsed
 
 
 def _live_eva_profile_instructions(memory: PresenceMemory | None = None, scene: str = "") -> str:

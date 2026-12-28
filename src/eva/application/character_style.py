@@ -1,7 +1,9 @@
 """One set of style choices for speech and written replies, without identity or permissions."""
 
 from collections.abc import Callable, Mapping
+import json
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -218,3 +220,30 @@ def opening_style(axes: object) -> str:
         "Houd feiten en getallen exact. Herhaal je vorige grap niet. Laat een rake zin staan, zonder uitleg, emoji of coachvraag. "
         "Vier goed nieuws oprecht. Bij echte zorgen, gevaar of een fout die nog pijn doet, laat je de grap weg."
     )
+
+
+def profile_reader(limit: int, *, objects_only: bool = False) -> Callable[[Path], Any]:
+    """Keep independent per-channel caches. An atomic replacement invalidates the old value."""
+    lock = threading.Lock()
+    cache: dict[Path, tuple[tuple[int, ...], Any]] = {}
+
+    def read(path: Path):
+        try:
+            st = path.stat()
+            version = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
+            with lock:
+                hit = cache.get(path)
+                if hit is not None and hit[0] == version:
+                    return hit[1]
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return None
+        if objects_only and not isinstance(value, dict):
+            return None
+        with lock:
+            if len(cache) >= limit and path not in cache:
+                del cache[next(iter(cache))]
+            cache[path] = version, value
+        return value
+
+    return read

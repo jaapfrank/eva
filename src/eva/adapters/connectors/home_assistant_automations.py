@@ -106,25 +106,6 @@ def _schema(
     return value
 
 
-def _descriptor(
-    name: str,
-    description: str,
-    properties: dict[str, dict[str, JsonValue]],
-    completion_guidance: str,
-) -> ConversationToolDescriptor:
-    return ConversationToolDescriptor(
-        name=name,
-        description=description,
-        input_schema={
-            "additionalProperties": False,
-            "properties": properties,
-            "required": list(properties),
-            "type": "object",
-        },
-        completion_guidance=completion_guidance,
-    )
-
-
 _COMPLETION_GUIDANCE = (
     "De action receipt bevat het werkelijke resultaat van Home Assistant. Meld "
     "succes alleen bij status verified en formuleer anders kort en eerlijk wat er "
@@ -142,7 +123,7 @@ _COMPLETION_GUIDANCE = (
 
 
 _CONVERSATION_TOOLS = (
-    _descriptor(
+    ConversationToolDescriptor.with_required_fields(
         _STATE_ACTION,
         (
             "Maak één concrete Home Assistant-automatisering op een expliciet "
@@ -162,7 +143,7 @@ _CONVERSATION_TOOLS = (
         },
         _COMPLETION_GUIDANCE,
     ),
-    _descriptor(
+    ConversationToolDescriptor.with_required_fields(
         _ADVANCED_ACTION,
         (
             "Maak één geavanceerde maar begrensde Home Assistant-automatisering "

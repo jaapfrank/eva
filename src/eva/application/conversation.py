@@ -653,6 +653,15 @@ class ConversationToolDescriptor:
     input_schema: dict[str, JsonValue]
     completion_guidance: str = ""
 
+    @classmethod
+    def with_required_fields(cls, name: str, description: str,
+                             properties: dict[str, dict[str, JsonValue]],
+                             completion_guidance: str) -> ConversationToolDescriptor:
+        return cls(name, description, {
+            "additionalProperties": False, "properties": dict(properties),
+            "required": list(properties), "type": "object",
+        }, completion_guidance)
+
     def __post_init__(self) -> None:
         if _TOOL_NAME.fullmatch(self.name) is None:
             raise ValueError("conversation tool name is invalid")
