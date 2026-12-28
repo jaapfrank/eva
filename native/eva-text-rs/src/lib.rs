@@ -2,6 +2,9 @@
 //! Token ID equals line number. One byte pool, offsets and a probing index avoid
 //! multiple owned copies of every token in the model and memory adapters.
 mod canonical;
+mod catalog;
+mod plain;
+mod projection;
 mod events;
 mod reader;
 mod relevance;
@@ -274,6 +277,7 @@ impl Vocabulary {
 #[pymodule]
 fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INTERFACE_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(projection::project_request, m)?)?;
     m.add_function(wrap_pyfunction!(relevance::rank_tools, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::encode_validated, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::model_fits, m)?)?;

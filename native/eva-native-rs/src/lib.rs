@@ -29,17 +29,18 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 
 // The existing appliance and CI source stamp both include lib.rs. Bind the
 // split modules to it so the release check rejects stale prebuilt binaries.
-// Refresh with: cat src/{inventory,schedule,voiceprint,speaker,speech_pcm,neural,silero,enroll,gate}.rs | tr -d '\r' | sha256sum
+// Refresh with: cat src/{inventory,schedule,voiceprint,speaker,speech_pcm,neural,silero,enroll,gate,wyoming}.rs | tr -d '\r' | sha256sum
 #[test]
 fn native_release_includes_split_sources() {
     use sha2::{Digest, Sha256};
     let mut sha = Sha256::new();
-    for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs"), include_str!("neural.rs"), include_str!("silero.rs"), include_str!("enroll.rs"), include_str!("gate.rs")] {
+    for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs"), include_str!("neural.rs"), include_str!("silero.rs"), include_str!("enroll.rs"), include_str!("gate.rs"), include_str!("wyoming.rs")] {
         sha.update(source.replace('\r', "").as_bytes());
     }
-    assert_eq!(format!("{:x}", sha.finalize()), "659d9fb9174b846ebc5cea1430d212b5d218ecfa5d073d0567fcf6f8ffd06061");
+    assert_eq!(format!("{:x}", sha.finalize()), "0265e7f6c4df22e045d578d695e1b99b49eeffa945d3611e6cef56c505c51717");
 }
 
+mod wyoming;
 mod enroll;
 mod gate;
 mod silero;
@@ -418,86 +419,7 @@ pub fn normalize_pcm_to_16k_mono_s16le(
     width: u32,
     channels: u32,
 ) -> Vec<u8> {
-    if raw_pcm.is_empty() {
-        return Vec::new();
-    }
-    if sample_rate == 16000 && width == 2 && channels == 1 {
-        let usable = raw_pcm.len() - (raw_pcm.len() % 2);
-        return raw_pcm[..usable].to_vec();
-    }
-    let ch = channels.max(1) as usize;
-    let frame_bytes = ((width as usize) * ch).max(1);
-    let usable = raw_pcm.len() - (raw_pcm.len() % frame_bytes);
-    if usable == 0 {
-        return Vec::new();
-    }
-
-    let mut mono_samples: Vec<i16> = Vec::with_capacity(usable / frame_bytes);
-    match width {
-        2 => {
-            let total_shorts = usable / 2;
-            let mut idx = 0usize;
-            while idx + ch <= total_shorts {
-                let mut sum: i64 = 0;
-                for c in 0..ch {
-                    let off = (idx + c) * 2;
-                    let s = i16::from_le_bytes([raw_pcm[off], raw_pcm[off + 1]]) as i64;
-                    sum += s;
-                }
-                let avg = sum.div_euclid(ch as i64).clamp(-32768, 32767) as i16;
-                mono_samples.push(avg);
-                idx += ch;
-            }
-        }
-        1 => {
-            let mut idx = 0usize;
-            while idx < usable {
-                let val = ((raw_pcm[idx] as i32) - 128) * 256;
-                mono_samples.push(val.clamp(-32768, 32767) as i16);
-                idx += ch;
-            }
-        }
-        4 => {
-            let total_i32 = usable / 4;
-            let mut idx = 0usize;
-            while idx < total_i32 {
-                let off = idx * 4;
-                let v = i32::from_le_bytes([
-                    raw_pcm[off],
-                    raw_pcm[off + 1],
-                    raw_pcm[off + 2],
-                    raw_pcm[off + 3],
-                ]);
-                mono_samples.push((v >> 16).clamp(-32768, 32767) as i16);
-                idx += ch;
-            }
-        }
-        _ => return Vec::new(),
-    }
-
-    if mono_samples.is_empty() {
-        return Vec::new();
-    }
-
-    let resampled: Vec<i16> = if sample_rate != 16000 && sample_rate > 0 {
-        let ratio = (sample_rate as f64) / 16000.0;
-        let out_len = (((mono_samples.len() as f64) / ratio) as usize).max(1);
-        let max_idx = mono_samples.len() - 1;
-        (0..out_len)
-            .map(|i| {
-                let src_idx = (((i as f64) * ratio) as usize).min(max_idx);
-                mono_samples[src_idx]
-            })
-            .collect()
-    } else {
-        mono_samples
-    };
-
-    let mut out = Vec::with_capacity(resampled.len() * 2);
-    for s in resampled {
-        out.extend_from_slice(&s.to_le_bytes());
-    }
-    out
+    wyoming::normalize(raw_pcm, sample_rate, width, channels).unwrap_or_default()
 }
 
 pub fn cosine_similarity_f64(a: &[f64], b: &[f64]) -> f64 {

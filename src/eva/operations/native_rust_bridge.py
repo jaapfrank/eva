@@ -21,6 +21,77 @@ _NATIVE_LIB: ctypes.CDLL | None = None
 _POLICY_ABI_READY = False
 
 
+class _WyomingReply(ctypes.Structure):
+    _fields_ = [
+        ("used", ctypes.c_size_t),
+        ("pcm", ctypes.c_void_p),
+        ("size", ctypes.c_size_t),
+        ("language", ctypes.c_void_p),
+        ("language_len", ctypes.c_size_t),
+    ]
+
+
+_WYOMING_ABI = ("eva_wyoming_open_v1", "eva_wyoming_feed_v1", "eva_wyoming_clear_v1", "eva_wyoming_close_v1")
+
+
+def _bind_wyoming(lib: ctypes.CDLL) -> None:
+    if not all(hasattr(lib, name) for name in _WYOMING_ABI):
+        return
+    lib.eva_wyoming_open_v1.argtypes = []
+    lib.eva_wyoming_open_v1.restype = ctypes.c_void_p
+    lib.eva_wyoming_feed_v1.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
+                                      ctypes.POINTER(_WyomingReply)]
+    lib.eva_wyoming_feed_v1.restype = ctypes.c_int32
+    for func in (lib.eva_wyoming_clear_v1, lib.eva_wyoming_close_v1):
+        func.argtypes = [ctypes.c_void_p]
+        func.restype = None
+
+
+class NativeWyoming:
+    """One bounded decoder per connection. Never hold a borrowed pointer across an await."""
+
+    def __init__(self, lib: ctypes.CDLL) -> None:
+        self._lib = lib
+        self._lock = threading.Lock()
+        self._handle = lib.eva_wyoming_open_v1()
+        if not self._handle:
+            raise MemoryError("Cannot create Wyoming decoder")
+
+    def close(self) -> None:
+        with self._lock:
+            if self._handle:
+                self._lib.eva_wyoming_close_v1(self._handle)
+                self._handle = None
+
+    def feed(self, packet: bytes) -> tuple[int, int, bytes, str]:
+        """Return consumed bytes, action, 16 kHz mono PCM and language."""
+        with self._lock:
+            if not self._handle or not isinstance(packet, bytes) or not 1 <= len(packet) <= 65536:
+                raise ValueError("invalid Wyoming input")
+            result = _WyomingReply()
+            action = self._lib.eva_wyoming_feed_v1(self._handle, packet, len(packet), ctypes.byref(result))
+            if action not in (0, 1, 2, 3) or not 1 <= result.used <= len(packet):
+                raise ValueError("invalid Wyoming stream")
+            if action != 2:
+                return result.used, action, b"", ""
+            try:
+                if (result.size > 1_440_000 or result.size % 2 or result.language_len > 64
+                        or (result.size and not result.pcm) or (result.language_len and not result.language)):
+                    raise ValueError("invalid Wyoming response")
+                pcm = ctypes.string_at(result.pcm, result.size) if result.size else b""
+                language = ctypes.string_at(result.language, result.language_len).decode() if result.language_len else "nl"
+                return result.used, action, pcm, language
+            finally:
+                self._lib.eva_wyoming_clear_v1(self._handle)
+
+
+def open_native_wyoming() -> NativeWyoming | None:
+    lib = get_native_rust_lib()
+    if lib is None or not all(hasattr(lib, name) for name in _WYOMING_ABI):
+        return None
+    return NativeWyoming(lib)
+
+
 class SileroFunctions(ctypes.Structure):
     """Borrowed C entry points in eva_silero_vad_v1 ABI order."""
 
@@ -247,6 +318,7 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                         voiceprint.restype = ctypes.c_int32
 
                     _POLICY_ABI_READY = _bind_policy_symbols(lib)
+                    _bind_wyoming(lib)
                     _NATIVE_LIB = lib
                     return _NATIVE_LIB
                 except OSError:
@@ -404,39 +476,17 @@ def native_pcm_normalize_16k_mono(
         return None
     if not raw_pcm:
         return b""
-    ratio = max(1.0, 16000.0 / float(max(1, sample_rate)))
-    est_cap = int(len(raw_pcm) * ratio * 2.0) + 64
-    out_buf = ctypes.create_string_buffer(est_cap)
-    n = int(
-        lib.eva_pcm_normalize_16k_mono(
-            raw_pcm,
-            len(raw_pcm),
-            int(max(1, sample_rate)),
-            int(max(1, width)),
-            int(max(1, channels)),
-            out_buf,
-            est_cap,
-        )
-    )
-    if n < 0:
-        needed = -n
-        if needed <= 16 or needed > 32_000_000:
-            return None
-        out_buf = ctypes.create_string_buffer(needed)
-        n = int(
-            lib.eva_pcm_normalize_16k_mono(
-                raw_pcm,
-                len(raw_pcm),
-                int(max(1, sample_rate)),
-                int(max(1, width)),
-                int(max(1, channels)),
-                out_buf,
-                needed,
-            )
-        )
-    if n < 0:
+    if not 8000 <= sample_rate <= 192000 or width not in (1, 2, 4) or not 1 <= channels <= 8:
         return None
-    return out_buf.raw[:n]
+    frames = len(raw_pcm) // (width * channels)
+    if not frames:
+        return b""
+    size = 2 * max(1, int(frames / (sample_rate / 16000.0)))
+    if size > 32_000_000:
+        return None
+    out_buf = ctypes.create_string_buffer(size)
+    n = lib.eva_pcm_normalize_16k_mono(raw_pcm, len(raw_pcm), sample_rate, width, channels, out_buf, size)
+    return out_buf.raw if n == size else None
 
 
 def native_fft_power_512(windowed: Sequence[float]) -> list[float] | None:

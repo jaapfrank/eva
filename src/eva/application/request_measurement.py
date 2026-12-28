@@ -87,31 +87,52 @@ def _tools(tools: list[Any]) -> Iterator[dict[str, Any]]:
                 yield tool
 
 
+@dataclass(frozen=True, slots=True)
+class RequestShape:
+    model: str | None
+    instruction_characters: int | None
+    tool_count: int
+    digests: tuple[bytes, ...]
+
+    @staticmethod
+    def allowed_model(value: object) -> str | None:
+        if isinstance(value, str) and value in (
+            "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "gpt-6-sol",
+            "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-luna", "gpt-5.4-mini",
+        ):
+            return value
+        return None
+
+    @classmethod
+    def from_body(cls, body: dict[str, Any]) -> RequestShape:
+        instructions = body.get("instructions")
+        tools = body.get("tools") or []
+        catalog = list(_tools(tools))
+        names = [_digest((t.get("type"), t.get("name"))).hex() for t in catalog]
+        return cls(cls.allowed_model(body.get("model")), len(instructions) if type(instructions) is str else None,
+                   len(catalog), (_digest(tools), _digest(sorted(names)), _digest(names)))
+
+
 class RequestMeasurement:
     """Snapshot just the counters at dispatch. Never keep the body or publish its digests."""
 
-    def __init__(self, body: dict[str, Any], *, route: str) -> None:
+    def __init__(self, body: dict[str, Any] | RequestShape, *, route: str) -> None:
         series = _current.get() or _Series()
         series.request += 1
         phase = _phase.get()
         if phase is not None:
             phase.requests += 1
-        instructions = body.get("instructions")
-        tools = body.get("tools") or []
-        catalog = list(_tools(tools))
-        names = [_digest((t.get("type"), t.get("name"))) for t in catalog]
-        current = (_digest(tools), _digest(sorted(n.hex() for n in names)), _digest([n.hex() for n in names]))
+        shape = body if isinstance(body, RequestShape) else RequestShape.from_body(body)
+        current = shape.digests
         previous, series.previous = series.previous, current
-        model = body.get("model")
         self.fields: dict[str, Any] = {
             "request_group": series.group,
             "request_index": series.request,
             "phase_index": phase.index if phase is not None else max(0, series.phase - 1),
             "route": route if route in ("sdk", "direct", "research") else None,
-            "model": model if model in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "gpt-6-sol",
-                                       "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-luna", "gpt-5.4-mini") else None,
-            "instruction_characters": len(instructions) if type(instructions) is str else None,
-            "tool_count": len(catalog),
+            "model": shape.model,
+            "instruction_characters": shape.instruction_characters,
+            "tool_count": shape.tool_count,
             "tools_changed": None if previous is None else int(current[0] != previous[0]),
             "tool_set_changed": None if previous is None else int(current[1] != previous[1]),
             "tool_order_changed": (None if previous is None or current[1] != previous[1]

@@ -6275,52 +6275,40 @@ class ApplianceSetupService:
     def record_wyoming_speaker_binding(
         self, transcript: str, speaker_match: Mapping[str, Any] | None
     ) -> None:
-        """Bind a freshly recognized Voice PE speaker to the utterance transcript for the immediate `eva2_voice` turn."""
-        if not isinstance(speaker_match, Mapping):
+        """Publish a single-use result, including a failed biometric check."""
+        normalized = self._normalize_utterance_for_dedup(transcript)
+        if not normalized:
             return
-        status = str(speaker_match.get("status") or "")
-        if status not in {"household_voice_candidate", "unknown_voice"}:
-            return
-        norm_t = self._normalize_utterance_for_dedup(transcript)
-        now_m = time.monotonic()
-        bindings: list[dict[str, Any]] = getattr(self, "_wyoming_speaker_bindings", None)
-        if bindings is None:
-            bindings = []
-            self._wyoming_speaker_bindings = bindings
+        key = hashlib.sha256(normalized.encode("utf-8")).digest()
+        match = {"status": "unknown_voice"}
+        if (isinstance(speaker_match, Mapping) and speaker_match.get("status") == "household_voice_candidate"
+                and speaker_match.get("matched") is not False):
+            match = dict(speaker_match)
         with self._lock:
-            bindings[:] = [b for b in bindings if (now_m - float(b.get("at_m", 0.0))) < 12.0]
-            bindings.append(
-                {
-                    "norm_text": norm_t,
-                    "at_m": now_m,
-                    "speaker_match": dict(speaker_match),
-                }
-            )
-            if len(bindings) > 12:
-                del bindings[:-12]
+            now = time.monotonic()
+            pending = []
+            for old_key, stamp, old_match in getattr(self, "_wyoming_speaker_bindings", ()):
+                if not 0 <= now - stamp < 10:
+                    continue
+                # HA returns only text. Two identical outstanding transcripts
+                # cannot be correlated reliably, even if they arrive in order.
+                if old_key == key:
+                    old_match = match = {"status": "unknown_voice"}
+                pending.append((old_key, stamp, old_match))
+            pending.append((key, now, match))
+            self._wyoming_speaker_bindings = pending[-12:]
 
     def _consume_wyoming_speaker_binding(self, text: str) -> dict[str, Any] | None:
         """Consume a fresh (<10s) Voice PE speaker binding matching the full transcript."""
-        norm_q = self._normalize_utterance_for_dedup(text)
-        now_m = time.monotonic()
-        bindings: list[dict[str, Any]] = getattr(self, "_wyoming_speaker_bindings", None)
-        if not bindings:
-            return None
+        key = hashlib.sha256(self._normalize_utterance_for_dedup(text).encode("utf-8")).digest()
         with self._lock:
-            bindings[:] = [b for b in bindings if (now_m - float(b.get("at_m", 0.0))) < 10.0]
-            if not bindings:
-                return None
-            matched_idx: int | None = None
-            for idx in range(len(bindings) - 1, -1, -1):
-                b_norm = str(bindings[idx].get("norm_text") or "")
-                if norm_q and b_norm == norm_q:
-                    matched_idx = idx
-                    break
-            if matched_idx is None:
-                return None
-            chosen = bindings.pop(matched_idx)
-            sp = chosen.get("speaker_match")
-            return dict(sp) if isinstance(sp, dict) else None
+            now = time.monotonic()
+            pending = getattr(self, "_wyoming_speaker_bindings", [])
+            pending[:] = [row for row in pending if 0 <= now - row[1] < 10]
+            for i, row in enumerate(pending):
+                if row[0] == key:
+                    return dict(pending.pop(i)[2])
+            return None
 
     def _transcribe_openai_wav(self, pcm16_16k_mono: bytes, *, language: str = "nl") -> str | None:
         """Fast cloud transcription via OpenAI `gpt-4o-mini-transcribe` when an OpenAI API key is present."""
@@ -6442,8 +6430,7 @@ class ApplianceSetupService:
             except Exception:
                 transcript = ""
 
-        if speaker_match is not None:
-            self.record_wyoming_speaker_binding(transcript, speaker_match)
+        self.record_wyoming_speaker_binding(transcript, speaker_match)
         return {
             "ok": True,
             "text": transcript,
