@@ -87,14 +87,27 @@ class ScheduledOwnerWork:
             c.tenant_id == self.scope.tenant_id, c.installation_id == self.scope.installation_id,
             c.thread_id.startswith(self.prefix))
 
+    def _with_requests(self):
+        # A missing admission must fail verification, never silently hide the schedule.
+        c, e = operational_checkpoints.c, operational_events.c
+        return self._rows().add_columns(
+            e.payload.label("request_payload"), e.payload_sha256.label("request_digest")
+        ).outerjoin(operational_events, sa.and_(
+            e.tenant_id == c.tenant_id, e.installation_id == c.installation_id,
+            e.thread_id == c.thread_id, e.sequence == 1))
+
     def _request(self, conn, thread_id):
         e = operational_events.c
         payload = conn.execute(sa.select(e.payload, e.payload_sha256).where(
             e.tenant_id == self.scope.tenant_id, e.installation_id == self.scope.installation_id,
             e.thread_id == thread_id, e.sequence == 1)).one()
-        if canonical_sha256(payload.payload) != bytes(payload.payload_sha256).hex():
+        return self._verified_request(payload.payload, payload.payload_sha256)
+
+    @staticmethod
+    def _verified_request(payload, digest):
+        if digest is None or canonical_sha256(payload) != bytes(digest).hex():
             raise ValueError("scheduled work request hash differs")
-        return payload.payload["data"]
+        return payload["data"]
 
     @staticmethod
     def _turn(data):
@@ -214,7 +227,7 @@ class ScheduledOwnerWork:
                     if "after_login" in data or "website_url" in data:
                         raise login.UnverifiedLogin("This login already has a continuation")
                     raise ValueError("scheduled work changed during replay")
-                return self._view(conn, existing)
+                return self._view(conn, existing, retained)
             now = self.service.now()
             if due > now + timedelta(days=30) or (explicit and due <= now and not data.get("wait_for_stop")):
                 raise ValueError("schedule time must be in the next 30 days")
@@ -351,8 +364,9 @@ class ScheduledOwnerWork:
             return {"state": "none"}
         return prior
 
-    def _view(self, conn, row):
-        request = self._request(conn, row.thread_id)
+    def _view(self, conn, row, request=None):
+        if request is None:
+            request = self._request(conn, row.thread_id)
         dependency = self._dependency(conn, request) if row.phase == "scheduled" else {"state": "none"}
         if row.phase == "scheduled" and "login" in request:
             dependency = login.dependency(self, request)
@@ -389,10 +403,11 @@ class ScheduledOwnerWork:
     def list(self):
         with self.engine.begin() as conn:
             self._authorize(conn)
-            rows = conn.execute(self._rows().order_by(
+            rows = conn.execute(self._with_requests().order_by(
                 operational_checkpoints.c.status == "completed",
                 operational_checkpoints.c.updated_at.desc()).limit(21)).all()
-            return {"schedules": [self._view(conn, row) for row in rows[:20]],
+            return {"schedules": [self._view(conn, row, self._verified_request(row.request_payload, row.request_digest))
+                                  for row in rows[:20]],
                     "truncated": len(rows) > 20}
 
     def related(self, work_ids):
@@ -408,9 +423,7 @@ class ScheduledOwnerWork:
         with self.engine.begin() as conn:
             self._authorize(conn)
             for _ in range(16):
-                rows = conn.execute(self._rows().join(operational_events, sa.and_(
-                    e.tenant_id == c.tenant_id, e.installation_id == c.installation_id,
-                    e.thread_id == c.thread_id, e.sequence == 1)).where(
+                rows = conn.execute(self._with_requests().where(
                     c.thread_id.not_in(tuple(selected)),
                     sa.or_(c.operation_id.in_(tuple(works)),
                            joins.overlap(data["after_work_id"], works),
@@ -424,8 +437,8 @@ class ScheduledOwnerWork:
                     if len(selected) >= 64:
                         limited = True
                         break
-                    request = self._request(conn, row.thread_id)
-                    selected[row.thread_id] = row
+                    request = self._verified_request(row.request_payload, row.request_digest)
+                    selected[row.thread_id] = self._view(conn, row, request)
                     for identifier in (row.operation_id, *joins.ids(request, "after_work_id"), request.get("work_id")):
                         if identifier is not None:
                             if len(works) < 128 or identifier in works:
@@ -439,7 +452,7 @@ class ScheduledOwnerWork:
             else:
                 limited = True
             missing = predecessors - set(selected)
-            return {"schedules": [self._view(conn, row) for row in selected.values()],
+            return {"schedules": list(selected.values()),
                     "linked_work_ids": sorted(works), "truncated": limited or bool(missing),
                     "missing_predecessors": bool(missing)}
 
@@ -459,7 +472,7 @@ class ScheduledOwnerWork:
                     # Stop a pending iteration or join under the same scheduler lock.
                     # If interrupted here its stopped state blocks any successor.
                     try:
-                        self._stop_work(row.operation_id, self._request(conn, row.thread_id))
+                        self._stop_work(row.operation_id, request)
                     except DelegatedWorkNotFound:
                         pass
                 transition_timeline_thread(conn, self.scope, thread_id=row.thread_id,

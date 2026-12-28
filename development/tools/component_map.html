@@ -15,36 +15,56 @@ summary{cursor:pointer}code{color:#155a53}.rust{color:#99470d}#totals{margin:8px
 @media(max-width:900px){main,.links{grid-template-columns:1fr}body{padding:12px}#list{height:270px}.card{padding:12px}}
 </style>
 <header><h1>Eva · Afhankelijkheden</h1><code id="version"></code></header>
-<p>Volg de verbindingen tussen onderdelen. Kies een bestand voor de broncode, inkomende verwijzingen en afhankelijkheden.</p>
+<p>De inventaris omvat alle Git-bestanden. De kaart koppelt broncode, opstartpaden, interfaces, tests en gegevensopslag. Selecteer een bestand voor de herkomst van iedere verbinding.</p>
 <div id="totals" class="row"></div>
-<main><article class="card"><h2 id="heading"></h2><p id="subtitle" class="muted"></p><svg viewBox="0 0 640 540" id="web" aria-label="Verbindingen per onderdeel"></svg>
+<details class="card" style="margin-bottom:12px;overflow-wrap:anywhere" id="gaps"><summary id="gapcount"></summary>
+<p>Deze startopdrachten noemen een module zonder bijbehorend bestand in Git. Controleer de installatievariant en eventuele externe images. Klik voor de aanroepende code.</p></details>
+<article class="card"><div class="row"><label for="scope">Bereik</label><select id="scope"><option value="">Hele repository</option></select>
+<label for="kind">Registraties</label><select id="kind"><option value="">Alle soorten</option></select>
+<label><input id="packages" style="min-width:auto" type="checkbox"> Ook pakketkopieën</label></div>
+<p id="scopeinfo" style="margin:10px 0 0"></p></article><main><article class="card"><h2 id="heading"></h2><p id="subtitle" class="muted"></p><svg viewBox="0 0 640 540" id="web" aria-label="Verbindingen per onderdeel"></svg>
 <small>De lijndikte geeft het aantal verbonden bestandsparen aan. De groep in het midden telt ook interne verbindingen mee in de bestandsdetails.</small></article>
 <article class="card"><div class="row"><input type="search" id="query" placeholder="Bestand, functie of klasse" aria-label="Zoeken">
 <button id="reset">Alles tonen</button></div><div class="row" style="margin:10px 0">
 <select id="group" aria-label="Onderdeel"><option value="">Alle onderdelen</option></select>
-<select id="lang" aria-label="Taal"><option value="">Beide talen</option><option>Rust</option><option>Python</option></select>
-<select id="order" aria-label="Sortering"><option>Meeste verbindingen</option><option>Meeste regels</option><option>Zonder inkomende link</option><option>Taalovergang</option><option>Wederzijdse verwijzing</option></select></div>
+<select id="lang" aria-label="Taal"><option value="">Alle talen</option><option>Rust</option><option>Python</option><option>Overig</option></select>
+<select id="order" aria-label="Sortering"><option>Meeste verbindingen</option><option>Meeste regels</option><option>Zonder inkomende link</option><option>Taalovergang</option><option>Wederzijdse verwijzing</option><option>Nagekeken koppelingen</option><option>Handmatig onderzochte bestanden</option><option>Identieke bestanden</option><option>Gelijke Python-functies</option><option>Ingang of dienst</option></select></div>
 <b id="count"></b><div id="list"></div></article></main>
 <article class="card" id="info"></article>
-<p style="margin-top:16px"><b>Leeswijzer</b> · De indeling volgt bestandsnamen. Eén bestand kan meerdere taken hebben. Python-imports, Rust-modules en verwijzingen naar Python zijn statisch gelezen. Een unieke PyO3-functienaam geeft een mogelijke koppeling. Dynamische aanroepen, registratie, configuratie, ingebedde webcode en externe diensten zijn niet volledig zichtbaar. Een bestand zonder inkomende verbinding kan dus wel degelijk gebruikt worden. De aantallen omvatten fysieke regels in src/eva en native/*/src.</p>
+<p style="margin-top:16px"><b>Leeswijzer</b> · De indeling volgt bestandsnamen. Eén bestand kan meerdere taken hebben. Python-imports, Rust-modules en verwijzingen naar Python zijn statisch gelezen. Nagekeken verbindingen zijn handmatig gevolgd in de broncode. Een unieke geëxporteerde PyO3-functienaam geeft een mogelijke koppeling. Dynamische aanroepen, registratie, configuratie, ingebedde webcode en externe diensten zijn niet volledig zichtbaar. Een bestand zonder inkomende verbinding kan dus wel degelijk gebruikt worden. Regels Python en Rust bovenaan volgen de meting in src/eva en native/*/src. Archief en bewijs tellen mee in de inventaris. Oude code daarin is buiten de uitvoering gehouden, behalve de expliciet gekoppelde speakerbron. Gelijke bestanden hebben identieke bytes en zijn niet leeg. De functiecontrole vergelijkt de Python-syntaxis van functies vanaf tien regels inclusief naam. Een match is geen verwijderadvies.</p>
 <script>
-const [rev,dirty,rows,edges]=/*DATA*/, $=id=>document.getElementById(id);
+const [rev,dirty,rows,edges,issues]=/*DATA*/, $=id=>document.getElementById(id);
 const groups=[...new Set(rows.map(r=>r[1]))].sort(), incoming=rows.map(()=>new Map), outgoing=rows.map(()=>new Map);
-const language=i=>rows[i][0].endsWith('.rs')?'Rust':'Python',format=n=>n.toLocaleString('nl-NL');
+const language=i=>rows[i][0].endsWith('.rs')?'Rust':rows[i][0].endsWith('.py')?'Python':'Overig',format=n=>n.toLocaleString('nl-NL');
 function add(m,i,label){if(!m.has(i))m.set(i,[]);m.get(i).push(label)}
-for(const [a,b,t] of edges){add(outgoing[a],b,t);add(incoming[b],a,t)}
+function connect(){
+ incoming.forEach(m=>m.clear());outgoing.forEach(m=>m.clear());
+ for(const [a,b,t] of edges){if(!$('packages').checked&&t.startsWith('Pakket'))continue;add(outgoing[a],b,t);add(incoming[b],a,t)}
+}
+connect();
 function tag(parent,type,text,cls=''){let el=document.createElement(type);el.className=cls;el.textContent=text;parent.append(el);return el}
 const indices=rows.map((_,i)=>i),degree=i=>incoming[i].size+outgoing[i].size;
 $('version').textContent=rev.slice(0,8)+(dirty?' · lokale wijzigingen':' · Git');
-for(const [n,t] of [[rows.length,'bestanden'],[incoming.reduce((n,m)=>n+m.size,0),'gerichte bestandsparen'],...['Python','Rust'].map(l=>[indices.filter(i=>language(i)===l).reduce((n,i)=>n+rows[i][2],0),'regels '+l])]){
+for(const [n,t] of [[rows.length,'bestanden'],[incoming.reduce((n,m)=>n+m.size,0),'gerichte bestandsparen'],...['Python','Rust'].map(l=>[indices.filter(i=>language(i)===l&&(l==='Python'?rows[i][0].startsWith('src/eva/'): /^native\/[^/]+\/src\//.test(rows[i][0]))).reduce((n,i)=>n+rows[i][2],0),'regels '+l])]){
  tag($('totals'),'span',format(n));tag($('totals'),'small',t)}
+const uniq=xs=>[...new Set(xs)].sort();
+const scopes=uniq(rows.map(r=>r[5])), kinds=uniq(rows.flatMap(r=>r[6].map(t=>t[0])));
+scopes.forEach(g=>$('scope').add(new Option(g+' · '+format(rows.filter(r=>r[5]===g).length),g)));
+kinds.forEach(k=>$('kind').add(new Option(k+' · '+format(rows.reduce((a,r)=>a+r[6].filter(t=>t[0]===k).length,0)),k)));
+const corpus=rows.map(r=>[r[0],r[4],r[6].flat().join(' ')].join(' ').toLowerCase());
+function scoped(i){return (!$('scope').value||$('scope').value===rows[i][5])&&(!$('kind').value||rows[i][6].some(t=>t[0]===$('kind').value))}
+function stats(){
+ const files=indices.filter(scoped), hits=files.flatMap(i=>rows[i][6]).filter(t=>!$('kind').value||t[0]===$('kind').value);
+ $('scopeinfo').textContent=format(files.length)+' bestanden · '+format(hits.length)+' registraties · '+format(uniq(hits.map(t=>t.join(' '))).length)+' unieke combinaties van soort en naam · '+issues.length+' parseerfouten. Een registratie toont een mogelijkheid in de broncode. Of deze beschikbaar is hangt af van installatie en rechten.';
+ $('totals').children[2].textContent=format(incoming.reduce((n,m)=>n+m.size,0))
+}
 groups.forEach(g=>$('group').add(new Option(g,g)));
 function svg(parent,type,attrs,text){
  const e=document.createElementNS('http://www.w3.org/2000/svg',type);
  for(const k in attrs)e.setAttribute(k,attrs[k]);if(text)e.textContent=text;parent.append(e);return e}
 function draw(){
- const focus=$('group').value||'Kern',web=$('web'),others=groups.filter(g=>g!==focus);web.replaceChildren();
- const selected=indices.filter(i=>rows[i][1]===focus);
+ const focus=$('group').value||rows[indices.find(scoped)??0][1],web=$('web'),others=groups.filter(g=>g!==focus);web.replaceChildren();
+ const selected=indices.filter(i=>scoped(i)&&rows[i][1]===focus);
  $('heading').textContent=focus+' · '+selected.length+' bestanden';
  $('subtitle').textContent='Kies een groep om in te zoomen. Per groep zie je het aantal verbindingen met '+focus+'.';
  function block(x,y,g,n,main){
@@ -67,21 +87,35 @@ function file(parent,i,labels){
 let active=rows.findIndex(r=>r[0].endsWith('/tool_namespaces.py'));
 function detail(){
  const box=$('info');box.replaceChildren();const [p,g,n,entry,names]=rows[active];
- tag(box,'h2',p);const a=tag(box,'a','Open op GitHub ↗');a.href='https://github.com/jaapfrank/eva/blob/'+rev+'/'+p;
+ tag(box,'h2',p);tag(box,'small',rows[active][5]+' · ');if(reviewed.includes(p))tag(box,'b','Dynamische aanroepen nagekeken · ');const a=tag(box,'a','Open op GitHub ↗');a.href='https://github.com/jaapfrank/eva/blob/'+rev+'/'+p;
  tag(box,'span',' · '+g+' · '+language(active)+' · '+n+' regels'+(entry?' · ingang':''));
  const d=tag(box,'details','');tag(d,'summary','Functies en typen');tag(d,'code',names||'Geen namen herkend');
+ for(const [k,v] of rows[active][6])tag(box,'div',k+' · '+v);
+ if(rows[active][7].length){let d=tag(box,'details','');tag(d,'summary','Bestanden met gelijke inhoud');for(const j of rows[active][7])file(d,j)}
+ for(const [name,line,others] of rows[active][8]){let d=tag(box,'details','');tag(d,'summary','Gelijke functie · '+name+' · regel '+line);for(const j of others)file(d,j)}
  const cols=tag(box,'div','','links');
  for(const [m,title] of [[incoming[active],'Verwijzingen hiernaartoe'],[outgoing[active],'Hangt af van']]){
  const side=tag(cols,'section','');tag(side,'h3',title+' · '+m.size);for(const [i,t] of m)file(side,i,t)}}
+const reviewed=['native/eva-dialogue-rs/src/actions.rs','src/eva/adapters/postgres/scheduled_work.py','src/eva/voice_service/codex_media.py'];
+const missing=indices.flatMap(i=>rows[i][6].filter(([k])=>k==='Ontbrekende module').map(([,name])=>[i,name]));
+$('gapcount').textContent=missing.length+' opstartverwijzingen naar '+uniq(missing.map(t=>t[1])).length+' ontbrekende modules';
+for(const [i,name] of missing){
+ const b=tag($('gaps'),'button',name+' ← '+rows[i][0]);
+ b.style.cssText='display:block;text-align:left;margin-top:6px;max-width:100%';
+ b.onclick=()=>{active=i;detail();list();$('info').scrollIntoView()}
+}
 function list(){
  const q=$('query').value.trim().toLowerCase(),g=$('group').value,l=$('lang').value,o=$('order').selectedIndex;
- let hits=indices.filter(i=>(!l||language(i)===l)&&(!g||rows[i][1]===g)&&(!q||(rows[i][0]+' '+rows[i][4]).toLowerCase().includes(q))
- &&(o!==2||!incoming[i].size)&&(o!==3||[...incoming[i].keys(),...outgoing[i].keys()].some(j=>language(i)!==language(j)))&&(o!==4||[...outgoing[i].keys()].some(j=>incoming[i].has(j))));
+ let hits=indices.filter(i=>scoped(i)&&(!l||language(i)===l)&&(!g||rows[i][1]===g)&&(!q||corpus[i].includes(q))
+ &&(o!==7||rows[i][7].length)&&(o!==8||rows[i][8].length)&&(o!==9||rows[i][3]||rows[i][0].endsWith('.service'))&&(o!==2||!incoming[i].size)&&(o!==3||[...incoming[i].keys(),...outgoing[i].keys()].some(j=>language(i)!==language(j)))&&(o!==4||[...outgoing[i].keys()].some(j=>incoming[i].has(j)))&&(o!==6||reviewed.includes(rows[i][0]))&&(o!==5||[...incoming[i].values(),...outgoing[i].values()].flat().some(t=>t.startsWith("Nagekeken"))));
  hits.sort((a,b)=>o===1?rows[b][2]-rows[a][2]:degree(b)-degree(a));
  $('count').textContent=hits.length+' bestanden · '+format(hits.reduce((n,i)=>n+rows[i][2],0))+' regels';
- $('list').replaceChildren();hits.forEach(i=>file($('list'),i))}
-function refresh(){draw();list();$('list').scrollTop=0}
-$('query').oninput=list;for(const k of ['lang','order','group'])$(k).onchange=refresh;
-$('reset').onclick=()=>{$('query').value='';for(const k of ['lang','order','group'])$(k).selectedIndex=0;refresh()};
-refresh();detail();
+ const target=$('list');target.replaceChildren();let offset=0;
+ function more(){hits.slice(offset,offset+120).forEach(i=>file(target,i));offset+=120;
+ if(offset<hits.length){const b=tag(target,'button','Volgende bestanden laden');b.onclick=()=>{b.remove();more()}}}
+ more()}
+function refresh(){stats();draw();list();$('list').scrollTop=0}
+$('query').oninput=list;for(const k of ['lang','order','group','scope','kind'])$(k).onchange=refresh;
+$('reset').onclick=()=>{$('query').value='';for(const k of ['lang','order','group','scope','kind'])$(k).selectedIndex=0;refresh()};
+$('packages').onchange=()=>{connect();refresh();detail()};refresh();detail();
 </script></html>
