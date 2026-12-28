@@ -665,60 +665,18 @@ def test_runtime_forbids_inline_database_dsn_even_when_empty(
         RuntimeSettings.from_environment()
 
 
-def test_runtime_reads_stripe_secret_from_file_and_binds_mode(
+def test_runtime_ignores_retired_stripe_files_and_incomplete_settings(
     monkeypatch: pytest.MonkeyPatch, private_tmp_path: Path
 ) -> None:
     _minimum(monkeypatch, private_tmp_path)
-    secret = private_tmp_path / "stripe-secret"
-    secret.write_text("sk_test_private\n")
-    secret.chmod(0o600)
-    webhook = private_tmp_path / "stripe-webhook-secret"
-    webhook.write_text("whsec_test_signing_secret_12345678\n")
-    webhook.chmod(0o600)
-    monkeypatch.setenv("EVA_STRIPE_ACCOUNT_ID", "acct_12345678")
-    monkeypatch.setenv("EVA_STRIPE_SECRET_KEY_FILE", str(secret))
-    monkeypatch.setenv("EVA_STRIPE_WEBHOOK_SECRET_FILE", str(webhook))
-    monkeypatch.setenv("EVA_STRIPE_LIVE_MODE", "false")
-    monkeypatch.setenv("EVA_COMMERCE_PUBLIC_BASE_URL", "https://eva.example")
-    monkeypatch.setenv("EVA_RUNTIME_TENANT_ID", "tenant:test")
-    monkeypatch.setenv("EVA_RUNTIME_INSTALLATION_ID", "installation:test")
-
+    monkeypatch.setenv("EVA_STRIPE_ACCOUNT_ID", "retired")
+    RuntimeSettings.from_environment()
+    monkeypatch.setenv("EVA_STRIPE_SECRET_KEY_FILE", str(private_tmp_path / "does-not-exist"))
+    monkeypatch.setenv("EVA_STRIPE_WEBHOOK_SECRET_FILE", str(private_tmp_path / "missing-webhook"))
+    monkeypatch.setenv("EVA_STRIPE_LIVE_MODE", "unused")
     settings = RuntimeSettings.from_environment()
-    assert settings.stripe_account_id == "acct_12345678"
-    assert settings.stripe_secret_key == "sk_test_private"
-    assert settings.stripe_webhook_secret == "whsec_test_signing_secret_12345678"
-    assert settings.commerce_public_base_url == "https://eva.example"
-    assert settings.stripe_live_mode is False
-    assert "sk_test_private" not in repr(settings)
-    assert "whsec_test_signing_secret" not in repr(settings)
-
-    monkeypatch.setenv("EVA_STRIPE_LIVE_MODE", "true")
-    with pytest.raises(RuntimeError, match="does not match EVA_STRIPE_LIVE_MODE") as error:
-        RuntimeSettings.from_environment()
-    assert "sk_test_private" not in str(error.value)
-
-
-def test_runtime_rejects_partial_or_invalid_stripe_configuration(
-    monkeypatch: pytest.MonkeyPatch,
-    private_tmp_path: Path,
-) -> None:
-    _minimum(monkeypatch, private_tmp_path)
-    monkeypatch.setenv("EVA_STRIPE_ACCOUNT_ID", "acct_12345678")
-    with pytest.raises(RuntimeError, match="Stripe commerce configuration"):
-        RuntimeSettings.from_environment()
-
-    secret = private_tmp_path / "stripe-secret"
-    secret.write_text("sk_test_private\n")
-    secret.chmod(0o600)
-    webhook = private_tmp_path / "stripe-webhook-secret"
-    webhook.write_text("whsec_test_signing_secret\n")
-    webhook.chmod(0o600)
-    monkeypatch.setenv("EVA_STRIPE_SECRET_KEY_FILE", str(secret))
-    monkeypatch.setenv("EVA_STRIPE_WEBHOOK_SECRET_FILE", str(webhook))
-    monkeypatch.setenv("EVA_COMMERCE_PUBLIC_BASE_URL", "https://eva.example")
-    monkeypatch.setenv("EVA_STRIPE_LIVE_MODE", "sometimes")
-    with pytest.raises(RuntimeError, match="STRIPE_LIVE_MODE"):
-        RuntimeSettings.from_environment()
+    assert not hasattr(settings, "stripe_secret_key")
+    assert not hasattr(settings, "stripe_webhook_secret")
 
 
 def test_runtime_readiness_reports_a_rejected_model_lease() -> None:

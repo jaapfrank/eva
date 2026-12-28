@@ -71,5 +71,5 @@ sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} 
     src/eva/contracts/{base,canonical_json}.py \
     src/eva/application/{conversation,conversation_cycle,conversation_cycle_compat,conversation_preparation,conversation_preparation_compat,conversation_guidance}.py \
     src/eva/adapters/{local_tokenizer,model/pydantic_conversation,model/receipt_context,model/openai_codex_provider,model/tool_relevance,projection/hindsight}.py \
-    src/eva/bootstrap/{idle_capacity,delegated_work_service,dialogue_channels,dialogue_runtime,dialogue_compat,runtime}.py > "$dest/sources.sha256"
+    src/eva/bootstrap/{runtime_settings,idle_capacity,delegated_work_service,dialogue_channels,dialogue_runtime,dialogue_compat,runtime}.py > "$dest/sources.sha256"
 (cd "$dest" && sha256sum eva-worker-rs eva_dialogue_rs.so eva_text_rs.so > artifacts.sha256)
