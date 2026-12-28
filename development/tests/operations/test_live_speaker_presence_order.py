@@ -185,3 +185,39 @@ def test_one_ambiguous_wall_measurement_forgets_name_without_flipping_board(live
     clear_live_speaker_match(live.service, session_id="wall1")
     bind_live_call_client(live.service, session_id="wall1", client_id=CLIENT)
     assert check("restart", tie)["privacy_shield_active"]
+
+
+def test_silence_only_concludes_its_own_bound_input(live):
+    from eva.operations.voice_speaker_routing import bind_live_call_client, finish_speaker_turn
+
+    bind_live_call_client(live.service, session_id="wall1", client_id=CLIENT)
+    live.service.check_living_voice({**live.request, "speaker_turn": "wall1:first"})
+    finish_speaker_turn(live.service, "wall1", input_id="first")
+    live.match.return_value = {"status": "no_speech", "reason": "silero_vad_no_speech"}
+    for cid, tag in [(CLIENT, "wall1:first"), ("other", "wall1:second"), (CLIENT, "else:second"), (CLIENT, "")]:
+        live.service.check_living_voice({**live.request, "speaker_turn": tag, "client_id": cid})
+        assert live.fusion.snapshot()["household_candidate"]["member_id"] == "owner-test"
+        assert live.service._recent_live_speaker_match() is None
+    live.fusion.set_manual_privacy_shield(True)
+    response = live.service.check_living_voice({**live.request, "speaker_turn": "wall1:second"})
+    assert response["match"] == {"status": "no_speech", "similarity_pct": 0}
+    assert live.fusion.snapshot()["household_candidate"] is None
+    assert live.fusion.snapshot()["privacy_shield_active"]
+    assert live.service._recent_live_speaker_match() is None
+
+
+def test_native_gate_and_fallback_agree_on_all_microphone_states(monkeypatch):
+    from itertools import product
+    from eva.operations import voice_gate
+
+    lib = voice_gate.get_native_rust_lib()
+    if not getattr(lib, "eva_voice_gate_v1", None):
+        pytest.skip("native microphone gate unavailable")
+    def outcomes():
+        for latest, claimed, source in product((0., 1., 2.), (0., 1., 2.), range(3)):
+            for flags in product((False, True), repeat=6):
+                yield voice_gate.sample_decision(latest, 1., claimed, source, *flags)
+
+    native = list(outcomes())
+    monkeypatch.setattr(voice_gate, "get_native_rust_lib", lambda: None)
+    assert native == list(outcomes())
