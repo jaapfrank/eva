@@ -34,6 +34,7 @@ class _SampleGate:
     # audio or conversation content survives in the per-call admission gate.
     observed: threading.Event | None = None
     required_since: float = -1.0
+    confirmed_at: float = -1.0
     claimed_at: float = -1.0
     untagged_since: float = -1.0
     inconclusive: set[str] = field(default_factory=set)
@@ -131,9 +132,6 @@ def record_live_speaker_match(
         stored["client_id"] = cid
     with _SPEAKER_STATE_LOCK:
         prev_started = float(getattr(service, "_latest_live_speaker_started_at", 0.0) or 0.0)
-        # A single tie between two qualifying household profiles is not evidence
-        # of a visitor. Keep the existing board, but revoke this turn's access.
-        # Only the immediately preceding verified turn on this microphone counts.
         sid, _, turn = speaker_turn.partition(":") if isinstance(speaker_turn, str) else ("", "", "")
         previous = getattr(service, "_latest_live_speaker_match", None)
         prior_turn = getattr(service, "_latest_live_speaker_turn", None) or ""
@@ -143,29 +141,38 @@ def record_live_speaker_match(
             and gate is not None and speaker_turn not in gate.retired
             and getattr(service, "_voice_call_client_bindings", {}).get(sid) == cid
         )
-        # Untagged ambient noise must not change the board. A completed
-        # measurement for this exact input can stop waiting, without admitting
-        # the previous speaker or dispatching a second conversation.
-        if silent and not bound:
+        from eva.operations.voice_gate import publication
+
+        # A tagged result cannot be reinterpreted as an unbound wake sample
+        # after teardown, on a different device, or after its input was retired.
+        if speaker_turn is not None and not bound and match.get("status") == "household_voice_candidate":
             return False
-        if started_at < max(prev_started, getattr(service, "_voice_latest_probe_start", 0.0)):
-            # A late silence can cancel only its own unresolved input. Never
-            # replace a newer measurement or a newer result for that input.
-            if silent and gate is not None and prior_turn != speaker_turn:
+        # Only the time of a positive observation survives uncertainty.
+        # Silence and household ties never renew the window or carry a name.
+        now = time.monotonic()
+        kind = 0
+        if silent:
+            kind = 3
+        elif match.get("status") == "unknown_voice":
+            if match.get("reason") == "ambiguous_household":
+                kind = 2
+        elif match.get("matched") is not False and match.get("member_id"):
+            kind = 1
+        decision = publication(
+            started_at, prev_started, getattr(service, "_voice_latest_probe_start", 0.0), now,
+            gate.confirmed_at if gate else -1., _DEFAULT_SHARED_VOICE_TTL_S, kind, bool(bound),
+            bool(previous and prior_turn.startswith(sid + ":") and previous[1].get("client_id") == cid),
+            prior_turn == speaker_turn,
+        )
+        if decision in ("ignore", "cancel"):
+            if decision == "cancel" and gate is not None:
                 gate.reject_input(speaker_turn)
                 _SPEAKER_CHANGED.notify_all()
             return False
-        ambiguous = silent or (
-            bound and match.get("status") == "unknown_voice" and match.get("reason") == "ambiguous_household"
-            and prior_turn.startswith(sid + ":") and prior_turn != speaker_turn
-            and previous and previous[1].get("client_id") == cid
-            and previous[1].get("status") == "household_voice_candidate"
-            and previous[1].get("matched") is not False and previous[1].get("member_id")
-            and 0 <= time.monotonic() - previous[0] <= _DEFAULT_SHARED_VOICE_TTL_S
-        )
-        # A newer probe on another turn can replace the global result before
-        # dispatch. Keep only the negative decision until this input ends.
+        ambiguous = decision in ("hold", "quiet")
         if bound and gate is not None:
+            if decision != "hold":
+                gate.confirmed_at = now if decision == "confirm" else -1.
             if ambiguous:
                 gate.reject_input(speaker_turn)
             else:
@@ -279,8 +286,9 @@ def require_live_microphone(service, call):
 def bind_live_call_client(service: Any, *, session_id: str | None, client_id: Any) -> None:
     """Bind the negotiated session. A missing client ID grants no speaker identity."""
     cid = _clean_client_id(client_id)
-    now_m = time.monotonic()
     with _SPEAKER_STATE_LOCK:
+        now_m = time.monotonic()
+        replacing = False
         if session_id:
             bindings = getattr(service, "_voice_call_client_bindings", None)
             if not isinstance(bindings, dict):
@@ -288,12 +296,13 @@ def bind_live_call_client(service: Any, *, session_id: str | None, client_id: An
             gates = getattr(service, "_voice_sample_gates", None)
             if not isinstance(gates, dict):
                 gates = service._voice_sample_gates = {}
-            if len(bindings) >= _MAX_CALL_BINDINGS:
+            replacing = session_id in bindings
+            if not replacing and len(bindings) >= _MAX_CALL_BINDINGS:
                 oldest = next(iter(bindings))
                 bindings.pop(oldest)
                 gates.pop(oldest, None)
             bindings[session_id] = cid
-            gates[session_id] = _SampleGate()
+            gates[session_id] = _SampleGate(required_since=now_m if replacing else -1.)
             _SPEAKER_CHANGED.notify_all()
         rec = getattr(service, "_latest_live_speaker_match", None)
         last_cid = str(getattr(service, "_latest_live_speaker_client_id", "") or "")
@@ -302,16 +311,18 @@ def bind_live_call_client(service: Any, *, session_id: str | None, client_id: An
             and len(rec) == 2
             and bool(cid)
             and last_cid == cid
-            and (now_m - float(rec[0])) <= _WAKE_HANDOFF_TTL_S
+            and not replacing and not getattr(service, "_latest_live_speaker_turn", None)
+            and 0 <= now_m - float(rec[0]) <= _WAKE_HANDOFF_TTL_S
         )
         if not keep_wake_handoff:
             # A same-device probe may already be running. Preserve the last
             # result/stop barrier; never reinstate a pre-stop or stale check.
             service._latest_live_speaker_started_at = max(
                 getattr(service, "_latest_live_speaker_started_at", 0.0),
-                now_m - _WAKE_HANDOFF_TTL_S if cid else now_m)
+                now_m - _WAKE_HANDOFF_TTL_S if cid and not replacing else now_m)
             service._latest_live_speaker_match = None
             service._latest_live_speaker_client_id = ""
+            service._latest_live_speaker_turn = None
 
 
 def finish_speaker_turn(service: Any, session_id: str | None, *, input_id: str | None = None) -> None:
@@ -370,7 +381,8 @@ def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = F
             decision = sample_decision(
                 latest, gate.required_since, gate.claimed_at,
                 1 if source == cid else (2 if source else 0),
-                speaker_turn is None or speaker_turn == getattr(service, "_latest_live_speaker_turn", None),
+                speaker_turn == getattr(service, "_latest_live_speaker_turn", None)
+                and (speaker_turn is None or speaker_turn.startswith(session_id + ":")),
                 claim, probe is not None, _unresolved_probe(service), waiting, remaining <= 0,
             )
             if decision == "ready":

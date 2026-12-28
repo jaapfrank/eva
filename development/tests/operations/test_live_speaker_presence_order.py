@@ -22,6 +22,8 @@ CLIENT = "display_fixture"
 OWNER = {"status": "household_voice_candidate", "member_id": "owner-test", "display_name": "Testnaam",
          "similarity_ppm": 926000, "margin_ppm": 260000, "f0_median_hz": 123.4}
 UNKNOWN = {"status": "unknown_voice", "reason": "f0_pitch_mismatch"}
+TIE = {"status": "unknown_voice", "reason": "ambiguous_household"}
+SILENCE = {"status": "no_speech", "reason": "silero_vad_no_speech"}
 CLIP = base64.b64encode(b"ab" * 6400).decode()
 
 
@@ -162,29 +164,78 @@ def test_no_name_on_administrative_guest_mode_and_no_previous_identity_after_an_
     assert live.service._recent_live_speaker_match() is None
 
 
-def test_one_ambiguous_wall_measurement_forgets_name_without_flipping_board(live):
+def _wall_probe(live, key, sample, *, session="wall1", client=CLIENT):
+    from eva.operations.voice_speaker_routing import finish_speaker_turn
+
+    live.match.return_value = sample
+    response = live.service.check_living_voice({
+        **live.request, "client_id": client, "speaker_turn": f"{session}:{key}",
+    })
+    if sample != OWNER:
+        assert not {"member_id", "display_name"}.intersection(response["match"])
+    finish_speaker_turn(live.service, session, input_id=key)
+    return live.fusion.snapshot()
+
+
+def test_ambiguous_wall_sequence_forgets_name_without_flipping_board(live):
     from eva.operations.voice_speaker_routing import bind_live_call_client
 
     bind_live_call_client(live.service, session_id="wall1", client_id=CLIENT)
+    assert _wall_probe(live, "first", OWNER)["household_candidate"]["member_id"] == "owner-test"
+    for index, sample in enumerate((TIE, TIE, SILENCE, TIE, SILENCE)):
+        snapshot = _wall_probe(live, f"sample{index}", sample)
+        assert not snapshot["privacy_shield_active"]
+        assert snapshot["household_candidate"] is None
+        assert live.service._recent_live_speaker_match() is None
+    confirmed = _wall_probe(live, "confirmed", OWNER)
+    assert not confirmed["privacy_shield_active"]
+    assert confirmed["household_candidate"]["member_id"] == "owner-test"
 
-    def check(turn, match):
-        live.match.return_value = match
-        live.service.check_living_voice({**live.request, "speaker_turn": f"wall1:{turn}"})
-        return live.fusion.snapshot()
 
-    tie = {"status": "unknown_voice", "reason": "ambiguous_household"}
-    assert check("first", OWNER)["household_candidate"]["member_id"] == "owner-test"
-    uncertain = check("second", tie)
-    assert uncertain["household_candidate"] is None
-    assert not uncertain["privacy_shield_active"]
-    assert live.service._recent_live_speaker_match() is None
-    assert check("third", OWNER)["household_candidate"]["member_id"] == "owner-test"
-    assert not check("fourth", tie)["privacy_shield_active"]
-    assert check("fifth", tie)["privacy_shield_active"]
-    assert not check("sixth", OWNER)["privacy_shield_active"]
-    clear_live_speaker_match(live.service, session_id="wall1")
+@pytest.mark.parametrize("event", ["unknown", "session", "client", "reconnect", "expired"])
+def test_wall_shield_requires_the_same_uninterrupted_verified_window(live, monkeypatch, event):
+    from eva.operations import voice_speaker_routing as routing
+
+    now = routing.time.monotonic()
+    clock = Mock(return_value=now)
+    monkeypatch.setattr(routing, "time", SimpleNamespace(monotonic=clock))
+    session, client = "wall1", CLIENT
+    routing.bind_live_call_client(live.service, session_id=session, client_id=client)
+    assert _wall_probe(live, "begin", OWNER)["household_candidate"]
+    if event == "expired":
+        for offset, sample in ((25, TIE), (30, SILENCE), (34.99, TIE)):
+            clock.return_value = now + offset
+            assert not _wall_probe(live, f"input{int(offset)}", sample)["privacy_shield_active"]
+        clock.return_value = now + 35.01
+    elif event != "unknown":
+        if event == "reconnect":
+            clear_live_speaker_match(live.service, session_id=session)
+        elif event == "session":
+            session = "wall2"
+        else:
+            client = "other_client"
+        routing.bind_live_call_client(live.service, session_id=session, client_id=client)
+    snapshot = _wall_probe(live, "next", UNKNOWN if event == "unknown" else TIE,
+                           session=session, client=client)
+    assert snapshot["household_candidate"] is None
+    assert live.fusion.is_privacy_shield_active() == (True, "unknown_voice_present")
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_ambiguous_sequence_keeps_manual_and_visual_protection(live, manual):
+    from eva.operations.voice_speaker_routing import bind_live_call_client
+
     bind_live_call_client(live.service, session_id="wall1", client_id=CLIENT)
-    assert check("restart", tie)["privacy_shield_active"]
+    _wall_probe(live, "begin", OWNER)
+    if manual:
+        live.fusion.set_manual_privacy_shield(True)
+    else:
+        live.fusion._shield_until = datetime.now(UTC) + timedelta(seconds=30)
+        live.fusion._shield_reason = "unknown_bystander"
+    for i, sample in enumerate((TIE, TIE, SILENCE, OWNER)):
+        _wall_probe(live, f"sample{i}", sample)
+        expected = "manual_owner_lock" if manual else "unknown_bystander"
+        assert live.fusion.is_privacy_shield_active() == (True, expected)
 
 
 def test_silence_only_concludes_its_own_bound_input(live):
