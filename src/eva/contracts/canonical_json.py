@@ -15,7 +15,14 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from .base import MAX_CONTRACT_BYTES, ContractModel, JsonValue, validate_json_value
+from .base import (
+    MAX_CONTRACT_BYTES,
+    MAX_NESTING_DEPTH,
+    _NATIVE_JSON,
+    ContractModel,
+    JsonValue,
+    validate_json_value,
+)
 
 ContractT = TypeVar("ContractT", bound=ContractModel)
 
@@ -74,6 +81,12 @@ def decode_json_bytes(
 def canonical_json_bytes(value: BaseModel | JsonValue) -> bytes:
     payload = value.model_dump(mode="json") if isinstance(value, BaseModel) else value
     validate_json_value(payload)
+    if _NATIVE_JSON is not None:
+        native = _NATIVE_JSON.encode_validated(
+            payload, MAX_CONTRACT_BYTES, MAX_NESTING_DEPTH
+        )
+        if native is not None:
+            return native
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
