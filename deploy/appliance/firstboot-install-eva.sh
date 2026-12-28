@@ -230,22 +230,7 @@ export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 uv python install 3.12
 mkdir -p "$HOME/.venvs"
 uv venv --allow-existing --python 3.12 "$HOME/.venvs/eva"
-REQ_FILE=$(mktemp /tmp/eva-reqs-XXXXXX.txt)
-REQ_FILE="$REQ_FILE" "$HOME/.venvs/eva/bin/python" -c '
-import os, pathlib, tomllib
-repo = pathlib.Path(os.environ["EVA_REPO_DIR"])
-req = pathlib.Path(os.environ["REQ_FILE"])
-data = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
-deps = (
-    list(data["project"]["dependencies"])
-    + list(data["project"]["optional-dependencies"]["optional-models"])
-    + ["pytest", "httpx", "edge-tts", "vosk", "websockets"]
-)
-req.write_text("\n".join(deps) + "\n", encoding="utf-8")
-'
-uv pip install --python "$HOME/.venvs/eva/bin/python" -r "$REQ_FILE"
-uv pip install --python "$HOME/.venvs/eva/bin/python" openai==3.46.0 pydantic-ai-slim==2.66.0 pydantic-graph==2.66.0 genai-prices==0.2.1
-rm -f "$REQ_FILE"
+bash "$EVA_REPO_DIR/deploy/appliance/install-runtime-dependencies.sh" "$HOME/.venvs/eva/bin/python"
 SITE_PKGS=$("$HOME/.venvs/eva/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
 rm -rf "$SITE_PKGS/eva" "$SITE_PKGS/eva2_living_core-"*.dist-info 2>/dev/null || true
 printf '%s/src\n%s\n' "$EVA_REPO_DIR" "$EVA_REPO_DIR" > "$SITE_PKGS/eva2_local.pth"
@@ -308,9 +293,9 @@ install -m 0600 -o 999 -g 999 "$EVA_RUNTIME_ROOT/secrets/postgres-password" "$EV
 ARCH=$(uname -m)
 POSTGRES_IMG="docker.io/library/postgres@sha256:472efd9a66f2b2f1a5aeb18b28de74332e6ef88c2b93a1a5d812fb6db67a5f60"
 if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
-  HINDSIGHT_IMG="ghcr.io/vectorize-io/hindsight@sha256:86eeec6d5f762a17e37906d62b41ee708923eac58abdcd69197b9578df76d967"
+  HINDSIGHT_IMG="ghcr.io/vectorize-io/hindsight@sha256:173c2d5c0960995231f722bcb93ac66a73b22ddf3fd97ba797538e49b9f022c4"
 else
-  HINDSIGHT_IMG="ghcr.io/vectorize-io/hindsight@sha256:a91efa369a79e236d29c1a641656021b26e94831aad0ab67ae8030d0c3b15182"
+  HINDSIGHT_IMG="ghcr.io/vectorize-io/hindsight@sha256:ab6613a96956bc6af104a80a1ae15c6dbaa1ec32619aa194d9b3270a908798ee"
 fi
 
 cat > "$EVA_RUNTIME_ROOT/hindsight-starter.py" << 'EOF'

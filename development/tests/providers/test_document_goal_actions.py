@@ -4,15 +4,20 @@ import json
 import pytest
 
 from eva.application.durable_goals import DurableGoalError
-from eva.providers.document_goal_plan import PreparedDocumentGoal
+from eva.providers.document_goal_plan import DocumentGoalPlan, PreparedDocumentGoal
 from eva.providers.document_goal_actions import DocumentGoalActionsProviderFactory
-from tests.providers.test_document_goal_plan import plan
+from tests.postgres.test_durable_goal_store import spec
 
 
 def prepared():
-    goal, value = plan()
-    goal = replace(goal, pivot_instruction=None, suitability_field=None, unsuitable_value=None)
-    value = replace(value, goal_sha256=goal.sha256)
+    goal = replace(
+        spec(), followup_instruction="Use draft", pivot_instruction=None,
+        suitability_field=None, unsuitable_value=None,
+    )
+    value = DocumentGoalPlan(
+        goal.goal_id, goal.sha256, goal.owner_id, "tenant", "installation", "a" * 64, "b" * 64,
+        "/proof-state/draft.txt", "/proof-state/final.txt", "Draft", "Report: ", "\n",
+    )
     return value, PreparedDocumentGoal(goal, value.sha256, None)
 
 
@@ -61,4 +66,5 @@ def test_factory_is_opt_in_and_requires_host_dependencies(monkeypatch):
     monkeypatch.setenv("EVA_MCP_AUTONOMY_MANDATE_FILE", "/host/mandate")
     monkeypatch.setenv("EVA_RUNTIME_TENANT_ID", "tenant")
     monkeypatch.setenv("EVA_RUNTIME_INSTALLATION_ID", "installation")
-    assert DocumentGoalActionsProviderFactory.load_settings().definition_file == "/host/definition"
+    settings = DocumentGoalActionsProviderFactory.load_settings()
+    assert settings is not None and settings.definition_file == "/host/definition"

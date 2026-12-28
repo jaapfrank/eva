@@ -11,25 +11,25 @@ license = "LicenseRef-Proprietary"
 dependencies = [
   "aiogram==3.34.0",
   "alembic==1.20.1",
-  "cryptography==50.0.2",
-  "fastapi==0.162.0",
-  "genai-prices==0.2.1",
-  "mcp==2.3.0",
-  "openai==3.46.0",
-  "psycopg[binary]==3.3.8",
+  "cryptography==51.0.1",
+  "fastapi==0.169.1",
+  "genai-prices==0.4.1",
+  "mcp==2.4.1",
+  "openai==3.76.1",
+  "psycopg[binary]==3.3.11",
   "PyNaCl==1.6.2",
-  "PyYAML==6.0.3",
-  "pydantic==2.14.3",
-  "pydantic-ai-slim==2.66.0",
-  "pydantic-graph==2.66.0",
-  "SQLAlchemy==2.1.8",
+  "PyYAML==6.0.5",
+  "pydantic==2.14.4",
+  "pydantic-ai-slim==2.84.0",
+  "pydantic-graph==2.84.0",
+  "SQLAlchemy==2.1.10",
   "tiktoken==0.14.0",
-  "uvicorn==0.54.0",
+  "uvicorn==0.58.0",
   "websockets==17.4",
 ]
 
 [project.optional-dependencies]
-optional-models = ["anthropic==2.6.0"]
+optional-models = ["anthropic==2.25.0"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

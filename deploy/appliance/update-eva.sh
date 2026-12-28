@@ -373,6 +373,21 @@ fi
 
 echo "==> Eva bijwerken in $EVA_REPO_DIR..."
 
+EVA_VENV="/home/$EVA_USER/.venvs/eva"
+if [ ! -x "$EVA_VENV/bin/python" ] && [ -x /opt/eva2/.venv/bin/python ]; then
+  EVA_VENV=/opt/eva2/.venv
+fi
+EVA_PY="$EVA_VENV/bin/python"
+[ -x "$EVA_PY" ] || update_abort "de virtuele Eva-omgeving ontbreekt."
+
+runtime_stage() {
+  local mode="$1"
+  shift
+  eva_git show "$AFTER_SHA:deploy/appliance/stage-runtime-dependencies.py" |
+    runuser -u "$EVA_USER" -- env PATH="/home/$EVA_USER/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+      python3 -I - "$mode" "$EVA_VENV" "$@"
+}
+
 # Windows werkt de /mnt-map zelf bij. Controleer haar wel voordat services
 # of systeembestanden worden aangepast, zonder een tweede trage fetch te doen.
 case "$EVA_REPO_DIR" in
@@ -381,6 +396,8 @@ case "$EVA_REPO_DIR" in
     AFTER_SHA="$BEFORE_SHA"
     # The Windows working tree may already have advanced outside this process.
     verify_official_release "$AFTER_SHA" || update_abort "de Windows-bron heeft geen bevestigde groene GitHub-test."
+    previous_venv="$(runtime_stage prepare "$EVA_REPO_DIR" "$AFTER_SHA")" ||
+      update_abort "de nieuwe Python-omgeving kon niet worden voorbereid."
     ;;
   *)
     plan_source_update
@@ -405,13 +422,19 @@ case "$EVA_REPO_DIR" in
           update_abort "de lokale uitbreidingen horen bij de huidige versie. Werk de basis en uitbreidingen samen bij."
         fi
     done
-    eva_git merge --ff-only --no-overwrite-ignore --quiet "$AFTER_SHA" ||
+    previous_venv="$(runtime_stage prepare "$EVA_REPO_DIR" "$AFTER_SHA")" ||
+      update_abort "de nieuwe Python-omgeving kon niet worden voorbereid."
+    eva_git merge --ff-only --no-overwrite-ignore --quiet "$AFTER_SHA" || {
+      if [ -n "$previous_venv" ]; then runtime_stage rollback "$previous_venv"; fi
       update_abort "de nieuwe versie kon niet zonder overschrijven worden samengevoegd."
+    }
     if [ "$(id -u)" -eq 0 ] && [ "$EVA_USER" != "root" ]; then
       chown -R "$EVA_USER:$EVA_GROUP" "$EVA_REPO_DIR" 2>/dev/null || true
     fi
     ;;
 esac
+
+if [ -n "$previous_venv" ]; then runtime_stage finish "$previous_venv"; fi
 
 # Installeer/ververs /usr/local/bin/update-eva en sudoers wanneer we als root draaien
 if [ "$(id -u)" -eq 0 ]; then
@@ -432,12 +455,6 @@ EOF
   fi
 
   # Synchroniseer Python .pth koppeling (verwijder eventuele oude statische site-packages/eva kopie + .pyc cache!)
-  EVA_PY="/home/$EVA_USER/.venvs/eva/bin/python"
-  if [ ! -x "$EVA_PY" ] && [ -x "/opt/eva2/.venv/bin/python" ]; then
-    EVA_PY="/opt/eva2/.venv/bin/python"
-  elif [ ! -x "$EVA_PY" ]; then
-    EVA_PY="$(command -v python3 || true)"
-  fi
   if [ -n "$EVA_PY" ]; then
     SITE_PKGS="$("$EVA_PY" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])' 2>/dev/null || true)"
     if [ -n "$SITE_PKGS" ] && [ -d "$SITE_PKGS" ]; then
@@ -445,15 +462,6 @@ EOF
       printf '%s/src\n%s\n' "$EVA_REPO_DIR" "$EVA_REPO_DIR" > "$SITE_PKGS/eva2_local.pth"
       if [ "$EVA_USER" != "root" ]; then
         chown "$EVA_USER:$EVA_GROUP" "$SITE_PKGS/eva2_local.pth" 2>/dev/null || true
-      fi
-    fi
-    if ! "$EVA_PY" -c "import mcp.server.mcpserver, aiogram, PIL, numpy, onnxruntime" >/dev/null 2>&1; then
-      echo "==> [Runtime SDKs] Officiële mcp==2.3.0, aiogram==3.34.0, pillow, numpy & onnxruntime Python SDKs installeren in $EVA_PY..."
-      UV_BIN="$(command -v uv 2>/dev/null || echo "/home/$EVA_USER/.local/bin/uv")"
-      if [ -x "$UV_BIN" ]; then
-        "$UV_BIN" pip install --python "$EVA_PY" "mcp==2.3.0" "aiogram==3.34.0" "pillow>=10.0" "numpy>=1.26" "onnxruntime>=1.18"
-      else
-        "$EVA_PY" -m pip install -q "mcp==2.3.0" "aiogram==3.34.0" "pillow>=10.0" "numpy>=1.26" "onnxruntime>=1.18"
       fi
     fi
   fi
@@ -635,11 +643,17 @@ EOFCG
 
     # Zorg dat native Rust/ONNX wake-word assets (`sherpa-onnx` 3.3M int8 KWS + Silero VAD) klaarstaan (#77)
     SHERPA_DIR="/var/lib/eva2-local/wakeword/sherpa"
-    if [ "$(uname -m)" = "x86_64" ] && { [ ! -f "$SHERPA_DIR/lib/libsherpa-onnx-c-api.so" ] || [ ! -f "$SHERPA_DIR/kws/tokens.txt" ] || [ ! -f "$SHERPA_DIR/silero_vad.onnx" ]; }; then
-      echo "==> [Rust Wake-Word] Native ONNX KWS (5 MB int8) + Silero VAD (0.6 MB) installeren in $SHERPA_DIR..."
+    if [ "$(uname -m)" = "x86_64" ] && {
+      [ ! -f "$SHERPA_DIR/kws/tokens.txt" ] || [ ! -f "$SHERPA_DIR/silero_vad.onnx" ] ||
+      ! (cd "$SHERPA_DIR/lib" && sha256sum --status -c - <<'SHERPA_SHA'
+4b3607aebd1784b26b6f9b20e4bd974c7ab8287043e4d095cb7d2cb40b5e566e  libonnxruntime.so
+a01f09f095921f3c920d4ab9034d91a8517970741eac6e818fbb8385ce921a3f  libsherpa-onnx-c-api.so
+SHERPA_SHA
+      ) 2>/dev/null
+    }; then
       mkdir -p "$SHERPA_DIR/lib" "$SHERPA_DIR/kws"
       python3 - "$SHERPA_DIR" <<'EVA_SHERPA_FETCH_PY' || echo "==> [Rust Wake-Word] Waarschuwing: download overgeslagen (offline?); lazy retry bij start."
-import os, shutil, sys, tarfile, tempfile, urllib.request
+import hashlib, os, shutil, sys, tarfile, tempfile, urllib.request
 from pathlib import Path
 
 dest = Path(sys.argv[1])
@@ -653,18 +667,38 @@ def fetch(url: str, target: Path) -> None:
     with urllib.request.urlopen(req, timeout=60) as resp, open(target, "wb") as out:
         shutil.copyfileobj(resp, out)
 
+# The C ABI changes between Sherpa releases. Verify both libraries before
+# publishing either, and never truncate a file a running worker may have mapped.
+pins = {
+    "libonnxruntime.so": "4b3607aebd1784b26b6f9b20e4bd974c7ab8287043e4d095cb7d2cb40b5e566e",
+    "libsherpa-onnx-c-api.so": "a01f09f095921f3c920d4ab9034d91a8517970741eac6e818fbb8385ce921a3f",
+}
+
+def digest(path):
+    if not path.is_file():
+        return None
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
 with tempfile.TemporaryDirectory(prefix="eva-sherpa-") as tmp:
     tmp_p = Path(tmp)
-    if not (lib_dir / "libsherpa-onnx-c-api.so").is_file() or not (lib_dir / "libonnxruntime.so").is_file():
+    if any(digest(lib_dir / name) != pin for name, pin in pins.items()):
         arc = tmp_p / "sherpa-lib.tar.bz2"
-        fetch("https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-v2.0.3-linux-x64-shared-no-tts-lib.tar.bz2", arc)
-        with tarfile.open(arc, "r:bz2") as tf:
-            for m in tf.getmembers():
-                base = os.path.basename(m.name)
-                if base in ("libsherpa-onnx-c-api.so", "libonnxruntime.so") and m.isfile():
-                    with tf.extractfile(m) as src, open(lib_dir / base, "wb") as dst:
+        fetch("https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-shared-no-tts-lib.tar.bz2", arc)
+        if digest(arc) != "dcf27991f0c4becbc631087df6bb7459ebd9a87cbf7d92d5fbd4c77a7ba61293":
+            raise ValueError("Unexpected Sherpa download")
+        with tempfile.TemporaryDirectory(dir=lib_dir) as stage, tarfile.open(arc, "r:bz2") as tf:
+            for m in tf:
+                name = os.path.basename(m.name)
+                if name in pins and m.isfile():
+                    with tf.extractfile(m) as src, (Path(stage) / name).open("xb") as dst:
                         shutil.copyfileobj(src, dst)
-                    os.chmod(lib_dir / base, 0o755)
+            if any(digest(Path(stage) / name) != pin for name, pin in pins.items()):
+                raise ValueError("Incomplete Sherpa runtime")
+            for name in pins:
+                staged = Path(stage) / name
+                staged.chmod(0o755)
+                staged.replace(lib_dir / name)
     if not (kws_dir / "tokens.txt").is_file():
         arc = tmp_p / "sherpa-kws.tar.bz2"
         fetch("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2", arc)

@@ -13,10 +13,11 @@ mod wake_worker;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use eva_native_rs::{
-    decide_owner_edge, normalize_pcm_to_16k_mono_s16le, Decision, OwnerEdgeRequest, SecFetchSite,
+    decide_owner_edge, hex_digest, normalize_pcm_to_16k_mono_s16le, Decision, OwnerEdgeRequest,
+    SecFetchSite,
 };
 use serde_json::{json, Value};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
@@ -560,8 +561,8 @@ pub fn handle_owner_connection(mut client: TcpStream, cfg: &OwnerProxyConfig) ->
                 .map_err(|_| "invalid local work credential".to_string())?;
             mac.update(input.as_bytes());
             out_head.push_str(&format!(
-                "{OWNER_WORK_PROOF_HEADER}: {:x}\r\n",
-                mac.finalize().into_bytes()
+                "{OWNER_WORK_PROOF_HEADER}: {}\r\n",
+                hex_digest(&mac.finalize().into_bytes())
             ));
         }
     }
@@ -964,7 +965,7 @@ fn extract_verified_tokens(source: &Path) -> Result<(String, String, String), St
     }
     let mut hasher = Sha256::new();
     hasher.update(&raw);
-    let sha_hex = format!("{:x}", hasher.finalize());
+    let sha_hex = hex_digest(&hasher.finalize());
     Ok((access_token, account_id, sha_hex))
 }
 

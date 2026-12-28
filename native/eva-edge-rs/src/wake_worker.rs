@@ -345,9 +345,22 @@ mod sherpa_ffi {
     }
 
     #[repr(C)]
-    struct SherpaOnnxKeywordSpotterConfig {
+    struct SherpaOnnxKaldiModelConfig {
+        model_dir: *const c_char,
+    }
+
+    // 2.0.4 appended this field to the *embedded* online model config,
+    // shifting all subsequent keyword-spotter fields by one pointer.
+    #[repr(C)]
+    struct OnlineModel204 {
+        common: SherpaOnnxOnlineModelConfig,
+        kaldi: SherpaOnnxKaldiModelConfig,
+    }
+
+    #[repr(C)]
+    struct SherpaOnnxKeywordSpotterConfig<Model> {
         feat_config: SherpaOnnxFeatureConfig,
-        model_config: SherpaOnnxOnlineModelConfig,
+        model_config: Model,
         max_active_paths: c_int,
         num_trailing_blanks: c_int,
         keywords_score: c_float,
@@ -398,7 +411,87 @@ mod sherpa_ffi {
         ten_vad: SherpaOnnxTenVadModelConfig,
     }
 
-    type FnCreateKws = unsafe extern "C" fn(*const SherpaOnnxKeywordSpotterConfig) -> *mut c_void;
+    type CreateKws<Model> =
+        unsafe extern "C" fn(*const SherpaOnnxKeywordSpotterConfig<Model>) -> *mut c_void;
+
+    enum FnCreateKws {
+        V203(CreateKws<SherpaOnnxOnlineModelConfig>),
+        V204(CreateKws<OnlineModel204>),
+    }
+
+    impl FnCreateKws {
+        unsafe fn load(handle: *mut c_void) -> Result<Self, String> {
+            let version: unsafe extern "C" fn() -> *const c_char =
+                load_sym(handle, "SherpaOnnxGetVersionStr")?;
+            let raw = version();
+            if raw.is_null() {
+                return Err("Sherpa-ONNX did not report a wake-worker ABI".into());
+            }
+            let name = "SherpaOnnxCreateKeywordSpotter";
+            match CStr::from_ptr(raw).to_bytes() {
+                b"2.0.3" => Ok(Self::V203(load_sym(handle, name)?)),
+                b"2.0.4" => Ok(Self::V204(load_sym(handle, name)?)),
+                _ => Err("unsupported Sherpa-ONNX wake-worker ABI (expected 2.0.3 or 2.0.4)".into()),
+            }
+        }
+
+        unsafe fn create(
+            &self,
+            model: SherpaOnnxOnlineModelConfig,
+            args: &WorkerArgs,
+            keywords: &CStr,
+        ) -> *mut c_void {
+            fn config<M>(model: M, args: &WorkerArgs, keywords: &CStr) -> SherpaOnnxKeywordSpotterConfig<M> {
+                SherpaOnnxKeywordSpotterConfig {
+                    feat_config: SherpaOnnxFeatureConfig {
+                        sample_rate: 16_000,
+                        feature_dim: 80,
+                    },
+                    model_config: model,
+                    max_active_paths: 8,
+                    num_trailing_blanks: 1,
+                    keywords_score: args.keywords_score,
+                    keywords_threshold: args.keywords_threshold,
+                    keywords_file: ptr::null(),
+                    keywords_buf: keywords.as_ptr(),
+                    keywords_buf_size: keywords.to_bytes().len() as c_int,
+                }
+            }
+
+            match self {
+                Self::V203(create) => create(&config(model, args, keywords)),
+                Self::V204(create) => {
+                    let extended = OnlineModel204 {
+                        common: model,
+                        kaldi: SherpaOnnxKaldiModelConfig { model_dir: ptr::null() },
+                    };
+                    create(&config(extended, args, keywords))
+                }
+            }
+        }
+    }
+
+    #[cfg(all(test, target_pointer_width = "64"))]
+    #[test]
+    fn sherpa_keyword_layout_matches_release_c_headers() {
+        use std::mem::{offset_of, size_of};
+        type Config203 = SherpaOnnxKeywordSpotterConfig<SherpaOnnxOnlineModelConfig>;
+        type Config204 = SherpaOnnxKeywordSpotterConfig<OnlineModel204>;
+        assert_eq!(size_of::<SherpaOnnxOnlineModelConfig>(), 136);
+        assert_eq!(offset_of!(OnlineModel204, kaldi), 136);
+        assert_eq!(size_of::<OnlineModel204>(), 144);
+        assert_eq!(size_of::<Config203>(), 184);
+        assert_eq!(size_of::<Config204>(), 192);
+        assert_eq!(offset_of!(Config203, max_active_paths), 144);
+        assert_eq!(offset_of!(Config204, max_active_paths), 152);
+        assert_eq!(offset_of!(Config203, keywords_buf), 168);
+        assert_eq!(offset_of!(Config204, keywords_buf), 176);
+        assert_eq!(offset_of!(Config203, keywords_buf_size), 176);
+        assert_eq!(offset_of!(Config204, keywords_buf_size), 184);
+        assert_eq!(size_of::<SherpaOnnxKeywordResult>(), 56);
+        assert_eq!(size_of::<SherpaOnnxVadModelConfig>(), 88);
+    }
+
     type FnDestroyKws = unsafe extern "C" fn(*mut c_void);
     type FnCreateStream = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
     type FnDestroyStream = unsafe extern "C" fn(*mut c_void);
@@ -476,7 +569,7 @@ mod sherpa_ffi {
                 Ok(Self {
                     _ort_handle: ort_handle,
                     _api_handle: api_handle,
-                    create_kws: load_sym(api_handle, "SherpaOnnxCreateKeywordSpotter")?,
+                    create_kws: FnCreateKws::load(api_handle)?,
                     destroy_kws: load_sym(api_handle, "SherpaOnnxDestroyKeywordSpotter")?,
                     create_stream: load_sym(api_handle, "SherpaOnnxCreateKeywordStream")?,
                     destroy_stream: load_sym(api_handle, "SherpaOnnxDestroyOnlineStream")?,
@@ -535,44 +628,30 @@ mod sherpa_ffi {
             let c_provider = CString::new("cpu").unwrap();
             let c_kw_buf = CString::new(kw_buf.as_bytes()).map_err(|_| "invalid keyword buffer")?;
 
-            let cfg = SherpaOnnxKeywordSpotterConfig {
-                feat_config: SherpaOnnxFeatureConfig {
-                    sample_rate: 16_000,
-                    feature_dim: 80,
+            let model = SherpaOnnxOnlineModelConfig {
+                transducer: SherpaOnnxOnlineTransducerModelConfig {
+                    encoder: c_encoder.as_ptr(),
+                    decoder: c_decoder.as_ptr(),
+                    joiner: c_joiner.as_ptr(),
                 },
-                model_config: SherpaOnnxOnlineModelConfig {
-                    transducer: SherpaOnnxOnlineTransducerModelConfig {
-                        encoder: c_encoder.as_ptr(),
-                        decoder: c_decoder.as_ptr(),
-                        joiner: c_joiner.as_ptr(),
-                    },
-                    paraformer: SherpaOnnxOnlineParaformerModelConfig {
-                        encoder: ptr::null(),
-                        decoder: ptr::null(),
-                    },
-                    zipformer2_ctc: SherpaOnnxOnlineZipformer2CtcModelConfig { model: ptr::null() },
-                    tokens: c_tokens.as_ptr(),
-                    num_threads: args.threads,
-                    provider: c_provider.as_ptr(),
-                    debug: 0,
-                    model_type: ptr::null(),
-                    modeling_unit: ptr::null(),
-                    bpe_vocab: ptr::null(),
-                    tokens_buf: ptr::null(),
-                    tokens_buf_size: 0,
-                    nemo_ctc: SherpaOnnxOnlineNemoCtcModelConfig { model: ptr::null() },
-                    t_one_ctc: SherpaOnnxOnlineToneCtcModelConfig { model: ptr::null() },
+                paraformer: SherpaOnnxOnlineParaformerModelConfig {
+                    encoder: ptr::null(),
+                    decoder: ptr::null(),
                 },
-                max_active_paths: 8,
-                num_trailing_blanks: 1,
-                keywords_score: args.keywords_score,
-                keywords_threshold: args.keywords_threshold,
-                keywords_file: ptr::null(),
-                keywords_buf: c_kw_buf.as_ptr(),
-                keywords_buf_size: kw_buf.len() as c_int,
+                zipformer2_ctc: SherpaOnnxOnlineZipformer2CtcModelConfig { model: ptr::null() },
+                tokens: c_tokens.as_ptr(),
+                num_threads: args.threads,
+                provider: c_provider.as_ptr(),
+                debug: 0,
+                model_type: ptr::null(),
+                modeling_unit: ptr::null(),
+                bpe_vocab: ptr::null(),
+                tokens_buf: ptr::null(),
+                tokens_buf_size: 0,
+                nemo_ctc: SherpaOnnxOnlineNemoCtcModelConfig { model: ptr::null() },
+                t_one_ctc: SherpaOnnxOnlineToneCtcModelConfig { model: ptr::null() },
             };
-
-            let kws = unsafe { (api.create_kws)(&cfg) };
+            let kws = unsafe { api.create_kws.create(model, args, &c_kw_buf) };
             if kws.is_null() {
                 return Err("SherpaOnnxCreateKeywordSpotter returned NULL".to_string());
             }
