@@ -550,11 +550,15 @@ fn wall_entities<'p>(
             continue;
         };
         let id = text_or(row, pyo3::intern!(py, "entity_id"), empty)?;
-        let Some((domain, _)) = id.to_str()?.split_once('.') else {
+        // A malformed escaped string belongs to one device. Never collapse
+        // the complete dashboard or invent a replacement control identifier.
+        let Some((domain, _)) = id.to_str().ok().and_then(|s| s.split_once('.')) else {
             continue;
         };
         let state = text_or(row, pyo3::intern!(py, "state"), empty)?;
-        let value = state.to_str()?;
+        let Ok(value) = state.to_str() else {
+            continue;
+        };
         let attrs = || -> PyResult<Dict<'p>> {
             Ok(row
                 .get_item(pyo3::intern!(py, "attributes"))?

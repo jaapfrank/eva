@@ -800,3 +800,17 @@ def test_wall_releases_inventory_before_waiting_for_calendars(tmp_path: Path, mo
     build_wall_dashboard_snapshot(store=WallDashboardStore(tmp_path / "wall.json"),
                                   family_board={}, ha_requester=request, family_calendar_entity="calendar.home")
     assert released == [True]
+
+
+def test_malformed_device_text_does_not_hide_unrelated_cards() -> None:
+    from eva.application.task_runtime import engine
+
+    rows = [
+        {"entity_id": "light.fixture", "state": "on"},
+        {"entity_id": "timer.clock", "state": "bad\ud800"},
+        {"entity_id": "light.\udfff", "state": "on"},
+        {"entity_id": "weather.fixture", "state": "cloudy"},
+    ]
+    weather, _, controls, timers, _, _ = engine().wall_entities(rows, set(), lambda *_: None)
+    assert [row["entity_id"] for row in controls] == ["light.fixture"]
+    assert weather["entity_id"] == "weather.fixture" and timers == []
