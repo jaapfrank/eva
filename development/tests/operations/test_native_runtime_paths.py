@@ -1,4 +1,4 @@
-"""Cross-check each optional native path with the shipped fallback."""
+"""Check the production Rust routes against synthetic reference values."""
 import json
 import math
 import random
@@ -13,14 +13,24 @@ from eva.operations import native_rust_bridge as bridge
 
 
 def test_worker_tables() -> None:
+    from eva.application.task_runtime import engine
+
     for size in range(1, 5):
-        rows = bridge.worker_release_orders(size)
+        rows = engine().worker_release_orders(size)
         assert rows == tuple(tuple((i + j) % size for j in range(size)) for i in range(size))
     for interval in (0.05, 0.19, 0.2, 0.5, 1.0, 4.9, 5.0):
         for multi in (False, True):
-            actual = bridge.worker_idle_delays(interval, multi)
-            with patch.object(bridge, "get_native_rust_lib", return_value=None):
-                assert actual == bridge.worker_idle_delays(interval, multi)
+            ceiling = max(interval, 0.75) if multi else 2.5
+            assert engine().worker_idle_delays(interval, multi) == tuple(
+                interval if interval < 0.2 or i <= 4 else min(ceiling, interval * 1.5 ** (i - 4))
+                for i in range(11)
+            )
+    for size in (0, 5):
+        with pytest.raises(ValueError):
+            engine().worker_release_orders(size)
+    for value in (0.0, math.nan, math.inf, 5.01):
+        with pytest.raises(ValueError):
+            engine().worker_idle_delays(value, False)
 
 
 def test_native_voiceprint_matches_reference() -> None:
@@ -41,8 +51,6 @@ def test_native_voiceprint_matches_reference() -> None:
 
 
 def test_inventory_projection_preserves_nulls_and_raw_values() -> None:
-    if not hasattr(bridge.get_native_rust_lib(), "eva_inventory_v1"):
-        pytest.skip("needs the native inventory ABI")
     rows: list[dict[str, Any]] = [
         {"entity_id": "light.demo", "state": "on", "attributes": {
             "friendly_name": "💡", "entity_id": [], "temperature": 17.123456789012345,

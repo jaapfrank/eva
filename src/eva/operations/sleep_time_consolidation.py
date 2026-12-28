@@ -29,6 +29,7 @@ import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from eva.application.task_runtime import engine
 from eva.domain.lean_policy_gate import (
     BudgetConfig,
     BudgetRequest,
@@ -54,11 +55,6 @@ SLEEP_BUDGET_CONFIG = BudgetConfig(
 CONVERSATION_IDLE_REQUIRED_SEC = 1800  # 30 minutes quiet before automatic sleep run
 TARGET_ACCEPTANCE_DAYS = 7
 
-_COMPLETED_JOB_RE = re.compile(
-    r"^(?:\[x\]|\(afgerond\)|\(klaar\)|afgerond:|klaar:|done:)\s*",
-    re.IGNORECASE,
-)
-
 
 def _utc_now(now: datetime | None = None) -> datetime:
     cur = now or datetime.now(UTC)
@@ -79,11 +75,16 @@ def _ensure_private_dir(path: Path) -> Path:
     return path
 
 
-def _read_json(path: Path) -> dict[str, Any] | None:
+def _read_json(path: Path, *, counts_only: bool = False) -> dict[str, Any] | None:
     if not path.is_file() or path.is_symlink():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        # Escaped unpaired surrogates survive json.loads but cannot be written
+        # as UTF-8. Leave the entire document untouched, including other rows.
+        if not counts_only and (r"\ud" in raw or r"\uD" in raw):
+            json.dumps(data, ensure_ascii=False).encode("utf-8")
         return data if isinstance(data, dict) else None
     except Exception:
         return None
@@ -112,46 +113,6 @@ def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
-
-
-def _token_set(text: str) -> set[str]:
-    return {w for w in re.split(r"\W+", text.lower()) if len(w) >= 3}
-
-
-def _near_duplicate(a: str, b: str) -> bool:
-    na = re.sub(r"\s+", " ", a.strip().lower())
-    nb = re.sub(r"\s+", " ", b.strip().lower())
-    if na == nb:
-        return True
-    ta, tb = _token_set(na), _token_set(nb)
-    if len(ta) >= 4 and len(tb) >= 4:
-        union = len(ta | tb)
-        if union > 0 and (len(ta & tb) / union) >= 0.85:
-            return True
-    return False
-
-
-def _dedupe_strings(items: list[str], *, max_items: int, max_chars: int | None = None) -> tuple[list[str], int]:
-    kept: list[str] = []
-    removed = 0
-    for raw in items:
-        clean = re.sub(r"\s+", " ", str(raw or "")).strip()
-        if not clean:
-            removed += 1
-            continue
-        if any(_near_duplicate(clean, prev) for prev in kept):
-            removed += 1
-            continue
-        if len(kept) >= max_items:
-            removed += 1
-            continue
-        if max_chars is not None:
-            cand_chars = sum(len(x) for x in [*kept, clean]) + len(kept) * 3
-            if cand_chars > max_chars:
-                removed += 1
-                continue
-        kept.append(clean)
-    return kept, removed
 
 
 class SleepTimeConsolidator:
@@ -316,7 +277,7 @@ class SleepTimeConsolidator:
         raw_facts = doc.get("facts")
         if not isinstance(raw_facts, list):
             return 0
-        deduped, removed = _dedupe_strings([str(x) for x in raw_facts], max_items=16)
+        deduped, removed = engine().consolidation_strings(raw_facts, 16, None)
         if removed > 0 or deduped != raw_facts:
             doc["facts"] = deduped
             _atomic_write_json_0600(path, doc)
@@ -327,42 +288,11 @@ class SleepTimeConsolidator:
         doc = _read_json(path)
         if not isinstance(doc, dict):
             return 0
-        removed_total = 0
-
-        raw_env = doc.get("environment_and_active_jobs")
-        env_in: list[str] = []
-        if isinstance(raw_env, list):
-            for item in raw_env:
-                s = str(item or "").strip()
-                if not s or _COMPLETED_JOB_RE.match(s):
-                    removed_total += 1
-                    continue
-                env_in.append(s)
-        clean_env, rem_env = _dedupe_strings(
-            env_in, max_items=MAX_ENV_CARD_ITEMS, max_chars=MAX_ENV_CARD_CHARS
+        removed_total = engine().consolidation_memory(
+            doc, (MAX_ENV_CARD_ITEMS, MAX_ENV_CARD_CHARS),
+            (MAX_PERSON_CARD_ITEMS, MAX_PERSON_CARD_CHARS), normalize_person_key,
         )
-        removed_total += rem_env
-
-        raw_prefs = doc.get("person_preferences")
-        clean_prefs: dict[str, list[str]] = {}
-        if isinstance(raw_prefs, dict):
-            for k, v in raw_prefs.items():
-                if not isinstance(k, str) or not isinstance(v, list):
-                    continue
-                pkey = normalize_person_key(k)
-                merged_for_key = [*clean_prefs.get(pkey, []), *(str(x) for x in v)]
-                dedup_v, rem_v = _dedupe_strings(
-                    merged_for_key,
-                    max_items=MAX_PERSON_CARD_ITEMS,
-                    max_chars=MAX_PERSON_CARD_CHARS,
-                )
-                removed_total += rem_v
-                if dedup_v:
-                    clean_prefs[pkey] = dedup_v
-
         if removed_total > 0:
-            doc["environment_and_active_jobs"] = clean_env
-            doc["person_preferences"] = clean_prefs
             doc["updated_at"] = _iso(_utc_now())
             _atomic_write_json_0600(path, doc)
         return removed_total
@@ -416,23 +346,8 @@ class SleepTimeConsolidator:
         if not isinstance(doc, dict) or not isinstance(doc.get("items"), dict):
             return 0
         items_map: dict[str, Any] = doc["items"]
-        seen_sigs: set[str] = set()
-        kept: dict[str, Any] = {}
-        removed = 0
-        for item_id, rec in items_map.items():
-            if not isinstance(rec, dict):
-                removed += 1
-                continue
-            sig = (
-                f"{str(rec.get('category') or '').strip().lower()}|"
-                f"{re.sub(r'\\s+', ' ', str(rec.get('title') or '').strip().lower())}|"
-                f"{re.sub(r'\\s+', ' ', str(rec.get('content') or '').strip().lower())}"
-            )
-            if sig in seen_sigs:
-                removed += 1
-                continue
-            seen_sigs.add(sig)
-            kept[item_id] = rec
+        kept = engine().consolidation_knowledge(items_map)
+        removed = len(items_map) - len(kept)
         if removed > 0:
             doc["items"] = kept
             _atomic_write_json_0600(path, doc)
@@ -447,15 +362,8 @@ class SleepTimeConsolidator:
             ledger_doc = _read_json(ledger_path)
             if isinstance(ledger_doc, dict) and isinstance(ledger_doc.get("tasks"), list):
                 now_ms = int(now_utc.timestamp() * 1000)
-                cutoff_ms = now_ms - 48 * 3600 * 1000
                 originals = ledger_doc["tasks"]
-                tasks = [
-                    task_status_record(t, now_ms) for t in originals
-                    if isinstance(t, dict) and isinstance(t.get("task_id"), str) and t["task_id"]
-                ]
-                kept_tasks = [
-                    t for t in tasks if t["status"] == "running" or t["updated_epoch_ms"] >= cutoff_ms
-                ][:36]
+                kept_tasks = engine().consolidation_tasks(originals, now_ms, task_status_record)
                 removed += len(originals) - len(kept_tasks)
                 if kept_tasks != originals:
                     _atomic_write_json_0600(ledger_path, {
@@ -528,59 +436,23 @@ class SleepTimeConsolidator:
         self, now_utc: datetime, *, pruned_today: int, persist: bool
     ) -> dict[str, Any]:
         local_date = self._local_dt(now_utc).strftime("%Y-%m-%d")
-        pc_doc = _read_json(self.mp_dir / "owner-person-card.json") or {}
-        hwm_doc = _read_json(self.mp_dir / "hermes-working-memory.json") or {}
-        sk_doc = _read_json(self.mp_dir / "learned-skills-index.json") or {}
-        vp_doc = _read_json(self.mp_dir / "biometric-voiceprints.json") or {}
-        ledger_doc = _read_json(self.mp_dir / "task-ledger.json") or {}
-
-        cutoff_24h_ms = int((now_utc.timestamp() - 24 * 3600) * 1000)
-        failed_24h = sum(
-            1
-            for t in (ledger_doc.get("tasks") or [])
-            if isinstance(t, dict)
-            and t.get("status") == "failed"
-            and int(t.get("updated_epoch_ms") or 0) >= cutoff_24h_ms
+        ledger_path = self.mp_dir / "task-ledger.json"
+        ledger = _read_json(ledger_path, counts_only=True)
+        day_entry = engine().consolidation_metrics(
+            _read_json(self.mp_dir / "owner-person-card.json", counts_only=True) or {},
+            _read_json(self.mp_dir / "hermes-working-memory.json", counts_only=True) or {},
+            _read_json(self.mp_dir / "learned-skills-index.json", counts_only=True) or {},
+            _read_json(self.mp_dir / "biometric-voiceprints.json", counts_only=True) or {},
+            ledger or {}, ledger is not None or not (ledger_path.exists() or ledger_path.is_symlink()),
+            int((now_utc.timestamp() - 24 * 3600) * 1000),
         )
+        day_entry.update(date=local_date, updated_at=_iso(now_utc), usage_observed=None,
+                         consolidation_pruned=pruned_today, rust_edge_active=self._probe_live_rust_edge_active())
 
-        items = pc_doc.get("entries" if pc_doc.get("contract") == "EvaOwnerPersonCard/v2" else "facts")
-        pc_facts = len(items) if isinstance(items, list) else 0
-        wm_jobs = (
-            len(hwm_doc.get("environment_and_active_jobs") or [])
-            if isinstance(hwm_doc.get("environment_and_active_jobs"), list)
-            else 0
-        )
-        skills_cnt = len(sk_doc.get("skills") or {}) if isinstance(sk_doc.get("skills"), dict) else 0
-        voice_members = len(vp_doc.get("profiles") or {}) if isinstance(vp_doc.get("profiles"), dict) else 0
-        rust_edge_live = self._probe_live_rust_edge_active()
-
-        day_entry = {
-            "date": local_date,
-            "updated_at": _iso(now_utc),
-            "day_healthy": failed_24h == 0,
-            "usage_observed": None,
-            "person_card_facts": pc_facts,
-            "working_memory_jobs": wm_jobs,
-            "learned_skills": skills_cnt,
-            "enrolled_voiceprint_members": voice_members,
-            "failed_tasks_24h": failed_24h,
-            "consolidation_pruned": pruned_today,
-            "rust_edge_active": rust_edge_live,
-        }
-
-        existing = _read_json(self.fase5b_file) or {}
-        history_map: dict[str, dict[str, Any]] = {}
-        for item in existing.get("daily_log") or []:
-            if isinstance(item, dict) and isinstance(item.get("date"), str):
-                key = item["date"]
-                history_map[key] = (item if key not in history_map else
-                                    {"date": key, "day_healthy": False, "duplicate": True})
-        if persist or local_date not in history_map:
-            prev_pruned = int((history_map.get(local_date) or {}).get("consolidation_pruned") or 0)
-            day_entry["consolidation_pruned"] = prev_pruned + pruned_today
-            history_map[local_date] = day_entry
-
-        ordered_days = [history_map[k] for k in sorted(history_map.keys())][-14:]
+        existing = _read_json(self.fase5b_file)
+        damaged = existing is None and self.fase5b_file.exists()
+        existing = existing or {}
+        ordered_days = engine().consolidation_history(existing.get("daily_log") or [], day_entry, persist)
         snap = {
             "contract": "EvaFase5BAcceptance/v1",
             "updated_at": _iso(now_utc),
@@ -589,7 +461,10 @@ class SleepTimeConsolidator:
         }
         self._verify_streak(snap, now_utc, recording=persist)
         day_entry["day_healthy"] = bool(snap["consecutive_healthy_days"])
-        if persist:
+        if damaged:
+            snap.update(consecutive_healthy_days=0, ready_for_owner_signoff=False)
+            day_entry["day_healthy"] = False
+        elif persist:
             _atomic_write_json_0600(self.fase5b_file, snap)
         return snap
 

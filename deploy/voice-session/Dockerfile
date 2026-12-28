@@ -1,7 +1,7 @@
 FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS text
 WORKDIR /build
 COPY native/eva-text-rs native/eva-text-rs
-COPY native/eva-native-rs/src/wyoming.rs native/eva-native-rs/src/voiceprint.rs native/eva-native-rs/src/speaker.rs native/eva-native-rs/src/enroll.rs native/eva-native-rs/src/neural.rs native/eva-native-rs/src/speech_pcm.rs native/eva-native-rs/src/
+COPY native/eva-native-rs/src/inventory.rs native/eva-native-rs/src/schedule.rs native/eva-native-rs/src/wyoming.rs native/eva-native-rs/src/voiceprint.rs native/eva-native-rs/src/speaker.rs native/eva-native-rs/src/enroll.rs native/eva-native-rs/src/neural.rs native/eva-native-rs/src/speech_pcm.rs native/eva-native-rs/src/
 ENV PYO3_NO_PYTHON=1 CARGO_TARGET_DIR=/build/target
 RUN cargo build --locked --release --manifest-path native/eva-text-rs/Cargo.toml
 

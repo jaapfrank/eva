@@ -25,6 +25,8 @@
 !native/eva-text-rs/
 !native/eva-native-rs/
 !native/eva-native-rs/src/
+!native/eva-native-rs/src/inventory.rs
+!native/eva-native-rs/src/schedule.rs
 !native/eva-native-rs/src/wyoming.rs
 !native/eva-native-rs/src/voiceprint.rs
 !native/eva-native-rs/src/speaker.rs

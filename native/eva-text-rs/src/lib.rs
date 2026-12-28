@@ -16,6 +16,8 @@ mod reader;
 mod relevance;
 mod audio;
 mod biometrics;
+mod devices;
+mod model_adapter;
 mod voice;
 mod speech;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -289,6 +291,8 @@ fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INTERFACE_VERSION", 1)?;
     audio::register(m)?;
     biometrics::register(m)?;
+    devices::register(m)?;
+    model_adapter::register(m)?;
     voice::register(m)?;
     m.add_class::<speech::SpeechChunks>()?;
     m.add("RENDER_PARTS_VERSION", 1)?;

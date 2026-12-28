@@ -121,7 +121,7 @@ impl Attributes<'_> {
     }
 }
 
-fn project(input: &[u8], wall: bool) -> Option<Vec<u8>> {
+pub(super) fn project(input: &[u8], wall: bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len().min(64 * 1024));
     let payload = if wall {
         input

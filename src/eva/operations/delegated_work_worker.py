@@ -59,9 +59,9 @@ class DelegatedWorkWorker:
         self._releases = release if isinstance(release, tuple) else (release,)
         if not 1 <= len(self._releases) <= 4:
             raise ValueError("worker supports at most four configured releases")
-        from eva.operations.native_rust_bridge import worker_release_orders
+        from eva.application.task_runtime import engine as task_engine
 
-        self._release_orders = worker_release_orders(len(self._releases))
+        self._release_orders = task_engine().worker_release_orders(len(self._releases))
         self._release_index = 0
         self._clock = clock or (lambda: datetime.now(UTC).replace(microsecond=0))
 

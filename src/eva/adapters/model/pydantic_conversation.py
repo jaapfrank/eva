@@ -3313,103 +3313,25 @@ class PydanticConversationModel:
     def _parse_research_sse(
         response: Any,
     ) -> tuple[str, tuple[ResearchSource, ...], tuple[ResearchSource, ...]]:
-        deltas: list[str] = []
-        completed_items: dict[object, str] = {}
-        completed_parts: dict[object, str] = {}
-        final_parts: list[str] = []
-        cited: dict[str, str] = {}
-        consulted: dict[str, str] = {}
+        from importlib import import_module
 
-        def annotation_source(annotation):
-            if not isinstance(annotation, dict):
-                return
-            citation = annotation.get("url_citation", annotation)
-            if not isinstance(citation, dict):
-                return
-            url, title = citation.get("url"), citation.get("title")
-            if isinstance(url, str):
-                # A label is presentation metadata, never source identity.
-                # Keep the URL exact; ResearchSource still enforces its policy.
-                label = title.strip() if isinstance(title, str) else ""
+        def source_label(url: str, title: object, cited: bool) -> str:
+            # Preserve urllib hostname handling and the existing label policy.
+            label = title.strip() if isinstance(title, str) else ""
+            if cited:
                 if not label:
                     try:
                         label = urlparse(url).hostname or "Bron"
                     except ValueError:
                         label = "Bron"
-                cited.setdefault(url, label[:500])
+                return label[:500]
+            host = urlparse(url).hostname
+            return label or host or "Bron"
 
-        def read_part(part):
-            if not isinstance(part, dict):
-                return ""
-            annotations = part.get("annotations")
-            if isinstance(annotations, list):
-                for annotation in annotations:
-                    annotation_source(annotation)
-            text = part.get("text")
-            return text if isinstance(text, str) else ""
-
-        def read_item(item):
-            if not isinstance(item, dict):
-                return ""
-            if item.get("type") == "web_search_call":
-                action = item.get("action")
-                raw_sources = (
-                    action.get("sources") if isinstance(action, dict) else None
-                )
-                # The provider reports directly opened pages as action.url,
-                # without the sources array used by a search action.
-                if (item.get("status") == "completed" and isinstance(action, dict)
-                        and action.get("type") == "open_page"
-                        and isinstance(action.get("url"), str)):
-                    url = action["url"]
-                    consulted.setdefault(url, urlparse(url).hostname or "Bron")
-                if isinstance(raw_sources, list):
-                    for source in raw_sources:
-                        if not isinstance(source, dict):
-                            continue
-                        url = source.get("url")
-                        title = source.get("title")
-                        if isinstance(url, str):
-                            host = urlparse(url).hostname
-                            consulted.setdefault(
-                                url,
-                                title.strip()
-                                if isinstance(title, str) and title.strip()
-                                else (host or "Bron"),
-                            )
-                return
-            if item.get("type") != "message" or not isinstance(item.get("content"), list):
-                return ""
-            return "".join(read_part(part) for part in item["content"])
-
-        for kind, data in PydanticConversationModel._iter_sse_events(response, "research"):
-            if kind in {"response.output_text.delta", "response.text.delta"}:
-                delta = data.get("delta")
-                if not isinstance(delta, str):
-                    raise ConversationModelError("research text delta is invalid")
-                deltas.append(delta)
-            elif kind == "response.failed":
-                raise ConversationModelError("research provider reported failure")
-            elif kind == "response.output_text.annotation.added":
-                annotation_source(data.get("annotation"))
-            elif kind == "response.content_part.done":
-                text = read_part(data.get("part"))
-                key = (data.get("item_id", data.get("output_index")), data.get("content_index"))
-                completed_parts[key] = text
-            elif kind == "response.output_item.done":
-                item = data.get("item")
-                text = read_item(item)
-                if text:
-                    key = item.get("id", data.get("output_index", ("unidentified", len(completed_items))))
-                    completed_items[key] = text
-            elif kind == "response.completed":
-                result = data.get("response")
-                output = result.get("output") if isinstance(result, dict) else None
-                if isinstance(output, list):
-                    # A completed response is a replacement snapshot, not a delta.
-                    final_parts = [text for item in output if (text := read_item(item))]
-        fallback = final_parts or list(completed_items.values()) or list(completed_parts.values())
-        text = "".join(deltas) if deltas else "".join(fallback)
+        events = PydanticConversationModel._iter_sse_events(response, "research")
+        text, cited, consulted = import_module("eva_text_rs").collect_research_events(
+            events, source_label, ConversationModelError
+        )
         cited_sources: list[ResearchSource] = []
         for url, title in cited.items():
             try:
@@ -3419,8 +3341,6 @@ class PydanticConversationModel:
                 raise ResearchCitationError("research citation URL is invalid") from error
         consulted_sources: list[ResearchSource] = []
         for url, title in consulted.items():
-            if url in cited:
-                continue
             try:
                 consulted_sources.append(ResearchSource(title.strip(), url))
             except ValueError:

@@ -6,6 +6,32 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
+#[path = "../../eva-native-rs/src/schedule.rs"]
+mod schedule;
+
+#[pyfunction]
+fn worker_release_orders(py: Python<'_>, count: u8) -> PyResult<Bound<'_, PyTuple>> {
+    if !(1..=4).contains(&count) {
+        return Err(PyValueError::new_err("invalid worker release count"));
+    }
+    let rows = (0..count)
+        .map(|first| {
+            let packed = schedule::eva_release_order_v1(count, first);
+            PyTuple::new(py, (0..count).map(|i| ((packed >> (8 * i)) & 255) - 1))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(py, rows)
+}
+
+#[pyfunction]
+fn worker_idle_delays(py: Python<'_>, interval: f64, multi: bool) -> PyResult<Bound<'_, PyTuple>> {
+    let values = (0..=10).map(|i| schedule::eva_worker_wait_v1(interval, multi as u8, i));
+    if values.clone().any(|d| !(0.05..=5.).contains(&d)) {
+        return Err(PyValueError::new_err("invalid worker interval"));
+    }
+    PyTuple::new(py, values)
+}
+
 type Dict<'p> = Bound<'p, PyDict>;
 const API: &str = "eva.adapters.postgres.delegated_work";
 const CONTRACT: &str = "eva.contracts.delegated_work";
@@ -13,6 +39,8 @@ const DIGITAL: &str = "eva.contracts.delegated_digital_work";
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("WORK_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(worker_release_orders, m)?)?;
+    m.add_function(wrap_pyfunction!(worker_idle_delays, m)?)?;
     m.add_function(wrap_pyfunction!(work_claim, m)?)?;
     m.add_function(wrap_pyfunction!(work_start, m)?)?;
     m.add_function(wrap_pyfunction!(work_terminal, m)?)?;

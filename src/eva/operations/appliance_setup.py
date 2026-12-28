@@ -1228,19 +1228,7 @@ class ApplianceSetupService:
         provider_settings = ModelProviderSettings(
             self.runtime_root / "work" / "model-providers"
         ).read()
-        connections = [
-            {
-                "id": cid,
-                "kind": row.get("kind"),
-                "label": row.get("label"),
-                "model": row.get("model"),
-                "endpoint": row.get("endpoint"),
-                "check_state": row.get("check_state"),
-                "selected": provider_settings.get("selected_id") == cid,
-            }
-            for cid, row in (provider_settings.get("connections") or {}).items()
-            if isinstance(row, dict) and row.get("enabled")
-        ]
+        _, connections = _appliance_engine().stage_providers(provider_settings, bool(codex_status.get("logged_in")), False)
 
         modules_view = []
         for item in MODULE_CATALOG:
@@ -4326,22 +4314,8 @@ class ApplianceSetupService:
             return {"household": household}
         codex_status = self._codex_auth_status()
         provider_data = ModelProviderSettings(mp_dir).read()
-        connections = [
-            {
-                "id": cid,
-                "kind": row.get("kind"),
-                "label": row.get("label"),
-                "model": row.get("model"),
-                "endpoint": row.get("endpoint"),
-                "check_state": row.get("check_state"),
-                "selected": provider_data.get("selected_id") == cid,
-            }
-            for cid, row in (provider_data.get("connections") or {}).items()
-            if isinstance(row, dict) and row.get("enabled")
-        ]
-        ai_ready = bool(
-            codex_status.get("logged_in")
-            or any(c.get("check_state") == "ready" for c in connections)
+        ai_ready, connections = _appliance_engine().stage_providers(
+            provider_data, bool(codex_status.get("logged_in")), _turn_context == "reply",
         )
         runtime_health = self._runtime_health()
         if _turn_context == "reply":
@@ -4362,21 +4336,7 @@ class ApplianceSetupService:
         }
 
         welcomes_raw = _read_json_if_present(self._member_welcomes_path()) or {"records": []}
-        now_epoch = int(time.time())
-        welcome_summaries = [
-            {
-                "welcome_id": str(rec.get("welcome_id") or ""),
-                "member_name": str(rec.get("member_name") or ""),
-                "role": str(rec.get("role") or "gezin"),
-                "status": "expired"
-                if int(rec.get("expires_epoch", 0)) <= now_epoch and rec.get("status") == "pending"
-                else str(rec.get("status") or "pending"),
-                "created_at": str(rec.get("created_at") or ""),
-                "completed_at": rec.get("completed_at"),
-            }
-            for rec in (welcomes_raw.get("records") or [])
-            if isinstance(rec, dict)
-        ]
+        welcome_summaries = _appliance_engine().stage_welcomes(welcomes_raw.get("records") or [], int(time.time()))
 
         hw_info = _detect_host_hardware()
         tg_poll = self.poll_telegram_magic_link()
@@ -4467,7 +4427,7 @@ class ApplianceSetupService:
                 "language": resolve_language_profile(str(state["profile"].get("language") or "nl-NL")).code, "supported_languages": list(SUPPORTED_LANGUAGES_PUBLIC),
                 "custom_rules": user_rules, "all_rules": all_rules,
             },
-            "discovered_devices": devices[:24], "member_welcomes": welcome_summaries[:16], "device_grants": self._device_grants_list(),
+            "discovered_devices": devices[:24], "member_welcomes": welcome_summaries, "device_grants": self._device_grants_list(),
             "model": {
                 **state["model"], "codex": codex_status, "configured_api_connections": connections,
                 "api_presets": [
@@ -9051,28 +9011,7 @@ class ApplianceSetupService:
         # Private delegated-work runs and their events belong to Core's
         # owner-scoped work view, not a paired household panel or its cache.
         led = self._integration_hub().get_task_ledger(stage_only=True)
-        combined = sorted(
-            (dict(x) for x in (led.get("items") or [])),
-            key=lambda x: (
-                0 if x.get("status") == "running" else 1,
-                -int(x.get("started_epoch_ms") or 0),
-            ),
-        )
-        seen_ids: set[str] = set()
-        deduped: list[dict[str, Any]] = []
-        active_cnt = 0
-        for item in combined:
-            tid = str(item.get("task_id") or "")
-            if not tid or tid in seen_ids:
-                continue
-            seen_ids.add(tid)
-            if item.get("status") == "running":
-                active_cnt += 1
-            deduped.append(item)
-        return {
-            "active_count": active_cnt,
-            "items": deduped[:18],
-        }
+        return _appliance_engine().stage_tasks(led.get("items") or [])
 
     def clear_stage_tasks(self, *, base_origin: str | None = None) -> dict[str, Any]:
         res = self._integration_hub().clear_finished_tasks(stage_only=True)
