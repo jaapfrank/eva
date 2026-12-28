@@ -19,6 +19,7 @@ mod receipt_projection;
 mod receipt_render;
 mod receipt_slices;
 mod retention;
+mod rooms;
 mod runtime_tasks;
 mod telegram;
 mod working_budget;
@@ -32,6 +33,8 @@ const CONTEXT: &str = "eva.bootstrap.dialogue_runtime";
 #[pymodule]
 fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     runtime_tasks::register(module)?;
+    rooms::register(module)?;
+    module.add("ROOM_SIGNAL_VERSION", 1)?;
     context_plan::register(module)?;
     module.add("INTERFACE_VERSION", 2)?;
     module.add("CHANNEL_VERSION", 1)?;

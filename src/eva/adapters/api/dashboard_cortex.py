@@ -32,7 +32,6 @@ from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.application.living_entity_pulse import (
     LivingEntityPulseEngine,
 )
-from eva.application.native_fastpath import NATIVE_ACCELERATOR_ACTIVE
 from eva.contracts.living_cortex import (
     CloudProviderConfigureRequest,
     CortexStimulusRequest,
@@ -327,7 +326,7 @@ def build_cortex_state_payload(runtime: Any) -> dict[str, Any]:
         },
         "architecture": {
             "pydantic_v2_rust_core": True,
-            "native_c_simd_fastpath": NATIVE_ACCELERATOR_ACTIVE,
+            "native_c_simd_fastpath": False,  # Retain the v1 field for older dashboards.
             "household_head_regie": bool(household_head.get("members")),
             "home_proprioception_active": True,
             "holostage_multimodal_stage": True,
