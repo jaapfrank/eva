@@ -841,6 +841,8 @@ class PydanticConversationModel:
     @staticmethod
     def _receipt_model_view(output: dict[str, Any]) -> dict[str, Any]:
         """Losslessly reference duplicates in model input; keep durable receipts intact."""
+        if (engine := receipt_context.renderer()) is not None:
+            return engine.receipt_projection(output, canonical_json_bytes, hashlib.sha256)
         proof = output.get("proof")
         if (
             output.get("contract") == "EvaConversationActionReceipt/v1"
@@ -955,21 +957,7 @@ class PydanticConversationModel:
             return arguments
         return receipt.call.arguments
 
-    @staticmethod
-    def _referenced_calls(view: dict[str, Any]) -> set[str]:
-        protected: set[str] = set()
-        def protect(value: Any) -> None:
-            if isinstance(value, dict):
-                call_id = value.get("model_view_call_id")
-                if isinstance(call_id, str):
-                    protected.add(call_id)
-                for item in value.values():
-                    protect(item)
-            elif isinstance(value, list):
-                for item in value:
-                    protect(item)
-        protect(view)
-        return protected
+    _referenced_calls = staticmethod(receipt_context.referenced_calls)
 
     @staticmethod
     def _receipt_model_views(
@@ -984,6 +972,9 @@ class PydanticConversationModel:
         )
         if len(set(call_ids)) != len(call_ids):
             return local_views
+        if (engine := receipt_context.renderer()) is not None:
+            return engine.render_receipts(
+                receipts, local_views, _literal_slices, canonical_json_bytes, hashlib.sha256)
         # Preserve the current newest rendering and every literal it references.
         # The first pass uses only the existing exact-value deduplication.
         protected: set[str] = set()

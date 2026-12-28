@@ -47,6 +47,14 @@ def _load():
         ))
     ):
         raise ImportError("Incompatible Eva context planner")
+    render_version = getattr(native, "RECEIPT_RENDER_VERSION", None)
+    if render_version is not None and (
+        render_version != 1 or index_version != 1 or any(
+            not callable(getattr(native, name, None))
+            for name in ("receipt_projection", "render_receipts", "referenced_calls")
+        )
+    ):
+        raise ImportError("Incompatible Eva receipt renderer")
     return native
 
 
@@ -477,3 +485,28 @@ def progress_snapshots(receipts: tuple[ConversationActionReceipt, ...]):
            for _, (old_revision, old_ids) in snapshots[:-1]):
         return {}, None
     return {i: saved[0] for i, saved in snapshots}, (latest, revision)
+
+
+def renderer():
+    """Old binaries keep the Python projection and their existing index."""
+    return _engine if getattr(_engine, "RECEIPT_RENDER_VERSION", None) == 1 else None
+
+
+def _collect_calls(value: Any, protected: set[str]) -> None:
+    if isinstance(value, dict):
+        call_id = value.get("model_view_call_id")
+        if isinstance(call_id, str):
+            protected.add(call_id)
+        for child in value.values():
+            _collect_calls(child, protected)
+    elif isinstance(value, list):
+        for child in value:
+            _collect_calls(child, protected)
+
+
+def referenced_calls(view: dict[str, Any]) -> set[str]:
+    if (engine := renderer()) is not None:
+        return engine.referenced_calls(view)
+    protected: set[str] = set()
+    _collect_calls(view, protected)
+    return protected

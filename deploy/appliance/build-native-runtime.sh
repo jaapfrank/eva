@@ -40,6 +40,7 @@ from eva.application import task_runtime, memory_background
 from eva.adapters.model import receipt_context
 assert backend.CONTEXT_PLAN_VERSION == backend.TASK_RUNTIME_VERSION == 1
 assert task_runtime.engine is backend and receipt_context._engine is backend
+assert backend.RECEIPT_RENDER_VERSION == 1 and receipt_context.renderer() is backend
 assert memory_background._background is eva_text_rs and eva_text_rs.MEMORY_BACKGROUND_VERSION == 1
 assert all(callable(getattr(eva_text_rs, "memory_" + task)) for task in (
     "run", "services", "dream", "immediate", "reflect",

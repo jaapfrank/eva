@@ -6,17 +6,19 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 type Obj<'py> = Bound<'py, PyAny>;
-mod runtime_tasks;
 mod artifact_pages;
 mod boundary;
 mod channel;
 mod context_plan;
-mod deferred_reads;
 mod cycle;
+mod deferred_reads;
 mod preparation;
 mod receipt_index;
+mod receipt_projection;
+mod receipt_render;
 mod receipt_slices;
 mod retention;
+mod runtime_tasks;
 mod telegram;
 mod working_reads;
 const CANCEL: &str = "eva.application.cancellation";
@@ -34,6 +36,13 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("PREPARATION_VERSION", 1)?;
     module.add("CONTEXT_SELECTION_VERSION", 1)?;
     module.add("RECEIPT_INDEX_VERSION", 1)?;
+    module.add("RECEIPT_RENDER_VERSION", 1)?;
+    module.add_function(wrap_pyfunction!(receipt_render::render_receipts, module)?)?;
+    module.add_function(wrap_pyfunction!(receipt_render::referenced_calls, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        receipt_projection::receipt_projection,
+        module
+    )?)?;
     module.add_class::<receipt_index::ReceiptIndex>()?;
     module.add_function(wrap_pyfunction!(receipt_slices::literal_view, module)?)?;
     module.add_function(wrap_pyfunction!(
