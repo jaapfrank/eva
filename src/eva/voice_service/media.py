@@ -21,31 +21,15 @@ class InternalDigitalSilence:
         self.removed_samples = 0
 
     def push(self, data):
-        from array import array
         if len(data) % 2:
             raise ValueError("Speech PCM must contain whole int16 samples")
         state = (int(self.seen_signal), self.zeros, self.pending, self.removed_samples)
         native = native_cadence(bytes(data), self.limit, state)
-        if native is not None:
-            result, (seen, self.zeros, self.pending, self.removed_samples) = native
-            self.seen_signal = bool(seen)
-            return result
-        samples = array('h'); samples.frombytes(data)
-        output = array('h')
-        for value in samples:
-            if value or not self.seen_signal:
-                if value:
-                    self.seen_signal = True
-                    self.removed_samples += self.pending
-                    self.pending = self.zeros = 0
-                output.append(value)
-            else:
-                self.zeros += 1
-                if self.zeros <= self.limit:
-                    output.append(0)
-                else:
-                    self.pending += 1
-        return output.tobytes()
+        if native is None:
+            raise ValueError("Invalid digital silence state")
+        result, (seen, self.zeros, self.pending, self.removed_samples) = native
+        self.seen_signal = bool(seen)
+        return result
 
     def finish(self):
         # EOF proves excess zeros were the original tail, not an internal pause.

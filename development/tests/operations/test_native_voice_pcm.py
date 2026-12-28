@@ -1,12 +1,13 @@
 """Parity of the loaded DSP with synthetic little-endian PCM. No mic or model."""
 import asyncio
 import random
+import shutil
 import struct
 import subprocess
 import sys
+import venv
+from pathlib import Path
 from types import SimpleNamespace
-
-import pytest
 
 from eva.operations import native_rust_bridge as bridge
 from eva.operations.appliance_fastpath import _VOSK_WORKER_SCRIPT, LocalDutchWakeWordDaemon
@@ -19,8 +20,7 @@ def samples(values):
 
 def test_peak_boundaries_and_partial_frames(monkeypatch):
     gate = LocalDutchWakeWordDaemon._silero_vad_trim_pcm16
-    for native, installed in ((pcm._native(), bridge.get_native_rust_lib()), (None, None)):
-        monkeypatch.setattr(pcm, "_native", lambda: native)
+    for installed in (bridge.get_native_rust_lib(), None):
         monkeypatch.setattr(bridge, "get_native_rust_lib", lambda: installed)
         for value in (0, 14, -15, 40, -80, 90, 319, -320, 32767, -32768):
             clip = samples([value]) + bytes(3198) + b"\xff"
@@ -30,24 +30,23 @@ def test_peak_boundaries_and_partial_frames(monkeypatch):
 
 
 def test_native_worker_preserves_scalar_pcm_and_original_peak(monkeypatch):
-    if bridge.native_wake_gain(bytes(4)) is None:
-        pytest.skip("requires a current eva-native-rs build")
     monkeypatch.setattr(sys, "argv", ["worker"])
     scope = {}
     exec(_VOSK_WORKER_SCRIPT.split("whisper_model = None", 1)[0], scope)
     normalize = scope["_normalize_far_field_pcm16"]
-    scope["native_wake_gain"] = None
     rng = random.Random(1703)
     for peak in (1, 319, 320, 899, 900, 3499, 3500, 3501, 12001, 17999, 18000, 32767):
         clip = samples([peak, -peak] + [rng.randint(-peak, peak) for _ in range(4096)])
         for raw in (clip, clip + b"\xff"):
-            assert bridge.native_wake_gain(raw) == normalize(raw)
-    assert bridge.native_wake_gain(bytes(640_002)) is None
+            gain = min(6.0, 21000 / peak)
+            expected = raw
+            if 320 <= peak < 18000:
+                expected = samples([int(x[0] * gain) for x in struct.iter_unpack("<h", clip)])
+            assert normalize(raw) == (expected, peak)
+    assert normalize(bytes(640_002)) == (bytes(640_002), 0)
 
 
 def test_native_cadence_preserves_original_tail_and_soft_speech():
-    if pcm._native() is None:
-        pytest.skip("requires a current eva-native-rs build")
     values = [0]*9 + [1, -1] + [0]*11 + [-32768, 32767] + [0]*7
     for step in (1, 3, 10, len(values)):
         result = bytearray()
@@ -85,8 +84,16 @@ def test_reader_does_not_count_padding_or_rescan_to_find_bounds(monkeypatch):
 
 
 def test_isolated_display_reader_can_check_pcm_with_no_package_path(tmp_path):
+    venv.EnvBuilder(with_pip=False).create(tmp_path)
+    reader = tmp_path / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    site = subprocess.check_output(
+        [reader, "-IB", "-c", "import sysconfig; print(sysconfig.get_path('platlib'))"], text=True
+    ).strip()
+    library = pcm._native().__file__
+    assert library
+    shutil.copy2(Path(library), site)
     subprocess.run(
-        [sys.executable, "-IB", "-c",
+        [reader, "-IB", "-c",
          "import runpy, sys; peak = runpy.run_path(sys.argv[1])['peak_s16le']; "
          "assert peak(bytes((0, 128))) == 32768", display_reader.__file__],
         check=True, cwd=tmp_path, env={"LANG": "C.UTF-8"},

@@ -223,46 +223,34 @@ def test_visitor_anti_spam_lingering_gate_and_owner_classification(tmp_path: Pat
     assert stat.S_IMODE(fusion.visitor_file.stat().st_mode) == 0o600
 
 
-def test_pitch_batch_preserves_exact_voiceprint_and_skips_quiet_frames(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from eva.application.biometric_presence import _pitch_correlations_python
-    from eva.operations import native_rust_bridge as bridge
+def test_pitch_batch_preserves_exact_voiceprint_and_skips_quiet_frames() -> None:
+    from tests import native_biometrics as bridge
 
     pcm = _synth_voice_pcm16(f0_hz=183, formants_hz=(580, 1750, 2750), duration_s=0.25)
     clip = pcm + bytes(3072) + pcm
-    # Exercise the intermediate ABI on hosts that already have the full clip path.
-    monkeypatch.setattr(bridge, "native_voiceprint", lambda _: None)
-    native = bridge.native_pitch_correlations_512
-    native_available = hasattr(bridge.get_native_rust_lib(), "eva_pitch_correlations_s16le_512")
-    calls = []
-
-    def checked_batch(frames: bytes) -> list[list[float]]:
-        calls.append(len(frames) // 1024)
-        reference = [
-            _pitch_correlations_python(struct.unpack_from("<512h", frames, i))
-            for i in range(0, len(frames), 1024)
-        ]
-        rows = native(frames)
-        if native_available:
-            assert rows == reference
-        else:
-            assert rows is None
-        return reference if rows is None else rows
-
-    monkeypatch.setattr(bridge, "native_pitch_correlations_512", checked_batch)
     vector, meta = extract_pcm16_voiceprint(bytearray(clip))
-    assert calls == [meta["voiced_frames"]]
-    assert 8 <= calls[0] < (len(clip) // 2 - 512) // 256 + 1
+    frames = [clip[i:i+1024] for i in range(0, len(clip) - 1023, 512)]
+    voiced = [frame for frame in frames if sum(s*s for s in struct.unpack("<512h", frame)) >= 512 * 180**2]
+    assert 8 <= len(voiced) == meta["voiced_frames"] < len(frames)
     assert meta["pitched_frames"] > 0
-    monkeypatch.setattr(bridge, "native_pitch_correlations_512", lambda frames: None)
-    fallback, fallback_meta = extract_pcm16_voiceprint(clip)
-    assert struct.pack("<64d", *vector) == struct.pack("<64d", *fallback)
-    assert meta == fallback_meta
+    assert (vector, meta) == extract_pcm16_voiceprint(clip)
+    if hasattr(bridge.get_native_rust_lib(), "eva_pitch_correlations_s16le_512"):
+        rows = bridge.native_pitch_correlations_512(b"".join(voiced))
+        assert rows is not None and len(rows) == len(voiced)
+        for raw, row in zip(voiced, rows, strict=True):
+            values = struct.unpack("<512h", raw)
+            first = values[:256]
+            norm = sum(x*x for x in first)
+            for lag, value in enumerate(row, start=44):
+                shifted = values[lag:lag+256]
+                den = math.sqrt(norm * max(sum(x*x for x in shifted), 1))
+                assert value == (sum(a*b for a,b in zip(first, shifted))/den if norm > 1 else 0.)
+    if hasattr(bridge.get_native_rust_lib(), "eva_voiceprint_s16le_v1"):
+        assert bridge.native_voiceprint(clip) == (vector, meta)
 
 
 def test_pitch_batch_optional_abi_and_invalid_input(monkeypatch: pytest.MonkeyPatch) -> None:
-    from eva.operations import native_rust_bridge as bridge
+    from tests import native_biometrics as bridge
 
     for raw in (b"", bytes(1023), bytes(1025), bytes(1025 * 1024)):
         assert bridge.native_pitch_correlations_512(raw) is None
@@ -649,7 +637,6 @@ def test_audit_high01_and_medium01_camera_redaction_ambient_block_and_private_ca
     assert spot_res.status_code == 200
     private_card_id = spot_res.json()["card"]["card_id"]
 
-    mgr: HoloStageManager = client.app.state  # resolved on runtime; inspect via direct manager on tmp_path
     direct_mgr = HoloStageManager(tmp_path)
     t0 = datetime(2026, 11, 13, 15, 0, 0, tzinfo=UTC)
     for dt_s in (0.0, 2.0, 5.0):
@@ -745,7 +732,6 @@ def test_audit_high01_and_medium01_camera_redaction_ambient_block_and_private_ca
         ).status_code
         == 403
     )
-    _ = mgr
 
 
 def test_audit_high02_cast_approved_ip_pinning_path_allowlist_and_wallclock_deadline(tmp_path: Path) -> None:

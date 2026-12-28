@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 28 december · Eén Rust-route voor toegangsbeleid, privébezorging, audiodecodering en planning. Controleer ook de webinterface, installatie, modelkoppelingen en achtergrondtaken. Behoud functionele tests en verifieer de geleverde bibliotheken op de geïnstalleerde route. Volledige omzetting blijft open.
+Volgende stap: 28 december · Gebruik één Rust-route voor stemvergelijking, geluidsbewerking en beslissingen over achtergrondtaken. Controleer de losse schermlezer en de volledige installatie. Vervolg de omzetting van de databasekoppelingen, webinterface, installatie en modelkoppelingen.
 
 ## Voortgang
 

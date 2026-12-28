@@ -29,6 +29,7 @@ mod runtime_tasks;
 mod scheduling;
 mod telegram;
 mod timeline;
+mod work;
 mod working_budget;
 mod working_context;
 mod working_reads;
@@ -44,6 +45,7 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     runtime_tasks::register(module)?;
     scheduling::register(module)?;
     timeline::register(module)?;
+    work::register(module)?;
     rooms::register(module)?;
     microphone::register(module)?;
     module.add("ROOM_SIGNAL_VERSION", 1)?;

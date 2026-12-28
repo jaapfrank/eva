@@ -1,7 +1,7 @@
 //! Use the same Wyoming transport on the appliance, developer builds and the edge.
 //! Each PyO3 decoder owns a single connection and returns owned Python bytes.
 #[path = "../../eva-native-rs/src/wyoming.rs"]
-mod wyoming;
+pub(crate) mod wyoming;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -100,6 +100,142 @@ fn pcm_normalize<'py>(
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("WYOMING_VERSION", 1)?;
+    m.add("SPEECH_PCM_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(pcm_peak, m)?)?;
+    m.add_function(wrap_pyfunction!(pcm_wake, m)?)?;
+    m.add_function(wrap_pyfunction!(pcm_edges, m)?)?;
+    m.add_function(wrap_pyfunction!(pcm_level, m)?)?;
+    m.add_function(wrap_pyfunction!(pcm_floats, m)?)?;
+    m.add_function(wrap_pyfunction!(pcm_cadence, m)?)?;
     m.add_class::<WyomingDecoder>()?;
     m.add_function(wrap_pyfunction!(pcm_normalize, m)?)
+}
+
+#[path = "../../eva-native-rs/src/speech_pcm.rs"]
+mod speech_pcm;
+use pyo3::types::PyByteArray;
+type Bytes<'py> = Bound<'py, PyBytes>;
+
+#[pyfunction]
+fn pcm_peak(py: Python<'_>, raw: &[u8]) -> u16 {
+    py.detach(|| speech_pcm::peak(raw))
+}
+
+#[pyfunction]
+fn pcm_wake<'p>(py: Python<'p>, raw: &Bytes<'p>) -> PyResult<(Bytes<'p>, u16)> {
+    let pcm = raw.as_bytes();
+    if pcm.len() < 4 {
+        return Ok((raw.clone(), 0));
+    }
+    let peak = py.detach(|| speech_pcm::peak(pcm));
+    let Some(factor) = speech_pcm::wake_factor(peak) else {
+        return Ok((raw.clone(), peak));
+    };
+    let adjusted = PyBytes::new_with(py, pcm.len() & !1, |out| {
+        py.detach(|| speech_pcm::apply_wake(pcm, out, factor));
+        Ok(())
+    })?;
+    Ok((adjusted, peak))
+}
+
+#[pyfunction]
+fn pcm_level<'p>(
+    py: Python<'p>,
+    raw: &Bytes<'p>,
+    target: f64,
+    upper: f64,
+    lower: f64,
+    ceiling: f64,
+) -> PyResult<Bytes<'p>> {
+    if ![target, upper, lower, ceiling]
+        .into_iter()
+        .all(|v| v.is_finite() && v >= 0.)
+    {
+        return Err(PyValueError::new_err("invalid loudness bounds"));
+    }
+    let pcm = raw.as_bytes();
+    let Some(factor) = py.detach(|| speech_pcm::gain(pcm, target, upper, lower, ceiling)) else {
+        return Ok(raw.clone());
+    };
+    PyBytes::new_with(py, pcm.len() & !1, |out| {
+        py.detach(|| speech_pcm::apply_gain(pcm, out, factor));
+        Ok(())
+    })
+}
+
+#[pyfunction]
+fn pcm_edges<'p>(py: Python<'p>, raw: &Bytes<'p>) -> Bytes<'p> {
+    let pcm = raw.as_bytes();
+    if pcm.len() <= 8000 || pcm.len() % 2 != 0 {
+        return raw.clone();
+    }
+    let (a, b) = py.detach(|| speech_pcm::edges(pcm));
+    if (a, b) == (0, pcm.len()) {
+        raw.clone()
+    } else {
+        PyBytes::new(py, &pcm[a..b])
+    }
+}
+
+/// Allocate the consumer's writable, native-endian float buffer once. No
+/// Python lists or caller-supplied pointer crosses the audio boundary.
+#[pyfunction]
+fn pcm_floats<'p>(
+    py: Python<'p>,
+    pcm: &[u8],
+    whisper: bool,
+    detector: bool,
+    margin: usize,
+) -> PyResult<(Bound<'p, PyByteArray>, i32)> {
+    if pcm.len() % 2 != 0 || !matches!(margin, 0 | 2560) || (margin > 0 && (!detector || whisper)) {
+        return Err(PyValueError::new_err("invalid sample buffer"));
+    }
+    let size = (pcm.len() / 2 + margin * 2)
+        .checked_mul(4)
+        .ok_or_else(audio_format_error)?;
+    let mut status = 0;
+    let out = PyByteArray::new_with(py, size, |data| {
+        // SAFETY: this unique initialized slice has not escaped to Python.
+        // Every bit pattern is a valid f32. Require alignment and full extent.
+        let (head, buf, tail) = unsafe { data.align_to_mut::<f32>() };
+        if !head.is_empty() || !tail.is_empty() {
+            return Err(audio_format_error());
+        }
+        status = py.detach(|| {
+            if whisper {
+                i32::from(speech_pcm::whisper(pcm, buf))
+            } else {
+                i32::from(speech_pcm::prepare(pcm, detector, margin, buf))
+            }
+        });
+        Ok(())
+    })?;
+    Ok((out, status))
+}
+
+#[pyfunction]
+fn pcm_cadence<'p>(
+    py: Python<'p>,
+    raw: &Bytes<'p>,
+    limit: u64,
+    state: (u64, u64, u64, u64),
+) -> Option<(Bytes<'p>, (u64, u64, u64, u64))> {
+    let pcm = raw.as_bytes();
+    if pcm.len() % 2 != 0 {
+        return None;
+    }
+    let mut counters = [state.0, state.1, state.2, state.3];
+    let (mut output, used) = py.detach(|| {
+        let mut output = vec![0; pcm.len()];
+        let used = speech_pcm::cadence(pcm, limit, &mut counters, &mut output);
+        (output, used)
+    });
+    let count = usize::try_from(used).ok()?;
+    output.truncate(count);
+    let result = if count == pcm.len() {
+        raw.clone()
+    } else {
+        PyBytes::new(py, &output)
+    };
+    Some((result, counters.into()))
 }

@@ -21,7 +21,16 @@ impl Hit {
 }
 
 pub(super) fn profile_scores(input: &[f64], pitch: f64, refs: &[f64]) -> Option<[f64; 64]> {
-    if !(65.0..=380.0).contains(&pitch) {
+    score_rows(input, pitch, refs, false)
+}
+
+pub(super) fn score_rows(
+    input: &[f64],
+    pitch: f64,
+    refs: &[f64],
+    embedding: bool,
+) -> Option<[f64; 64]> {
+    if !(65.0..=380.0).contains(&pitch) && !(embedding && pitch == 0.) {
         return None;
     }
     let mut scores = [f64::NEG_INFINITY; 64];
@@ -47,7 +56,7 @@ pub(super) fn profile_scores(input: &[f64], pitch: f64, refs: &[f64]) -> Option<
             centroid = Some(id);
             seen[id] = true;
             exemplars = 0;
-            eligible = if row[1] > 0.0 {
+            eligible = if pitch > 0.0 && row[1] > 0.0 {
                 (12.0 * (pitch / row[1]).log2()).abs() <= 5.2
             } else {
                 let (x, y) = (input[49], row[51]);
@@ -55,7 +64,12 @@ pub(super) fn profile_scores(input: &[f64], pitch: f64, refs: &[f64]) -> Option<
             };
         }
         if eligible {
-            let score: f64 = input.iter().zip(&row[2..]).map(|(x, y)| x * y).sum();
+            // Preserve each route's original reduction order at the score boundary.
+            let score: f64 = if embedding {
+                super::neural::dot(input, &row[2..])
+            } else {
+                input.iter().zip(&row[2..]).map(|(x, y)| x * y).sum()
+            };
             if !score.is_finite() {
                 return None;
             }
@@ -114,7 +128,7 @@ fn corroborate(full: Hit, parts: [Hit; 2]) -> Option<Hit> {
     })
 }
 
-fn analyze(input: &[f64], pitch: f64, refs: &[f64], pcm: &[u8]) -> [f64; 3] {
+pub(super) fn analyze(input: &[f64], pitch: f64, refs: &[f64], pcm: &[u8]) -> [f64; 3] {
     let Some(full) = rank(input, pitch, refs) else {
         return [-2.0, 0.0, 0.0];
     };

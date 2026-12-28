@@ -24,10 +24,11 @@ from eva.adapters.postgres.operational_timeline import (
 )
 from eva.adapters.postgres.scope import PostgresScopedRole
 from eva.contracts.canonical_json import canonical_sha256
-from eva.application.work_failure_notice import PRE_CALL_DEADLINE, checked_explanation, delivery_outcome
+from eva.application.task_runtime import engine as _runtime
+from eva.application.work_failure_notice import PRE_CALL_DEADLINE, delivery_outcome
 from eva.contracts.delegated_work import (
     DelegatedWorkResult,
-    DelegatedWorkSpec, DelegatedResearchSpec, DelegatedHouseholdResearchSpec, load_delegated_work_spec, load_delegated_work_result,
+    DelegatedWorkSpec, DelegatedHouseholdResearchSpec,
     DelegatedWorkUsage,
 )
 from eva.contracts.delegated_digital_work import DelegatedHouseholdDigitalWorkSpec, DelegatedInitiativeDigitalWorkSpec
@@ -40,10 +41,6 @@ principal_bindings = metadata.tables["eva_core.principal_bindings"]
 principals = metadata.tables["eva_core.principals"]
 
 _HOUSEHOLD_WORK_TYPES = (DelegatedHouseholdResearchSpec, DelegatedHouseholdDigitalWorkSpec)
-
-_TERMINAL_STATES = frozenset(
-    {"succeeded", "verified", "failed", "ambiguous", "needs_help", "stopped"}
-)
 
 
 class DelegatedWorkStoreError(RuntimeError):
@@ -133,28 +130,7 @@ class StoredDelegatedWork:
         No new queue enum or mutable copy of the signed work specification.
         A result reference proves queue verification, not every external effect.
         """
-        if not isinstance(self.spec, DelegatedInitiativeDigitalWorkSpec):
-            return None
-        key = canonical_sha256({
-            "source": self.spec.source.model_dump(mode="json"),
-            "source_ingress_sha256": self.spec.source_ingress_sha256,
-            "intent_id": self.spec.origin.intent_id,
-            "execution_id": self.spec.execution_id,
-        })
-        verification_ref = None
-        if self.state == "verified" and self.result is not None:
-            status = "confirmed"
-            verification_ref = "delegated-result:" + canonical_sha256(self.result.to_payload())
-        elif self.call_started_at is not None:
-            # A timeout, stopped call or received-but-unverified result never
-            # certifies absence of effects and cannot grant a blind retry.
-            status = "unknown"
-        elif self.state in {"needs_help", "failed", "stopped"}:
-            status = "blocked"
-        else:
-            status = "pending"
-        return {"effect_key": key, "effect_status": status,
-                "verification_ref": verification_ref}
+        return _runtime().work_effect(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -885,6 +861,19 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
             error_fingerprint=bytes.fromhex(canonical_sha256({"error": "unstarted_profile_refresh_withdrawn"})),
             revision=work.revision + 1, updated_at=now))
 
+    def _authorize_claim(self, connection, spec):
+        """Check live bindings under the same row lock as the lease or call start."""
+        self._authorize_household(spec, connection)
+        self._native_guard(spec)
+        self._validate_owner_binding(
+            connection,
+            owner_principal_id=UUID(spec.owner_principal_id),
+            principal_binding_id=UUID(spec.principal_binding_id),
+        )
+
+    def _reject_claim(self, connection, work, now, error_code):
+        self._mark_needs_help(connection, work, now=now, error_code=error_code)
+
     def claim_next(
         self,
         *,
@@ -946,39 +935,10 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
             if row is None:
                 return None
             loaded = self._validated(connection, row)
-            lease_expires_at = min(
-                lease_expires_at,
-                _parse_timestamp(loaded.spec.deadline),
-            )
-            if now >= _parse_timestamp(loaded.spec.deadline):
-                self._mark_needs_help(
-                    connection, loaded, now=now, error_code="deadline_expired"
-                )
+            lease = _runtime().work_claim(self, connection, loaded, now, lease_expires_at)
+            if lease is None:
                 return None
-            try:
-                self._authorize_household(loaded.spec, connection)
-                self._native_guard(loaded.spec)
-                self._validate_owner_binding(
-                    connection,
-                    owner_principal_id=UUID(loaded.spec.owner_principal_id),
-                    principal_binding_id=UUID(loaded.spec.principal_binding_id),
-                )
-            except DelegatedWorkConflict:
-                self._mark_needs_help(
-                    connection, loaded, now=now, error_code="authority_revoked"
-                )
-                return None
-            maximum_claims = loaded.spec.grant.maximum_claims_before_call_start
-            next_claim = loaded.claim_count + 1
-            if next_claim > maximum_claims:
-                self._mark_needs_help(
-                    connection,
-                    loaded,
-                    now=now,
-                    error_code="claim_budget_exhausted",
-                )
-                return None
-
+            next_claim, lease_expires_at = lease
             work_result = connection.execute(
                 sa.update(delegated_work_runs)
                 .where(
@@ -1037,38 +997,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
             if row.state != "admitted":
                 return None
             loaded = self._validated(connection, row)
-            if now >= _parse_timestamp(loaded.spec.deadline):
-                self._mark_needs_help(
-                    connection, loaded, now=now, error_code="deadline_expired"
-                )
-                return None
-            try:
-                self._authorize_household(loaded.spec, connection)
-                self._native_guard(loaded.spec)
-                self._validate_owner_binding(
-                    connection,
-                    owner_principal_id=UUID(loaded.spec.owner_principal_id),
-                    principal_binding_id=UUID(loaded.spec.principal_binding_id),
-                )
-            except DelegatedWorkConflict:
-                self._mark_needs_help(
-                    connection, loaded, now=now, error_code="authority_revoked"
-                )
-                return None
-            if (
-                loaded.spec != claim.spec
-                or int(row.revision) != claim.work_revision
-                or row.attention_id != claim.attention_id
-                or row.lease_owner != claim.lease_owner
-                or row.lease_expires_at is None
-                or row.lease_expires_at < now
-            ):
-                raise DelegatedWorkConflict("delegated work claim is stale")
-            # Recheck after leasing, immediately before opening the call fence.
-            # Files may have disappeared since admission; never start the call.
-            asset_error = self._native_asset_error(loaded.spec)
-            if asset_error is not None:
-                self._mark_needs_help(connection, loaded, now=now, error_code=asset_error)
+            if not _runtime().work_start(self, connection, loaded, row.attention_id, claim, now):
                 return None
             result = connection.execute(
                 sa.update(delegated_work_runs)
@@ -1103,14 +1032,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
         self, call: DelegatedWorkCall, result: DelegatedWorkResult, *, now: datetime
     ) -> StoredDelegatedWork:
         now = _whole_second(now, label="result time")
-        if result.work_id != call.work_id or result.call_id != call.call_id:
-            raise DelegatedWorkConflict("delegated result is bound to another call")
-        if _parse_timestamp(result.completed_at) != now:
-            raise DelegatedWorkConflict("delegated result time differs from its commit")
-        if now > _parse_timestamp(call.spec.deadline):
-            raise DelegatedWorkConflict("delegated result arrived after its deadline")
-        _validate_result_version(call.spec, result)
-        _validate_usage(call.spec, result.usage, successful=True)
+        _runtime().work_result(call, result, now)
         return self._record_terminal(
             call,
             state="succeeded",
@@ -1824,6 +1746,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 guard = self._native_guard(call.spec)
             except DelegatedWorkConflict:
                 pass  # Preserve usage/result, but never complete a stopped/revoked parent.
+        # Keep serialization outside the transaction and its exclusive row lock.
         result_payload = None if result is None else result.model_dump(mode="json")
         usage_payload = usage.model_dump(mode="json")
         with self._engine.begin() as connection:
@@ -1833,26 +1756,13 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 work_id=call.work_id,
                 missing_message="delegated work call is absent",
             )
-            if loaded.state != "call_started":
-                if (
-                    loaded.state == state
-                    and loaded.call_id == call.call_id
-                    and loaded.result == result
-                    and loaded.usage == usage
-                    and loaded.error_code == error_code
-                    and loaded.error_fingerprint == error_fingerprint
-                    and self._read_failure_report(connection, loaded) == failure_report
-                ):
-                    return loaded
-                raise DelegatedWorkConflict(
-                    "delegated work already has another outcome"
-                )
-            if loaded.call_id != call.call_id or loaded.spec != call.spec:
-                raise DelegatedWorkConflict("delegated call authority differs")
-            if state == "stopped" and loaded.stop_requested_at is None:
-                raise DelegatedWorkConflict("delegated stop was not requested")
-            if state != "stopped" and loaded.stop_requested_at is not None:
-                raise DelegatedWorkConflict("delegated owner stop already won")
+            changes = _runtime().work_terminal(
+                self, connection, loaded, call,
+                (state, result, usage, error_code, error_fingerprint, failure_report),
+                (result_payload, usage_payload), now,
+            )
+            if changes is None:
+                return loaded
             work_update = connection.execute(
                 sa.update(delegated_work_runs)
                 .where(
@@ -1864,28 +1774,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                     delegated_work_runs.c.state == "call_started",
                     delegated_work_runs.c.call_id == call.call_id,
                 )
-                .values(
-                    state=state,
-                    result_payload=result_payload,
-                    result_sha256=(
-                        None
-                        if result_payload is None
-                        else bytes.fromhex(canonical_sha256(result_payload))
-                    ),
-                    usage_payload=usage_payload,
-                    usage_sha256=bytes.fromhex(canonical_sha256(usage_payload)),
-                    error_code=error_code,
-                    error_fingerprint=(
-                        None
-                        if error_fingerprint is None
-                        else bytes.fromhex(error_fingerprint)
-                    ),
-                    lease_owner=None,
-                    lease_expires_at=None,
-                    completed_at=now,
-                    revision=loaded.revision + 1,
-                    updated_at=now,
-                )
+                .values(**changes)
             )
             if work_update.rowcount != 1:
                 raise DelegatedWorkConflict("delegated outcome commit raced")
@@ -2054,190 +1943,15 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
     def validate_stored_row(row: sa.RowMapping) -> StoredDelegatedWork:
         """Validate persisted work without loading optional runtime reports."""
         try:
-            spec = load_delegated_work_spec(row.spec_payload)
-            if bytes(row.spec_sha256).hex() != canonical_sha256(row.spec_payload):
-                raise ValueError("spec hash differs")
-            result = (
-                None
-                if row.result_payload is None
-                else load_delegated_work_result(row.result_payload)
-            )
-            if result is not None:
-                _validate_result_version(spec, result)
-            usage = (
-                None
-                if row.usage_payload is None
-                else DelegatedWorkUsage.model_validate(row.usage_payload)
-            )
-            if (row.result_payload is None) != (row.result_sha256 is None):
-                raise ValueError("result hash presence differs")
-            if row.result_payload is not None and bytes(
-                row.result_sha256
-            ).hex() != canonical_sha256(row.result_payload):
-                raise ValueError("result hash differs")
-            if (row.usage_payload is None) != (row.usage_sha256 is None):
-                raise ValueError("usage hash presence differs")
-            if row.usage_payload is not None and bytes(
-                row.usage_sha256
-            ).hex() != canonical_sha256(row.usage_payload):
-                raise ValueError("usage hash differs")
-            if (
-                row.work_id != spec.work_id
-                or row.storage_episode_id != UUID(spec.episode_id)
-                or row.generation != spec.generation
-                or str(row.owner_principal_id) != spec.owner_principal_id
-                or str(row.principal_binding_id) != spec.principal_binding_id
-                or row.parent_task_id != spec.parent_task_id
-                or row.worker_name != spec.worker_name
-                or row.deadline != _parse_timestamp(spec.deadline)
-                or (result is not None and result.spec_sha256 != spec.sha256)
-                or (result is not None and result.call_id != row.call_id)
-                or (result is not None and usage != result.usage)
-                or (row.lease_owner is None) != (row.lease_expires_at is None)
-                or (row.state not in {"admitted", "call_started"}
-                    and row.lease_owner is not None)
-            ):
-                raise ValueError("delegated work bindings differ")
+            return _runtime().work_row(row)
         except (KeyError, TypeError, ValueError, sa.exc.NoResultFound) as error:
             raise DelegatedWorkStoreError("stored delegated work is corrupt") from error
-        work = StoredDelegatedWork(
-            spec=spec,
-            storage_episode_id=row.storage_episode_id,
-            title=row.title,
-            summary=row.summary,
-            worker_role=row.worker_role,
-            state=row.state,
-            claim_count=int(row.claim_count),
-            lease_owner=row.lease_owner,
-            lease_expires_at=row.lease_expires_at,
-            call_id=row.call_id,
-            result=result,
-            usage=usage,
-            error_code=row.error_code,
-            error_fingerprint=(
-                None
-                if row.error_fingerprint is None
-                else bytes(row.error_fingerprint).hex()
-            ),
-            revision=int(row.revision),
-            created_at=row.created_at,
-            updated_at=row.updated_at,
-            call_started_at=row.call_started_at,
-            completed_at=row.completed_at,
-            stop_requested_at=row.stop_requested_at,
-            retention_policy_id=row.retention_policy_id,
-            retention_until=row.retention_until,
-        )
-        return work
 
     def _card(
         self, connection: sa.Connection, work: StoredDelegatedWork, *, now: datetime
     ) -> dict[str, object]:
         del connection
-        terminal_at = work.completed_at or now
-        duration_seconds = max(
-            0, min(31_536_000, int((terminal_at - work.created_at).total_seconds()))
-        )
-        state = work.state
-        if state == "admitted":
-            active = work.lease_expires_at is not None and work.lease_expires_at >= now
-            column = "doing" if active else "todo"
-            health = "active" if active else "waiting"
-            result_status = "not_received"
-            reason = (
-                "De worker heeft de taak opgepakt."
-                if active
-                else "De taak wacht op een beschikbare worker."
-            )
-        elif state == "call_started":
-            active = work.lease_expires_at is not None and work.lease_expires_at >= now
-            column = "doing" if active else "attention"
-            health = "active" if active else "contact_lost"
-            result_status = "not_received" if active else "ambiguous"
-            if work.stop_requested_at is not None:
-                if active:
-                    reason = (
-                        "De stopopdracht is bewaard en wordt door de actieve worker "
-                        "uitgevoerd."
-                    )
-                else:
-                    reason = (
-                        "De stopopdracht is bewaard, maar het workercontact is verlopen. "
-                        "De beëindiging is niet bevestigd en Eva start de modelcall niet "
-                        "opnieuw."
-                    )
-            else:
-                reason = (
-                    "De subagent werkt aan de afgesproken taak."
-                    if active
-                    else "De modelcall begon, maar de worker heeft geen bevestigde uitkomst bewaard."
-                )
-        elif state == "succeeded":
-            column, health, result_status = "review", "finished", "awaiting_review"
-            reason = "Het resultaat is ontvangen en wacht op controle."
-        elif state == "verified":
-            column, health, result_status = "done", "finished", "approved"
-            reason = "Het ontvangen resultaat is gecontroleerd."
-        elif state in {"failed", "needs_help"}:
-            column, health, result_status = "attention", "stopped", "failed"
-            reason = (checked_explanation(work) if state == "needs_help" else None) or "De taak is veilig gestopt en vraagt aandacht."
-        elif state == "ambiguous":
-            column, result_status = "attention", "ambiguous"
-            if work.error_code == "cancelled":
-                health = "stopped"
-                reason = (
-                    "De worker is tijdens de modelrun netjes gestopt. Er is geen "
-                    "bevestigd resultaat; Eva start deze modelrun niet opnieuw."
-                )
-            else:
-                health = "contact_lost"
-                reason = checked_explanation(work) or "Ik heb nog geen bevestigd eindresultaat voor deze opdracht."
-        elif state == "stopped":
-            column, health, result_status = "done", "stopped", "stopped"
-            reason = "De taak is gestopt voordat een resultaat is goedgekeurd."
-        else:
-            raise DelegatedWorkStoreError("stored delegated work state is unknown")
-        usage = work.usage or DelegatedWorkUsage.unmeasured()
-        age = max(0, int((now - work.updated_at).total_seconds()))
-        changed = (
-            "just_now"
-            if age < 60
-            else "minutes_ago"
-            if age < 3_600
-            else "hours_ago"
-            if age < 86_400
-            else "days_ago"
-            if age < 31_536_000
-            else "unknown"
-        )
-        return {
-            "contract": "EvaWorkBoardCard/v1",
-            "schema_version": 1,
-            "title": work.title,
-            "summary": work.summary,
-            "column": column,
-            "worker_name": work.spec.worker_name,
-            "worker_role": work.worker_role,
-            "worker_health": health,
-            "attempt": work.claim_count,
-            "maximum_attempts": work.spec.grant.maximum_claims_before_call_start,
-            "deadline": work.spec.deadline,
-            "duration_seconds": duration_seconds,
-            "overdue": now > _parse_timestamp(work.spec.deadline)
-            and state not in _TERMINAL_STATES,
-            "usage": {
-                "contract": "EvaWorkBoardUsage/v1",
-                "schema_version": 1,
-                "measurement": usage.measurement,
-                "input_tokens": usage.input_tokens,
-                "output_tokens": usage.output_tokens,
-                "total_tokens": usage.total_tokens,
-                "cost_usd_micros": usage.cost_usd_micros,
-            },
-            "result_status": result_status,
-            "reason": reason,
-            "changed": changed,
-        }
+        return _runtime().work_card(work, now)
 
 
 def _bounded_text(value: str, *, maximum: int, label: str) -> str:
@@ -2248,50 +1962,13 @@ def _bounded_text(value: str, *, maximum: int, label: str) -> str:
     return value
 
 
-def _validate_result_version(spec, result):
-    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec, DelegatedDigitalWorkResult
-    if isinstance(spec, DelegatedDigitalWorkSpec) != isinstance(result, DelegatedDigitalWorkResult):
-        raise DelegatedWorkConflict("delegated result version differs from its work")
-    if result.spec_sha256 != spec.sha256:
-        raise DelegatedWorkConflict("delegated result specification differs")
-
-
 def _validate_usage(
     spec: DelegatedWorkSpec,
     usage: DelegatedWorkUsage,
     *,
     successful: bool,
 ) -> None:
-    grant = spec.grant
-    from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
-    digital = isinstance(spec, DelegatedDigitalWorkSpec)
-    if successful and usage.measurement != "measured":
-        # Existing model accounting measures token/action counters, not the
-        # owner's subscription credits. Unknown cost must remain unknown.
-        counters = (usage.completed_model_responses, usage.tool_calls,
-                    usage.input_tokens, usage.output_tokens, usage.total_tokens)
-        if not (digital and usage.measurement == "partial"
-                and all(value is not None for value in counters)
-                and usage.cost_usd_micros is None
-                and grant.maximum_cost_usd_micros is None):
-            raise DelegatedWorkConflict("successful delegated usage must be measured")
-    limits = (
-        (
-            usage.completed_model_responses,
-            grant.maximum_completed_model_responses,
-            "model response",
-        ),
-        (usage.tool_calls, grant.maximum_tool_calls if isinstance(spec, DelegatedResearchSpec) or digital else 0, "tool call"),
-        (usage.input_tokens, grant.maximum_input_tokens, "input token"),
-        (usage.output_tokens, grant.maximum_output_tokens, "output token"),
-        (usage.total_tokens, grant.maximum_total_tokens, "total token"),
-        (usage.cost_usd_micros, grant.maximum_cost_usd_micros, "cost"),
-    )
-    for actual, maximum, label in limits:
-        # A provider may report the overrun only after returning. Keep the
-        # measured failure terminal, without accepting an over-budget result.
-        if successful and actual is not None and maximum is not None and actual > maximum:
-            raise DelegatedWorkConflict(f"delegated {label} budget exceeded")
+    _runtime().work_usage(spec, usage, successful)
 
 
 def _whole_second(value: datetime, *, label: str) -> datetime:

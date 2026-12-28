@@ -17,7 +17,7 @@ fn normalize(row: &mut [f64]) -> Option<()> {
     Some(())
 }
 
-fn update(input: &[f64], dim: usize, count: usize, output: &mut [f64]) -> Option<i32> {
+pub(super) fn update(input: &[f64], dim: usize, count: usize, output: &mut [f64]) -> Option<i32> {
     let mut rows = input.chunks_exact(dim);
     let sample = rows.next()?;
     let (centroid, exemplar) = output.split_at_mut(dim);

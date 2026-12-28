@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from eva.application import biometric_presence as bio
-from eva.operations import native_rust_bridge as bridge
+from tests import native_biometrics as bridge
 from eva.operations import sherpa_speaker_bridge as sherpa
 
 
@@ -45,8 +45,11 @@ def _both(store, vector, space="sherpa512", pitch: float | None = 100.0, require
                    require_f0=required, dsp_vector=dsp)
     with patch.object(store, "_decode_snapshot", side_effect=AssertionError("unexpected Python fallback")):
         actual = store._match_vector(vector, **options)
-    with patch.object(bridge, "get_native_rust_lib", return_value=None):
-        expected = store._match_vector(vector, **options)
+    allowed = store._active_household_map(options["now"])
+    active = tuple(allowed)
+    hit = bridge.native_neural_speaker(before, active, space, vector, pitch, required, dsp)
+    assert hit is not None
+    expected = store._native_result(hit, active, allowed, space)
     assert actual == expected
     assert store.state_file.read_bytes() == before
     return actual
@@ -118,14 +121,69 @@ def test_live_match_rereads_members_and_snapshot_after_inference(store, monkeypa
     monkeypatch.setattr(sherpa, "extract_sherpa_speaker_embedding", change)
     with patch.object(store, "_decode_snapshot", wraps=store._decode_snapshot) as fallback:
         result = store.match_pcm(bytes(16000))
-    # After the neural enrollment disappeared, only the last DSP lookup uses Python.
-    fallback.assert_called_once()
+    # Both the neural and the final DSP lookup use the fresh snapshot directly.
+    fallback.assert_not_called()
     assert result["status"] == "unconfigured" and "member_id" not in result
 
 
-def test_malformed_snapshot_falls_back_without_accepting_bad_vectors(store):
+def test_malformed_snapshot_rejected_without_accepting_bad_vectors(store):
     raw = _save(store, first={"sherpa512": {"vector": [True] + [0.0] * 511}})
     for data in (raw, b"{}", raw[:-1], json.dumps(["EvaLocalVoiceprints/v1", {}]).encode()):
         assert bridge.native_neural_speaker(data, ("first",), "sherpa512", _axis(512), 100., True, None) is None
     with pytest.raises(ValueError):
         store.match_embedding(_axis(512))
+
+
+@pytest.mark.parametrize("top,second,accepted", [
+    (0.819999, 0.0, False),
+    (0.82, 0.0, True),
+    (0.96, 0.874999, True),
+    (0.96, 0.875001, False),
+    (0.96, 0.96, False),
+])
+def test_dsp_snapshot_preserves_thresholds_and_local_indices(store, top, second, accepted):
+    def reference(score):
+        return [score, math.sqrt(1 - score * score)] + [0.0] * 62
+
+    # Active order and on-disk order intentionally differ. Ignore revoked and absent IDs.
+    before = _save(store, revoked={"dsp64": {"vector": _axis(64)}},
+                   second={"dsp64": {"vector": reference(second)}},
+                   first={"dsp64": {"vector": reference(top)}})
+    now = bio._utc_now(None)
+    members = store._active_household_map(now)
+    refs = [1, 0, *bio._normalize_vector(reference(top), 64),
+            2, 0, *bio._normalize_vector(reference(second), 64)]
+    pcm = bytes(16000)
+    hit = bridge.live_speaker_score(_axis(64), 100.0, refs, pcm)
+    assert hit is not None
+    with patch.object(store, "_decode_snapshot", side_effect=AssertionError("unexpected Python decode")):
+        live = store._match_vector(_axis(64), space="dsp64", observed_f0_hz=100.0,
+                                   require_f0=True, live_pcm=pcm, now=now)
+        embedded = store.match_embedding(_axis(64), now=now)
+        no_pitch = store._match_vector(_axis(64), space="dsp64", require_f0=True, live_pcm=pcm, now=now)
+    assert live == store._native_result(hit, tuple(members), members, "dsp64")
+    assert no_pitch["reason"] == "f0_pitch_mismatch" and "member_id" not in no_pitch
+    for result in (live, embedded):
+        assert result.get("member_id") == ("first" if accepted else None)
+        assert result["evidence_kind"] == "voice_similarity_candidate_not_authentication"
+    assert store.state_file.read_bytes() == before
+
+
+def test_invalid_snapshot_cannot_turn_into_a_live_identity(store):
+    invalid = _save(store, first={"dsp64": {"vector": _axis(64)}},
+                    second={"dsp64": {"vector": [True] + [0.0] * 63}})
+    live = store._match_vector(_axis(64), space="dsp64", observed_f0_hz=100,
+                               require_f0=True, live_pcm=bytes(12000), now=bio._utc_now(None))
+    assert live["status"] == "unknown_voice" and "member_id" not in live
+    assert store.state_file.read_bytes() == invalid
+
+
+def test_escaped_identity_keeps_original_position_after_unenrolled_members(store):
+    import json
+    enrolled = 'josé"huis'
+    raw = _save(store, **{enrolled: {"sherpa512": _reference(1.0)}})
+    active = json.dumps([f"other{i}" for i in range(65)] + [enrolled]).encode("ascii")
+    engine = bio._biometrics()
+    assert engine.speaker_spaces(raw, active) == ["sherpa512"]
+    hit = engine.speaker_score(raw, active, "sherpa512", _axis(512), 100.0, 0)
+    assert hit is not None and hit[0] == 65

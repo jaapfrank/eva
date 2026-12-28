@@ -24,14 +24,15 @@ def test_worker_tables() -> None:
 
 
 def test_native_voiceprint_matches_reference() -> None:
-    if not hasattr(bridge.get_native_rust_lib(), "eva_voiceprint_s16le_v1"):
+    from tests import native_biometrics as edge
+    if not hasattr(edge.get_native_rust_lib(), "eva_voiceprint_s16le_v1"):
         pytest.skip("needs the complete native clip ABI")
     rng = random.Random(758)
     voice = b"".join(struct.pack("<h", round(7500 * math.sin(i * 0.1))) for i in range(16000))
     for clip in (voice, voice[:6400], bytes(4096) + voice, voice * 10, rng.randbytes(32000)):
-        actual = bridge.native_voiceprint(clip)
+        actual = edge.native_voiceprint(clip)
         assert actual is not None
-        with patch.object(bridge, "native_voiceprint", return_value=None):
+        with patch.object(bridge, "get_native_rust_lib", return_value=None):
             reference, details = extract_pcm16_voiceprint(clip)
         assert actual[1] == details
         assert math.dist(actual[0], reference) < 1e-10

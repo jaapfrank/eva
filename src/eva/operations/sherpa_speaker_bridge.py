@@ -13,7 +13,6 @@ Provides:
 
 from __future__ import annotations
 
-from array import array
 import ctypes
 import io
 import json
@@ -35,24 +34,7 @@ SHERPA_ALLOWED_DIMS: frozenset[int] = frozenset({192, 256, 512})
 def _sherpa_input(pcm: bytes, *, detector: bool, margin: int = 0) -> ctypes.Array[ctypes.c_float] | None:
     """Feed Sherpa directly from a bounded float32 buffer, even for the padded VAD retry."""
     native = native_rust_bridge.native_sherpa_input(pcm, detector=detector, margin=margin)
-    if native is not None:
-        return native if len(native) else None
-    if detector:
-        pcm = normalize_pcm16_loudness(pcm, target_rms=4800.0, max_gain=5.0)
-    samples = array("h", pcm)
-    if array("h", [1]).tobytes() != b"\x01\x00":
-        samples.byteswap()
-    peak = max(abs(min(samples)), abs(max(samples))) if samples else 0
-    if peak < 320:
-        return None
-    out = (ctypes.c_float * (len(samples) + margin * 2))()
-    if detector:
-        out[margin:margin + len(samples)] = [s / 32768.0 for s in samples]
-    else:
-        gain = min(5.0, 20000.0 / float(peak)) if peak < 16000 else 1.0
-        scale = gain / 32768.0
-        out[:] = [max(-1.0, min(1.0, float(s) * scale)) for s in samples]
-    return out
+    return native or None
 
 
 class _SherpaSpeakerExtractorConfig(ctypes.Structure):
@@ -512,22 +494,7 @@ def _trim_speaker_edges(speech: bytes, sample_rate: int) -> bytes:
     minimum = sample_rate // 4 * 2  # 250 ms of original PCM16
     if sample_rate != 16000 or len(speech) <= minimum or len(speech) % 2:
         return speech
-    native = native_rust_bridge.native_speaker_edges(speech)
-    if native is not None:
-        return native
-    samples = array("h", speech)
-    if array("h", [1]).tobytes() != b"\x01\x00":
-        samples.byteswap()
-    frame = sample_rate // 50  # 20 ms
-    power: list[float] = []
-    for offset in range(0, len(samples), frame):
-        chunk = samples[offset:offset + frame]
-        power.append(sum(x * x for x in chunk) / len(chunk))
-    threshold = max(power) * 0.04**2  # 4% of peak frame RMS, independent of mic gain
-    start = next(i for i, p in enumerate(power) if p >= threshold)
-    tail = next(i for i, p in enumerate(reversed(power)) if p >= threshold)
-    clipped = speech[start * frame * 2:(len(power) - tail) * frame * 2]
-    return clipped if len(clipped) >= minimum else speech
+    return native_rust_bridge.native_speaker_edges(speech)
 
 
 def extract_sherpa_speaker_embedding(
@@ -573,31 +540,9 @@ def normalize_pcm16_loudness(
     n_bytes = len(pcm_bytes) - (len(pcm_bytes) % 2)
     if n_bytes < 64:
         return pcm_bytes
-    native = native_rust_bridge.native_speech_level(
+    return native_rust_bridge.native_speech_level(
         pcm_bytes[:n_bytes], target_rms, max_gain, min_gain, peak_ceiling
     )
-    if native is not None:
-        return native
-    samples = array("h")
-    samples.frombytes(pcm_bytes[:n_bytes])
-    if array("h", [1]).tobytes() != b"\x01\x00":
-        samples.byteswap()
-    active_sq = [float(s) * float(s) for s in samples if abs(s) >= 220]
-    if len(active_sq) < 32:
-        return pcm_bytes[:n_bytes]
-    rms = math.sqrt(sum(active_sq) / len(active_sq))
-    peak = max(abs(min(samples)), abs(max(samples)))
-    if rms < 80.0 or peak < 250:
-        return pcm_bytes[:n_bytes]
-    gain = max(min_gain, min(max_gain, target_rms / rms))
-    if peak * gain > peak_ceiling:
-        gain = min(gain, float(peak_ceiling) / float(peak))
-    if 0.94 <= gain <= 1.06:
-        return pcm_bytes[:n_bytes]
-    out = array("h", (max(-32767, min(32767, int(round(s * gain)))) for s in samples))
-    if array("h", [1]).tobytes() != b"\x01\x00":
-        out.byteswap()
-    return out.tobytes()
 
 
 def normalize_wav_bytes_loudness(wav_bytes: bytes) -> bytes:

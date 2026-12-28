@@ -481,7 +481,18 @@ def _process_environment(
         import pydantic_ai
     except ImportError:
         pytest.skip("the exact delegated worker environment is unavailable")
+    # The worker must load the same Rust build as the admitting test process.
+    # Do not inherit unrelated entries from the caller's PYTHONPATH.
+    from eva.application.task_runtime import engine as task_engine
+    import eva_text_rs
     worker_site_packages = str(Path(pydantic_ai.__file__).resolve().parents[1])
+    native_paths = []
+    for module in (task_engine(), eva_text_rs):
+        location = module.__file__
+        assert location
+        directory = str(Path(location).parent)
+        if directory not in native_paths:
+            native_paths.append(directory)
     expected_scope = external_timeline_scope(
         f"tenant:{scope_label}",
         f"installation:{scope_label}",
@@ -504,7 +515,7 @@ def _process_environment(
         "EVA_TEST_SUBAGENT_MODE": mode,
         "EVA_TEST_NOW": now,
         "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONPATH": f"{ROOT / 'src'}:{ROOT}:{worker_site_packages}",
+        "PYTHONPATH": os.pathsep.join((str(ROOT / "src"), str(ROOT), *native_paths, worker_site_packages)),
         }
     )
     if after_claim_marker is not None:
@@ -2489,3 +2500,48 @@ def test_expired_queued_work_releases_next_task_without_starting_a_call(delegate
     assert row.call_id is None
     claim = store.claim_next(worker_id="queue-test", release=release, now=now)
     assert claim is not None and claim.work_id == valid.work_id
+
+
+def test_claim_at_lease_boundary_rejects_stale_identity_and_caps_deadline(delegated_engine):
+    from eva.application.task_runtime import engine as task_engine
+
+    assert task_engine().WORK_VERSION == 1
+    label = "native-lease-boundary"
+    scope, episode, binding = _seed_authority(delegated_engine, label)
+    store = _store(delegated_engine, scope)
+    spec = _spec(label, scope, episode, binding)
+    owner = UUID(spec.owner_principal_id)
+    _admit(store, spec)
+    deadline = datetime(2026, 8, 26, 12, 10, tzinfo=UTC)
+    claim = store.claim_next(worker_id="lease", release=_release(spec),
+                             now=deadline - timedelta(seconds=2), lease_seconds=300)
+    assert claim is not None
+    work = store.load(spec.work_id, owner_principal_id=owner, principal_binding_id=binding)
+    assert work.lease_expires_at == deadline and work.claim_count == 1
+    for other in (replace(claim, attention_id=_id(label, "other")), replace(claim, work_revision=0),
+                  replace(claim, lease_owner="other")):
+        with pytest.raises(DelegatedWorkConflict, match="claim is stale"):
+            store.start_call(other, now=deadline - timedelta(seconds=1))
+    assert store.load(spec.work_id, owner_principal_id=owner, principal_binding_id=binding) == work
+    assert store.start_call(claim, now=deadline) is None
+    expired = store.load(spec.work_id, owner_principal_id=owner, principal_binding_id=binding)
+    assert expired.state == "needs_help" and expired.error_code == "deadline_expired"
+    assert expired.call_id is None and expired.lease_owner is None
+
+
+def test_claim_budget_preserves_last_valid_lease_second(delegated_engine):
+    label = "native-lease-budget"
+    scope, episode, binding = _seed_authority(delegated_engine, label)
+    store = _store(delegated_engine, scope)
+    spec = _spec(label, scope, episode, binding, maximum_claims=1)
+    owner = UUID(spec.owner_principal_id)
+    _admit(store, spec)
+    now = datetime(2026, 8, 26, 12, 0, tzinfo=UTC)
+    first = store.claim_next(worker_id="first", release=_release(spec), now=now, lease_seconds=1)
+    assert first is not None
+    assert store.claim_next(worker_id="second", release=_release(spec), now=now + timedelta(seconds=1)) is None
+    assert store.load(spec.work_id, owner_principal_id=owner, principal_binding_id=binding).lease_owner == first.lease_owner
+    assert store.claim_next(worker_id="second", release=_release(spec), now=now + timedelta(seconds=2)) is None
+    blocked = store.load(spec.work_id, owner_principal_id=owner, principal_binding_id=binding)
+    assert blocked.state == "needs_help" and blocked.error_code == "claim_budget_exhausted"
+    assert blocked.claim_count == 1 and blocked.call_id is None

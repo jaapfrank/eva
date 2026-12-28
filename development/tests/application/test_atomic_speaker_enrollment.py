@@ -10,6 +10,7 @@ import pytest
 
 from eva.application import biometric_presence as bio
 from eva.operations import native_rust_bridge as bridge
+from tests import native_biometrics as edge
 from eva.operations import sherpa_speaker_bridge as sherpa
 
 
@@ -103,7 +104,7 @@ def test_revocation_at_lock_acquisition_prevents_commit(store):
 def test_native_enrollment_matches_reference_through_replacement_and_eviction(
     store, dim
 ):
-    if not hasattr(bridge.get_native_rust_lib(), "eva_enroll_vectors_v1"):
+    if not hasattr(edge.get_native_rust_lib(), "eva_enroll_vectors_v1"):
         pytest.skip("Build eva-native-rs for enrollment tests")
     rng = random.Random(555)
     timestamp = bio._utc_now(None)
@@ -121,12 +122,10 @@ def test_native_enrollment_matches_reference_through_replacement_and_eviction(
         assert len(space["exemplars"]) == 10
         return raw
 
-    with patch.object(bridge, "native_enroll_vectors", return_value=None):
+    with patch.object(bio._biometrics(), "enroll_vectors", edge.native_enroll_vectors):
         expected = apply()
     store.state_file.unlink()
-    with patch.object(
-        bio, "_enrollment_vectors", side_effect=AssertionError("unexpected fallback")
-    ):
+    with patch.object(bridge, "get_native_rust_lib", return_value=None):
         assert apply() == expected
 
 
@@ -134,11 +133,13 @@ def test_membership_revoked_during_calculation_cannot_publish(store, monkeypatch
     enroll(store)
     before = store.state_file.read_bytes()
 
+    update = bio._biometrics().enroll_vectors
+
     def revoked(*args):
         store.household_settings.status.return_value = {"members": []}
-        return None
+        return update(*args)
 
-    monkeypatch.setattr(bridge, "native_enroll_vectors", revoked)
+    monkeypatch.setattr(bio._biometrics(), "enroll_vectors", revoked)
     with pytest.raises(PermissionError):
         enroll(store)
     assert store.state_file.read_bytes() == before

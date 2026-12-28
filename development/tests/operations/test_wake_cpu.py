@@ -53,7 +53,7 @@ def test_worker_limits_only_its_own_blas_pool(tmp_path, monkeypatch):
     assert os.environ["OPENBLAS_NUM_THREADS"] == "24"
 
 
-def test_wake_gain_is_byte_identical_to_scalar_fallback(monkeypatch):
+def test_wake_gain_is_byte_identical_to_numpy_reference(monkeypatch):
     np = pytest.importorskip("numpy")
     monkeypatch.setattr("sys.argv", ["worker"])
     scope = {}
@@ -66,7 +66,16 @@ def test_wake_gain_is_byte_identical_to_scalar_fallback(monkeypatch):
         clip = struct.pack(f"<{len(samples)}h", *samples)
         clips.extend((clip, clip + b"\x7f"))
     for raw in clips:
-        assert normalize(raw, wake_numpy=np) == normalize(raw)
+        count = len(raw) // 2
+        if count < 2:
+            assert normalize(raw) == (raw, 0)
+            continue
+        values = np.frombuffer(raw, dtype="<i2", count=count).astype(np.float64)
+        peak = int(np.abs(values).max())
+        expected = raw
+        if 320 <= peak < 18000:
+            expected = (values * min(6.0, 21000 / peak)).astype("<i2").tobytes()
+        assert normalize(raw) == (expected, peak)
 
 
 def test_whisper_inputs_match_scalar_normalization_at_every_boundary(monkeypatch):
@@ -77,7 +86,6 @@ def test_whisper_inputs_match_scalar_normalization_at_every_boundary(monkeypatch
     monkeypatch.setattr("sys.argv", ["worker"])
     scope = {}
     exec(_VOSK_WORKER_SCRIPT.split("whisper_model = None", 1)[0], scope)
-    scope["native_wake_gain"] = None
     for peak in (1, 319, 320, 899, 900, 3499, 3500, 3501, 12001, 17999, 18000, 32767, 32768):
         raw = struct.pack("<4h", -peak, -min(137, peak), min(79, peak), min(peak, 32767))
         for clip in (raw, raw + b"x"):

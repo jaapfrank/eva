@@ -8,7 +8,7 @@
 3. Zero "Wie is dit?" spam: fleeting or blurry unknown faces are ignored; only sharp, frontal, lingering
    visitors (>= 3 sharp frames and >= 4.0s dwell) appear quietly on the bounded Visitor Review card,
    retaining zero images and zero face embeddings.
-4. Sub-10ms pure-stdlib CPU 64-D Mel-cepstral + prosodic voiceprint engine (plus 192-D ECAPA-TDNN vector
+4. Local Rust CPU 64-D Mel-cepstral + prosodic voiceprint engine (plus 192-D ECAPA-TDNN vector
    compatibility) stored atomically (`0o600`) with zero cloud storage and zero vector disclosure.
 """
 
@@ -23,13 +23,13 @@ try:
 except ImportError:  # pragma: no cover - Windows host preflight
     fcntl = None  # type: ignore[assignment]
 import hashlib
+from importlib import import_module
 import json
 import math
 import os
 from pathlib import Path
 import re
 import secrets
-import struct
 import threading
 from typing import Any, Iterator, Literal
 
@@ -51,15 +51,9 @@ SHIELD_HOLD_SECONDS = 25.0
 
 MAX_PCM_BYTES = 320_000  # 10 seconds at 16 kHz mono s16le
 PCM_SAMPLE_RATE = 16_000
-FFT_SIZE = 512
-HOP_SIZE = 256
-NUM_MEL_BINS = 24
-NUM_MFCC = 16  # c1..c16 (c0 loudness excluded for volume invariance)
 NATIVE_VOICEPRINT_DIM = 64
 ECAPA_VOICEPRINT_DIM = 192
 SHERPA_VOICEPRINT_DIMS: frozenset[int] = frozenset({192, 256, 512})
-MAX_F0_SEMITONE_DIFF = 5.2  # Hard gender/pitch guard (~35% F0 ratio; blocks male<->female cross-matches)
-
 _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{1,79}$")
 MIN_SPEECH_PCM_BYTES = 8_000  # 0.25s @ 16 kHz mono s16le of Silero-confirmed speech
 SUSTAINED_WHISPER_SECONDS = 0.35  # Silero-confirmed human speech >= 0.35s always scored fail-closed
@@ -68,15 +62,12 @@ MIN_DSP_PITCHED_FRAMES = 5
 MIN_DSP_VOICING_RATIO = 0.20
 
 
-def _enrolled_household_spaces(
-    state: dict[str, Any], allowed: dict[str, dict[str, Any]]
-) -> set[str]:
-    return {
-        name for mid, entry in (state.get("profiles") or {}).items()
-        if mid in allowed and isinstance(entry, dict)
-        for name, sp in (entry.get("spaces") or {}).items()
-        if isinstance(sp, dict) and isinstance(sp.get("vector"), list) and sp["vector"]
-    }
+def _biometrics() -> Any:
+    """Load on demand so installer tools can import this module before setup."""
+    module = import_module("eva_text_rs")
+    if getattr(module, "BIOMETRICS_VERSION", None) != 1:
+        raise RuntimeError("Missing or incompatible speaker biometrics runtime")
+    return module
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -147,107 +138,6 @@ def _normalize_vector(values: list[float] | tuple[float, ...], expected_dim: int
     return tuple(v / norm for v in out)
 
 
-# Precomputed DSP tables for deterministic <8ms 16kHz Mel-cepstral + prosodic voiceprints
-def _build_dsp_tables() -> tuple[
-    tuple[float, ...],
-    tuple[int, ...],
-    tuple[tuple[tuple[int, float], ...], ...],
-    tuple[tuple[float, ...], ...],
-]:
-    hamming = tuple(0.54 - 0.46 * math.cos(2.0 * math.pi * n / (FFT_SIZE - 1)) for n in range(FFT_SIZE))
-    bits = int(math.log2(FFT_SIZE))
-    bitrev = []
-    for i in range(FFT_SIZE):
-        rev = 0
-        x = i
-        for _ in range(bits):
-            rev = (rev << 1) | (x & 1)
-            x >>= 1
-        bitrev.append(rev)
-
-    def hz_to_mel(hz: float) -> float:
-        return 2595.0 * math.log10(1.0 + hz / 700.0)
-
-    def mel_to_hz(mel: float) -> float:
-        return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
-
-    low_mel = hz_to_mel(80.0)
-    high_mel = hz_to_mel(7600.0)
-    mel_points = [
-        low_mel + i * (high_mel - low_mel) / (NUM_MEL_BINS + 1)
-        for i in range(NUM_MEL_BINS + 2)
-    ]
-    bins = [
-        min(FFT_SIZE // 2, max(1, int(math.floor((FFT_SIZE + 1) * mel_to_hz(m) / PCM_SAMPLE_RATE))))
-        for m in mel_points
-    ]
-    filterbank: list[tuple[tuple[int, float], ...]] = []
-    for m in range(1, NUM_MEL_BINS + 1):
-        f_left, f_center, f_right = bins[m - 1], bins[m], bins[m + 1]
-        if f_center <= f_left:
-            f_center = f_left + 1
-        if f_right <= f_center:
-            f_right = f_center + 1
-        weights: list[tuple[int, float]] = []
-        for k in range(f_left, min(f_right + 1, FFT_SIZE // 2 + 1)):
-            if k < f_center:
-                w = (k - f_left) / (f_center - f_left)
-            else:
-                w = (f_right - k) / (f_right - f_center)
-            if w > 0.0:
-                weights.append((k, w))
-        filterbank.append(tuple(weights))
-
-    # DCT-II basis for c1..c16 (skipping c0 energy for gain invariance)
-    dct_basis: list[tuple[float, ...]] = []
-    for k in range(1, NUM_MFCC + 1):
-        row = tuple(
-            math.cos(math.pi * k * (n + 0.5) / NUM_MEL_BINS)
-            for n in range(NUM_MEL_BINS)
-        )
-        dct_basis.append(row)
-
-    return hamming, tuple(bitrev), tuple(filterbank), tuple(dct_basis)
-
-
-_HAMMING, _BITREV, _MEL_FILTERS, _DCT_BASIS = _build_dsp_tables()
-
-
-def _fft_power_spectrum_512(windowed: list[float]) -> list[float]:
-    """In-place iterative Cooley-Tukey radix-2 FFT returning half-spectrum power [0..256]."""
-    try:
-        from eva.operations.native_rust_bridge import native_fft_power_512
-
-        fast_pow = native_fft_power_512(windowed)
-        if fast_pow is not None:
-            return fast_pow
-    except Exception:
-        pass
-    re_buf = [windowed[_BITREV[i]] for i in range(FFT_SIZE)]
-    im_buf = [0.0] * FFT_SIZE
-    length = 2
-    while length <= FFT_SIZE:
-        half = length // 2
-        angle = -2.0 * math.pi / length
-        wlen_r = math.cos(angle)
-        wlen_i = math.sin(angle)
-        for start in range(0, FFT_SIZE, length):
-            wr, wi = 1.0, 0.0
-            for j in range(half):
-                u_idx = start + j
-                v_idx = u_idx + half
-                vr = re_buf[v_idx] * wr - im_buf[v_idx] * wi
-                vi = re_buf[v_idx] * wi + im_buf[v_idx] * wr
-                ur, ui = re_buf[u_idx], im_buf[u_idx]
-                re_buf[u_idx] = ur + vr
-                im_buf[u_idx] = ui + vi
-                re_buf[v_idx] = ur - vr
-                im_buf[v_idx] = ui - vi
-                wr, wi = wr * wlen_r - wi * wlen_i, wr * wlen_i + wi * wlen_r
-        length <<= 1
-    return [re_buf[k] * re_buf[k] + im_buf[k] * im_buf[k] for k in range(FFT_SIZE // 2 + 1)]
-
-
 _ONNX_ECAPA_LOCK = threading.Lock()
 _ONNX_ECAPA_SESSION: Any | None = None
 _ONNX_ECAPA_PROBED_PATH: str | None = None
@@ -302,20 +192,6 @@ def extract_ecapa192_onnx_if_available(pcm_bytes: bytes) -> tuple[float, ...] | 
     return None
 
 
-def _pitch_correlations_python(seg: tuple[int, ...]) -> list[float]:
-    """Normalized autocorrelation for lags 44 through 222 at 16 kHz."""
-    corr_win = 256
-    norm0 = sum(float(s) * float(s) for s in seg[:corr_win])
-    if norm0 <= 1.0:
-        return [0.0] * (222 - 44 + 1)
-    corrs = []
-    for lag in range(44, 223):
-        norm_lag = sum(float(seg[i + lag]) * float(seg[i + lag]) for i in range(corr_win))
-        denom = math.sqrt(norm0 * max(norm_lag, 1.0))
-        corrs.append(sum(float(seg[i]) * float(seg[i + lag]) for i in range(corr_win)) / denom)
-    return corrs
-
-
 def extract_pcm16_voiceprint(pcm_bytes: bytes | bytearray) -> tuple[tuple[float, ...], dict[str, Any]]:
     """Extract a gain-invariant 64-D Mel-cepstral + prosodic voiceprint from 16 kHz mono s16le PCM."""
     if not isinstance(pcm_bytes, (bytes, bytearray)) or len(pcm_bytes) < 6400:
@@ -323,157 +199,15 @@ def extract_pcm16_voiceprint(pcm_bytes: bytes | bytearray) -> tuple[tuple[float,
     if len(pcm_bytes) > MAX_PCM_BYTES or len(pcm_bytes) % 2 != 0:
         raise ValueError("Ongeldige PCM-framegrootte voor lokale stemanalyse")
 
-    pcm_bytes = bytes(pcm_bytes)
-    from eva.operations.native_rust_bridge import native_voiceprint
-
-    native = native_voiceprint(pcm_bytes)
-    if native is not None:
-        return native
-    sample_count = len(pcm_bytes) // 2
-    samples = struct.unpack(f"<{sample_count}h", pcm_bytes)
-
-    # Frame-level voiced speech selection (reject silence / clicks)
-    mfcc_frames: list[tuple[float, ...]] = []
-    voiced_offsets: list[int] = []
-    spectral_tilts: list[float] = []
-    rms_values: list[float] = []
-
-    max_frames = 180  # cap CPU work to ~2.9s distributed speech frames
-    total_possible = max(0, (sample_count - FFT_SIZE) // HOP_SIZE + 1)
-    stride = max(1, total_possible // max_frames) if total_possible > max_frames else 1
-
-    for frame_idx in range(0, total_possible, stride):
-        offset = frame_idx * HOP_SIZE
-        seg = samples[offset : offset + FFT_SIZE]
-        rms = math.sqrt(sum(s * s for s in seg) / FFT_SIZE)
-        if rms < 180.0:
-            continue
-        rms_values.append(rms)
-        # Pre-emphasis + normalized amplitude + Hamming window
-        scale = 1.0 / max(rms, 1.0)
-        prev = float(seg[0]) * scale
-        windowed = [prev * _HAMMING[0]]
-        for n in range(1, FFT_SIZE):
-            cur = float(seg[n]) * scale
-            windowed.append((cur - 0.97 * prev) * _HAMMING[n])
-            prev = cur
-
-        power = _fft_power_spectrum_512(windowed)
-        mel_logs: list[float] = []
-        for filt in _MEL_FILTERS:
-            energy = sum(power[idx] * w for idx, w in filt)
-            mel_logs.append(math.log(max(energy, 1e-8)))
-
-        # Cepstral mean subtraction across bands removes channel coloration
-        band_mean = sum(mel_logs) / NUM_MEL_BINS
-        centered_mel = [m - band_mean for m in mel_logs]
-        mfcc = tuple(
-            sum(centered_mel[n] * basis[n] for n in range(NUM_MEL_BINS))
-            for basis in _DCT_BASIS
-        )
-        mfcc_frames.append(mfcc)
-
-        low_band = sum(centered_mel[:8]) / 8.0
-        high_band = sum(centered_mel[16:]) / 8.0
-        spectral_tilts.append(low_band - high_band)
-
-        voiced_offsets.append(offset)
-
-    voiced_count = len(mfcc_frames)
-    if voiced_count < 8:
-        raise ValueError("Onvoldoende stemgeluid gedetecteerd in audiofragment")
-
-    # Send the selected windows in their original order in one call per clip.
-    from eva.operations.native_rust_bridge import native_pitch_correlations_512
-
-    frames = b"".join(pcm_bytes[2 * i : 2 * (i + FFT_SIZE)] for i in voiced_offsets)
-    batch = native_pitch_correlations_512(frames)
-    pitch_lags: list[float] = []
-    for frame, offset in enumerate(voiced_offsets):
-        row = (
-            batch[frame] if batch is not None
-            else _pitch_correlations_python(samples[offset : offset + FFT_SIZE])
-        )
-        corrs = [0.0] * 44 + row
-        best_lag = max(range(44, 223), key=corrs.__getitem__)
-        best_corr = corrs[best_lag]
-        # Sub-harmonic octave check: if 2*best_lag has nearly equal correlation, true F0 is the lower pitch
-        double_lag = best_lag * 2
-        if double_lag <= 222 and corrs[double_lag] >= best_corr * 0.88:
-            best_lag = double_lag
-            best_corr = corrs[double_lag]
-        if best_corr >= 0.45:
-            interp_lag = float(best_lag)
-            if 45 <= best_lag <= 221:
-                c_l, c_0, c_r = corrs[best_lag - 1], corrs[best_lag], corrs[best_lag + 1]
-                denom_p = c_l - 2.0 * c_0 + c_r
-                if abs(denom_p) > 1e-6:
-                    delta_p = max(-0.5, min(0.5, 0.5 * (c_l - c_r) / denom_p))
-                    interp_lag = best_lag + delta_p
-            pitch_lags.append(PCM_SAMPLE_RATE / interp_lag)
-
-    # Build 64-D feature vector:
-    # [0..15]: mean MFCC c1..c16
-    # [16..31]: std MFCC c1..c16
-    # [32..47]: mean abs delta MFCC c1..c16
-    # [48..55]: quantile/prosodic pitch & spectral tilt descriptors
-    # [56..63]: higher-order formants & modulation ratios
-    means = [sum(f[d] for f in mfcc_frames) / voiced_count for d in range(NUM_MFCC)]
-    stds = [
-        math.sqrt(sum((f[d] - means[d]) ** 2 for f in mfcc_frames) / voiced_count)
-        for d in range(NUM_MFCC)
-    ]
-    if voiced_count >= 2:
-        deltas = [
-            sum(abs(mfcc_frames[t][d] - mfcc_frames[t - 1][d]) for t in range(1, voiced_count))
-            / (voiced_count - 1)
-            for d in range(NUM_MFCC)
-        ]
-    else:
-        deltas = [0.0] * NUM_MFCC
-
-    if pitch_lags:
-        sorted_f0 = sorted(pitch_lags)
-        f0_mean = sum(sorted_f0) / len(sorted_f0)
-        f0_med = sorted_f0[len(sorted_f0) // 2]
-        f0_std = math.sqrt(sum((p - f0_mean) ** 2 for p in sorted_f0) / len(sorted_f0))
-        voicing_ratio = len(sorted_f0) / voiced_count
-    else:
-        f0_mean, f0_med, f0_std, voicing_ratio = 150.0, 150.0, 10.0, 0.0
-
-    tilt_mean = sum(spectral_tilts) / voiced_count
-    tilt_std = math.sqrt(sum((x - tilt_mean) ** 2 for x in spectral_tilts) / voiced_count)
-
-    # Scale prosodic dims to comparable variance with MFCCs before L2 unit normalization
-    prosody = [
-        (f0_mean - 165.0) / 35.0,
-        (f0_med - 165.0) / 35.0,
-        f0_std / 25.0,
-        voicing_ratio * 2.0,
-        tilt_mean * 0.5,
-        tilt_std * 0.5,
-        means[0] - means[1],
-        means[1] - means[2],
-        means[2] - means[3],
-        means[3] - means[4],
-        stds[0] - stds[1],
-        stds[1] - stds[2],
-        deltas[0] - deltas[1],
-        deltas[1] - deltas[2],
-        sum(means[:4]) * 0.25,
-        sum(means[4:12]) * 0.25,
-    ]
-    raw_64 = means + stds + deltas + prosody
-    assert len(raw_64) == NATIVE_VOICEPRINT_DIM
-    vec = _normalize_vector(raw_64, NATIVE_VOICEPRINT_DIM)
-    meta = {
-        "voiced_frames": voiced_count,
-        "pitched_frames": len(pitch_lags),
-        "f0_median_hz": round(f0_med, 1) if pitch_lags else None,
-        "voicing_ratio": round(voicing_ratio, 3),
-        "rms_mean": round(sum(rms_values) / len(rms_values), 1),
+    values = _biometrics().voiceprint(bytes(pcm_bytes))
+    # Keep the original decimal rounding used in stored enrollments and pitch gates.
+    return tuple(values[:64]), {
+        "voiced_frames": int(values[64]),
+        "pitched_frames": int(values[65]),
+        "f0_median_hz": round(values[66], 1) if values[65] else None,
+        "voicing_ratio": round(values[67], 3),
+        "rms_mean": round(values[68], 1),
     }
-    return vec, meta
 
 
 @dataclass
@@ -530,85 +264,6 @@ def _speaker_sample(pcm: bytes, directory: Path) -> tuple[bytes, float | None]:
         return normalize_pcm16_loudness(speech, target_rms=4200.0, max_gain=5.0), seconds
     except Exception:
         return speech, seconds
-
-
-def _dsp_references(entries: list[tuple[str, dict[str, Any], dict[str, Any]]]) -> list[float]:
-    refs: list[float] = []
-    for index, (_, entry, sp) in enumerate(entries):
-        f0 = sp.get("f0_median_hz") or entry.get("f0_median_hz")
-        pitch = float(f0) if isinstance(f0, (float, int)) and 65 <= f0 <= 380 else 0.0
-        refs.extend((index, pitch, *_normalize_vector(sp["vector"], NATIVE_VOICEPRINT_DIM)))
-        for ex in sp.get("exemplars") or []:
-            if isinstance(ex, list) and len(ex) == NATIVE_VOICEPRINT_DIM:
-                refs.extend((index, -1.0, *_normalize_vector(ex, NATIVE_VOICEPRINT_DIM)))
-    return refs
-
-
-def _speaker_veto(
-    vector: tuple[float, ...], pitch: float, refs: list[float], candidate: int,
-    *, live_score: float | None = None,
-) -> str | None:
-    """Reject unsupported matches without ever selecting a different person."""
-    from eva.operations.native_rust_bridge import native_speaker_conflict
-
-    native = None if live_score is not None else native_speaker_conflict(vector, pitch, refs, candidate)
-    if native is not None:
-        return "ambiguous_household" if native else None
-    paired_pitch = None
-    centers: dict[int, float] = {}
-    scores: dict[int, float] = {}
-    width = NATIVE_VOICEPRINT_DIM + 2
-    eligible = False
-    for start in range(0, len(refs), width):
-        idx = int(refs[start])
-        f0 = refs[start + 1]
-        if idx == candidate and f0 >= 0:
-            paired_pitch = f0
-        ref = refs[start + 2:start + width]
-        if f0 > 0:
-            eligible = abs(12 * math.log2(pitch / f0)) <= MAX_F0_SEMITONE_DIFF
-        elif f0 == 0:
-            gap = abs(vector[49] - ref[49])
-            eligible = gap <= 0.065 and (vector[49] * ref[49] >= 0 or gap <= 0.035)
-        if eligible:
-            similarity = sum(a * b for a, b in zip(vector, ref))
-            if f0 >= 0:
-                centers[idx] = min(1.0, similarity)
-            scores[idx] = max(scores.get(idx, -1.0), min(1.0, similarity))
-    proposed = scores.get(candidate, -1.0)
-    centroid = centers.get(candidate, -1.0)
-    if any(
-        idx != candidate and score >= 0.82 and (
-            score > proposed or (
-                live_score is not None and centers.get(idx, -1.0) >= 0.82 and centers[idx] > centroid
-            )
-        )
-        for idx, score in scores.items()
-    ):
-        return "ambiguous_household"
-    if live_score is not None and paired_pitch is not None and min(centroid, proposed) < 0.82:
-        if (live_score < 0.56 + 0.085 or paired_pitch <= 0
-                or abs(12 * math.log2(pitch / paired_pitch)) > 1.0):
-            return "unsupported"
-    return None
-
-
-def _enrollment_vectors(
-    vector: tuple[float, ...], previous: list[float] | None,
-    examples: list[list[float]], count: int,
-) -> tuple[list[float], list[float], int]:
-    """Compatibility path for installations without a matching Rust library."""
-    if previous is None:
-        return list(vector), list(vector), 0
-    dim = len(vector)
-    old = _normalize_vector(previous, dim)
-    centroid = list(_normalize_vector([a * (count - 1) + b for a, b in zip(old, vector)], dim))
-    for index, example in enumerate(examples):
-        ref = _normalize_vector(example, dim)
-        if sum(a * b for a, b in zip(vector, ref)) >= 0.975:
-            changed = _normalize_vector([a * 0.5 + b * 0.5 for a, b in zip(ref, vector)], dim)
-            return centroid, list(changed), index
-    return centroid, list(vector), len(examples)
 
 
 class LocalSpeakerBiometrics:
@@ -798,8 +453,6 @@ class LocalSpeakerBiometrics:
         state: dict[str, Any], *, member_id: str, display_name: str,
         space: str, vector: tuple[float, ...], meta: dict[str, Any], now: datetime,
     ) -> dict[str, Any]:
-        from eva.operations.native_rust_bridge import native_enroll_vectors
-
         dim = len(vector)
         if {"dsp64": 64, "ecapa192": 192, "sherpa192": 192, "sherpa256": 256, "sherpa512": 512}.get(space) != dim:
             raise ValueError("Ongeldige dimensie van stemprofiel")
@@ -825,12 +478,10 @@ class LocalSpeakerBiometrics:
             if not prev_exemplars:
                 prev_exemplars.append([round(v, 6) for v in _normalize_vector(previous, dim)])
 
-        update = native_enroll_vectors(vector, previous, prev_exemplars, count)
-        if update is None:
-            _normalize_vector(vector, dim)  # Validate even a first sample.
-            new_vec, changed, slot = _enrollment_vectors(vector, previous, prev_exemplars, count)
-        else:
-            new_vec, changed, slot = update
+        if (any(type(x) not in (int, float) for x in vector)
+                or previous is not None and any(type(x) not in (int, float) for x in previous)):
+            raise ValueError("Ongeldig stemprofiel")
+        new_vec, changed, slot = _biometrics().enroll_vectors(vector, previous, prev_exemplars, count)
         rounded = [round(v, 6) for v in changed]
         if slot < len(prev_exemplars):
             prev_exemplars[slot] = rounded
@@ -898,14 +549,14 @@ class LocalSpeakerBiometrics:
         allowed = self._active_household_map(ts)
         if not self.state_file.is_file():
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
-        from eva.operations.native_rust_bridge import native_speaker_spaces
 
         with self._locked():
             snapshot = self._snapshot_unlocked()
-        spaces = native_speaker_spaces(snapshot, tuple(allowed))
-        if spaces is None:
-            spaces = _enrolled_household_spaces(self._decode_snapshot(snapshot), allowed)
+        names = _biometrics().speaker_spaces(snapshot, json.dumps(tuple(allowed)).encode("ascii"))
         del snapshot
+        if names is None:
+            return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
+        spaces = set(names)
         if not spaces:
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
 
@@ -1039,126 +690,25 @@ class LocalSpeakerBiometrics:
         dsp_vector: tuple[float, ...] | None = None,
         require_support: bool = False,
     ) -> dict[str, Any]:
-        dim = len(vec)
+        # Re-read both membership and the enrolled snapshot after inference.
+        # A stale pre-inference list must never supply an identity.
         allowed = self._active_household_map(now)
         if not self.state_file.is_file():
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
-        if space == "dsp64":
-            with self._locked():
-                state = self._read_unlocked()
-        else:
-            from eva.operations.native_rust_bridge import native_neural_speaker
-
-            with self._locked():
-                snapshot = self._snapshot_unlocked()
-            active = tuple(allowed)
-            hit = native_neural_speaker(snapshot, active, space, vec, observed_f0_hz, require_f0, dsp_vector,
-                                        require_support=require_support)
-            if hit is not None:
-                return self._native_result(hit, active, allowed, space)
-            state = self._decode_snapshot(snapshot)
-            del snapshot
-        profiles = state.get("profiles") or {}
-        eligible_entries: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
-        for mid, entry in profiles.items():
-            if mid not in allowed or not isinstance(entry, dict):
-                continue
-            sp = (entry.get("spaces") or {}).get(space)
-            if not isinstance(sp, dict) or not isinstance(sp.get("vector"), list) or len(sp["vector"]) != dim:
-                continue
-            eligible_entries.append((mid, entry, sp))
-        configured_count = len(eligible_entries)
-        if configured_count == 0:
-            return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
-
-        if live_pcm is not None and space == "dsp64" and require_f0 and observed_f0_hz is not None:
-            from eva.operations.native_rust_bridge import live_speaker_score
-
-            refs = _dsp_references(eligible_entries)
-            hit = live_speaker_score(vec, observed_f0_hz, refs, live_pcm)
-            if hit is not None:
-                return self._native_result(hit, tuple(row[0] for row in eligible_entries), allowed, space)
-
-        scored: list[tuple[float, str, str]] = []
-        divided: set[str] = set()
-        for mid, entry, sp in eligible_entries:
-            ref = _normalize_vector(sp["vector"], dim)
-            ref_f0 = sp.get("f0_median_hz") or entry.get("f0_median_hz")
-            has_ref_f0 = isinstance(ref_f0, (int, float)) and 65.0 <= float(ref_f0) <= 380.0
-            has_obs_f0 = isinstance(observed_f0_hz, (int, float)) and 65.0 <= float(observed_f0_hz) <= 380.0
-            if require_f0 and not has_obs_f0 and (space == "dsp64" or (configured_count == 1 and has_ref_f0)):
-                continue
-            if has_obs_f0 and has_ref_f0:
-                assert observed_f0_hz is not None and ref_f0 is not None
-                semitone_diff = 12.0 * abs(math.log2(float(observed_f0_hz) / float(ref_f0)))
-                if semitone_diff > MAX_F0_SEMITONE_DIFF:
-                    continue
-            elif space == "dsp64" and dim == NATIVE_VOICEPRINT_DIM:
-                if (vec[49] * ref[49] < 0.0 and abs(vec[49] - ref[49]) > 0.035) or abs(vec[49] - ref[49]) > 0.065:
-                    continue
-            cosine = max(-1.0, min(1.0, sum(a * b for a, b in zip(vec, ref))))
-            examples = sp.get("exemplars") or []
-            supporting = 0
-            for ex in examples:
-                if isinstance(ex, list) and len(ex) == dim:
-                    ex_ref = _normalize_vector(ex, dim)
-                    ex_cos = max(-1.0, min(1.0, sum(a * b for a, b in zip(vec, ex_ref))))
-                    supporting += int(ex_cos >= 0.56)
-                    if ex_cos > cosine:
-                        cosine = ex_cos
-            if require_support and len(examples) >= 2 and supporting * 2 <= len(examples):
-                divided.add(mid)
-            scored.append((cosine, mid, str(allowed[mid]["display_name"])))
-        if not scored:
-            return {"status": "unknown_voice", "reason": "f0_pitch_mismatch", "evidence_kind": VOICE_EVIDENCE_KIND}
-        scored.sort(key=lambda r: r[0], reverse=True)
-        best_cos, best_id, best_name = scored[0]
-        margin = 1.0 if len(scored) == 1 else (best_cos - scored[1][0])
-        min_cos = 0.82 if space == "dsp64" else 0.56
-        min_margin = 0.085 if len(scored) > 1 else 0.0
-        if live_pcm is not None and space == "dsp64" and len(scored) > 1 and scored[1][0] >= min_cos and margin < min_margin:
-            return {"status": "unknown_voice", "reason": "ambiguous_household", "evidence_kind": VOICE_EVIDENCE_KIND}
-        if best_cos < min_cos or margin < min_margin or (best_id in divided and best_cos < 0.56 + 0.085):
-            return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
-        # A short or unpitched clip cannot bypass a paired enrollment's
-        # corroboration merely because more than one profile is active.
-        if require_support and not (observed_f0_hz is not None and 65 <= observed_f0_hz <= 380):
-            if "dsp64" in (profiles[best_id].get("spaces") or {}):
+        with self._locked():
+            snapshot = self._snapshot_unlocked()
+        active = tuple(allowed)
+        pitch = observed_f0_hz if observed_f0_hz is not None and 65 <= observed_f0_hz <= 380 else 0.0
+        mode = 3 if require_support else int(require_f0)
+        hit = _biometrics().speaker_score(
+            snapshot, json.dumps(active).encode("ascii"), space, vec, pitch, mode, dsp_vector, live_pcm,
+        )
+        if hit is None:
+            # A damaged paired enrollment cannot silently become neural-only.
+            if require_f0 or require_support or live_pcm is not None:
                 return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
-        if dsp_vector is not None and observed_f0_hz is not None and 65 <= observed_f0_hz <= 380:
-            # Compare the same snapshot and the same audio. Ignore unregistered
-            # or inactive people and any space without a DSP reference.
-            dsp_entries = []
-            for mid, entry in profiles.items():
-                if mid not in allowed or not isinstance(entry, dict):
-                    continue
-                dsp = (entry.get("spaces") or {}).get("dsp64")
-                if isinstance(dsp, dict) and isinstance(dsp.get("vector"), list) and len(dsp["vector"]) == NATIVE_VOICEPRINT_DIM:
-                    dsp_entries.append((mid, entry, dsp))
-            ids = [row[0] for row in dsp_entries]
-            if require_support and best_id not in ids and "dsp64" in (profiles[best_id].get("spaces") or {}):
-                # A damaged paired enrollment cannot become a neural-only one.
-                return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
-            # A neural-only enrollment gets a distinct unused index. It must
-            # never be mistaken for the first available DSP profile.
-            index = ids.index(best_id) if best_id in ids else len(ids)
-            if ids:
-                refs = _dsp_references(dsp_entries)
-                veto = _speaker_veto(dsp_vector, observed_f0_hz, refs, index,
-                                     live_score=best_cos if require_support else None)
-                if veto == "ambiguous_household":
-                    return {"status": "unknown_voice", "reason": veto, "evidence_kind": VOICE_EVIDENCE_KIND}
-                if veto:
-                    return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
-        return {
-            "status": "household_voice_candidate",
-            "member_id": best_id,
-            "display_name": best_name,
-            "similarity_ppm": round(best_cos * 1_000_000),
-            "margin_ppm": round(margin * 1_000_000),
-            "space": space,
-            "evidence_kind": VOICE_EVIDENCE_KIND,
-        }
+            raise ValueError("Ongeldig stemprofiel")
+        return self._native_result(hit, active, allowed, space)
 
     def status_summary(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Public status summary without disclosing any stored voiceprint vectors."""

@@ -3,7 +3,7 @@
 use serde::Deserialize;
 
 // Both the embedded decoder and the C ABI require JSON objects, never positional arrays.
-pub(super) struct Object<T>(pub(super) T);
+pub(crate) struct Object<T>(pub(crate) T);
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Map<T>(std::marker::PhantomData<T>);

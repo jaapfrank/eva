@@ -54,10 +54,10 @@ def test_enrollment_and_match_use_only_the_same_confirmed_speech(tmp_path, monke
     assert before == store.state_file.read_bytes()
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_existing_neural_candidate_cannot_be_replaced_by_a_different_dsp_speaker(tmp_path, monkeypatch, fallback):
-    if fallback:
-        monkeypatch.setattr(native_rust_bridge, "native_speaker_conflict", lambda *args: None)
+@pytest.mark.parametrize("without_edge_library", [False, True])
+def test_existing_neural_candidate_cannot_be_replaced_by_a_different_dsp_speaker(tmp_path, monkeypatch, without_edge_library):
+    if without_edge_library:
+        monkeypatch.setattr(native_rust_bridge, "get_native_rust_lib", lambda: None)
     store = _store(tmp_path)
     for axis, name in enumerate(("one", "two")):
         for dim in [64, 512]:
@@ -94,11 +94,11 @@ def test_revocation_during_speech_processing_prevents_enrollment(tmp_path, monke
     assert not store.state_file.exists()
 
 
-@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("without_edge_library", [False, True])
 @pytest.mark.parametrize("missing", [False, True])
-def test_mixed_profiles_still_detect_a_competing_voice(tmp_path, monkeypatch, fallback, missing):
-    if fallback:
-        monkeypatch.setattr(native_rust_bridge, "native_speaker_conflict", lambda *args: None)
+def test_mixed_profiles_still_detect_a_competing_voice(tmp_path, monkeypatch, without_edge_library, missing):
+    if without_edge_library:
+        monkeypatch.setattr(native_rust_bridge, "get_native_rust_lib", lambda: None)
     store = _store(tmp_path)
     store._upsert_vector(member_id="one", display_name="one", space="sherpa512", vector=_axis(512, 0),
                          meta={"f0_median_hz": 120.0}, now=bio._utc_now(None))

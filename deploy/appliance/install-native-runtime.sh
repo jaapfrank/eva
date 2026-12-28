@@ -6,11 +6,14 @@ export PYO3_PYTHON="${1:?Geef de interpreter van de Eva-omgeving op}"
 export PATH="$HOME/.cargo/bin:$PATH"
 dir="$(cd "$(dirname "$0")" && pwd)"
 builder="$dir/build-native-runtime.sh"
-site="$("$PYO3_PYTHON" -I -c '
+platlib() {
+  "$1" -I -c '
 import sys, sysconfig
 if sys.prefix == sys.base_prefix or sys.version_info[:2] != (3, 12):
     sys.exit("De appliance vereist een eigen Python 3.12-omgeving.")
-print(sysconfig.get_path("platlib"))')"
+print(sysconfig.get_path("platlib"))'
+}
+site=$(platlib "$PYO3_PYTHON")
 bin="$(dirname "$PYO3_PYTHON")"
 key="$(bash "$builder" --key)"
 worker="$bin/eva-worker-rs"
@@ -21,6 +24,27 @@ manifest() {
   (cd "$site" && sha256sum "${modules[@]}")
   (cd "$bin" && sha256sum eva-worker-rs)
 }
+# The isolated reader has no core dependencies. Validate the main installation
+# first, then test the exact library with the reader interpreter before switching.
+if [[ "${2:-}" == --reader ]]; then
+  reader="${3:?Geef de interpreter van de schermlezer op}"
+  target=$(platlib "$reader")
+  [[ ! "$site" -ef "$target" ]] || exit 2
+  bash "$0" "$PYO3_PYTHON" --probe
+  tmp=$(mktemp -d "$target/.eva-reader-XXXXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+  install -m 644 "$site/eva_text_rs.so" "$tmp/"
+  "$reader" -IB -c '
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+import eva_text_rs as pcm
+assert Path(pcm.__file__).samefile(Path(sys.argv[1]) / "eva_text_rs.so")
+assert pcm.SPEECH_PCM_VERSION == 1 and pcm.pcm_peak(bytes([0,128])) == 32768
+' "$tmp"
+  mv -T "$tmp/eva_text_rs.so" "$target/eva_text_rs.so"
+  exit 0
+fi
 # Check exactly these files. Never execute commands or follow paths from a receipt.
 if [[ -f "$receipt" && -x "$worker" ]] && manifest 2>/dev/null | cmp -s - "$receipt"; then
   bash "$builder" --verify "$site" "$worker"

@@ -527,9 +527,8 @@ def test_lean4_golden_vectors_and_native_rust_bridge_equivalence() -> None:
     from eva.operations.native_rust_bridge import (
         get_native_rust_lib,
         has_native_policy_abi,
-        native_cosine_similarity,
-        native_fft_power_512,
     )
+    from tests.native_biometrics import native_cosine_similarity, native_fft_power_512
 
     repo_root = Path(__file__).resolve().parents[3]
     golden_path = repo_root / "native" / "eva-policy-lean" / "golden_vectors.json"
