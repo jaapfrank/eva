@@ -1,6 +1,7 @@
 """Parity of installed task decisions with a source-only installation."""
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 import random
 
 import pytest
@@ -90,7 +91,7 @@ def test_claim_transition_never_replays_dispatch(compare, failure):
                 raise RuntimeError("unconfirmed transaction")
             return True
 
-        def deliver(*args):
+        def deliver(*args) -> Any:  # Deliberately return a malformed transport acknowledgement.
             effects.append("delivery")
             if failure == "suppressed":
                 raise TriggerSuppressed()
@@ -100,7 +101,7 @@ def test_claim_transition_never_replays_dispatch(compare, failure):
 
         trigger = SimpleNamespace(trigger_id="test", trigger_kind="cron", principal_id="local",
                                   execution_mode="agent", action_payload={"prompt": "go", "max_tokens": 0}, name="timer")
-        store = SimpleNamespace(advance_fire=advance, claim_due_time_triggers=lambda *_: [trigger])
+        store: Any = SimpleNamespace(advance_fire=advance, claim_due_time_triggers=lambda *_: [trigger])
         engine = EvaHeartbeatEngine(store, agent_fn=lambda *_: effects.append("model") or "ok",
                                     deliver_fn=deliver)
         report = engine.tick(NOW)

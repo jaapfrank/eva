@@ -5,7 +5,8 @@ from threading import Event
 
 from sqlalchemy import event
 
-from tests.postgres.test_dream_memory_handoff import NOW, _case, _dream, _worker
+from eva.adapters.postgres.memory_outbox import DurableMemoryRetentionJob
+from tests.postgres.test_dream_memory_handoff import NOW, _case, _dream, _receipt, _worker
 
 
 def test_buffered_sources_avoid_content_reads_and_include_new_revisions(postgres_engine, tmp_path):
@@ -35,15 +36,15 @@ def test_buffered_sources_avoid_content_reads_and_include_new_revisions(postgres
     extra = peer.enqueue(_dream(installation, "extra"))
     workers = worker._recover_jobs()
     assert isinstance(workers, tuple)
-    assert {job.state.thread_id for job in workers} == {claimed.state.thread_id, extra.state.thread_id}
+    assert len(workers) == 2
+    recovered = {job.state.thread_id for job in workers if isinstance(job, DurableMemoryRetentionJob)}
+    assert recovered == {claimed.state.thread_id, extra.state.thread_id}
     assert [job for job in outbox.pending() if job in workers] == list(workers)
     other = replace(buffered[0], document=replace(buffered[0].document, installation_id="other"))
     assert buffered[0] in outbox.pending_for_recovery((other,))
 
 
 def test_concurrent_ack_cannot_authorize_stale_worker_dispatch(postgres_engine, tmp_path):
-    from tests.postgres.test_dream_memory_handoff import _receipt
-
     outbox, installation = _case(postgres_engine, tmp_path)
     peer, _ = _case(postgres_engine, tmp_path)
     buffered = outbox.enqueue(_dream(installation, "source"))

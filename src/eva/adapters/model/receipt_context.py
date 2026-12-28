@@ -455,10 +455,12 @@ def saved_work_progress(
             or type(revision) is not int or revision < 1
             or not isinstance(steps, list) or not steps):
         return None
-    ids = [step.get("id") for step in steps if isinstance(step, dict)]
-    if (len(ids) != len(steps) or any(not isinstance(i, str) or not i for i in ids)
-            or len(set(ids)) != len(ids)):
-        return None
+    ids: set[str] = set()
+    for step in steps:
+        key = step.get("id") if isinstance(step, dict) else None
+        if not isinstance(key, str) or not key or key in ids:
+            return None
+        ids.add(key)
     return revision, frozenset(ids)
 
 
