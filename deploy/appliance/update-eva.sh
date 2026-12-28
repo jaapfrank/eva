@@ -382,6 +382,11 @@ EVA_PY="$EVA_VENV/bin/python"
 
 runtime_stage() {
   local mode="$1"
+  # ARM appliances build locally. Older images may predate the toolchain.
+  if [[ "$mode" == prepare && $(uname -m) != x86_64 ]] &&
+      ! command -v cargo >/dev/null && [ ! -x "/home/$EVA_USER/.cargo/bin/cargo" ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y rustup build-essential >&2 || return 1
+  fi
   shift
   eva_git show "$AFTER_SHA:deploy/appliance/stage-runtime-dependencies.py" |
     runuser -u "$EVA_USER" -- env PATH="/home/$EVA_USER/.local/bin:/usr/local/bin:/usr/bin:/bin" \
@@ -397,7 +402,7 @@ case "$EVA_REPO_DIR" in
     # The Windows working tree may already have advanced outside this process.
     verify_official_release "$AFTER_SHA" || update_abort "de Windows-bron heeft geen bevestigde groene GitHub-test."
     previous_venv="$(runtime_stage prepare "$EVA_REPO_DIR" "$AFTER_SHA")" ||
-      update_abort "de nieuwe Python-omgeving kon niet worden voorbereid."
+      update_abort "de nieuwe Python- en Rust-omgeving kon niet worden voorbereid."
     ;;
   *)
     plan_source_update
@@ -423,7 +428,7 @@ case "$EVA_REPO_DIR" in
         fi
     done
     previous_venv="$(runtime_stage prepare "$EVA_REPO_DIR" "$AFTER_SHA")" ||
-      update_abort "de nieuwe Python-omgeving kon niet worden voorbereid."
+      update_abort "de nieuwe Python- en Rust-omgeving kon niet worden voorbereid."
     eva_git merge --ff-only --no-overwrite-ignore --quiet "$AFTER_SHA" || {
       if [ -n "$previous_venv" ]; then runtime_stage rollback "$previous_venv"; fi
       update_abort "de nieuwe versie kon niet zonder overschrijven worden samengevoegd."
@@ -433,8 +438,6 @@ case "$EVA_REPO_DIR" in
     fi
     ;;
 esac
-
-if [ -n "$previous_venv" ]; then runtime_stage finish "$previous_venv"; fi
 
 # Installeer/ververs /usr/local/bin/update-eva en sudoers wanneer we als root draaien
 if [ "$(id -u)" -eq 0 ]; then
@@ -483,7 +486,9 @@ User=$EVA_USER
 Group=eva-runtime
 WorkingDirectory=$EVA_REPO_DIR
 EnvironmentFile=/var/lib/eva2-local/runtime.env
-ExecStart=$EVA_PY -m eva.bootstrap.delegated_work_service
+ExecCondition=/usr/bin/grep -qx EVA_DELEGATED_WORK_ENABLED=true /var/lib/eva2-local/runtime.env
+Environment=EVA_DELEGATED_WORK_HEALTH_HOST=127.0.0.1 EVA_DELEGATED_WORK_HEALTH_PORT=44718
+ExecStart=$EVA_VENV/bin/eva-worker-rs --python $EVA_PY
 KillMode=control-group
 TimeoutStopSec=25
 Restart=on-failure
@@ -969,7 +974,7 @@ except Exception:
     systemctl restart eva2-local-hindsight-lease.service 2>/dev/null || true
   fi
   required_restart eva2-local-core.service
-  if systemctl is-enabled --quiet eva2-local-worker.service 2>/dev/null || systemctl is-active --quiet eva2-local-worker.service 2>/dev/null || [ -f /etc/systemd/system/eva2-local-worker.service ]; then
+  if grep -qx 'EVA_DELEGATED_WORK_ENABLED=true' /var/lib/eva2-local/runtime.env; then
     # Wacht tot 20s als een zelfstandige achtergrondtaak (`call_started`) actief loopt, zodat die niet halverwege afgebroken wordt
     if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'eva2-local-postgres'; then
       for _w in 1 2 3 4 5 6 7 8 9 10; do
@@ -979,7 +984,22 @@ except Exception:
         sleep 2
       done
     fi
-    systemctl restart eva2-local-worker.service 2>/dev/null || true
+    required_restart eva2-local-worker.service
+    worker_port=$(sed -n 's/^EVA_DELEGATED_WORK_HEALTH_PORT=//p' /var/lib/eva2-local/runtime.env)
+    worker_port=${worker_port:-44718}
+    [[ "$worker_port" =~ ^[0-9]{1,5}$ ]] || update_abort "ongeldige workerpoort."
+    worker_ready=0
+    for _ in {1..45}; do
+      pid=$(systemctl show -p MainPID --value eva2-local-worker.service)
+      if [[ "/proc/$pid/exe" -ef "$EVA_VENV/bin/eva-worker-rs" ]] &&
+          curl --noproxy '*' -fs --max-time 2 "http://127.0.0.1:$worker_port/health" |
+          grep -q '"state":"ready"'; then
+        worker_ready=1
+        break
+      fi
+      sleep 1
+    done
+    [ "$worker_ready" = 1 ] || update_abort "de geïnstalleerde Rust-worker is niet gereed."
   fi
   if [ -f /etc/systemd/system/eva2-local-owner.service ]; then
     systemctl enable eva2-local-owner.service 2>/dev/null || true
@@ -1048,6 +1068,8 @@ verify_and_record_appliance_runtime() {
 
 verify_and_record_appliance_runtime /var/lib/eva2-local/work/model-providers \
   "$AFTER_SHA" "$BEFORE_SHA" "$SKIP_WIZARD_RESTART" || exit 1
+
+if [ -n "$previous_venv" ]; then runtime_stage finish "$previous_venv"; fi
 
 # Extra diagnostics are informative, not a substitute for the readiness gate.
 if [ -n "${EVA_PY:-}" ] && [ -f "$EVA_REPO_DIR/src/tools/check_live_eva_reality.py" ]; then

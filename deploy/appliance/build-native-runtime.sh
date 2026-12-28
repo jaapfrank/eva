@@ -2,26 +2,15 @@
 # Build the matching Linux artifacts without installing or restarting a service.
 set -euo pipefail
 umask 077
+export LC_ALL=C
+unset PYTHONOPTIMIZE PYTHONHOME
 here=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$here"
 : "${PYO3_PYTHON:?Set to the absolute path of the appliance Python interpreter}"
 test -x "$PYO3_PYTHON"
 test "$(uname -s)" = Linux
-dest=${1:?Supply an unused output directory}
-mkdir -m 700 "$dest"
-dest=$(realpath "$dest")
-# Only reuse builds for the identical native source tree. Cargo's mtime
-# checks alone cannot distinguish multiple worktrees of the same version.
-source_key=$(sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
-    native/eva-dialogue-rs/src/{cycle,preparation}/*.rs | sha256sum | cut -d' ' -f1)
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$dest/build}/$source_key"
-for package in eva-dialogue-rs eva-text-rs eva-worker-rs; do
-    cargo build --locked --release --manifest-path "native/$package/Cargo.toml"
-done
-install -m 755 "$CARGO_TARGET_DIR/release/eva-worker-rs" "$dest/eva-worker-rs"
-install -m 644 "$CARGO_TARGET_DIR/release/libeva_dialogue_rs.so" "$dest/eva_dialogue_rs.so"
-install -m 644 "$CARGO_TARGET_DIR/release/libeva_text_rs.so" "$dest/eva_text_rs.so"
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$dest:$here/src" "$PYO3_PYTHON" -c '
+verify() {
+PYTHONPATH="$here/src:$1" "$PYO3_PYTHON" -BsP -c '
 from eva.bootstrap.dialogue_runtime import backend
 from pathlib import Path
 import sys
@@ -61,8 +50,29 @@ assert memory_background._background is eva_text_rs and eva_text_rs.MEMORY_BACKG
 assert all(callable(getattr(eva_text_rs, "memory_" + task)) for task in (
     "run", "services", "dream", "immediate", "reflect",
 ))
-' "$dest"
-test "$("$dest/eva-worker-rs" --version)" = "eva-worker-rs dispatch/2"
+' "$1"
+test "$("$2" --version)" = "eva-worker-rs dispatch/2"
+}
+
+# Only reuse builds for the identical native source tree. Cargo's mtime
+# checks alone cannot distinguish multiple worktrees of the same version.
+source_key=$(sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
+    native/eva-dialogue-rs/src/{cycle,preparation}/*.rs | sha256sum | cut -d' ' -f1)
+case "${1:?Geef een uitvoermap of controleoptie op}" in
+  --key) echo "$source_key"; exit ;;
+  --verify) verify "$2" "$3"; exit ;;
+esac
+dest=$1
+mkdir -m 700 "$dest"
+dest=$(realpath "$dest")
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$dest/build}/$source_key"
+for package in eva-dialogue-rs eva-text-rs eva-worker-rs; do
+    cargo build --locked --release --manifest-path "native/$package/Cargo.toml"
+done
+install -m 755 "$CARGO_TARGET_DIR/release/eva-worker-rs" "$dest/eva-worker-rs"
+install -m 644 "$CARGO_TARGET_DIR/release/libeva_dialogue_rs.so" "$dest/eva_dialogue_rs.so"
+install -m 644 "$CARGO_TARGET_DIR/release/libeva_text_rs.so" "$dest/eva_text_rs.so"
+verify "$dest" "$dest/eva-worker-rs"
 sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
     native/eva-dialogue-rs/src/{cycle,preparation}/*.rs \
     src/eva/application/{task_runtime,personal_interests,cron_schedule,free_will,eva_heartbeat,memory_background,memory_background_compat}.py \

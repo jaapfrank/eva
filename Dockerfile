@@ -1,4 +1,12 @@
 # A clean Compose build, separate from the sealed production image build.
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS native
+WORKDIR /build
+COPY native/eva-dialogue-rs native/eva-dialogue-rs
+COPY native/eva-text-rs native/eva-text-rs
+ENV PYO3_NO_PYTHON=1 CARGO_TARGET_DIR=/build/target
+RUN cargo build --locked --release --manifest-path native/eva-dialogue-rs/Cargo.toml && \
+    cargo build --locked --release --manifest-path native/eva-text-rs/Cargo.toml
+
 FROM python:3.12.16-slim-bookworm AS build
 WORKDIR /build
 COPY pyproject.toml .
@@ -23,6 +31,9 @@ COPY --chown=0:10001 deploy/schemas deploy/schemas
 # and readable by the runtime group even with a private host umask.
 RUN chmod -R g=rX,o-w src deploy
 ENV PYTHONPATH=/opt/eva/src HOME=/var/lib/eva
+COPY --from=native /build/target/release/libeva_dialogue_rs.so /usr/local/lib/python3.12/site-packages/eva_dialogue_rs.so
+COPY --from=native /build/target/release/libeva_text_rs.so /usr/local/lib/python3.12/site-packages/eva_text_rs.so
 USER 10001:10001
+RUN python -c "from eva.application import task_runtime, memory_background as m; import eva_dialogue_rs as d, eva_text_rs as t; assert task_runtime.engine is d and m._background is t and t.VOICE_VERSION == 1"
 ENTRYPOINT ["python", "-m", "eva.bootstrap.compose_appliance"]
 CMD ["wizard"]

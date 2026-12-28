@@ -21,6 +21,16 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
+# Existing appliance units can still invoke this module on their first upgrade.
+# Plan/drain are child calls from Rust and must never start another supervisor.
+if (__name__ == "__main__" and len(sys.argv) == 1
+        and os.environ.get("EVA_DELEGATED_WORKER_ID") == "eva2-local-worker"
+        and (Path(sys.prefix) / "lib/python3.12/site-packages/eva-runtime.sha256").is_file()):
+    os.environ.setdefault("EVA_DELEGATED_WORK_HEALTH_HOST", "127.0.0.1")
+    os.environ.setdefault("EVA_DELEGATED_WORK_HEALTH_PORT", "44718")
+    worker = str(Path(sys.executable).with_name("eva-worker-rs"))
+    os.execv(worker, [worker, "--python", sys.executable])
+
 _HEALTH_CACHE_FILE = Path("/tmp/eva-delegated-work-check.cache")
 _HEALTH_CACHE_TTL_SECONDS = 120.0
 _HEALTH_CACHE_REFRESH_SECONDS = 45.0

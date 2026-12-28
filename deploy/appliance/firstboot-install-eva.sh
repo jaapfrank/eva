@@ -203,7 +203,10 @@ if [ -f "$EVA_REPO_DIR/deploy/appliance/update-eva.sh" ]; then
   install -m 0755 "$EVA_REPO_DIR/deploy/appliance/update-eva.sh" /usr/local/bin/update-eva
 fi
 
-set_step 68 "Stap 4/6 · Python 3.12 en AI-bibliotheken installeren..."
+set_step 68 "Stap 4/6 · Python 3.12, Rust en AI-bibliotheken installeren..."
+if ! command -v cargo >/dev/null && [ ! -x "$EVA_HOME/.cargo/bin/cargo" ]; then
+  apt-get install -y rustup
+fi
 # Herstel eventuele root-eigendommen of kapotte symlinks naar /root uit een eerdere afgebroken installatie
 for d in "$EVA_HOME/.local" "$EVA_HOME/.venvs" "$EVA_HOME/.cache" "$EVA_HOME/.codex"; do
   if [ -e "$d" ]; then
@@ -234,6 +237,7 @@ bash "$EVA_REPO_DIR/deploy/appliance/install-runtime-dependencies.sh" "$HOME/.ve
 SITE_PKGS=$("$HOME/.venvs/eva/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
 rm -rf "$SITE_PKGS/eva" "$SITE_PKGS/eva2_living_core-"*.dist-info 2>/dev/null || true
 printf '%s/src\n%s\n' "$EVA_REPO_DIR" "$EVA_REPO_DIR" > "$SITE_PKGS/eva2_local.pth"
+bash "$EVA_REPO_DIR/deploy/appliance/install-native-runtime.sh" "$HOME/.venvs/eva/bin/python"
 EOVENV
 chmod 0755 /tmp/eva-venv-setup.sh
 sudo -u "$EVA_USER" env -i HOME="$EVA_HOME" USER="$EVA_USER" LOGNAME="$EVA_USER" EVA_REPO_DIR="$EVA_REPO_DIR" PATH="/usr/local/bin:/usr/bin:/bin" bash /tmp/eva-venv-setup.sh
@@ -429,7 +433,9 @@ User=$EVA_USER
 Group=eva-runtime
 WorkingDirectory=$EVA_REPO_DIR
 EnvironmentFile=$EVA_RUNTIME_ROOT/runtime.env
-ExecStart=$VENV_PY -m eva.bootstrap.delegated_work_service
+ExecCondition=/usr/bin/grep -qx EVA_DELEGATED_WORK_ENABLED=true $EVA_RUNTIME_ROOT/runtime.env
+Environment=EVA_DELEGATED_WORK_HEALTH_HOST=127.0.0.1 EVA_DELEGATED_WORK_HEALTH_PORT=44718
+ExecStart=$EVA_HOME/.venvs/eva/bin/eva-worker-rs --python $VENV_PY
 KillMode=control-group
 TimeoutStopSec=25
 Restart=on-failure
