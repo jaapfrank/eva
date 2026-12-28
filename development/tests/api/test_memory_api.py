@@ -23,19 +23,7 @@ from eva.application.memory import (
     RecallCurrentFacts,
 )
 from eva.application.memory_audience import MemoryAudience
-from eva.application.personal_interests import (
-    PersonalProductListing,
-    PersonalProductRelease,
-    PersonalProductReleaseArtifact,
-    PersonalPrototype,
-    PersonalPrototypeArtifact,
-)
 from eva.application.research import ResearchArtifact, ResearchSource
-from eva.application.commerce import (
-    DigitalFulfillmentDownload,
-    DigitalFulfillmentGrant,
-    ProductPublicationApproval,
-)
 from eva.application.free_will import ProactiveExpressionClaim
 from eva.application.durable_goals import DurableGoalSpec, DurableGoalState
 from eva.contracts.canonical_json import canonical_sha256
@@ -80,8 +68,6 @@ class _Runtime:
         self.after: list[tuple[ConversationTurn, GroundedReply]] = []
         self.proactive_claim: ProactiveExpressionClaim | None = None
         self.proactive_acks: list[dict[str, object]] = []
-        self.commerce_calls: list[tuple[str, dict[str, str]]] = []
-        self.webhooks: list[tuple[bytes, str]] = []
         self.goals: dict[tuple[str, str], DurableGoalState] = {}
 
     def health(self) -> RuntimeHealth:
@@ -103,7 +89,7 @@ class _Runtime:
             observed_at=NOW,
             trust="direct_user",
         )
-        recall = MemoryRecall(
+        recall = MemoryRecall.model_validate(dict(
             schema_version=1,
             contract="MemoryRecall/v1",
             recall_id=query.recall_id,
@@ -127,7 +113,7 @@ class _Runtime:
             projection_version="hindsight-0.9.1-v1",
             scope_sha256=canonical_sha256(query.scope),
             created_at=query.requested_valid_at,
-        )
+        ))
         return PresenceMemory(recall, (confirmed,))
 
     def retain(self, document: ConversationMemoryDocument) -> MemoryRetentionReceipt:
@@ -192,26 +178,6 @@ class _Runtime:
     ) -> DurableGoalState | None:
         return self.goals.get((goal_id, owner_id))
 
-    def latest_personal_prototype(
-        self, tenant_id: str, installation_id: str, principal_id: str
-    ) -> PersonalPrototypeArtifact | None:
-        if (tenant_id, installation_id, principal_id) != (
-            TENANT,
-            INSTALLATION,
-            PRINCIPAL,
-        ):
-            return None
-        return PersonalPrototypeArtifact(
-            "personal-interest:income",
-            PersonalPrototype(
-                "Rustig weekmenu",
-                "rustig-weekmenu.md",
-                "text/markdown",
-                "# Rustig weekmenu\n\nMaandag: ______\n",
-                "model",
-            ),
-        )
-
     def latest_current_research(
         self, tenant_id: str, installation_id: str, principal_id: str
     ) -> ResearchArtifact | None:
@@ -232,92 +198,6 @@ class _Runtime:
             ),
             NOW,
             "live-search-model",
-        )
-
-    def latest_personal_product_release(
-        self, tenant_id: str, installation_id: str, principal_id: str
-    ) -> PersonalProductReleaseArtifact | None:
-        if (tenant_id, installation_id, principal_id) != (
-            TENANT,
-            INSTALLATION,
-            PRINCIPAL,
-        ):
-            return None
-        return PersonalProductReleaseArtifact(
-            "personal-interest:income",
-            PersonalProductRelease(
-                PersonalProductListing(
-                    "Rustig weekmenu voor thuis",
-                    "Een invulbare planner.",
-                    499,
-                    ("weekmenu", "planner", "boodschappen"),
-                    "model",
-                ),
-                "rustig-weekmenu-bundel.zip",
-                b"PK\x03\x04test-release-bytes",
-            ),
-        )
-
-    def plan_product_publication(self, **request: str) -> dict[str, object]:
-        self.commerce_calls.append(("plan", request))
-        return {
-            "disposition": "planned",
-            "plan": {
-                "contract": "EvaProductPublicationPlan/v1",
-                "release_sha256": "a" * 64,
-            },
-            "plan_sha256": "b" * 64,
-        }
-
-    def approve_product_publication(self, **request: str) -> ProductPublicationApproval:
-        self.commerce_calls.append(("approve", request))
-        now = datetime(2026, 8, 24, 10, 0, tzinfo=UTC)
-        return ProductPublicationApproval(
-            "approval:publication:001",
-            request["plan_sha256"],
-            "a" * 64,
-            "acct_12345678",
-            False,
-            request["approved_by"],
-            now,
-            datetime(2026, 8, 24, 10, 15, tzinfo=UTC),
-        )
-
-    async def publish_approved_product(self, **request: str) -> dict[str, object]:
-        self.commerce_calls.append(("publish", request))
-        return {
-            "disposition": "verified",
-            "receipt": {
-                "contract": "EvaProductPublicationReceipt/v1",
-                "provider_resource_id": "plink_12345678",
-                "public_url": "https://buy.stripe.com/test_12345678",
-            },
-        }
-
-    def record_stripe_webhook(
-        self, *, payload: bytes, signature_header: str
-    ) -> dict[str, object]:
-        self.webhooks.append((payload, signature_header))
-        return {
-            "checkout_session_id": "cs_test_12345678",
-            "disposition": "recorded",
-            "receipt_sha256": "c" * 64,
-        }
-
-    def paid_product_download(
-        self, *, checkout_session_id: str
-    ) -> DigitalFulfillmentDownload:
-        content = b"PK\x03\x04paid-release"
-        return DigitalFulfillmentDownload(
-            content,
-            DigitalFulfillmentGrant(
-                checkout_session_id,
-                "d" * 64,
-                hashlib.sha256(content).hexdigest(),
-                "rustig-weekmenu-bundel.zip",
-                len(content),
-                datetime(2026, 8, 24, 14, 0, tzinfo=UTC),
-            ),
         )
 
     def claim_proactive_expression(self) -> ProactiveExpressionClaim | None:
@@ -406,54 +286,6 @@ def test_proactive_outbox_claim_and_transport_receipt_are_separate() -> None:
     ]
 
 
-def test_latest_personal_project_is_a_real_download() -> None:
-    client = TestClient(create_app(_Runtime()))
-    response = client.get(
-        "/internal/v1/personal-projects/latest/download",
-        params={
-            "tenant_id": TENANT,
-            "installation_id": INSTALLATION,
-            "principal_id": PRINCIPAL,
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.content == b"# Rustig weekmenu\n\nMaandag: ______\n"
-    assert response.headers["content-disposition"] == (
-        'attachment; filename="rustig-weekmenu.md"'
-    )
-    assert (
-        response.headers["etag"].strip('"')
-        == hashlib.sha256(response.content).hexdigest()
-    )
-
-
-def test_latest_personal_release_is_bound_but_explicitly_unpublished() -> None:
-    client = TestClient(create_app(_Runtime()))
-    response = client.get(
-        "/internal/v1/personal-projects/latest/release",
-        params={
-            "tenant_id": TENANT,
-            "installation_id": INSTALLATION,
-            "principal_id": PRINCIPAL,
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.content == b"PK\x03\x04test-release-bytes"
-    assert response.headers["content-disposition"] == (
-        'attachment; filename="rustig-weekmenu-bundel.zip"'
-    )
-    assert response.headers["x-eva-publication-status"] == (
-        "unpublished_release_candidate"
-    )
-    assert response.headers["x-eva-suggested-price-eur-cents"] == "499"
-    assert (
-        response.headers["etag"].strip('"')
-        == hashlib.sha256(response.content).hexdigest()
-    )
-
-
 def test_latest_current_research_is_a_reopenable_markdown_download() -> None:
     client = TestClient(create_app(_Runtime()))
     response = client.get(
@@ -476,95 +308,23 @@ def test_latest_current_research_is_a_reopenable_markdown_download() -> None:
     )
 
 
-def test_commerce_api_keeps_plan_approval_and_external_publication_separate() -> None:
-    runtime = _Runtime()
-    client = TestClient(create_app(runtime))
-    planned = client.post(
-        "/internal/v1/commerce/publications/plan",
-        json={
-            "installation_id": INSTALLATION,
-            "mode": "plan_latest_release",
-            "principal_id": PRINCIPAL,
-            "tenant_id": TENANT,
-        },
-    )
-    assert planned.status_code == 200
-    assert planned.json()["disposition"] == "planned"
-
-    approved = client.post(
-        "/internal/v1/commerce/publications/approve",
-        json={
-            "approved_by": PRINCIPAL,
-            "installation_id": INSTALLATION,
-            "mode": "approve_exact_plan",
-            "plan_sha256": planned.json()["plan_sha256"],
-            "tenant_id": TENANT,
-        },
-    )
-    assert approved.status_code == 200
-    assert len(approved.json()["approval_sha256"]) == 64
-
-    published = client.post(
-        "/internal/v1/commerce/publications/publish",
-        json={
-            "approval_sha256": approved.json()["approval_sha256"],
-            "installation_id": INSTALLATION,
-            "mode": "publish_approved_plan",
-            "plan_sha256": planned.json()["plan_sha256"],
-            "tenant_id": TENANT,
-        },
-    )
-    assert published.status_code == 200
-    assert published.json()["disposition"] == "verified"
-    assert [name for name, _request in runtime.commerce_calls] == [
-        "plan",
-        "approve",
-        "publish",
-    ]
-
-
-def test_stripe_webhook_preserves_exact_body_and_requires_signature() -> None:
-    runtime = _Runtime()
-    client = TestClient(create_app(runtime))
-    payload = b'{"id":"evt_12345678","exact":"bytes"}'
-
-    missing = client.post(
-        "/public/v1/commerce/stripe/webhook",
-        content=payload,
-        headers={"content-type": "application/json"},
-    )
-    assert missing.status_code == 400
-    assert runtime.webhooks == []
-
-    accepted = client.post(
-        "/public/v1/commerce/stripe/webhook",
-        content=payload,
-        headers={
-            "content-type": "application/json",
-            "stripe-signature": "t=123,v1=" + "a" * 64,
-        },
-    )
-    assert accepted.status_code == 200
-    assert accepted.json()["disposition"] == "recorded"
-    assert runtime.webhooks == [(payload, "t=123,v1=" + "a" * 64)]
-
-
-def test_paid_download_returns_exact_hash_bound_release() -> None:
+def test_retired_project_and_commerce_routes_stay_closed() -> None:
+    """The prototype stores and publication service were removed in #328."""
     client = TestClient(create_app(_Runtime()))
-    response = client.get("/public/v1/commerce/orders/cs_test_12345678/download")
-
-    assert response.status_code == 200
-    assert response.content == b"PK\x03\x04paid-release"
-    assert response.headers["cache-control"] == "private, no-store"
-    assert response.headers["content-disposition"] == (
-        'attachment; filename="rustig-weekmenu-bundel.zip"'
-    )
-    assert (
-        response.headers["etag"].strip('"')
-        == hashlib.sha256(response.content).hexdigest()
-    )
-    assert len(response.headers["x-eva-fulfillment-grant"]) == 64
-
+    for route in (
+        "/internal/v1/personal-projects/latest/download",
+        "/internal/v1/personal-projects/latest/release",
+        "/public/v1/commerce/orders/cs_test_12345678/download",
+    ):
+        assert client.get(route).status_code == 404
+    for route in (
+        "/internal/v1/commerce/publications/plan",
+        "/internal/v1/commerce/publications/approve",
+        "/internal/v1/commerce/publications/publish",
+        "/internal/v1/commerce/publications/reconcile",
+        "/public/v1/commerce/stripe/webhook",
+    ):
+        assert client.post(route, json={}).status_code == 404
 
 
 def test_provider_specific_endpoints_are_not_part_of_eva_core() -> None:
@@ -1011,6 +771,7 @@ def test_unavailable_conversation_model_is_not_exposed_as_http_500(
 ) -> None:
     class BadRequestError(RuntimeError):
         status_code = status
+        code: object
 
     upstream = BadRequestError("secret provider detail")
     upstream.code = code
@@ -1019,8 +780,7 @@ def test_unavailable_conversation_model_is_not_exposed_as_http_500(
         def respond(self, turn, recent_messages=()):  # type: ignore[no-untyped-def]
             # The native SDK error is wrapped before the ordinary HTTP boundary.
             wrapper = RuntimeError("secret provider detail")
-            wrapper.status_code = 503
-            wrapper.code = "secret-wrapper-code"
+            vars(wrapper).update(status_code=503, code="secret-wrapper-code")
             raise wrapper from upstream
 
     client = TestClient(create_app(UnavailableRuntime()))
@@ -1178,7 +938,11 @@ def test_owner_stream_failure_before_turn_return_is_diagnosed(caplog, monkeypatc
 
     async def collect():
         response = streams.dashboard_stream_response(runtime, "private-conversation")
-        return b"".join([chunk async for chunk in response.body_iterator])
+        chunks = []
+        async for chunk in response.body_iterator:
+            assert isinstance(chunk, bytes)
+            chunks.append(chunk)
+        return b"".join(chunks)
 
     body = asyncio.run(collect())
     assert finished.wait(2)

@@ -438,3 +438,27 @@ def test_rejected_catalog_certificate_returns_only_controlled_error(tmp_path, mo
         assert response.json() == {"error": "upstream_certificate_invalid"}
     finally:
         gateway.server_close()
+
+
+def test_wall_starts_without_core_http_routes_or_mcp_server(tmp_path):
+    """Use a fresh interpreter. Other tests may already have started the gateway."""
+    import subprocess
+    import sys
+
+    src = Path(__file__).resolve().parents[3] / "src"
+    code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from eva.bootstrap.appliance_wizard_cli import create_appliance_wizard_app
+from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+from unittest.mock import Mock
+assert callable(UniversalIntegrationHub)
+assert create_appliance_wizard_app(Mock(runtime_root=".")).routes
+assert "mcp.server.mcpserver" not in sys.modules
+assert "eva.adapters.api.app" not in sys.modules
+from eva.adapters.api import MemoryRecallRuntime, RuntimeHealth, create_app, app
+assert MemoryRecallRuntime is app.MemoryRecallRuntime
+assert RuntimeHealth is app.RuntimeHealth
+assert create_app is app.create_app
+"""
+    subprocess.run([sys.executable, "-B", "-c", code, str(src)], cwd=tmp_path, check=True, timeout=60)

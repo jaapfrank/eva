@@ -8,11 +8,9 @@ import json
 import socket
 import ssl
 import time
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 from urllib.parse import parse_qs
 
-from mcp.server.mcpserver import MCPServer
-from mcp.types import ToolAnnotations
 import uvicorn
 from eva.adapters.connectors.mcp_gateway import register_inprocess_gateway_dispatcher, unregister_inprocess_gateway_dispatcher
 from eva.operations.mcp_plugins import UniversalIntegrationHub
@@ -20,6 +18,9 @@ from eva.operations.mcp_plugins.atelier_and_missions import validate_capability_
 from eva.operations.mcp_plugins.catalog import BUILTIN_TOOL_DEFINITIONS, build_appliance_gateway_catalog, gateway_tool_rows
 from eva.operations.mcp_plugins.common import canonical_safe_value, detect_local_unifi_console, ensure_gateway_runtime_files
 from eva.operations.mcp_plugins.http_access import GatewayAccess
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
 
 _HANDLERS = {item["name"]: item["handler"] for item in BUILTIN_TOOL_DEFINITIONS}
 
@@ -59,6 +60,11 @@ def _invoke_raw(hub: UniversalIntegrationHub, tool_name: str, args: dict[str, An
 
 
 def create_fastmcp_server(hub: UniversalIntegrationHub) -> MCPServer:
+    # The wall and speech service uses the integration hub directly. Only
+    # a running MCP endpoint needs the SDK and its generated data models.
+    from mcp.server.mcpserver import MCPServer
+    from mcp.types import ToolAnnotations
+
     mcp = MCPServer("eva-appliance-gateway")
     py_types = {"string": str, "boolean": bool, "integer": int}
     for spec in BUILTIN_TOOL_DEFINITIONS:
