@@ -10,7 +10,22 @@ from eva.operations.component_final_assessment import HostFinalAssessment, confi
 from eva.operations.component_release_import import canonical, digest
 from eva.operations.component_release_publisher import ComponentReleasePublisher
 from tests.operations.test_component_review_authority import write_review_authority, write_json
-from tests.operations.test_saved_artifact_final_assessment import selected
+from eva.application.component_development import compare_development_evaluations
+from eva.application.component_improvements import bind_selected_release, prepare_component_release
+from tests.application.test_component_development import entry
+from tests.application.test_saved_component_improvements import proposal, saved_source
+
+
+def selected():
+    raw, target, path = saved_source()
+    draft = proposal(raw, target, path)
+    draft["draft_step"] = 1
+    report = entry(2, hits=3)["report"]
+    report.update(relative_path=path, baseline_sha256=draft["source_sha256"],
+                  candidate_sha256=draft["candidate_sha256"], source_target=target, evaluation_step=2)
+    choice = compare_development_evaluations([{"draft_step": 1, "evaluation_step": 2, "report": report}])
+    choice["selection_step"] = 3
+    return bind_selected_release(prepare_component_release(draft, report), choice)
 
 
 def registered(root, label, baseline):

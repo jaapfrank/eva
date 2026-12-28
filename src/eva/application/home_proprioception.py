@@ -285,15 +285,9 @@ def _atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
-class PreLlmCredentialVault:
-    """AES-256-GCM encrypted device secret vault (`0o600`). Secrets NEVER enter LLM context or API responses."""
-
-    def __init__(self, directory: Path | str | None = None) -> None:
-        base = Path(directory) if directory else core_model_provider_dir()
-        self.directory = base
-        self.key_file = base / ".credential-vault.key"
-        self.vault_file = base / "credential-vault.enc.json"
-        self.lock_file = base / ".credential-vault.lock"
+class _PrivateFileStore:
+    directory: Path
+    lock_file: Path
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -307,6 +301,17 @@ class PreLlmCredentialVault:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
+
+
+class PreLlmCredentialVault(_PrivateFileStore):
+    """AES-256-GCM encrypted device secret vault (`0o600`). Secrets NEVER enter LLM context or API responses."""
+
+    def __init__(self, directory: Path | str | None = None) -> None:
+        base = Path(directory) if directory else core_model_provider_dir()
+        self.directory = base
+        self.key_file = base / ".credential-vault.key"
+        self.vault_file = base / "credential-vault.enc.json"
+        self.lock_file = base / ".credential-vault.lock"
 
     def _load_or_create_master_key(self) -> bytes:
         _ensure_private_dir(self.directory)
@@ -1039,7 +1044,7 @@ def _finite_float(val: Any, default: float = 0.0, *, lo: float = -1e6, hi: float
     return min(hi, max(lo, f))
 
 
-class HomeProprioceptionManager:
+class HomeProprioceptionManager(_PrivateFileStore):
     """Unified Fase 2 manager: LAN discovery state, Pre-LLM Vault, Spatial Presence Field & Digital Organs."""
 
     _instance: HomeProprioceptionManager | None = None
@@ -1059,19 +1064,6 @@ class HomeProprioceptionManager:
         if cls._instance is None:
             cls._instance = cls()
         return cls._instance
-
-    @contextmanager
-    def _locked(self) -> Iterator[None]:
-        _ensure_private_dir(self.directory)
-        fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
 
     def _default_state(self, now: datetime) -> dict[str, Any]:
         return {

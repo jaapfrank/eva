@@ -15,6 +15,7 @@ mod events;
 mod reader;
 mod relevance;
 mod voice;
+mod speech;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fancy_regex::Regex;
 use pyo3::exceptions::{PyKeyError, PyValueError};
@@ -285,6 +286,8 @@ impl Vocabulary {
 fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INTERFACE_VERSION", 1)?;
     voice::register(m)?;
+    m.add_class::<speech::SpeechChunks>()?;
+    m.add_function(wrap_pyfunction!(speech::spoken_text, m)?)?;
     m.add("MEMORY_SELECTION_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(selection::memory_reflection_candidates, m)?)?;
     m.add("MEMORY_BACKGROUND_VERSION", 1)?;

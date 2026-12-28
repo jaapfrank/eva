@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 import fcntl
 import hashlib
 import hmac
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -102,72 +103,22 @@ def _clean_text(value: str, *, field_name: str, max_len: int) -> str:
 
 
 def _strip_markdown_for_speech(text: str) -> str:
-    cleaned = re.sub(r"```[\s\S]*?```", " ", text)
-    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
-    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
-    cleaned = re.sub(r"\*([^*]+)\*", r"\1", cleaned)
-    cleaned = re.sub(r"^#+\s*", "", cleaned, flags=re.MULTILINE)
-    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+    return import_module("eva_text_rs").spoken_text(text)
 
 
 class SentenceBoundaryChunker:
-    """Low-latency (~250ms first-clause) streaming speech chunker.
-
-    Emits spoken Dutch clauses as soon as the first natural sentence or clause
-    boundary arrives so TTS/WebAudio starts speaking immediately without waiting
-    for the full LLM completion.
-    """
+    """One native speech buffer per streamed reply, shared across channels."""
 
     def __init__(self, *, first_clause_min_words: int = 5, steady_min_words: int = 9) -> None:
-        self._buf = ""
-        self._emitted_any = False
-        self._first_min = max(3, first_clause_min_words)
-        self._steady_min = max(5, steady_min_words)
+        self._native = import_module("eva_text_rs").SpeechChunks(
+            max(3, first_clause_min_words), max(5, steady_min_words)
+        )
 
     def feed(self, delta: str) -> list[str]:
-        if not delta:
-            return []
-        self._buf += delta
-        out: list[str] = []
-        while True:
-            min_words = self._first_min if not self._emitted_any else self._steady_min
-            # Strong terminal punctuation (., !, ?, :, ;) or soft clause comma/dash once enough words arrived
-            strong_match = re.search(r"[.!?;:]\s+", self._buf)
-            soft_match = re.search(r"(?:,|—|–)\s+", self._buf) if not self._emitted_any else None
-
-            candidate_end: int | None = None
-            if strong_match is not None:
-                prefix = _strip_markdown_for_speech(self._buf[: strong_match.end()])
-                if len(prefix.split()) >= max(3, min_words - 1):
-                    candidate_end = strong_match.end()
-            if candidate_end is None and soft_match is not None:
-                prefix = _strip_markdown_for_speech(self._buf[: soft_match.end()])
-                if len(prefix.split()) >= min_words + 1:
-                    candidate_end = soft_match.end()
-            if candidate_end is None and len(self._buf) >= 180:
-                ws = self._buf.rfind(" ", 0, 180)
-                if ws > 32:
-                    candidate_end = ws + 1
-                elif len(self._buf) >= 240:
-                    candidate_end = 180
-
-            if candidate_end is None:
-                break
-
-            raw_chunk = self._buf[:candidate_end]
-            self._buf = self._buf[candidate_end:]
-            spoken = _strip_markdown_for_speech(raw_chunk)
-            if spoken:
-                self._emitted_any = True
-                out.append(spoken)
-        return out
+        return self._native.feed(delta) if delta else []
 
     def flush(self) -> list[str]:
-        rem = _strip_markdown_for_speech(self._buf)
-        self._buf = ""
-        return [rem] if rem else []
+        return self._native.flush()
 
 
 class HoloStageManager:
