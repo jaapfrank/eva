@@ -322,7 +322,7 @@ def test_fanout_action_reports_each_sink_without_resending_successes(
                                 (["sink-a", 1], "invalid")):
         with pytest.raises(ConversationConflict, match=failure):
             actions.execute(turn, ConversationActionCall("blocked", "deliver_test_message_fanout",
-                            {"message": "Test", "recipients": recipients}))
+                            {"message": "Test", "recipients": [*recipients]}))
     assert not sink.calls
     receipt = actions.execute(
         turn,
@@ -1170,9 +1170,9 @@ def test_household_indexed_step_checks_each_provider_once_and_rechecks_revocatio
     from unittest.mock import Mock
     from eva.application.conversation import ConversationConflict
 
-    turn = SimpleNamespace(audience=SimpleNamespace(kind="household"), conversation_id="home", observation_binding=None)
+    turn = Mock(audience=SimpleNamespace(kind="household"), conversation_id="home", observation_binding=None)
     call = ConversationActionCall("id", "lookup", {})
-    provider = SimpleNamespace(action_names=("lookup", "edit"), supports_indexed_steps=True,
+    provider = Mock(action_names=("lookup", "edit"), supports_indexed_steps=True,
                                available_action_names=Mock(side_effect=[("lookup",), ()]), execute=Mock())
     actions = PostgresConversationActions(sa.create_engine("sqlite://"), external_tools=(provider,))
     assert actions.execute_step(turn, call, step_index=1) is provider.execute.return_value
@@ -1189,9 +1189,9 @@ def test_native_command_and_reuse_require_one_registered_provider():
     turn = ConversationTurn.private("tenant", "home", "owner", "dashboard:demo", "id", "test", "2026-08-29T14:25:00Z")
     call = ConversationActionCall("id", "lookup", {})
     other = ConversationActionCall("two", "search", {})
-    first = SimpleNamespace(action_names=("lookup", "confirm"), explicit_action=Mock(return_value=call),
+    first = Mock(action_names=("lookup", "confirm"), explicit_action=Mock(return_value=call),
                             reuse_verified_action=Mock(return_value=None))
-    second = SimpleNamespace(action_names=("search",), explicit_action=Mock(return_value=other),
+    second = Mock(action_names=("search",), explicit_action=Mock(return_value=other),
                              reuse_verified_action=Mock())
     actions = PostgresConversationActions(sa.create_engine("sqlite://"), external_tools=(first, second))
     assert actions.select_explicit_command(turn, first.action_names) is call

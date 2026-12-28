@@ -1109,6 +1109,8 @@ class CodexMediaSession:
 
     async def capture_native(self, source):
         resampler=AudioResampler(format='s16',layout='mono',rate=48000)
+        if self.microphone is None:
+            raise RuntimeError("Microphone track is not initialized")
         packets=_native().PcmPacketizer(960)
         async for frame in source:
             self.current()

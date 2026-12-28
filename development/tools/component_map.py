@@ -7,8 +7,8 @@ import re
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/tools"))
-from check_codebase_hygiene import ENTRYPOINTS, _imports, _module
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from tools.check_codebase_hygiene import ENTRYPOINTS, _imports, _module
 
 # One primary concern for navigation, never a package boundary or a removal decision.
 AREAS = {
