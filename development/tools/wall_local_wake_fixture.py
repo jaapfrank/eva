@@ -83,7 +83,7 @@ _DISPLAY = r"""
 window.EvaDisplayNative = { getAppVersion: () => '2.3.1' };
 fake.sessionId = 'rt_cdx_' + 'a'.repeat(32);
 // Use a real-time output context as the synthetic microphone clock.
-const fixtureCtx = new AudioContext({sampleRate:48000});
+const fixtureCtx = new AudioContext({sampleRate:48000, sinkId:{type:'none'}});
 const Worklet = window.AudioWorkletNode;
 window.AudioWorkletNode = class extends Worklet {
     constructor(...args) {
@@ -188,6 +188,8 @@ RTCRtpSender.prototype.replaceTrack = async function(track) {
     fake.swaps.push({restored:track===fake.original, muted:!fake.original.enabled});
     return replaceTrack.call(this,track);
 };
+// Keep the test signal alive across forced GC, and fail if its audio clock stalls.
+fake.playing = new Set();
 fake.play = async b64 => {
     await fixtureCtx.resume();
     let source;
@@ -201,12 +203,25 @@ fake.play = async b64 => {
         source = fixtureCtx.createOscillator();
     }
     source.connect(output);
-    const ended = new Promise(resolve => { source.onended = () => resolve(); });
-    fake.startMs = performance.now();
-    source.start();
-    if (!b64) source.stop(fixtureCtx.currentTime + 1.15);
-    await ended;
-    source.disconnect();
+    fake.playing.add(source);
+    let deadline;
+    try {
+        const ended = new Promise((resolve, reject) => {
+            source.onended = () => resolve();
+            deadline = setTimeout(() => reject(new Error(
+                'Synthetic audio stalled: ' + fixtureCtx.state + ' at ' + fixtureCtx.currentTime
+            )), 5000 + 1000 * (source.buffer?.duration ?? 1.15));
+        });
+        fake.startMs = performance.now();
+        source.start();
+        if (!b64) source.stop(fixtureCtx.currentTime + 1.15);
+        await ended;
+    } finally {
+        clearTimeout(deadline);
+        source.onended = null;
+        source.disconnect();
+        fake.playing.delete(source);
+    }
 };
 """
 

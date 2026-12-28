@@ -107,12 +107,11 @@ npm 10.9.8 (`/usr/lib/node_modules/npm/bin/npm-cli.js ci --ignore-scripts --omit
 on the build host). The managed Node prefix deliberately contains only Node;
 keep npm as a separate build tool.
 Check the installed lock and npm signatures before selecting the directory;
-keep its files immutable after validation. This resolves grammY 1.46.0 without
+keep its files immutable after validation. This resolves grammY 1.48.1 without
 changing the transport's startup code.
 
-Select only the new manifest through `EVA_TELEGRAM_DEPENDENCY_MANIFEST`. The
-installed selection is
-`/opt/eva2/managed-runtimes/telegram-grammy-1.46.0-20261107/package.json`.
+Select only the new manifest through `EVA_TELEGRAM_DEPENDENCY_MANIFEST`. For example, use
+`/opt/eva2/managed-runtimes/telegram-grammy-1.48.1-20261228/package.json`.
 Preserve the existing Node executable, working directory, owner bindings,
 credential sources, journal database and all other service settings. Coordinate
 an idle, graceful service handoff with the existing known-generation stop fence;

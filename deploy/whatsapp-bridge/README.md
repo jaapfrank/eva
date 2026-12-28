@@ -43,7 +43,7 @@ PCM transcription route; its existing synthesis route returns encoded audio conv
 to Ogg Opus. Source-audio and transcript hashes are retained in transport evidence.
 Audio defaults off. No separate speech service is implemented here.
 
-`npm ci --ignore-scripts` installs the locked Baileys7.0.0-rc14 dependencies.
+`npm ci --ignore-scripts` installs the locked Baileys 7.3.1 dependencies.
 `npm test` uses synthetic sockets/core and a local HTTP fixture, the actual SDK auth
 codec and actual local ffmpeg. It does not pair an account or send an external message.
 These tests establish transport behavior; real pairing and same-Eva use require

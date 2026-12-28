@@ -140,7 +140,10 @@ test('audio disabled is explicit without model; enabled uses bounded media and h
   const audio = message('AUDIO', { message: { audioMessage: { mimetype: 'audio/ogg', ptt: true, seconds: 1, fileLength: 12 } } });
   await f.bridge.incoming(audio); assert.match(f.sends[0].content.text, /staan.*uit/);
   assert.equal(f.calls.filter(c => ['respond', 'transcribe', 'synthesize'].includes(c.path)).length, 0);
-  await connected(f, { audio: true }); audio.key.id = 'AUDIO-ON'; await f.bridge.incoming(audio);
+  await connected(f, { audio: true });
+  audio.key.id = 'AUDIO-ON';
+  audio.messageTimestamp = Math.floor(Date.now() / 1000);
+  await f.bridge.incoming(audio);
   assert.equal(f.sends.at(-1).content.ptt, true); assert.equal(f.sends.at(-1).content.audio.toString(), 'OggS-synthetic');
   const evidence = f.store.inbound(sourceId(audio.key)).source.evidence;
   assert.equal(evidence.audio_sha256, createHash('sha256').update('source-audio').digest('hex'));

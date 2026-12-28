@@ -6,3 +6,21 @@ for(const [name,factory]of [['file URL',`async()=>({browser:Object.assign(new Ev
 test('tool call before explicit connection denied',{timeout:5000},async()=>{const f=fixture('async()=>{throw Error("must not attach")}');try{assert.equal((await f.read()).tools.length,7);f.write({id:1,method:'call',name:'chrome_snapshot'});assert.ok((await f.read()).error);}finally{assert.equal(await f.stop(),0)}});
 test('unreviewed attach version refused before native core execution',async()=>{let loaded=0;const mock=()=>{loaded++;return{version:'wrong'}};mock.resolve=()=>here+'worker.cjs';await assert.rejects(attachExtension(mock),/Unreviewed/);assert.equal(loaded,1)});
 test('unreviewed attach hash refused before native core execution',async()=>{let native=0;const expected=req('./extension-attach.json');const mock=name=>{if(name==='@playwright/mcp/package.json')return{version:expected.packageVersion};if(name==='playwright-core/package.json')return{version:expected.playwrightCoreVersion};native++;return{}};mock.resolve=()=>here+'worker.cjs';await assert.rejects(attachExtension(mock),/Unreviewed/);assert.equal(native,0)});
+
+test('extension uses the exact upstream bundle without browser server options', async () => {
+ const file = req.resolve('playwright-core/lib/coreBundle');
+ const {tools} = req(file);
+ let calls = 0;
+ const mock = name => name !== file ? req(name) : {tools:{
+   resolveCLIConfigForMCP: tools.resolveCLIConfigForMCP,
+   createBrowserWithInfo(...args) {
+     calls++;
+     assert.equal(args.length, 3);
+     assert.equal(args[0].saveSession, false);
+     assert.equal(args[0].extension, true);
+   }
+ }};
+ mock.resolve = req.resolve;
+ await attachExtension(mock);
+ assert.equal(calls, 1);
+});
