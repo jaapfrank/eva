@@ -282,3 +282,171 @@ pub(super) fn stale_batch(
     }
     Ok(known)
 }
+
+use pyo3::types::{PySet, PyTuple};
+
+type Rows<'p> = Bound<'p, PyList>;
+type Key<'p> = Bound<'p, PyTuple>;
+
+fn key<'p>(event: &Obj<'p>) -> PyResult<(Key<'p>, bool)> {
+    let py = event.py();
+    let payload = event.getattr("payload")?;
+    let camera = item(&payload, "camera_observation")?;
+    let source = event.getattr("source")?;
+    if camera.is_instance_of::<PyDict>() {
+        let device = item(&camera, "device_id")?;
+        if device.is_truthy()? {
+            return Ok(((source, "camera_evidence", device).into_pyobject(py)?, true));
+        }
+    }
+    Ok((
+        (source, "sensor_state", item(&payload, "entity_id")?).into_pyobject(py)?,
+        false,
+    ))
+}
+
+#[pyfunction]
+pub(super) fn observation_key<'p>(event: &Obj<'p>) -> PyResult<Key<'p>> {
+    Ok(key(event)?.0)
+}
+
+// Validate each member at its actual list nesting depth. Replacing the closing
+// bracket with a comma and appending the singleton minus its opening bracket
+// gives the exact wire length, including escaped and multi-byte characters.
+struct Budget<'p> {
+    measure: Obj<'p>,
+    maximum: usize,
+    used: usize,
+}
+
+impl<'p> Budget<'p> {
+    fn new(codec: &Obj<'p>) -> PyResult<Self> {
+        Ok(Self {
+            measure: codec.getattr("canonical_json_size")?,
+            maximum: codec.getattr("MAX_CONTRACT_BYTES")?.extract()?,
+            used: 0,
+        })
+    }
+
+    fn accepts(&mut self, member: &Obj<'p>) -> PyResult<bool> {
+        let one = PyList::new(member.py(), [member])?;
+        let n = self.measure.call1((one,))?.extract::<usize>()?;
+        self.used += n - usize::from(self.used != 0);
+        if self.used > self.maximum {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "canonical payload exceeds {} bytes",
+                self.maximum
+            )));
+        }
+        Ok(self.used <= 6144)
+    }
+}
+
+fn public<'p>(binding: &Obj<'p>, event: &Obj<'p>) -> PyResult<Obj<'p>> {
+    binding
+        .call_method1("observation_event", (event,))?
+        .getattr("payload")?
+        .get_item("observation")
+}
+
+/// A later sensor reset cannot erase camera evidence. Resolve same-time
+/// conflicts across the whole SQL page before applying count and size limits.
+#[pyfunction]
+#[pyo3(signature=(events,binding,truncated_at=None))]
+pub(super) fn observation_members<'p>(
+    events: &Obj<'p>,
+    binding: &Obj<'p>,
+    truncated_at: Option<Obj<'p>>,
+) -> PyResult<(Rows<'p>, Rows<'p>, Bound<'p, PySet>)> {
+    let py = events.py();
+    let codec = py.import("eva.contracts.canonical_json")?;
+    let digest = codec.getattr("canonical_sha256")?;
+    let latest = PyDict::new(py);
+    let mut rows = Vec::new();
+    for event in events.try_iter()? {
+        let event = event?;
+        let (key, camera) = key(&event)?;
+        let mut normalized = None;
+        if camera {
+            let at = event.getattr("occurred_at")?;
+            let value = public(binding, &event)?;
+            let id = digest.call1((&value,))?;
+            normalized = Some(value);
+            let mut replace = true;
+            let mut conflict = false;
+            if let Some(previous) = latest.get_item(&key)? {
+                let prior = previous.get_item(0)?;
+                conflict = at.eq(&prior)? && id.ne(previous.get_item(1)?)?;
+                replace = conflict || at.gt(prior)?;
+            }
+            if replace {
+                let boundary = match &truncated_at {
+                    Some(t) => at.le(t)?,
+                    None => false,
+                };
+                latest.set_item(&key, (at, id, conflict || boundary))?;
+            }
+        }
+        rows.push((event, key, normalized));
+    }
+    let selected = PyList::empty(py);
+    let members = PyList::empty(py);
+    let keys = PySet::empty(py)?;
+    let mut budget = Budget::new(codec.as_any())?;
+    let multiple = rows.len() > 1;
+    for (event, key, normalized) in rows {
+        if keys.contains(&key)? {
+            continue;
+        }
+        let value = if let Some(value) = normalized {
+            if latest.as_any().get_item(&key)?.get_item(2)?.is_truthy()? {
+                continue;
+            }
+            value
+        } else {
+            public(binding, &event)?
+        };
+        if multiple && (members.len() >= 16 || !budget.accepts(&value)?) {
+            break;
+        }
+        keys.add(key)?;
+        members.append(value)?;
+        selected.append(event)?;
+    }
+    Ok((selected, members, keys))
+}
+
+#[pyfunction]
+pub(super) fn observation_history<'p>(rows: &Obj<'p>) -> PyResult<(Rows<'p>, Rows<'p>)> {
+    let py = rows.py();
+    let codec = py.import("eva.contracts.canonical_json")?;
+    let digest = codec.getattr("canonical_sha256")?;
+    let mut budget = Budget::new(codec.as_any())?;
+    let selected = PyList::empty(py);
+    let members = PyList::empty(py);
+    for row in rows.try_iter()? {
+        let row = row?;
+        let payload = row.get_item("payload")?;
+        let stored = py
+            .import("builtins")?
+            .call_method1("bytes", (row.get_item("payload_sha256")?,))?
+            .call_method0("hex")?;
+        if digest.call1((&payload,))?.ne(stored)? {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "historical observation hash differs",
+            ));
+        }
+        let data = payload.get_item("data")?;
+        let member = data.cast::<PyDict>()?.copy()?;
+        member.set_item(
+            "occurred_at",
+            row.get_item("occurred_at")?.call_method0("isoformat")?,
+        )?;
+        if !budget.accepts(member.as_any())? {
+            break;
+        }
+        selected.append(row)?;
+        members.append(member)?;
+    }
+    Ok((selected, members))
+}

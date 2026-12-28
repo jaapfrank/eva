@@ -133,3 +133,76 @@ def test_invalid_event_shape_uses_typed_provider_error(monkeypatch, tmp_path, in
     with pytest.raises(ConversationModelError, match="event (is not an object|type is invalid)") as failure:
         run(monkeypatch, tmp_path, frames)
     assert failure.value.model_usage is None
+
+
+@pytest.mark.parametrize("parser", [
+    module.PydanticConversationModel._parse_research_sse,
+    module.PydanticConversationModel._parse_sse,
+])
+def test_usage_and_content_decode_each_sse_frame_once(monkeypatch, tmp_path, parser):
+    original = module._iter_sse_lines
+    decoded = []
+
+    def track(response, label):
+        for frame in original(response, label):
+            if frame[3] is not None:
+                decoded.append(frame[2])
+            yield frame
+
+    monkeypatch.setattr(module, "_iter_sse_lines", track)
+    parsed, usage = run(monkeypatch, tmp_path, [
+        'event: response.text.delta\ndata: {"delta":"Hallo"}\n\n',
+        terminal(), "data: [DONE]\n\n",
+    ], parser=parser)
+    assert parsed[0] == "Hallo"
+    assert usage.output_tokens == 5
+    assert decoded == ["response.text.delta", "response.completed"]
+
+
+def test_conversation_stream_keeps_first_nonempty_timing_and_publishes_in_order(monkeypatch):
+    delivered = []
+    times = iter((1.25, 1.5))
+    monkeypatch.setattr(module, "monotonic", lambda: next(times))
+    monkeypatch.setattr(module, "publish_conversation_text",
+                        lambda delta, *, tools_disabled: delivered.append((delta, tools_disabled)))
+
+    def events():
+        yield "response.output_item.done", {"item": {"content": [{"text": "fallback"}]}}
+        yield "response.text.delta", {"delta": ""}
+        assert delivered == [("", True)]
+        yield "response.output_text.delta", {"delta": "a\ud800b"}
+        yield "response.output_item.done", {"item": {"content": [{"text": "snapshot"}]}}
+
+    text, action, timing = module._parse_legacy_conversation_events(
+        events(), started_at=1.0, tools_disabled=True)
+    assert (text, action) == ("a\ud800b", None)
+    assert delivered == [("", True), ("a\ud800b", True)]
+    assert timing == module.ConversationModelTiming(250, 500)
+
+
+def test_empty_delta_displaces_snapshot_but_does_not_hide_duplicate_actions():
+    frame = {"item": {"type": "function_call", "name": "lookup", "call_id": "id", "arguments": "{}"}}
+    event = ("response.output_item.done", frame)
+    stream = [("response.output_item.done", {"item": {"content": [{"text": "fallback"}]}}),
+              ("response.text.delta", {"delta": ""}), event]
+    text, action = module._parse_legacy_conversation_events(iter(stream))
+    assert text == ""
+    assert action == ConversationActionCall("id", "lookup", {})
+    with pytest.raises(ConversationModelError, match="multiple actions"):
+        module._parse_legacy_conversation_events(iter([*stream, event]))
+
+
+@pytest.mark.parametrize("arguments, reason", [
+    (None, "action frame is invalid"),
+    ("{", "arguments are invalid JSON"),
+    ("[]", "arguments are not an object"),
+])
+def test_bad_action_is_rejected_before_stream_advances(arguments, reason):
+    def events():
+        yield "response.output_item.done", {"item": {
+            "type": "function_call", "name": "lookup", "call_id": "id", "arguments": arguments,
+        }}
+        pytest.fail("The parser advanced past a rejected action")
+
+    with pytest.raises(ConversationModelError, match=reason):
+        module._parse_legacy_conversation_events(events())

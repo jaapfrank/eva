@@ -42,53 +42,11 @@ _LEGACY_COST_BLOCK_FINGERPRINT = hashlib.sha256(
 
 
 def _household_observation_selection_key(event: SensoryEvent) -> tuple:
-    """Keep the newest camera outcome independently from ordinary sensor state.
-
-    Failed or empty newer camera evidence supersedes an older positive image.
-    A later binary reset must not erase that newer camera outcome either.
-    The original trigger, retrieval time and unknown capture time remain intact;
-    selecting an image does not turn it into a live presence assertion.
-    """
-    camera = event.payload.get('camera_observation')
-    if isinstance(camera, dict) and camera.get('device_id'):
-        return event.source, 'camera_evidence', camera.get('device_id')
-    return event.source, 'sensor_state', event.payload.get('entity_id')
+    return task_runtime.engine().observation_key(event)
 
 
 def _select_household_observation_members(events, household_binding, *, truncated_at=None):
-    """Select existing newest-first sources without hiding conflicting camera evidence.
-
-    Resolve ambiguity before the member/byte cut. The last timestamp of a full
-    SQL page cannot prove that a same-second sibling is absent beyond that page.
-    """
-    newest = {}
-    for event in events:
-        key = _household_observation_selection_key(event)
-        if key[1] != 'camera_evidence':
-            continue
-        identity = canonical_sha256(
-            household_binding.observation_event(event).payload['observation'])
-        previous = newest.get(key)
-        if previous is None or event.occurred_at > previous[0]:
-            newest[key] = (event.occurred_at, identity, False)
-        elif event.occurred_at == previous[0] and identity != previous[1]:
-            newest[key] = (previous[0], previous[1], True)
-    ambiguous = {key for key, (at, _, conflict) in newest.items()
-                 if conflict or (truncated_at is not None and at <= truncated_at)}
-    selected, members, keys = [], [], set()
-    for event in events:
-        key = _household_observation_selection_key(event)
-        if key in ambiguous or key in keys:
-            continue
-        public = household_binding.observation_event(event).payload['observation']
-        # Preserve the existing single-source path's own normalization bounds.
-        if len(events) > 1 and (len(members) >= 16
-                or len(canonical_json_bytes([*members, public])) > 6144):
-            break
-        keys.add(key)
-        members.append(public)
-        selected.append(event)
-    return selected, members, keys
+    return task_runtime.engine().observation_members(events, household_binding, truncated_at)
 
 
 class PostgresSensoryEventStore:
@@ -1881,16 +1839,7 @@ class PostgresSensoryEventStore:
             ).limit(self._historical_group_size).with_for_update(
                 of=checkpoints, skip_locked=True,
             )).mappings().all()
-            selected, members = [], []
-            for row in rows:
-                if canonical_sha256(row["payload"]) != bytes(row["payload_sha256"]).hex():
-                    raise RuntimeError("historical observation hash differs")
-                member = {**row["payload"]["data"], "occurred_at": row["occurred_at"].isoformat()}
-                # Bound context without dropping fields or truncating history.
-                if len(canonical_json_bytes([*members, member])) > 6144:
-                    break
-                selected.append(row)
-                members.append(member)
+            selected, members = task_runtime.engine().observation_history(rows)
             if len(members) < 2:
                 return None
             digest = canonical_sha256({"tenant": str(scope.tenant_id),

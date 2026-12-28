@@ -30,6 +30,10 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SENSORY_AGE_VERSION", 1)?;
     m.add("RECORDER_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(history::recorder_matches, m)?)?;
+    m.add("OBSERVATION_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(sensory::observation_key, m)?)?;
+    m.add_function(wrap_pyfunction!(sensory::observation_members, m)?)?;
+    m.add_function(wrap_pyfunction!(sensory::observation_history, m)?)?;
     m.add_function(wrap_pyfunction!(sensory::stale_batch, m)?)?;
     m.add_function(wrap_pyfunction!(initiatives::idle_capacity, m)?)?;
     m.add_function(wrap_pyfunction!(sensory::state_key, m)?)?;

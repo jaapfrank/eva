@@ -1076,3 +1076,68 @@ def test_external_step_slots_are_shared_across_tools_but_isolated_by_owner() -> 
     assert first != thread_id(other_person, "inspect_item", 1)
     assert first != thread_id(replace(turn, tenant_id="other"), "inspect_item", 1)
     assert first != thread_id(replace(turn, installation_id="other"), "inspect_item", 1)
+
+
+@pytest.mark.parametrize(("handler", "finished"), [
+    ("file_batch", "FILE_BATCH_COMPLETED"),
+    ("validated_file_edit", "VALIDATED_FILE_EDIT_ROLLED_BACK"),
+    ("repository_improvement", "REPOSITORY_IMPROVEMENT_COMMITTED"),
+    ("research", "SOURCE_READY"),
+])
+def test_native_pending_resumes_only_incomplete_thread_and_reads_fresh_receipt(
+    monkeypatch, handler, finished,
+):
+    from unittest.mock import Mock
+    from eva.application.task_runtime import engine
+
+    assert engine().ACTIONS_VERSION == 1
+    actions = PostgresConversationActions(sa.create_engine("sqlite://"))
+    turn = ConversationTurn.private("tenant", "home", "owner", "dashboard:demo", "item",
+                                    "Controleer de taak.", "2026-08-29T14:25:00Z")
+    thread = getattr(actions, f"_{handler}_thread_id")(turn)
+    timeline = Mock()
+    timeline.existing_threads.return_value = frozenset({thread})
+    timeline.load.side_effect = [SimpleNamespace(status="active"), SimpleNamespace(status="completed")]
+    started = (SimpleNamespace(event_type="STARTED"),)
+    completed = (*started, SimpleNamespace(event_type=finished))
+    timeline.events.side_effect = [started, completed, completed]
+    resume = Mock()
+    receipt = Mock(return_value=object())
+    monkeypatch.setattr(actions, "_timeline", lambda _: timeline)
+    monkeypatch.setattr(actions, "_pending_fanout", lambda _: None)
+    monkeypatch.setattr(actions, "_pending_durable_goal", lambda _: None)
+    monkeypatch.setattr(actions, f"_resume_{handler}", resume)
+    monkeypatch.setattr(actions, f"_{handler}_receipt", receipt)
+    assert actions.pending(turn) is receipt.return_value
+    receipt.assert_called_once_with(turn, completed)
+    assert actions.pending(turn) is receipt.return_value
+    resume.assert_called_once_with(turn, started)
+    assert timeline.events.call_count == 3
+    assert all(call.args == (thread,) for call in timeline.events.call_args_list)
+
+
+def test_native_nested_action_scope_never_exposes_half_a_provider():
+    from eva.adapters.postgres.conversation_actions import isolated_conversation_tools
+    from eva.application.conversation import ConversationConflict
+
+    class Tools:
+        action_names = ("lookup", "confirm")
+        supports_indexed_steps = True
+
+        def execute(self, *_args, **_kwargs):
+            pytest.fail("unavailable tool executed")
+
+        def pending(self, *_args, **_kwargs):
+            pytest.fail("unavailable tool queried")
+
+    actions = PostgresConversationActions(sa.create_engine("sqlite://"), external_tools=(Tools(),))
+    turn = ConversationTurn.private("tenant", "home", "owner", "dashboard:demo", "scope",
+                                    "Zoek iets op.", "2026-08-29T14:25:00Z")
+    with isolated_conversation_tools("lookup", "confirm"):
+        assert actions.continuation_action_names(turn) == Tools.action_names
+        with isolated_conversation_tools("lookup"):
+            assert actions.available_action_names(turn) == ()
+            assert actions.pending(turn) is None
+            with pytest.raises(ConversationConflict):
+                actions.execute_step(turn, ConversationActionCall("id", "lookup", {}), step_index=1)
+        assert actions.available_action_names(turn) == Tools.action_names
