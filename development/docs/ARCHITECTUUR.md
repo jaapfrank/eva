@@ -66,3 +66,22 @@ Een bestand zonder gevonden verwijzingen kan bijvoorbeeld door een aparte dienst
 De kern valideert via `application/task_runtime.py` één versie van de Rust-bibliotheken.
 De aparte schermlezer controleert een eigen kopie in zijn geïsoleerde omgeving.
 Behandel broncode, werkprofielen, beide bibliotheken en die kopie als één installatie.
+
+De weergave **Handmatig onderzochte bestanden** markeert de extra controles van actieafhandeling, spraak en planning.
+De weergave **Nagekeken koppelingen** toont ook de betrokken bestanden aan de andere kant.
+Registreer aanvullende gecontroleerde aanroepen in [component_links.tsv](../tools/component_links.tsv) met per regel het bronpad, doelpad en een korte reden, gescheiden door tabs.
+Bij een ontbrekend bestand stopt de generator om verouderde verwijzingen te signaleren.
+
+## Bereik van de systeemkaart
+
+Kies bij **Bereik** de productcode, installatie, tests of het archief. De kaart vermeldt elk bijgehouden normaal bestand. Van archiefmateriaal en externe data worden hoofdzakelijk pad, omvang en identieke kopieën bijgehouden.
+De indeling in onderwerpen is afgeleid van namen en mappen. Een lijn toont de relatie tussen twee bestanden, zonder informatie over hoe vaak die code draait.
+Pakketkopieën zijn afzonderlijk inschakelbaar om een Docker-kopie van een hele map te onderscheiden van een aanroep.
+
+Gebruik **Registraties** om API-routes, acties, aanbieders, modelkoppelingen, MCP-tools, tabellen of ontbrekende modules op te zoeken.
+Deze lijst bevat ook opties die alleen bij bepaalde instellingen beschikbaar zijn. Een bestandsnaam of registratie bewijst geen actief gebruik.
+De registratie van tabellen omvat zowel SQLAlchemy-definities als de gegenereerde PostgreSQL-catalogus. Bij een tabelnaam geeft de kaart mogelijke gebruikers aan. Controleer de aanroepen voor lees- en schrijfrechten en voor bewaartermijnen.
+De weergave voor gelijke functies vergelijkt Python-syntaxbomen vanaf tien regels, inclusief naam. Testhulpen en contracten kunnen bewust dezelfde vorm hebben.
+
+Controleer bij een ontbrekende startmodule welke variant het bestand aanroept. Zo hoort de oude launcher bij historische releases volgens [de installatiehandleiding](../../deploy/appliance/README.md).
+Een externe image kan ook eigen code bevatten. Verwijder of herstel zo'n ingang pas na controle van het betreffende pakket.

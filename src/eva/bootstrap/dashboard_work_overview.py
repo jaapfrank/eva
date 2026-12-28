@@ -23,11 +23,12 @@ def planning_work_status(service, planning, *, include_current=False):
             if include_current:
                 # Blocked historical starts may fill the scheduler's existing
                 # page. Select genuine pending starts before that history limit.
-                current = conn.execute(scheduler._rows().where(
+                current = conn.execute(scheduler._with_requests().where(
                     operational_checkpoints.c.phase.in_({"scheduled", "launching", "stop_pending"})
                 ).order_by(operational_checkpoints.c.updated_at.desc()).limit(21)).all()
                 current_truncated = len(current) > 20
-                current_views = [scheduler._view(conn, row) for row in current[:20]]
+                current_views = [scheduler._view(conn, row, scheduler._verified_request(row.request_payload, row.request_digest))
+                                 for row in current[:20]]
                 seen = {item["schedule_id"] for item in current_views}
                 selected = current_views + [item for item in selected if item["schedule_id"] not in seen]
             for item in selected:

@@ -1,0 +1,42 @@
+native/eva-dialogue-rs/src/action_jobs.rs	native/eva-dialogue-rs/src/actions.rs	Rust · actions::{API, unavailable}
+native/eva-dialogue-rs/src/actions.rs	native/eva-dialogue-rs/src/lib.rs	Rust · super::{Obj, INITIATIVE}
+native/eva-dialogue-rs/src/actions.rs	src/eva/adapters/postgres/delegated_work_actions.py	Rust → provider · PostgresDelegatedWorkActions.execute
+native/eva-dialogue-rs/src/actions.rs	src/eva/adapters/postgres/external_conversation_tools.py	Rust → provider · PostgresExternalConversationTools.reuse_verified_action
+native/eva-dialogue-rs/src/actions.rs	src/eva/adapters/postgres/initiative_execution.py	Rust → Python · NativeInitiativeGuard.action_allowed
+native/eva-dialogue-rs/src/actions.rs	src/eva/adapters/postgres/operational_timeline.py	Rust → Python · _timeline().existing_threads, events, load
+native/eva-dialogue-rs/src/actions.rs	src/eva/adapters/postgres/scoped_delegated_work_actions.py	Rust → provider · ScopedDelegatedWorkActions.available_action_names
+native/eva-dialogue-rs/src/actions.rs	src/eva/application/conversation.py	Rust → Python · ConversationActionCall, ConversationConflict via API
+native/eva-dialogue-rs/src/actions.rs	src/eva/application/initiative_execution.py	Rust → Python · require_initiative_context, authorize_initiative_action
+native/eva-dialogue-rs/src/actions.rs	src/eva/application/memory_audience.py	Rust → Python · turn.audience.kind (MemoryAudience)
+native/eva-dialogue-rs/src/actions.rs	src/eva/bootstrap/camera_photo_runtime.py	Rust → provider · CameraPhotoConversationActions.execute
+native/eva-dialogue-rs/src/actions.rs	src/eva/bootstrap/codex_work.py	Rust → provider · CodexSessionActions.available_action_names
+native/eva-dialogue-rs/src/actions.rs	src/eva/bootstrap/holostage_runtime.py	Rust → provider · HoloStageConversationActions.execute
+native/eva-dialogue-rs/src/actions.rs	src/eva/bootstrap/public_lookup.py	Rust → provider · PublicLookupActions.explicit_action
+native/eva-dialogue-rs/src/actions.rs	src/eva/bootstrap/recent_activity.py	Rust → provider · RecentActivityActions.execute
+native/eva-dialogue-rs/src/actions.rs	src/eva/providers/cronjob_manage.py	Rust → provider · CronjobManageConversation.execute
+native/eva-dialogue-rs/src/actions.rs	src/eva/providers/human_understanding_actions.py	Rust → provider · HumanUnderstandingActions.execute
+native/eva-dialogue-rs/src/actions.rs	src/eva/providers/smart_home_fast_actions.py	Rust → provider · SmartHomeFastActions.explicit_action
+native/eva-text-rs/src/memory.rs	src/eva/adapters/postgres/scheduled_work.py	memory_services → run_once via _service_tasks
+src/eva/adapters/postgres/scheduled_catchup.py	src/eva/adapters/postgres/scheduled_work.py	expire → _load_work
+src/eva/adapters/postgres/scheduled_join.py	src/eva/adapters/postgres/scheduled_work.py	_corrected_predecessor, _request, _series_current
+src/eva/adapters/postgres/scheduled_login.py	src/eva/adapters/postgres/scheduled_work.py	dependency → _series_current, _restore_turn
+src/eva/adapters/postgres/scheduled_website.py	src/eva/adapters/postgres/scheduled_work.py	probe → _authorize, _rows, _request
+src/eva/adapters/postgres/scheduled_work.py	src/eva/bootstrap/delegated_digital_profile.py	digital_profile.grant, build_spec
+src/eva/adapters/postgres/scheduled_work.py	src/eva/bootstrap/delegated_work_owner_service.py	service._execute, admission_identity
+src/eva/adapters/postgres/scheduled_work.py	src/eva/bootstrap/household_work_corrections.py	_HouseholdScheduleAudience.dispatch, load
+src/eva/adapters/postgres/scheduled_work.py	src/eva/operations/website_session.py	website.session.MARKER
+src/eva/application/related_work.py	src/eva/adapters/postgres/scheduled_work.py	cancel_schedule → cancel_chain
+src/eva/application/task_runtime.py	native/eva-dialogue-rs/src/actions.rs	PyO3 · engine valideert ACTIONS_VERSION en action_step
+src/eva/bootstrap/delegated_digital_profile.py	src/eva/adapters/postgres/scheduled_work.py	Bronhash · release via _SOURCES
+src/eva/bootstrap/household_work.py	src/eva/adapters/postgres/scheduled_work.py	HouseholdScheduledWork → related, cancel_chain
+src/eva/operations/runtime_repair_baseline.py	src/eva/adapters/postgres/scheduled_work.py	Herstelcontrole · _CONTEXT_FILES
+src/eva/operations/runtime_repair_diagnostics.py	src/eva/adapters/postgres/scheduled_work.py	Diagnose · _READ_ONLY_SOURCES
+src/eva/voice_service/agent.py	src/eva/voice_service/codex_media.py	EvaAgent.return_saved_work → session.say
+src/eva/voice_service/codex_backend.py	src/eva/voice_service/codex_media.py	dispatch → spoken_update → say
+src/eva/voice_service/codex_media.py	src/eva/voice_service/agent.py	start → EvaAgent.refresh_saved_context (callback)
+src/eva/voice_service/codex_media.py	src/eva/voice_service/realtime_tts.py	open_webrtc_speech_wire → _on_track / _on_provider_message
+src/eva/voice_service/codex_media.py	src/eva/voice_service/server.py	emit → agent_state_changed / close
+src/eva/voice_service/codex_session.py	src/eva/voice_service/codex_media.py	on_input_turn → input_transport_turn
+src/eva/voice_service/codex_speaker_audio.py	src/eva/voice_service/codex_media.py	SpeakerSource → diagnostic
+src/eva/voice_service/lifecycle.py	src/eva/voice_service/codex_media.py	SessionLease._cleanup → session.aclose
+src/eva/voice_service/literal_speech.py	src/eva/voice_service/codex_media.py	speak_literal → session.caption / emit

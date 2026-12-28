@@ -797,22 +797,21 @@ class CodexMediaSession:
             from eva.voice_service.literal_speech import start_literal_renderer
             start_literal_renderer(self)
             return
-        if not self.render_only:
-            self.bridge=await EvaVoiceBackend(self.state.backend,self.state.session_id,self.current,
+        self.bridge=await EvaVoiceBackend(self.state.backend,self.state.session_id,self.current,
             self.state.notify,state=self.state,refresh_context=agent.refresh_saved_context).open()
-            self.bridge.allow_handoffs=self.native_realtime
+        self.bridge.allow_handoffs=self.native_realtime
         realtime_voice=normalize_realtime_v3_voice(self.config.get('realtime_voice'))
         self.voice=CodexVoiceSession(self.config['codex_executable'],
             lambda:access_lease(self.config['codex_auth_file']),self.bridge,
             media_only=not self.native_realtime,
-            context_sender=self.send_speech_context if (self.render_only or self.native_realtime) else None,
-            on_input_turn=self.input_transport_turn if (not self.render_only and not self.native_realtime) else None,
+            context_sender=self.send_speech_context if self.native_realtime else None,
+            on_input_turn=self.input_transport_turn if not self.native_realtime else None,
             voice=realtime_voice)
         self.prewarm()
         self.channel.on('message', self.provider_message)
         @self.peer.on('track')
         def output(track):
-            self.task(self.play(track) if (self.render_only or self.native_realtime) else self.discard_audio(track))
+            self.task(self.play(track) if self.native_realtime else self.discard_audio(track))
         @self.peer.on('connectionstatechange')
         def connection():
             self.transport_diagnostic('connection_state')
@@ -820,9 +819,7 @@ class CodexMediaSession:
                 self.task(self.aclose())
         @self.peer.on('iceconnectionstatechange')
         def ice_connection():self.transport_diagnostic('ice_state')
-        if self.render_only:
-            pass  # Shared output, no microphone input or independent core.
-        elif room is None:
+        if room is None:
             if self.output.audio is None:raise ValueError('Speaker output missing')
             from eva.voice_service.codex_speaker_audio import SpeakerSource
             self.source=SpeakerSource(self.output.audio,self.diagnostic)
@@ -855,7 +852,7 @@ class CodexMediaSession:
         # Drain native capture before account negotiation: the provisioned wire
         # intentionally permits only two seconds of unread microphone audio.
         renderer_start=None
-        if not self.render_only and self.renderer is not None:
+        if self.renderer is not None:
             self.renderer.state=self.state
             self.renderer.bridge=self.bridge;self.renderer.source=self.source
             self.renderer.room=room
@@ -870,9 +867,7 @@ class CodexMediaSession:
         self.diagnostic('account_ready')
         await self.prepared
         self.current()
-        prompt=(SPEECH_PROMPT if self.render_only
-                else REALTIME_SPEECH_PROMPT if self.native_realtime
-                else VOICE_PROMPT)
+        prompt=REALTIME_SPEECH_PROMPT if self.native_realtime else VOICE_PROMPT
         answer=await self.voice.start(self.peer.localDescription.sdp,
             prompt=prompt,
             output_modality='audio')
@@ -882,7 +877,7 @@ class CodexMediaSession:
         if renderer_start is not None:await renderer_start
         self.diagnostic('media_ready')
         self.task(self.watch_voice())
-        if not self.render_only:self.task(self.watch_lifetime())
+        self.task(self.watch_lifetime())
 
     async def greet(self):
         import secrets
