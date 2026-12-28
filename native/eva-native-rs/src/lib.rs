@@ -3,20 +3,44 @@
 use std::f64::consts::PI;
 use std::panic;
 use std::slice;
+use serde::Deserialize;
+
+// Serde structs also accept positional arrays. Only accept JSON objects.
+// A malformed row must never create a control or speaker candidate.
+struct Object<T>(T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Map<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Map<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Map(std::marker::PhantomData))
+    }
+}
 
 // The existing appliance and CI source stamp both include lib.rs. Bind the
 // split modules to it so the release check rejects stale prebuilt binaries.
-// Refresh with: cat src/{inventory,schedule,voiceprint,speaker,speech_pcm}.rs | tr -d '\r' | sha256sum
+// Refresh with: cat src/{inventory,schedule,voiceprint,speaker,speech_pcm,neural}.rs | tr -d '\r' | sha256sum
 #[test]
 fn native_release_includes_split_sources() {
     use sha2::{Digest, Sha256};
     let mut sha = Sha256::new();
-    for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs")] {
+    for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs"), include_str!("neural.rs")] {
         sha.update(source.replace('\r', "").as_bytes());
     }
-    assert_eq!(format!("{:x}", sha.finalize()), "0635982317286d15039325625601a011f75087bf4d1418bc132635f2628640f2");
+    assert_eq!(format!("{:x}", sha.finalize()), "975521a50da79a8ea58c70a2a1d4c5626b73e351445606480a0ca1b5d60229bd");
 }
 
+mod neural;
 mod voiceprint;
 mod speaker;
 mod speech_pcm;

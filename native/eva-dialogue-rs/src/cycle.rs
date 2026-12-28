@@ -1,0 +1,333 @@
+//! The foreground model/tool state machine. Mutable state has a lifetime of
+//! one turn. Neither an exception nor a cancellation can switch engines.
+use super::{Obj, CANCEL, CONVERSATION};
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
+
+mod effects;
+mod lookup;
+mod route;
+
+struct Cycle<'py> {
+    py: Python<'py>,
+    ports: Obj<'py>,
+    api: Obj<'py>,
+    turn: Obj<'py>,
+    actions: Obj<'py>,
+    review: Obj<'py>,
+    voice: Obj<'py>,
+    voice_api: Obj<'py>,
+    recovery: Obj<'py>,
+    receipts: Bound<'py, PyList>,
+    completed: Obj<'py>,
+    names: Obj<'py>,
+    memory: Obj<'py>,
+    search: Option<(usize, Obj<'py>)>,
+    repaired: bool,
+    prompt: Obj<'py>,
+    bridge: bool,
+}
+
+struct Attempt<'py> {
+    generated: Obj<'py>,
+    guard: Obj<'py>,
+    factory: Obj<'py>,
+    measurement: Obj<'py>,
+    command_result: Obj<'py>,
+    explicit: bool,
+    alternative: bool,
+    repairing: bool,
+    timer_question: bool,
+}
+
+type Step<'py> = PyResult<Option<Obj<'py>>>;
+
+#[pyfunction]
+pub(super) fn run_model_cycle<'py>(py: Python<'py>, ports: Obj<'py>) -> PyResult<Obj<'py>> {
+    let mut state = Cycle {
+        py,
+        api: py.import(CONVERSATION)?.into_any(),
+        turn: ports.getattr("turn")?,
+        actions: ports.getattr("actions")?,
+        review: ports.getattr("review")?,
+        voice: ports.getattr("voice")?,
+        voice_api: py.import("eva.application.voice_context")?.into_any(),
+        recovery: py.import("eva.application.turn_recovery")?.into_any(),
+        receipts: ports.getattr("receipts")?.cast_into::<PyList>()?,
+        completed: ports.getattr("completed")?,
+        names: ports.getattr("names")?,
+        memory: ports.getattr("memory")?,
+        bridge: ports.getattr("bridge")?.is_truthy()?,
+        search: None,
+        repaired: false,
+        prompt: PyString::new(py, "").into_any(),
+        ports,
+    };
+    loop {
+        if let Some(reply) = state.silent()? {
+            return Ok(reply);
+        }
+        let reader = state.optional("direct_voice_reply")?;
+        let factory = state.optional("reply_guard")?;
+        if let Some(reply) = state.preflight(&reader, &factory)? {
+            return Ok(reply);
+        }
+        let attempt = state.route(factory)?;
+        let call = attempt.generated.getattr("action_call")?;
+        let reply = if attempt.timer_question {
+            Some(state.finish(&attempt.generated, &attempt.guard)?)
+        } else if call.is_none() {
+            state.assess(attempt)?
+        } else {
+            state.check()?;
+            let seen = state.ports.getattr("seen")?;
+            let id = call.getattr("call_id")?;
+            if seen.contains(&id)? {
+                return state.conflict("conversation model reused a completed call ID");
+            }
+            seen.call_method1("add", (id,))?;
+            if call
+                .getattr("name")?
+                .eq(state.api.getattr("MEMORY_SEARCH_ACTION")?)?
+            {
+                state.lookup(&attempt.generated, &call)?;
+                None
+            } else if state.spoken(&call)? {
+                None
+            } else {
+                state.effect(attempt, &call)?
+            }
+        };
+        if let Some(result) = reply {
+            return Ok(result);
+        }
+    }
+}
+
+impl<'py> Cycle<'py> {
+    fn none(&self) -> Obj<'py> {
+        self.py.None().into_bound(self.py)
+    }
+    fn optional(&self, key: &str) -> PyResult<Obj<'py>> {
+        Ok(self
+            .actions
+            .getattr_opt(key)?
+            .unwrap_or_else(|| self.none()))
+    }
+    fn conflict<T>(&self, reason: &str) -> PyResult<T> {
+        Err(PyErr::from_value(
+            self.api.call_method1("ConversationConflict", (reason,))?,
+        ))
+    }
+    fn check(&self) -> PyResult<()> {
+        self.ports.call_method0("checkpoint")?;
+        self.py.import(CANCEL)?.call_method0("check_cancellation")?;
+        Ok(())
+    }
+    fn tuple(&self) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(self.py, self.receipts.iter())
+    }
+    fn max_words(&self) -> PyResult<usize> {
+        self.ports
+            .getattr("runtime")?
+            .getattr("_identity")?
+            .getattr("maximum_reply_words")?
+            .extract()
+    }
+    fn commentary(&mut self, generated: &Obj<'py>) -> PyResult<()> {
+        (self.names, self.bridge) = self
+            .ports
+            .call_method1("commentary", (generated, &self.names, self.bridge))?
+            .extract()?;
+        Ok(())
+    }
+    fn silent(&self) -> Step<'py> {
+        let silent = self.optional("silent_completion_allowed")?;
+        if self
+            .api
+            .getattr("_SILENT_COMPLETION_SUPPORTED")?
+            .call_method0("get")?
+            .is_truthy()?
+            && self.receipts.len() == 1
+            && status(&self.receipts.get_item(0)?)?.eq("verified")?
+            && silent.is_callable()
+        {
+            self.check()?;
+            let allowed = silent.call1((&self.turn, self.tuple()?))?;
+            if allowed.is_instance_of::<PyBool>() && allowed.is_truthy()? {
+                self.check()?;
+                return self
+                    .ports
+                    .call_method1(
+                        "emit",
+                        (
+                            "Opdracht uitgevoerd.",
+                            "eva:verified-action",
+                            &self.memory,
+                            "silent",
+                        ),
+                    )
+                    .map(Some);
+            }
+        }
+        Ok(None)
+    }
+    fn preflight(&self, reader: &Obj<'py>, factory: &Obj<'py>) -> Step<'py> {
+        if self.voice.is_none()
+            && !self.receipts.is_empty()
+            && name(&self.receipts.get_item(0)?)?.eq("start_digital_work")?
+            && self
+                .receipts
+                .get_item(0)?
+                .getattr("output")?
+                .contains("independent_slot")?
+        {
+            let text = self
+                .py
+                .import("eva.application.independent_work")?
+                .call_method1(
+                    "continue_group",
+                    (
+                        &self.turn,
+                        &self.receipts,
+                        &self.actions,
+                        self.ports.getattr("checkpoint")?,
+                    ),
+                )?;
+            let guard = if factory.is_callable() {
+                factory.call1((&self.turn, self.tuple()?))?
+            } else {
+                self.none()
+            };
+            if guard.is_none() {
+                return self.conflict("independent admissions require a publication guard");
+            }
+            let generated = self.api.call_method1(
+                "ConversationModelResult",
+                (text, "eva:independent-admissions"),
+            )?;
+            return self.finish(&generated, &guard).map(Some);
+        }
+        if !self.voice.is_none() && reader.is_callable() && factory.is_callable() {
+            self.ports.call_method0("checkpoint")?;
+            let text = reader.call1((&self.turn, self.tuple()?))?;
+            if nonempty(&text)? && text.call_method0("split")?.len()? <= self.max_words()? {
+                let guard = factory.call1((&self.turn, self.tuple()?))?;
+                if !guard.is_none() {
+                    let generated = self.api.call_method1(
+                        "ConversationModelResult",
+                        (text, "eva:verified-public-lookup"),
+                    )?;
+                    self.api
+                        .getattr("_INITIAL_MEMORY_TIMING_LOG")?
+                        .call_method1(
+                            "info",
+                            (
+                                "conversation_direct_voice_reply receipt_count=%d",
+                                self.receipts.len(),
+                            ),
+                        )?;
+                    return self.finish(&generated, &guard).map(Some);
+                }
+            }
+        }
+        Ok(None)
+    }
+    fn assess(&mut self, attempt: Attempt<'py>) -> Step<'py> {
+        let args = PyDict::new(self.py);
+        args.set_item(
+            "published",
+            self.api.call_method0("published_conversation_text_count")?,
+        )?;
+        let mut assessed = self.review.call_method(
+            "assess",
+            (
+                &attempt.generated,
+                &self.completed,
+                &self.receipts,
+                &self.names,
+            ),
+            Some(&args),
+        )?;
+        if assessed.is_none() {
+            self.check()?;
+            if self.completed.is_none()
+                || (self.review.getattr("promised")?.is_truthy()?
+                    && self.review.getattr("promise_source")?.is(&self.completed))
+            {
+                let current = if !self.completed.is_none() && !self.receipts.is_empty() {
+                    self.ports
+                        .call_method1("continuation", (&self.completed,))?
+                } else {
+                    self.none()
+                };
+                self.names = self.review.call_method1(
+                    "revalidated",
+                    (&self.names, current, &self.actions, &self.turn),
+                )?;
+                if !self.names.is_truthy()? {
+                    let generated = self
+                        .review
+                        .call_method1("unavailable", (attempt.generated,))?;
+                    return self.finish(&generated, &attempt.guard).map(Some);
+                }
+            } else {
+                self.names = self
+                    .ports
+                    .call_method1("continuation", (&self.completed,))?;
+            }
+            return Ok(None);
+        }
+        if attempt.repairing && !self.completed.is_none() {
+            let text = self.api.call_method1(
+                "_human_input_rejection_text",
+                (
+                    self.completed.getattr("call")?,
+                    self.completed
+                        .getattr("output")?
+                        .call_method1("get", ("invalid_fields",))?,
+                    &self.prompt,
+                    &self.receipts,
+                ),
+            )?;
+            args.clear();
+            args.set_item("text", text)?;
+            assessed = self.api.call_method("replace", (assessed,), Some(&args))?;
+        }
+        self.finish(&assessed, &attempt.guard).map(Some)
+    }
+    fn finish(&self, generated: &Obj<'py>, guard: &Obj<'py>) -> PyResult<Obj<'py>> {
+        let text = generated.getattr("text")?;
+        if text.is_none() || !text.call_method0("strip")?.is_truthy()? {
+            return Err(PyRuntimeError::new_err(
+                "conversation model returned an empty reply",
+            ));
+        }
+        let mut out = self.api.call_method1(
+            "_bounded_reply_text",
+            (text.call_method0("strip")?, self.max_words()?),
+        )?;
+        if !guard.is_none() {
+            if !guard.is_callable() {
+                return self.conflict("invalid final action guard");
+            }
+            out = guard.call1((out,))?;
+            if !nonempty(&out)? {
+                return self.conflict("invalid final action confirmation");
+            }
+        }
+        self.ports
+            .call_method1("emit", (out, generated.getattr("provider")?, &self.memory))
+    }
+}
+
+fn name<'py>(item: &Obj<'py>) -> PyResult<Obj<'py>> {
+    item.getattr("call")?.getattr("name")
+}
+fn status<'py>(item: &Obj<'py>) -> PyResult<Obj<'py>> {
+    item.getattr("output")?.call_method1("get", ("status",))
+}
+fn nonempty(item: &Obj<'_>) -> PyResult<bool> {
+    Ok(item.is_instance_of::<PyString>() && item.call_method0("strip")?.is_truthy()?)
+}

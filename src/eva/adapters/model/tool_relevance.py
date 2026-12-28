@@ -48,6 +48,15 @@ def _rank(text, catalog):
     query = _words(text)
     if not query:
         return []
+    from eva.adapters.local_tokenizer import native_text
+
+    native = native_text()
+    if hasattr(native, "rank_tools") and type(catalog) is dict:
+        return native.rank_tools(query, catalog, _PURPOSE_WORDS, _words, _MAX_DIRECT)
+    return _rank_terms(query, catalog)
+
+
+def _rank_terms(query, catalog):
     matches = {}
     primary: set[str] = set()
     for name, tool in catalog.items():

@@ -271,7 +271,7 @@ class OpenAICodexProviderSettings:
                 raise ValueError("Codex byte limit is invalid")
 
 
-class _RawSseUsageAttestor:
+class _PythonSseUsageAttestor:
     """Incrementally retain only enough raw SSE to attest terminal usage."""
 
     def __init__(self) -> None:
@@ -286,7 +286,9 @@ class _RawSseUsageAttestor:
         self.event_counts = dict.fromkeys(("sse_events", "text_deltas", "tool_argument_deltas", "reasoning_deltas", "completed_events"), 0)
 
     def feed(self, chunk: bytes) -> None:
-        self._pending.extend(chunk)
+        # Match the SDK's CR, LF and CRLF boundaries. Empty lines have no
+        # accounting payload, including the second half of a split CRLF.
+        self._pending.extend(chunk.replace(b"\r", b"\n"))
         while True:
             newline = self._pending.find(b"\n")
             if newline < 0:
@@ -334,9 +336,9 @@ class _RawSseUsageAttestor:
             self._message_phases[identity] = phase
 
     def _line(self, raw: bytes) -> None:
-        if not raw.startswith(b"data: "):
+        if not raw.startswith(b"data:"):
             return
-        payload = raw[6:]
+        payload = raw[5:].removeprefix(b" ")
         if payload == b"[DONE]":
             return
         if self._completed:
@@ -385,6 +387,66 @@ class _RawSseUsageAttestor:
         except (TypeError, ValueError) as error:
             raise CodexProviderError("protocol") from error
         self._completed = True
+
+
+class _NativeSseUsageAttestor:
+    """The Rust decoder never forwards deltas to Python for accounting."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._terminal: RawUsageAttestation | None = None
+        self.cached_tokens: int | None = None
+        self.failure: dict[str, str | int | float | None] | None = None
+        self._failed = False
+
+    @property
+    def terminal(self) -> RawUsageAttestation | None:
+        return self._terminal
+
+    @property
+    def event_counts(self) -> dict[str, int]:
+        names = ("sse_events", "text_deltas", "tool_argument_deltas", "reasoning_deltas", "completed_events")
+        return dict(zip(names, self._stream.counts(), strict=True))
+
+    def feed(self, chunk: bytes) -> None:
+        self._consume(chunk, False)
+
+    def finish(self) -> RawUsageAttestation:
+        self._consume(b"", True)
+        if self._terminal is None:
+            raise CodexProviderError("protocol")
+        return self._terminal
+
+    def _consume(self, chunk: bytes, final: bool) -> None:
+        if self._failed:
+            raise CodexProviderError("protocol")
+        try:
+            result = self._stream.feed(chunk, final)
+            if result is None:
+                return
+            success, data = result
+            if success:
+                self._terminal, self.cached_tokens = RawUsageAttestation.read(json.loads(data))
+                return
+            error = CodexProviderError("protocol", provider_event=json.loads(data))
+            self.failure = error.diagnostic
+            self._failed = True
+            raise error
+        except (ValueError, TypeError, RecursionError):
+            self._terminal = None
+            self.cached_tokens = None
+            self._failed = True
+            raise CodexProviderError("protocol") from None
+
+
+def _RawSseUsageAttestor() -> _PythonSseUsageAttestor | _NativeSseUsageAttestor:
+    """Select once per stream. Never replay a rejected frame on the other route."""
+    from eva.adapters.local_tokenizer import native_text
+
+    native = native_text()
+    if hasattr(native, "ProviderStream"):
+        return _NativeSseUsageAttestor(native.ProviderStream())
+    return _PythonSseUsageAttestor()
 
 
 def _remaining(deadline: float) -> float:

@@ -1,6 +1,8 @@
 //! Compact, immutable BPE for Eva's two pre-verified ordinary-text vocabularies.
 //! Token ID equals line number. One byte pool, offsets and a probing index avoid
 //! multiple owned copies of every token in the model and memory adapters.
+mod events;
+mod relevance;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fancy_regex::Regex;
 use pyo3::exceptions::{PyKeyError, PyValueError};
@@ -86,9 +88,9 @@ impl Table {
         let id = self.slots[self.slot(piece)];
         (id != EMPTY).then_some(id)
     }
-    fn segment(&self, part: &[u8], out: &mut Vec<u32>, work: &mut Scratch) {
+    fn segment(&self, part: &[u8], emit: &mut impl FnMut(u32), work: &mut Scratch) {
         if let Some(id) = self.rank(part) {
-            out.push(id);
+            emit(id);
             return;
         }
         let n = part.len();
@@ -122,7 +124,7 @@ impl Table {
         let mut pos = 0;
         while pos < n {
             let end = work.links[pos].1;
-            out.push(self.rank(&part[pos..end]).expect("byte or admitted pair"));
+            emit(self.rank(&part[pos..end]).expect("byte or admitted pair"));
             pos = end;
         }
     }
@@ -151,6 +153,69 @@ struct Vocabulary {
     pattern: Regex,
 }
 
+impl Vocabulary {
+    fn visit(&self, text: &str, mut emit: impl FnMut(u32)) -> PyResult<()> {
+        let mut scratch = Scratch::default();
+        let mut at = 0;
+        for m in self.pattern.find_iter(text) {
+            let piece = m.map_err(|_| PyValueError::new_err("segmentation limit"))?;
+            if piece.start() != at {
+                return Err(PyValueError::new_err("unmatched input"));
+            }
+            self.table
+                .segment(piece.as_str().as_bytes(), &mut emit, &mut scratch);
+            at = piece.end();
+        }
+        if at != text.len() {
+            return Err(PyValueError::new_err("incomplete input"));
+        }
+        Ok(())
+    }
+
+    fn count(&self, text: &str) -> PyResult<usize> {
+        let mut count = 0;
+        self.visit(text, |_| count += 1)?;
+        Ok(count)
+    }
+
+    // Only the two edges of the original query can reach the retrieval adapter.
+    // Keep byte positions, not a copy of every token ID or the full UTF-8 input.
+    fn bounded(&self, text: &str, limit: usize) -> PyResult<String> {
+        let width = limit.saturating_sub(8) / 2;
+        if width == 0 || limit > 8192 {
+            return Err(PyValueError::new_err("invalid query limit"));
+        }
+        let mut prefix = Vec::with_capacity(width);
+        let mut suffix = std::collections::VecDeque::with_capacity(width);
+        let (mut count, mut pos) = (0, 0);
+        self.visit(text, |id| {
+            if suffix.len() == width {
+                suffix.pop_front();
+            }
+            suffix.push_back(pos);
+            let i = id as usize;
+            pos += (self.table.end[i + 1] - self.table.end[i]) as usize;
+            if count < width {
+                prefix.push(pos);
+            }
+            count += 1;
+        })?;
+        if count <= limit {
+            return Ok(text.to_owned());
+        }
+        for (&end, &start) in prefix.iter().rev().zip(&suffix) {
+            // A BPE boundary can fall in the middle of a Unicode scalar.
+            let left = &text[..text.floor_char_boundary(end)];
+            let right = &text[text.ceil_char_boundary(start)..];
+            let candidate = format!("{left}\n…\n{right}");
+            if self.count(&candidate)? <= limit {
+                return Ok(candidate);
+            }
+        }
+        Err(PyValueError::new_err("recall query could not be bounded"))
+    }
+}
+
 #[pymethods]
 impl Vocabulary {
     #[new]
@@ -166,26 +231,17 @@ impl Vocabulary {
     fn encode_ordinary(&self, py: Python<'_>, text: &str) -> PyResult<Vec<u32>> {
         py.detach(|| {
             let mut ids = Vec::new();
-            let mut scratch = Scratch::default();
-            let mut at = 0;
-            for m in self.pattern.find_iter(text) {
-                let piece = m.map_err(|_| PyValueError::new_err("segmentation limit"))?;
-                if piece.start() != at {
-                    return Err(PyValueError::new_err("unmatched input"));
-                }
-                self.table
-                    .segment(piece.as_str().as_bytes(), &mut ids, &mut scratch);
-                at = piece.end();
-            }
-            if at != text.len() {
-                return Err(PyValueError::new_err("incomplete input"));
-            }
+            self.visit(text, |id| ids.push(id))?;
             Ok(ids)
         })
     }
 
     fn count_ordinary(&self, py: Python<'_>, text: &str) -> PyResult<usize> {
-        self.encode_ordinary(py, text).map(|ids| ids.len())
+        py.detach(|| self.count(text))
+    }
+
+    fn bound_recall(&self, py: Python<'_>, text: &str, limit: usize) -> PyResult<String> {
+        py.detach(|| self.bounded(text, limit))
     }
 
     fn decode_bytes<'py>(
@@ -216,6 +272,8 @@ impl Vocabulary {
 #[pymodule]
 fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INTERFACE_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(relevance::rank_tools, m)?)?;
+    m.add_class::<events::ProviderStream>()?;
     m.add_class::<Vocabulary>()?;
     Ok(())
 }

@@ -33,7 +33,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Protocol
 
-from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer
+from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, native_recall_text
 from eva.application.memory import (
     ConversationMemoryDocument,
     MemoryRetentionReceipt,
@@ -219,9 +219,12 @@ def _bounded_recall_query(text: str) -> str:
     Keep both ends of a long search query. This is a retrieval approximation,
     not a replacement for the original user instruction or stored conversation.
     """
-    if len(text.encode("utf-8")) <= _RECALL_QUERY_TOKEN_LIMIT:
+    if len(text) <= _RECALL_QUERY_TOKEN_LIMIT and len(text.encode("utf-8")) <= _RECALL_QUERY_TOKEN_LIMIT:
         return text
     encoding = _recall_tokenizer()
+    native = native_recall_text(encoding, text, _RECALL_QUERY_TOKEN_LIMIT)
+    if native is not None:
+        return native
     tokens = encoding.encode(text, disallowed_special=())
     if len(tokens) <= _RECALL_QUERY_TOKEN_LIMIT:
         return text
