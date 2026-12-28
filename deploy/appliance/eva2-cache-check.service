@@ -12,7 +12,7 @@ Environment=DOCKER_HOST=unix:///run/docker.sock
 Environment=DOCKER_CONFIG=/run/eva2-cache-check
 RuntimeDirectory=eva2-cache-check
 RuntimeDirectoryMode=0700
-ExecStart=/usr/bin/python3 -IS /usr/libexec/eva2-cache-check.py --if-needed --apply
+ExecStart=/usr/local/bin/eva-edge-rs cache-check --if-needed --apply
 TimeoutStartSec=45
 NoNewPrivileges=yes
 ProtectHome=yes

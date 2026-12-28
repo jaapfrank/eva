@@ -620,17 +620,23 @@ EOFCG
           fi
         fi
         CARGO_DIR="$(dirname "$CARGO_BIN")"
-        mkdir -p /tmp/eva-cargo-target && chmod 1777 /tmp/eva-cargo-target
+        # A previous build from another worktree may have newer mtimes
+        # and identical crate versions, even with different Rust sources.
+        EVA_CARGO_BUILD="$(mktemp -d /tmp/eva-cargo-target.XXXXXXXX)"
+        chown "$EVA_USER" "$EVA_CARGO_BUILD"
         if [ "$EVA_USER" != "root" ]; then
-          sudo -u "$EVA_USER" env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
+          sudo -u "$EVA_USER" env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR="$EVA_CARGO_BUILD" \
             "$CARGO_BIN" build --release --workspace --locked --manifest-path "$EVA_REPO_DIR/native/Cargo.toml"
         else
-          env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR=/tmp/eva-cargo-target \
+          env PATH="$CARGO_DIR:/usr/local/bin:/usr/bin:/bin" CARGO_TARGET_DIR="$EVA_CARGO_BUILD" \
             "$CARGO_BIN" build --release --workspace --locked --manifest-path "$EVA_REPO_DIR/native/Cargo.toml"
         fi
         mkdir -p /usr/local/lib/eva2
-        install -m 0755 /tmp/eva-cargo-target/release/eva-edge-rs /usr/local/bin/eva-edge-rs
-        install -m 0755 /tmp/eva-cargo-target/release/libeva_native_rs.so /usr/local/lib/eva2/libeva_native_rs.so
+        install -m 0755 "$EVA_CARGO_BUILD/release/eva-edge-rs" /usr/local/bin/eva-edge-rs
+        install -m 0755 "$EVA_CARGO_BUILD/release/libeva_native_rs.so" /usr/local/lib/eva2/libeva_native_rs.so
+        if [[ "$EVA_CARGO_BUILD" == /tmp/eva-cargo-target.???????? ]]; then
+          rm -rf -- "$EVA_CARGO_BUILD"
+        fi
         ln -sf /usr/local/lib/eva2/libeva_native_rs.so /usr/local/lib/libeva_native_rs.so
         printf '%s\n' "$NATIVE_SRC_SHA" > /usr/local/lib/eva2/native-src.sha256
       fi

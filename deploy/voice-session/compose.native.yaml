@@ -1,0 +1,10 @@
+# Optional appliance DSP. The base image and external media server stay independent.
+services:
+  media:
+    volumes:
+      - type: bind
+        source: /usr/local/lib/eva2/libeva_native_rs.so
+        target: /usr/local/lib/eva2/libeva_native_rs.so
+        read_only: true
+        bind:
+          create_host_path: false

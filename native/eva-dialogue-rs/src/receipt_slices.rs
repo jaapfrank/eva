@@ -176,3 +176,110 @@ pub(crate) fn receipt_slice_candidates(
     // One GIL-free search per target, with borrowed Python string contents.
     py.detach(|| candidates(&target, &sources))
 }
+
+use crate::Obj;
+use pyo3::types::{PyBytes, PyDict, PyList};
+
+fn partition(text: &str, start: usize, end: usize) -> (&str, &str, &str) {
+    // All bounds come from candidates() on this exact string, in characters.
+    let mut chars = text.chars();
+    if start > 0 {
+        chars.nth(start - 1);
+    }
+    let rest = chars.as_str();
+    if end > start {
+        chars.nth(end - start - 1);
+    }
+    let suffix = chars.as_str();
+    (
+        &text[..text.len() - rest.len()],
+        &rest[..rest.len() - suffix.len()],
+        suffix,
+    )
+}
+
+fn escaped_matches(raw: &str, encoded: &str) -> bool {
+    match Escaped::new(raw) {
+        Some(escaped) => escaped.text == encoded,
+        None => raw == encoded,
+    }
+}
+
+/// A candidate is only an offset hint. Recheck the whole reconstructed
+/// fragment before binding its hash and compare the final canonical wire size.
+#[pyfunction]
+pub(crate) fn literal_view<'py>(
+    value: &Obj<'py>,
+    literals: &Bound<'py, PyDict>,
+    canonical: &Obj<'py>,
+    sha256: &Obj<'py>,
+) -> PyResult<Obj<'py>> {
+    let py = value.py();
+    let mut best = value.clone();
+    if literals.is_empty() {
+        return Ok(best);
+    }
+    let mut size = canonical.call1((value,))?.len()?;
+    if size < 66 {
+        return Ok(best);
+    }
+    let mut sources = Vec::new();
+    let mut references = Vec::new();
+    for (_, item) in literals.iter() {
+        let (source, reference): (PyBackedStr, Bound<'py, PyDict>) = item.extract()?;
+        sources.push(source);
+        references.push(reference);
+    }
+    let target: PyBackedStr = value.extract()?;
+    let spans = py.detach(|| candidates(&target, &sources));
+    if spans.is_empty() {
+        return Ok(best);
+    }
+    let digest = |text: &str| {
+        sha256
+            .call1((PyBytes::new(py, text.as_bytes()),))?
+            .call_method0("hexdigest")
+    };
+    let whole = digest(&target)?;
+    for (index, mode, start, end, begin, stop) in spans {
+        if begin >= stop {
+            continue;
+        }
+        let (left, text, right) = partition(&target, begin, stop);
+        let (_, prior, _) = partition(&sources[index], start, end);
+        let encoding = match mode {
+            0 if prior == text => "literal_string_slice_v1",
+            1 if escaped_matches(prior, text) => "json_escape_string_slice_v1",
+            // Aligned matches use the exact canonical escape sequence for
+            // every character, so check that sequence in the other direction.
+            2 if escaped_matches(text, prior) => "json_unescape_string_slice_v1",
+            _ => continue,
+        };
+        let fragment = PyDict::new(py);
+        for key in ["model_view_call_id", "model_view_reference"] {
+            fragment.set_item(key, references[index].as_any().get_item(key)?)?;
+        }
+        fragment.set_item("model_view_fragment_encoding", encoding)?;
+        fragment.set_item("start", start)?;
+        fragment.set_item("characters", end - start)?;
+        fragment.set_item("fragment_sha256", digest(text)?)?;
+        let parts = PyList::empty(py);
+        if !left.is_empty() {
+            parts.append(left)?;
+        }
+        parts.append(fragment)?;
+        if !right.is_empty() {
+            parts.append(right)?;
+        }
+        let view = PyDict::new(py);
+        view.set_item("model_view_encoding", "json_string_fragments_v1")?;
+        view.set_item("parts", parts)?;
+        view.set_item("string_sha256", &whole)?;
+        let bytes = canonical.call1((&view,))?.len()?;
+        if bytes < size {
+            size = bytes;
+            best = view.into_any();
+        }
+    }
+    Ok(best)
+}

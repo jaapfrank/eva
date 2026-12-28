@@ -367,12 +367,13 @@ class DelegatedWorkService:
         # claim passes the polling turn on immediately, before the model runs.
         from eva.operations.native_rust_bridge import worker_idle_delays
 
+        native = self._drain_after is not None and os.environ.get("EVA_NATIVE_WORK_SCHEDULER") == "1"
         polling = asyncio.Lock()
         multi = len(self._workers) > 1 and not once
         busy = 0
         idle_since = loop.time()
         idle_streak = 0
-        delays = worker_idle_delays(self._poll_interval_seconds, multi)
+        delays = () if native else worker_idle_delays(self._poll_interval_seconds, multi)
 
         async def lane(worker):
             nonlocal idle_streak, busy, idle_since
@@ -428,20 +429,72 @@ class DelegatedWorkService:
                 if owns_poll:
                     polling.release()
 
-        tasks = [asyncio.create_task(lane(worker))
-                 for worker in (self._workers[:1] if once else self._workers)]
+        # Rust grants one poll at a time over the inherited socket. A lane
+        # reports its claim before awaiting the provider. No work identifier,
+        # request or release data is accepted from the scheduler.
+        turns = [asyncio.Event() for _ in self._workers] if native else []
+
+        def receive_turn() -> None:
+            try:
+                command = os.read(0, 1)
+            except BlockingIOError:
+                return
+            except OSError:
+                command = b""
+            if command and command[0] < len(turns):
+                turns[command[0]].set()
+            else:
+                loop.remove_reader(0)
+                stop.set()
+
+        async def execute_turn(index, worker):
+            turn = turns[index]
+            acquired = False
+
+            def claimed():
+                nonlocal acquired
+                acquired = True
+                os.write(0, bytes([0x10 + index]))
+
+            try:
+                while not stop.is_set():
+                    await turn.wait()
+                    turn.clear()
+                    if stop.is_set():
+                        return
+                    acquired = False
+                    await worker.run_once(cancellation_event=stop, on_claim=claimed)
+                    os.write(0, bytes([(0x30 if acquired else 0x20) + index]))
+            except BaseException:
+                stop.set()
+                raise
+
+        workers = self._workers[:1] if once else self._workers
+        tasks = [asyncio.create_task(execute_turn(index, worker) if native else lane(worker))
+                 for index, worker in enumerate(workers)]
 
         async def report_lanes() -> None:
             # stdin is a private socket inherited from the native parent.
             # Report actual liveness from the same event loop as the providers.
-            os.set_blocking(0, False)
-            while not stop.is_set():
-                try:
-                    os.write(0, bytes([sum(not task.done() for task in tasks)]))
-                except OSError:
+            try:
+                os.set_blocking(0, False)
+                if native:
+                    loop.add_reader(0, receive_turn)
+                while not stop.is_set():
+                    count = sum(not task.done() for task in tasks)
+                    os.write(0, bytes([(0x80 if native else 0) + count]))
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=0.5)
+                    except TimeoutError:
+                        pass
+            except OSError:
+                stop.set()
+            finally:
+                if native:
+                    loop.remove_reader(0)
                     stop.set()
-                    return
-                await asyncio.sleep(0.5)
+                    for turn in turns:
+                        turn.set()
 
         heartbeat = asyncio.create_task(report_lanes()) if self._drain_after is not None else None
 

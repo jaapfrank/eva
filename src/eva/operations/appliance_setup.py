@@ -8062,17 +8062,9 @@ class ApplianceSetupService:
         )
         client_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "", str(payload.get("client_id") or "anon"))[:32] or "anon"
         if not self.dry_run_apply:
-            peak_val = 0
             try:
-                from array import array as _arr
-
-                raw = base64.b64decode(pcm_b64, validate=False)
-                n_b = len(raw) - (len(raw) % 2)
-                if n_b >= 2:
-                    s = _arr("h")
-                    s.frombytes(raw[:n_b])
-                    if s:
-                        peak_val = max(abs(min(s)), abs(max(s)))
+                from eva.operations.native_rust_bridge import peak_s16le
+                peak_val = peak_s16le(base64.b64decode(pcm_b64, validate=False))
             except Exception:
                 peak_val = 0
             sr_val = int(payload.get("src_sample_rate") or 0)
@@ -8102,17 +8094,9 @@ class ApplianceSetupService:
         if not self.dry_run_apply:
             if res.get("transcript"):
                 start_async_speaker_probe(self, pcm_b64, client_id=payload.get("client_id"))
-            peak_val = 0
             try:
-                from array import array as _arr
-
-                raw = base64.b64decode(pcm_b64, validate=False)
-                n_b = len(raw) - (len(raw) % 2)
-                if n_b >= 2:
-                    s = _arr("h")
-                    s.frombytes(raw[:n_b])
-                    if s:
-                        peak_val = max(abs(min(s)), abs(max(s)))
+                from eva.operations.native_rust_bridge import peak_s16le
+                peak_val = peak_s16le(base64.b64decode(pcm_b64, validate=False))
             except Exception:
                 peak_val = 0
             print(

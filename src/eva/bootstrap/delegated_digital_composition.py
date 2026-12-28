@@ -82,7 +82,7 @@ _EXECUTION_SOURCES = (
     "application/preference_feedback.py", "adapters/projection/hindsight.py",
     "application/memory.py", "application/human_understanding.py", "application/housemate_development.py",
     "adapters/postgres/people_memory_overview.py",
-    "adapters/model/pydantic_conversation.py", "adapters/model/conditional_goals.py",
+    "adapters/model/pydantic_conversation.py", "adapters/model/receipt_context.py", "adapters/model/conditional_goals.py",
     "providers/mcp_autonomy.py", "providers/mcp_discovery.py", "providers/mcp_registration.py",
     "providers/mcp_owner_authority.py",
     "adapters/postgres/mcp_connector_registry.py",

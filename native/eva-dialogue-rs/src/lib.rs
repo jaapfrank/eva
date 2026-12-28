@@ -10,6 +10,7 @@ mod boundary;
 mod channel;
 mod cycle;
 mod preparation;
+mod receipt_index;
 mod receipt_slices;
 mod retention;
 mod telegram;
@@ -26,6 +27,9 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("MODEL_CYCLE_VERSION", 1)?;
     module.add("PREPARATION_VERSION", 1)?;
     module.add("CONTEXT_SELECTION_VERSION", 1)?;
+    module.add("RECEIPT_INDEX_VERSION", 1)?;
+    module.add_class::<receipt_index::ReceiptIndex>()?;
+    module.add_function(wrap_pyfunction!(receipt_slices::literal_view, module)?)?;
     module.add_function(wrap_pyfunction!(
         receipt_slices::receipt_slice_candidates,
         module

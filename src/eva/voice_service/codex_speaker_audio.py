@@ -5,6 +5,7 @@ import time
 from weakref import WeakSet
 from av import AudioFrame, AudioResampler
 from livekit import rtc
+from eva.voice_service.pcm import peak_s16le
 
 class SpeakerSource:
     def __init__(self,sink,diagnostic=None):
@@ -82,7 +83,7 @@ class SpeakerSource:
         self.leading.append(output)
         # Preserve quiet consonants before the amplitude gate opens. Digital
         # silence needs only the existing short lead, not a longer playback delay.
-        limit=7200 if any(any(frame.data) for frame in self.leading) else 1440
+        limit=7200 if any(peak_s16le(bytes(frame.data)) for frame in self.leading) else 1440
         excess=sum(frame.samples_per_channel for frame in self.leading)-limit
         while excess>0:
             first=self.leading.popleft()
@@ -121,8 +122,9 @@ class SpeakerSource:
         value=AudioFrame(format='s16',layout='mono',samples=frame.samples_per_channel)
         value.sample_rate=48000;value.planes[0].update(bytes(frame.data))
         for pcm in self.resampler.resample(value):
-            output=rtc.AudioFrame(bytes(pcm.planes[0])[:pcm.samples*2],24000,1,pcm.samples)
-            audible=max((abs(v) for v in output.data),default=0)>80
+            raw=bytes(pcm.planes[0])[:pcm.samples*2]
+            output=rtc.AudioFrame(raw,24000,1,pcm.samples)
+            audible=peak_s16le(raw)>80
             if audible:
                 self.audible_frames+=1;self.changed.set()
             if not self.active:

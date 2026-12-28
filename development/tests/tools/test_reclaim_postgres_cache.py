@@ -293,3 +293,8 @@ def test_native_worker_running_executor_is_busy(scope, local_units):
     (local_units / "2/comm").write_text("other\n")
     with pytest.raises(RuntimeError, match="unexpected service helper"):
         cache.pressure(scope)
+
+
+def test_native_timer_uses_the_same_read_only_gate():
+    query = cache.Path(__file__).resolve().parents[3] / "native/eva-edge-rs/src/idle.sql"
+    assert query.read_text() == cache._IDLE_QUERY

@@ -92,3 +92,11 @@ De vorige stemimage en de private runtime.env.before-receipt-20260922 zijn bewaa
 Herstel die configuratie en recreëer uitsluitend de Compose-service media met
 project eva2-owner-voice; controleer daarna de geauthenticeerde /session/ready.
 Er is geen productieterugrol uitgelokt om een testvink te verkrijgen.
+
+### Lokale Rust-audio
+
+Gebruik op een Linux-host met de bijbehorende Eva-bibliotheek beide Compose-bestanden
+via `docker compose -f deploy/voice-session/compose.yaml -f deploy/voice-session/compose.native.yaml`.
+De extra koppeling geeft de mediadienst alleen leestoegang tot de geïnstalleerde DSP-bibliotheek.
+Maak de mediadienst na vervanging van de bibliotheek opnieuw aan om de nieuwe inode te laden.
+De standaardconfiguratie blijft werken op systemen zonder native bibliotheek.

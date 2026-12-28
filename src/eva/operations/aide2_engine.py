@@ -580,7 +580,7 @@ class Aide2SelfEvolutionEngine:
                 "adapters/postgres/delegated_work_actions.py",
                 "application/research.py",
                 "adapters/model/research_tools.py",
-                "adapters/model/pydantic_conversation.py",
+                "adapters/model/pydantic_conversation.py", "adapters/model/receipt_context.py",
                 "adapters/model/research_transport.py",
                 "adapters/postgres/external_conversation_tools.py",
                 "adapters/postgres/conversation_actions.py",

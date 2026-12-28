@@ -1,11 +1,12 @@
 //! WSL worker. The only route to a model is the installed, fenced executor.
+mod dispatch;
 mod health;
 mod queue;
 
 use health::{Health, Phase};
 use serde::Deserialize;
 use signal_hook::consts::{SIGINT, SIGTERM};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -105,10 +106,12 @@ fn execute(python: &Path, plan: &Plan, health: &Health, stop: &AtomicBool) -> Re
     health.update(Phase::Attention, Duration::ZERO);
     let (mut heartbeats, channel) = UnixStream::pair().map_err(|_| "heartbeat unavailable")?;
     heartbeats
-        .set_nonblocking(true)
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .and_then(|_| heartbeats.set_write_timeout(Some(Duration::from_millis(100))))
         .map_err(|_| "heartbeat unavailable")?;
     let mut child = runner(python)
         .arg("--native-drain")
+        .env("EVA_NATIVE_WORK_SCHEDULER", "1")
         .env(
             "EVA_NATIVE_WORK_PLAN",
             serde_json::to_string(plan).map_err(|_| "invalid plan")?,
@@ -117,6 +120,7 @@ fn execute(python: &Path, plan: &Plan, health: &Health, stop: &AtomicBool) -> Re
         .spawn()
         .map_err(|_| "cannot launch executor")?;
     let mut status = [0; 32];
+    let mut dispatch = dispatch::Dispatch::new(plan.lanes, plan.interval, Instant::now());
     loop {
         match child.try_wait() {
             Ok(Some(exit)) if exit.success() || stop.load(Ordering::Acquire) => return Ok(()),
@@ -133,14 +137,45 @@ fn execute(python: &Path, plan: &Plan, health: &Health, stop: &AtomicBool) -> Re
             terminate(&mut child);
             return Ok(());
         }
-        match heartbeats.read(&mut status) {
-            Ok(n) if n > 0 && status[n - 1] == plan.lanes => {
-                health.update(Phase::Executing, Duration::from_secs(2));
+        let count = match heartbeats.read(&mut status) {
+            Ok(0) => {
+                health.update(Phase::Attention, Duration::ZERO);
+                thread::sleep(Duration::from_millis(50));
+                continue;
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-            _ => health.update(Phase::Attention, Duration::ZERO),
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
+                ) =>
+            {
+                0
+            }
+            Err(_) => {
+                terminate(&mut child);
+                return Err("executor channel lost");
+            }
+        };
+        let now = Instant::now();
+        for &byte in &status[..count] {
+            match dispatch.event(byte, now) {
+                Ok(true) => health.update(Phase::Executing, Duration::from_secs(2)),
+                Ok(false) => {}
+                Err(message) => {
+                    terminate(&mut child);
+                    return Err(message);
+                }
+            }
         }
-        thread::sleep(Duration::from_millis(100));
+        if !stop.load(Ordering::Acquire) {
+            if let Some(command) = dispatch.command(now) {
+                if heartbeats.write_all(&[command]).is_err() {
+                    terminate(&mut child);
+                    return Err("executor command failed");
+                }
+            }
+        }
     }
 }
 
@@ -229,6 +264,13 @@ fn run(stop: &AtomicBool) -> Result<()> {
                     break;
                 }
                 health.update(Phase::Attention, Duration::ZERO);
+                // Avoid composing a second Python generation just to refresh
+                // an empty queue. Future tasks still undergo full release
+                // validation in the executor before any lane may claim.
+                if eligible && queue::pending(&mut db, &plan)?.1.is_none() {
+                    observed = None;
+                    continue;
+                }
                 let fresh = load(&python, stop)?;
                 if fresh.tenant != plan.tenant
                     || fresh.installation != plan.installation

@@ -5,6 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 from livekit import rtc
 from eva.adapters.connectors.home_assistant_voice import HomeAssistantSpeechOutput
+from eva.voice_service.pcm import peak_s16le
 from eva.voice_service.media import HomeAssistantTTS, InternalDigitalSilence
 
 
@@ -98,7 +99,7 @@ async def speak_literal(session, text, handle):
                 session.emit('agent_state_changed',new_state='speaking')
                 session.diagnostic('literal_speech_first_audio')
             frames+=1
-            audible=audible or any(abs(sample)>80 for sample in frame.data)
+            audible=audible or peak_s16le(bytes(frame.data))>80
             await session.source.capture_frame(frame)
             session.current()
         async with session._literal_tts.synthesize(tts_punctuation(value)) as stream:

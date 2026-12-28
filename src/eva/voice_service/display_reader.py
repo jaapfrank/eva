@@ -10,10 +10,18 @@ import re
 import sys
 import unicodedata
 import wave
-from array import array
 from collections import deque
 from importlib import import_module
 from typing import Any
+
+if __package__:
+    from eva.voice_service.pcm import peak_s16le
+else:
+    # Production invokes this file with -I. Load only its adjacent DSP helper
+    # without extending sys.path or inheriting the caller's environment.
+    from pathlib import Path
+    from runpy import run_path
+    peak_s16le = run_path(str(Path(__file__).resolve().with_name("pcm.py")))["peak_s16le"]
 
 # Quotation typography can differ between the submitted text and its echo.
 # Keep word boundaries, apostrophes, numbers and all other punctuation intact.
@@ -35,23 +43,25 @@ class TranscriptMismatch(ValueError):
 
 async def receive(track, frames, ended):
     resample = import_module("av").AudioResampler(format="s16", layout="mono", rate=24000)
-    heard = False
+    first = last = None
     tail = 0
     while True:
         for chunk in resample.resample(await track.recv()):
-            samples = array("h", bytes(chunk.planes[0])[:2 * chunk.samples])
+            samples = bytes(chunk.planes[0])[:2 * chunk.samples]
             frames.append(samples)
             if len(frames) > 3250:
                 raise ValueError("render limit")
-            if max(samples) > 14 or min(samples) < -14:
-                heard = True
+            if peak_s16le(samples) > 14:
+                last = len(frames) - 1
+                if first is None:
+                    first = last
                 tail = 0
-            elif heard and ended.is_set():
+            elif first is not None and last is not None and ended.is_set():
                 # Only samples following verification count. RTP can lag
                 # far behind the control event, including at the first word.
-                tail += len(samples)
+                tail += chunk.samples
                 if tail >= 24000 * 0.32:
-                    return
+                    return first, last
 
 
 class Encoder:
@@ -101,16 +111,16 @@ async def stream_audio(track, submitted, matched, ended, *, pcm=False):
         for chunk in resample.resample(await track.recv()):
             if not submitted.is_set():
                 continue
-            samples = array("h", bytes(chunk.planes[0])[:2 * chunk.samples])
+            samples = bytes(chunk.planes[0])[:2 * chunk.samples]
             chunk.pts = None
-            if max(samples) > 14 or min(samples) < -14:
+            if peak_s16le(samples) > 14:
                 heard = True
                 tail = 0
             elif not heard:
                 lead.append(chunk)
                 continue
             elif ended.is_set():
-                tail += len(samples)
+                tail += chunk.samples
             if lead:
                 # The wall already schedules a jitter buffer. Keep soft onsets
                 # and one guard frame, without sending a packet of silence.
@@ -212,7 +222,7 @@ async def render(peer):
     try:
         await verified(channel, messages, job["text"])
         ended.set()
-        await capture
+        first, last = await capture
         while not messages.empty():
             if json.loads(messages.get_nowait())["type"] not in {"session.usage.updated", "session.context.appended"}:
                 raise ValueError("extra speech")
@@ -220,14 +230,11 @@ async def render(peer):
         capture.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await capture
-    sound = [i for i, frame in enumerate(frames) if max(frame) > 14 or min(frame) < -14]
-    if not sound:
-        raise ValueError("silent")
     out = io.BytesIO()
     with wave.open(out, "wb") as wav:
         wav.setparams((1, 2, 24000, 0, "NONE", ""))
-        for frame in frames[max(0, sound[0]-5):sound[-1]+6]:
-            wav.writeframesraw(frame.tobytes())
+        for frame in frames[max(0, first-5):last+6]:
+            wav.writeframesraw(frame)
     return base64.b64encode(out.getvalue()).decode("ascii")
 
 

@@ -7,8 +7,23 @@
 //!                          watchdog, replacing 3 always-on Python daemons (~48 MB RSS -> ~2.2 MB RSS).
 //!   3. `wyoming-stt`     — Native Rust Wyoming Voice PE TCP audio edge (`:10310`) with 16 kHz DSP.
 //!   4. `wake-worker`     — Native Rust/ONNX Silero VAD + 3.3M Zipformer KWS wake-word worker (#77).
+//!   5. `cache-check`     — Bounded database file-cache reclaim (Linux cgroup v2).
 
+#[cfg(target_os = "linux")]
+mod cache;
 mod wake_worker;
+
+// Both the updater and release job fingerprint main.rs. Keep the included
+// source and read-only database guard bound to that same release stamp.
+// Refresh with: cat src/cache.rs src/idle.sql | tr -d '\r' | sha256sum
+#[test]
+fn cache_source_stamp() {
+    let mut sha = Sha256::new();
+    for file in [include_str!("cache.rs"), include_str!("idle.sql")] {
+        sha.update(file.replace('\r', "").as_bytes());
+    }
+    assert_eq!(hex_digest(&sha.finalize()), "f383935f1635cf0a33acf47c1d9b63b5a3a936152756d870b0456c203299756d");
+}
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -42,6 +57,10 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let sub = args.get(1).map(|s| s.as_str()).unwrap_or("--help");
     let res = match sub {
+        #[cfg(target_os = "linux")]
+        "memory" if args.len() == 2 => cache::report().map_err(|e| e.to_string()),
+        #[cfg(target_os = "linux")]
+        "cache-check" => cache::run(&args[2..]).map_err(|e| e.to_string()),
         "owner-proxy" => cmd_owner_proxy(&args[2..]),
         "lease-publisher" => cmd_lease_publisher(&args[2..]),
         "wyoming-stt" => cmd_wyoming_stt(&args[2..]),
@@ -52,7 +71,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "Usage: eva-edge-rs <owner-proxy | lease-publisher | wyoming-stt | wake-worker> [options]"
+                "Usage: eva-edge-rs <owner-proxy | lease-publisher | wyoming-stt | wake-worker | cache-check | memory> [options]"
             );
             if sub == "--help" || sub == "-h" {
                 Ok(())

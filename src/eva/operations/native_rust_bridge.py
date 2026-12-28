@@ -259,6 +259,14 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                     if wait is not None:
                         wait.argtypes = [ctypes.c_double, ctypes.c_uint8, ctypes.c_uint8]
                         wait.restype = ctypes.c_double
+                    peak = getattr(lib, "eva_pcm_peak_v1", None)
+                    if peak is not None:
+                        peak.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+                        peak.restype = ctypes.c_int32
+                    gain = getattr(lib, "eva_wake_gain_v1", None)
+                    if gain is not None:
+                        gain.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_char)]
+                        gain.restype = ctypes.c_int32
                     level = getattr(lib, "eva_speech_level_v1", None)
                     if level is not None:
                         level.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_double,
@@ -552,6 +560,32 @@ def worker_idle_delays(interval: float, multi: bool) -> tuple[float, ...]:
     ceiling = max(interval, 0.75) if multi else 2.5
     return tuple(interval if interval < 0.2 or i <= 4 else min(ceiling, interval * 1.5 ** (i - 4))
                  for i in range(11))
+
+
+def peak_s16le(pcm: bytes) -> int:
+    """Wake precheck and diagnostic peak, ignoring a partial last sample."""
+    size = len(pcm) & ~1
+    if not size:
+        return 0
+    peak = getattr(get_native_rust_lib(), "eva_pcm_peak_v1", None)
+    if peak is not None:
+        value = peak(pcm, size)
+        if 0 <= value <= 32768:
+            return value
+    from struct import iter_unpack
+    return max(abs(v) for v, in iter_unpack("<h", memoryview(pcm)[:size]))
+
+
+def native_wake_gain(pcm: bytes) -> tuple[bytes, int] | None:
+    size = len(pcm) & ~1
+    gain = getattr(get_native_rust_lib(), "eva_wake_gain_v1", None)
+    if gain is None or not 4 <= size <= 640_000:
+        return None
+    output = ctypes.create_string_buffer(size)
+    peak = gain(pcm, size, output)
+    if not 0 <= peak <= 32768:
+        return None
+    return (output.raw if 320 <= peak < 18000 else pcm), peak
 
 
 def native_speech_level(pcm: bytes, target: float, upper: float, lower: float, ceiling: int) -> bytes | None:
