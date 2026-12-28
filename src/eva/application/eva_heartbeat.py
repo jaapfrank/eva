@@ -11,6 +11,7 @@ from eva.adapters.postgres.household_triggers import (
     HouseholdTrigger,
     HouseholdTriggerStore,
 )
+from eva.application import task_runtime
 from eva.application.sensory import source_event_time
 from eva.application.cron_schedule import (
     CronSpec,
@@ -166,6 +167,8 @@ class EvaHeartbeatEngine:
     def _execute_trigger(
         self, trigger: HouseholdTrigger, *, now: datetime, event_context: dict[str, Any]
     ) -> TriggerFireResult:
+        if task_runtime.engine is not None:
+            return task_runtime.engine.execute_trigger(self, trigger, now, event_context)
         payload = trigger.action_payload or {}
         used_llm = False
         rendered = ""
@@ -188,8 +191,7 @@ class EvaHeartbeatEngine:
                         prompt = str(payload.get("prompt") or payload.get("message") or trigger.name).strip()
                         budget = max(32, min(_safe_int(payload.get("max_tokens"), MAX_AGENT_TOKENS), MAX_AGENT_TOKENS))
                         used_llm = True
-                        with self._state_lock:
-                            self.total_llm_calls += 1
+                        self._count_agent_call()
                         result = self._agent_fn(trigger, prompt, budget, event_context)
                         if isinstance(result, str) and result.strip().casefold() != prompt.casefold():
                             rendered = result.strip()
@@ -404,9 +406,24 @@ class EvaHeartbeatEngine:
                     )
                 )
 
+    def _count_agent_call(self) -> None:
+        with self._state_lock:
+            self.total_llm_calls += 1
+
+    def _reserve_house_hook(self, ts: datetime) -> bool:
+        if self._house_hooks is None:
+            return False
+        with self._state_lock:
+            if self._last_house_hook is None or (ts - self._last_house_hook).total_seconds() >= self._house_hook_interval:
+                self._last_house_hook = ts
+                return True
+        return False
+
     def tick(self, now: datetime | None = None) -> HeartbeatTickReport:
         """Run one deterministic heartbeat cycle (0 LLM calls unless an agent trigger fires)."""
         ts = _to_utc(now or self._clock())
+        if task_runtime.engine is not None:
+            return task_runtime.engine.heartbeat_tick(self, ts)
         results: list[TriggerFireResult] = []
         house_ran = False
 
@@ -429,18 +446,12 @@ class EvaHeartbeatEngine:
         except Exception:
             pass
 
-        if self._house_hooks is not None:
-            should_run = False
-            with self._state_lock:
-                if self._last_house_hook is None or (ts - self._last_house_hook).total_seconds() >= self._house_hook_interval:
-                    self._last_house_hook = ts
-                    should_run = True
-            if should_run:
-                try:
-                    self._house_hooks(ts)
-                    house_ran = True
-                except Exception:
-                    pass
+        if self._reserve_house_hook(ts) and self._house_hooks is not None:
+            try:
+                self._house_hooks(ts)
+                house_ran = True
+            except Exception:
+                pass
 
         llm_calls = sum(1 for r in results if r.used_llm)
         return HeartbeatTickReport(
@@ -456,6 +467,8 @@ class EvaHeartbeatEngine:
                      binding: str | None = None, changed: datetime | None = None) -> list[TriggerFireResult]:
         """Ingest a webhook, HA state_changed, or arrival event with duration hysteresis."""
         ts = _to_utc(now or self._clock())
+        if task_runtime.engine is not None:
+            return task_runtime.engine.ingest_event(self, kind, payload, ts, binding, changed)
         fired_results: list[TriggerFireResult] = []
         if kind == "webhook":
             topic = str(payload.get("topic") or "").strip()

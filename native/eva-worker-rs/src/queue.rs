@@ -167,21 +167,20 @@ const SCOPE: &str = "
 // particular, expired deadlines still need the store's terminal decision.
 // This SELECT does not expose a task ID, a prompt, or any result to Rust.
 const READY: &str = "
-    SELECT coalesce(bool_or(EXISTS (
-             SELECT 1 FROM jsonb_array_elements($3::text::jsonb) AS p(profile)
-             WHERE w.spec_payload->>'worker_profile_release_sha256' = p.profile->>'worker_profile_release_sha256'
-               AND w.spec_payload->>'model_profile_release_sha256' = p.profile->>'model_profile_release_sha256'
-               AND w.spec_payload->>'worker_program_sha256' = p.profile->>'worker_program_sha256'
-               AND w.spec_payload->>'engine_release_sha256' = p.profile->>'engine_release_sha256'
-               AND w.spec_payload->>'output_schema_sha256' = p.profile->>'output_schema_sha256'
-          )), false),
-          string_agg(DISTINCT w.xmin::text, ',' ORDER BY w.xmin::text)
+    SELECT coalesce(bit_or(1 << (p.slot::int - 1)), 0),
+           string_agg(DISTINCT w.xmin::text, ',' ORDER BY w.xmin::text)
         FROM eva_core.delegated_work_runs AS w
+        LEFT JOIN jsonb_array_elements($3::text::jsonb) WITH ORDINALITY AS p(profile, slot)
+          ON w.spec_payload->>'worker_profile_release_sha256' = p.profile->>'worker_profile_release_sha256'
+         AND w.spec_payload->>'model_profile_release_sha256' = p.profile->>'model_profile_release_sha256'
+         AND w.spec_payload->>'worker_program_sha256' = p.profile->>'worker_program_sha256'
+         AND w.spec_payload->>'engine_release_sha256' = p.profile->>'engine_release_sha256'
+         AND w.spec_payload->>'output_schema_sha256' = p.profile->>'output_schema_sha256'
         WHERE w.tenant_id = $1::text::uuid AND w.installation_id = $2::text::uuid
           AND w.state = 'admitted'
           AND (w.lease_owner IS NULL OR w.lease_expires_at < date_trunc('second', now()))";
 
-pub fn pending(client: &mut Client, plan: &Plan) -> Result<(bool, Option<String>)> {
+pub fn pending(client: &mut Client, plan: &Plan) -> Result<(u8, Option<String>)> {
     let mut tx = client
         .build_transaction()
         .read_only(true)
@@ -207,14 +206,15 @@ pub fn pending(client: &mut Client, plan: &Plan) -> Result<(bool, Option<String>
         return Err("scope mismatch");
     }
     let row = tx
-        .query_one(
-            READY,
-            &[&plan.tenant, &plan.installation, &plan.profiles.to_string()],
-        )
+        .query_one(READY, &[&plan.tenant, &plan.installation, &plan.selectors])
         .map_err(|_| "queue unavailable")?;
     tx.commit().map_err(|_| "read transaction lost")?;
     Ok((
-        row.try_get(0).map_err(|_| "queue status invalid")?,
+        u8::try_from(
+            row.try_get::<_, i32>(0)
+                .map_err(|_| "queue status invalid")?,
+        )
+        .map_err(|_| "queue mask invalid")?,
         row.try_get(1).map_err(|_| "queue generation invalid")?,
     ))
 }

@@ -1,10 +1,13 @@
 //! WSL worker. The only route to a model is the installed, fenced executor.
+mod active;
 mod dispatch;
 mod health;
+mod plan;
 mod queue;
+mod select;
 
 use health::{Health, Phase};
-use serde::Deserialize;
+use plan::Plan;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
@@ -17,17 +20,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, &'static str>;
-
-#[derive(Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-struct Plan {
-    tenant: String,
-    installation: String,
-    profiles: serde_json::Value,
-    lanes: u8,
-    interval: f64,
-    port: u16,
-}
 
 fn runner(python: &Path) -> Command {
     let mut cmd = Command::new(python);
@@ -63,18 +55,7 @@ fn load(python: &Path, stop: &AtomicBool) -> Result<Plan> {
         .wait_with_output()
         .map_err(|_| "plan unavailable")?
         .stdout;
-    let plan: Plan = serde_json::from_slice(&bytes).map_err(|_| "invalid plan")?;
-    if !(1..=8).contains(&plan.lanes)
-        || !(0.05..=5.).contains(&plan.interval)
-        || plan.port == 0
-        || !plan
-            .profiles
-            .as_array()
-            .is_some_and(|p| (1..=4).contains(&p.len()))
-    {
-        return Err("invalid plan limits");
-    }
-    Ok(plan)
+    Plan::parse(&bytes)
 }
 
 fn terminate(child: &mut Child) {
@@ -102,7 +83,39 @@ fn terminate(child: &mut Child) {
     }
 }
 
-fn execute(python: &Path, plan: &Plan, health: &Health, stop: &AtomicBool) -> Result<()> {
+fn execute(
+    python: &Path,
+    plan: &Plan,
+    health: &Health,
+    stop: &AtomicBool,
+    db: &mut postgres::Client,
+) -> Result<()> {
+    thread::scope(|scope| {
+        let (send, turn) = mpsc::sync_channel(1);
+        let (result, receive) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("active-queue".into())
+            .spawn_scoped(scope, move || {
+                while turn.recv().is_ok() {
+                    let pending = queue::pending(db, plan).map(|p| p.0);
+                    if result.send(pending).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| "cannot start active queue lane")?;
+        let dispatch = active::Active::new(plan.lanes, plan.interval, plan.count(), send, receive);
+        monitor(python, plan, health, stop, dispatch)
+    })
+}
+
+fn monitor(
+    python: &Path,
+    plan: &Plan,
+    health: &Health,
+    stop: &AtomicBool,
+    mut dispatch: active::Active,
+) -> Result<()> {
     health.update(Phase::Attention, Duration::ZERO);
     let (mut heartbeats, channel) = UnixStream::pair().map_err(|_| "heartbeat unavailable")?;
     heartbeats
@@ -112,6 +125,7 @@ fn execute(python: &Path, plan: &Plan, health: &Health, stop: &AtomicBool) -> Re
     let mut child = runner(python)
         .arg("--native-drain")
         .env("EVA_NATIVE_WORK_SCHEDULER", "1")
+        .env("EVA_NATIVE_WORK_SELECTOR", "2")
         .env(
             "EVA_NATIVE_WORK_PLAN",
             serde_json::to_string(plan).map_err(|_| "invalid plan")?,
@@ -120,7 +134,7 @@ fn execute(python: &Path, plan: &Plan, health: &Health, stop: &AtomicBool) -> Re
         .spawn()
         .map_err(|_| "cannot launch executor")?;
     let mut status = [0; 32];
-    let mut dispatch = dispatch::Dispatch::new(plan.lanes, plan.interval, Instant::now());
+    let mut short_wait = false;
     loop {
         match child.try_wait() {
             Ok(Some(exit)) if exit.success() || stop.load(Ordering::Acquire) => return Ok(()),
@@ -136,6 +150,18 @@ fn execute(python: &Path, plan: &Plan, health: &Health, stop: &AtomicBool) -> Re
             health.update(Phase::Attention, Duration::ZERO);
             terminate(&mut child);
             return Ok(());
+        }
+        // Keep normal heartbeats cheap, but do not add a full 50 ms
+        // scheduling tick to each PostgreSQL round trip during a burst.
+        if short_wait != dispatch.waiting() {
+            short_wait = dispatch.waiting();
+            if heartbeats
+                .set_read_timeout(Some(Duration::from_millis(if short_wait { 2 } else { 50 })))
+                .is_err()
+            {
+                terminate(&mut child);
+                return Err("executor timeout unavailable");
+            }
         }
         let count = match heartbeats.read(&mut status) {
             Ok(0) => {
@@ -169,7 +195,14 @@ fn execute(python: &Path, plan: &Plan, health: &Health, stop: &AtomicBool) -> Re
             }
         }
         if !stop.load(Ordering::Acquire) {
-            if let Some(command) = dispatch.command(now) {
+            let command = match dispatch.command(now) {
+                Ok(value) => value,
+                Err(message) => {
+                    terminate(&mut child);
+                    return Err(message);
+                }
+            };
+            if let Some(command) = command {
                 if heartbeats.write_all(&[command]).is_err() {
                     terminate(&mut child);
                     return Err("executor command failed");
@@ -182,7 +215,12 @@ fn execute(python: &Path, plan: &Plan, health: &Health, stop: &AtomicBool) -> Re
 fn run(stop: &AtomicBool) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let usage = "expected --python /absolute/path/to/python [--check]";
-    if args.next().as_deref() != Some("--python".as_ref()) {
+    let first = args.next();
+    if first.as_deref() == Some("--version".as_ref()) && args.next().is_none() {
+        println!("eva-worker-rs dispatch/2");
+        return Ok(());
+    }
+    if first.as_deref() != Some("--python".as_ref()) {
         return Err(usage);
     }
     let python = PathBuf::from(args.next().ok_or(usage)?);
@@ -204,7 +242,7 @@ fn run(stop: &AtomicBool) -> Result<()> {
         println!(
             "Local queue verified, {} lanes, {} profiles",
             plan.lanes,
-            plan.profiles.as_array().unwrap().len()
+            plan.count()
         );
         return Ok(());
     }
@@ -216,7 +254,8 @@ fn run(stop: &AtomicBool) -> Result<()> {
         let mut lanes = Vec::new();
         let mut observed = None;
         let mut retry = Duration::from_secs(5);
-        let mut next_retry = Instant::now();
+        let mut initial = true;
+        let mut next_retry = Instant::now() + retry;
         for i in 0..plan.lanes {
             let (send, turn) = mpsc::sync_channel::<(postgres::Client, Arc<Plan>)>(0);
             let (result, receive) = mpsc::sync_channel(0);
@@ -247,18 +286,25 @@ fn run(stop: &AtomicBool) -> Result<()> {
             if lanes.iter().any(|(_, _, thread)| thread.is_finished()) {
                 return Err("queue lane stopped");
             }
-            let (eligible, generation) = pending?;
+            let (mask, generation) = pending?;
+            let eligible = mask != 0;
             // A new task can precede its release. Retry unchanged, unmatched
             // candidates with backoff; the empty queue never launches Python.
             let changed = generation != observed;
             if changed || eligible {
                 retry = Duration::from_secs(5);
             }
-            let recheck = generation.is_some() && (changed || Instant::now() >= next_retry);
+            // The very first poll already has a freshly composed catalog.
+            // A pre-existing unmatched row must not launch Python twice at
+            // startup. New rows and subsequent catalog refreshes keep the
+            // normal immediate check and bounded retry schedule.
+            let recheck =
+                generation.is_some() && ((!initial && changed) || Instant::now() >= next_retry);
+            initial = false;
             observed = generation;
             if eligible || recheck {
                 if eligible {
-                    execute(&python, &plan, &health, stop)?;
+                    execute(&python, &plan, &health, stop, &mut db)?;
                 }
                 if stop.load(Ordering::Acquire) {
                     break;
@@ -272,12 +318,7 @@ fn run(stop: &AtomicBool) -> Result<()> {
                     continue;
                 }
                 let fresh = load(&python, stop)?;
-                if fresh.tenant != plan.tenant
-                    || fresh.installation != plan.installation
-                    || fresh.port != plan.port
-                    || fresh.lanes != plan.lanes
-                    || fresh.interval != plan.interval
-                {
+                if !plan.same_worker(&fresh) {
                     return Err("worker authority or capacity changed");
                 }
                 plan = Arc::new(fresh);

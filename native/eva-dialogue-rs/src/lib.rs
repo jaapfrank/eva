@@ -6,8 +6,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 type Obj<'py> = Bound<'py, PyAny>;
+mod runtime_tasks;
+mod artifact_pages;
 mod boundary;
 mod channel;
+mod context_plan;
+mod deferred_reads;
 mod cycle;
 mod preparation;
 mod receipt_index;
@@ -22,6 +26,8 @@ const CONTEXT: &str = "eva.bootstrap.dialogue_runtime";
 
 #[pymodule]
 fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    runtime_tasks::register(module)?;
+    context_plan::register(module)?;
     module.add("INTERFACE_VERSION", 2)?;
     module.add("CHANNEL_VERSION", 1)?;
     module.add("MODEL_CYCLE_VERSION", 1)?;

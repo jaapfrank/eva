@@ -1,13 +1,13 @@
-//! Active generation scheduler. Only lane numbers and state transitions travel
+//! Active generation scheduler. Only slot numbers and state transitions travel
 //! through the inherited socket. The scoped store retains every claim and fence.
 use crate::Result;
 use std::time::{Duration, Instant};
 
-const CLAIMED: u8 = 0x10;
-const EMPTY: u8 = 0x20;
+pub const CLAIMED: u8 = 0x10;
+pub const EMPTY: u8 = 0x20;
 const FINISHED: u8 = 0x30;
-const PULSE: u8 = 0x80;
-const DRAIN: u8 = 0xff;
+pub const PULSE: u8 = 0x80;
+pub const DRAIN: u8 = 0xff;
 const KEEP_WARM: Duration = Duration::from_secs(2);
 
 #[derive(PartialEq)]

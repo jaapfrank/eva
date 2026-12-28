@@ -1040,6 +1040,8 @@ class PydanticConversationModel:
     @staticmethod
     def _deferred_read_index(sources: list[dict[str, Any]], reads: list[dict[str, Any]]) -> dict[str, Any]:
         """Share field names and pointers, preserving every authorized read value."""
+        if (engine := receipt_context.planner()) is not None:
+            return engine.deferred_read_index(sources, reads, canonical_json_bytes)
         original = {"contract": "EvaDeferredLocalReadsModelIndex/v1",
                     "action": "use_connector_tool", "sources": sources, "reads": reads}
         pointers: list[str] = []
@@ -1083,51 +1085,8 @@ class PydanticConversationModel:
             return original
         return compact
 
-    @staticmethod
-    def _research_checkpoint_due(receipts: tuple[ConversationActionReceipt, ...],
-                                 available_actions: tuple[str, ...]) -> bool:
-        """Use the existing working notes before another long stateless read chain."""
-        if "save_work_progress" not in available_actions or not receipts:
-            return False
-
-        def local_read(receipt: ConversationActionReceipt) -> bool:
-            return (receipt.call.name == "use_connector_tool"
-                    and receipt.output.get("status") == "verified"
-                    and receipt.output.get("source") == "stored_connector_result"
-                    and receipt.output.get("external_state_verified") is False)
-
-        if not local_read(receipts[-1]):
-            return False
-        last_checkpoint = next((i for i in range(len(receipts) - 1, -1, -1)
-                                if receipts[i].call.name == "save_work_progress"
-                                and receipts[i].output.get("status") == "verified"), None)
-        # Only an already planned background task uses this checkpoint phase.
-        # A short task, ordinary conversation, error or external effect retains
-        # all its original choices. This changes neither grant nor action quota.
-        return (last_checkpoint is not None
-                and sum(local_read(r) for r in receipts[last_checkpoint + 1:]) >= 4)
-
-    @staticmethod
-    def _saved_work_progress(
-        receipt: ConversationActionReceipt,
-    ) -> tuple[int, frozenset[str]] | None:
-        """Recognize the existing full-plan replacement receipt, never an effect."""
-        output, arguments = receipt.output, receipt.call.arguments
-        revision = output.get("revision")
-        steps = arguments.get("steps")
-        if (receipt.call.name != "save_work_progress"
-                or output.get("status") != "verified"
-                or output.get("contract") != "EvaWorkProgressSaved/v1"
-                or output.get("task_completion_verified") is not False
-                or output.get("progress") != arguments
-                or type(revision) is not int or revision < 1
-                or not isinstance(steps, list) or not steps):
-            return None
-        ids = [step.get("id") for step in steps if isinstance(step, dict)]
-        if (len(ids) != len(steps) or any(not isinstance(i, str) or not i for i in ids)
-                or len(set(ids)) != len(ids)):
-            return None
-        return revision, frozenset(ids)
+    _research_checkpoint_due = staticmethod(receipt_context.research_checkpoint_due)
+    _saved_work_progress = staticmethod(receipt_context.saved_work_progress)
 
     @staticmethod
     def _checkpoint_source_read(receipt: ConversationActionReceipt) -> dict[str, Any] | None:
@@ -1225,6 +1184,8 @@ class PydanticConversationModel:
         This retains existing receipt bytes, not a new observation or permission.
         Ordinary research pages continue to use their authorized source archive.
         """
+        if (engine := receipt_context.planner()) is not None:
+            return engine.working_artifact_page_calls(receipts)
         written: dict[tuple[str, str], set[str]] = {}
         active_source: tuple[str, str] | None = None
         readers: dict[str, tuple[str, str, int]] = {}
@@ -1316,35 +1277,11 @@ class PydanticConversationModel:
         return set(latest_pages.values())
 
     @staticmethod
-    def _receipt_context_selection(
-        receipts: tuple[ConversationActionReceipt, ...], *, defer_local_reads: bool = False,
-        archive_discovery_reads: bool = False,
-    ) -> tuple[tuple[ConversationActionReceipt, ...], str]:
-        """Select covered reads; input pressure may defer exact authorized local reads."""
-        # Only saved progress or a retained projection can change this selection.
-        if len(receipts) < 2 or not any(
-                r.model_output is not None or r.call.name == "save_work_progress" for r in receipts):
-            return receipts, ""
-        baseline_latest = PydanticConversationModel._receipt_model_views(
-            receipts, _literal_slices=False)[-1]
-        protected = PydanticConversationModel._referenced_calls(baseline_latest)
-        # During input pressure, earlier local document pages use the same
-        # exact scoped archive as other local reads. The write receipts and
-        # latest result stay selected; restoring any pages still uses the full
-        # input gate. Archiving a read does not undo it or certify completion.
-        if not defer_local_reads:
-            protected.update(PydanticConversationModel._working_artifact_page_calls(receipts))
-        snapshots = [(i, saved) for i, receipt in enumerate(receipts)
-                     if (saved := PydanticConversationModel._saved_work_progress(receipt)) is not None]
-        checkpoint = snapshots[-1] if snapshots else None
-        # The host contract replaces the previous working view with the full
-        # newer plan while retaining its raw event. Refuse stale revisions or
-        # lost step IDs; unrecognized, failed and external receipts stay intact.
-        if checkpoint is not None:
-            _, (revision, step_ids) = checkpoint
-            if any(old_revision >= revision or not old_ids.issubset(step_ids)
-                   for _, (old_revision, old_ids) in snapshots[:-1]):
-                checkpoint = None
+    def _context_selection_rows(receipts, protected, defer_local_reads, archive_discovery_reads):
+        if (engine := receipt_context.planner()) is not None:
+            return engine.context_selection_rows(
+                PydanticConversationModel, receipts, protected, defer_local_reads, archive_discovery_reads)
+        snapshots, checkpoint = receipt_context.progress_snapshots(receipts)
         coverage: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
         selected, overviews, deferred_reads, superseded_progress = [], [], [], []
         checkpoint_sources: list[dict[str, Any]] = []
@@ -1353,11 +1290,11 @@ class PydanticConversationModel:
         source_indices: dict[tuple[str, str, str], int] = {}
         for position, receipt in enumerate(receipts):
             projection = (receipt.model_output or {}).get("ancestor_model_projection")
-            saved = PydanticConversationModel._saved_work_progress(receipt)
+            saved = snapshots.get(position)
             if (checkpoint is not None and saved is not None and position < checkpoint[0]
                     and receipt.call.call_id not in protected):
                 superseded_progress.append({"call_id": receipt.call.call_id,
-                    "revision": saved[0], "replaced_by": receipts[checkpoint[0]].call.call_id,
+                    "revision": saved, "replaced_by": receipts[checkpoint[0]].call.call_id,
                     "progress": receipt.call.arguments})
                 continue
             if (archive_discovery_reads and checkpoint is not None
@@ -1446,6 +1383,31 @@ class PydanticConversationModel:
                 coverage.setdefault(group, []).append({"begin": page["offset"],
                     "end": page["next_offset"], "text": page["text"],
                     "call_id": receipt.call.call_id})
+        return (selected, overviews, deferred_reads, superseded_progress, checkpoint_sources,
+                discovery_reads, deferred_sources, checkpoint)
+
+    @staticmethod
+    def _receipt_context_selection(
+        receipts: tuple[ConversationActionReceipt, ...], *, defer_local_reads: bool = False,
+        archive_discovery_reads: bool = False,
+    ) -> tuple[tuple[ConversationActionReceipt, ...], str]:
+        """Select covered reads; input pressure may defer exact authorized local reads."""
+        # Only saved progress or a retained projection can change this selection.
+        if len(receipts) < 2 or not any(
+                r.model_output is not None or r.call.name == "save_work_progress" for r in receipts):
+            return receipts, ""
+        baseline_latest = PydanticConversationModel._receipt_model_views(
+            receipts, _literal_slices=False)[-1]
+        protected = PydanticConversationModel._referenced_calls(baseline_latest)
+        # During input pressure, earlier local document pages use the same
+        # exact scoped archive as other local reads. The write receipts and
+        # latest result stay selected; restoring any pages still uses the full
+        # input gate. Archiving a read does not undo it or certify completion.
+        if not defer_local_reads:
+            protected.update(PydanticConversationModel._working_artifact_page_calls(receipts))
+        (selected, overviews, deferred_reads, superseded_progress, checkpoint_sources,
+         discovery_reads, deferred_sources, checkpoint) = PydanticConversationModel._context_selection_rows(
+            receipts, protected, defer_local_reads, archive_discovery_reads)
         if not overviews and not deferred_reads and not superseded_progress and not checkpoint_sources and not discovery_reads:
             return receipts, ""
         # A directory-only archive must pay for its reader, instructions and page map.
@@ -1464,7 +1426,7 @@ class PydanticConversationModel:
             if checkpoint is not None:
                 index["saved_work_progress"] = {
                     "call_id": receipts[checkpoint[0]].call.call_id,
-                    "revision": checkpoint[1][0],
+                    "revision": checkpoint[1],
                 }
             if checkpoint_sources:
                 columns = list(checkpoint_sources[0])
@@ -1631,16 +1593,10 @@ class PydanticConversationModel:
         if not reads:
             return prior_actions
         # Only a complete plan revision can close a previous source phase.
-        checkpoints = [(i, saved) for i, receipt in enumerate(receipts)
-                       if (saved := self._saved_work_progress(receipt)) is not None]
-        boundary = None
-        authored: set[int] = set()
-        if checkpoints:
-            latest, (revision, step_ids) = checkpoints[-1]
-            if all(old_revision < revision and old_ids.issubset(step_ids)
-                   for _, (old_revision, old_ids) in checkpoints[:-1]):
-                boundary = latest
-                authored = {positions[key] for key in self._working_artifact_page_calls(receipts)}
+        _, checkpoint = receipt_context.progress_snapshots(receipts)
+        boundary = checkpoint[0] if checkpoint is not None else None
+        authored = ({positions[key] for key in self._working_artifact_page_calls(receipts)}
+                    if checkpoint is not None else set())
 
         current = None
         def measure(ordered: list[int]) -> tuple[int, list[int]]:

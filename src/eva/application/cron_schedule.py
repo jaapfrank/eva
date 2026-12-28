@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+from eva.application import task_runtime
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -58,6 +60,8 @@ def _parse_cron_field(raw: str, lo: int, hi: int, *, is_dow: bool = False) -> fr
 
 def parse_cron_expression(expr: str) -> CronSpec:
     """Parse a standard 5-field cron expression (`min hour dom mon dow`)."""
+    if task_runtime.engine is not None:
+        return task_runtime.engine.cron_parse(expr, CronSpec)
     parts = expr.strip().split()
     if len(parts) != 5:
         raise ValueError("Cron expression must have exactly 5 fields: min hour dom mon dow")
@@ -98,6 +102,8 @@ def next_cron_fire_utc(expr: str, tz_name: str, after_utc: datetime) -> datetime
     - Fall-back fold: fires once on fold=0 (never fires twice for the repeated local hour).
     - Spring-forward gap: snaps cleanly to the first valid post-gap instant.
     """
+    if task_runtime.engine is not None:
+        return task_runtime.engine.cron_next(expr, tz_name, after_utc)
     spec = parse_cron_expression(expr)
     tz = resolve_timezone(tz_name)
     after = after_utc.astimezone(timezone.utc) if after_utc.tzinfo else after_utc.replace(tzinfo=timezone.utc)

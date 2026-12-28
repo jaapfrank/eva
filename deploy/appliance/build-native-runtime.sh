@@ -36,9 +36,20 @@ assert hasattr(eva_text_rs.Vocabulary, "bound_recall")
 assert Path(backend.__file__).samefile(Path(sys.argv[1]) / "eva_dialogue_rs.so")
 assert backend.INTERFACE_VERSION == 2
 assert backend.RECEIPT_INDEX_VERSION == 1 and backend.ReceiptIndex and backend.literal_view
+from eva.application import task_runtime, memory_background
+from eva.adapters.model import receipt_context
+assert backend.CONTEXT_PLAN_VERSION == backend.TASK_RUNTIME_VERSION == 1
+assert task_runtime.engine is backend and receipt_context._engine is backend
+assert memory_background._background is eva_text_rs and eva_text_rs.MEMORY_BACKGROUND_VERSION == 1
+assert all(callable(getattr(eva_text_rs, "memory_" + task)) for task in (
+    "run", "services", "dream", "immediate", "reflect",
+))
 ' "$dest"
+test "$("$dest/eva-worker-rs" --version)" = "eva-worker-rs dispatch/2"
 sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
     native/eva-dialogue-rs/src/{cycle,preparation}/*.rs \
+    src/eva/application/{task_runtime,cron_schedule,free_will,eva_heartbeat,memory_background,memory_background_compat}.py \
+    src/eva/adapters/postgres/memory_outbox.py \
     src/eva/contracts/{base,canonical_json}.py \
     src/eva/application/{conversation,conversation_cycle,conversation_cycle_compat,conversation_preparation,conversation_preparation_compat,conversation_guidance}.py \
     src/eva/adapters/{local_tokenizer,model/pydantic_conversation,model/receipt_context,model/openai_codex_provider,model/tool_relevance,projection/hindsight}.py \

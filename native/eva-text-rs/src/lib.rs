@@ -3,6 +3,9 @@
 //! multiple owned copies of every token in the model and memory adapters.
 mod canonical;
 mod catalog;
+mod memory;
+mod dream;
+mod reflection;
 mod plain;
 mod projection;
 mod events;
@@ -277,6 +280,12 @@ impl Vocabulary {
 #[pymodule]
 fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INTERFACE_VERSION", 1)?;
+    m.add("MEMORY_BACKGROUND_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(memory::memory_run, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::memory_services, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::memory_immediate, m)?)?;
+    m.add_function(wrap_pyfunction!(reflection::memory_reflect, m)?)?;
+    m.add_function(wrap_pyfunction!(dream::memory_dream, m)?)?;
     m.add_function(wrap_pyfunction!(projection::project_request, m)?)?;
     m.add_function(wrap_pyfunction!(relevance::rank_tools, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::encode_validated, m)?)?;

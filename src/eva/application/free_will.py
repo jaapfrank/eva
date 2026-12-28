@@ -7,6 +7,7 @@ from copy import deepcopy
 from datetime import datetime
 from typing import Any, Callable, Literal, Mapping, Protocol
 
+from eva.application import task_runtime
 from eva.application.conversation import ConversationModelUsage, IdentityProfile
 from eva.application.memory import PresenceMemory, RecallCurrentFacts
 from eva.application.memory_audience import MemoryAudience
@@ -236,6 +237,8 @@ class ProactiveExpressionWorker:
         self._before_send = before_send
 
     def run_once(self, *, now: datetime) -> str:
+        if task_runtime.engine is not None:
+            return task_runtime.engine.expression_once(self, now)
         claim = self._store.claim_next_expression(now=now)
         if claim is None:
             return "idle"
@@ -402,6 +405,8 @@ class SensoryDecisionWorker:
             return False
 
     def run_once(self, *, now: datetime) -> str:
+        if task_runtime.engine is not None:
+            return task_runtime.engine.sensory_once(self, now)
         now = self._current_time(now)
         if self._context_review_authorizer is not None and not self._model_access_ready():
             return "waiting_for_model_access"
@@ -887,6 +892,8 @@ class SensoryDecisionWorker:
         return False
 
     def _revalidate_once(self, *, now: datetime) -> str:
+        if task_runtime.engine is not None:
+            return task_runtime.engine.revalidate_once(self, now)
         claim = self._store.claim_next_revalidation(now=now)
         if claim is None:
             return "idle"
@@ -1099,6 +1106,8 @@ def _bounded_private_memory_search_context(memory: PresenceMemory, query_text: s
         "recall_sha256": canonical_sha256(recall),
         "query_sha256": hashlib.sha256(query_text.encode("utf-8")).hexdigest(),
         "is_execution_permission": False, "truncated": False, "omitted_count": 0}
+    if task_runtime.engine is not None:
+        return task_runtime.engine.fit_private_recall(result, facts, canonical_json_bytes)
     while len(canonical_json_bytes(result)) > 8192 and result["recalled_context"]:
         result["recalled_context"].pop()
         result["omitted_count"] += 1
@@ -1180,6 +1189,8 @@ def _is_routine_binary_sensor(entity_id: str, payload: Mapping[str, Any]) -> boo
 
 def _bounded_routine_decision(event: SensoryEvent) -> FreeWillDecision | None:
     """Silence ordinary actuator & routine motion telemetry without spending recall/model budget."""
+    if task_runtime.engine is not None:
+        return task_runtime.engine.routine_decision(event)
 
     if event.event_type == "historical_observation_batch":
         members = event.payload.get("historical_observations")
