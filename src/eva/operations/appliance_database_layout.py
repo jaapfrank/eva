@@ -41,10 +41,16 @@ def database_layout(root: Path, legacy_image: str) -> DatabaseLayout:
                 "    name: eva2-local-hindsight",
             ),
         )
+    # A previous PG18 conversion alone says nothing about the installed
+    # extension. The new image must exist and the SQL migration must have run.
+    images = {
+        "eva2-local-pg18": "eva-postgres:18.7-vector0.8.5",
+        "eva2-local-pg18 vector=1.0.0": "eva-postgres:18.7-vector1.0.0",
+    }
+    installed = marker.read_text(encoding="ascii").strip() if marker.is_file() else ""
     if (
-        not marker.is_file()
+        installed not in images
         or not url.is_file()
-        or marker.read_text(encoding="ascii").strip() != "eva2-local-pg18"
         or stat.S_IMODE(url.stat().st_mode) != 0o600
         or not re.fullmatch(
             r"postgresql://hindsight:[0-9a-f]{64}@postgres:5432/hindsight\n?",
@@ -52,8 +58,11 @@ def database_layout(root: Path, legacy_image: str) -> DatabaseLayout:
         )
     ):
         raise ValueError("Incomplete shared database configuration")
+    if (installed == "eva2-local-pg18" and compose.is_file()
+            and "eva-postgres:18.7-vector1.0.0" in compose.read_text(encoding="utf-8")):
+        raise ValueError("Shared database version marker is stale")
     return DatabaseLayout(
-        "eva-postgres:18.7-vector0.8.5",
+        images[installed],
         "eva2-local-pg18:/var/lib/postgresql",
         f"{url}:/run/secrets/hindsight_url:ro",
         (

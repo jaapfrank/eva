@@ -40,7 +40,7 @@ services:
       - no-new-privileges:true
 
   hindsight:
-    image: ghcr.io/vectorize-io/hindsight@sha256:aeb0831e2ec55e659d5e69baa064c1278113e523513b8f60a1f09c5cabe59b9b
+    image: ghcr.io/vectorize-io/hindsight@sha256:d0d945aebef83315ed7e6347a2472849b28fb0107987dc80eef6d35dc74d3c8a
     pull_policy: missing
     container_name: ${EVA_HINDSIGHT_CONTAINER_NAME:-eva2-hindsight-memory}
     restart: unless-stopped

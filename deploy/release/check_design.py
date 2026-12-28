@@ -44,25 +44,32 @@ OCI_COMPONENT_IDS = frozenset(
 )
 
 DIRECT_PINS = {
+    "aiogram": "3.34.0",
     "alembic": "1.20.1",
-    "cryptography": "50.0.2",
-    "fastapi": "0.162.0",
-    "openai": "3.46.0",
-    "psycopg": "3.3.8",
-    "pydantic": "2.14.3",
-    "pydantic-ai-slim": "2.66.0",
+    "cryptography": "51.0.1",
+    "fastapi": "0.169.1",
+    "genai-prices": "0.4.1",
+    "mcp": "2.4.1",
+    "openai": "3.76.1",
+    "psycopg": "3.3.11",
+    "pydantic": "2.14.4",
+    "pydantic-ai-slim": "2.84.0",
+    "pydantic-graph": "2.84.0",
     "pynacl": "1.6.2",
+    "pyyaml": "6.0.5",
     "setuptools": "84.2.1",
-    "sqlalchemy": "2.1.8",
-    "uvicorn": "0.54.0",
+    "sqlalchemy": "2.1.10",
+    "tiktoken": "0.14.0",
+    "uvicorn": "0.58.0",
     "websockets": "17.4",
 }
 
 TOOLCHAIN_DIRECT_PINS = {
+    "aiohttp": "3.14.5",
     "build": "1.5.0",
-    "click": "8.4.2",
+    "click": "8.5.1",
     "iniconfig": "2.3.0",
-    "jsonschema": "4.25.1",
+    "jsonschema": "4.26.0",
     "packaging": "26.3",
     "pip": "26.0.1",
     "pip-tools": "7.6.1",
@@ -70,58 +77,91 @@ TOOLCHAIN_DIRECT_PINS = {
     "pygments": "2.17.2",
     "pyproject-hooks": "1.2.0",
     "pytest": "8.4.2",
-    "pyyaml": "6.0.3",
-    "setuptools": "84.0.0",
+    "pyyaml": "6.0.5",
+    "setuptools": "84.2.1",
     "wheel": "0.48.0",
 }
 
 TOOLCHAIN_PINS = TOOLCHAIN_DIRECT_PINS | {
+    "aiohappyeyeballs": "2.7.1",
+    "aiosignal": "1.4.0",
+    "frozenlist": "1.8.0",
+    "idna": "3.22",
+    "multidict": "7.3.0",
+    "propcache": "0.5.4",
+    "yarl": "1.25.1",
     "attrs": "26.1.0",
     "jsonschema-specifications": "2025.9.1",
     "referencing": "0.37.0",
-    "rpds-py": "2026.6.3",
+    "rpds-py": "2026.12.2",
     "typing-extensions": "4.16.0",
 }
 
 LOCKED_PINS = {
+    "aiofiles": "25.1.0",
+    "aiogram": "3.34.0",
+    "aiohappyeyeballs": "2.7.1",
+    "aiohttp": "3.14.5",
+    "aiosignal": "1.4.0",
     "alembic": "1.20.1",
-    "annotated-doc": "0.0.5",
-    "annotated-types": "0.8.0",
+    "annotated-doc": "0.0.7",
+    "annotated-types": "0.9.0",
     "anyio": "4.16.0",
+    "attrs": "26.1.0",
+    "certifi": "2026.11.20",
     "cffi": "2.1.1",
-    "click": "8.5.0",
-    "cryptography": "50.0.2",
-    "fastapi": "0.162.0",
-    "genai-prices": "0.2.1",
-    "greenlet": "3.5.6",
-    "griffelib": "2.4.1",
+    "charset-normalizer": "3.5.3",
+    "click": "8.5.1",
+    "cryptography": "51.0.1",
+    "fastapi": "0.169.1",
+    "frozenlist": "1.8.0",
+    "genai-prices": "0.4.1",
+    "griffelib": "2.5.0",
     "h11": "0.16.0",
-    "httpcore2": "2.16.0",
-    "httpx2": "2.16.0",
-    "idna": "3.20",
-    "jiter": "0.19.0",
-    "logfire-api": "5.4.0",
+    "httpcore2": "2.18.2",
+    "httpx2": "2.18.2",
+    "idna": "3.22",
+    "jiter": "0.21.0",
+    "jsonschema": "4.26.0",
+    "jsonschema-specifications": "2025.9.1",
+    "logfire-api": "6.3.0",
+    "magic-filter": "1.0.12",
     "mako": "1.4.3",
     "markupsafe": "3.0.4",
-    "openai": "3.46.0",
-    "opentelemetry-api": "1.45.2",
-    "psycopg": "3.3.8",
-    "psycopg-binary": "3.3.8",
+    "mcp": "2.4.1",
+    "mcp-types": "2.4.1",
+    "multidict": "7.3.0",
+    "openai": "3.76.1",
+    "opentelemetry-api": "1.46.2",
+    "propcache": "0.5.4",
+    "psycopg": "3.3.11",
+    "psycopg-binary": "3.3.11",
     "pycparser": "3.12",
-    "pydantic": "2.14.3",
-    "pydantic-ai-slim": "2.66.0",
-    "pydantic-core": "2.50.4",
-    "pydantic-graph": "2.66.0",
+    "pydantic": "2.14.4",
+    "pydantic-ai-slim": "2.84.0",
+    "pydantic-core": "2.50.5",
+    "pydantic-graph": "2.84.0",
+    "pyjwt": "2.15.1",
     "pynacl": "1.6.2",
-    "sniffio": "1.3.1",
+    "python-multipart": "0.0.37",
+    "pyyaml": "6.0.5",
+    "referencing": "0.37.0",
+    "regex": "2026.12.31",
+    "requests": "2.34.2",
+    "rpds-py": "2026.12.2",
     "setuptools": "84.2.1",
-    "sqlalchemy": "2.1.8",
-    "starlette": "1.10.0",
+    "sniffio": "1.3.1",
+    "sqlalchemy": "2.1.10",
+    "sse-starlette": "5.0.0",
+    "starlette": "1.11.2",
+    "tiktoken": "0.14.0",
     "truststore": "0.10.5",
     "typing-extensions": "4.16.0",
     "typing-inspection": "0.4.5",
-    "uvicorn": "0.54.0",
+    "urllib3": "2.8.1",
+    "uvicorn": "0.58.0",
     "websockets": "17.4",
+    "yarl": "1.25.1",
 }
 
 SOURCE_BINDINGS = {
@@ -300,8 +340,8 @@ def platform_gate(root: Path) -> dict[str, Any]:
         "python_version": "3.12.16",
         "postgres_version": "16.13",
         "dbos_version": "2.30.0",
-        "pydantic_version": "2.14.3",
-        "pydantic_ai_slim_version": "2.66.0",
+        "pydantic_version": "2.14.4",
+        "pydantic_ai_slim_version": "2.84.0",
     }
     for field, expected in expected_versions.items():
         if platform.get(field) != expected:
@@ -465,14 +505,14 @@ def platform_gate(root: Path) -> dict[str, Any]:
         pyproject = {}
     project = pyproject.get("project", {}) if isinstance(pyproject, dict) else {}
     if (
-        project.get("requires-python") != "==3.12.16"
+        project.get("requires-python") != ">=3.12"
         or pyproject.get("tool", {}).get("eva2", {}).get("target-python") != "3.12.16"
     ):
         issue(
             errors,
             "python_target",
             Path("pyproject.toml"),
-            "package and design target must pin CPython 3.12.16",
+            "package requires Python >=3.12 and design target must pin CPython 3.12.16",
         )
 
     design = safe_load(
@@ -810,7 +850,7 @@ def supply_gate(root: Path) -> dict[str, Any]:
                 errors,
                 "dependency_pin_set",
                 Path("deploy/requirements-4d.lock"),
-                "exact 35-package direct/transitive set differs",
+                "exact direct/transitive set differs",
             )
     except OSError as exc:
         issue(errors, "dependency_lock", Path("deploy/requirements-4d.lock"), str(exc))
@@ -858,13 +898,14 @@ def supply_gate(root: Path) -> dict[str, Any]:
             build_pins[normalize_name(match.group(1))] = match.group(2)
         if (
             project_pins | build_pins != DIRECT_PINS
-            or pyproject["project"].get("requires-python") != "==3.12.14"
+            or pyproject["project"].get("requires-python") != ">=3.12"
+            or pyproject["tool"]["eva2"].get("target-python") != "3.12.16"
         ):
             issue(
                 errors,
                 "pyproject_pin_set",
                 Path("pyproject.toml"),
-                "pyproject pins do not equal dependency roots or Python 3.12.14",
+                "pyproject pins do not equal dependency roots or the Python 3.12.16 runtime target",
             )
     except (OSError, KeyError, TypeError, ValueError, tomllib.TOMLDecodeError) as exc:
         issue(errors, "pyproject", Path("pyproject.toml"), str(exc))
@@ -877,6 +918,7 @@ def supply_gate(root: Path) -> dict[str, Any]:
             "deploy/release/gate-toolchain-roots.in",
         }
     )
+    gate_pins: dict[str, str] = {}
     try:
         gate_lock_text = gate_lock_path.read_text(encoding="utf-8")
         gate_pins, _, gate_problems = parse_lock(gate_lock_text)
@@ -892,7 +934,7 @@ def supply_gate(root: Path) -> dict[str, Any]:
                 errors,
                 "gate_toolchain_pin_set",
                 Path("deploy/release/gate-toolchain.requirements.lock"),
-                "exact 19-package gate/build/schema-consumer closure differs",
+                "exact gate/build/schema-consumer closure differs",
             )
     except OSError as exc:
         issue(
@@ -931,6 +973,10 @@ def supply_gate(root: Path) -> dict[str, Any]:
     toolchain = safe_load(
         root, "deploy/release/gate-toolchain.lock.json", errors, checked
     )
+    for name in sorted(pins.keys() & gate_pins.keys()):
+        if pins[name] != gate_pins[name]:
+            issue(errors, "conflicting_dependency", Path("deploy/release/gate-toolchain.requirements.lock"),
+                  f"{name} differs from the runtime lock")
     expected_union = LOCKED_PINS | TOOLCHAIN_PINS
     declared_locks = toolchain.get("requirementLocks")
     expected_lock_rows = (
@@ -939,13 +985,13 @@ def supply_gate(root: Path) -> dict[str, Any]:
                 "role": "application_and_contract_runtime",
                 "path": "deploy/requirements-4d.lock",
                 "sha256": sha256_file(lock_path),
-                "packageCount": 38,
+                "packageCount": len(LOCKED_PINS),
             },
             {
                 "role": "design_gate_build_frontend_and_independent_schema_consumer",
                 "path": "deploy/release/gate-toolchain.requirements.lock",
                 "sha256": sha256_file(gate_lock_path),
-                "packageCount": 19,
+                "packageCount": len(TOOLCHAIN_PINS),
             },
         ]
         if lock_path.is_file() and gate_lock_path.is_file()
@@ -953,6 +999,29 @@ def supply_gate(root: Path) -> dict[str, Any]:
     )
     interpreter = toolchain.get("interpreter", {})
     policy = toolchain.get("environmentPolicy", {})
+    entrypoints = toolchain.get("boundEntrypoints")
+    expected_entries = {
+        ("pytest", "pytest"), ("pip", "pip"), ("pip-tools", "piptools"),
+        (None, "unittest"), ("pydantic", "pydantic"),
+        ("jsonschema", "jsonschema.validators.validator_for"),
+    }
+    if (
+        not isinstance(entrypoints, list)
+        or len(entrypoints) != len(expected_entries)
+        or any(
+            not isinstance(row, dict)
+            or not isinstance(row.get("name"), str)
+            or not isinstance(row.get("distribution"), (str, type(None)))
+            or row.get("version") != (
+                "3.12.3" if row.get("distribution") is None
+                else expected_union.get(row["distribution"])
+            )
+            for row in entrypoints
+        )
+        or {(row.get("distribution"), row["name"]) for row in entrypoints} != expected_entries
+    ):
+        issue(errors, "gate_entrypoint_versions", Path("deploy/release/gate-toolchain.lock.json"),
+              "entrypoints must match the pinned interpreter and distributions")
     if (
         toolchain.get("contract") != "Eva2GateToolchainLock/v1"
         or toolchain.get("scope") != "current_runtime_release_and_design_gates"
@@ -965,7 +1034,7 @@ def supply_gate(root: Path) -> dict[str, Any]:
             "version": "3.12.3",
             "cacheTag": "cpython-312",
             "executableSha256": "1643dacd9feaedc58f3cc581e4d22577dfe25c09b10282936186ccf0f2e61118",
-            "targetRuntimeVersion": "3.12.14",
+            "targetRuntimeVersion": "3.12.16",
             "targetRuntimeExecutionClaim": False,
         }
         or policy.get("freshEnvironmentOutsideRepositoryRequired") is not True
@@ -1009,7 +1078,7 @@ def supply_gate(root: Path) -> dict[str, Any]:
                 )
     if (
         tool_licenses.get("contract") != "Eva2GateToolchainLicenseInventory/v1"
-        or tool_licenses.get("packageCount") != 19
+        or tool_licenses.get("packageCount") != len(TOOLCHAIN_PINS)
         or tool_license_pins != TOOLCHAIN_PINS
         or tool_licenses.get("claims", {}).get("legalApprovalComplete") is not False
     ):
@@ -1017,7 +1086,7 @@ def supply_gate(root: Path) -> dict[str, Any]:
             errors,
             "gate_toolchain_license_inventory",
             Path("deploy/release/gate-toolchain-license-inventory.json"),
-            "inventory must cover all 19 gate/build/schema-consumer packages without legal-release claim",
+            "inventory must cover all gate/build/schema-consumer packages without legal-release claim",
         )
 
     inventory = safe_load(root, "deploy/release/license-inventory.json", errors, checked)
@@ -1050,7 +1119,7 @@ def supply_gate(root: Path) -> dict[str, Any]:
                 )
     if (
         inventory.get("contract") != "Eva2PythonLicenseInventory/v1"
-        or inventory.get("packageCount") != 38
+        or inventory.get("packageCount") != len(LOCKED_PINS)
         or inventory_pins != LOCKED_PINS
         or inventory.get("claims", {}).get("legalApprovalComplete") is not False
     ):
@@ -1058,7 +1127,7 @@ def supply_gate(root: Path) -> dict[str, Any]:
             errors,
             "license_inventory",
             Path("deploy/release/license-inventory.json"),
-            "inventory must cover all 38 locked packages without legal-release claim",
+            "inventory must cover all locked packages without legal-release claim",
         )
 
     bindings = safe_load(
@@ -1350,8 +1419,8 @@ def supply_gate(root: Path) -> dict[str, Any]:
                     artifact_pins[normalize_name(parts[0])] = parts[1]
         if (
             target.get("os") != "Ubuntu Server 24.04.4 LTS"
-            or target.get("pythonVersion") != "3.12.14"
-            or target.get("resolvedWheelCount") != 38
+            or target.get("pythonVersion") != "3.12.16"
+            or target.get("resolvedWheelCount") != len(LOCKED_PINS)
             or target.get("allArtifactsMatchedRequirementsLockHashes") is not True
             or artifact_pins != LOCKED_PINS
         ):
@@ -1359,7 +1428,7 @@ def supply_gate(root: Path) -> dict[str, Any]:
                 errors,
                 "wheel_target",
                 Path(wheel_path),
-                f"{arch} does not resolve all 38 locked wheels",
+                f"{arch} does not resolve all locked wheels",
             )
     if any(
         wheels.get("claims", {}).get(field) is True

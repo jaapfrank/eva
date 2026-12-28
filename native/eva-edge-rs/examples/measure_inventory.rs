@@ -26,5 +26,5 @@ fn main() {
     let elapsed = start.elapsed();
     let memory = fs::read_to_string("/proc/self/smaps_rollup").unwrap();
     let pss = memory.lines().find(|line| line.starts_with("Pss:")).unwrap();
-    println!("{:x} Rust {elapsed:?} {pss}", digest.finalize());
+    println!("{} Rust {elapsed:?} {pss}", eva_native_rs::hex_digest(&digest.finalize()));
 }

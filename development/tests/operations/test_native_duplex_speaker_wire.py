@@ -12,8 +12,11 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
-EXPERIMENT = Path(__file__).resolve().parents[3] / "development/archive/history/eva2/experiments/native-duplex-v1"
-sys.path.insert(0, str(EXPERIMENT))
+ROOT = Path(__file__).resolve().parents[3]
+EXPERIMENT = ROOT / "development/archive/history/eva2/experiments/native-duplex-v1"
+# Dockerfile.codex overlays the deployed endpoint on the legacy speaker transport.
+# Keep the same precedence when the Codex tests import these shared wire fixtures.
+sys.path[:0] = [str(ROOT / "deploy/native-speaker"), str(EXPERIMENT)]
 wire = importlib.import_module("speaker_wire")
 Packet, Kind = wire.Packet, wire.Kind
 

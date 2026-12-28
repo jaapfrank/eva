@@ -27,6 +27,16 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     }
 }
 
+/// Serialize digest bytes in the lowercase, zero-padded wire and source-stamp format.
+pub fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
 // The existing appliance and CI source stamp both include lib.rs. Bind the
 // split modules to it so the release check rejects stale prebuilt binaries.
 // Refresh with: cat src/{inventory,schedule,voiceprint,speaker,speech_pcm,neural,silero,enroll,gate,wyoming}.rs | tr -d '\r' | sha256sum
@@ -37,7 +47,7 @@ fn native_release_includes_split_sources() {
     for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs"), include_str!("neural.rs"), include_str!("silero.rs"), include_str!("enroll.rs"), include_str!("gate.rs"), include_str!("wyoming.rs")] {
         sha.update(source.replace('\r', "").as_bytes());
     }
-    assert_eq!(format!("{:x}", sha.finalize()), "4ad1424d51e5953858dbdfea6159d0ced81b63cf3326320d1d4e5065282a41ac");
+    assert_eq!(hex_digest(&sha.finalize()), "4ad1424d51e5953858dbdfea6159d0ced81b63cf3326320d1d4e5065282a41ac");
 }
 
 mod wyoming;

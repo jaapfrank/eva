@@ -113,11 +113,11 @@ POSTGRES_IMAGE = (
 HINDSIGHT_IMAGES_BY_ARCH = {
     "amd64": (
         "ghcr.io/vectorize-io/hindsight@sha256:"
-        "a91efa369a79e236d29c1a641656021b26e94831aad0ab67ae8030d0c3b15182"
+        "ab6613a96956bc6af104a80a1ae15c6dbaa1ec32619aa194d9b3270a908798ee"
     ),
     "arm64": (
         "ghcr.io/vectorize-io/hindsight@sha256:"
-        "86eeec6d5f762a17e37906d62b41ee708923eac58abdcd69197b9578df76d967"
+        "173c2d5c0960995231f722bcb93ac66a73b22ddf3fd97ba797538e49b9f022c4"
     ),
 }
 

@@ -50,9 +50,9 @@ MODEL_MAXIMUM_REQUEST_BYTES = 256 * 1024
 MODEL_MAXIMUM_RESPONSE_BYTES = 256 * 1024
 INPUT_PRICE_USD_MICROS_PER_MILLION = 8_000_000
 OUTPUT_PRICE_USD_MICROS_PER_MILLION = 40_000_000
-PYDANTIC_AI_VERSION = "2.66.0"
-OPENAI_SDK_VERSION = "3.46.0"
-GENAI_PRICES_VERSION = "0.2.1"
+PYDANTIC_AI_VERSION = "2.84.0"
+OPENAI_SDK_VERSION = "3.76.1"
+GENAI_PRICES_VERSION = "0.4.1"
 WORKER_INSTRUCTIONS = (
     "Werk als een afgeschermde onderzoeker voor Eva. Gebruik geen tools of externe "
     "bronnen. Scheid controleerbare bevindingen van aannames, blijf bij de gegeven "
@@ -92,7 +92,7 @@ WORKER_PROFILE_RELEASE_SHA256 = canonical_sha256(
 )
 _EVA_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 DEPENDENCY_LOCK_SHA256 = (
-    "e51dfd30fb43771e65b3f8b3c8a1d9f96a0a2f8f6385ba6254609e15498135b8"
+    "5b902d58490ac344d135a7f98148e2a34c03038fe74ef6cf14e7004bb0cd5ab2"
 )
 
 

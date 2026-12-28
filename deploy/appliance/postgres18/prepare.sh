@@ -109,13 +109,14 @@ docker volume create eva2-local-pg18 >/dev/null
 target=$(docker run -d --rm --network none -v eva2-local-pg18:/var/lib/postgresql \
  -e POSTGRES_DB=eva2 -e POSTGRES_PASSWORD_FILE=/run/pass \
  -v /var/lib/eva2-local/pg-secret/postgres-password:/run/pass:ro \
- eva-postgres:18.7-vector0.8.5 postgres -c shared_buffers=64MB -c plan_cache_mode=force_custom_plan </dev/null)
+ eva-postgres:18.7-vector1.0.0 postgres -c shared_buffers=64MB -c plan_cache_mode=force_custom_plan </dev/null)
 wait_pg
 restore snapshot
+test "$(sql hindsight -c "select extversion from pg_extension where extname='vector'" </dev/null)" = 1.0.0
 docker exec --user postgres "$target" sh -ec '
  printf "%s\n" "local all all trust" "host eva2 postgres all scram-sha-256" "host hindsight hindsight all scram-sha-256" >"$PGDATA/pg_hba.conf"
 ' </dev/null
 test "$(sql postgres -c "select count(*) from pg_hba_file_rules where error is not null" </dev/null)" = 0
 docker stop -t 60 "$target" </dev/null >/dev/null
 target=
-echo eva2-local-pg18 >shared-postgres-18
+echo "eva2-local-pg18 vector=1.0.0" >shared-postgres-18
