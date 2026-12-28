@@ -1,7 +1,7 @@
 """Parity of installed task decisions with a source-only installation."""
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 import random
 
 import pytest
@@ -141,14 +141,14 @@ def test_recall_measurement_validates_even_omitted_rows(compare):
     for value in ({"v": ["🌷", 'quote"\\', "\r\n", 12, False, None]}, {"x": "a" * 1048576},
                   {"x": "\x00"}, {"x": "e\u0301"}, [1.25]):
         try:
-            result = canonical_json_size(value)
+            result = canonical_json_size(cast(Any, value))
         except ValueError as exc:
             assert str(exc) == encoding(value)
         else:
             assert result == encoding(value)
 
     def rejected():
-        memory = SimpleNamespace(confirmed_facts=[
+        memory: Any = SimpleNamespace(confirmed_facts=[
             SimpleNamespace(model_dump=lambda **kw: {"body": "z" * 10000}),
             SimpleNamespace(model_dump=lambda **kw: {"invalid": 0.1}),
         ], recall=SimpleNamespace(model_dump=lambda **kw: {}))
@@ -188,7 +188,7 @@ def test_stale_batch_normalizes_stored_utc_without_changing_history(compare):
         ([old + "Z", exact + "+00:00"], False), ([exact + "Z", old + "+00:00"], False),
         ([old + "+02:00"], False),
     ]:
-        rows = [dict(occurred_at=stamp) for stamp in stamps]
+        rows: Any = [dict(occurred_at=stamp) for stamp in stamps]
         saved = deepcopy(rows)
         event = SensoryEvent("home_assistant", "sample", "historical_observation_batch", NOW,
                              {"historical_observations": rows})

@@ -1392,14 +1392,18 @@ def test_spontaneous_idea_enters_existing_background_worker_after_restart(postgr
         postgres_engine, tenant_id=tenant, installation_id="home", initiative_principal_id="owner",
     )
 
-    def decide(observation, choice, now):
+    def decide(observation, choice, now) -> dict:
         store.retain(observation)
         claim = store.claim_next(now=now)
         assert claim is not None
         started = store.mark_model_started(claim, now=now)
         assert started is not None
         store.complete(started, choice, now=now)
-        return store._timeline.events(started.thread_id)[-1].payload["data"]["initiative"]
+        record = store._timeline.events(started.thread_id)[-1].payload["data"]
+        assert isinstance(record, dict)
+        value = record["initiative"]
+        assert isinstance(value, dict)
+        return value
 
     event = _event(tenant)
     decision = FreeWillDecision(
@@ -1443,6 +1447,7 @@ def test_spontaneous_idea_enters_existing_background_worker_after_restart(postgr
     )
     assert restored._timeline.load(data["thread_id"]).phase == "initiative_completed"
     result = restored._timeline.events(data["thread_id"])[-1].payload["data"]
+    assert isinstance(result, dict)
     assert result["intent_id"] == data["intent_id"]
     assert result["content"] == content
     assert result["content_sha256"] == hashlib.sha256(content.encode()).hexdigest()

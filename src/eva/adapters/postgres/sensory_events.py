@@ -1331,7 +1331,7 @@ class PostgresSensoryEventStore:
                 if history_events[0].occurred_at < cutoff:
                     return True
         if isinstance(members, list) and members:
-            if getattr(task_runtime.engine, "SENSORY_AGE_VERSION", None) == 1:
+            if task_runtime.engine is not None and getattr(task_runtime.engine, "SENSORY_AGE_VERSION", None) == 1:
                 return task_runtime.engine.stale_batch(members, cutoff, parse_utc_timestamp)
             newest_member_at: datetime | None = None
             for member in members:

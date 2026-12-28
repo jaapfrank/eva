@@ -23,7 +23,7 @@ def spare_compute_available() -> bool:
 
 
 def idle_capacity_available(*, model, reflection_budget, delegated_work_store, initiative_capacity=None) -> bool:
-    if getattr(task_runtime.engine, "INITIATIVE_VERSION", None) == 1:
+    if task_runtime.engine is not None and getattr(task_runtime.engine, "INITIATIVE_VERSION", None) == 1:
         return task_runtime.engine.idle_capacity(
             model, reflection_budget, delegated_work_store, initiative_capacity, spare_compute_available)
     # Subscription credits are not inferred from machine idleness. Existing

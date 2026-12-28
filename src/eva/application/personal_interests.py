@@ -107,7 +107,7 @@ class PersonalInterestWorker(_PersonalWorkerBase[PersonalInterestStore]):
         self._execute_native = execute_native
 
     def run_once(self, *, tenant_id: str, installation_id: str, now: datetime) -> str:
-        if getattr(task_runtime.engine, "INITIATIVE_VERSION", None) == 1:
+        if task_runtime.engine is not None and getattr(task_runtime.engine, "INITIATIVE_VERSION", None) == 1:
             return task_runtime.engine.initiative_once(self, tenant_id, installation_id, now)
         completed = self._store.completed_unprojected(
             tenant_id=tenant_id, installation_id=installation_id, now=now

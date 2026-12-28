@@ -1128,7 +1128,7 @@ def _bounded_private_memory_search_context(memory: PresenceMemory, query_text: s
 
 def passive_sensory_state_key(event: SensoryEvent) -> tuple[str, str] | None:
     """Return deterministic `(entity_id, state_digest)` for passive Home Assistant events."""
-    if getattr(task_runtime.engine, "INITIATIVE_VERSION", None) == 1:
+    if task_runtime.engine is not None and getattr(task_runtime.engine, "INITIATIVE_VERSION", None) == 1:
         return task_runtime.engine.state_key(event)
     import hashlib
     import json
