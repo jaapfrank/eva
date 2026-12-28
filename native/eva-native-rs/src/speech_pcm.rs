@@ -229,6 +229,55 @@ pub unsafe extern "C" fn eva_pcm_peak_v1(raw: *const u8, len: usize) -> i32 {
     i32::from(peak(unsafe { slice::from_raw_parts(raw, len) }))
 }
 
+fn wake_factor(original: u16) -> Option<f64> {
+    (320..18000)
+        .contains(&original)
+        .then(|| (21000. / f64::from(original)).min(6.))
+}
+
+/// Write Whisper input directly without materialising a second PCM buffer.
+/// Preserve the integer truncation used by Vosk and the original quiet gate.
+/// # Safety
+/// Caller supplies len readable bytes and capacity disjoint, aligned f32 slots.
+#[no_mangle]
+pub unsafe extern "C" fn eva_whisper_input_v1(
+    raw: *const u8,
+    len: usize,
+    output: *mut f32,
+    capacity: usize,
+) -> i32 {
+    if raw.is_null()
+        || output.is_null()
+        || !(4..=640_000).contains(&len)
+        || len % 2 != 0
+        || capacity != len / 2
+    {
+        return -1;
+    }
+    let input = unsafe { slice::from_raw_parts(raw, len) };
+    let original = peak(input);
+    let factor = wake_factor(original);
+    let out = unsafe { slice::from_raw_parts_mut(output, capacity) };
+    for (sample, dest) in samples(input).zip(out) {
+        let value = factor.map_or(sample, |gain| (f64::from(sample) * gain) as i16);
+        *dest = f32::from(value) / 32768.;
+    }
+    i32::from(original)
+}
+
+#[test]
+fn whisper_keeps_peak_and_truncates_before_scaling() {
+    let mut out = [3_f32; 2];
+    let input = [0xffu8, 0xff, 0x10, 0x27];
+    let run = |out: &mut [f32]| unsafe {
+        eva_whisper_input_v1(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len())
+    };
+    assert_eq!(run(&mut out[..1]), -1);
+    assert_eq!(out, [3., 3.]);
+    assert_eq!(run(&mut out), 10000);
+    assert_eq!(out, [-2. / 32768., 21000. / 32768.]);
+}
+
 /// Far-field gain for the offline decoder. Preserve the *original* peak for
 /// the separate quiet-wake and prompt-echo checks. Truncate toward zero.
 /// # Safety
@@ -241,8 +290,7 @@ pub unsafe extern "C" fn eva_wake_gain_v1(raw: *const u8, len: usize, output: *m
     }
     let input = unsafe { slice::from_raw_parts(raw, len) };
     let original = peak(input);
-    if (320..18000).contains(&original) {
-        let factor = (21000. / f64::from(original)).min(6.);
+    if let Some(factor) = wake_factor(original) {
         let out = unsafe { slice::from_raw_parts_mut(output, len) };
         for (sample, dest) in samples(input).zip(out.chunks_exact_mut(2)) {
             dest.copy_from_slice(&((f64::from(sample) * factor) as i16).to_le_bytes());

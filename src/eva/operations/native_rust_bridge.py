@@ -263,6 +263,11 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                     if peak is not None:
                         peak.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
                         peak.restype = ctypes.c_int32
+                    whisper = getattr(lib, "eva_whisper_input_v1", None)
+                    if whisper is not None:
+                        whisper.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_float),
+                                            ctypes.c_size_t]
+                        whisper.restype = ctypes.c_int32
                     gain = getattr(lib, "eva_wake_gain_v1", None)
                     if gain is not None:
                         gain.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_char)]
@@ -574,6 +579,16 @@ def peak_s16le(pcm: bytes) -> int:
             return value
     from struct import iter_unpack
     return max(abs(v) for v, in iter_unpack("<h", memoryview(pcm)[:size]))
+
+
+def native_whisper_input(pcm: bytes) -> tuple[ctypes.Array[ctypes.c_float], int] | None:
+    size = len(pcm) & ~1
+    convert = getattr(get_native_rust_lib(), "eva_whisper_input_v1", None)
+    if convert is None or not 4 <= size <= 640_000:
+        return None
+    samples = (ctypes.c_float * (size // 2))()
+    peak = convert(pcm, size, samples, len(samples))
+    return (samples, peak) if 0 <= peak <= 32768 else None
 
 
 def native_wake_gain(pcm: bytes) -> tuple[bytes, int] | None:

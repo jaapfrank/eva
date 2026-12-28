@@ -67,3 +67,51 @@ def test_wake_gain_is_byte_identical_to_scalar_fallback(monkeypatch):
         clips.extend((clip, clip + b"\x7f"))
     for raw in clips:
         assert normalize(raw, wake_numpy=np) == normalize(raw)
+
+
+def test_whisper_inputs_match_scalar_normalization_at_every_boundary(monkeypatch):
+    from eva.operations.native_rust_bridge import native_whisper_input
+
+    if native_whisper_input(bytes(4)) is None:
+        pytest.skip("requires native Whisper conversion")
+    monkeypatch.setattr("sys.argv", ["worker"])
+    scope = {}
+    exec(_VOSK_WORKER_SCRIPT.split("whisper_model = None", 1)[0], scope)
+    scope["native_wake_gain"] = None
+    for peak in (1, 319, 320, 899, 900, 3499, 3500, 3501, 12001, 17999, 18000, 32767, 32768):
+        raw = struct.pack("<4h", -peak, -min(137, peak), min(79, peak), min(peak, 32767))
+        for clip in (raw, raw + b"x"):
+            reference, expected = scope["_normalize_far_field_pcm16"](clip)
+            converted = native_whisper_input(clip)
+            assert converted is not None
+            values, original = converted
+            assert original == expected
+            assert list(values) == [v / 32768 for v in struct.unpack("<4h", reference[:8])]
+    assert native_whisper_input(bytes(3)) is None
+    assert native_whisper_input(bytes(640_002)) is None
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_second_recognizer_is_lazy_and_loaded_at_most_once(tmp_path, monkeypatch, available):
+    import json
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    (tmp_path / "conf").mkdir()
+    load = Mock(side_effect=None if available else OSError("model missing"))
+    pair = Mock()
+    pair.FinalResult.return_value = json.dumps({"result": [
+        {"word": "hey", "start": 0.1}, {"word": "eva", "end": 0.8, "conf": 0.91},
+    ]})
+    monkeypatch.setitem(sys.modules, "vosk", SimpleNamespace(
+        Model=load, SetLogLevel=Mock(), KaldiRecognizer=Mock(return_value=pair),
+    ))
+    from typing import Any
+    scope: dict[str, Any] = dict(os=os, json=json, whisper_model=object(), vosk_model_path=str(tmp_path))
+    code = _VOSK_WORKER_SCRIPT.split("# Optional Dutch pronunciation check", 1)[1]
+    exec(code.split("\n", 1)[1].split("rec_gram = None", 1)[0], scope)
+    load.assert_not_called()
+    for _ in range(2):
+        assert scope["acoustic_pair"](bytes(1600)) is available
+    load.assert_called_once_with(str(tmp_path))

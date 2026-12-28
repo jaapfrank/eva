@@ -125,9 +125,9 @@ import os
 import sys
 
 try:
-    from eva.operations.native_rust_bridge import native_wake_gain
+    from eva.operations.native_rust_bridge import native_wake_gain, native_whisper_input
 except ImportError:
-    native_wake_gain = None
+    native_wake_gain = native_whisper_input = None
 
 vosk_model_path = sys.argv[1] if len(sys.argv) > 1 else ""
 whisper_dir = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -198,19 +198,27 @@ except Exception:
 
 # Optional Dutch pronunciation check, in this isolated offline CPU process.
 pair_model = None
-if whisper_model is not None and os.path.isdir(os.path.join(vosk_model_path, "conf")):
-    try:
-        from vosk import Model, KaldiRecognizer, SetLogLevel
-        SetLogLevel(-1)
-        pair_model = Model(vosk_model_path)
-    except Exception:
-        pass
+pair_attempted = False
 
 
 def acoustic_pair(pcm):
+    # Ordinary Whisper transcription never needs the second Dutch model.
+    # This worker serves one request at a time. Avoid repeatedly loading
+    # unavailable assets if an installation only has Whisper.
+    global pair_model, pair_attempted
+    if not pair_attempted:
+        pair_attempted = True
+        if whisper_model is not None and os.path.isdir(os.path.join(vosk_model_path, "conf")):
+            try:
+                from vosk import Model, SetLogLevel
+                SetLogLevel(-1)
+                pair_model = Model(vosk_model_path)
+            except Exception:
+                return False
     if pair_model is None:
         return False
     try:
+        from vosk import KaldiRecognizer
         greetings = ("he", "hee", "hey", "hoi", "hallo", "hé", "hè", "hei", "hi", "ey")
         grammar = [word + " eva" for word in greetings] + [
             "hey emma", "ik heet eva", "even wachten", "geven", "leven", "zeven", "[unk]",
@@ -260,10 +268,16 @@ for raw_line in sys.stdin:
         continue
     try:
         req = json.loads(line)
-        pcm, raw_peak = _normalize_far_field_pcm16(
-            base64.b64decode(req.get("pcm_b64") or ""),
-            wake_numpy=np_mod if req.get("check_pair") is True else None,
-        )
+        pcm = base64.b64decode(req.get("pcm_b64") or "")
+        direct = None
+        if whisper_model is not None and not req.get("check_pair") and native_whisper_input is not None:
+            direct = native_whisper_input(pcm)
+        if direct is not None:
+            raw_peak = direct[1]
+        else:
+            pcm, raw_peak = _normalize_far_field_pcm16(
+                pcm, wake_numpy=np_mod if req.get("check_pair") is True else None,
+            )
         if whisper_model is not None and np_mod is not None:
             # Guard against Whisper prompt-echo hallucinations on pure silence/hum
             # Only a neutral wake probe following Rust speech detection may
@@ -279,8 +293,11 @@ for raw_line in sys.stdin:
                 )
                 sys.stdout.flush()
                 continue
-            n_b = len(pcm) - (len(pcm) % 2)
-            audio_f32 = np_mod.frombuffer(pcm[:n_b], dtype=np_mod.int16).astype(np_mod.float32) / 32768.0
+            if direct is not None:
+                audio_f32 = np_mod.frombuffer(direct[0], dtype=np_mod.float32)
+            else:
+                n_b = len(pcm) - (len(pcm) % 2)
+                audio_f32 = np_mod.frombuffer(pcm[:n_b], dtype=np_mod.int16).astype(np_mod.float32) / 32768.0
             is_full_transcribe = req.get("mode") == "transcribe"
             req_lang = str(req.get("language") or "nl").strip().lower()[:4] or "nl"
             req_prompt = str(
@@ -368,6 +385,10 @@ for raw_line in sys.stdin:
     except Exception as exc:
         sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
         sys.stdout.flush()
+    finally:
+        # The input loop blocks between requests. Even a silent request can
+        # own a full-size float buffer or an exhausted decoder generator.
+        audio_f32 = direct = segs = seg = pcm = req = raw_line = line = None
 """
 
 
