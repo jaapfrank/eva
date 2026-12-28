@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Runs as the appliance user in a new or staged venv, before the service switch.
+set -euo pipefail
+umask 077
+export PYO3_PYTHON="${1:?Geef de interpreter van de Eva-omgeving op}"
+export PATH="$HOME/.cargo/bin:$PATH"
+dir="$(cd "$(dirname "$0")" && pwd)"
+builder="$dir/build-native-runtime.sh"
+site="$("$PYO3_PYTHON" -I -c '
+import sys, sysconfig
+if sys.prefix == sys.base_prefix or sys.version_info[:2] != (3, 12):
+    sys.exit("De appliance vereist een eigen Python 3.12-omgeving.")
+print(sysconfig.get_path("platlib"))')"
+bin="$(dirname "$PYO3_PYTHON")"
+key="$(bash "$builder" --key)"
+worker="$bin/eva-worker-rs"
+receipt="$site/eva-runtime.sha256"
+modules=(eva_dialogue_rs.so eva_text_rs.so)
+manifest() {
+  echo "# $key"
+  (cd "$site" && sha256sum "${modules[@]}")
+  (cd "$bin" && sha256sum eva-worker-rs)
+}
+# Check exactly these files. Never execute commands or follow paths from a receipt.
+if [[ -f "$receipt" && -x "$worker" ]] && manifest 2>/dev/null | cmp -s - "$receipt"; then
+  bash "$builder" --verify "$site" "$worker"
+  exit 0
+fi
+if [[ "${2:-}" == --probe ]]; then exit 10; fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+dist="$tmp/dist"
+pins="$dir/runtime-linux-x86_64.sha256"
+prebuilt() {
+  [[ "$(uname -m)" == x86_64 && "$(head -1 "$pins")" == "# $key" ]] || return 1
+  local base="https://github.com/jaapfrank/eva/releases/download/rust-runtime-${key:0:16}" name
+  mkdir "$dist" || return 1
+  for name in eva-worker-rs "${modules[@]}"; do
+    curl -fsSL --proto '=https' --max-time 90 --retry 1 "$base/$name" -o "$dist/$name" || return 1
+  done
+  (cd "$dist" && sha256sum eva-worker-rs "${modules[@]}") | cmp -s - <(tail -n +2 "$pins") || return 1
+  chmod 755 "$dist/eva-worker-rs" || return 1
+  bash "$builder" --verify "$dist" "$dist/eva-worker-rs"
+}
+if ! prebuilt; then
+  echo "Eva bouwt de drie Rust-onderdelen uit de vergrendelde bronnen." >&2
+  if ! cargo --version >/dev/null 2>&1 && command -v rustup >/dev/null; then
+    rustup toolchain install stable --profile minimal
+    export RUSTUP_TOOLCHAIN=stable
+  fi
+  dist="$tmp/local"
+  bash "$builder" "$dist"
+fi
+install -m 755 "$dist/eva-worker-rs" "$worker"
+install -m 644 "$dist"/{eva_dialogue_rs.so,eva_text_rs.so} "$site/"
+bash "$builder" --verify "$site" "$worker"
+manifest > "$receipt"

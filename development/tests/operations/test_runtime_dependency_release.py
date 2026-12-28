@@ -59,7 +59,8 @@ def test_gate_rejects_conflicting_shared_pins_and_old_entrypoints(monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux appliance requires renameat2")
-def test_failed_staging_and_failed_merge_preserve_original_packages(tmp_path, monkeypatch):
+@pytest.mark.parametrize("outdated", ["install-runtime-dependencies.sh", "install-native-runtime.sh"])
+def test_failed_staging_and_failed_merge_preserve_original_packages(tmp_path, monkeypatch, outdated):
     tool = load_tool(DEPLOY / "appliance/stage-runtime-dependencies.py")
     env = tmp_path / "venv"
     (env / "bin").mkdir(parents=True)
@@ -67,15 +68,44 @@ def test_failed_staging_and_failed_merge_preserve_original_packages(tmp_path, mo
     package = env / "package"
     package.write_text("before")
     helper = b'if [ "${2:-}" = --probe ]; then exit 10; fi\necho updated > "$(dirname "$1")/../package"\n'
-    monkeypatch.setattr(tool.subprocess, "check_output", lambda cmd: helper + b"exit 3\n")
+    def export(repo, revision, dest):
+        folder = dest / "deploy/appliance"
+        folder.mkdir(parents=True)
+        for name in ("install-runtime-dependencies.sh", "install-native-runtime.sh"):
+            body = helper if name == outdated else b"exit 0\n"
+            (folder / name).write_bytes(body + (b"exit 3\n" if fail else b""))
+
+    fail = True
+    monkeypatch.setattr(tool, "export_sources", export)
     with pytest.raises(subprocess.CalledProcessError):
         tool.stage(env, tmp_path, "fixture")
     assert package.read_text() == "before"
     assert not list(tmp_path.glob(".eva-stage-*"))
-    monkeypatch.setattr(tool.subprocess, "check_output", lambda cmd: helper)
+    fail = False
     backup = tool.stage(env, tmp_path, "fixture")
     assert package.read_text() == "updated\n"
     monkeypatch.setattr(sys, "argv", ["stage", "rollback", str(env), str(backup)])
     tool.main()
     assert package.read_text() == "before"
     assert not backup.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux" or sys.version_info[:2] != (3, 12), reason="Linux appliance")
+def test_first_upgrade_uses_worker_from_venv_without_recursing(tmp_path):
+    import os
+    import venv
+
+    target = tmp_path / "venv"
+    venv.EnvBuilder(with_pip=False).create(target)
+    (target / "lib/python3.12/site-packages/eva-runtime.sha256").write_text("fixture")
+    worker = target / "bin/eva-worker-rs"
+    worker.write_text('#!/bin/sh\necho "$1 $2 $EVA_DELEGATED_WORK_HEALTH_HOST $EVA_DELEGATED_WORK_HEALTH_PORT"\n')
+    worker.chmod(0o755)
+    python = target / "bin/python"
+    command = [str(python), "-m", "eva.bootstrap.delegated_work_service"]
+    env = {"PATH": os.defpath, "PYTHONPATH": str(ROOT / "src"), "EVA_DELEGATED_WORKER_ID": "eva2-local-worker"}
+    assert subprocess.check_output(command, env=env, text=True).strip() == f"--python {python} 127.0.0.1 44718"
+    for flag in ("--native-plan", "--native-drain", "--check"):
+        # No dependencies in this fixture. Child calls must reach Python, never exec the supervisor.
+        attempt = subprocess.run(command + [flag], env=env, capture_output=True)
+        assert attempt.returncode and b"--python" not in attempt.stdout

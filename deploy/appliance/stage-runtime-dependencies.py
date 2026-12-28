@@ -1,4 +1,4 @@
-"""Stage the verified Git candidate's Python packages outside the live venv."""
+"""Stage the verified Git candidate's Python packages and Rust binaries outside the live venv."""
 
 import ctypes
 import os
@@ -17,26 +17,36 @@ def exchange(current: Path, candidate: Path) -> None:
         raise OSError(error, os.strerror(error))
 
 
+def export_sources(repo: Path, revision: str, dest: Path) -> None:
+    """Probe the exact candidate before switching Git or the venv."""
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run([
+            "git", "-c", f"safe.directory={repo}", "-C", str(repo), "archive", revision, "--",
+            "src/eva", "native/eva-dialogue-rs", "native/eva-text-rs", "native/eva-worker-rs",
+            "deploy/appliance/build-native-runtime.sh", "deploy/appliance/runtime-linux-x86_64.sha256",
+            "deploy/appliance/install-runtime-dependencies.sh", "deploy/appliance/install-native-runtime.sh",
+            "deploy/requirements-4d.lock", "deploy/requirements-appliance-arm64.lock",
+            "deploy/requirements-optional-models.lock", "deploy/requirements-appliance.lock",
+        ], stdout=archive, check=True)
+        archive.seek(0)
+        subprocess.run(["tar", "-xf", "-", "-C", str(dest)], stdin=archive, check=True)
+
+
 def stage(current: Path, repo: Path, revision: str) -> Path | None:
     if not (current / "pyvenv.cfg").is_file() or current.is_symlink():
         raise RuntimeError("Geen zelfstandige virtuele Eva-omgeving.")
     with tempfile.TemporaryDirectory(prefix="eva-lock-") as scratch:
         deploy = Path(scratch) / "deploy"
         helper = deploy / "appliance/install-runtime-dependencies.sh"
-        helper.parent.mkdir(parents=True)
-        for file in (
-            helper, deploy / "requirements-4d.lock", deploy / "requirements-appliance-arm64.lock",
-            deploy / "requirements-optional-models.lock", deploy / "requirements-appliance.lock",
-        ):
-            file.write_bytes(subprocess.check_output([
-                "git", "-c", f"safe.directory={repo}", "-C", str(repo), "show",
-                f"{revision}:{file.relative_to(scratch)}",
-            ]))
-        probe = subprocess.run(["bash", helper, current / "bin/python", "--probe"])
-        if probe.returncode == 0:
+        native = deploy / "appliance/install-native-runtime.sh"
+        export_sources(repo, revision, Path(scratch))
+        for installer in (helper, native):
+            probe = subprocess.run(["bash", installer, current / "bin/python", "--probe"], stdout=sys.stderr)
+            if probe.returncode == 10:
+                break
+            probe.check_returncode()
+        else:
             return None
-        if probe.returncode != 10:
-            raise RuntimeError("Controle van de Python-pakketten is mislukt.")
         candidate = Path(tempfile.mkdtemp(prefix=".eva-stage-", dir=current.parent))
         try:
             shutil.copytree(current, candidate, dirs_exist_ok=True, symlinks=True)
@@ -46,7 +56,8 @@ def stage(current: Path, repo: Path, revision: str) -> Path | None:
                 raise RuntimeError("Ongeschikte gekoppelde Python-omgeving.")
             lines = [line for line in config.read_text().splitlines() if not line.startswith("relocatable")]
             config.write_text("\n".join([*lines, "relocatable = true", ""]))
-            subprocess.run(["bash", helper, candidate / "bin/python"], check=True, stdout=sys.stderr)
+            for installer in (helper, native):
+                subprocess.run(["bash", installer, candidate / "bin/python"], check=True, stdout=sys.stderr)
             # pip and older uv can still emit absolute interpreter paths.
             for script in (candidate / "bin").iterdir():
                 if script.is_symlink() or not script.is_file():

@@ -20,6 +20,12 @@ sudo bash deploy/appliance/firstboot-install-eva.sh
 
 Open daarna het adres met `/pair` dat de installer toont.
 
+### Rust bij installatie en update
+
+De lokale installatie plaatst `eva_dialogue_rs.so` en `eva_text_rs.so` in dezelfde Python 3.12-omgeving als de kern en het scherm. De lokale achtergrondwerker staat in `bin/eva-worker-rs`. Op Linux x86_64 controleert de installer de gepubliceerde bestanden tegen de drie SHA-256-waarden in `runtime-linux-x86_64.sha256`. De kopregel koppelt deze bestanden aan de Rust-bronnen en de Cargo-lockbestanden. Op ARM64 en bij afwijkende bronnen bouwt Cargo lokaal. Een werkende installatie met overeenkomende controlesommen kan de controle zonder netwerk doorlopen.
+
+De updater test de nieuwe combinatie in een tijdelijke omgeving. Bij een mislukte voorbereiding blijft de huidige omgeving behouden. Controleer een bestaande omgeving zonder wijzigingen met `bash deploy/appliance/install-native-runtime.sh "$HOME/.venvs/eva/bin/python" --probe`. Code 10 betekent dat installatie nodig is. De afzonderlijke Docker Compose-build bouwt beide bibliotheken uit de bron. De lokale Rust-worker gebruikt alleen een lokale PostgreSQL-verbinding.
+
 ### Instellen
 
 Kies een modelverbinding, stel je profiel en huisafspraken in en koppel de gewenste diensten. In `/beheer` kun je de instellingen aanpassen. Controleer een gesprek en probeer daarna één toegestane leesopdracht. Test een gastaccount apart van een persoonlijk profiel.

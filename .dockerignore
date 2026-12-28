@@ -20,3 +20,11 @@
 **/*token*.json
 **/*.pem
 **/*.key
+!native/
+!native/eva-dialogue-rs/
+!native/eva-text-rs/
+!native/eva-dialogue-rs/Cargo.*
+!native/eva-text-rs/Cargo.*
+!native/eva-dialogue-rs/src/**
+!native/eva-text-rs/src/**
+native/*/target/

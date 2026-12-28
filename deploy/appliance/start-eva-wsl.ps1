@@ -37,6 +37,9 @@ for svc in \
   eva2-local-core.service \
   eva2-local-worker.service \
   eva2-local-owner.service; do
+  if [ "$svc" = eva2-local-worker.service ] && ! grep -qx 'EVA_DELEGATED_WORK_ENABLED=true' /var/lib/eva2-local/runtime.env 2>/dev/null; then
+    continue
+  fi
   if systemctl list-unit-files "$svc" --no-legend 2>/dev/null | grep -q "$svc"; then
     systemctl start "$svc" 2>/dev/null || true
   fi
