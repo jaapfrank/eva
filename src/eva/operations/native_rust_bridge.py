@@ -175,6 +175,11 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                     if edges is not None:
                         edges.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
                         edges.restype = ctypes.c_int32
+                    conflict = getattr(lib, "eva_speaker_conflict_v1", None)
+                    if conflict is not None:
+                        doubles = ctypes.POINTER(ctypes.c_double)
+                        conflict.argtypes = [doubles, ctypes.c_double, doubles, ctypes.c_size_t, ctypes.c_size_t]
+                        conflict.restype = ctypes.c_int32
                     match = getattr(lib, "eva_live_speaker_v1", None)
                     if match is not None:
                         doubles = ctypes.POINTER(ctypes.c_double)
@@ -474,6 +479,24 @@ def native_speaker_edges(pcm: bytes) -> bytes | None:
     if start % 2 or end % 2 or not (0 <= start <= end - 8000 and end <= len(pcm)):
         return None
     return pcm[start:end]
+
+
+def native_speaker_conflict(features: Sequence[float], pitch: float, references: list[float],
+                            candidate: int) -> bool | None:
+    """Veto only. Never return an alternative identity or retain a previous turn."""
+    conflict = getattr(get_native_rust_lib(), "eva_speaker_conflict_v1", None)
+    if conflict is None or type(candidate) is not int or not 0 <= candidate < 64:
+        return None
+    try:
+        count = len(references)
+        if len(features) != 64 or not 0 < count <= 64 * 11 * 66 or count % 66:
+            return None
+        data = (ctypes.c_double * 64)(*features)
+        refs = (ctypes.c_double * count)(*references)
+        rc = conflict(data, pitch, refs, count, candidate)
+    except (TypeError, ValueError, OverflowError, ctypes.ArgumentError):
+        return None
+    return bool(rc) if rc in (0, 1) else None
 
 
 def live_speaker_score(features: Sequence[float], pitch: float, references: list[float],

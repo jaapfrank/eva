@@ -502,6 +502,67 @@ def _bbox_iou_and_shift(a: tuple[int, int, int, int], b: tuple[int, int, int, in
     return iou, dist / diag
 
 
+def _speaker_sample(pcm: bytes, directory: Path) -> tuple[bytes, float | None]:
+    """Use the same current utterance for enrollment and matching, including gain."""
+    try:
+        from eva.operations.sherpa_speaker_bridge import extract_sherpa_vad_speech_pcm
+
+        speech = extract_sherpa_vad_speech_pcm(pcm, biometric_dir=directory)
+    except Exception:
+        speech = None
+    if speech is None:
+        return pcm, None
+    seconds = len(speech) / (PCM_SAMPLE_RATE * 2)
+    if len(speech) < MIN_SPEECH_PCM_BYTES:
+        return b"", seconds
+    try:
+        from eva.operations.sherpa_speaker_bridge import normalize_pcm16_loudness
+
+        return normalize_pcm16_loudness(speech, target_rms=4200.0, max_gain=5.0), seconds
+    except Exception:
+        return speech, seconds
+
+
+def _dsp_references(entries: list[tuple[str, dict[str, Any], dict[str, Any]]]) -> list[float]:
+    refs: list[float] = []
+    for index, (_, entry, sp) in enumerate(entries):
+        f0 = sp.get("f0_median_hz") or entry.get("f0_median_hz")
+        pitch = float(f0) if isinstance(f0, (float, int)) and 65 <= f0 <= 380 else 0.0
+        refs.extend((index, pitch, *_normalize_vector(sp["vector"], NATIVE_VOICEPRINT_DIM)))
+        for ex in sp.get("exemplars") or []:
+            if isinstance(ex, list) and len(ex) == NATIVE_VOICEPRINT_DIM:
+                refs.extend((index, -1.0, *_normalize_vector(ex, NATIVE_VOICEPRINT_DIM)))
+    return refs
+
+
+def _contradicts_candidate(
+    vector: tuple[float, ...], pitch: float, refs: list[float], candidate: int,
+) -> bool:
+    """A competing active voice can veto a neural hit. It cannot inherit it."""
+    from eva.operations.native_rust_bridge import native_speaker_conflict
+
+    native = native_speaker_conflict(vector, pitch, refs, candidate)
+    if native is not None:
+        return native
+    scores: dict[int, float] = {}
+    width = NATIVE_VOICEPRINT_DIM + 2
+    eligible = False
+    for start in range(0, len(refs), width):
+        idx = int(refs[start])
+        f0 = refs[start + 1]
+        ref = refs[start + 2:start + width]
+        if f0 > 0:
+            eligible = abs(12 * math.log2(pitch / f0)) <= MAX_F0_SEMITONE_DIFF
+        elif f0 == 0:
+            gap = abs(vector[49] - ref[49])
+            eligible = gap <= 0.065 and (vector[49] * ref[49] >= 0 or gap <= 0.035)
+        if eligible:
+            similarity = sum(a * b for a, b in zip(vector, ref))
+            scores[idx] = max(scores.get(idx, -1.0), min(1.0, similarity))
+    proposed = scores.get(candidate, -1.0)
+    return any(score >= 0.82 and score > proposed for score in scores.values())
+
+
 class LocalSpeakerBiometrics:
     """Atomic `0o600` local speaker voiceprint store strictly for active household members."""
 
@@ -563,7 +624,24 @@ class LocalSpeakerBiometrics:
         allowed = self._active_household_map(ts)
         if member_id not in allowed:
             raise PermissionError("Steminscriptie is uitsluitend toegestaan voor actieve gezinsleden")
+        if not isinstance(pcm_bytes, (bytes, bytearray)) or not 6400 <= len(pcm_bytes) <= MAX_PCM_BYTES or len(pcm_bytes) % 2:
+            raise ValueError("Ongeldige PCM-framegrootte voor lokale stemanalyse")
+        pcm_bytes, _ = _speaker_sample(bytes(pcm_bytes), self.directory)
+        if not pcm_bytes:
+            raise ValueError("Onvoldoende spraak voor steminscriptie")
         vec, meta = extract_pcm16_voiceprint(pcm_bytes)
+        try:
+            from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
+
+            sherpa_hit = extract_sherpa_speaker_embedding(pcm_bytes, biometric_dir=self.directory)
+        except Exception:
+            sherpa_hit = None
+        ecapa_vec = extract_ecapa192_onnx_if_available(pcm_bytes)
+        # Recheck after the potentially slow VAD and embedding operations,
+        # before the first profile update.
+        allowed = self._active_household_map(_utc_now(now))
+        if member_id not in allowed:
+            raise PermissionError("Steminscriptie is uitsluitend toegestaan voor actieve gezinsleden")
         disp = str(allowed[member_id]["display_name"])
         res = self._upsert_vector(
             member_id=member_id,
@@ -573,12 +651,6 @@ class LocalSpeakerBiometrics:
             meta=meta,
             now=ts,
         )
-        try:
-            from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
-
-            sherpa_hit = extract_sherpa_speaker_embedding(pcm_bytes, biometric_dir=self.directory)
-        except Exception:
-            sherpa_hit = None
         if sherpa_hit is not None:
             s_vec, s_space = sherpa_hit
             res = self._upsert_vector(
@@ -589,7 +661,6 @@ class LocalSpeakerBiometrics:
                 meta={**meta, "source": s_space},
                 now=ts,
             )
-        ecapa_vec = extract_ecapa192_onnx_if_available(pcm_bytes)
         if ecapa_vec is not None:
             res = self._upsert_vector(
                 member_id=member_id,
@@ -738,30 +809,15 @@ class LocalSpeakerBiometrics:
         if not spaces:
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
 
-        eval_pcm = bytes(pcm_bytes)
-        silero_speech_s: float | None = None
-        try:
-            from eva.operations.sherpa_speaker_bridge import extract_sherpa_vad_speech_pcm
-
-            vad_pcm = extract_sherpa_vad_speech_pcm(eval_pcm, biometric_dir=self.directory)
-        except Exception:
-            vad_pcm = None
-        if vad_pcm is not None:
-            silero_speech_s = len(vad_pcm) / float(PCM_SAMPLE_RATE * 2)
-            if len(vad_pcm) < MIN_SPEECH_PCM_BYTES:
-                return {
-                    "status": "no_speech",
-                    "reason": "silero_vad_no_speech",
-                    "voiced_frames": 0,
-                    "speech_seconds": round(silero_speech_s, 3),
-                    "evidence_kind": VOICE_EVIDENCE_KIND,
-                }
-            try:
-                from eva.operations.sherpa_speaker_bridge import normalize_pcm16_loudness
-
-                eval_pcm = normalize_pcm16_loudness(vad_pcm, target_rms=4200.0, max_gain=5.0)
-            except Exception:
-                eval_pcm = vad_pcm
+        eval_pcm, silero_speech_s = _speaker_sample(bytes(pcm_bytes), self.directory)
+        if not eval_pcm and silero_speech_s is not None:
+            return {
+                "status": "no_speech",
+                "reason": "silero_vad_no_speech",
+                "voiced_frames": 0,
+                "speech_seconds": round(silero_speech_s, 3),
+                "evidence_kind": VOICE_EVIDENCE_KIND,
+            }
 
         sustained_whisper = silero_speech_s is not None and silero_speech_s >= SUSTAINED_WHISPER_SECONDS
         try:
@@ -817,7 +873,7 @@ class LocalSpeakerBiometrics:
             sherpa_hit = None
         if sherpa_hit is not None:
             s_vec, s_space = sherpa_hit
-            s_res = self._match_vector(s_vec, space=s_space, now=ts, observed_f0_hz=obs_f0, require_f0=True)
+            s_res = self._match_vector(s_vec, space=s_space, now=ts, observed_f0_hz=obs_f0, require_f0=True, dsp_vector=vec)
             if s_res.get("status") != "unconfigured":
                 s_res["voiced_frames"] = voiced_frames
                 if obs_f0 is not None:
@@ -825,7 +881,7 @@ class LocalSpeakerBiometrics:
                 return s_res
         ecapa_vec = extract_ecapa192_onnx_if_available(eval_pcm) if "ecapa192" in spaces else None
         if ecapa_vec is not None:
-            ecapa_res = self._match_vector(ecapa_vec, space="ecapa192", now=ts, observed_f0_hz=obs_f0, require_f0=True)
+            ecapa_res = self._match_vector(ecapa_vec, space="ecapa192", now=ts, observed_f0_hz=obs_f0, require_f0=True, dsp_vector=vec)
             if ecapa_res.get("status") != "unconfigured":
                 ecapa_res["voiced_frames"] = voiced_frames
                 if obs_f0 is not None:
@@ -862,6 +918,7 @@ class LocalSpeakerBiometrics:
         observed_f0_hz: float | None = None,
         require_f0: bool = False,
         live_pcm: bytes | None = None,
+        dsp_vector: tuple[float, ...] | None = None,
     ) -> dict[str, Any]:
         dim = len(vec)
         allowed = self._active_household_map(now)
@@ -885,14 +942,7 @@ class LocalSpeakerBiometrics:
         if live_pcm is not None and space == "dsp64" and require_f0 and observed_f0_hz is not None:
             from eva.operations.native_rust_bridge import live_speaker_score
 
-            refs: list[float] = []
-            for index, (_, entry, sp) in enumerate(eligible_entries):
-                f0 = sp.get("f0_median_hz") or entry.get("f0_median_hz")
-                pitch = float(f0) if isinstance(f0, (float, int)) and 65 <= f0 <= 380 else 0.0
-                refs.extend((index, pitch, *_normalize_vector(sp["vector"], dim)))
-                for ex in sp.get("exemplars") or []:
-                    if isinstance(ex, list) and len(ex) == dim:
-                        refs.extend((index, -1.0, *_normalize_vector(ex, dim)))
+            refs = _dsp_references(eligible_entries)
             hit = live_speaker_score(vec, observed_f0_hz, refs, live_pcm)
             if hit is not None:
                 index, score, gap = hit
@@ -945,6 +995,24 @@ class LocalSpeakerBiometrics:
             return {"status": "unknown_voice", "reason": "ambiguous_household", "evidence_kind": VOICE_EVIDENCE_KIND}
         if best_cos < min_cos or margin < min_margin:
             return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
+        if dsp_vector is not None and observed_f0_hz is not None and 65 <= observed_f0_hz <= 380:
+            # Compare the same snapshot and the same audio. Ignore unregistered
+            # or inactive people and any space without a DSP reference.
+            dsp_entries = []
+            for mid, entry in profiles.items():
+                if mid not in allowed or not isinstance(entry, dict):
+                    continue
+                dsp = (entry.get("spaces") or {}).get("dsp64")
+                if isinstance(dsp, dict) and isinstance(dsp.get("vector"), list) and len(dsp["vector"]) == NATIVE_VOICEPRINT_DIM:
+                    dsp_entries.append((mid, entry, dsp))
+            ids = [row[0] for row in dsp_entries]
+            # A neural-only enrollment gets a distinct unused index. It must
+            # never be mistaken for the first available DSP profile.
+            index = ids.index(best_id) if best_id in ids else len(ids)
+            if ids and _contradicts_candidate(
+                dsp_vector, observed_f0_hz, _dsp_references(dsp_entries), index
+            ):
+                return {"status": "unknown_voice", "reason": "ambiguous_household", "evidence_kind": VOICE_EVIDENCE_KIND}
         return {
             "status": "household_voice_candidate",
             "member_id": best_id,

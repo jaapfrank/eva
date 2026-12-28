@@ -14,7 +14,7 @@ fn native_release_includes_split_sources() {
     for source in [include_str!("inventory.rs"), include_str!("schedule.rs"), include_str!("voiceprint.rs"), include_str!("speaker.rs"), include_str!("speech_pcm.rs")] {
         sha.update(source.replace('\r', "").as_bytes());
     }
-    assert_eq!(format!("{:x}", sha.finalize()), "5342def21fd42e9ca0a2f533305f6289654b84ef1f62efe155fdd7add375ee26");
+    assert_eq!(format!("{:x}", sha.finalize()), "0635982317286d15039325625601a011f75087bf4d1418bc132635f2628640f2");
 }
 
 mod voiceprint;
