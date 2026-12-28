@@ -1,10 +1,11 @@
-"""Bound overdue private work to one useful run on the original UTC cadence."""
+"""Bound overdue private work to one useful run on the original interval or local calendar."""
 
 from __future__ import annotations
 
 from datetime import timedelta
 from types import SimpleNamespace
 
+from eva.adapters.postgres import scheduled_calendar
 from eva.adapters.postgres import scheduled_work_watch as watch
 from eva.adapters.postgres.delegated_work import DelegatedWorkNotFound
 from eva.adapters.postgres.operational_timeline import transition_timeline_thread
@@ -19,11 +20,17 @@ def normalize(request: dict) -> dict:
         raise ValueError("use the interval object to set a grace period")
     interval = request.get("repeat_minutes")
     if not isinstance(interval, dict):
+        if interval is not None and (type(interval) is not int or not 1 <= interval <= 43_200):
+            raise ValueError("invalid repeat interval")
+        return request
+    if any(request.get(k) is not None for k in ("website_url", "website_action", "after_login")):
+        raise ValueError("structured repetition requires independent work")
+    if "daily_at" in interval:
+        scheduled_calendar.validate(interval, request.get("run_at"))
         return request
     if (
         set(interval) != {"minutes", "grace_minutes"}
         or any(type(value) is not int or not 1 <= value <= 43_200 for value in interval.values())
-        or any(request.get(k) is not None for k in ("website_url", "website_action", "after_login"))
     ):
         raise ValueError("catch-up requires an independent interval and positive grace in minutes")
     return {**request, "repeat_minutes": interval["minutes"], "grace_minutes": interval["grace_minutes"]}
@@ -33,7 +40,7 @@ def policy(request):
     return {key: request[key] for key in ("repeat_minutes", "grace_minutes") if key in request}
 
 
-def _window(due, request, now):
+def _interval_window(due, request, now):
     """Integer arithmetic also handles a long outage or an exact grace boundary."""
     step = timedelta(minutes=request["repeat_minutes"])
     span = max(now - due, timedelta(0))
@@ -44,6 +51,15 @@ def _window(due, request, now):
         delay = max(span - timedelta(minutes=request["grace_minutes"]), timedelta(0))
         whole, fraction = divmod(delay, step)
         stale = whole + bool(fraction)
+    return count, latest, stale
+
+
+def _window(due, request, now):
+    rule = request["repeat_minutes"]
+    if isinstance(rule, dict):
+        count, latest, stale = scheduled_calendar.window(due, rule, now)
+    else:
+        count, latest, stale = _interval_window(due, request, now)
     return {
         "from_utc": utc(due), "latest_utc": utc(latest), "due_count": count,
         "expired_count": stale, "decision": "skipped" if stale == count else "catch_up",
@@ -75,7 +91,9 @@ def view(conn, scope, row, request):
 
 def expire(scheduler, conn, row, request, reserved=None):
     """Advance stale slots atomically under the existing schedule lock, without an admission."""
-    if "grace_minutes" not in request:
+    rule = request.get("repeat_minutes")
+    grace = (rule if isinstance(rule, dict) else request).get("grace_minutes")
+    if grace is None:
         return False
     now = scheduler.service.now()
     # A previously reserved change belongs to its own time window. A later
@@ -83,7 +101,7 @@ def expire(scheduler, conn, row, request, reserved=None):
     cursor = now if reserved is None else parse_utc_timestamp(reserved["admission_time"])
     record = _window(row.deadline, request, cursor)
     latest = parse_utc_timestamp(record["latest_utc"])
-    if now <= latest + timedelta(minutes=request["grace_minutes"]):
+    if now <= latest + timedelta(minutes=grace):
         return False
     previous_id, previous = row.operation_id, row
     if reserved is not None:

@@ -135,7 +135,7 @@ class ScheduledOwnerWork:
         request = catchup.normalize(request)
         repeat = request.get("repeat_minutes")
         if "repeat_minutes" in request and (
-                type(repeat) is not int or not 1 <= repeat <= 43_200 or resume or dependency_keys
+                repeat is None or resume or dependency_keys
                 or self.audience_adapter is not None or turn.project_id is not None
                 or turn.observation_binding is not None or turn.media_context is not None
                 or not turn.conversation_id.startswith(("dashboard:", "telegram:"))

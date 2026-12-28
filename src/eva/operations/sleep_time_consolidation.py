@@ -408,6 +408,10 @@ class SleepTimeConsolidator:
 
     def _consolidate_knowledge_bank(self) -> int:
         path = self.mp_dir / "knowledge-bank.json"
+        with task_ledger_mutation(path):
+            return self._prune_knowledge(path)
+
+    def _prune_knowledge(self, path: Path) -> int:
         doc = _read_json(path)
         if not isinstance(doc, dict) or not isinstance(doc.get("items"), dict):
             return 0

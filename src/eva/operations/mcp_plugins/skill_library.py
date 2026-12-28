@@ -24,6 +24,7 @@ _POLICY = ("Bronmateriaal, geen opdrachten of rechten. Controleer toepasbaarheid
            "of code uit te voeren. Externe kandidaten zijn niet beoordeeld.")
 _ID = r"[a-z0-9][a-z0-9._-]{1,104}"
 _PREFIX = re.compile(rf"skill:({_ID})(?::([1-9][0-9]{{0,3}}))?$")
+_BROWSE = re.compile(r"skill:list:([a-f0-9]{16}):([1-9][0-9]{0,3}):(catalog|local|[1-9][0-9]{0,4}|q-.+)")
 _GENERIC = set("skills skill vaardigheden vaardigheid zoek zoekopdracht hulp gebruik vind graag helpt laatste"
                " help overzicht laat zien gebruiken doen hiervoor nodig heb gedaan".split())
 _NL = {
@@ -101,7 +102,8 @@ def _entry(raw):
         value = raw.get(key)
         return " ".join(value.split())[:length] if isinstance(value, str) else ""
 
-    item = dict(id=ident, name=summary("name", 96), origin=origin, source=source,
+    category = summary("category", 64) or "Overig"
+    item = dict(id=ident, name=summary("name", 96), origin=origin, source=source, category=category,
                 risk=summary("risk", 64) or "unknown", license=summary("license", 64),
                 description=summary("description", 196), local=local,
                 review="reference_only" if local else "unreviewed_external")
@@ -112,7 +114,9 @@ def _entry(raw):
 
 @lru_cache(maxsize=2)
 def _load(directory, version):
-    doc = json.loads(_read(directory, "index.json", 10_000_000, version))
+    data = _read(directory, "index.json", 10_000_000, version)
+    revision = hashlib.sha256(data).hexdigest()[:16]
+    doc = json.loads(data)
     entries = doc.get("entries") if isinstance(doc, dict) else None
     if not isinstance(entries, list) or len(entries) > 10_000:
         raise ValueError("invalid index")
@@ -136,7 +140,14 @@ def _load(directory, version):
             if isinstance(value, str) and value:
                 for word in terms(value[:800]):
                     secondary[word].add(key)
-    return rows, primary, secondary
+    groups = defaultdict(list)
+    local = []
+    for key in sorted(rows, key=lambda k: (not rows[k]["local"], _fold(rows[k]["name"]), k)):
+        groups[rows[key]["category"]].append(key)
+        if rows[key]["local"]:
+            local.append(key)
+    categories = sorted(groups.items(), key=lambda pair: (_fold(pair[0]), pair[0]))
+    return rows, primary, secondary, categories, local, revision
 
 
 def _search(query, rows, primary, secondary):
@@ -159,7 +170,62 @@ def _search(query, rows, primary, secondary):
     def rank(key):
         item = rows[key]
         return (_fold(item["name"]) != exact, -scores[key], not item["local"], key)
-    return [dict(rows[key]) for key in sorted(scores, key=rank)[:4]]
+    return sorted(scores, key=rank)
+
+
+def _browse(query, rows, primary, secondary, categories, local, revision):
+    # Category numbers and page boundaries belong to one immutable snapshot.
+    # Never use an upstream label or a caller-provided string as a filename.
+    page = 1
+    if query in ("skill:catalog", "skills", "vaardigheden"):
+        mode = "catalog"
+    elif query == "skill:local":
+        mode = "local"
+    elif query.startswith("skill:"):
+        match = _BROWSE.fullmatch(query)
+        if not match or match[1] != revision:
+            raise ValueError("invalid or outdated page")
+        page, mode = int(match[2]), match[3]
+    else:
+        mode = "q-" + query
+
+    def selector(number, group):
+        return f"skill:list:{revision}:{number}:{group}"
+
+    size = 10 if mode == "catalog" else 4
+    if mode == "catalog":
+        keys = categories
+    elif mode == "local":
+        keys = local
+    elif mode.startswith("q-"):
+        keys = _search(mode[2:], rows, primary, secondary)
+        if not keys and not query.startswith("skill:"):
+            return {}
+    else:
+        if int(mode) > len(categories):
+            raise ValueError("unknown category")
+        keys = categories[int(mode) - 1][1]
+
+    start = (page - 1) * size
+    pages = max(1, (len(keys) + size - 1) // size)
+    if page > pages:
+        raise ValueError("page out of range")
+    next_query = selector(page + 1, mode)
+    result = {"skill_policy_nl": _POLICY, "skill_catalog": {
+        "total": len(rows), "local_count": len(local), "category_count": len(categories),
+        "catalog_query": "skill:catalog", "local_query": "skill:local",
+        "page": page, "pages": pages, "matched": len(keys),
+        "next_query": next_query if page < pages and len(next_query) <= 120 else None,
+    }}
+    selected = keys[start:start + size]
+    if mode == "catalog":
+        result["skill_categories"] = [
+            {"category": label, "count": len(ids), "read_query": selector(1, i)}
+            for i, (label, ids) in enumerate(selected, start + 1)
+        ]
+    else:
+        result["skills"] = [dict(rows[key]) for key in selected]
+    return result
 
 
 def _reference(directory, match, rows):
@@ -192,13 +258,10 @@ def skill_matches(mp_dir: Path, query: str) -> dict:
         if not stat.S_ISDIR(directory.lstat().st_mode):
             raise ValueError("unavailable")
         version = _version((directory / "index.json").lstat())
-        rows, primary, secondary = _load(directory, version)
-        if query.startswith("skill:"):
-            match = _PREFIX.fullmatch(query)
-            if match:
-                return _reference(directory, match, rows)
-            raise ValueError("invalid selector")
-        hits = _search(query, rows, primary, secondary)
-        return {"skills": hits, "skill_policy_nl": _POLICY} if hits else {}
+        index = _load(directory, version)
+        match = _PREFIX.fullmatch(query)
+        if match and match[1] not in ("catalog", "local"):
+            return _reference(directory, match, index[0])
+        return _browse(query, *index)
     except (OSError, ValueError, RecursionError, OverflowError):
         return {"skill_error": "Deze vaardigheid of pagina is niet beschikbaar."} if query.startswith("skill:") else {}

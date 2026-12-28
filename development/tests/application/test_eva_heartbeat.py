@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import UTC
+from jsonschema import validate
+from eva.application.household_head_settings import HouseholdHeadSettings
+from eva.providers.cronjob_manage import cronjob_descriptor
+
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -492,3 +497,55 @@ def test_bounded_reads_when_multiple_sensors_fail():
     assert reads == ["sensor.test0", "sensor.test1"]
     assert not engine.tick(start + timedelta(seconds=7)).fired
     assert reads == [f"sensor.test{n}" for n in range(4)]
+
+
+@pytest.fixture
+def timers(tmp_path):
+    directory = HouseholdHeadSettings(tmp_path)
+    directory.update_member_or_invite(action="upsert_member", target="external", role="familie_extern", display_name="Test", telegram_user_id=1003)
+    people = directory.status()["members"]
+    resident = next(m["principal_id"] for m in people if m["role"] == "gezin")
+    head = next(m["principal_id"] for m in people if m["role"] == "gezinshoofd")
+    now = datetime(2027, 3, 27, 16, tzinfo=UTC)
+    store = InMemoryHouseholdTriggerStore()
+    tool = CronjobManageConversation(store, clock=lambda: now, settings_dir=tmp_path)
+    return tool, resident, head, now
+
+
+def test_move_paused_timer_keeps_original_authority_and_payload(timers):
+    tool, resident, head, now = timers
+    created = tool.execute(_turn(resident), _call(dict(action="add", message="Lezen",
+        fire_at=(now + timedelta(hours=2)).isoformat())))
+    tid = created.output["trigger"]["trigger_id"]
+    tool.execute(_turn(resident), _call(dict(action="pause", trigger_id=tid)))
+    old = tool.store.get_trigger(tid)
+    args = dict(action="update", trigger_id=tid, fire_at="2027-03-28T08:00", cron_expr=None, message=None)
+    validate({k:v for k,v in args.items() if v is not None}, cronjob_descriptor(False).input_schema)
+    out = tool.execute(_turn(resident), _call(args)).output
+    assert out["status"] == "updated"
+    item, = tool.store.list_triggers()
+    assert item.fire_at == datetime(2027, 3, 28, 6, tzinfo=UTC)
+    assert item.status == "paused" and item.trigger_id == tid
+    assert item.principal_id == resident and item.action_payload == old.action_payload
+    assert item.match_config == old.match_config
+    for extra in [dict(fire_at="2027-03-28T02:30"), dict(message="Andere inhoud"),
+                  dict(target_member="*"), dict(trigger_id=str(uuid4())), dict(timezone_name="Bad/Zone")]:
+        with pytest.raises(ConversationConflict):
+            tool.execute(_turn(resident), _call({**args, **extra}))
+    assert tool.store.get_trigger(tid) == item
+    assert tool.execute(_turn(head), _call({**args, "fire_at":"2020-01-01T10:00Z"})).output["status"] == "invalid_input"
+    assert tool.store.get_trigger(tid) == item
+
+
+def test_move_recurring_timer_checks_scope_and_inflight_claim(timers):
+    tool, resident, head, now = timers
+    old = tool.store.add_trigger(principal_id=head, name="Ochtend", trigger_kind="cron",
+                                 cron_expr="0 9 * * *", fire_at=now, now=now)
+    args = dict(action="update", trigger_id=old.trigger_id, cron_expr="0 8 * * *")
+    with pytest.raises(ConversationConflict):
+        tool.execute(_turn(resident), _call(args))
+    assert tool.execute(_turn(head), _call(args)).output["trigger"]["fire_at"] == "2027-03-28T06:00:00+00:00"
+    due = datetime(2027, 3, 28, 6, tzinfo=UTC)
+    assert tool.store.claim_due_time_triggers(due, lambda *_: due + timedelta(days=1))
+    with pytest.raises(ConversationConflict, match="verwerkt"):
+        tool.execute(_turn(head), _call(args))

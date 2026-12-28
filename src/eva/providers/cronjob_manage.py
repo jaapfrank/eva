@@ -47,7 +47,8 @@ CRONJOB_MANAGE_DESCRIPTOR = ConversationToolDescriptor(
     CRONJOB_MANAGE_ACTION,
     "Beheer timers, terugkerende cron-taken, e-mail/agenda-triggers en optionele "
     "thuiskomst- of smart-home-herinneringen via EvaHeartbeat (per persoon). "
-    "Gebruik one_shot voor een afgesproken oefenmoment of huiswerkherinnering. Geef in message het "
+    "Verplaats een bestaande timer met update, trigger_id en fire_at (one_shot) of cron_expr (cron). "
+    "Behoud de ontvanger, inhoud en pauzestand. Gebruik one_shot voor een afgesproken oefenmoment of huiswerkherinnering. Geef in message het "
     "vak, het concrete doel en zo nodig een eerste oefenvraag. Voor calendar filtert match_config.keyword "
     "de afspraak en bepaalt lead_minutes de voorsprong. Gebruik {summary} in message voor het onderwerp. "
     "Verzin geen toetsdatum. Een herinnering plannen is geen bewijs van aflevering.",
@@ -57,7 +58,7 @@ CRONJOB_MANAGE_DESCRIPTOR = ConversationToolDescriptor(
             "type": "object",
             "additionalProperties": False,
             "properties": {
-                "action": {"type": "string", "enum": ["add", "list", "pause", "resume", "remove"]},
+                "action": {"type": "string", "enum": ["add", "list", "update", "pause", "resume", "remove"]},
                 "trigger_id": {"type": "string", "maxLength": 64},
                 "name": {"type": "string", "maxLength": 160},
                 "trigger_kind": {"type": "string", "enum": sorted(VALID_TRIGGER_KINDS)},
@@ -74,7 +75,7 @@ CRONJOB_MANAGE_DESCRIPTOR = ConversationToolDescriptor(
             "required": ["action"],
         },
     ),
-    "Bevestig kort de aangemaakte, gepauzeerde, hervatte of verwijderde trigger met naam en eerstvolgende tijdstip.",
+    "Bevestig kort de aangemaakte, verplaatste, gepauzeerde, hervatte of verwijderde trigger met naam en eerstvolgende tijdstip.",
 )
 
 
@@ -198,6 +199,40 @@ class CronjobManageConversation:
                             f"Zal ik de herinnering op {alternative:%d-%m om %H.%M} zetten?")
         return None
 
+    def _reschedule(self, call, trigger: HouseholdTrigger, args, now: datetime) -> ConversationActionReceipt:
+        if trigger.trigger_kind not in {"one_shot", "cron"} or trigger.status not in {"active", "paused"}:
+            raise ConversationConflict("Alleen een actieve of gepauzeerde tijdherinnering kan worden verplaatst")
+        if any(fire["state"] in {"claimed", "executing", "executed"}
+               for fire in trigger.match_config.get("_fires", ())):
+            raise ConversationConflict("De herinnering wordt al verwerkt. Controleer eerst de aflevering.")
+        recurring = trigger.trigger_kind == "cron"
+        field = "cron_expr" if recurring else "fire_at"
+        allowed = {"action", "trigger_id", "timezone_name", field}
+        raw = args.get(field)
+        zone = args.get("timezone_name") if args.get("timezone_name") is not None else trigger.timezone_name
+        if (any(k not in allowed and v is not None for k, v in args.items())
+                or not isinstance(raw, str) or not raw.strip() or len(raw) > (100 if recurring else 64)
+                or not isinstance(zone, str) or not zone.strip() or len(zone) > 64):
+            raise ConversationConflict(f"Geef alleen trigger_id, {field} en eventueel timezone_name op")
+        zone = zone.strip()
+        expr = raw.strip() if recurring else None
+        try:
+            resolve_timezone(zone)
+            when = (next_cron_fire_utc(expr, zone, now) if expr is not None
+                    else _parse_iso_utc(raw, zone))
+        except (ValueError, OverflowError) as exc:
+            raise ConversationConflict(f"Ongeldig tijdstip: {exc}") from None
+        if not recurring:
+            issue = self._timer_conflict(call, when, now)
+            if issue:
+                return issue
+            if when <= now:
+                raise ConversationConflict("Kies een nieuw tijdstip in de toekomst")
+        updated = self.store.reschedule(trigger, fire_at=when, cron_expr=expr, timezone_name=zone, now=now)
+        if updated is None:
+            raise ConversationConflict("De herinnering is intussen gewijzigd. Lees de planning opnieuw.")
+        return ConversationActionReceipt(call, {"status": "updated", "trigger": _serialize_trigger(updated, now)})
+
     def _load_members(self) -> list[dict[str, Any]]:
         if self._settings_dir is None:
             return []
@@ -302,7 +337,7 @@ class CronjobManageConversation:
                 {"status": "ok", "action": "list", "count": len(items), "triggers": [_serialize_trigger(t, now) for t in items]},
             )
 
-        if action in ("pause", "resume", "remove"):
+        if action in ("pause", "resume", "remove", "update"):
             tid = str(args.get("trigger_id") or "").strip()
             if not tid:
                 raise ConversationConflict("trigger_id is verplicht")
@@ -311,7 +346,7 @@ class CronjobManageConversation:
                 if not self.store.remove_trigger(tid, principal_id=scope_pid):
                     raise ConversationConflict("Trigger niet gevonden of geen toegang")
                 return ConversationActionReceipt(call, {"status": "removed", "trigger_id": tid})
-            if action == "resume":
+            if action in ("resume", "update"):
                 existing = self.store.get_trigger(tid)
                 if existing is None or (scope_pid is not None and existing.principal_id != scope_pid):
                     raise ConversationConflict("Trigger niet gevonden of geen toegang")
@@ -319,6 +354,8 @@ class CronjobManageConversation:
                     raise ConversationConflict("Controleer de laatste aflevering voordat je een nieuwe timer instelt")
                 if existing.execution_mode == "agent" and not self._agent_available:
                     raise ConversationConflict(_WORK_GUIDANCE)
+                if action == "update":
+                    return self._reschedule(call, existing, args, now)
                 if existing.trigger_kind == "cron" and existing.cron_expr:
                     try:
                         new_fire = next_cron_fire_utc(existing.cron_expr, existing.timezone_name, now)
@@ -331,7 +368,8 @@ class CronjobManageConversation:
                         if issue:
                             return issue
                 updated = self.store.set_status(
-                    tid, "active", principal_id=scope_pid, now=now, fire_at=new_fire, update_fire_at=(existing.trigger_kind == "cron")
+                    tid, "active", principal_id=scope_pid, now=now, fire_at=new_fire,
+                    update_fire_at=(existing.trigger_kind == "cron"), expected=existing,
                 )
             else:
                 updated = self.store.set_status(tid, "paused", principal_id=scope_pid, now=now)

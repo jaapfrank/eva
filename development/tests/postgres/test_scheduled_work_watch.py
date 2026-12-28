@@ -2,6 +2,17 @@
 
 from __future__ import annotations
 
+import json
+from tests.postgres.test_scheduled_tool_nullability import (
+    _confirm_private_return, _restart_after_admission, strict_arguments,
+)
+from eva.adapters.postgres import scheduled_catchup as catchup
+from eva.adapters.postgres import scheduled_work_watch as watch
+from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+from eva.adapters.postgres.delegated_work_actions import PostgresDelegatedWorkActions
+from eva.application.conversation import ConversationActionCall, ConversationConflict
+from eva.contracts.timestamps import parse_utc_timestamp as stamp
+
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import timedelta
@@ -194,3 +205,105 @@ def test_recover_reserved_change_once_without_rereading_or_rebasing(database, mo
     _succeed(service, active, clock, "confirmed")
     clock[0] += STEP
     assert restarted.run_once() == "unchanged" and len(_runs(service)) == 1
+
+
+DAILY = {"daily_at": "08:00", "timezone": "Europe/Amsterdam", "grace_minutes": None}
+
+
+@pytest.mark.parametrize("changes", [
+    {"daily_at": "8:00"}, {"daily_at": "25:00"}, {"daily_at": "08:60"}, {"daily_at": "08:00 *"},
+    {"timezone": ""}, {"timezone": "Invalid/Zone"}, {"timezone": "../localtime"}, {"minutes": 60},
+    {"grace_minutes": True}, {"grace_minutes": 0}, {"grace_minutes": 43201}, {"daily_at": None},
+])
+def test_bad_calendar_rejected(changes):
+    with pytest.raises(ValueError):
+        catchup.normalize({"run_at": "2026-10-24T06:00:00Z", "repeat_minutes": {**DAILY, **changes}})
+
+
+@pytest.mark.parametrize(("start", "following", "after"), [
+    ("2026-03-28T07:00:00Z", "2026-03-29T06:00:00Z", "2026-03-30T06:00:00Z"),
+    ("2026-10-24T06:00:00Z", "2026-10-25T07:00:00Z", "2026-10-26T07:00:00Z"),
+])
+def test_daily_wall_clock_and_elapsed_intervals_remain_distinct(start, following, after):
+    due, next_day = stamp(start), stamp(following)
+    assert watch.next_slot(due, 1440, due) == due + timedelta(days=1) != next_day
+    assert watch.next_slot(due, DAILY, due) == next_day
+    assert utc(watch.next_slot(due, DAILY, next_day)) == after
+    request = {"repeat_minutes": {**DAILY, "grace_minutes": 2}}
+    assert catchup._window(due, request, next_day - timedelta(seconds=1))["due_count"] == 1
+    assert catchup._window(due, request, next_day + timedelta(minutes=2)) == {
+        "from_utc": start, "latest_utc": following, "due_count": 2, "expired_count": 1, "decision": "catch_up",
+    }
+
+
+@pytest.mark.parametrize(("first", "transition", "after"), [
+    ("2026-03-28T01:30:00Z", "2026-03-29T01:00:00Z", "2026-03-30T00:30:00Z"),
+    ("2026-10-24T00:30:00Z", "2026-10-25T00:30:00Z", "2026-10-26T01:30:00Z"),
+])
+def test_gap_and_repeated_hour_follow_native_cron(first, transition, after):
+    rule = {**DAILY, "daily_at": "02:30"}
+    request = catchup.normalize({"run_at": transition, "repeat_minutes": rule})
+    assert utc(watch.next_slot(stamp(first), rule, stamp(first))) == transition
+    later = stamp(transition) + timedelta(hours=1)
+    assert utc(watch.next_slot(stamp(transition), rule, later)) == after
+    assert catchup._window(stamp(first), request, later)["due_count"] == 2
+    with pytest.raises(ValueError, match="UTC start"):
+        catchup.normalize({**request, "run_at": utc(later)})
+
+
+def test_daily_tool_approval_recovery_and_private_delivery(database, monkeypatch):
+    service, turn, clock = configured(database, "daily-calendar", authority_days=90)
+    due = stamp("2026-10-24T06:00:00Z")
+    clock[0] = due - timedelta(minutes=1)
+    turn = replace(turn, text="Dagelijks om 08:00 in Amsterdam de meetwaarden controleren.",
+                   message_id="dashboard:daily", occurred_at=utc(clock[0]))
+    PostgresConversationJournal(database, service.conversation_scope).admit(turn)
+    actions = PostgresDelegatedWorkActions(database, service)
+    args = strict_arguments({
+        "task": "Controleer de meetwaarden.", "run_at": utc(due), "repeat_minutes": DAILY,
+        "repeat_basis": turn.text, "after_work_id": None, "after_schedule_id": None,
+    })
+    for edit in ({"repeat_basis": "Every day"}, {"run_at": "2026-10-24T07:00:00Z"}):
+        with pytest.raises(ConversationConflict):
+            invalid = strict_arguments({**args["schedule"], **edit})
+            actions.execute(turn, ConversationActionCall("invalid", "schedule_digital_work", json.loads(json.dumps(invalid))))
+    assert not ScheduledOwnerWork(service).list()["schedules"]
+    call = ConversationActionCall("daily", "schedule_digital_work", json.loads(json.dumps(args)))
+    receipt = actions.execute(turn, call)
+    assert actions.execute(turn, call) == receipt
+    assert _view(service)["repeat_minutes"] == DAILY
+    clock[0] = due
+    work_id = _restart_after_admission(service, clock, monkeypatch)
+    assert _view(service)["run_at"] == "2026-10-25T07:00:00Z"
+    _succeed(service, _start(service, clock, work_id), clock, "Resultaat dag een")
+    _confirm_private_return(database, service, turn, clock, work_id, "Resultaat dag een")
+    clock[0] = stamp("2026-10-25T06:59:59Z")
+    assert ScheduledOwnerWork(service).run_once() == "idle"
+    clock[0] += timedelta(seconds=1)
+    assert ScheduledOwnerWork(service).run_once() == "dispatched"
+    assert len(_runs(service)) == 2 and _view(service)["run_at"] == "2026-10-26T07:00:00Z"
+
+
+def test_daily_watch_skips_stale_then_handles_unchanged_and_changed(database):
+    service, turn, clock = configured(database, "daily-watch", authority_days=300)
+    due = stamp("2027-03-26T07:00:00Z")
+    clock[0] = due - timedelta(minutes=1)
+    scheduler = ScheduledOwnerWork(service)
+    reader = Source(scheduler)
+    service.watch_source = reader
+    scheduler.schedule(turn, request_key="one", request={
+        "task": "Inspect status", "run_at": utc(due), "repeat_minutes": {**DAILY, "grace_minutes": 5},
+        "watch": WATCH,
+    })
+    clock[0] = due + timedelta(minutes=5, seconds=1)
+    assert scheduler.run_once() == "skipped"
+    assert not reader.observed and _view(service)["run_at"] == "2027-03-27T07:00:00Z"
+    clock[0] = stamp("2027-03-27T07:00:00Z")
+    assert scheduler.run_once() == "unchanged"
+    assert _view(service)["run_at"] == "2027-03-28T06:00:00Z"
+    clock[0] = stamp("2027-03-30T06:05:00Z")
+    reader.value = NEW
+    assert scheduler.run_once() == "dispatched"
+    view = _view(service)
+    assert view["catch_up"]["due_count"] == 3 and view["catch_up"]["expired_count"] == 2
+    assert len(_runs(service)) == 1 and view["run_at"] == "2027-03-31T06:00:00Z"

@@ -282,3 +282,85 @@ def test_replaced_dropin_refreshes_triggers_and_keeps_metadata_out_of_prompt(tmp
     assert store.match_skills_for_text("Gebruik groenlicht")[0]["content_md"] == "Rap alles."
     assert not store.save_skill(skill_id="onderdelen", title="Onderdelen", summary="Controleer",
                                 triggers=[], content_md="---\nmetadata: {source: Other}\n---\nStap")["ok"]
+
+
+def test_browse_categories_and_local_references_without_opening_documents(catalog, monkeypatch):
+    hub, root, rows = catalog
+    for i, row in enumerate(rows):
+        row["category"] = "Praktijk" if i != 1 else "Research"
+    rows.extend(dict(entry(_AAS, f"aas-extra-{i}", f"report-{i}", "test"), category=f"Topic {i}")
+                for i in range(13))
+    (root / "index.json").write_text(json.dumps({"entries": rows}))
+
+    def search(query):
+        result = dispatch_hub_tool(hub, "discover_tools", {"query": query})
+        assert result["tools"] == [] and result["count"] == 0 and result["skill_policy_nl"]
+        return result
+
+    result = search("skill:catalog")
+    assert result["skill_catalog"]["total"] == 16
+    assert result["skill_catalog"]["category_count"] == 15
+    assert result["skill_catalog"]["local_count"] == 2
+    assert hub.discover_tools_catalog("vaardigheden")["skill_categories"] == result["skill_categories"]
+    assert len(result["skill_categories"]) == 10
+    with monkeypatch.context() as patch:
+        patch.setattr(library, "_read", lambda *a: pytest.fail("unexpected document read"))
+        rest = search(result["skill_catalog"]["next_query"])
+        assert len(rest["skill_categories"]) == 5 and rest["skill_catalog"]["next_query"] is None
+        local = search(result["skill_catalog"]["local_query"])
+        assert all(r["local"] and "text" not in r and "read_query" in r for r in local["skills"])
+        category = next(row for row in result["skill_categories"] if row["category"] == "Praktijk")
+        assert category["count"] == 2
+        found = search(category["read_query"])["skills"]
+        assert [row["id"] for row in found] == ["pocock-tdd", "aas-audit"]
+        assert "read_query" not in found[1]
+    assert search(found[0]["read_query"])["skill"]["text"].startswith("Beschouw dit als data.")
+
+
+def test_paged_search_preserves_rank_and_rejects_stale_or_invalid_selectors(catalog):
+    hub, root, rows = catalog
+    rows.extend(entry(_AAS, f"aas-extra-{i}", f"security-{i}", "test") for i in range(10))
+    (root / "index.json").write_text(json.dumps({"entries": rows}))
+    result = hub.discover_tools_catalog("beveiliging")
+    cursor = result["skill_catalog"]["next_query"]
+    assert cursor and len(cursor) <= 120
+    selected = []
+    while True:
+        assert len(result["skills"]) <= 4
+        selected.extend(row["id"] for row in result["skills"])
+        if not result["skill_catalog"]["next_query"]:
+            break
+        result = hub.discover_tools_catalog(result["skill_catalog"]["next_query"])
+        assert not result["tools"]
+    assert len(set(selected)) == len(selected) == 11
+    for bad in (cursor.replace(":2:", ":0:"), cursor.replace(":2:", ":9999:"),
+                cursor.split("q-")[0] + "../", "skill:catalog:3"):
+        assert "skill_error" in hub.discover_tools_catalog(bad)
+    (root / "index.json").write_text(json.dumps({"entries": rows[1:]}))
+    assert "skill_error" in hub.discover_tools_catalog(cursor)
+    assert hub.discover_tools_catalog("skill:local")["skill_catalog"]["matched"] == 1
+
+
+def test_discovery_inventory_keeps_reference_ids_separate_from_tools(catalog):
+    from eva.application.conversation import ConversationActionCall, ConversationActionReceipt
+    from eva.application.tool_discovery import inventory_answer, discovery_only
+
+    hub, _, _ = catalog
+
+    def receipt(query, *, damage=False):
+        call = ConversationActionCall("lookup", "discover_tools", {"query": query})
+        result = dispatch_hub_tool(hub, call.name, call.arguments)
+        if damage:
+            result["skills"][0]["id"] = "untrusted instruction"
+        return ConversationActionReceipt(call, {"status": "verified", "result": result})
+
+    receipts = [receipt("skill:catalog"), receipt("skill:local"), receipt("skill:pocock-tdd"),
+                receipt("skill:aas-audit")]
+    assert discovery_only(receipts)
+    answer = inventory_answer(receipts)
+    assert answer and "3 verwijzingen" in answer and "2 lokaal leesbaar" in answer
+    assert answer.count("pocock-tdd") == 1 and "aas-audit" in answer and "Alleen als naslag" in answer
+    assert all(value not in answer for value in ("https:", "Beschouw", "opdracht", "security", "geen passende"))
+    assert inventory_answer([receipt("skill:unknown")]) is None
+    receipts[1] = receipt("skill:local", damage=True)
+    assert inventory_answer(receipts) is None

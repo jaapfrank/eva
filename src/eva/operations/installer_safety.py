@@ -124,6 +124,7 @@ def owner_only_lock(
     *,
     error: ErrorFactory,
     unavailable_message: str,
+    blocking: bool = True,
 ) -> Iterator[None]:
     """Hold one owner-only, non-linked regular-file lock for a workflow."""
 
@@ -152,10 +153,12 @@ def owner_only_lock(
                 if strict_posix:
                     raise
         if fcntl is not None:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            fcntl.flock(descriptor, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         elif _msvcrt is not None:  # pragma: no cover - Windows
             os.lseek(descriptor, 0, os.SEEK_SET)
-            _msvcrt.locking(descriptor, _msvcrt.LK_LOCK, 1)
+            _msvcrt.locking(descriptor, _msvcrt.LK_LOCK if blocking else _msvcrt.LK_NBLCK, 1)
+        elif not blocking:
+            raise OSError("non-blocking private file locks unavailable")
     except OSError as exc:
         if descriptor is not None:
             try:

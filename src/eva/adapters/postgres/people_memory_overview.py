@@ -6,6 +6,8 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
+import os
+from zoneinfo import ZoneInfo
 import re
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -56,6 +58,24 @@ from eva.adapters.postgres.operational_timeline import (
     operational_events, operational_checkpoints, external_timeline_scope,
 )
 from eva.contracts.canonical_json import canonical_sha256
+
+
+def private_history_window(query: str) -> tuple[str, dict[str, str]]:
+    """Parse local calendar bounds without changing ordinary lexical searches."""
+    words, bounds = [], {}
+    for token in query.split():
+        key, _, date = token.partition(":")
+        if key not in {"since", "before"} or ":" not in token:
+            words.append(token)
+            continue
+        if key in bounds or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+            raise ValueError("Invalid history date filter")
+        zone = ZoneInfo(os.environ.get("EVA_TIMEZONE") or "Europe/Amsterdam")
+        midnight = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=zone)
+        bounds[key] = midnight.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    if not words or ("since" in bounds and "before" in bounds and bounds["since"] >= bounds["before"]):
+        raise ValueError("Invalid history window or missing search text")
+    return " ".join(words), bounds
 
 
 def require_private_owner_binding(
@@ -638,7 +658,13 @@ class PostgresOwnerMemorySources:
                             data["principal_id"].astext == alias,
                             data["conversation_id"].astext == alias))
                     dictionary = sa.literal_column("'dutch'::regconfig")
-                    terms = sa.func.plainto_tsquery(dictionary, history_query)
+                    # Bound source exchanges before LIMIT. A delayed projection
+                    # must not move a conversation into the next local day.
+                    words, bounds = private_history_window(history_query)
+                    for key, stamp_utc in bounds.items():
+                        occurred = data["occurred_at"].astext
+                        query = query.where(occurred >= stamp_utc if key == "since" else occurred < stamp_utc)
+                    terms = sa.func.plainto_tsquery(dictionary, words)
                     reply = operational_events.alias("private_history_reply")
                     reply_data = reply.c.payload["data"]
                     # Search only the exact reply paired with this still-retained

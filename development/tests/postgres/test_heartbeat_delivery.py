@@ -173,3 +173,22 @@ def test_telegram_postponement_reuses_one_timer_and_fences_old_clicks(postgres_e
     assert "niet gevonden" in handle(pid, old_button)
     assert not engine.tick(now + timedelta(hours=1)).fired
     assert len(set(sent)) == 2 and len(sent) == 2
+
+
+def test_timer_update_survives_restart_and_rejects_stale_snapshot(postgres_engine):
+    scope = TriggerScope(str(uuid4()), str(uuid4()))
+    first = PostgresHouseholdTriggerStore(postgres_engine, scope)
+    now = datetime(2026, 8, 24, 11, 0, tzinfo=timezone.utc)
+    original = first.add_trigger(principal_id=str(uuid4()), name="Timer", trigger_kind="one_shot",
+                                 fire_at=now + timedelta(hours=1), now=now)
+    changed = first.reschedule(original, fire_at=now + timedelta(hours=2), cron_expr=None,
+                               timezone_name="Europe/Amsterdam", now=now)
+    second = PostgresHouseholdTriggerStore(postgres_engine, scope)
+    assert changed and second.get_trigger(original.trigger_id) == changed
+    assert second.reschedule(original, fire_at=now, cron_expr=None, timezone_name="UTC", now=now) is None
+    assert second.set_status(original.trigger_id, "active", expected=original, fire_at=original.fire_at,
+                             update_fire_at=True, now=now) is None
+    assert not first.claim_due_time_triggers(now + timedelta(hours=1), lambda *_: None)
+    claims = second.claim_due_time_triggers(now + timedelta(hours=2), lambda *_: None)
+    assert [c.trigger_id for c in claims] == [original.trigger_id]
+    assert first.reschedule(changed, fire_at=now, cron_expr=None, timezone_name="UTC", now=now) is None

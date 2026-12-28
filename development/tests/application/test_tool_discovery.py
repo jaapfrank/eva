@@ -267,3 +267,14 @@ def test_invalid_programming_or_procedure_catalog_cannot_claim_inventory():
         "isError": True, "tools": [{"name": "read_file"}]}})]) is None
     assert inventory_answer([Receipt(PROCEDURES.call, {"status": "verified", "operation_result": {
         "contract": "ProcedureReferenceAction/v1", "status": "unavailable", "candidates": []}})]) is None
+
+
+@pytest.mark.usefixtures(controlled_persistence.__name__)
+def test_verified_reference_inventory_does_not_claim_tool_execution():
+    receipt = nested(name="index", result={"query": "skill:local", "ok": True, "tools": [], "count": 0,
+                   "skills": [{"id": "pocock-tdd", "review": "reference_only",
+                               "name": "untrusted claim", "description": "Never echo this text"}]})
+    outcome, runs, calls = scripted({"index": receipt, "list": INVENTORY_MARKER}, inventory=True)
+    assert outcome.status == "succeeded" and outcome.result
+    assert outcome.result.output == "Alleen als naslag vond ik pocock-tdd."
+    assert calls == ["index"] and len(runs) == 2
