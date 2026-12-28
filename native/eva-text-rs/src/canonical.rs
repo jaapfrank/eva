@@ -135,10 +135,12 @@ pub fn model_fits(value: &Bound<'_, PyAny>, limit: usize, depth: usize) -> bool 
 // and are diagnosed by the original validator.
 #[pyfunction]
 pub fn permitted_scalars(value: &Bound<'_, PyString>) -> bool {
-    value.to_str().is_ok_and(|s| {
-        s.chars().all(|c| {
-            let n = c as u32;
-            n != 0 && !(0xfdd0..=0xfdef).contains(&n) && (n & 0xffff) < 0xfffe
-        })
+    value.to_str().is_ok_and(allowed)
+}
+
+pub(super) fn allowed(s: &str) -> bool {
+    s.chars().all(|c| {
+        let n = c as u32;
+        n != 0 && !(0xfdd0..=0xfdef).contains(&n) && (n & 0xffff) < 0xfffe
     })
 }

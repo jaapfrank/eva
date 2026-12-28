@@ -20,6 +20,8 @@ impl<'py> Cycle<'py> {
     }
     fn execute(&self, call: &Obj<'py>, slot: usize, alternative: bool) -> PyResult<Obj<'py>> {
         if slot == 0 {
+            // Voice events may interrupt the turn after model selection.
+            self.py.import(CANCEL)?.call_method0("check_cancellation")?;
             let receipt = self.actions.call_method1("execute", (&self.turn, call))?;
             return self
                 .api
@@ -45,6 +47,7 @@ impl<'py> Cycle<'py> {
         }
         let args = PyDict::new(self.py);
         args.set_item("step_index", slot)?;
+        self.py.import(CANCEL)?.call_method0("check_cancellation")?;
         let result = step.call((&self.turn, call), Some(&args))?;
         if !result.is_instance(&self.api.getattr("ConversationActionReceipt")?)?
             || !result.getattr("call")?.eq(call)?

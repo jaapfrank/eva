@@ -192,6 +192,7 @@ class SherpaSileroVadGate:
             raise RuntimeError("SherpaOnnxCreateVoiceActivityDetector returned NULL")
         self._api = api
         self._vad = ctypes.c_void_p(handle)
+        self._native_vad = native_rust_bridge.bind_silero(api)
 
     def close(self) -> None:
         with self._lock:
@@ -214,6 +215,15 @@ class SherpaSileroVadGate:
         self, pcm_bytes: bytes, *, sample_rate: int = 16000
     ) -> bytes:
         """Return concatenated original s16le PCM slices containing Silero-confirmed human speech."""
+        functions = getattr(self, "_native_vad", None)
+        if functions is not None:
+            with self._lock:
+                if sample_rate != 16000 or self._vad is None:
+                    return b""
+                if functions.owner is self._api:
+                    native = native_rust_bridge.native_silero_vad(pcm_bytes, functions, self._vad)
+                    if native is not None:
+                        return native
         speech = self._detect(pcm_bytes, sample_rate=sample_rate, margin=0)
         if len(speech) >= 8000 or len(pcm_bytes) < 8000:
             return speech

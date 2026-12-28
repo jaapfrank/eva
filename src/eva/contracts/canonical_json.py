@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import unicodedata
 from collections.abc import Callable, Mapping
 from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
 from .base import (
+    JSON_SAFE_INTEGER_MAX,
+    MAX_COLLECTION_ITEMS,
     MAX_CONTRACT_BYTES,
     MAX_NESTING_DEPTH,
     _NATIVE_JSON,
@@ -24,6 +27,7 @@ from .base import (
     validate_json_value,
 )
 
+_NATIVE_READER = getattr(_NATIVE_JSON, "decode_contract", None)
 ContractT = TypeVar("ContractT", bound=ContractModel)
 
 
@@ -59,6 +63,18 @@ def decode_json_bytes(
         raise ValueError(f"wire payload exceeds {maximum_bytes} bytes")
     if data.startswith(b"\xef\xbb\xbf"):
         raise ValueError("UTF-8 BOM is forbidden")
+    if _NATIVE_READER is not None and type(data) is bytes:
+        result = _NATIVE_READER(
+            data,
+            unicodedata.is_normalized,
+            MAX_NESTING_DEPTH,
+            MAX_COLLECTION_ITEMS,
+            JSON_SAFE_INTEGER_MAX,
+        )
+        if result is not None:
+            return result
+    # The reference parser also supplies the precise failure for a rejected
+    # native input, including duplicate keys and unsupported numeric forms.
     try:
         text = data.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:

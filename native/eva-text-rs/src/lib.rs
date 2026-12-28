@@ -3,6 +3,7 @@
 //! multiple owned copies of every token in the model and memory adapters.
 mod canonical;
 mod events;
+mod reader;
 mod relevance;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fancy_regex::Regex;
@@ -277,6 +278,7 @@ fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(canonical::encode_validated, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::model_fits, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::permitted_scalars, m)?)?;
+    m.add_function(wrap_pyfunction!(reader::decode_contract, m)?)?;
     m.add_class::<events::ProviderStream>()?;
     m.add_class::<Vocabulary>()?;
     Ok(())

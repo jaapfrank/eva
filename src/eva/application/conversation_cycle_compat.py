@@ -262,10 +262,12 @@ def run_model_cycle(ports: Any) -> GroundedReply:
                 if alternative is not None and completed is not None and completed is receipts[-1] and not rejected_timer(completed):
                     from eva.application.read_alternative import recheck_alternative
                     recheck_alternative(actions, turn, receipts, call)
+                check_cancellation()
                 completed = execute_step(turn, call, step_index=slot)
                 if not isinstance(completed, ConversationActionReceipt) or completed.call != call:
                     raise ConversationConflict("conversation step returned another call")
             else:
+                check_cancellation()
                 completed = _first_action_receipt(call, actions.execute(turn, call))
         except ConversationClarificationRequired as clarification:
             if isinstance(clarification, ConversationReadAlreadyFailed) and not action_input_repaired:

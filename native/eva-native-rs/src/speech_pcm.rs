@@ -2,7 +2,7 @@
 //! No audio is retained. The detector's zero margins never enter the evidence.
 use std::slice;
 
-const MAX_CLIP: usize = 320_000;
+pub(super) const MAX_CLIP: usize = 320_000;
 const MAX_PLAYBACK: usize = 8 * 1024 * 1024;
 const FRAME: usize = 640; // 20 ms of 16 kHz s16le
 
@@ -97,7 +97,13 @@ pub unsafe extern "C" fn eva_sherpa_input_v1(
     }
     let pcm = unsafe { slice::from_raw_parts(raw, len) };
     let out = unsafe { slice::from_raw_parts_mut(output, capacity) };
-    let multiplier = if detector == 1 {
+    i32::from(prepare(pcm, detector == 1, margin, out))
+}
+
+/// The detector and embedding bridge share identical gain and silence rules.
+pub(super) fn prepare(pcm: &[u8], detector: bool, margin: usize, out: &mut [f32]) -> bool {
+    let capacity = out.len();
+    let multiplier = if detector {
         gain(pcm, 4800., 5., 0.35, 29500.)
     } else {
         None
@@ -108,9 +114,9 @@ pub unsafe extern "C" fn eva_sherpa_input_v1(
         .max()
         .unwrap_or_default();
     if peak < 320 {
-        return 0;
+        return false;
     }
-    let amplitude = if detector == 0 && peak < 16000 {
+    let amplitude = if !detector && peak < 16000 {
         5f64.min(20000. / f64::from(peak))
     } else {
         1.
@@ -121,7 +127,7 @@ pub unsafe extern "C" fn eva_sherpa_input_v1(
     for (dest, sample) in out[margin..capacity - margin].iter_mut().zip(samples(pcm)) {
         *dest = (f64::from(adjusted(sample)) * scale).clamp(-1., 1.) as f32;
     }
-    1
+    true
 }
 
 fn edges(pcm: &[u8]) -> (usize, usize) {

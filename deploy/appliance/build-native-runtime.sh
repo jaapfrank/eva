@@ -24,7 +24,8 @@ import sys
 import eva_text_rs
 assert Path(eva_text_rs.__file__).samefile(Path(sys.argv[1]) / "eva_text_rs.so")
 assert eva_text_rs.INTERFACE_VERSION == 1
-assert backend.CHANNEL_VERSION == backend.MODEL_CYCLE_VERSION == 1
+assert backend.CHANNEL_VERSION == backend.MODEL_CYCLE_VERSION == backend.PREPARATION_VERSION == 1
+assert backend.prepare_conversation and backend.conversation_generate and eva_text_rs.decode_contract
 assert eva_text_rs.encode_validated and eva_text_rs.model_fits and eva_text_rs.permitted_scalars
 assert eva_text_rs.ProviderStream and eva_text_rs.rank_tools
 assert hasattr(eva_text_rs.Vocabulary, "bound_recall")
@@ -32,9 +33,9 @@ assert Path(backend.__file__).samefile(Path(sys.argv[1]) / "eva_dialogue_rs.so")
 assert backend.INTERFACE_VERSION == 2
 ' "$dest"
 sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
-    native/eva-dialogue-rs/src/cycle/*.rs \
+    native/eva-dialogue-rs/src/{cycle,preparation}/*.rs \
     src/eva/contracts/{base,canonical_json}.py \
-    src/eva/application/{conversation,conversation_cycle,conversation_cycle_compat}.py \
+    src/eva/application/{conversation,conversation_cycle,conversation_cycle_compat,conversation_preparation,conversation_preparation_compat,conversation_guidance}.py \
     src/eva/adapters/{local_tokenizer,model/pydantic_conversation,model/openai_codex_provider,model/tool_relevance,projection/hindsight}.py \
     src/eva/bootstrap/{delegated_work_service,dialogue_channels,dialogue_runtime,dialogue_compat,runtime}.py > "$dest/sources.sha256"
 (cd "$dest" && sha256sum eva-worker-rs eva_dialogue_rs.so eva_text_rs.so > artifacts.sha256)
