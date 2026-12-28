@@ -1760,6 +1760,7 @@ class PydanticConversationModel:
         )
         if current_voice_context() is not None and SPEAK_DESCRIPTOR.name in available_actions:
             pydantic_catalog = tuple(_voice_preamble_tool(tool) for tool in pydantic_catalog)
+        prompt = conversation_prompt(turn)
         selected_recent = recent_messages[-12:]
         # Unanswered retries can follow the latest assistant proposal. Keep that
         # proposal, its preceding user message and every subsequent message.
@@ -1808,7 +1809,7 @@ class PydanticConversationModel:
                 )
             try:
                 self._admit_request(self._phase_admission_body(
-                    prompt=conversation_prompt(turn), instructions=instructions,
+                    prompt=prompt, instructions=instructions,
                     tools=pydantic_catalog, completed_action=completed_action,
                     prior_actions=prior_actions,
                 ), autonomous=False)
@@ -1837,7 +1838,7 @@ class PydanticConversationModel:
                 omitted = True
         if read_overview and archive is not None and completed_action is not None:
             prior_actions = self._retain_working_reads(receipts, prior_actions, completed_action,
-                prompt=conversation_prompt(turn), instructions=instructions, tools=pydantic_catalog)
+                prompt=prompt, instructions=instructions, tools=pydantic_catalog)
         initial_output_limit = background_model_output_limit(turn)
         if initial_output_limit is None and self._resource_budget is not None and set(available_actions).intersection({"maak_en_publiceer_creatie", "beheer_wandscherm", "build_and_run_capability", "beheer_eva_extensies", "voer_systeem_en_engineering_uit", "aide2_zelfontwikkeling_en_herstel"}):
             initial_output_limit = max(self._resource_budget.max_output_tokens, 8192)
@@ -1845,7 +1846,7 @@ class PydanticConversationModel:
         usages: list[ConversationModelUsage] = []
         timings: list[ConversationModelTiming] = []
         text, action_call, usage, timing = self._run_pydantic_phase(
-            prompt=conversation_prompt(turn),
+            prompt=prompt,
             instructions=instructions,
             tools=pydantic_catalog,
             completed_action=completed_action,
@@ -1871,7 +1872,7 @@ class PydanticConversationModel:
                     "conversation input budget exhausted before language repair", model_usage=used,
                 )
             text, action_call, usage, timing = self._run_pydantic_phase(
-                prompt=conversation_prompt(turn),
+                prompt=prompt,
                 instructions=(
                     instructions
                     + "\n\nJe vorige formulering bevatte onverwacht tekens uit een "

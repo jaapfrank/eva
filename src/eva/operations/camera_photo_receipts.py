@@ -89,9 +89,10 @@ def _snapshot(ring: CameraSnapshotRingBuffer, row: dict, now: int) -> str | None
         if item.get("snapshot_id") != snap or item.get("image_sha256") != digest:
             continue
         captured = datetime.fromisoformat(item["captured_at"])
-        if captured.tzinfo is None or not 0 <= now - int(captured.timestamp()) <= ring.ttl_seconds:
+        if captured.tzinfo is None:
             return None
-        if not -30 <= row["sent"] - int(captured.timestamp()) <= 300:
+        timestamp = int(captured.timestamp())
+        if not 0 <= now - timestamp <= ring.ttl_seconds or not -30 <= row["sent"] - timestamp <= 300:
             return None
         name = item["filename"]
         if name not in {snap + ext for ext in (".jpg", ".png", ".webp")}:
@@ -165,7 +166,8 @@ def lookup_camera_photo(source_ref: str, *, member_id: str, marker: str, photo_r
         if _current(root, chat) != member_id:
             return None
         now = int(datetime.now(UTC).timestamp())
-        rows = [r for r in _rows(root, now, ring.ttl_seconds) if r["ref"] == _hash(source_ref)]
+        ref = _hash(source_ref)
+        rows = [r for r in _rows(root, now, ring.ttl_seconds) if r["ref"] == ref]
         if len(rows) != 1 or rows[0]["recipient"] != _hash(chat, member_id):
             return None
         row = rows[0]
@@ -213,12 +215,15 @@ def adjacent_camera_photo(message_ref: str, *, member_id: str, now: datetime, oc
         if _current(root, chat) != member_id:
             return None
         when = int(now.timestamp())
-        rows = [r for r in _rows(root, when, 120) if r["recipient"] == _hash(chat, member_id)]
-        if (len(rows) != 1 or rows[0]["ref"] != _hash(previous)
-                or not _stamp(rows[0]["sent"]) <= occurred_at <= _stamp(when)
-                or not _snapshot(ring, rows[0], when)):
+        recipient = _hash(chat, member_id)
+        rows = [r for r in _rows(root, when, 120) if r["recipient"] == recipient]
+        if len(rows) != 1 or rows[0]["ref"] != _hash(previous):
             return None
-        return ConversationReplyContext(previous, _marker(previous, rows[0]["file"]), _stamp(rows[0]["sent"]))
+        row = rows[0]
+        sent = _stamp(row["sent"])
+        if not sent <= occurred_at <= _stamp(when) or not _snapshot(ring, row, when):
+            return None
+        return ConversationReplyContext(previous, _marker(previous, row["file"]), sent)
     except _INVALID:
         return None
 

@@ -6,6 +6,7 @@ from types import MappingProxyType
 from typing import Final
 
 from .base import ContractModel
+from .canonical_json import contract_reader
 from .capability import McpReadOnlyToolImport
 from .connector import ConnectorEnvelope, ConnectorManifest, ConnectorResult
 from .connector_rpc import (
@@ -174,6 +175,7 @@ CONTRACT_REGISTRY: Final[MappingProxyType[str, type[ContractModel]]] = MappingPr
     _CONTRACT_TYPES
 )
 del _CONTRACT_TYPES
+read_contract_bytes = contract_reader(CONTRACT_REGISTRY)
 
 
 def schema_filename(contract_name: str) -> str:
