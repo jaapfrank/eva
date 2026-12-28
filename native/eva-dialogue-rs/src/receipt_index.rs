@@ -30,6 +30,7 @@ pub(crate) struct ReceiptIndex {
     canonical: Py<PyAny>,
     sha256: Py<PyAny>,
     literals: HashMap<String, Literal>,
+    smallest: usize,
     strings: Vec<String>,
     slices: Py<PyDict>,
 }
@@ -103,17 +104,18 @@ enum Render<'a> {
 #[pymethods]
 impl ReceiptIndex {
     #[new]
-    fn new(py: Python<'_>, canonical: Py<PyAny>, sha256: Py<PyAny>) -> Self {
+    pub(crate) fn new(py: Python<'_>, canonical: Py<PyAny>, sha256: Py<PyAny>) -> Self {
         Self {
             canonical,
             sha256,
             literals: HashMap::new(),
+            smallest: usize::MAX,
             strings: Vec::new(),
             slices: PyDict::new(py).unbind(),
         }
     }
 
-    fn retain(
+    pub(crate) fn retain(
         &mut self,
         value: &Obj<'_>,
         path: &str,
@@ -133,7 +135,7 @@ impl ReceiptIndex {
         )
     }
 
-    fn compress<'py>(&self, local: &Dict<'py>) -> PyResult<Dict<'py>> {
+    pub(crate) fn compress<'py>(&self, local: &Dict<'py>) -> PyResult<Dict<'py>> {
         let mut protected = Vec::new();
         anchors(local.as_any(), &mut protected, 0)?;
         let out = PyDict::new(local.py());
@@ -145,17 +147,39 @@ impl ReceiptIndex {
         Ok(out)
     }
 
-    fn literal_slice_view<'py>(&self, value: &Obj<'py>) -> PyResult<Obj<'py>> {
+    pub(crate) fn literal_slice_view<'py>(&self, value: &Obj<'py>) -> PyResult<Obj<'py>> {
         self.render(value, "", &Render::Slice, 0)
     }
 
-    fn encoded_string_view<'py>(&self, value: &Obj<'py>) -> PyResult<Obj<'py>> {
+    pub(crate) fn encoded_string_view<'py>(&self, value: &Obj<'py>) -> PyResult<Obj<'py>> {
         self.render(value, "", &Render::Escaped, 0)
     }
 }
 
 impl ReceiptIndex {
-    fn encode<'py>(&self, value: &Obj<'py>) -> PyResult<Bound<'py, PyBytes>> {
+    /// Fork just the exact index. The prefix owns immutable source objects,
+    /// so the fork needs references and no additional JSON or string copies.
+    pub(crate) fn exact_snapshot(&self, py: Python<'_>) -> Self {
+        let mut other = Self::new(py, self.canonical.clone_ref(py), self.sha256.clone_ref(py));
+        other.strings.clone_from(&self.strings);
+        other.smallest = self.smallest;
+        for (key, literal) in &self.literals {
+            let content = match &literal.content {
+                Content::Container(obj) => Content::Container(obj.clone_ref(py)),
+                Content::String(text) => Content::String(text.clone_ref(py)),
+            };
+            other.literals.insert(
+                key.clone(),
+                Literal {
+                    content,
+                    reference: literal.reference.clone_ref(py),
+                },
+            );
+        }
+        other
+    }
+
+    pub(crate) fn encode<'py>(&self, value: &Obj<'py>) -> PyResult<Bound<'py, PyBytes>> {
         Ok(self
             .canonical
             .bind(value.py())
@@ -163,7 +187,7 @@ impl ReceiptIndex {
             .cast_into::<PyBytes>()?)
     }
 
-    fn digest(&self, bytes: &Bound<'_, PyBytes>) -> PyResult<String> {
+    pub(crate) fn digest(&self, bytes: &Bound<'_, PyBytes>) -> PyResult<String> {
         self.sha256
             .bind(bytes.py())
             .call1((bytes,))?
@@ -212,6 +236,7 @@ impl ReceiptIndex {
                     .set_item(&digest, (value, &reference))?;
             }
             if let Entry::Vacant(slot) = self.literals.entry(digest) {
+                self.smallest = self.smallest.min(encoded.as_bytes().len());
                 let content = if string {
                     self.strings.push(slot.key().clone());
                     Content::String(encoded.unbind())
@@ -246,7 +271,14 @@ impl ReceiptIndex {
         }
         if !matches!(mode, Render::Escaped) && indexable(value) {
             let bytes = self.encode(value)?;
-            if let Some(prior) = self.literals.get(&self.digest(&bytes)?) {
+            // The canonical codec validates every value. Shorter values cannot
+            // match any retained bytes and need no hash or table lookup.
+            let prior = if bytes.as_bytes().len() >= self.smallest {
+                self.literals.get(&self.digest(&bytes)?)
+            } else {
+                None
+            };
+            if let Some(prior) = prior {
                 // A digest only locates a candidate. Compare every byte, and
                 // prefer an exact reference over partial string fragments.
                 let equal = match &prior.content {

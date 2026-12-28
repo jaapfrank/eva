@@ -47,7 +47,12 @@ async def fixture():
         print(os.getpid(), file=stream)
 
     class Lane:
+        def __init__(self, slot):
+            self.slot = slot
+
         async def run_once(self, *, cancellation_event, on_claim):
+            with (root / "attempts").open("a") as stream:
+                print(self.slot, file=stream)
             marker = next((path for path in markers if path.exists()), None)
             if marker is None:
                 return "idle"
@@ -60,8 +65,11 @@ async def fixture():
             (root / (outcome + marker.name)).touch()
             return "succeeded"
 
-    lanes = [cast(DelegatedWorkWorker, Lane()) for _ in range(6)]
+    count = len(json.loads(os.environ["EVA_NATIVE_WORK_PLAN"])["profiles"])
+    rows = tuple(tuple(cast(DelegatedWorkWorker, Lane(i)) for i in range(count)) for _ in range(6))
+    lanes = [row[0] for row in rows]
     await DelegatedWorkService(lanes[0], additional_workers=tuple(lanes[1:]),
+                               native_slots=rows if os.getenv("EVA_NATIVE_WORK_SELECTOR") == "2" else (),
                                poll_interval_seconds=.05, drain_after=15.0).serve()
 
 
@@ -151,11 +159,14 @@ def verify(binary, container, root, password):
             db.execute(insert, (t, i, state, None, None, Jsonb(release)))
         db.execute(insert, (tenant, installation, "admitted", "locked", "infinity", Jsonb(release)))
         check(cmd + ["--check"], env=env, cwd=root)
+        assert check([binary, "--version"]) == "eva-worker-rs dispatch/2"
+        (root / "plans").unlink()
         with subprocess.Popen(cmd, env=env, cwd=root) as worker:
             try:
                 wait_for(lambda: phase("standby"))
                 time.sleep(.4)
                 assert not (root / "starts").exists()
+                assert len((root / "plans").read_text().splitlines()) == 1
                 rollup = Path(f"/proc/{worker.pid}/smaps_rollup").read_text()
                 print("standby", next(x for x in rollup.splitlines() if x.startswith("Pss:")))
                 (root / "claim-0").touch()
@@ -174,10 +185,14 @@ def verify(binary, container, root, password):
                     os.kill(child, signal.SIGCONT)
                 wait_for(lambda: phase("executing"))
                 (root / "observed").unlink(missing_ok=True)
+                assert (root / "attempts").read_text().splitlines() == ["0"] * 6
                 release_at = time.monotonic()
                 (root / "release").touch()
                 wait_for(lambda: len(list(root.glob("complete-*"))) == 6 and phase("standby"))
                 print("six lanes to standby, seconds", round(time.monotonic() - release_at, 2))
+                empty_attempts = len((root / "attempts").read_text().splitlines()) - 6
+                print("Python lane invocations after the queue emptied", empty_attempts)
+                assert empty_attempts == 0
                 # Empty queue must not compose another provider generation.
                 assert not (root / "observed").exists()
                 assert len((root / "starts").read_text().splitlines()) == 1
@@ -193,14 +208,45 @@ def verify(binary, container, root, password):
                 wait_for(lambda: (root / "observed").exists() and phase("standby"))
                 time.sleep(.15)
                 assert not (root / "busy-claim-0").exists()
-                (root / "rotated").write_text(json.dumps(plan | {"profiles": [rotated]}))
+                profiles = [release] + [release | {"worker_program_sha256": c * 64} for c in "bc"] + [rotated]
+                (root / "rotated").write_text(json.dumps(plan | {"profiles": profiles}))
                 wait_for(lambda: (root / "busy-claim-0").exists() and phase("executing"), seconds=16)
-                # Five empty lanes cannot drain a sixth, busy one.
+                # Only release slot 3 matches. A single busy lane remains
+                # active even with a fully empty database for the other five.
+                assert (root / "attempts").read_text().splitlines()[6] == "3"
+                db.execute("DELETE FROM eva_core.delegated_work_runs")
                 time.sleep(2.35)
                 assert phase("executing") and not list(root.glob("cancelled-*"))
+                attempts = (root / "attempts").read_text().splitlines()
+                assert set(attempts[6:]) == {"3"}
+                # Drop the *read-only hint* session only in this disposable
+                # fixture. Do not lose or re-run the existing provider call.
+                terminated = db.execute("""
+                    SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                    WHERE application_name = 'eva-worker-rs' AND datname = current_database()
+                """).fetchall()
+                assert terminated == [(True,)]
+                wait_for(lambda: phase("attention"))
+                (root / "claim-1").touch()
+                db.execute(insert, (tenant, installation, "admitted", None, None, Jsonb(rotated)))
+                time.sleep(2.35)
+                assert phase("attention") and worker.poll() is None
+                assert not list(root.glob("cancelled-*"))
+                assert not (root / "busy-claim-1").exists()
+                assert (root / "attempts").read_text().splitlines() == attempts
+                db.execute("DELETE FROM eva_core.delegated_work_runs")
+                (root / "release").touch()
+                wait_for(lambda: (root / "complete-claim-0").exists() and phase("standby"))
+                assert len((root / "starts").read_text().splitlines()) == 2
+                assert not list(root.glob("cancelled-*"))
+                assert (root / "attempts").read_text().splitlines() == attempts
+                print("hint disconnected: no new claim, active call finished, standby reconnected")
+                (root / "release").unlink()
+                db.execute(insert, (tenant, installation, "admitted", None, None, Jsonb(rotated)))
+                wait_for(lambda: (root / "busy-claim-1").exists() and phase("executing"))
                 worker.terminate()
                 assert worker.wait(timeout=8) == 0
-                assert (root / "cancelled-claim-0").exists()
+                assert (root / "cancelled-claim-1").exists()
             finally:
                 if worker.poll() is None:
                     worker.terminate()
@@ -236,38 +282,41 @@ def verify(binary, container, root, password):
                     drain.wait(timeout=8)
         # Repeat on the versioned socket with a real, scoped store. The
         # executor may poll only the requested lane and must report it empty.
-        parent, child = socket.socketpair()
-        with parent, child, subprocess.Popen(
-            [sys.executable, "-m", "eva.bootstrap.delegated_work_service", "--native-drain"],
-            stdin=child.fileno(), cwd=root,
-            env=env | {"PYTEST_CURRENT_TEST": "isolated", "EVA_NATIVE_WORK_SCHEDULER": "1",
-                       "EVA_NATIVE_WORK_PLAN": json.dumps(plan)},
-        ) as drain:
-            try:
-                parent.settimeout(8)
-                assert parent.recv(1) == bytes([0x86])
-                for lane in (5, 0, 3):
-                    parent.sendall(bytes([lane]))
-                    for _ in range(16):
-                        status = parent.recv(1)
-                        if status != bytes([0x86]):
-                            break
-                    assert status == bytes([0x20 + lane])
-                parent.sendall(bytes([0xFF]))
-                assert drain.wait(timeout=8) == 0
-            finally:
-                if drain.poll() is None:
-                    drain.terminate()
-                    drain.wait(timeout=8)
+        for extra, pulse, command in (({}, 0x86, 0), ({"EVA_NATIVE_WORK_SELECTOR": "2"}, 0x96, 0x40)):
+            parent, child = socket.socketpair()
+            with parent, child, subprocess.Popen(
+                [sys.executable, "-m", "eva.bootstrap.delegated_work_service", "--native-drain"],
+                stdin=child.fileno(), cwd=root,
+                env=env | extra | {"PYTEST_CURRENT_TEST": "isolated", "EVA_NATIVE_WORK_SCHEDULER": "1",
+                           "EVA_NATIVE_WORK_PLAN": json.dumps(plan)},
+            ) as drain:
+                try:
+                    parent.settimeout(8)
+                    assert parent.recv(1) == bytes([pulse])
+                    for lane in (5, 0, 3):
+                        parent.sendall(bytes([command + lane]))
+                        for _ in range(16):
+                            status = parent.recv(1)
+                            if status != bytes([pulse]):
+                                break
+                        assert status == bytes([0x20 + lane])
+                    parent.sendall(bytes([0xFF]))
+                    assert drain.wait(timeout=8) == 0
+                finally:
+                    if drain.poll() is None:
+                        drain.terminate()
+                        drain.wait(timeout=8)
         db.execute("INSERT INTO eva_core.restore_activation VALUES (true, NULL, 0)")
         assert subprocess.run(cmd + ["--check"], cwd=root, env=env,
                               capture_output=True, check=False, timeout=15).returncode != 0
-        assert len((root / "starts").read_text().splitlines()) == 2
+        assert len((root / "starts").read_text().splitlines()) == 3
 
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "-m":
         if sys.argv[-1] == "--native-plan":
+            with Path("plans").open("a") as stream:
+                print(os.getpid(), file=stream)
             if Path("rotated").exists():
                 print(Path("rotated").read_text())
                 return

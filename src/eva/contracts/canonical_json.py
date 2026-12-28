@@ -115,6 +115,17 @@ def canonical_json_bytes(value: BaseModel | JsonValue) -> bytes:
     return encoded
 
 
+def canonical_json_size(value: JsonValue) -> int:
+    """Count wire bytes while retaining validation of every omitted field."""
+    count = getattr(_NATIVE_JSON, "validated_size", None)
+    if count is not None:
+        validate_json_value(value)
+        size = count(value, MAX_CONTRACT_BYTES, MAX_NESTING_DEPTH)
+        if size is not None:
+            return size
+    return len(canonical_json_bytes(value))
+
+
 def canonical_sha256(value: BaseModel | JsonValue) -> str:
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
 

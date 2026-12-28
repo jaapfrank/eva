@@ -4,6 +4,8 @@ import math
 import os
 from pathlib import Path
 
+from eva.application import task_runtime
+
 
 def spare_compute_available() -> bool:
     """Compare real load with visible CPU capacity, including a container quota."""
@@ -21,6 +23,9 @@ def spare_compute_available() -> bool:
 
 
 def idle_capacity_available(*, model, reflection_budget, delegated_work_store, initiative_capacity=None) -> bool:
+    if task_runtime.engine is not None and getattr(task_runtime.engine, "INITIATIVE_VERSION", None) == 1:
+        return task_runtime.engine.idle_capacity(
+            model, reflection_budget, delegated_work_store, initiative_capacity, spare_compute_available)
     # Subscription credits are not inferred from machine idleness. Existing
     # model admission and real per-operation budgets still apply at execution.
     if model.autonomous_admission_blocker() is not None:

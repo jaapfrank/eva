@@ -327,6 +327,7 @@ class DelegatedWorkService:
         health_probe: Callable[[], bool] | None = None,
         health_refresh_seconds: float = _HEALTH_CACHE_REFRESH_SECONDS,
         drain_after: float | None = None,
+        native_slots: tuple[tuple[DelegatedWorkWorker, ...], ...] = (),
         health_cache_cleanup: Callable[[], None] | None = None,
     ) -> None:
         if not 0.05 <= poll_interval_seconds <= 5:
@@ -338,6 +339,13 @@ class DelegatedWorkService:
             raise ValueError("delegated worker health port must be 1..65535")
         if health_refresh_seconds <= 0:
             raise ValueError("delegated worker health refresh interval must be positive")
+        if native_slots and (
+                len(native_slots) != len(workers)
+                or not 1 <= len(native_slots[0]) <= 4
+                or any(len(row) != len(native_slots[0]) or row[0] is not workers[i]
+                       for i, row in enumerate(native_slots))):
+            raise ValueError("invalid native worker slots")
+        self._native_slots = native_slots
         self._drain_after = drain_after
         self._health_port = health_port
         self._health_probe = health_probe
@@ -429,10 +437,11 @@ class DelegatedWorkService:
                 if owns_poll:
                     polling.release()
 
-        # Rust grants one poll at a time over the inherited socket. A lane
-        # reports its claim before awaiting the provider. No work identifier,
-        # request or release data is accepted from the scheduler.
+        # A v2 command can only index a sealed runner on the specified lane.
+        # Neither work identifiers nor model or grant data cross this socket.
         turns = [asyncio.Event() for _ in self._workers] if native else []
+        slots = self._native_slots
+        selected: list[DelegatedWorkWorker | None] = [None] * len(turns)
 
         def receive_turn() -> None:
             try:
@@ -441,13 +450,19 @@ class DelegatedWorkService:
                 return
             except OSError:
                 command = b""
-            if command and command[0] < len(turns):
-                turns[command[0]].set()
-            else:
-                loop.remove_reader(0)
-                stop.set()
+            if command:
+                lane = command[0] & 7 if slots else command[0]
+                profile = (command[0] - 0x40) >> 3 if slots else 0
+                if lane < len(turns) and selected[lane] is None:
+                    row = slots[lane] if slots else (self._workers[lane],)
+                    if 0 <= profile < len(row):
+                        selected[lane] = row[profile]
+                        turns[lane].set()
+                        return
+            loop.remove_reader(0)
+            stop.set()
 
-        async def execute_turn(index, worker):
+        async def execute_turn(index):
             turn = turns[index]
             acquired = False
 
@@ -463,14 +478,18 @@ class DelegatedWorkService:
                     if stop.is_set():
                         return
                     acquired = False
+                    worker = selected[index]
+                    if worker is None:
+                        raise RuntimeError("native turn missing")
                     await worker.run_once(cancellation_event=stop, on_claim=claimed)
+                    selected[index] = None
                     os.write(0, bytes([(0x30 if acquired else 0x20) + index]))
             except BaseException:
                 stop.set()
                 raise
 
         workers = self._workers[:1] if once else self._workers
-        tasks = [asyncio.create_task(execute_turn(index, worker) if native else lane(worker))
+        tasks = [asyncio.create_task(execute_turn(index) if native else lane(worker))
                  for index, worker in enumerate(workers)]
 
         async def report_lanes() -> None:
@@ -482,7 +501,8 @@ class DelegatedWorkService:
                     loop.add_reader(0, receive_turn)
                 while not stop.is_set():
                     count = sum(not task.done() for task in tasks)
-                    os.write(0, bytes([(0x80 if native else 0) + count]))
+                    pulse = 0x90 if slots else 0x80 if native else 0
+                    os.write(0, bytes([pulse + count]))
                     try:
                         await asyncio.wait_for(stop.wait(), timeout=0.5)
                     except TimeoutError:
@@ -597,6 +617,10 @@ async def serve_delegated_work_service(
     try:
         require_restore_activation(engine)
         workers = []
+        native_slots = []
+        selective = (selected.native_mode == "drain" and not once
+                     and os.environ.get("EVA_NATIVE_WORK_SCHEDULER") == "1"
+                     and os.environ.get("EVA_NATIVE_WORK_SELECTOR") == "2")
         lane_count = 1 if once else selected.concurrency
         for index in range(lane_count):
             store = PostgresDelegatedWorkStore(engine, selected.scope,
@@ -616,11 +640,11 @@ async def serve_delegated_work_service(
                     household_authority=getattr(runner, "household_authority", None))
                 bound_runner = DigitalEnabledDelegatedRunner(bound_runner, digital_runner)
                 lane_release = (release if isinstance(release, tuple) else (release,)) + (digital_runner.profile.release,)
+            releases = lane_release if isinstance(lane_release, tuple) else (lane_release,)
             if selected.native_mode is not None:
                 # A changed release can only wake a newly validated generation.
                 # Compare every composed slot before any lane can claim work.
                 import json
-                releases = lane_release if isinstance(lane_release, tuple) else (lane_release,)
                 plan = {
                     "tenant": str(selected.scope.tenant_id),
                     "installation": str(selected.scope.installation_id),
@@ -636,13 +660,16 @@ async def serve_delegated_work_service(
                     raise SystemExit(75)
             worker_id = (selected.worker_id if lane_count == 1 else
                          f"{selected.worker_id[:112]}:slot-{index + 1}")
-            workers.append(DelegatedWorkWorker(
-                store,
-                bound_runner,
-                worker_id=worker_id,
-                release=lane_release,
+            # One runner and store per lane. Only the lightweight release
+            # selectors differ. A single lane never runs two concurrently.
+            choices = releases if selective else (lane_release,)
+            row = tuple(DelegatedWorkWorker(
+                store, bound_runner, worker_id=worker_id, release=choice,
                 clock=clock or (lambda: datetime.now(UTC).replace(microsecond=0)),
-            ))
+            ) for choice in choices)
+            workers.append(row[0])
+            if selective:
+                native_slots.append(row)
         lease_env = os.environ.get("EVA_MODEL_ACCESS_LEASE_FILE", "").strip()
         enable_live_probe = bool(
             not once and "PYTEST_CURRENT_TEST" not in os.environ and lease_env
@@ -650,6 +677,7 @@ async def serve_delegated_work_service(
         service = DelegatedWorkService(
             workers[0],
             additional_workers=tuple(workers[1:]),
+            native_slots=tuple(native_slots),
             poll_interval_seconds=selected.poll_interval_seconds,
             health_port=None if selected.native_mode == "drain" else selected.health_port,
             drain_after=15.0 if selected.native_mode == "drain" else None,

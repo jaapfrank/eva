@@ -7,6 +7,7 @@ from datetime import datetime
 import hashlib
 from typing import Generic, Protocol, TypeVar
 
+from eva.application import task_runtime
 from eva.application.memory import ConversationMemoryDocument
 from eva.application.memory_audience import MemoryAudience
 
@@ -106,6 +107,8 @@ class PersonalInterestWorker(_PersonalWorkerBase[PersonalInterestStore]):
         self._execute_native = execute_native
 
     def run_once(self, *, tenant_id: str, installation_id: str, now: datetime) -> str:
+        if task_runtime.engine is not None and getattr(task_runtime.engine, "INITIATIVE_VERSION", None) == 1:
+            return task_runtime.engine.initiative_once(self, tenant_id, installation_id, now)
         completed = self._store.completed_unprojected(
             tenant_id=tenant_id, installation_id=installation_id, now=now
         )

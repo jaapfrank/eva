@@ -841,6 +841,8 @@ class PydanticConversationModel:
     @staticmethod
     def _receipt_model_view(output: dict[str, Any]) -> dict[str, Any]:
         """Losslessly reference duplicates in model input; keep durable receipts intact."""
+        if (engine := receipt_context.renderer()) is not None:
+            return engine.receipt_projection(output, canonical_json_bytes, hashlib.sha256)
         proof = output.get("proof")
         if (
             output.get("contract") == "EvaConversationActionReceipt/v1"
@@ -925,11 +927,7 @@ class PydanticConversationModel:
         if not retains_action_body(receipt.call.name):
             return receipt.output
         if "ancestor_model_projection" in view:
-            from eva.application.connector_receipts import ancestor_action_presentation
-            try:
-                _, output_view = ancestor_action_presentation(receipt, view["ancestor_model_projection"])
-            except (ConversationConflict, TypeError, ValueError) as error:
-                raise ConversationModelError("retained action body projection differs") from error
+            _, output_view = PydanticConversationModel._ancestor_pair(receipt, view["ancestor_model_projection"])
             if ancestor:
                 return output_view
             view = {key: value for key, value in view.items() if key != "ancestor_model_projection"}
@@ -945,31 +943,28 @@ class PydanticConversationModel:
             raise ConversationModelError(str(error)) from error
 
     @staticmethod
-    def _receipt_arguments(receipt: ConversationActionReceipt, *, ancestor: bool = False):
-        if ancestor and receipt.model_output and "ancestor_model_projection" in receipt.model_output:
-            from eva.application.connector_receipts import ancestor_action_presentation
-            try:
-                arguments, _ = ancestor_action_presentation(receipt, receipt.model_output["ancestor_model_projection"])
-            except (ConversationConflict, TypeError, ValueError) as error:
-                raise ConversationModelError("retained action body projection differs") from error
-            return arguments
-        return receipt.call.arguments
+    def _ancestor_pair(receipt: ConversationActionReceipt, projection):
+        from eva.application.connector_receipts import ancestor_action_presentation
+        try:
+            return ancestor_action_presentation(receipt, projection)
+        except (ConversationConflict, TypeError, ValueError) as error:
+            raise ConversationModelError("retained action body projection differs") from error
 
     @staticmethod
-    def _referenced_calls(view: dict[str, Any]) -> set[str]:
-        protected: set[str] = set()
-        def protect(value: Any) -> None:
-            if isinstance(value, dict):
-                call_id = value.get("model_view_call_id")
-                if isinstance(call_id, str):
-                    protected.add(call_id)
-                for item in value.values():
-                    protect(item)
-            elif isinstance(value, list):
-                for item in value:
-                    protect(item)
-        protect(view)
-        return protected
+    def _input_pair(receipt: ConversationActionReceipt, ancestor: bool):
+        if ancestor and receipt.model_output and "ancestor_model_projection" in receipt.model_output:
+            from eva.providers.receipt_policies import retains_action_body
+            arguments, output = PydanticConversationModel._ancestor_pair(receipt, receipt.model_output["ancestor_model_projection"])
+            return arguments, output if retains_action_body(receipt.call.name) else receipt.output
+        return receipt.call.arguments, PydanticConversationModel._receipt_presentation(receipt, ancestor=ancestor)
+
+    @staticmethod
+    def _receipt_arguments(receipt: ConversationActionReceipt, *, ancestor: bool = False):
+        if ancestor and receipt.model_output and "ancestor_model_projection" in receipt.model_output:
+            return PydanticConversationModel._ancestor_pair(receipt, receipt.model_output["ancestor_model_projection"])[0]
+        return receipt.call.arguments
+
+    _referenced_calls = staticmethod(receipt_context.referenced_calls)
 
     @staticmethod
     def _receipt_model_views(
@@ -984,6 +979,9 @@ class PydanticConversationModel:
         )
         if len(set(call_ids)) != len(call_ids):
             return local_views
+        if (engine := receipt_context.renderer()) is not None:
+            return engine.render_receipts(
+                receipts, local_views, _literal_slices, canonical_json_bytes, hashlib.sha256)
         # Preserve the current newest rendering and every literal it references.
         # The first pass uses only the existing exact-value deduplication.
         protected: set[str] = set()
@@ -1040,6 +1038,8 @@ class PydanticConversationModel:
     @staticmethod
     def _deferred_read_index(sources: list[dict[str, Any]], reads: list[dict[str, Any]]) -> dict[str, Any]:
         """Share field names and pointers, preserving every authorized read value."""
+        if (engine := receipt_context.planner()) is not None:
+            return engine.deferred_read_index(sources, reads, canonical_json_bytes)
         original = {"contract": "EvaDeferredLocalReadsModelIndex/v1",
                     "action": "use_connector_tool", "sources": sources, "reads": reads}
         pointers: list[str] = []
@@ -1083,51 +1083,8 @@ class PydanticConversationModel:
             return original
         return compact
 
-    @staticmethod
-    def _research_checkpoint_due(receipts: tuple[ConversationActionReceipt, ...],
-                                 available_actions: tuple[str, ...]) -> bool:
-        """Use the existing working notes before another long stateless read chain."""
-        if "save_work_progress" not in available_actions or not receipts:
-            return False
-
-        def local_read(receipt: ConversationActionReceipt) -> bool:
-            return (receipt.call.name == "use_connector_tool"
-                    and receipt.output.get("status") == "verified"
-                    and receipt.output.get("source") == "stored_connector_result"
-                    and receipt.output.get("external_state_verified") is False)
-
-        if not local_read(receipts[-1]):
-            return False
-        last_checkpoint = next((i for i in range(len(receipts) - 1, -1, -1)
-                                if receipts[i].call.name == "save_work_progress"
-                                and receipts[i].output.get("status") == "verified"), None)
-        # Only an already planned background task uses this checkpoint phase.
-        # A short task, ordinary conversation, error or external effect retains
-        # all its original choices. This changes neither grant nor action quota.
-        return (last_checkpoint is not None
-                and sum(local_read(r) for r in receipts[last_checkpoint + 1:]) >= 4)
-
-    @staticmethod
-    def _saved_work_progress(
-        receipt: ConversationActionReceipt,
-    ) -> tuple[int, frozenset[str]] | None:
-        """Recognize the existing full-plan replacement receipt, never an effect."""
-        output, arguments = receipt.output, receipt.call.arguments
-        revision = output.get("revision")
-        steps = arguments.get("steps")
-        if (receipt.call.name != "save_work_progress"
-                or output.get("status") != "verified"
-                or output.get("contract") != "EvaWorkProgressSaved/v1"
-                or output.get("task_completion_verified") is not False
-                or output.get("progress") != arguments
-                or type(revision) is not int or revision < 1
-                or not isinstance(steps, list) or not steps):
-            return None
-        ids = [step.get("id") for step in steps if isinstance(step, dict)]
-        if (len(ids) != len(steps) or any(not isinstance(i, str) or not i for i in ids)
-                or len(set(ids)) != len(ids)):
-            return None
-        return revision, frozenset(ids)
+    _research_checkpoint_due = staticmethod(receipt_context.research_checkpoint_due)
+    _saved_work_progress = staticmethod(receipt_context.saved_work_progress)
 
     @staticmethod
     def _checkpoint_source_read(receipt: ConversationActionReceipt) -> dict[str, Any] | None:
@@ -1225,6 +1182,8 @@ class PydanticConversationModel:
         This retains existing receipt bytes, not a new observation or permission.
         Ordinary research pages continue to use their authorized source archive.
         """
+        if (engine := receipt_context.planner()) is not None:
+            return engine.working_artifact_page_calls(receipts)
         written: dict[tuple[str, str], set[str]] = {}
         active_source: tuple[str, str] | None = None
         readers: dict[str, tuple[str, str, int]] = {}
@@ -1316,35 +1275,11 @@ class PydanticConversationModel:
         return set(latest_pages.values())
 
     @staticmethod
-    def _receipt_context_selection(
-        receipts: tuple[ConversationActionReceipt, ...], *, defer_local_reads: bool = False,
-        archive_discovery_reads: bool = False,
-    ) -> tuple[tuple[ConversationActionReceipt, ...], str]:
-        """Select covered reads; input pressure may defer exact authorized local reads."""
-        # Only saved progress or a retained projection can change this selection.
-        if len(receipts) < 2 or not any(
-                r.model_output is not None or r.call.name == "save_work_progress" for r in receipts):
-            return receipts, ""
-        baseline_latest = PydanticConversationModel._receipt_model_views(
-            receipts, _literal_slices=False)[-1]
-        protected = PydanticConversationModel._referenced_calls(baseline_latest)
-        # During input pressure, earlier local document pages use the same
-        # exact scoped archive as other local reads. The write receipts and
-        # latest result stay selected; restoring any pages still uses the full
-        # input gate. Archiving a read does not undo it or certify completion.
-        if not defer_local_reads:
-            protected.update(PydanticConversationModel._working_artifact_page_calls(receipts))
-        snapshots = [(i, saved) for i, receipt in enumerate(receipts)
-                     if (saved := PydanticConversationModel._saved_work_progress(receipt)) is not None]
-        checkpoint = snapshots[-1] if snapshots else None
-        # The host contract replaces the previous working view with the full
-        # newer plan while retaining its raw event. Refuse stale revisions or
-        # lost step IDs; unrecognized, failed and external receipts stay intact.
-        if checkpoint is not None:
-            _, (revision, step_ids) = checkpoint
-            if any(old_revision >= revision or not old_ids.issubset(step_ids)
-                   for _, (old_revision, old_ids) in snapshots[:-1]):
-                checkpoint = None
+    def _context_selection_rows(receipts, protected, defer_local_reads, archive_discovery_reads):
+        if (engine := receipt_context.planner()) is not None:
+            return engine.context_selection_rows(
+                PydanticConversationModel, receipts, protected, defer_local_reads, archive_discovery_reads)
+        snapshots, checkpoint = receipt_context.progress_snapshots(receipts)
         coverage: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
         selected, overviews, deferred_reads, superseded_progress = [], [], [], []
         checkpoint_sources: list[dict[str, Any]] = []
@@ -1353,11 +1288,11 @@ class PydanticConversationModel:
         source_indices: dict[tuple[str, str, str], int] = {}
         for position, receipt in enumerate(receipts):
             projection = (receipt.model_output or {}).get("ancestor_model_projection")
-            saved = PydanticConversationModel._saved_work_progress(receipt)
+            saved = snapshots.get(position)
             if (checkpoint is not None and saved is not None and position < checkpoint[0]
                     and receipt.call.call_id not in protected):
                 superseded_progress.append({"call_id": receipt.call.call_id,
-                    "revision": saved[0], "replaced_by": receipts[checkpoint[0]].call.call_id,
+                    "revision": saved, "replaced_by": receipts[checkpoint[0]].call.call_id,
                     "progress": receipt.call.arguments})
                 continue
             if (archive_discovery_reads and checkpoint is not None
@@ -1446,6 +1381,31 @@ class PydanticConversationModel:
                 coverage.setdefault(group, []).append({"begin": page["offset"],
                     "end": page["next_offset"], "text": page["text"],
                     "call_id": receipt.call.call_id})
+        return (selected, overviews, deferred_reads, superseded_progress, checkpoint_sources,
+                discovery_reads, deferred_sources, checkpoint)
+
+    @staticmethod
+    def _receipt_context_selection(
+        receipts: tuple[ConversationActionReceipt, ...], *, defer_local_reads: bool = False,
+        archive_discovery_reads: bool = False,
+    ) -> tuple[tuple[ConversationActionReceipt, ...], str]:
+        """Select covered reads; input pressure may defer exact authorized local reads."""
+        # Only saved progress or a retained projection can change this selection.
+        if len(receipts) < 2 or not any(
+                r.model_output is not None or r.call.name == "save_work_progress" for r in receipts):
+            return receipts, ""
+        baseline_latest = PydanticConversationModel._receipt_model_views(
+            receipts, _literal_slices=False)[-1]
+        protected = PydanticConversationModel._referenced_calls(baseline_latest)
+        # During input pressure, earlier local document pages use the same
+        # exact scoped archive as other local reads. The write receipts and
+        # latest result stay selected; restoring any pages still uses the full
+        # input gate. Archiving a read does not undo it or certify completion.
+        if not defer_local_reads:
+            protected.update(PydanticConversationModel._working_artifact_page_calls(receipts))
+        (selected, overviews, deferred_reads, superseded_progress, checkpoint_sources,
+         discovery_reads, deferred_sources, checkpoint) = PydanticConversationModel._context_selection_rows(
+            receipts, protected, defer_local_reads, archive_discovery_reads)
         if not overviews and not deferred_reads and not superseded_progress and not checkpoint_sources and not discovery_reads:
             return receipts, ""
         # A directory-only archive must pay for its reader, instructions and page map.
@@ -1464,7 +1424,7 @@ class PydanticConversationModel:
             if checkpoint is not None:
                 index["saved_work_progress"] = {
                     "call_id": receipts[checkpoint[0]].call.call_id,
-                    "revision": checkpoint[1][0],
+                    "revision": checkpoint[1],
                 }
             if checkpoint_sources:
                 columns = list(checkpoint_sources[0])
@@ -1631,16 +1591,10 @@ class PydanticConversationModel:
         if not reads:
             return prior_actions
         # Only a complete plan revision can close a previous source phase.
-        checkpoints = [(i, saved) for i, receipt in enumerate(receipts)
-                       if (saved := self._saved_work_progress(receipt)) is not None]
-        boundary = None
-        authored: set[int] = set()
-        if checkpoints:
-            latest, (revision, step_ids) = checkpoints[-1]
-            if all(old_revision < revision and old_ids.issubset(step_ids)
-                   for _, (old_revision, old_ids) in checkpoints[:-1]):
-                boundary = latest
-                authored = {positions[key] for key in self._working_artifact_page_calls(receipts)}
+        _, checkpoint = receipt_context.progress_snapshots(receipts)
+        boundary = checkpoint[0] if checkpoint is not None else None
+        authored = ({positions[key] for key in self._working_artifact_page_calls(receipts)}
+                    if checkpoint is not None else set())
 
         current = None
         def measure(ordered: list[int]) -> tuple[int, list[int]]:
@@ -1654,11 +1608,12 @@ class PydanticConversationModel:
             costs = []
             for position in ordered:
                 receipt = receipts[position]
+                arguments, output = self._input_pair(receipt, True)
                 pairs: list[Any] = [{"type": "function_call", "call_id": receipt.call.call_id,
                      "name": receipt.call.name,
-                     "arguments": canonical_json_bytes(self._receipt_arguments(receipt, ancestor=True)).decode("utf-8")},
+                     "arguments": canonical_json_bytes(arguments).decode("utf-8")},
                     {"type": "function_call_output", "call_id": receipt.call.call_id,
-                     "output": canonical_json_bytes(self._receipt_presentation(receipt, ancestor=True)).decode("utf-8")}]
+                     "output": canonical_json_bytes(output).decode("utf-8")}]
                 costs.append(ordinary_length(tokenizer, canonical_json_bytes(pairs).decode("utf-8")))
             return space, costs
 
@@ -1691,34 +1646,8 @@ class PydanticConversationModel:
     ) -> dict[str, Any]:
         """One envelope shared by context selection and final admission."""
 
-        admission_input: list[dict[str, Any]] = [
-            {"content": prompt, "role": "user", "type": "message"}
-        ]
         receipts = prior_actions + (() if completed_action is None else (completed_action,))
-        for index, (receipt, viewed) in enumerate(zip(
-            receipts, PydanticConversationModel._receipt_model_views(receipts), strict=True
-        )):
-            admission_input.extend(
-                (
-                    {
-                        "arguments": canonical_json_bytes(
-                            PydanticConversationModel._receipt_arguments(receipt, ancestor=index < len(receipts) - 1)
-                        )
-                        .decode("utf-8")
-                        .rstrip("\n"),
-                        "call_id": receipt.call.call_id,
-                        "name": receipt.call.name,
-                        "type": "function_call",
-                    },
-                    {
-                        "call_id": receipt.call.call_id,
-                        "output": canonical_json_bytes(viewed)
-                        .decode("utf-8")
-                        .rstrip("\n"),
-                        "type": "function_call_output",
-                    },
-                )
-            )
+        admission_input = receipt_context.phase_input(PydanticConversationModel, receipts, prompt)
         return {
             "input": admission_input,
             "instructions": instructions,
@@ -1848,12 +1777,12 @@ class PydanticConversationModel:
             if completed_action is not None:
                 call = completed_action.call
                 message_history = [ModelRequest(parts=[UserPromptPart(prompt)])]
-                receipt_views = self._receipt_model_views(prior_actions + (completed_action,))
-                for receipt, viewed in zip(prior_actions, receipt_views[:-1], strict=True):
+                history_arguments, receipt_views = receipt_context.input_pairs(self, prior_actions + (completed_action,))
+                for receipt, args, viewed in zip(prior_actions, history_arguments[:-1], receipt_views[:-1], strict=True):
                     previous = receipt.call
                     message_history.extend([
                         ModelResponse(parts=[ToolCallPart(
-                            previous.name, self._receipt_arguments(receipt, ancestor=True), previous.call_id,
+                            previous.name, args, previous.call_id,
                         )]),
                         ModelRequest(parts=[ToolReturnPart(
                             previous.name, viewed, previous.call_id,

@@ -11,7 +11,7 @@ type Page = (usize, usize, usize, PyBackedStr);
 type Read = (usize, PyBackedStr, bool, Vec<Page>);
 type Origins = HashMap<PyBackedStr, (PyBackedBytes, usize)>;
 
-fn excerpt(text: &str, start: usize, end: usize) -> Option<&str> {
+pub(crate) fn excerpt(text: &str, start: usize, end: usize) -> Option<&str> {
     if text.is_ascii() {
         return text.get(start..end);
     }

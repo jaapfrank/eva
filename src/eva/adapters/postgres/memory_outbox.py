@@ -354,6 +354,25 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         return document
 
     def pending(self, *, limit: int = 256) -> tuple[DurableMemoryRetentionJob, ...]:
+        return self._pending(limit, {})
+
+    def pending_for_recovery(self, buffered: tuple[object, ...]) -> tuple[DurableMemoryRetentionJob, ...]:
+        """Skip rehydrating unchanged day sources already buffered in this worker.
+
+        Never use this hint to admit a batch. prepare_dream_batch rechecks
+        current state and source content under the installation retention lock.
+        """
+        known = {
+            job.state.thread_id: job.state.revision
+            for job in buffered if isinstance(job, DurableMemoryRetentionJob)
+            and job.document.retention_mode == "dream"
+            and job.document.tenant_id == self._tenant_id
+            and job.document.installation_id == self._installation_id
+            and job.state.thread_id == self._thread_id(job.document.document_id)
+        }
+        return self._pending(256, known)
+
+    def _pending(self, limit: int, buffered: dict[str, int]) -> tuple[DurableMemoryRetentionJob, ...]:
         if not 1 <= limit <= 256:
             raise ValueError("memory pending limit is invalid")
         c, e = operational_checkpoints.c, operational_events.c
@@ -372,7 +391,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             for thread_id, payload in blocked:
                 held.update(self._thread_id(member["document_id"])
                             for member in self._dream_members(payload.get("data"), thread_id))
-            query = sa.select(c.thread_id).where(
+            query = sa.select(c.thread_id, c.revision).where(
                 c.tenant_id == self._scope_value.tenant_id,
                 c.installation_id == self._scope_value.installation_id,
                 c.thread_id.startswith("memory-retain:"),
@@ -381,7 +400,10 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             )
             if held:
                 query = query.where(c.thread_id.not_in(held))
-            thread_ids = tuple(connection.scalars(query.order_by(c.updated_at.desc(), c.thread_id).limit(limit)))
+            # Keep the original ordered window. Filtering in SQL before LIMIT
+            # would grow the buffered backlog on every idle poll.
+            rows = connection.execute(query.order_by(c.updated_at.desc(), c.thread_id).limit(limit))
+            thread_ids = tuple(thread for thread, revision in rows if buffered.get(thread) != revision)
         states = tuple(self._timeline.load(thread_id) for thread_id in thread_ids)
         jobs: list[DurableMemoryRetentionJob] = []
         for state in reversed(states):

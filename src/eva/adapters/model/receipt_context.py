@@ -7,9 +7,12 @@ from collections.abc import Callable
 import hashlib
 from importlib import import_module
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from eva.contracts.canonical_json import canonical_json_bytes
+
+if TYPE_CHECKING:
+    from eva.application.conversation import ConversationActionReceipt
 
 
 def _load():
@@ -36,6 +39,29 @@ def _load():
         or not callable(getattr(native, "literal_view", None))
     ):
         raise ImportError("Incompatible Eva receipt index library")
+    plan_version = getattr(native, "CONTEXT_PLAN_VERSION", None)
+    if plan_version is not None and (
+        plan_version != 1 or any(not callable(getattr(native, name, None)) for name in (
+            "research_checkpoint_due", "saved_work_progress", "progress_snapshots",
+            "context_selection_rows", "working_artifact_page_calls", "deferred_read_index",
+        ))
+    ):
+        raise ImportError("Incompatible Eva context planner")
+    render_version = getattr(native, "RECEIPT_RENDER_VERSION", None)
+    if render_version is not None and (
+        render_version != 1 or index_version != 1 or any(
+            not callable(getattr(native, name, None))
+            for name in ("receipt_projection", "render_receipts", "referenced_calls")
+        )
+    ):
+        raise ImportError("Incompatible Eva receipt renderer")
+    input_version = getattr(native, "RECEIPT_INPUT_VERSION", None)
+    if input_version is not None and (
+        input_version != 1 or render_version != 1
+        or not callable(getattr(native, "receipt_pairs", None))
+        or not callable(getattr(native, "receipt_phase_input", None))
+    ):
+        raise ImportError("Incompatible Eva receipt input library")
     return native
 
 
@@ -394,3 +420,134 @@ class _LiteralIndex:
             key: self._compress(value, "/" + key.replace("~", "~0").replace("/", "~1"), anchors)
             for key, value in local.items()
         }
+
+
+def planner():
+    """Select the installed planner once per operation, before any adapter calls."""
+    return _engine if getattr(_engine, "CONTEXT_PLAN_VERSION", None) == 1 else None
+
+
+def research_checkpoint_due(receipts: tuple[ConversationActionReceipt, ...],
+                             available_actions: tuple[str, ...]) -> bool:
+    """Use the existing working notes before another long stateless read chain."""
+    if (engine := planner()) is not None:
+        return engine.research_checkpoint_due(receipts, available_actions)
+    if "save_work_progress" not in available_actions or not receipts:
+        return False
+
+    def local_read(receipt: ConversationActionReceipt) -> bool:
+        return (receipt.call.name == "use_connector_tool"
+                and receipt.output.get("status") == "verified"
+                and receipt.output.get("source") == "stored_connector_result"
+                and receipt.output.get("external_state_verified") is False)
+
+    if not local_read(receipts[-1]):
+        return False
+    last_checkpoint = next((i for i in range(len(receipts) - 1, -1, -1)
+                            if receipts[i].call.name == "save_work_progress"
+                            and receipts[i].output.get("status") == "verified"), None)
+    # Only an already planned background task uses this checkpoint phase.
+    # A short task, ordinary conversation, error or external effect retains
+    # all its original choices. This changes neither grant nor action quota.
+    return (last_checkpoint is not None
+            and sum(local_read(r) for r in receipts[last_checkpoint + 1:]) >= 4)
+
+
+def saved_work_progress(
+    receipt: ConversationActionReceipt,
+) -> tuple[int, frozenset[str]] | None:
+    """Recognize the existing full-plan replacement receipt, never an effect."""
+    if (engine := planner()) is not None:
+        return engine.saved_work_progress(receipt)
+    output, arguments = receipt.output, receipt.call.arguments
+    revision = output.get("revision")
+    steps = arguments.get("steps")
+    if (receipt.call.name != "save_work_progress"
+            or output.get("status") != "verified"
+            or output.get("contract") != "EvaWorkProgressSaved/v1"
+            or output.get("task_completion_verified") is not False
+            or output.get("progress") != arguments
+            or type(revision) is not int or revision < 1
+            or not isinstance(steps, list) or not steps):
+        return None
+    ids: set[str] = set()
+    for step in steps:
+        key = step.get("id") if isinstance(step, dict) else None
+        if not isinstance(key, str) or not key or key in ids:
+            return None
+        ids.add(key)
+    return revision, frozenset(ids)
+
+
+def progress_snapshots(receipts: tuple[ConversationActionReceipt, ...]):
+    """Only a complete newer plan supersedes previous saved progress."""
+    if (engine := planner()) is not None:
+        return engine.progress_snapshots(receipts)
+    snapshots = [(i, saved) for i, receipt in enumerate(receipts)
+                 if (saved := saved_work_progress(receipt)) is not None]
+    if not snapshots:
+        return {}, None
+    latest, (revision, step_ids) = snapshots[-1]
+    if any(old_revision >= revision or not old_ids.issubset(step_ids)
+           for _, (old_revision, old_ids) in snapshots[:-1]):
+        return {}, None
+    return {i: saved[0] for i, saved in snapshots}, (latest, revision)
+
+
+def renderer():
+    """Old binaries keep the Python projection and their existing index."""
+    return _engine if getattr(_engine, "RECEIPT_RENDER_VERSION", None) == 1 else None
+
+
+def _collect_calls(value: Any, protected: set[str]) -> None:
+    if isinstance(value, dict):
+        call_id = value.get("model_view_call_id")
+        if isinstance(call_id, str):
+            protected.add(call_id)
+        for child in value.values():
+            _collect_calls(child, protected)
+    elif isinstance(value, list):
+        for child in value:
+            _collect_calls(child, protected)
+
+
+def referenced_calls(view: dict[str, Any]) -> set[str]:
+    if (engine := renderer()) is not None:
+        return engine.referenced_calls(view)
+    protected: set[str] = set()
+    _collect_calls(view, protected)
+    return protected
+
+
+def input_engine():
+    native = renderer()
+    return native if getattr(native, "RECEIPT_INPUT_VERSION", None) == 1 else None
+
+
+def input_pairs(adapter, receipts):
+    """Build fresh arguments and views at each independent admission boundary."""
+    if (engine := input_engine()) is not None:
+        return engine.receipt_pairs(adapter, receipts, canonical_json_bytes, hashlib.sha256)
+    views = adapter._receipt_model_views(receipts)
+    arguments = tuple(
+        adapter._receipt_arguments(receipt, ancestor=i + 1 < len(receipts))
+        for i, receipt in enumerate(receipts)
+    )
+    return arguments, views
+
+
+def phase_input(adapter, receipts, prompt: str) -> list[dict[str, Any]]:
+    if receipts and (engine := input_engine()) is not None:
+        return engine.receipt_phase_input(adapter, receipts, prompt, canonical_json_bytes, hashlib.sha256)
+    items: list[dict[str, Any]] = [{"content": prompt, "role": "user", "type": "message"}]
+    if not receipts:
+        return items
+    arguments, views = input_pairs(adapter, receipts)
+    for receipt, args, view in zip(receipts, arguments, views, strict=True):
+        items.extend((
+            {"arguments": canonical_json_bytes(args).decode("utf-8"), "call_id": receipt.call.call_id,
+             "name": receipt.call.name, "type": "function_call"},
+            {"call_id": receipt.call.call_id, "output": canonical_json_bytes(view).decode("utf-8"),
+             "type": "function_call_output"},
+        ))
+    return items

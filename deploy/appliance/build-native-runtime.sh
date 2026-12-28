@@ -36,11 +36,31 @@ assert hasattr(eva_text_rs.Vocabulary, "bound_recall")
 assert Path(backend.__file__).samefile(Path(sys.argv[1]) / "eva_dialogue_rs.so")
 assert backend.INTERFACE_VERSION == 2
 assert backend.RECEIPT_INDEX_VERSION == 1 and backend.ReceiptIndex and backend.literal_view
+from eva.application import task_runtime, memory_background
+from eva.adapters.model import receipt_context
+assert backend.CONTEXT_PLAN_VERSION == backend.TASK_RUNTIME_VERSION == 1
+assert task_runtime.engine is backend and receipt_context._engine is backend
+assert backend.RECEIPT_RENDER_VERSION == 1 and receipt_context.renderer() is backend
+assert backend.RECEIPT_INPUT_VERSION == 1 and backend.receipt_pairs and backend.receipt_phase_input
+assert backend.INITIATIVE_VERSION == 1 and callable(backend.initiative_once)
+assert callable(backend.state_key) and callable(backend.idle_capacity)
+assert backend.SENSORY_AGE_VERSION == 1 and callable(backend.stale_batch)
+assert backend.RECALL_SIZE_VERSION == 1 and callable(eva_text_rs.validated_size)
+assert eva_text_rs.MEMORY_RECOVERY_VERSION == 1 and all(callable(getattr(eva_text_rs, name)) for name in (
+    "memory_recover", "memory_read_late", "memory_accept_completed", "memory_settle_erasure",
+))
+assert memory_background._background is eva_text_rs and eva_text_rs.MEMORY_BACKGROUND_VERSION == 1
+assert all(callable(getattr(eva_text_rs, "memory_" + task)) for task in (
+    "run", "services", "dream", "immediate", "reflect",
+))
 ' "$dest"
+test "$("$dest/eva-worker-rs" --version)" = "eva-worker-rs dispatch/2"
 sha256sum native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
     native/eva-dialogue-rs/src/{cycle,preparation}/*.rs \
+    src/eva/application/{task_runtime,personal_interests,cron_schedule,free_will,eva_heartbeat,memory_background,memory_background_compat}.py \
+    src/eva/adapters/postgres/{memory_outbox,sensory_events}.py \
     src/eva/contracts/{base,canonical_json}.py \
     src/eva/application/{conversation,conversation_cycle,conversation_cycle_compat,conversation_preparation,conversation_preparation_compat,conversation_guidance}.py \
     src/eva/adapters/{local_tokenizer,model/pydantic_conversation,model/receipt_context,model/openai_codex_provider,model/tool_relevance,projection/hindsight}.py \
-    src/eva/bootstrap/{delegated_work_service,dialogue_channels,dialogue_runtime,dialogue_compat,runtime}.py > "$dest/sources.sha256"
+    src/eva/bootstrap/{idle_capacity,delegated_work_service,dialogue_channels,dialogue_runtime,dialogue_compat,runtime}.py > "$dest/sources.sha256"
 (cd "$dest" && sha256sum eva-worker-rs eva_dialogue_rs.so eva_text_rs.so > artifacts.sha256)
