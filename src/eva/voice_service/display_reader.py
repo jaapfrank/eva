@@ -56,7 +56,7 @@ async def receive(track, frames, ended):
                 if first is None:
                     first = last
                 tail = 0
-            elif first is not None and ended.is_set():
+            elif first is not None and last is not None and ended.is_set():
                 # Only samples following verification count. RTP can lag
                 # far behind the control event, including at the first word.
                 tail += chunk.samples

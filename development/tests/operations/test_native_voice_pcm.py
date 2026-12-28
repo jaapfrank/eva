@@ -53,8 +53,10 @@ def test_native_cadence_preserves_original_tail_and_soft_speech():
         result = bytearray()
         state = (0, 0, 0, 0)
         for i in range(0, len(values), step):
-            chunk, state = pcm.native_cadence(samples(values[i:i+step]), 4, state)
-            result += chunk
+            converted = pcm.native_cadence(samples(values[i:i+step]), 4, state)
+            assert converted is not None
+            chunk, state = converted
+            result.extend(chunk)
         assert state == (1, 7, 3, 7)
         assert result + bytes(state[2]*2) == samples(values[:15] + values[22:])
     assert pcm.native_cadence(b"x", 4, state) is None
