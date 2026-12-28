@@ -127,7 +127,7 @@ def _python_slices(value: str, sources: list[str]) -> list[Span]:
 
 def literal_view(value: str, literals: dict[str, tuple[str, dict[str, Any]]]) -> Any:
     """Compare whole reconstructed literals before emitting any reference."""
-    if getattr(_engine, "RECEIPT_INDEX_VERSION", None) == 1:
+    if _engine is not None and getattr(_engine, "RECEIPT_INDEX_VERSION", None) == 1:
         return _engine.literal_view(value, literals, canonical_json_bytes, hashlib.sha256)
     if not literals or len(canonical_json_bytes(value)) < 66:
         return value
@@ -250,7 +250,7 @@ def rank_working_reads(
 
 def literal_index():
     """Choose one request-local index before processing any receipts."""
-    if getattr(_engine, "RECEIPT_INDEX_VERSION", None) == 1:
+    if _engine is not None and getattr(_engine, "RECEIPT_INDEX_VERSION", None) == 1:
         return _engine.ReceiptIndex(canonical_json_bytes, hashlib.sha256)
     return _LiteralIndex()
 
@@ -340,7 +340,7 @@ class _LiteralIndex:
         if literal and path and isinstance(value, (dict, list, str)):
             encoded = canonical_json_bytes(value)
             digest = hashlib.sha256(encoded).hexdigest()
-            reference = {
+            reference: dict[str, Any] = {
                 "model_view_call_id": call_id,
                 "model_view_reference": path,
                 "value_sha256": digest,

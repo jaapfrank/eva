@@ -136,12 +136,18 @@ class MicrophoneTrack(AudioStreamTrack):
             if self.catching_up:
                 # Preserve speech captured during connection setup. Catch up only
                 # across quiet frames, never by discarding the opening utterance.
-                while self.frames.qsize()>3:
-                    if peak_s16le(self.frames._queue[0])>40:break
-                    self.frames.get_nowait()
-                if self.frames.qsize()<=3:self.catching_up=False
-            try:data = self.frames.get_nowait()
-            except asyncio.QueueEmpty:pass
+                while self.frames.qsize() > 3:
+                    candidate = self.frames.get_nowait()
+                    if peak_s16le(candidate) > 40:
+                        data = candidate
+                        break
+                else:
+                    self.catching_up = False
+            if data is None:
+                try:
+                    data = self.frames.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
         frame = AudioFrame(format='s16',layout='mono',samples=960)
         frame.planes[0].update(data if data is not None else bytes(1920))
         frame.sample_rate=48000

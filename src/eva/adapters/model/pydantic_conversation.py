@@ -1016,7 +1016,7 @@ class PydanticConversationModel:
                     and canonical_json_bytes(original_proof["expected"])
                         == canonical_json_bytes(original_proof.get("observed"))
                     and receipt.output.get("durable") is True
-                    and isinstance(observation, dict)
+                    and isinstance(proof, dict) and isinstance(observation, dict)
                     and observation.get("model_view_reference") == "/proof/expected"):
                 expected_view = index.encoded_string_view(proof["expected"])
                 if canonical_json_bytes(expected_view) != canonical_json_bytes(proof["expected"]):

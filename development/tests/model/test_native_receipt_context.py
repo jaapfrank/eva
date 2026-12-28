@@ -204,7 +204,9 @@ def test_request_key_released_without_waiting_for_cycle_collection(engine):
             output={"status": "verified", "result": [{"text": "source" * 300}]},
             model_output=None,
         )
-        Model._receipt_model_views((source, _latest()))
+        from typing import cast
+        from eva.application.conversation import ConversationActionReceipt
+        Model._receipt_model_views((cast(ConversationActionReceipt, source), _latest()))
         return weakref.ref(call_id)
 
     enabled = gc.isenabled()
