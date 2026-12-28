@@ -21,6 +21,7 @@ from eva.adapters.postgres.operational_timeline import (
     operational_events,
     transition_timeline_thread,
 )
+from eva.application import task_runtime
 from eva.application.sensory import SensoryEvent
 from eva.application.free_will import (
     AutonomousAdmissionBlocker,
@@ -1330,13 +1331,15 @@ class PostgresSensoryEventStore:
                 if history_events[0].occurred_at < cutoff:
                     return True
         if isinstance(members, list) and members:
+            if getattr(task_runtime.engine, "SENSORY_AGE_VERSION", None) == 1:
+                return task_runtime.engine.stale_batch(members, cutoff, parse_utc_timestamp)
             newest_member_at: datetime | None = None
             for member in members:
                 occ_str = member.get("occurred_at") if isinstance(member, dict) else None
                 if not isinstance(occ_str, str):
                     continue
                 try:
-                    parsed = parse_utc_timestamp(occ_str)
+                    parsed = parse_utc_timestamp(occ_str[:-6] + "Z" if occ_str.endswith("+00:00") else occ_str)
                 except Exception:
                     continue
                 if newest_member_at is None or parsed > newest_member_at:

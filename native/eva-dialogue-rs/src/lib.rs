@@ -14,6 +14,7 @@ mod cycle;
 mod deferred_reads;
 mod preparation;
 mod receipt_index;
+mod receipt_input;
 mod receipt_projection;
 mod receipt_render;
 mod receipt_slices;
@@ -37,6 +38,12 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("CONTEXT_SELECTION_VERSION", 1)?;
     module.add("RECEIPT_INDEX_VERSION", 1)?;
     module.add("RECEIPT_RENDER_VERSION", 1)?;
+    module.add("RECEIPT_INPUT_VERSION", 1)?;
+    module.add_function(wrap_pyfunction!(receipt_input::receipt_pairs, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        receipt_input::receipt_phase_input,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(receipt_render::render_receipts, module)?)?;
     module.add_function(wrap_pyfunction!(receipt_render::referenced_calls, module)?)?;
     module.add_function(wrap_pyfunction!(

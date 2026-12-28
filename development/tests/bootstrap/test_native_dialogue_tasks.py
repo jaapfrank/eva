@@ -127,3 +127,73 @@ def test_webhook_topic_keeps_case_and_python_whitespace(compare):
     assert compare(send, "news\x1f", "news") == ["delivered"]
     assert compare(send, "news", "\x1cnews") == ["delivered"]
     assert compare(send, "News", "news") == []
+
+
+def test_recall_measurement_validates_even_omitted_rows(compare):
+    from eva.contracts.canonical_json import canonical_json_bytes, canonical_json_size
+
+    def encoding(value):
+        try:
+            return len(canonical_json_bytes(value))
+        except ValueError as exc:
+            return str(exc)
+
+    for value in ({"v": ["🌷", 'quote"\\', "\r\n", 12, False, None]}, {"x": "a" * 1048576},
+                  {"x": "\x00"}, {"x": "e\u0301"}, [1.25]):
+        try:
+            result = canonical_json_size(value)
+        except ValueError as exc:
+            assert str(exc) == encoding(value)
+        else:
+            assert result == encoding(value)
+
+    def rejected():
+        memory = SimpleNamespace(confirmed_facts=[
+            SimpleNamespace(model_dump=lambda **kw: {"body": "z" * 10000}),
+            SimpleNamespace(model_dump=lambda **kw: {"invalid": 0.1}),
+        ], recall=SimpleNamespace(model_dump=lambda **kw: {}))
+        with pytest.raises(ValueError) as err:
+            _bounded_private_memory_search_context(memory, "test")
+        return str(err.value)
+    compare(rejected)
+
+
+def test_passive_state_keeps_existing_digests_and_last_row_semantics(compare):
+    from eva.application.free_will import passive_sensory_state_key
+    entity = "binary_sensor.voordeur_é"
+    for source in ("home_assistant", "home-assistant", "other"):
+        def event(kind, **payload):
+            return SensoryEvent(source, "sample", kind, NOW, {"entity_id": entity, **payload})
+        for state in ("on", "off", "é🌷", 'quote"\\\n', "", 0, None):
+            direct = compare(passive_sensory_state_key, event("state_changed", new_state=state))
+            assert direct == compare(passive_sensory_state_key, event("observation_revalidated", current_state=state))
+            history = [{"payload": {"new_state": "old"}}, {"payload": {"new_state": state}}]
+            assert direct == compare(passive_sensory_state_key,
+                                     event("historical_observation_batch", historical_observations=history))
+        assert compare(passive_sensory_state_key, event("historical_observation_batch",
+                       historical_observations=[{"payload": {"new_state": "old"}}, None])) is None
+
+
+def test_stale_batch_normalizes_stored_utc_without_changing_history(compare):
+    from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
+    from copy import deepcopy
+
+    store: Any = SimpleNamespace(_context_reviews_only=False, _household_binding=None,
+                            _timeline=SimpleNamespace(events=lambda _: []),
+                            _max_historical_batch_age=timedelta(minutes=30))
+    old = "2026-03-28T23:40:03"
+    exact = "2026-03-28T23:40:04"
+    for stamps, expected in [
+        ([old + "+00:00"], True), ([old + "Z"], True), (["invalid"], False),
+        ([old + "Z", exact + "+00:00"], False), ([exact + "Z", old + "+00:00"], False),
+        ([old + "+02:00"], False),
+    ]:
+        rows = [dict(occurred_at=stamp) for stamp in stamps]
+        saved = deepcopy(rows)
+        event = SensoryEvent("home_assistant", "sample", "historical_observation_batch", NOW,
+                             {"historical_observations": rows})
+        claim: Any = SimpleNamespace(event=event, thread_id="synthetic")
+        def stale():
+            return PostgresSensoryEventStore.stale_historical_observation(store, claim, now=NOW)
+        assert compare(stale) == expected
+        assert rows == saved

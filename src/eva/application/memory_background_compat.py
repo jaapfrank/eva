@@ -357,3 +357,102 @@ def memory_reflect(self) -> None:
                 self._last_error = f"{type(error).__name__}: {error}"
     with self._lock:
         self._last_activity = time.monotonic()
+
+
+def memory_read_late(self) -> None:
+    # Called only by the idle worker under both retention/erasure fences.
+    find = getattr(self._outbox, "next_blocked_dream", None)
+    read = getattr(self._outbox, "read_dream_batch", None)
+    if not callable(find) or not callable(read) or time.monotonic() < self._next_receipt_check:
+        return
+    self._next_receipt_check = time.monotonic() + 300
+    thread = find(self._receipt_after)
+    if thread:
+        self._receipt_after = thread
+        self._recover_bound_batch(read(thread))
+
+
+def memory_recover(self, batch) -> bool:
+    """A missing operation before the first receipt is the only safe new dispatch."""
+
+    documents = tuple(job.document for job in batch.jobs)
+    self._check_late_storage(documents, datetime.now(UTC))
+    matches = getattr(self._outbox, "matches_dream_dispatch", None)
+    if not callable(matches):
+        raise RuntimeError("dream recovery cannot verify the original operation")
+    bank, operation = self._dream_key(documents)
+    binding = {"bank_id": bank, "operation_id": operation}
+    if not matches(batch, binding):
+        raise RuntimeError("dream operation no longer matches the original sources")
+    if batch.state.phase == "memory_dream_dispatched":
+        settle = getattr(self._memory, "settle_dream_operation", None)
+        if not callable(settle):
+            raise RuntimeError("dream operation cannot be verified")
+        settled = settle(**binding)
+        if settled == "not_found":
+            self._check_late_storage(documents, datetime.now(UTC))
+            return False
+        if settled != "completed":
+            raise RuntimeError("dream operation has no completed proof")
+    self._accept_completed_dream(batch, binding, now=datetime.now(UTC).replace(microsecond=0))
+    return True
+
+
+def memory_accept_completed(self, batch, binding, now: datetime, erasing: str | None = None) -> None:
+    read = getattr(self._memory, "read_dream_operation_receipts", None)
+    if self._outbox is None or not callable(read):
+        raise RuntimeError("dream operation receipts unavailable")
+    receipts = read(tuple(job.document for job in batch.jobs), **binding)
+    if erasing is None:
+        now = datetime.now(UTC).replace(microsecond=0)
+        self._check_late_storage((job.document for job in batch.jobs), now)
+    expected = {job.document.document_id: job for job in batch.jobs}
+    if (not isinstance(receipts, tuple) or len(receipts) != len(expected)
+            or any(not isinstance(receipt, MemoryRetentionReceipt) for receipt in receipts)
+            or {receipt.document_id for receipt in receipts} != set(expected)):
+        raise RuntimeError("settled dream receipts differ from exact cohort")
+    self._outbox.bind_dream_receipts(batch, receipts, now=now)
+    for receipt in receipts:
+        durable = self._outbox.reconcile_dream_receipt(batch, receipt, now=now)
+        if durable.document.document_id == erasing or durable.state.status == "completed":
+            self._outbox.succeed(durable, receipt, now=now)
+        else:
+            if not isinstance(durable.document, ConversationMemoryDocument):
+                raise RuntimeError("compacted dream source cannot be retained again")
+            self._accept_retention(self._job(durable.document, durable_job=durable), receipt)
+    self._outbox.finish_dream_batch(batch, now=now)
+    for source in batch.jobs:
+        self._dream_pending.pop(source.document.document_id, None)
+
+
+def memory_settle_erasure(self, document_id: str, now: datetime) -> None:
+    find = getattr(self._outbox, "dream_batches_for_erasure", None)
+    if self._outbox is None or not callable(find):
+        return
+    batches = find(document_id)
+    if not isinstance(batches, tuple):
+        raise RuntimeError("invalid dream batch list")
+    for state, binding in batches:
+        thread_id = state.thread_id
+        if state.phase == "memory_dream_cancelled":
+            continue
+        if binding is None:
+            self._outbox.cancel_undispatched_dream_batch(thread_id, now=now)
+            continue
+        # Stop ordinary recovery before probing a possibly still running remote
+        # operation. Forget remains pending if settlement cannot be proven.
+        self._outbox.block_dream_batch(thread_id,
+            RuntimeError("source erasure requested; settle native operation first"), now=now)
+        settled = self._memory.settle_dream_operation(**binding)
+        if settled == "not_found":
+            self._outbox.cancel_absent_dream_batch(thread_id, **binding, now=now)
+        elif settled == "completed":
+            if state.phase == "memory_dream_completed":
+                continue
+            self._accept_completed_dream(self._outbox.read_dream_batch(thread_id), binding,
+                                         now=now, erasing=document_id)
+        elif settled != "failed":
+            raise RuntimeError("native dream operation has not safely settled")
+        # A failed, settled operation cannot write again. Its other members stay
+        # bound and visibly unresolved, rather than being silently re-extracted.
+    self._dream_pending.pop(document_id, None)

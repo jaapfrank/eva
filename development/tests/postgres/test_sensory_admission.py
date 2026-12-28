@@ -43,7 +43,7 @@ def test_worker_checks_actual_time_after_blocking_io(postgres_engine, boundary, 
             if boundary == "recall":
                 current[0] += timedelta(seconds=delay_seconds)
 
-        def evaluate_sensory_event(self, *args):
+        def evaluate_sensory_event(self, *args, initiative_capabilities=()):
             calls.append("model")
             return FreeWillDecision("silence", "Fixture", 0, "fixture")
 
@@ -123,7 +123,7 @@ def test_grouped_history_one_read_model_and_delivery(postgres_engine, group_size
         def recall_for_presence(self, query):
             calls.append("memory")
             assert query.query_text.endswith("actuele toestand: off")
-        def evaluate_sensory_event(self, event, *args):
+        def evaluate_sensory_event(self, event, *args, initiative_capabilities=()):
             calls.append("model")
             assert event.payload["current_state"] == "off"
             history = event.payload["historical_observation"]
@@ -618,7 +618,7 @@ def test_historical_event_reads_current_http_state_then_redecides_once(postgres_
     assert restored.claim_next_expression(now=at) is None
 
     class Model:
-        def evaluate_sensory_event(self, event, *args):
+        def evaluate_sensory_event(self, event, *args, initiative_capabilities=()):
             calls.append("model")
             assert event.event_type == "observation_revalidated"
             assert event.payload["current_state"] == "off"
@@ -742,7 +742,7 @@ def test_revalidated_continuation_rechecks_admission_before_recall(postgres_engi
     class NoIO:
         def recall_for_presence(self, query):
             pytest.fail("admission changed during source read; no recall permitted")
-        def evaluate_sensory_event(self, *args):
+        def evaluate_sensory_event(self, *args, initiative_capabilities=()):
             pytest.fail("admission changed during source read; no model permitted")
     worker = SensoryDecisionWorker(
         store, NoIO(), NoIO(), IdentityProfile("Eva", "Huisgenoot", ("Wees eerlijk.",), 80),
@@ -757,6 +757,7 @@ def test_existing_subscription_admission_reaches_durable_expression_once(
     postgres_engine, monkeypatch, tmp_path,
 ):
     from types import SimpleNamespace
+    from eva.adapters.model.contracts import ConversationCredentialStatus
     from eva.adapters.model.pydantic_conversation import PydanticConversationModel
     from eva.application.conversation import ConversationActionCall, ConversationModelUsage
     from tests.postgres.test_runtime_resource_usage import _budget
@@ -779,12 +780,15 @@ def test_existing_subscription_admission_reaches_durable_expression_once(
             "reason": "Synthetic integration result.", "urgency": 1,
         })), usage
 
+    monkeypatch.setattr(model, "credential_status", lambda: ConversationCredentialStatus(True, "ready"))
     monkeypatch.setattr(model, "_request_using", provider)
 
     class Memory:
         def recall_for_presence(self, query):
             calls.append("memory")
-            return SimpleNamespace(confirmed_facts=())
+            return SimpleNamespace(
+                confirmed_facts=(), recall=SimpleNamespace(requested_valid_at=query.requested_valid_at),
+            )
 
     def store():
         return PostgresSensoryEventStore(
@@ -855,7 +859,7 @@ def test_failed_current_reads_are_bounded_and_do_not_reach_model(postgres_engine
             calls.append("read")
             raise TimeoutError("current state unavailable")
     class NoModel:
-        def evaluate_sensory_event(self, *args):
+        def evaluate_sensory_event(self, *args, initiative_capabilities=()):
             pytest.fail("unverified historical event must not reach model")
         def recall_for_presence(self, query):
             pytest.fail("unverified historical event must not reach memory")
@@ -924,7 +928,7 @@ def test_stale_routine_telemetry_needs_neither_source_read_nor_model(postgres_en
     class NoIO:
         def revalidate(self, *args, **kwargs):
             pytest.fail("routine telemetry does not need a current-source read")
-        def evaluate_sensory_event(self, *args):
+        def evaluate_sensory_event(self, *args, initiative_capabilities=()):
             pytest.fail("routine telemetry does not need a model")
         def recall_for_presence(self, query):
             pytest.fail("routine telemetry does not need memory")
@@ -949,7 +953,7 @@ def test_budget_wait_survives_restart_then_requires_revalidation(postgres_engine
             return object()
 
     class Model:
-        def evaluate_sensory_event(self, *args):
+        def evaluate_sensory_event(self, *args, initiative_capabilities=()):
             calls.append("model")
             return FreeWillDecision("silence", "Geen melding nodig.", 0, "test")
 
@@ -1064,7 +1068,7 @@ def test_interrupted_model_is_not_dispatched_again(postgres_engine, crash_at):
         def recall_for_presence(self, query):
             calls.append("memory")
             return None
-        def evaluate_sensory_event(self, *args):
+        def evaluate_sensory_event(self, *args, initiative_capabilities=()):
             calls.append("model")
             return FreeWillDecision("silence", "Synthetic decision", 0, "test-model")
     def worker(target):
@@ -1089,7 +1093,7 @@ def crash(*args, **kwargs):
 class Ports:
     def recall_for_presence(self, query):
         print("memory", flush=True)
-    def evaluate_sensory_event(self, *args):
+    def evaluate_sensory_event(self, *args, initiative_capabilities=()):
         print("model", flush=True)
         if sys.argv[1] == "during_model":
             crash()
@@ -1209,7 +1213,7 @@ def test_uncertain_model_usage_survives_restart_without_recall_or_retry(postgres
         def recall_for_presence(self, query):
             calls.append("recall")
             return None
-        def evaluate_sensory_event(self, *args):
+        def evaluate_sensory_event(self, *args, initiative_capabilities=()):
             calls.append("model")
             raise AutonomousUsageUncertain("autonomous provider usage is unverified")
     def worker():
@@ -1375,50 +1379,85 @@ def test_cost_recovery_filters_before_limit_and_preserves_other_scopes(postgres_
 
 
 def test_spontaneous_idea_enters_existing_background_worker_after_restart(postgres_engine):
-    from eva.application.free_will import PersonalInitiativeProposal
+    from dataclasses import replace
+
     from eva.adapters.postgres.conversation_actions import PostgresPersonalInterestStore
-    from eva.application.personal_interests import PersonalInterestWorker, PersonalInterestExploration
+    from eva.adapters.postgres.initiative_execution import execution_turn
+    from eva.application.conversation import ConversationModelUsage, GroundedReply
+    from eva.application.free_will import PersonalInitiativeProposal
+    from eva.application.personal_interests import PersonalInterestWorker
+
     tenant = "initiative-existing-worker"
-    store = PostgresSensoryEventStore(postgres_engine, tenant_id=tenant,
-        installation_id="home", initiative_principal_id="owner")
+    store = PostgresSensoryEventStore(
+        postgres_engine, tenant_id=tenant, installation_id="home", initiative_principal_id="owner",
+    )
+
+    def decide(observation, choice, now):
+        store.retain(observation)
+        claim = store.claim_next(now=now)
+        assert claim is not None
+        started = store.mark_model_started(claim, now=now)
+        assert started is not None
+        store.complete(started, choice, now=now)
+        return store._timeline.events(started.thread_id)[-1].payload["data"]["initiative"]
+
     event = _event(tenant)
-    store.retain(event)
-    claim = store.mark_model_started(store.claim_next(now=NOW), now=NOW)
-    decision = FreeWillDecision("silence", "Eigen maakidee", 0, "fixture",
-        initiative=PersonalInitiativeProposal("Gezinsplan", "Zelf gekozen", "Maak een bruikbaar gezinsplan"))
-    store.complete(claim, decision, now=NOW)
-    data = store._timeline.events(claim.thread_id)[-1].payload["data"]["initiative"]
+    decision = FreeWillDecision(
+        "silence", "Eigen maakidee", 0, "fixture",
+        initiative=PersonalInitiativeProposal("Gezinsplan", "Zelf gekozen", "Maak een bruikbaar gezinsplan"),
+    )
+    data = decide(event, decision, NOW)
     assert data["status"] == "adopted"
     events = store._timeline.events(data["thread_id"])
     assert events[0].payload["data"]["origin"] == "eva_initiative"
     assert events[0].payload["data"]["source_event_id"] == event.source_event_id
     calls = []
-    class Ports:
-        def explore(self, interest):
-            calls.append(interest)
-            return PersonalInterestExploration("Een concreet bruikbaar gezinsplan.", "fixture")
-        def retain_bounded(self, document, *, now):
-            pass
-    ports = Ports()
-    worker = PersonalInterestWorker(PostgresPersonalInterestStore(postgres_engine), ports, ports)
-    assert worker.run_once(tenant_id=tenant, installation_id="home", now=NOW) == "completed"
+    content = "Een concreet bruikbaar gezinsplan."
+    usage = ConversationModelUsage.measured(
+        model_attempts=1, tool_calls=0, input_tokens=42, output_tokens=8,
+    )
+
+    def execute_native(interest):
+        calls.append(interest)
+        turn = execution_turn(interest)
+        return GroundedReply(
+            turn.conversation_id, turn.message_id, content, (), turn.occurred_at, "fixture",
+            model_usage=usage,
+        )
+
+    def worker():
+        return PersonalInterestWorker(
+            PostgresPersonalInterestStore(postgres_engine), None, None, execute_native=execute_native,
+        )
+
+    active = worker()
+    assert active.run_once(tenant_id=tenant, installation_id="home", now=NOW) == "completed"
     assert len(calls) == 1 and calls[0].intent_id == data["intent_id"]
-    assert worker.run_once(tenant_id=tenant, installation_id="home", now=NOW) == "idle"
-    from eva.adapters.postgres.conversation_actions import PostgresPersonalPrototypeStore, PostgresPersonalProductReleaseStore
-    from eva.application.personal_interests import (PersonalPrototypeWorker, PersonalProductReleaseWorker,
-        PersonalPrototype, PersonalProductListing)
-    ports.build_prototype = lambda claim: PersonalPrototype("Gezinsplan", "gezinsplan.md", "text/markdown", "# Gezinsplan\nEen invulbaar plan.", "fixture")
-    ports.prepare_product_listing = lambda claim: PersonalProductListing("Gezinsplan", "Een invulbaar gezinsplan.", 499, ("gezin", "week", "plan"), "fixture")
-    for next_worker in (PersonalPrototypeWorker(PostgresPersonalPrototypeStore(postgres_engine), ports, ports),
-                        PersonalProductReleaseWorker(PostgresPersonalProductReleaseStore(postgres_engine), ports, ports)):
-        assert next_worker.run_once(tenant_id=tenant, installation_id="home", now=NOW) == "completed"
-    assert store._timeline.load(data["thread_id"]).phase == "release_ready"
-    from dataclasses import replace
-    next_event = replace(event, source_event_id=event.source_event_id + "-next")
-    store.retain(next_event)
-    next_claim = store.mark_model_started(store.claim_next(now=NOW), now=NOW)
-    store.complete(next_claim, decision, now=NOW)
-    next_data = store._timeline.events(next_claim.thread_id)[-1].payload["data"]["initiative"]
+    assert calls[0].execution_mode == "autonomous_task"
+    assert active.run_once(tenant_id=tenant, installation_id="home", now=NOW) == "idle"
+    later = NOW + timedelta(minutes=5)
+    assert worker().run_once(tenant_id=tenant, installation_id="home", now=later) == "idle"
+    assert len(calls) == 1
+    restored = PostgresSensoryEventStore(
+        postgres_engine, tenant_id=tenant, installation_id="home", initiative_principal_id="owner",
+    )
+    assert restored._timeline.load(data["thread_id"]).phase == "initiative_completed"
+    result = restored._timeline.events(data["thread_id"])[-1].payload["data"]
+    assert result["intent_id"] == data["intent_id"]
+    assert result["content"] == content
+    assert result["content_sha256"] == hashlib.sha256(content.encode()).hexdigest()
+    assert result["model_usage"] == usage.to_wire()
+
+    duplicate = replace(event, source_event_id=event.source_event_id + "-duplicate", occurred_at=later)
+    rejected = decide(duplicate, decision, later)
+    assert rejected["status"] == "not_admitted" and rejected["reason"] == "initiative_already_attempted"
+    assert rejected["thread_id"] == data["thread_id"]
+
+    next_event = replace(event, source_event_id=event.source_event_id + "-next", occurred_at=later)
+    next_decision = replace(
+        decision, initiative=PersonalInitiativeProposal("Weekendplanning", "Eigen idee", "Maak een weekendplanning"),
+    )
+    next_data = decide(next_event, next_decision, later)
     assert next_data["status"] == "adopted" and next_data["intent_id"] != data["intent_id"]
 
 
@@ -1508,7 +1547,7 @@ def test_duplicate_sensory_state_and_stale_batch_settle_without_second_model_cal
             calls.append("memory")
             return object()
 
-        def evaluate_sensory_event(self, *args):
+        def evaluate_sensory_event(self, *args, initiative_capabilities=()):
             calls.append("model")
             return FreeWillDecision("silence", "Geen actie nodig.", 0, "fixture")
 

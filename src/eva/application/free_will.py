@@ -1107,6 +1107,9 @@ def _bounded_private_memory_search_context(memory: PresenceMemory, query_text: s
         "query_sha256": hashlib.sha256(query_text.encode("utf-8")).hexdigest(),
         "is_execution_permission": False, "truncated": False, "omitted_count": 0}
     if task_runtime.engine is not None:
+        if getattr(task_runtime.engine, "RECALL_SIZE_VERSION", None) == 1:
+            from eva.contracts.canonical_json import canonical_json_size
+            return task_runtime.engine.fit_private_recall(result, facts, canonical_json_size)
         return task_runtime.engine.fit_private_recall(result, facts, canonical_json_bytes)
     while len(canonical_json_bytes(result)) > 8192 and result["recalled_context"]:
         result["recalled_context"].pop()
@@ -1125,6 +1128,8 @@ def _bounded_private_memory_search_context(memory: PresenceMemory, query_text: s
 
 def passive_sensory_state_key(event: SensoryEvent) -> tuple[str, str] | None:
     """Return deterministic `(entity_id, state_digest)` for passive Home Assistant events."""
+    if getattr(task_runtime.engine, "INITIATIVE_VERSION", None) == 1:
+        return task_runtime.engine.state_key(event)
     import hashlib
     import json
 

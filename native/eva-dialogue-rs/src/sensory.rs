@@ -12,9 +12,9 @@ pub(super) fn fit_private_recall<'py>(
     py: Python<'py>,
     envelope: &Bound<'py, PyDict>,
     facts: &Bound<'py, PyList>,
-    encode: &Obj<'py>,
+    measure: &Obj<'py>,
 ) -> PyResult<Obj<'py>> {
-    let fits = || -> PyResult<bool> { Ok(encode.call1((envelope,))?.len()? <= 8192) };
+    let fits = || -> PyResult<bool> { Ok(measure.call1((envelope,))?.extract::<usize>()? <= 8192) };
     if fits()? {
         return Ok(envelope.clone().into_any());
     }
@@ -181,4 +181,95 @@ pub(super) fn routine_decision<'py>(
             )
         })
         .transpose()
+}
+
+/// Preserve the existing ASCII-escaped digest of the *last* observed state.
+/// A malformed trailing row must never silently select an older observation.
+#[pyfunction]
+pub(super) fn state_key<'py>(
+    py: Python<'py>,
+    event: &Obj<'py>,
+) -> PyResult<Option<(Obj<'py>, Obj<'py>)>> {
+    let source = event.getattr("source")?;
+    source.hash()?;
+    if !(source.eq("home-assistant")? || source.eq("home_assistant")?) {
+        return Ok(None);
+    }
+    let data = event.getattr("payload")?;
+    let entity = item(&data, "entity_id")?;
+    if !entity.is_instance_of::<PyString>() || !entity.call_method0("strip")?.is_truthy()? {
+        return Ok(None);
+    }
+    let kind = event.getattr("event_type")?;
+    let state = if kind.eq("observation_revalidated")? {
+        item(&data, "current_state")?
+    } else if kind.eq("state_changed")? {
+        item(&data, "new_state")?
+    } else if kind.eq("historical_observation_batch")? {
+        let rows = item(&data, "historical_observations")?;
+        if !rows.is_instance_of::<PyList>() || !rows.is_truthy()? {
+            return Ok(None);
+        }
+        let last = rows.get_item(-1)?;
+        if !last.is_instance_of::<PyDict>() {
+            return Ok(None);
+        }
+        let payload = item(&last, "payload")?;
+        if !payload.is_instance_of::<PyDict>() {
+            return Ok(None);
+        }
+        item(&payload, "new_state")?
+    } else {
+        return Ok(None);
+    };
+    if !state.is_instance_of::<PyString>() || !state.is_truthy()? {
+        return Ok(None);
+    }
+    let values = kw!(py,"entity_id"=>&entity,"state"=>state);
+    let options = kw!(py,"sort_keys"=>true,"separators"=>(",",":"));
+    let bytes = py
+        .import("json")?
+        .call_method("dumps", (values,), Some(&options))?
+        .call_method1("encode", ("utf-8",))?;
+    let digest = py
+        .import("hashlib")?
+        .call_method1("sha256", (bytes,))?
+        .call_method0("hexdigest")?;
+    Ok(Some((entity, digest)))
+}
+
+/// Grouped PostgreSQL rows retain datetime.isoformat() for their durable
+/// identity. Normalize the explicit UTC suffix only when checking age.
+#[pyfunction]
+pub(super) fn stale_batch(
+    py: Python<'_>,
+    members: &Bound<'_, PyList>,
+    cutoff: &Obj<'_>,
+    parse: &Obj<'_>,
+) -> PyResult<bool> {
+    let mut known = false;
+    for member in members.iter() {
+        let Ok(row) = member.cast::<PyDict>() else {
+            continue;
+        };
+        let Some(timestamp) = row.get_item("occurred_at")? else {
+            continue;
+        };
+        if !timestamp.is_instance_of::<PyString>() {
+            continue;
+        }
+        let text = timestamp.call_method1("removesuffix", ("+00:00",))?;
+        let normalized = if text.eq(&timestamp)? {
+            timestamp
+        } else {
+            text.add("Z")?
+        };
+        match parse.call1((normalized,)) {
+            Ok(parsed) if !parsed.lt(cutoff)? => return Ok(false),
+            Ok(_) => known = true,
+            Err(e) if e.is_instance_of::<pyo3::exceptions::PyValueError>(py) => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(known)
 }

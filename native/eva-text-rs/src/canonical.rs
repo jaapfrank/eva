@@ -144,3 +144,17 @@ pub(super) fn allowed(s: &str) -> bool {
         n != 0 && !(0xfdd0..=0xfdef).contains(&n) && (n & 0xffff) < 0xfffe
     })
 }
+
+/// Exact wire length without allocating a second copy of the complete payload.
+/// The caller keeps validation and the canonical encoder's error behavior.
+#[pyfunction]
+pub fn validated_size(value: &Bound<'_, PyAny>, limit: usize, depth: usize) -> Option<usize> {
+    let mut output = Output {
+        data: None,
+        count: 0,
+        limit,
+        depth_limit: depth.min(64),
+    };
+    output.value(value, 0)?;
+    Some(output.count)
+}

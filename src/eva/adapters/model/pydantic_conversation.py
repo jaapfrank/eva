@@ -927,11 +927,7 @@ class PydanticConversationModel:
         if not retains_action_body(receipt.call.name):
             return receipt.output
         if "ancestor_model_projection" in view:
-            from eva.application.connector_receipts import ancestor_action_presentation
-            try:
-                _, output_view = ancestor_action_presentation(receipt, view["ancestor_model_projection"])
-            except (ConversationConflict, TypeError, ValueError) as error:
-                raise ConversationModelError("retained action body projection differs") from error
+            _, output_view = PydanticConversationModel._ancestor_pair(receipt, view["ancestor_model_projection"])
             if ancestor:
                 return output_view
             view = {key: value for key, value in view.items() if key != "ancestor_model_projection"}
@@ -947,14 +943,25 @@ class PydanticConversationModel:
             raise ConversationModelError(str(error)) from error
 
     @staticmethod
+    def _ancestor_pair(receipt: ConversationActionReceipt, projection):
+        from eva.application.connector_receipts import ancestor_action_presentation
+        try:
+            return ancestor_action_presentation(receipt, projection)
+        except (ConversationConflict, TypeError, ValueError) as error:
+            raise ConversationModelError("retained action body projection differs") from error
+
+    @staticmethod
+    def _input_pair(receipt: ConversationActionReceipt, ancestor: bool):
+        if ancestor and receipt.model_output and "ancestor_model_projection" in receipt.model_output:
+            from eva.providers.receipt_policies import retains_action_body
+            arguments, output = PydanticConversationModel._ancestor_pair(receipt, receipt.model_output["ancestor_model_projection"])
+            return arguments, output if retains_action_body(receipt.call.name) else receipt.output
+        return receipt.call.arguments, PydanticConversationModel._receipt_presentation(receipt, ancestor=ancestor)
+
+    @staticmethod
     def _receipt_arguments(receipt: ConversationActionReceipt, *, ancestor: bool = False):
         if ancestor and receipt.model_output and "ancestor_model_projection" in receipt.model_output:
-            from eva.application.connector_receipts import ancestor_action_presentation
-            try:
-                arguments, _ = ancestor_action_presentation(receipt, receipt.model_output["ancestor_model_projection"])
-            except (ConversationConflict, TypeError, ValueError) as error:
-                raise ConversationModelError("retained action body projection differs") from error
-            return arguments
+            return PydanticConversationModel._ancestor_pair(receipt, receipt.model_output["ancestor_model_projection"])[0]
         return receipt.call.arguments
 
     _referenced_calls = staticmethod(receipt_context.referenced_calls)
@@ -1601,11 +1608,12 @@ class PydanticConversationModel:
             costs = []
             for position in ordered:
                 receipt = receipts[position]
+                arguments, output = self._input_pair(receipt, True)
                 pairs: list[Any] = [{"type": "function_call", "call_id": receipt.call.call_id,
                      "name": receipt.call.name,
-                     "arguments": canonical_json_bytes(self._receipt_arguments(receipt, ancestor=True)).decode("utf-8")},
+                     "arguments": canonical_json_bytes(arguments).decode("utf-8")},
                     {"type": "function_call_output", "call_id": receipt.call.call_id,
-                     "output": canonical_json_bytes(self._receipt_presentation(receipt, ancestor=True)).decode("utf-8")}]
+                     "output": canonical_json_bytes(output).decode("utf-8")}]
                 costs.append(ordinary_length(tokenizer, canonical_json_bytes(pairs).decode("utf-8")))
             return space, costs
 
@@ -1638,34 +1646,8 @@ class PydanticConversationModel:
     ) -> dict[str, Any]:
         """One envelope shared by context selection and final admission."""
 
-        admission_input: list[dict[str, Any]] = [
-            {"content": prompt, "role": "user", "type": "message"}
-        ]
         receipts = prior_actions + (() if completed_action is None else (completed_action,))
-        for index, (receipt, viewed) in enumerate(zip(
-            receipts, PydanticConversationModel._receipt_model_views(receipts), strict=True
-        )):
-            admission_input.extend(
-                (
-                    {
-                        "arguments": canonical_json_bytes(
-                            PydanticConversationModel._receipt_arguments(receipt, ancestor=index < len(receipts) - 1)
-                        )
-                        .decode("utf-8")
-                        .rstrip("\n"),
-                        "call_id": receipt.call.call_id,
-                        "name": receipt.call.name,
-                        "type": "function_call",
-                    },
-                    {
-                        "call_id": receipt.call.call_id,
-                        "output": canonical_json_bytes(viewed)
-                        .decode("utf-8")
-                        .rstrip("\n"),
-                        "type": "function_call_output",
-                    },
-                )
-            )
+        admission_input = receipt_context.phase_input(PydanticConversationModel, receipts, prompt)
         return {
             "input": admission_input,
             "instructions": instructions,
@@ -1795,12 +1777,12 @@ class PydanticConversationModel:
             if completed_action is not None:
                 call = completed_action.call
                 message_history = [ModelRequest(parts=[UserPromptPart(prompt)])]
-                receipt_views = self._receipt_model_views(prior_actions + (completed_action,))
-                for receipt, viewed in zip(prior_actions, receipt_views[:-1], strict=True):
+                history_arguments, receipt_views = receipt_context.input_pairs(self, prior_actions + (completed_action,))
+                for receipt, args, viewed in zip(prior_actions, history_arguments[:-1], receipt_views[:-1], strict=True):
                     previous = receipt.call
                     message_history.extend([
                         ModelResponse(parts=[ToolCallPart(
-                            previous.name, self._receipt_arguments(receipt, ancestor=True), previous.call_id,
+                            previous.name, args, previous.call_id,
                         )]),
                         ModelRequest(parts=[ToolReturnPart(
                             previous.name, viewed, previous.call_id,

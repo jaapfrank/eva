@@ -13,7 +13,7 @@ struct Stage<'py> {
     active: Vec<Option<Obj<'py>>>,
 }
 
-fn forget_pending(w: &Obj<'_>, jobs: &Bound<'_, PyTuple>) -> PyResult<()> {
+pub(super) fn forget_pending(w: &Obj<'_>, jobs: &Bound<'_, PyTuple>) -> PyResult<()> {
     let pending = w.getattr("_dream_pending")?;
     for job in jobs.iter() {
         pending.call_method1(
@@ -25,6 +25,49 @@ fn forget_pending(w: &Obj<'_>, jobs: &Bound<'_, PyTuple>) -> PyResult<()> {
         )?;
     }
     Ok(())
+}
+
+pub(super) fn source_documents<'py>(jobs: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyTuple>> {
+    PyTuple::new(
+        jobs.py(),
+        jobs.iter()
+            .map(|job| job.getattr("document"))
+            .collect::<PyResult<Vec<_>>>()?,
+    )
+}
+
+// Validate the entire receipt set before any binding or partial acceptance.
+// Retain provider order so a failure leaves the same claims unresolved.
+pub(super) fn validate_receipts<'py>(
+    w: &Obj<'py>,
+    expected: &HashMap<String, Obj<'py>>,
+    receipts: &Obj<'py>,
+    message: &'static str,
+) -> PyResult<Vec<String>> {
+    let mismatch = || PyRuntimeError::new_err(message);
+    let receipts = receipts.cast::<PyTuple>().map_err(|_| mismatch())?;
+    if receipts.len() != expected.len() {
+        return Err(mismatch());
+    }
+    let receipt_type = w.getattr("_receipt_type")?;
+    let mut ids = Vec::with_capacity(receipts.len());
+    for receipt in receipts.iter() {
+        if !receipt.is_instance(&receipt_type)? {
+            return Err(mismatch());
+        }
+        let id = receipt
+            .getattr("document_id")?
+            .extract::<String>()
+            .map_err(|_| mismatch())?;
+        if !expected.contains_key(&id) {
+            return Err(mismatch());
+        }
+        ids.push(id);
+    }
+    if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+        return Err(mismatch());
+    }
+    Ok(ids)
 }
 
 fn process<'py>(w: &Obj<'py>, stage: &mut Stage<'py>) -> PyResult<()> {
@@ -90,12 +133,7 @@ fn process<'py>(w: &Obj<'py>, stage: &mut Stage<'py>) -> PyResult<()> {
             PyRuntimeError::new_err("selected memory provider does not support dream batches")
         })?;
     let jobs = checked.getattr("jobs")?.cast_into::<PyTuple>()?;
-    let documents = PyTuple::new(
-        py,
-        jobs.iter()
-            .map(|job| job.getattr("document"))
-            .collect::<PyResult<Vec<_>>>()?,
-    )?;
+    let documents = source_documents(&jobs)?;
     let key = w.call_method1("_dream_key", (&documents,))?;
     stage.started = true;
     let doc_type = w.getattr("_document_type")?;
@@ -132,29 +170,12 @@ fn process<'py>(w: &Obj<'py>, stage: &mut Stage<'py>) -> PyResult<()> {
     args.set_item("operation_id", key.get_item(1)?)?;
     outbox.call_method("bind_dream_operation", (&batch,), Some(&args))?;
     let receipts = retain.call1((documents,))?;
-    let mismatch = || PyRuntimeError::new_err("dream provider receipts differ from exact cohort");
-    let receipts = receipts.cast_into::<PyTuple>().map_err(|_| mismatch())?;
-    if receipts.len() != expected.len() {
-        return Err(mismatch());
-    }
-    let receipt_type = w.getattr("_receipt_type")?;
-    let mut seen = HashSet::with_capacity(receipts.len());
-    let mut validated = Vec::with_capacity(receipts.len());
-    for receipt in receipts.iter() {
-        if !receipt.is_instance(&receipt_type)? {
-            return Err(mismatch());
-        }
-        let id = receipt.getattr("document_id")?.extract::<String>()?;
-        let source = expected.get(&id).ok_or_else(mismatch)?;
-        let index = claims.get(&id).copied();
-        if !seen.insert(id) {
-            return Err(mismatch());
-        }
-        validated.push((source, index, receipt));
-    }
+    const ERROR: &str = "dream provider receipts differ from exact cohort";
+    let ids = validate_receipts(w, &expected, &receipts, ERROR)?;
+    let mismatch = || PyRuntimeError::new_err(ERROR);
     outbox.call_method("bind_dream_receipts", (&batch, &receipts), Some(&time))?;
-    for (source, index, receipt) in validated {
-        if let Some(i) = index {
+    for (id, receipt) in ids.iter().zip(receipts.cast::<PyTuple>()?.iter()) {
+        if let Some(&i) = claims.get(id) {
             let active = stage.active.get_mut(i).ok_or_else(mismatch)?;
             w.call_method1(
                 "_accept_retention",
@@ -163,6 +184,7 @@ fn process<'py>(w: &Obj<'py>, stage: &mut Stage<'py>) -> PyResult<()> {
             *active = None;
         } else {
             // Validate a previous success without charging storage twice.
+            let source = expected.get(id).ok_or_else(mismatch)?;
             outbox.call_method("succeed", (source, receipt), Some(&time))?;
         }
     }

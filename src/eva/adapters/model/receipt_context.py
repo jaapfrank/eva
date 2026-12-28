@@ -55,6 +55,13 @@ def _load():
         )
     ):
         raise ImportError("Incompatible Eva receipt renderer")
+    input_version = getattr(native, "RECEIPT_INPUT_VERSION", None)
+    if input_version is not None and (
+        input_version != 1 or render_version != 1
+        or not callable(getattr(native, "receipt_pairs", None))
+        or not callable(getattr(native, "receipt_phase_input", None))
+    ):
+        raise ImportError("Incompatible Eva receipt input library")
     return native
 
 
@@ -510,3 +517,37 @@ def referenced_calls(view: dict[str, Any]) -> set[str]:
     protected: set[str] = set()
     _collect_calls(view, protected)
     return protected
+
+
+def input_engine():
+    native = renderer()
+    return native if getattr(native, "RECEIPT_INPUT_VERSION", None) == 1 else None
+
+
+def input_pairs(adapter, receipts):
+    """Build fresh arguments and views at each independent admission boundary."""
+    if (engine := input_engine()) is not None:
+        return engine.receipt_pairs(adapter, receipts, canonical_json_bytes, hashlib.sha256)
+    views = adapter._receipt_model_views(receipts)
+    arguments = tuple(
+        adapter._receipt_arguments(receipt, ancestor=i + 1 < len(receipts))
+        for i, receipt in enumerate(receipts)
+    )
+    return arguments, views
+
+
+def phase_input(adapter, receipts, prompt: str) -> list[dict[str, Any]]:
+    if receipts and (engine := input_engine()) is not None:
+        return engine.receipt_phase_input(adapter, receipts, prompt, canonical_json_bytes, hashlib.sha256)
+    items: list[dict[str, Any]] = [{"content": prompt, "role": "user", "type": "message"}]
+    if not receipts:
+        return items
+    arguments, views = input_pairs(adapter, receipts)
+    for receipt, args, view in zip(receipts, arguments, views, strict=True):
+        items.extend((
+            {"arguments": canonical_json_bytes(args).decode("utf-8"), "call_id": receipt.call.call_id,
+             "name": receipt.call.name, "type": "function_call"},
+            {"call_id": receipt.call.call_id, "output": canonical_json_bytes(view).decode("utf-8"),
+             "type": "function_call_output"},
+        ))
+    return items

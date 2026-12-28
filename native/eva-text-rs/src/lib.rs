@@ -5,6 +5,7 @@ mod canonical;
 mod catalog;
 mod memory;
 mod dream;
+mod recovery;
 mod reflection;
 mod plain;
 mod projection;
@@ -281,6 +282,11 @@ impl Vocabulary {
 fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INTERFACE_VERSION", 1)?;
     m.add("MEMORY_BACKGROUND_VERSION", 1)?;
+    m.add("MEMORY_RECOVERY_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(recovery::memory_read_late, m)?)?;
+    m.add_function(wrap_pyfunction!(recovery::memory_recover, m)?)?;
+    m.add_function(wrap_pyfunction!(recovery::memory_accept_completed, m)?)?;
+    m.add_function(wrap_pyfunction!(recovery::memory_settle_erasure, m)?)?;
     m.add_function(wrap_pyfunction!(memory::memory_run, m)?)?;
     m.add_function(wrap_pyfunction!(memory::memory_services, m)?)?;
     m.add_function(wrap_pyfunction!(memory::memory_immediate, m)?)?;
@@ -289,6 +295,7 @@ fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(projection::project_request, m)?)?;
     m.add_function(wrap_pyfunction!(relevance::rank_tools, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::encode_validated, m)?)?;
+    m.add_function(wrap_pyfunction!(canonical::validated_size, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::model_fits, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::permitted_scalars, m)?)?;
     m.add_function(wrap_pyfunction!(reader::decode_contract, m)?)?;
