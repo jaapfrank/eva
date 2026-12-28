@@ -22,7 +22,7 @@ def export_sources(repo: Path, revision: str, dest: Path) -> None:
     with tempfile.TemporaryFile() as archive:
         subprocess.run([
             "git", "-c", f"safe.directory={repo}", "-C", str(repo), "archive", revision, "--",
-            "src/eva", "native/eva-dialogue-rs", "native/eva-text-rs", "native/eva-worker-rs",
+            "src/eva", "native/eva-native-rs/src/wyoming.rs", "native/eva-dialogue-rs", "native/eva-text-rs", "native/eva-worker-rs",
             "deploy/appliance/build-native-runtime.sh", "deploy/appliance/runtime-linux-x86_64.sha256",
             "deploy/appliance/install-runtime-dependencies.sh", "deploy/appliance/install-native-runtime.sh",
             "deploy/requirements-4d.lock", "deploy/requirements-appliance-arm64.lock",

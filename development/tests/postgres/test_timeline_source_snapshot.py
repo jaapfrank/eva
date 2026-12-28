@@ -112,3 +112,37 @@ def test_source_loader_rechecks_authority_after_fresh_source_read(timeline_engin
         SimpleNamespace(scope=timeline._scope_value, authorize_turn=revoked))
     with pytest.raises(ConversationConflict, match="revoked"):
         loader(_source(turn))
+
+
+def test_native_snapshot_requires_updated_at_but_allows_absent_deadline():
+    from dataclasses import asdict, replace
+    from typing import Any
+    from uuid import uuid4
+
+    from eva.adapters.postgres.operational_timeline import (
+        CheckpointState, TimelineEvent, _checkpoint_payload, _state_from_event, _state_from_row,
+    )
+    from eva.application.task_runtime import engine
+
+    assert engine().TIMELINE_VERSION == 1
+    state = CheckpointState("thread", "step", None, "running", "active", 0, None, None, 1, NOW)
+    payload = _checkpoint_payload(state, {"fixture": True})
+    event = TimelineEvent(uuid4(), "thread", 1, "step", None, "START", payload, canonical_sha256(payload), NOW)
+    assert _state_from_event(event) == state
+    checkpoint = payload["checkpoint"]
+    assert isinstance(checkpoint, dict) and checkpoint["deadline"] is None
+    with pytest.raises(OperationalTimelineError, match="updated_at"):
+        _state_from_row(SimpleNamespace(thread_id="thread", updated_at=None))
+    null: Any = None
+    with pytest.raises((AttributeError, ValueError, TypeError)):
+        _checkpoint_payload(replace(state, updated_at=null), {})
+
+    # Recompute the digest so the timestamp check is exercised independently
+    # of the ordinary content-integrity check on rebuilding the projection.
+    broken = {**payload, "checkpoint": {**checkpoint, "updated_at": None}}
+    digest = canonical_sha256(broken)
+    with pytest.raises(OperationalTimelineError, match="snapshot is malformed"):
+        _state_from_event(replace(event, payload=broken, payload_sha256=digest))
+    row = SimpleNamespace(**{**asdict(event), "payload": broken, "payload_sha256": bytes.fromhex(digest)})
+    with pytest.raises(OperationalTimelineError, match="snapshot is malformed"):
+        engine().timeline_rebuild(row)

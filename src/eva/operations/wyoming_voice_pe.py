@@ -13,13 +13,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from importlib import import_module
 import json
-import struct
 import threading
 from typing import Any, Protocol
 import unicodedata
-
-from eva.operations.native_rust_bridge import NativeWyoming, open_native_wyoming
 
 
 WYOMING_VERSION = "1.5.4"
@@ -103,7 +101,6 @@ def encode_wyoming_event(
 _MAX_HEADER = 65_536
 _MAX_DATA = 262_144
 _MAX_PAYLOAD = 4 * 1024 * 1024
-_DEFAULT_FORMAT = (16000, 2, 1)
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -155,57 +152,14 @@ async def read_wyoming_event(
     return kind, data, await reader.readexactly(p_len) if p_len else b""
 
 
-def _audio_format(rate: int, width: int, channels: int) -> tuple[int, int, int]:
-    if (type(rate) is not int or not 8000 <= rate <= 192000 or type(width) is not int
-            or width not in (1, 2, 4) or type(channels) is not int or not 1 <= channels <= 8):
-        raise ValueError("unsupported Wyoming audio format")
-    return rate, width, channels
-
-
-class _PcmTurn:
-    """Fallback for older libraries. Carry only the incomplete frame across packets."""
-
-    def __init__(self) -> None:
-        self.format = _DEFAULT_FORMAT
-        self.received = 0
-        self.tail = b""
-        self.pcm = bytearray()
-
-    def append(self, data: dict[str, Any], payload: bytes) -> None:
-        rate, width, channels = self.format
-        fmt = _audio_format(data.get("rate", rate), data.get("width", width), data.get("channels", channels))
-        if self.received and fmt != self.format:
-            raise ValueError("audio format changed within a Wyoming turn")
-        self.format = fmt
-        rate, width, channels = fmt
-        step = channels * width
-        start = self.received // step
-        self.received += len(payload)
-        if self.received > 45 * rate * step:
-            raise ValueError("Wyoming turn exceeds 45 seconds")
-        if fmt == _DEFAULT_FORMAT:
-            self.pcm.extend(payload)
-            return
-        frames = self.tail + payload
-        end = self.received // step
-        self.tail = frames[(end - start) * step:]
-        ratio = rate / 16000.0
-        shorts = struct.Struct(f"<{channels}h")
-        while (index := int((len(self.pcm) // 2) * ratio)) < end:
-            offset = (index - start) * step
-            if width == 2:
-                val = sum(shorts.unpack_from(frames, offset)) // channels
-            elif width == 1:
-                val = (frames[offset] - 128) * 256
-            else:
-                val = struct.unpack_from("<h", frames, offset + 2)[0]
-            self.pcm.extend(struct.pack("<h", val))
-
-    def finish(self) -> bytes:
-        rate, width, channels = self.format
-        frames = self.received // (width * channels)
-        samples = max(1, int(frames / (rate / 16000.0))) if frames else 0
-        return bytes(memoryview(self.pcm)[:2 * samples])
+def _audio():
+    """Import lazily for standalone installer tooling. Never bind a silent listener."""
+    module = import_module("eva_text_rs")
+    if (getattr(module, "WYOMING_VERSION", None) != 1
+            or not callable(getattr(module, "WyomingDecoder", None))
+            or not callable(getattr(module, "pcm_normalize", None))):
+        raise RuntimeError("The Eva Wyoming audio module is missing or outdated")
+    return module
 
 
 def normalize_pcm_to_16k_mono_s16le(
@@ -218,29 +172,10 @@ def normalize_pcm_to_16k_mono_s16le(
     """Convert incoming PCM audio (e.g. 16k/48k, mono/stereo, 16-bit) to 16 kHz mono s16le."""
     if not raw_pcm:
         return b""
-    _audio_format(sample_rate, width, channels)
-    if len(raw_pcm) > 45 * sample_rate * channels * width:
-        raise ValueError("Wyoming turn exceeds 45 seconds")
-    if sample_rate == 16000 and width == 2 and channels == 1:
-        return raw_pcm[: len(raw_pcm) - (len(raw_pcm) % 2)]
-
-    try:
-        from eva.operations.native_rust_bridge import native_pcm_normalize_16k_mono
-
-        fast_pcm = native_pcm_normalize_16k_mono(
-            raw_pcm,
-            sample_rate=sample_rate,
-            width=width,
-            channels=channels,
-        )
-        if fast_pcm is not None:
-            return fast_pcm
-    except Exception:
-        pass
-
-    turn = _PcmTurn()
-    turn.append({"rate": sample_rate, "width": width, "channels": channels}, raw_pcm)
-    return turn.finish()
+    # Do not let an integer input become an allocation request to bytes().
+    if not isinstance(raw_pcm, (bytes, bytearray, memoryview)):
+        raise TypeError("expected PCM bytes")
+    return _audio().pcm_normalize(bytes(raw_pcm), sample_rate, width, channels)
 
 
 def query_upstream_wyoming_asr(
@@ -305,38 +240,8 @@ def query_upstream_wyoming_asr(
         return None
 
 
-async def _reference_requests(reader: asyncio.StreamReader) -> AsyncIterator[tuple[bytes, str] | None]:
-    turn = _PcmTurn()
-    language = "nl"
-    while (event := await asyncio.wait_for(read_wyoming_event(reader), timeout=65.0)) is not None:
-        kind, data, payload = event
-        if payload and kind in ("describe", "transcribe", "asr-start", "audio-start", "audio-stop"):
-            raise ValueError("unexpected Wyoming payload")
-        if kind == "describe":
-            yield None
-        elif kind in ("transcribe", "asr-start"):
-            code = data.get("language")
-            if code is None:
-                code = ""
-            if (not isinstance(code, str) or len(code.encode()) > 64
-                    or any(unicodedata.category(c) == "Cc" for c in code)):
-                raise ValueError("invalid Wyoming language")
-            language = code.strip() or "nl"
-            turn = _PcmTurn()
-        elif kind == "audio-start":
-            turn = _PcmTurn()
-            turn.append(data, b"")
-        elif kind == "audio-chunk":
-            turn.append(data, payload)
-        elif kind == "audio-stop":
-            request = turn.finish(), language
-            turn, language = _PcmTurn(), "nl"
-            yield request
-            del request
-
-
 async def _native_requests(
-    reader: asyncio.StreamReader, decoder: NativeWyoming,
+    reader: asyncio.StreamReader, decoder: Any,
 ) -> AsyncIterator[tuple[bytes, str] | None]:
     # Preserve the event deadline even if a partial header arrives byte by byte.
     loop = asyncio.get_running_loop()
@@ -381,6 +286,8 @@ class WyomingVoicePeServer:
         """Start the TCP listener in a daemon thread and return the bound port."""
         if self._thread is not None and self._thread.is_alive():
             return self.bound_port
+
+        _audio()
 
         def _runner() -> None:
             loop = asyncio.new_event_loop()
@@ -444,9 +351,8 @@ class WyomingVoicePeServer:
 
         decoder = None
         try:
-            decoder = open_native_wyoming()
-            requests = _native_requests(reader, decoder) if decoder is not None else _reference_requests(reader)
-            async for request in requests:
+            decoder = _audio().WyomingDecoder()
+            async for request in _native_requests(reader, decoder):
                 if request is None:
                     writer.write(encode_wyoming_event("info", build_wyoming_info_payload()))
                 else:

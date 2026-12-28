@@ -39,6 +39,7 @@ from eva.adapters.connectors.telegram import (
     probe_telegram_bot_username,
 )
 from eva.adapters.objects.identity_verifier import load_current_identity_pack
+from eva.application.task_runtime import engine as _appliance_engine
 from eva.application.appliance_setup import (
     CHARACTER_PRESETS,
     DASHBOARD_DOCUMENT_PATHS,
@@ -207,25 +208,7 @@ def _hash_pairing_secret(secret: str, salt_hex: str) -> str:
 
 
 def is_local_network_client(remote_host: str | None) -> bool:
-    """Permit only loopback, RFC1918 private LAN, link-local, or ULA IPv6 clients."""
-    if not remote_host:
-        return True
-    candidate = remote_host.strip()
-    if candidate.startswith("[") and "]" in candidate:
-        candidate = candidate[1 : candidate.index("]")]
-    if "%" in candidate:
-        candidate = candidate.split("%", 1)[0]
-    try:
-        addr = ipaddress.ip_address(candidate)
-    except ValueError:
-        return candidate in {"localhost", "testclient"}
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    return bool(
-        addr.is_loopback
-        or addr.is_private
-        or addr.is_link_local
-    )
+    return _appliance_engine().client_permitted(remote_host, False)
 
 
 _LAN_IPV4_CACHE: tuple[float, list[str]] | None = None
@@ -622,56 +605,18 @@ class ApplianceSetupService:
         return hashlib.sha256(session_cookie.encode("utf-8")).hexdigest()
 
     def _load_persisted_sessions(self) -> None:
-        raw = _read_json_if_present(self._sessions_path())
-        if not isinstance(raw, dict) or not isinstance(raw.get("sessions"), dict):
-            return
-        now_wall = int(time.time())
-        now_mono = self._clock()
-        for tok_sha, exp_val in raw["sessions"].items():
-            if (
-                isinstance(tok_sha, str)
-                and len(tok_sha) == 64
-                and isinstance(exp_val, int)
-                and not isinstance(exp_val, bool)
-                and exp_val > now_wall
-            ):
-                rem = exp_val - now_wall
-                self._sessions[tok_sha] = now_mono + rem
-                self._session_wall_expiries[tok_sha] = exp_val
-        # Older stores only have sessions. Keep those cookies valid, without
-        # guessing which physical device a browser cookie belongs to.
-        devices = raw.get("paired_devices")
-        if isinstance(devices, dict):
-            seen_ids: set[str] = set()
-            for tok_sha, entry in devices.items():
-                if tok_sha not in self._sessions or not isinstance(entry, dict):
-                    continue
-                grant_id, label, mode = (entry.get(k) for k in ("grant_id", "label", "form_factor"))
-                if (isinstance(grant_id, str) and _PAIRED_SESSION_GRANT.fullmatch(grant_id)
-                        and grant_id not in seen_ids and isinstance(label, str) and 0 < len(label) <= 80
-                        and isinstance(mode, str) and mode in _SESSION_FORMS):
-                    self._paired_devices[tok_sha] = _ApplianceDevice(grant_id, label, mode)
-                    seen_ids.add(grant_id)
+        self._sessions, self._session_wall_expiries, self._paired_devices = (
+            _appliance_engine().restore_sessions(
+                _read_json_if_present(self._sessions_path()), int(time.time()), self._clock(),
+                _SESSION_FORMS, _ApplianceDevice,
+            )
+        )
 
     def _persist_sessions_unlocked(self) -> None:
-        now_wall = int(time.time())
-        active = {
-            k: int(v)
-            for k, v in self._session_wall_expiries.items()
-            if isinstance(v, int) and v > now_wall
-        }
-        # Keep bounded to 32 most recent browser sessions
-        if len(active) > 32:
-            top_keys = sorted(active, key=lambda k: active[k], reverse=True)[:32]
-            active = {k: active[k] for k in top_keys}
-        devices = {k: v for k, v in self._paired_devices.items() if k in active}
-        _write_json_private(
-            self._sessions_path(),
-            {"contract": "EvaApplianceSessions/v1", "sessions": active, "paired_devices": {
-                k: {"grant_id": v.grant_id, "label": v.label, "form_factor": v.form_factor}
-                for k, v in devices.items()
-            }},
+        active, devices, snapshot = _appliance_engine().persist_sessions(
+            self._session_wall_expiries, self._paired_devices, int(time.time()),
         )
+        _write_json_private(self._sessions_path(), snapshot)
         # A tracked session must not stay valid without its management record
         # when the existing retention cap or expiry removes it.
         for key in self._paired_devices.keys() - devices.keys():
@@ -713,25 +658,17 @@ class ApplianceSetupService:
         now = self._clock()
         now_wall = int(time.time())
         with self._lock:
-            expired = [key for key, exp in self._sessions.items() if exp <= now]
-            for key in expired:
-                self._sessions.pop(key, None)
-                self._session_wall_expiries.pop(key, None)
-                self._paired_devices.pop(key, None)
-            expiry = self._sessions.get(tok_sha)
-            if expiry is None or expiry <= now:
-                return False
-            prev_wall = self._session_wall_expiries.get(tok_sha, 0)
-            new_ttl = max(_SESSION_TTL_SECONDS, prev_wall - now_wall)
-            self._sessions[tok_sha] = now + new_ttl
-            if prev_wall - now_wall < (_SESSION_TTL_SECONDS - 1800):
-                self._session_wall_expiries[tok_sha] = now_wall + _SESSION_TTL_SECONDS
+            valid, refresh = _appliance_engine().renew_session(
+                self._sessions, self._session_wall_expiries, self._paired_devices,
+                tok_sha, now, now_wall, _SESSION_TTL_SECONDS,
+            )
+            if refresh:
                 threading.Thread(
                     target=self._persist_sessions_safe_bg,
                     name="eva-session-flush",
                     daemon=True,
                 ).start()
-            return True
+            return valid
 
     def _persist_sessions_safe_bg(self) -> None:
         try:
@@ -762,18 +699,7 @@ class ApplianceSetupService:
         return session_id
 
     def exchange_loopback_session(self, *, remote_host: str | None) -> str:
-        cand = (remote_host or "").strip()
-        if cand.startswith("[") and "]" in cand:
-            cand = cand[1 : cand.index("]")]
-        if "%" in cand:
-            cand = cand.split("%", 1)[0]
-        try:
-            addr = ipaddress.ip_address(cand)
-        except ValueError as exc:
-            raise ApplianceSetupError("alleen lokaal op deze pc toegestaan", status_code=403) from exc
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-            addr = addr.ipv4_mapped
-        if not addr.is_loopback:
+        if not _appliance_engine().client_permitted(remote_host, True):
             raise ApplianceSetupError("alleen lokaal op deze pc toegestaan", status_code=403)
         with self._lock:
             return self._issue_session_unlocked(self._clock())

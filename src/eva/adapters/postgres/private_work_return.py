@@ -93,11 +93,11 @@ class PrivateWorkReturnStore:
         self.service.validate_authority(turn)
         if not self.service.available_for(turn):
             raise ValueError("private return authority unavailable")
-        voice = turn.conversation_id.startswith('voice:')
-        from eva.application.channel_routes import is_whatsapp_conversation
-        if (not voice and turn.conversation_id != 'dashboard:' + str(self.service.principal_binding_id)
-                and not is_whatsapp_conversation(turn.conversation_id)):
+        from eva.application.channel_routes import private_return_route
+        channel = private_return_route(turn, self.service.principal_binding_id)
+        if channel is None:
             raise ValueError("private return route unavailable")
+        voice = channel == "voice"
         if operation not in {'open', 'ensure_open', 'close', 'renew', 'poll', 'authorize', 'ack', 'history', 'replay'}:
             raise ValueError("unknown return operation")
         if voice and operation in {'history', 'replay'}:

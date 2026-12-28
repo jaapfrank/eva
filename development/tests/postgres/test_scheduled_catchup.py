@@ -234,3 +234,24 @@ def test_skip_retains_the_previous_job_for_the_next_valid_round(database):
     assert "catch_up" not in current
     fresh = service.store.load(current["work_id"], **service._owner)
     assert "Processed item 49" in fresh.spec.task and len(_runs(service)) == 2
+
+
+def test_native_window_keeps_microsecond_grace_and_original_reservation():
+    from eva.application.task_runtime import engine
+
+    due = parse_utc_timestamp("2026-03-28T07:00:00Z")
+    next_day = parse_utc_timestamp("2026-03-29T06:00:00Z")
+    calendar = {"repeat_minutes": {"daily_at": "08:00", "timezone": "Europe/Amsterdam", "grace_minutes": 5}}
+    interval = {"repeat_minutes": 1380, "grace_minutes": 5}
+    assert engine().SCHEDULING_VERSION == 1
+    for request in (calendar, interval):
+        boundary = next_day + 5 * MINUTE
+        assert catchup.expired(due, request, boundary, boundary) is None
+        late = boundary + timedelta(microseconds=1)
+        assert catchup.expired(due, request, boundary, late) == {
+            "from_utc": utc(due), "latest_utc": utc(next_day), "expired_count": 2,
+            "due_count": 2, "decision": "skipped",
+        }
+        assert catchup._window(due, request, late)["expired_count"] == 2
+        frozen = catchup.expired(due, request, due, next_day)
+        assert frozen["latest_utc"] == utc(due) and frozen["due_count"] == 1

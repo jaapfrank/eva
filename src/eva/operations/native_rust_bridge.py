@@ -1,9 +1,7 @@
-"""Optional zero-GIL `ctypes` bridge to `libeva_native_rs` (`native/eva-native-rs`, #14, #281).
+"""Optional low-level audio, speaker and device bindings for the appliance.
 
-Automatically loads the compiled Rust shared library when present (e.g.
-`/usr/local/lib/eva2/libeva_native_rs.so` on WSL/Linux or `EVA_NATIVE_RS_LIB`) and
-falls back cleanly to pure Python when absent (e.g. Windows dev machines without a
-compiled `.dll`).
+Policy decisions and stream decoding use the required PyO3 modules. The edge
+library exposes the same policy kernel for native clients and diagnostics.
 """
 
 from __future__ import annotations
@@ -19,77 +17,6 @@ _LOAD_LOCK = threading.Lock()
 _LOADED_ATTEMPTED = False
 _NATIVE_LIB: ctypes.CDLL | None = None
 _POLICY_ABI_READY = False
-
-
-class _WyomingReply(ctypes.Structure):
-    _fields_ = [
-        ("used", ctypes.c_size_t),
-        ("pcm", ctypes.c_void_p),
-        ("size", ctypes.c_size_t),
-        ("language", ctypes.c_void_p),
-        ("language_len", ctypes.c_size_t),
-    ]
-
-
-_WYOMING_ABI = ("eva_wyoming_open_v1", "eva_wyoming_feed_v1", "eva_wyoming_clear_v1", "eva_wyoming_close_v1")
-
-
-def _bind_wyoming(lib: ctypes.CDLL) -> None:
-    if not all(hasattr(lib, name) for name in _WYOMING_ABI):
-        return
-    lib.eva_wyoming_open_v1.argtypes = []
-    lib.eva_wyoming_open_v1.restype = ctypes.c_void_p
-    lib.eva_wyoming_feed_v1.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
-                                      ctypes.POINTER(_WyomingReply)]
-    lib.eva_wyoming_feed_v1.restype = ctypes.c_int32
-    for func in (lib.eva_wyoming_clear_v1, lib.eva_wyoming_close_v1):
-        func.argtypes = [ctypes.c_void_p]
-        func.restype = None
-
-
-class NativeWyoming:
-    """One bounded decoder per connection. Never hold a borrowed pointer across an await."""
-
-    def __init__(self, lib: ctypes.CDLL) -> None:
-        self._lib = lib
-        self._lock = threading.Lock()
-        self._handle = lib.eva_wyoming_open_v1()
-        if not self._handle:
-            raise MemoryError("Cannot create Wyoming decoder")
-
-    def close(self) -> None:
-        with self._lock:
-            if self._handle:
-                self._lib.eva_wyoming_close_v1(self._handle)
-                self._handle = None
-
-    def feed(self, packet: bytes) -> tuple[int, int, bytes, str]:
-        """Return consumed bytes, action, 16 kHz mono PCM and language."""
-        with self._lock:
-            if not self._handle or not isinstance(packet, bytes) or not 1 <= len(packet) <= 65536:
-                raise ValueError("invalid Wyoming input")
-            result = _WyomingReply()
-            action = self._lib.eva_wyoming_feed_v1(self._handle, packet, len(packet), ctypes.byref(result))
-            if action not in (0, 1, 2, 3) or not 1 <= result.used <= len(packet):
-                raise ValueError("invalid Wyoming stream")
-            if action != 2:
-                return result.used, action, b"", ""
-            try:
-                if (result.size > 1_440_000 or result.size % 2 or result.language_len > 64
-                        or (result.size and not result.pcm) or (result.language_len and not result.language)):
-                    raise ValueError("invalid Wyoming response")
-                pcm = ctypes.string_at(result.pcm, result.size) if result.size else b""
-                language = ctypes.string_at(result.language, result.language_len).decode() if result.language_len else "nl"
-                return result.used, action, pcm, language
-            finally:
-                self._lib.eva_wyoming_clear_v1(self._handle)
-
-
-def open_native_wyoming() -> NativeWyoming | None:
-    lib = get_native_rust_lib()
-    if lib is None or not all(hasattr(lib, name) for name in _WYOMING_ABI):
-        return None
-    return NativeWyoming(lib)
 
 
 class SileroFunctions(ctypes.Structure):
@@ -144,55 +71,7 @@ def _bind_policy_symbols(lib: ctypes.CDLL) -> bool:
         "eva_policy_decide_smart_home",
         "eva_policy_decide_cloud_failover",
     )
-    if any(getattr(lib, sym, None) is None for sym in required):
-        return False
-
-    lib.eva_policy_decide_access.argtypes = [
-        ctypes.c_uint8,
-        ctypes.c_uint64,
-        ctypes.c_uint8,
-        ctypes.c_uint8,
-        ctypes.c_uint8,
-        ctypes.c_uint64,
-    ]
-    lib.eva_policy_decide_access.restype = ctypes.c_int32
-
-    lib.eva_policy_decide_background_budget.argtypes = [
-        ctypes.c_uint64,
-        ctypes.c_uint64,
-        ctypes.c_uint64,
-        ctypes.c_uint64,
-        ctypes.c_uint64,
-        ctypes.c_uint64,
-        ctypes.c_uint64,
-        ctypes.c_uint8,
-    ]
-    lib.eva_policy_decide_background_budget.restype = ctypes.c_int32
-
-    lib.eva_policy_classify_ha_domain.argtypes = [
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-    ]
-    lib.eva_policy_classify_ha_domain.restype = ctypes.c_int32
-
-    lib.eva_policy_decide_smart_home.argtypes = [
-        ctypes.c_uint8,
-        ctypes.c_uint8,
-        ctypes.c_uint8,
-        ctypes.c_uint8,
-        ctypes.c_uint8,
-    ]
-    lib.eva_policy_decide_smart_home.restype = ctypes.c_int32
-
-    lib.eva_policy_decide_cloud_failover.argtypes = [
-        ctypes.c_uint8,
-        ctypes.c_uint8,
-        ctypes.c_uint8,
-        ctypes.c_uint8,
-        ctypes.c_uint8,
-    ]
-    lib.eva_policy_decide_cloud_failover.restype = ctypes.c_int32
-    return True
+    return all(getattr(lib, name, None) is not None for name in required)
 
 
 def get_native_rust_lib() -> ctypes.CDLL | None:
@@ -208,17 +87,6 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                     continue
                 try:
                     lib = ctypes.CDLL(str(path))
-                    lib.eva_pcm_normalize_16k_mono.argtypes = [
-                        ctypes.c_char_p,
-                        ctypes.c_size_t,
-                        ctypes.c_uint32,
-                        ctypes.c_uint32,
-                        ctypes.c_uint32,
-                        ctypes.c_char_p,
-                        ctypes.c_size_t,
-                    ]
-                    lib.eva_pcm_normalize_16k_mono.restype = ctypes.c_ssize_t
-
                     lib.eva_cosine_similarity_f64.argtypes = [
                         ctypes.POINTER(ctypes.c_double),
                         ctypes.POINTER(ctypes.c_double),
@@ -335,7 +203,6 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
                         voiceprint.restype = ctypes.c_int32
 
                     _POLICY_ABI_READY = _bind_policy_symbols(lib)
-                    _bind_wyoming(lib)
                     _NATIVE_LIB = lib
                     return _NATIVE_LIB
                 except OSError:
@@ -347,163 +214,6 @@ def get_native_rust_lib() -> ctypes.CDLL | None:
 
 def has_native_policy_abi() -> bool:
     return get_native_rust_lib() is not None and _POLICY_ABI_READY
-
-
-def native_policy_decide_access(
-    *,
-    role_code: int,
-    person_id: int,
-    guest_shield: bool,
-    mandate_valid: bool,
-    res_code: int,
-    target_person_id: int,
-) -> int | None:
-    lib = get_native_rust_lib()
-    if lib is None or not _POLICY_ABI_READY:
-        return None
-    if role_code < 0 or role_code > 255 or res_code < 0 or res_code > 255:
-        return -1
-    if person_id < 0 or target_person_id < 0:
-        return -1
-    if person_id > 0xFFFF_FFFF_FFFF_FFFF or target_person_id > 0xFFFF_FFFF_FFFF_FFFF:
-        return None
-    return int(
-        lib.eva_policy_decide_access(
-            role_code,
-            person_id,
-            1 if guest_shield else 0,
-            1 if mandate_valid else 0,
-            res_code,
-            target_person_id,
-        )
-    )
-
-
-def native_policy_decide_background_budget(
-    *,
-    max_tokens: int,
-    max_steps: int,
-    min_cooldown_sec: int,
-    tokens_spent: int,
-    steps_taken: int,
-    requested_tokens: int,
-    elapsed_cooldown_sec: int,
-    duplicate_payload: bool,
-) -> int | None:
-    lib = get_native_rust_lib()
-    if lib is None or not _POLICY_ABI_READY:
-        return None
-    vals = (
-        max_tokens,
-        max_steps,
-        min_cooldown_sec,
-        tokens_spent,
-        steps_taken,
-        requested_tokens,
-        elapsed_cooldown_sec,
-    )
-    if any(v < 0 for v in vals):
-        return -1
-    if any(v > 0xFFFF_FFFF_FFFF_FFFF for v in vals):
-        return None
-    return int(
-        lib.eva_policy_decide_background_budget(
-            max_tokens,
-            max_steps,
-            min_cooldown_sec,
-            tokens_spent,
-            steps_taken,
-            requested_tokens,
-            elapsed_cooldown_sec,
-            1 if duplicate_payload else 0,
-        )
-    )
-
-
-def native_policy_classify_ha_domain(raw_domain: str) -> int | None:
-    lib = get_native_rust_lib()
-    if lib is None or not _POLICY_ABI_READY:
-        return None
-    if not isinstance(raw_domain, str) or "\x00" in raw_domain:
-        return 2
-    try:
-        encoded = raw_domain.encode("utf-8", errors="strict")
-    except UnicodeEncodeError:
-        return 2
-    if not encoded or len(encoded) > 256:
-        return 2
-    return int(lib.eva_policy_classify_ha_domain(encoded, len(encoded)))
-
-
-def native_policy_decide_smart_home(
-    *,
-    role_code: int,
-    guest_shield: bool,
-    guest_mode: bool,
-    domain_class_code: int,
-    is_mutation: bool,
-) -> int | None:
-    lib = get_native_rust_lib()
-    if lib is None or not _POLICY_ABI_READY:
-        return None
-    if role_code < 0 or role_code > 255 or domain_class_code < 0 or domain_class_code > 255:
-        return -1
-    return int(
-        lib.eva_policy_decide_smart_home(
-            role_code,
-            1 if guest_shield else 0,
-            1 if guest_mode else 0,
-            domain_class_code,
-            1 if is_mutation else 0,
-        )
-    )
-
-
-def native_policy_decide_cloud_failover(
-    *,
-    auto_fallback_enabled: bool,
-    primary_on_cooldown: bool,
-    is_target_paid_api: bool,
-    target_ready: bool,
-    explicit_owner_override: bool,
-) -> int | None:
-    lib = get_native_rust_lib()
-    if lib is None or not _POLICY_ABI_READY:
-        return None
-    return int(
-        lib.eva_policy_decide_cloud_failover(
-            1 if auto_fallback_enabled else 0,
-            1 if primary_on_cooldown else 0,
-            1 if is_target_paid_api else 0,
-            1 if target_ready else 0,
-            1 if explicit_owner_override else 0,
-        )
-    )
-
-
-def native_pcm_normalize_16k_mono(
-    raw_pcm: bytes,
-    *,
-    sample_rate: int = 16000,
-    width: int = 2,
-    channels: int = 1,
-) -> bytes | None:
-    lib = get_native_rust_lib()
-    if lib is None:
-        return None
-    if not raw_pcm:
-        return b""
-    if not 8000 <= sample_rate <= 192000 or width not in (1, 2, 4) or not 1 <= channels <= 8:
-        return None
-    frames = len(raw_pcm) // (width * channels)
-    if not frames:
-        return b""
-    size = 2 * max(1, int(frames / (sample_rate / 16000.0)))
-    if size > 32_000_000:
-        return None
-    out_buf = ctypes.create_string_buffer(size)
-    n = lib.eva_pcm_normalize_16k_mono(raw_pcm, len(raw_pcm), sample_rate, width, channels, out_buf, size)
-    return out_buf.raw if n == size else None
 
 
 def native_fft_power_512(windowed: Sequence[float]) -> list[float] | None:

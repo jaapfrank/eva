@@ -11,6 +11,10 @@ fn space(ch: char) -> bool {
 
 #[pyfunction]
 pub(super) fn spoken_text(text: &str) -> String {
+    clean_markup(text, false)
+}
+
+fn clean_markup(text: &str, neural: bool) -> String {
     static RULES: LazyLock<[(Regex, &str); 6]> = LazyLock::new(|| {
         [
             (r"(?s)\x60\x60\x60.*?\x60\x60\x60", " "),
@@ -22,12 +26,35 @@ pub(super) fn spoken_text(text: &str) -> String {
         ]
         .map(|(pattern, replacement)| (Regex::new(pattern).unwrap(), replacement))
     });
+    static NEURAL: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
+        [
+            (r"\[([^\]]+)\]\(https?://[^)]+\)", "$1"),
+            (r"https?://[^\s\x1c-\x1f]+", ""),
+            (
+                r"[\u{1F1E6}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]+",
+                " ",
+            ),
+        ]
+        .map(|(pattern, replacement)| (Regex::new(pattern).unwrap(), replacement))
+    });
     let mut cleaned = Cow::Borrowed(text);
-    if text.contains(['\x60', '*', '#', '[']) {
-        for (regex, replacement) in RULES.iter() {
-            if let Cow::Owned(next) = regex.replace_all(&cleaned, *replacement) {
-                cleaned = Cow::Owned(next);
+    if neural || text.contains(['\x60', '*', '#', '[']) {
+        let mut apply = |rules: &[(Regex, &str)]| {
+            for (regex, replacement) in rules {
+                if let Cow::Owned(next) = regex.replace_all(&cleaned, *replacement) {
+                    cleaned = Cow::Owned(next);
+                }
             }
+        };
+        if neural {
+            // Neural TTS removes URLs before emphasis, then strips pictographs.
+            // Live captions retain bare URLs and accept relative Markdown links.
+            apply(&RULES[..2]);
+            apply(&NEURAL[..2]);
+            apply(&RULES[2..5]);
+            apply(&NEURAL[2..]);
+        } else {
+            apply(&RULES[..]);
         }
     }
     let mut out = String::with_capacity(cleaned.len());
@@ -243,4 +270,81 @@ pub(super) fn literal_parts(mut text: &str) -> PyResult<Vec<&str>> {
         text = &text[end..];
     }
     Ok(parts)
+}
+
+fn sentence_spaces(text: &str) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    text.match_indices(' ').filter_map(|(i, _)| {
+        (i > 0 && matches!(text.as_bytes()[i - 1], b'.' | b'!' | b'?')).then_some(i)
+    })
+}
+
+#[pyfunction]
+pub(super) fn clean_spoken_dutch(text: &str, max_chars: isize) -> String {
+    let mut clean = clean_markup(text, true);
+    if !clean
+        .chars()
+        .any(|c| c.is_ascii_alphanumeric() || ('À'..='ÿ').contains(&c))
+    {
+        return String::new();
+    }
+    let limit = if max_chars < 0 {
+        clean
+            .chars()
+            .count()
+            .saturating_sub(max_chars.unsigned_abs())
+    } else {
+        max_chars as usize
+    };
+    let Some((end, _)) = clean.char_indices().nth(limit) else {
+        return clean;
+    };
+    let head = &clean[..end];
+    let last = sentence_spaces(head).next_back();
+    let cut = match last {
+        Some(i) if head[..i].chars().count() > limit / 2 || max_chars < 0 => i,
+        None if max_chars < 0 => 0,
+        _ => head.rfind(' ').unwrap_or(end),
+    };
+    clean.truncate(cut);
+    clean
+}
+
+#[pyfunction]
+pub(super) fn split_spoken_dutch_chunks(text: &str, max_chunk_chars: isize) -> Vec<String> {
+    let clean = clean_spoken_dutch(text, 12000);
+    let bound = max_chunk_chars.max(120) as usize;
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut previous = 0;
+    for end in sentence_spaces(&clean).chain(std::iter::once(clean.len())) {
+        let mut part = &clean[start..end];
+        start = end + 1;
+        let length = part.chars().count();
+        if previous != 0 && previous + 1 + length <= bound {
+            if let Some(last) = out.last_mut() {
+                last.push(' ');
+                last.push_str(part);
+            }
+            previous += 1 + length;
+            continue;
+        }
+        // Split oversized sentences at a substantial clause, a space, or
+        // finally a Unicode character. Only the last piece can be joined.
+        while let Some((i, _)) = part.char_indices().nth(bound) {
+            let head = &part[..i];
+            let cut = head
+                .rfind(", ")
+                .filter(|&j| head[..j].chars().count() >= bound / 3)
+                .map(|j| j + 1)
+                .or_else(|| head.rfind(' '))
+                .unwrap_or(i);
+            out.push(part[..cut].trim().to_owned());
+            part = part[cut..].trim_start();
+        }
+        previous = part.chars().count();
+        if previous != 0 {
+            out.push(part.to_owned());
+        }
+    }
+    out
 }

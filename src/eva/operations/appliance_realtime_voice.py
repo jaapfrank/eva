@@ -218,59 +218,12 @@ def _load_owner_person_card_voice_lines() -> list[str]:
 
 def clean_spoken_dutch(text: str, *, max_chars: int = 12000) -> str:
     """Clean markdown, URLs, and emojis so neural TTS reads warm, natural Dutch prose without mid-sentence truncation."""
-    cleaned = re.sub(r"```[\s\S]*?```", " ", text or "")
-    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
-    cleaned = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", cleaned)
-    cleaned = re.sub(r"https?://\S+", "", cleaned)
-    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
-    cleaned = re.sub(r"\*([^*]+)\*", r"\1", cleaned)
-    cleaned = re.sub(r"^#+\s*", "", cleaned, flags=re.MULTILINE)
-    cleaned = re.sub(r"[\U0001F1E6-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+", " ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not re.search(r"[A-Za-z0-9À-ÿ]", cleaned):
-        return ""
-    if len(cleaned) <= max_chars:
-        return cleaned
-    clipped = cleaned[:max_chars]
-    last_sent = max(clipped.rfind(". "), clipped.rfind("! "), clipped.rfind("? "))
-    if last_sent >= max_chars // 2:
-        return clipped[: last_sent + 1].strip()
-    last_space = clipped.rfind(" ")
-    return (clipped[:last_space] if last_space > 0 else clipped).strip()
+    return voice_codec.require_native().clean_spoken_dutch(text or "", max_chars)
 
 
 def split_spoken_dutch_chunks(text: str, *, max_chunk_chars: int = 440) -> list[str]:
     """Split arbitrarily long spoken Dutch prose on clean sentence boundaries (`~350-480` chars per chunk)."""
-    clean = clean_spoken_dutch(text, max_chars=12000)
-    if not clean:
-        return []
-    bound = max(120, max_chunk_chars)
-    if len(clean) <= bound:
-        return [clean]
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
-    chunks: list[str] = []
-    current = ""
-    for sent in sentences:
-        if current:
-            if len(current) + 1 + len(sent) <= bound:
-                current = f"{current} {sent}"
-                continue
-            chunks.append(current)
-        rem = sent
-        while len(rem) > bound:
-            cut = rem.rfind(", ", 0, bound)
-            if cut < bound // 3:
-                cut = rem.rfind(" ", 0, bound)
-            if cut <= 0:
-                cut = bound
-            else:
-                cut += 1 if rem[cut] == "," else 0
-            chunks.append(rem[:cut].strip())
-            rem = rem[cut:].strip()
-        current = rem
-    if current:
-        chunks.append(current)
-    return chunks
+    return voice_codec.require_native().split_spoken_dutch_chunks(text or "", max_chunk_chars)
 
 
 def synthesize_neural_dutch_mp3(

@@ -156,16 +156,9 @@ _DESCRIPTIONS = {
 
 
 def _check_private_text(turn: ConversationTurn) -> None:
-    from eva.application.guest_conversation import guest_turn
-    from eva.application.voice_context import current_voice_context
+    from eva.application.channel_routes import private_text
 
-    channel, _, identity = turn.conversation_id.partition(":")
-    if (turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
-            or turn.project_id is not None or turn.observation_binding is not None
-            or turn.media_context is not None or turn.media_context_sha256 is not None
-            or guest_turn(turn) or current_voice_context() is not None
-            or not (channel == "dashboard" and identity or channel == "telegram"
-                    and identity.isascii() and identity.isdecimal() and not identity.startswith("0"))):
+    if not private_text(turn):
         raise ConversationConflict("this action requires the private owner text channel")
 
 

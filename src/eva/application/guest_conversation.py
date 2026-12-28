@@ -31,9 +31,9 @@ def guest_session(snapshot: Mapping[str, Any] | None) -> bool:
 
 
 def guest_turn(scope: Any) -> bool:
-    return getattr(scope, "principal_id", None) == "guest-room-visitor" or str(
-        getattr(scope, "conversation_id", "")
-    ).startswith("household:guest:")
+    from eva.application.task_runtime import engine
+
+    return engine().guest_turn(scope)
 
 
 def guest_reply(max_words: int) -> str:
