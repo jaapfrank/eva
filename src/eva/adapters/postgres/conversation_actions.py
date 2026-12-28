@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from eva.application.task_runtime import engine as _actions
 
-import asyncio
 import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -34,17 +33,7 @@ from eva.application.conversation import (
     ConversationExternalToolPort,
     ConversationTurn,
 )
-from eva.application.delivery import (
-    FanoutDeliveryRequest,
-    FanoutDeliveryResult,
-    FanoutDeliverySinkPort,
-    FanoutDeliveryWorker,
-)
-from eva.application.durable_goals import (
-    DurableGoalSpec,
-    DurableGoalState,
-    GoalWakeCondition,
-)
+from eva.application.delivery import FanoutDeliverySinkPort
 from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_json_bytes
 from eva.application.personal_interests import (
@@ -97,20 +86,8 @@ def isolated_conversation_tools(*names: str):
 _ACTION = "adopt_personal_interest"
 _ARGUMENT_KEYS = {"motivation", "next_exploration", "title"}
 _FANOUT_DELIVERY_ACTION = "deliver_test_message_fanout"
-_FANOUT_DELIVERY_ARGUMENT_KEYS = {"message", "recipients"}
 _DURABLE_GOAL_ACTION = "create_bounded_durable_goal"
-_DURABLE_GOAL_ARGUMENT_KEYS = {
-    "delivery_recipient",
-    "description",
-    "pivot",
-    "primary_instruction",
-    "wake_deadline",
-    "wake_expected_value",
-    "wake_field",
-    "wake_resource",
-}
 _DURABLE_GOAL_CANCEL_ACTION = "cancel_active_durable_goal"
-_DURABLE_GOAL_CANCEL_ARGUMENT_KEYS = {"reason"}
 _CURRENT_RESEARCH_ACTION = "research_current_options"
 _CURRENT_RESEARCH_ARGUMENT_KEYS = {"options", "question", "title"}
 _CURRENT_RESEARCH_LEGACY_ARGUMENT_KEYS = {"question", "title"}
@@ -204,25 +181,14 @@ class PostgresConversationActions:
     ) -> None:
         self._engine = engine
         self._initiative_adopter = initiative_adopter
-        self._external_tools = external_tools
+        self._external_tools = tuple(external_tools)
         self._native_research = native_research
-        external_action_names = tuple(
-            action_name
-            for provider in external_tools
-            for action_name in provider.action_names
-        )
-        if any(
-            not action_name or len(action_name) > 120
-            for action_name in external_action_names
-        ) or len(set(external_action_names)) != len(external_action_names):
-            raise ValueError(
-                "external conversation tool names are invalid or duplicated"
-            )
-        self._external_tool_by_action = {
-            action_name: provider
-            for provider in external_tools
-            for action_name in provider.action_names
-        }
+        self._external_tool_by_action: dict[str, ConversationExternalToolPort] = {}
+        for provider in self._external_tools:
+            for name in provider.action_names:
+                if not name or len(name) > 120 or name in self._external_tool_by_action:
+                    raise ValueError("external conversation tool names are invalid or duplicated")
+                self._external_tool_by_action[name] = provider
         self._research = research
         self._owner_research_steps = owner_research
         self._file_batch = file_batch
@@ -260,6 +226,7 @@ class PostgresConversationActions:
     def _step_tools(self, turn: ConversationTurn):
         return _actions().action_providers(self, turn)
 
+    _tool_scope = _TOOL_SCOPE
     requires_bound_read = True
 
     def can_continue_after(self, turn, receipt):
@@ -305,40 +272,10 @@ class PostgresConversationActions:
         return callable(eligible) and eligible(turn, receipts) is True
 
     def reuse_verified_action(self, turn):
-        if _TOOL_SCOPE.get() is not None:
-            return None
-        seen = set()
-        providers = (self._external_tool_by_action.values() if turn.audience.kind == "private_person"
-                     else self._step_tools(turn))
-        for provider in providers:
-            if id(provider) in seen:
-                continue
-            seen.add(id(provider))
-            reuse = getattr(provider, "reuse_verified_action", None)
-            if callable(reuse):
-                receipt = reuse(turn)
-                if receipt is not None:
-                    return receipt
-        return None
+        return _actions().action_reuse(self, turn)
 
     def select_explicit_command(self, turn, available):
-        """One registered provider may resolve a complete current-turn command."""
-        choice = None
-        seen = set()
-        for name in available:
-            provider = self._external_tool_by_action.get(name)
-            selector = getattr(provider, "explicit_action", None)
-            if not callable(selector) or id(provider) in seen:
-                continue
-            seen.add(id(provider))
-            call = selector(turn)
-            if call is None:
-                continue
-            if (choice is not None or not isinstance(call, ConversationActionCall)
-                    or call.name not in available or self._external_tool_by_action.get(call.name) is not provider):
-                return None
-            choice = call
-        return choice
+        return _actions().action_explicit(self, turn, available)
 
     def explicit_command_result(self, turn, receipt):
         provider = self._external_tool_by_action.get(receipt.call.name)
@@ -2071,168 +2008,6 @@ class PostgresConversationActions:
             },
         )
 
-    def _pending_durable_goal(
-        self, turn: ConversationTurn
-    ) -> ConversationActionReceipt | None:
-        if self._durable_goal_provider is None:
-            return None
-        state = self._durable_goal_store(turn).state(
-            self._durable_goal_id(turn), turn.principal_id
-        )
-        if state is None:
-            return None
-        call = ConversationActionCall(
-            self._durable_goal_call_id(turn),
-            _DURABLE_GOAL_ACTION,
-            self._durable_goal_arguments(state.spec),
-        )
-        return self._durable_goal_receipt(call, state, "already_scheduled")
-
-    def _execute_durable_goal(
-        self, turn: ConversationTurn, call: ConversationActionCall
-    ) -> ConversationActionReceipt:
-        if self._durable_goal_provider is None:
-            raise ConversationConflict("durable goal execution is unavailable")
-        arguments = self._validated_durable_goal_arguments(call.arguments)
-        request_text = turn.text.casefold()
-        if not any(
-            word in request_text for word in ("zodra", "wanneer", "wacht", "als")
-        ):
-            raise ConversationConflict(
-                "durable goal requires an explicit wake condition"
-            )
-        recipient = str(arguments["delivery_recipient"])
-        if recipient not in self._durable_goal_recipients:
-            raise ConversationConflict("durable goal recipient is not configured")
-        deadline = datetime.fromisoformat(
-            str(arguments["wake_deadline"]).replace("Z", "+00:00")
-        )
-        created_at = self._timestamp(turn)
-        if deadline <= created_at or deadline > created_at + timedelta(days=7):
-            raise ConversationConflict(
-                "durable goal deadline is outside 1 second..7 days"
-            )
-        goal = DurableGoalSpec(
-            goal_id=self._durable_goal_id(turn),
-            owner_id=turn.principal_id,
-            description=str(arguments["description"]),
-            primary_instruction=str(arguments["primary_instruction"]),
-            pivot_instruction=(
-                None
-                if arguments["pivot"] is None
-                else str(arguments["pivot"]["instruction"])  # type: ignore[index]
-            ),
-            suitability_field=(
-                None
-                if arguments["pivot"] is None
-                else str(arguments["pivot"]["suitability_field"])  # type: ignore[index]
-            ),
-            unsuitable_value=(
-                None
-                if arguments["pivot"] is None
-                else str(arguments["pivot"]["unsuitable_value"])  # type: ignore[index]
-            ),
-            delivery_recipient=recipient,
-            wake=GoalWakeCondition(
-                provider=self._durable_goal_provider,
-                resource=str(arguments["wake_resource"]),
-                field=str(arguments["wake_field"]),
-                expected_value=str(arguments["wake_expected_value"]),
-                deadline=deadline,
-            ),
-            created_at=created_at,
-        )
-        store = self._durable_goal_store(turn)
-        store.admit(goal)
-        store.schedule_wake(goal)
-        state = store.state(goal.goal_id, goal.owner_id)
-        if state is None:
-            raise ConversationConflict("durable goal was not persisted")
-        return self._durable_goal_receipt(call, state, "scheduled")
-
-    def _execute_durable_goal_cancellation(
-        self, turn: ConversationTurn, call: ConversationActionCall
-    ) -> ConversationActionReceipt:
-        if self._durable_goal_provider is None:
-            raise ConversationConflict("durable goal cancellation is unavailable")
-        if set(call.arguments) != _DURABLE_GOAL_CANCEL_ARGUMENT_KEYS:
-            raise ConversationConflict("durable goal cancellation fields differ")
-        reason = call.arguments.get("reason")
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > 240:
-            raise ConversationConflict("durable goal cancellation reason is invalid")
-        if not any(
-            word in turn.text.casefold() for word in ("annuleer", "stop", "hoeft niet")
-        ):
-            raise ConversationConflict("durable goal cancellation was not explicit")
-        store = self._durable_goal_store(turn)
-        owned = [
-            goal
-            for goal in store.waiting(observed_before=self._timestamp(turn), limit=32)
-            if goal.owner_id == turn.principal_id
-        ]
-        if len(owned) != 1:
-            raise ConversationConflict(
-                "durable goal cancellation requires exactly one active goal"
-            )
-        goal = owned[0]
-        store.cancel(
-            goal.goal_id,
-            goal.owner_id,
-            reason.strip(),
-            self._timestamp(turn),
-        )
-        state = store.state(goal.goal_id, goal.owner_id)
-        if state is None:
-            raise ConversationConflict("cancelled durable goal disappeared")
-        return ConversationActionReceipt(
-            call,
-            {
-                "contract": "EvaDurableGoalActionReceipt/v1",
-                "description": goal.description,
-                "disposition": "cancelled",
-                "goal_id": goal.goal_id,
-                "reason": reason.strip(),
-                "status": state.status,
-            },
-        )
-
-    @staticmethod
-    def _validated_durable_goal_arguments(
-        raw: dict[str, JsonValue],
-    ) -> dict[str, JsonValue]:
-        if set(raw) != _DURABLE_GOAL_ARGUMENT_KEYS:
-            raise ConversationConflict("durable goal fields differ")
-        required_strings = (
-            "delivery_recipient",
-            "description",
-            "primary_instruction",
-            "wake_deadline",
-            "wake_expected_value",
-            "wake_field",
-            "wake_resource",
-        )
-        if any(
-            not isinstance(raw.get(key), str)
-            or not str(raw[key]).strip()
-            or len(str(raw[key])) > 2000
-            for key in required_strings
-        ):
-            raise ConversationConflict("durable goal text fields are invalid")
-        pivot = raw.get("pivot")
-        if pivot is not None and (
-            not isinstance(pivot, dict)
-            or set(pivot) != {"instruction", "suitability_field", "unsuitable_value"}
-            or not all(
-                isinstance(value, str) and value.strip() for value in pivot.values()
-            )
-        ):
-            raise ConversationConflict("durable goal pivot is incomplete")
-        try:
-            datetime.fromisoformat(str(raw["wake_deadline"]).replace("Z", "+00:00"))
-        except ValueError as error:
-            raise ConversationConflict("durable goal deadline is invalid") from error
-        return dict(raw)
-
     @staticmethod
     def _durable_goal_id(turn: ConversationTurn) -> str:
         return (
@@ -2246,129 +2021,6 @@ class PostgresConversationActions:
                     }
                 )
             ).hexdigest()[:40]
-        )
-
-    @classmethod
-    def _durable_goal_call_id(cls, turn: ConversationTurn) -> str:
-        return (
-            "call:"
-            + hashlib.sha256(cls._durable_goal_id(turn).encode()).hexdigest()[:24]
-        )
-
-    @staticmethod
-    def _durable_goal_arguments(goal: DurableGoalSpec) -> dict[str, JsonValue]:
-        return {
-            "delivery_recipient": goal.delivery_recipient,
-            "description": goal.description,
-            "pivot": (
-                None
-                if goal.pivot_instruction is None
-                else {
-                    "instruction": goal.pivot_instruction,
-                    "suitability_field": goal.suitability_field,
-                    "unsuitable_value": goal.unsuitable_value,
-                }
-            ),
-            "primary_instruction": goal.primary_instruction,
-            "wake_deadline": goal.wake.deadline.isoformat().replace("+00:00", "Z"),
-            "wake_expected_value": goal.wake.expected_value,
-            "wake_field": goal.wake.field,
-            "wake_resource": goal.wake.resource,
-        }
-
-    @staticmethod
-    def _durable_goal_receipt(
-        call: ConversationActionCall,
-        state: DurableGoalState,
-        disposition: str,
-    ) -> ConversationActionReceipt:
-        goal = state.spec
-        return ConversationActionReceipt(
-            call,
-            {
-                "contract": "EvaDurableGoalActionReceipt/v1",
-                "delivery_recipient": goal.delivery_recipient,
-                "description": goal.description,
-                "disposition": disposition,
-                "goal_id": goal.goal_id,
-                "status": state.status,
-                "wake": goal.wake.to_payload(),
-            },
-        )
-
-    def _pending_fanout(
-        self, turn: ConversationTurn
-    ) -> ConversationActionReceipt | None:
-        if self._fanout_delivery is None:
-            return None
-        store = PostgresFanoutDeliveryStore(
-            self._engine,
-            tenant_id=turn.tenant_id,
-            installation_id=turn.installation_id,
-        )
-        request = store.find(
-            operation_id=self._fanout_operation_id(turn),
-            requested_by=turn.principal_id,
-        )
-        if request is None:
-            return None
-        result = asyncio.run(
-            FanoutDeliveryWorker(store, self._fanout_delivery).run(request)
-        )
-        call = ConversationActionCall(
-            self._fanout_call_id(turn),
-            _FANOUT_DELIVERY_ACTION,
-            {
-                "message": request.message,
-                "recipients": list(request.recipients),
-            },
-        )
-        return self._fanout_receipt(call, result)
-
-    def _execute_fanout(
-        self, turn: ConversationTurn, call: ConversationActionCall
-    ) -> ConversationActionReceipt:
-        if self._fanout_delivery is None:
-            raise ConversationConflict("fan-out delivery is unavailable")
-        arguments = self._validated_fanout_arguments(call.arguments)
-        recipients = tuple(arguments["recipients"])
-        request_text = turn.text.casefold()
-        if (
-            len(recipients) < 2
-            or not all(recipient.casefold() in request_text for recipient in recipients)
-            or not any(word in request_text for word in ("stuur", "bezorg", "lever"))
-        ):
-            raise ConversationConflict(
-                "fan-out delivery requires an explicit multi-recipient request"
-            )
-        request = FanoutDeliveryRequest(
-            operation_id=self._fanout_operation_id(turn),
-            requested_by=turn.principal_id,
-            message=str(arguments["message"]),
-            recipients=recipients,
-            created_at=self._timestamp(turn),
-        )
-        store = PostgresFanoutDeliveryStore(
-            self._engine,
-            tenant_id=turn.tenant_id,
-            installation_id=turn.installation_id,
-        )
-        result = asyncio.run(
-            FanoutDeliveryWorker(store, self._fanout_delivery).run(request)
-        )
-        return self._fanout_receipt(call, result)
-
-    @staticmethod
-    def _fanout_receipt(
-        call: ConversationActionCall, result: FanoutDeliveryResult
-    ) -> ConversationActionReceipt:
-        return ConversationActionReceipt(
-            call,
-            {
-                "contract": "EvaConversationActionReceipt/v1",
-                "durable": True,
-                **result.to_payload(),
-            },
         )
 
     def _link_to_conversation(
@@ -2517,31 +2169,6 @@ class PostgresConversationActions:
         return {"corrected_name": corrected_name.strip()}
 
     @staticmethod
-    def _validated_fanout_arguments(
-        raw: dict[str, JsonValue],
-    ) -> dict[str, JsonValue]:
-        if set(raw) != _FANOUT_DELIVERY_ARGUMENT_KEYS:
-            raise ConversationConflict("fan-out delivery has wrong fields")
-        message = raw.get("message")
-        recipients = raw.get("recipients")
-        if (
-            not isinstance(message, str)
-            or not message.strip()
-            or len(message) > 4096
-            or not isinstance(recipients, list)
-            or not 1 <= len(recipients) <= 8
-            or not all(
-                isinstance(item, str) and item.strip() and len(item) <= 160
-                for item in recipients
-            )
-        ):
-            raise ConversationConflict("fan-out delivery arguments are invalid")
-        normalized = [str(item).strip() for item in recipients]
-        if len(set(normalized)) != len(normalized):
-            raise ConversationConflict("fan-out delivery recipients are duplicated")
-        return {"message": message.strip(), "recipients": normalized}
-
-    @staticmethod
     def _validated_research_arguments(
         raw: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
@@ -2649,13 +2276,6 @@ class PostgresConversationActions:
     @staticmethod
     def _fanout_operation_id(turn: ConversationTurn) -> str:
         return _turn_id(turn, "fanout_delivery", "fanout-delivery:", "person")
-
-    @classmethod
-    def _fanout_call_id(cls, turn: ConversationTurn) -> str:
-        return (
-            "fanout-call:"
-            + hashlib.sha256(cls._fanout_operation_id(turn).encode()).hexdigest()[:32]
-        )
 
     @staticmethod
     def _research_operation_id(turn: ConversationTurn) -> str:

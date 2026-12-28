@@ -30,6 +30,9 @@ Er is **één** centrale Eva-identiteit en rechtenkern over alle kanalen heen. B
 
 | Laag | Verantwoordelijkheid |
 | :--- | :--- |
+| `native/eva-dialogue-rs` | Gesprekscyclus, planning, actiebeleid, doelregistratie en herstel van bezorging. De gekoppelde PostgreSQL-adapters bewaren de transacties. |
+| `native/eva-text-rs` | Tekst, selectie van toegelaten gereedschappen, spraakfilters en audioverwerking. |
+| `native/eva-worker-rs` | Haalt achtergrondwerk op en start de bijbehorende taakuitvoerder. |
 | `native/eva-policy-lean` (Lean 4) | Formeel wiskundig bewezen regels voor budgetplafonds, toestemmingsgrenzen en proactieve stilte (`0` `sorry`/`axiom`) |
 | `native/eva-edge-rs` & `eva-native-rs` (Rust) | Lichtgewicht edge-services (`~2 MB` RAM) voor loopback eigenaar-proxy, veilige credential-leasing en lokale audio/DSP |
 | `src/eva/contracts/` & `application/` | Getypeerde domeincontracten, `MemoryAudience`-isolatie, actuele mandaten, aandachtbeleid (`ResidentAttentionPolicy`) en gespreksregie |
@@ -51,3 +54,15 @@ Er is **één** centrale Eva-identiteit en rechtenkern over alle kanalen heen. B
    - Persoonlijke gegevens zijn inzichtelijk per bron en kunnen op elk moment gecorrigeerd of gewist worden (**Bron vergeten**).
    - Voor minderjarigen blijven persoonlijke profielen en biometrische kenmerken gesloten zonder expliciete, direct intrekbare toestemming van een geverifieerde ouder of voogd.
 5. **Gecontroleerde zelfontwikkeling en herstel** volgen de [AIDE²-praktijkloop](AIDE2-PRAKTIJK.md). Eva toetst eerst een vaardigheid binnen de bestaande rechten. Een kernvoorstel blijft apart tot na de gedragstests, beleidscontrole en imageproef.
+
+## Afhankelijkheden onderzoeken
+
+Maak vanuit de projectmap met `python3 development/tools/component_map.py /tmp/eva-map.html` een lokale kaart.
+Zoek op functie, klasse of bestand, volg inkomende en uitgaande verwijzingen en open de bijbehorende Git-versie.
+De kaart gebruikt dezelfde Python-importanalyse als de controle op bereikbaarheid en voegt Rust-modules en mogelijke PyO3-aanroepen toe.
+De indeling per onderwerp is een zoekhulp. Controleer bij verwijdering ook dynamische registratie, bronlijsten van werkprofielen, verpakkingsscripts en tests.
+Een bestand zonder gevonden verwijzingen kan bijvoorbeeld door een aparte dienst worden gestart.
+
+De kern valideert via `application/task_runtime.py` één versie van de Rust-bibliotheken.
+De aparte schermlezer controleert een eigen kopie in zijn geïsoleerde omgeving.
+Behandel broncode, werkprofielen, beide bibliotheken en die kopie als één installatie.

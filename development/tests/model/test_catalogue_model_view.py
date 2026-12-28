@@ -785,7 +785,8 @@ def test_checkpoint_does_not_interfere_with_short_tasks_errors_or_external_effec
         history = (*history[:-1], last)
     else:
         history = (*history, progress)
-    assert not PydanticConversationModel._research_checkpoint_due(history, available)
+    from eva.application.task_runtime import engine
+    assert not engine().research_checkpoint_due(history, available)
 
 
 def _working_note(call_id, revision, evidence, *, ids=("original-step",)):

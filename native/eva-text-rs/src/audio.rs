@@ -107,6 +107,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pcm_level, m)?)?;
     m.add_function(wrap_pyfunction!(pcm_floats, m)?)?;
     m.add_function(wrap_pyfunction!(pcm_cadence, m)?)?;
+    m.add_class::<PcmPacketizer>()?;
+    m.add_class::<DisplaySpeechWindow>()?;
     m.add_class::<WyomingDecoder>()?;
     m.add_function(wrap_pyfunction!(pcm_normalize, m)?)
 }
@@ -238,4 +240,85 @@ fn pcm_cadence<'p>(
         PyBytes::new(py, &output)
     };
     Some((result, counters.into()))
+}
+
+/// Packetize mono s16le without retaining the full resampled frame. A native
+/// microphone accepts complete frames only; display playback also sends EOF.
+#[pyclass(module = "eva_text_rs")]
+struct PcmPacketizer {
+    width: usize,
+    pending: Vec<u8>,
+}
+
+#[pymethods]
+impl PcmPacketizer {
+    #[new]
+    fn new(samples: usize) -> PyResult<Self> {
+        let width = samples
+            .checked_mul(2)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| PyValueError::new_err("Invalid PCM packet size"))?;
+        Ok(Self {
+            width,
+            pending: Vec::new(),
+        })
+    }
+
+    fn push<'py>(&mut self, py: Python<'py>, mut raw: &[u8]) -> Vec<Bytes<'py>> {
+        let mut packets = Vec::new();
+        if !self.pending.is_empty() {
+            let count = (self.width - self.pending.len()).min(raw.len());
+            self.pending.extend_from_slice(&raw[..count]);
+            raw = &raw[count..];
+            if self.pending.len() == self.width {
+                packets.push(PyBytes::new(py, &self.pending));
+                self.pending.clear();
+            }
+        }
+        let chunks = raw.chunks_exact(self.width);
+        self.pending.extend_from_slice(chunks.remainder());
+        packets.extend(chunks.map(|chunk| PyBytes::new(py, chunk)));
+        packets
+    }
+
+    fn finish<'py>(&mut self, py: Python<'py>) -> Vec<Bytes<'py>> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let tail = PyBytes::new(py, &self.pending);
+        self.pending.clear();
+        vec![tail]
+    }
+}
+
+/// Both buffered WAV and streamed display output finish after 320 ms of
+/// verified silence. The control event may precede the very first RTP word.
+#[pyclass(module = "eva_text_rs")]
+#[derive(Default)]
+struct DisplaySpeechWindow {
+    frames: usize,
+    first: Option<usize>,
+    last: Option<usize>,
+    tail: usize,
+}
+
+#[pymethods]
+impl DisplaySpeechWindow {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn observe(&mut self, pcm: &[u8], ended: bool) -> (Option<usize>, Option<usize>, bool, bool) {
+        let peak = speech_pcm::peak(pcm);
+        if peak > 14 {
+            self.first.get_or_insert(self.frames);
+            self.last = Some(self.frames);
+            self.tail = 0;
+        } else if self.first.is_some() && ended {
+            self.tail += pcm.len() / 2;
+        }
+        self.frames += 1;
+        (self.first, self.last, self.tail >= 7680, peak != 0)
+    }
 }

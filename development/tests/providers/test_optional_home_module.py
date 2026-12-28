@@ -131,12 +131,12 @@ class Block(importlib.abc.MetaPathFinder):
  def find_spec(self,name,*args):
   if 'home_assistant' in name:raise AssertionError('disabled module imported')
 sys.meta_path.insert(0,Block())
-from eva.adapters.model.tool_namespaces import function_defer_loading
+from eva.adapters.model.tool_namespaces import presentation_rules
 import json
 import httpx2
 from eva.adapters.model.codex_projection import project
 
-assert function_defer_loading("search_public_info") is False
+assert "search_public_info" in presentation_rules()[1]
 definition = {"type": "function", "name": "calendar_read", "description": "Read calendar", "parameters": {}}
 call = {"type": "function_call", "name": "calendar_read", "call_id": "previous", "arguments": "{}"}
 request = httpx2.Request("POST", "https://example.invalid/responses", json={

@@ -130,7 +130,7 @@ def test_a_clipped_or_unconfirmed_turn_never_becomes_a_verified_local_proposal()
 
 
 def test_draft_is_discoverable_for_a_request_to_mail_without_expanding_access():
-    from eva.adapters.model.tool_relevance import direct_candidates
+    from eva.adapters.model.tool_namespaces import direct_candidates
     from eva.providers.agentmail_drafts import DRAFT_ACTION, DRAFT_DESCRIPTOR
 
     text = "Wil je de inventarisatie naar mijn eigen e-mailadres mailen?"

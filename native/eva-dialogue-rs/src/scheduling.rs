@@ -14,6 +14,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SCHEDULING_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(schedule_normalize, m)?)?;
     m.add_function(wrap_pyfunction!(schedule_window, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_receipt, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_annotate, m)?)?;
     m.add_function(wrap_pyfunction!(schedule_next, m)?)?;
     m.add_function(wrap_pyfunction!(schedule_expired, m)?)?;
     m.add_function(wrap_pyfunction!(automation_times, m)?)?;
@@ -203,9 +205,7 @@ fn schedule_normalize<'p>(request: &Dict<'p>) -> PyResult<Dict<'p>> {
             .get_item("run_at")?
             .filter(|v| v.is_instance_of::<PyString>())
             .ok_or_else(|| invalid("daily work needs a UTC start"))?;
-        let due = py
-            .import(STAMPS)?
-            .call_method1("parse_utc_timestamp", (raw,))?;
+        let due = parse_stamp(&raw)?;
         let first = daily
             .day(&due)
             .and_then(|d| daily.on_date(&d))
@@ -236,8 +236,24 @@ fn schedule_normalize<'p>(request: &Dict<'p>) -> PyResult<Dict<'p>> {
     Ok(output)
 }
 
+fn parse_stamp<'p>(stamp: &Obj<'p>) -> PyResult<Obj<'p>> {
+    stamp
+        .py()
+        .import(STAMPS)?
+        .call_method1("parse_utc_timestamp", (stamp,))
+}
+
 #[pyfunction]
-fn schedule_next<'p>(due: &Obj<'p>, rule: &Obj<'p>, now: &Obj<'p>) -> PyResult<Obj<'p>> {
+#[pyo3(signature = (due, rule, now, *, created_at=None))]
+fn schedule_next<'p>(
+    due: &Obj<'p>,
+    rule: &Obj<'p>,
+    now: &Obj<'p>,
+    created_at: Option<&Obj<'p>>,
+) -> PyResult<Obj<'p>> {
+    // Recovery must not swallow slots missed after the original admission.
+    let admitted = created_at.map(parse_stamp).transpose()?;
+    let now = admitted.as_ref().unwrap_or(now);
     if let Ok(map) = rule.cast::<PyDict>() {
         return Daily::parse(map)?.next(if due.gt(now)? { due } else { now });
     }
@@ -312,6 +328,56 @@ impl<'p> Window<'p> {
 #[pyfunction]
 fn schedule_window<'p>(due: &Obj<'p>, request: &Dict<'p>, now: &Obj<'p>) -> PyResult<Dict<'p>> {
     Window::calculate(due, request, now)?.record(due)
+}
+
+/// Only missed minutes produce a receipt. A normal polling delay must
+/// leave the original task and its replay payload unchanged.
+#[pyfunction]
+fn schedule_receipt<'p>(due: &Obj<'p>, request: &Dict<'p>, now: &Obj<'p>) -> PyResult<Dict<'p>> {
+    let out = PyDict::new(due.py());
+    if let Some(rule) = request.get_item("repeat_minutes")? {
+        if rule.is_truthy()? && elapsed(now, due)? >= MINUTE {
+            out.set_item("catch_up", schedule_window(due, request, now)?)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Annotate only a frozen reservation. Website instructions must retain
+/// their terminal marker, and the task budget counts UTF-8 bytes.
+#[pyfunction]
+fn schedule_annotate<'p>(
+    task: &Bound<'p, PyString>,
+    reserved: &Dict<'p>,
+    marker: &str,
+) -> PyResult<Bound<'p, PyString>> {
+    let Some(info) = reserved.get_item("catch_up")?.filter(|v| !v.is_none()) else {
+        return Ok(task.clone());
+    };
+    let text = task.to_str()?;
+    if text.ends_with(marker) {
+        return Ok(task.clone());
+    }
+    let count = info.get_item("due_count")?;
+    let first = info.get_item("from_utc")?;
+    let window = if count.eq(1)? {
+        format!("het moment van {first}")
+    } else {
+        let last = info.get_item("latest_utc")?;
+        format!("{count} geplande momenten van {first} tot en met {last}")
+    };
+    let mut note = format!("\nInhaalronde voor {window}. ");
+    let expired = info.get_item("expired_count")?;
+    if expired.is_truthy()? {
+        note.push_str(&format!(
+            "Aantal verlopen momenten aan het begin van de periode is {expired}. "
+        ));
+    }
+    note.push_str("Controleer wat nog relevant is en wat al is afgehandeld. Geef één actuele uitkomst. Herhaal geen eerdere acties. Voer verlopen acties niet uit.");
+    if text.len() + note.len() > 16_384 {
+        return Ok(task.clone());
+    }
+    Ok(PyString::new(task.py(), &format!("{text}{note}")))
 }
 
 #[pyfunction]

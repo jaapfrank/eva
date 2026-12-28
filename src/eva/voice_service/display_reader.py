@@ -15,13 +15,14 @@ from importlib import import_module
 from typing import Any
 
 if __package__:
-    from eva.voice_service.pcm import peak_s16le
+    from eva.voice_service.pcm import _native, plane_s16le
 else:
     # Production invokes this file with -I. Load only its adjacent DSP helper
     # without extending sys.path or inheriting the caller's environment.
     from pathlib import Path
     from runpy import run_path
-    peak_s16le = run_path(str(Path(__file__).resolve().with_name("pcm.py")))["peak_s16le"]
+    _pcm = run_path(str(Path(__file__).resolve().with_name("pcm.py")))
+    _native, plane_s16le = _pcm["_native"], _pcm["plane_s16le"]
 
 # Quotation typography can differ between the submitted text and its echo.
 # Keep word boundaries, apostrophes, numbers and all other punctuation intact.
@@ -43,25 +44,16 @@ class TranscriptMismatch(ValueError):
 
 async def receive(track, frames, ended):
     resample = import_module("av").AudioResampler(format="s16", layout="mono", rate=24000)
-    first = last = None
-    tail = 0
+    window = _native().DisplaySpeechWindow()
     while True:
         for chunk in resample.resample(await track.recv()):
-            samples = bytes(chunk.planes[0])[:2 * chunk.samples]
+            samples = plane_s16le(chunk)
             frames.append(samples)
             if len(frames) > 3250:
                 raise ValueError("render limit")
-            if peak_s16le(samples) > 14:
-                last = len(frames) - 1
-                if first is None:
-                    first = last
-                tail = 0
-            elif first is not None and last is not None and ended.is_set():
-                # Only samples following verification count. RTP can lag
-                # far behind the control event, including at the first word.
-                tail += chunk.samples
-                if tail >= 24000 * 0.32:
-                    return first, last
+            first, last, finished, _ = window.observe(samples, ended.is_set())
+            if finished:
+                return first, last
 
 
 class Encoder:
@@ -89,14 +81,16 @@ class PcmPackets:
     """80 ms of 24 kHz mono s16le per line. Keep the final partial packet."""
 
     def __init__(self) -> None:
-        self.buffer = bytearray()
+        self.packets = _native().PcmPacketizer(1920)
 
     def send(self, frame: Any) -> None:
-        if frame is not None:
-            self.buffer.extend(bytes(frame.planes[0])[:2 * frame.samples])
-        while self.buffer and (frame is None or len(self.buffer) >= 3840):
-            print(base64.b64encode(self.buffer[:3840]).decode("ascii"), flush=True)
-            del self.buffer[:3840]
+        if frame is None:
+            blocks = self.packets.finish()
+        else:
+            samples = frame if isinstance(frame, bytes) else plane_s16le(frame)
+            blocks = self.packets.push(samples)
+        for block in blocks:
+            print(base64.b64encode(block).decode("ascii"), flush=True)
 
 
 async def stream_audio(track, submitted, matched, ended, *, pcm=False):
@@ -104,39 +98,35 @@ async def stream_audio(track, submitted, matched, ended, *, pcm=False):
     codec = PcmPackets() if pcm else Encoder()
     resample = import_module("av").AudioResampler(format="s16p", layout="mono", rate=24000)
     lead = deque(maxlen=5)
-    heard = False
-    tail = 0
+    window = _native().DisplaySpeechWindow()
     pending = []
     while True:
         for chunk in resample.resample(await track.recv()):
             if not submitted.is_set():
                 continue
-            samples = bytes(chunk.planes[0])[:2 * chunk.samples]
             chunk.pts = None
-            if peak_s16le(samples) > 14:
-                heard = True
-                tail = 0
-            elif not heard:
-                lead.append(chunk)
+            samples = plane_s16le(chunk)
+            first, _, finished, nonzero = window.observe(samples, ended.is_set())
+            output = samples if pcm else chunk
+            if first is None:
+                lead.append((output, nonzero))
                 continue
-            elif ended.is_set():
-                tail += chunk.samples
             if lead:
                 # The wall already schedules a jitter buffer. Keep soft onsets
                 # and one guard frame, without sending a packet of silence.
                 if pcm:
-                    while len(lead) > 1 and not any(bytes(lead[0].planes[0])[:2 * lead[0].samples]):
+                    while len(lead) > 1 and not lead[0][1]:
                         lead.popleft()
-                pending.extend(lead)
+                pending.extend(frame for frame, _ in lead)
                 lead.clear()
-            pending.append(chunk)
+            pending.append(output)
             if len(pending) > 125:
                 raise ValueError("unconfirmed speech")
             if matched.is_set():
                 for frame in pending:
                     codec.send(frame)
                 pending.clear()
-            if tail >= 7680:
+            if finished:
                 codec.send(None)
                 return
 

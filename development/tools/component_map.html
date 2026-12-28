@@ -1,0 +1,87 @@
+<!doctype html><html lang="nl"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Eva · Afhankelijkheden</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1520px;padding:24px;background:#f3f5f4;color:#172d32;font:15px/1.5 system-ui}
+h1,h2,h3,p{margin:0 0 10px}h1{font-size:clamp(24px,3vw,38px);letter-spacing:-.04em}h2{font-size:19px}
+small,.muted{color:#4b6269}header,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}
+input,select,button,.card{border:1px solid #d4dfdc;background:white;color:inherit;font:inherit;border-radius:8px;padding:9px}
+input{flex:1;min-width:170px}button,a,[role=button]{cursor:pointer}button:hover,button.sel{background:#d9f4e9}button.sel{border-color:#11705e}
+a,b{color:#086a5f}main{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(320px,1fr);gap:16px;margin:18px 0}
+.card{padding:18px;border-radius:14px;min-width:0}svg{width:100%;display:block}svg text{font:13px system-ui;fill:#123338}
+svg g:hover rect,svg g:focus rect{stroke:#12806e;stroke-width:2}#list{height:455px;overflow:auto;margin-top:12px}
+#list button,.links button{font-size:14px;width:100%;text-align:left;margin-bottom:5px;overflow-wrap:anywhere}
+#info{overflow-wrap:anywhere}.links{display:grid;grid-template-columns:1fr 1fr;gap:16px}.links section{max-height:405px;overflow:auto}
+summary{cursor:pointer}code{color:#155a53}.rust{color:#99470d}#totals{margin:8px 0 14px}#totals span{font-size:21px;font-weight:650}
+@media(max-width:900px){main,.links{grid-template-columns:1fr}body{padding:12px}#list{height:270px}.card{padding:12px}}
+</style>
+<header><h1>Eva · Afhankelijkheden</h1><code id="version"></code></header>
+<p>Volg de verbindingen tussen onderdelen. Kies een bestand voor de broncode, inkomende verwijzingen en afhankelijkheden.</p>
+<div id="totals" class="row"></div>
+<main><article class="card"><h2 id="heading"></h2><p id="subtitle" class="muted"></p><svg viewBox="0 0 640 540" id="web" aria-label="Verbindingen per onderdeel"></svg>
+<small>De lijndikte geeft het aantal verbonden bestandsparen aan. De groep in het midden telt ook interne verbindingen mee in de bestandsdetails.</small></article>
+<article class="card"><div class="row"><input type="search" id="query" placeholder="Bestand, functie of klasse" aria-label="Zoeken">
+<button id="reset">Alles tonen</button></div><div class="row" style="margin:10px 0">
+<select id="group" aria-label="Onderdeel"><option value="">Alle onderdelen</option></select>
+<select id="lang" aria-label="Taal"><option value="">Beide talen</option><option>Rust</option><option>Python</option></select>
+<select id="order" aria-label="Sortering"><option>Meeste verbindingen</option><option>Meeste regels</option><option>Zonder inkomende link</option><option>Taalovergang</option><option>Wederzijdse verwijzing</option></select></div>
+<b id="count"></b><div id="list"></div></article></main>
+<article class="card" id="info"></article>
+<p style="margin-top:16px"><b>Leeswijzer</b> · De indeling volgt bestandsnamen. Eén bestand kan meerdere taken hebben. Python-imports, Rust-modules en verwijzingen naar Python zijn statisch gelezen. Een unieke PyO3-functienaam geeft een mogelijke koppeling. Dynamische aanroepen, registratie, configuratie, ingebedde webcode en externe diensten zijn niet volledig zichtbaar. Een bestand zonder inkomende verbinding kan dus wel degelijk gebruikt worden. De aantallen omvatten fysieke regels in src/eva en native/*/src.</p>
+<script>
+const [rev,dirty,rows,edges]=/*DATA*/, $=id=>document.getElementById(id);
+const groups=[...new Set(rows.map(r=>r[1]))].sort(), incoming=rows.map(()=>new Map), outgoing=rows.map(()=>new Map);
+const language=i=>rows[i][0].endsWith('.rs')?'Rust':'Python',format=n=>n.toLocaleString('nl-NL');
+function add(m,i,label){if(!m.has(i))m.set(i,[]);m.get(i).push(label)}
+for(const [a,b,t] of edges){add(outgoing[a],b,t);add(incoming[b],a,t)}
+function tag(parent,type,text,cls=''){let el=document.createElement(type);el.className=cls;el.textContent=text;parent.append(el);return el}
+const indices=rows.map((_,i)=>i),degree=i=>incoming[i].size+outgoing[i].size;
+$('version').textContent=rev.slice(0,8)+(dirty?' · lokale wijzigingen':' · Git');
+for(const [n,t] of [[rows.length,'bestanden'],[incoming.reduce((n,m)=>n+m.size,0),'gerichte bestandsparen'],...['Python','Rust'].map(l=>[indices.filter(i=>language(i)===l).reduce((n,i)=>n+rows[i][2],0),'regels '+l])]){
+ tag($('totals'),'span',format(n));tag($('totals'),'small',t)}
+groups.forEach(g=>$('group').add(new Option(g,g)));
+function svg(parent,type,attrs,text){
+ const e=document.createElementNS('http://www.w3.org/2000/svg',type);
+ for(const k in attrs)e.setAttribute(k,attrs[k]);if(text)e.textContent=text;parent.append(e);return e}
+function draw(){
+ const focus=$('group').value||'Kern',web=$('web'),others=groups.filter(g=>g!==focus);web.replaceChildren();
+ const selected=indices.filter(i=>rows[i][1]===focus);
+ $('heading').textContent=focus+' · '+selected.length+' bestanden';
+ $('subtitle').textContent='Kies een groep om in te zoomen. Per groep zie je het aantal verbindingen met '+focus+'.';
+ function block(x,y,g,n,main){
+ const box=svg(web,'g',{transform:'translate('+x+','+y+')',role:'button',tabindex:0});
+ svg(box,'rect',{x:-69,y:-24,width:138,height:48,rx:10,fill:main?'#a7eed6':'#f3f6f7',stroke:'#cbdad6'});
+ svg(box,'text',{y:-3,'text-anchor':'middle'},g);svg(box,'text',{y:15,'text-anchor':'middle'},n);
+ box.onclick=()=>{$('group').value=g;refresh()};box.onkeydown=e=>{if(e.key==='Enter')box.onclick()}}
+ const side=Math.ceil((others.length-6)/2),points=[[95,30],[320,30],[545,30],[95,510],[320,510],[545,510]];
+ for(let i=1;i<=side;i++)for(const x of [78,562])points.push([x,30+480*i/(side+1)]);
+ const positions=others.map((g,i)=>{const [x,y]=points[i];
+ const n=selected.reduce((v,j)=>v+[...incoming[j].keys(),...outgoing[j].keys()].filter(k=>rows[k][1]===g).length,0);
+ if(n)svg(web,'line',{x1:320,y1:270,x2:x,y2:y,stroke:'#6ab6a7','stroke-width':Math.min(14,Math.sqrt(n)),opacity:.65});
+ return [x,y,g,String(n)]});
+ positions.forEach(p=>block(...p));block(320,270,focus,format(selected.reduce((n,i)=>n+rows[i][2],0))+' regels',true)}
+function file(parent,i,labels){
+ const [p,g,n,entry]=rows[i],button=tag(parent,'button','',i===active?'sel':'');
+ tag(button,'strong',p.split('/').pop(),language(i)==='Rust'?'rust':'');tag(button,'small',' · '+format(n)+' regels · '+g);
+ tag(button,'div',labels?(incoming[active].has(i)&&outgoing[active].has(i)?'↔ ':'')+labels.join(' · '):p+' · '+incoming[i].size+' in / '+outgoing[i].size+' uit'+(entry?' · ingang':''),'muted');
+ button.onclick=()=>{active=i;detail();$('info').scrollIntoView({block:'start'});list()}}
+let active=rows.findIndex(r=>r[0].endsWith('/tool_namespaces.py'));
+function detail(){
+ const box=$('info');box.replaceChildren();const [p,g,n,entry,names]=rows[active];
+ tag(box,'h2',p);const a=tag(box,'a','Open op GitHub ↗');a.href='https://github.com/jaapfrank/eva/blob/'+rev+'/'+p;
+ tag(box,'span',' · '+g+' · '+language(active)+' · '+n+' regels'+(entry?' · ingang':''));
+ const d=tag(box,'details','');tag(d,'summary','Functies en typen');tag(d,'code',names||'Geen namen herkend');
+ const cols=tag(box,'div','','links');
+ for(const [m,title] of [[incoming[active],'Verwijzingen hiernaartoe'],[outgoing[active],'Hangt af van']]){
+ const side=tag(cols,'section','');tag(side,'h3',title+' · '+m.size);for(const [i,t] of m)file(side,i,t)}}
+function list(){
+ const q=$('query').value.trim().toLowerCase(),g=$('group').value,l=$('lang').value,o=$('order').selectedIndex;
+ let hits=indices.filter(i=>(!l||language(i)===l)&&(!g||rows[i][1]===g)&&(!q||(rows[i][0]+' '+rows[i][4]).toLowerCase().includes(q))
+ &&(o!==2||!incoming[i].size)&&(o!==3||[...incoming[i].keys(),...outgoing[i].keys()].some(j=>language(i)!==language(j)))&&(o!==4||[...outgoing[i].keys()].some(j=>incoming[i].has(j))));
+ hits.sort((a,b)=>o===1?rows[b][2]-rows[a][2]:degree(b)-degree(a));
+ $('count').textContent=hits.length+' bestanden · '+format(hits.reduce((n,i)=>n+rows[i][2],0))+' regels';
+ $('list').replaceChildren();hits.forEach(i=>file($('list'),i))}
+function refresh(){draw();list();$('list').scrollTop=0}
+$('query').oninput=list;for(const k of ['lang','order','group'])$(k).onchange=refresh;
+$('reset').onclick=()=>{$('query').value='';for(const k of ['lang','order','group'])$(k).selectedIndex=0;refresh()};
+refresh();detail();
+</script></html>

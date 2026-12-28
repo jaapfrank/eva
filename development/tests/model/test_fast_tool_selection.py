@@ -3,7 +3,7 @@ from dataclasses import replace
 
 from eva.adapters.connectors.home_assistant_api import HomeAssistantApiTool
 from eva.adapters.model.pydantic_conversation import PydanticConversationModel
-from eva.adapters.model.tool_relevance import direct_candidates, preference_for_turn
+from eva.adapters.model.tool_namespaces import direct_candidates, preference_for_turn
 from eva.application.conversation import ConversationActionCall as Call, ConversationActionReceipt as Receipt
 from eva.application.tool_vocabulary import RecentToolHint
 from eva.application.voice_context import VoiceContext, voice_context

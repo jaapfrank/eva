@@ -18,6 +18,10 @@ memchr = "2"
 base64 = "0.23.1"
 fancy-regex = "=0.22.0"
 pyo3 = { version = "=0.30.1", features = ["extension-module", "abi3-py312"] }
+# Match the Unicode 15.0 tables used by the appliance Python 3.12 runtime.
+unicode-normalization = "=0.1.22"
+unicode-properties = { version = "=0.1.0", default-features = false, features = ["general-category"] }
+regex = "1.13.2"
 
 [profile.release]
 lto = "thin"

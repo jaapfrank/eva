@@ -4,7 +4,7 @@ from hashlib import sha256
 
 import pytest
 
-from eva.adapters.model import receipt_context as context
+from eva.application import task_runtime
 from eva.adapters.model.pydantic_conversation import PydanticConversationModel as Model
 from eva.contracts.canonical_json import canonical_json_bytes
 from tests.model.test_catalogue_model_view import (
@@ -15,7 +15,7 @@ from tests.model.test_preparation_efficiency import phase_input, preparation_cas
 
 @pytest.fixture
 def native():
-    return context.renderer()
+    return task_runtime.engine()
 
 
 def test_overlaps_preserve_current_anchors_and_uncertain_outputs(native):

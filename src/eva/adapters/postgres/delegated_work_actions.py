@@ -203,9 +203,9 @@ def _check_schedule(turn: ConversationTurn, operation: str, schedule) -> None:
         return
     if operation != "schedule_digital":
         raise ConversationConflict("a resumption cannot set an interval")
-    from eva.adapters.postgres.scheduled_catchup import normalize
+    from eva.application.task_runtime import engine
     try:
-        interval = normalize(schedule).get("repeat_minutes")
+        interval = engine().schedule_normalize(schedule).get("repeat_minutes")
     except ValueError as exc:
         raise ConversationConflict("repeating work needs a valid catch-up policy") from exc
     basis = schedule.get("repeat_basis")

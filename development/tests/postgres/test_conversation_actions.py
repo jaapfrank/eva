@@ -23,6 +23,7 @@ from eva.adapters.postgres.external_conversation_tools import (
 )
 from eva.adapters.postgres.operational_timeline import TimelineEvent
 from eva.application.conversation import (
+    ConversationConflict,
     ConversationActionCall,
     ConversationActionReceipt,
     ConversationClarificationRequired,
@@ -261,6 +262,10 @@ def test_fanout_action_reports_each_sink_without_resending_successes(
             self.request = request
             return "admitted"
 
+        def find(self, *, operation_id, requested_by):
+            assert self.request and (self.request.operation_id, self.request.requested_by) == (operation_id, requested_by)
+            return self.request
+
         def result_for(self, request, recipient):  # type: ignore[no-untyped-def]
             assert request == self.request
             return self.results.get(recipient)
@@ -310,16 +315,17 @@ def test_fanout_action_reports_each_sink_without_resending_successes(
     actions = PostgresConversationActions(
         sa.create_engine("sqlite://"), fanout_delivery=sink
     )
+    turn = ConversationTurn.private("tenant", "installation", "jaap", "conversation", "message-fanout",
+                                    "Stuur Controlebericht naar sink-a, sink-b en sink-c.", "2026-08-24T07:00:00Z")
+    for recipients, failure in ((["sink-a", " sink-a "], "duplicated"),
+                                (["sink-a", "someone-else"], "explicit"),
+                                (["sink-a", 1], "invalid")):
+        with pytest.raises(ConversationConflict, match=failure):
+            actions.execute(turn, ConversationActionCall("blocked", "deliver_test_message_fanout",
+                            {"message": "Test", "recipients": [*recipients]}))
+    assert not sink.calls
     receipt = actions.execute(
-        ConversationTurn.private(
-            "tenant",
-            "installation",
-            "jaap",
-            "conversation",
-            "message-fanout",
-            "Stuur Controlebericht naar sink-a, sink-b en sink-c.",
-            "2026-08-24T07:00:00Z",
-        ),
+        turn,
         ConversationActionCall(
             "call-fanout",
             "deliver_test_message_fanout",
@@ -332,6 +338,9 @@ def test_fanout_action_reports_each_sink_without_resending_successes(
 
     assert receipt.output["accepted_count"] == 2
     assert receipt.output["rejected_count"] == 1
+    pending = actions.pending(turn)
+    assert pending and pending.output == receipt.output and pending.call.arguments == receipt.call.arguments
+    assert pending.call.call_id.startswith("fanout-call:")
     assert sink.calls == ["sink-a", "sink-b", "sink-c"]
 
 
@@ -405,6 +414,13 @@ def test_durable_goal_action_persists_one_wake_and_explicit_cancel_stops_it(
         "wake_field": "ready",
         "wake_resource": "release-1",
     }
+    for delta, failure in (({"wake_deadline": "bad"}, "deadline is invalid"),
+                           ({"wake_deadline": "2026-09-01T08:00:00Z"}, "outside"),
+                           ({"delivery_recipient": "other"}, "not configured"),
+                           ({"pivot": {}}, "pivot is incomplete"), ({"more": True}, "fields differ")):
+        with pytest.raises(ConversationConflict, match=failure):
+            actions.execute(turn, ConversationActionCall("invalid", "create_bounded_durable_goal", arguments | delta))
+    assert store.schedules == 0
     receipt = actions.execute(
         turn,
         ConversationActionCall("call-goal", "create_bounded_durable_goal", arguments),
@@ -412,7 +428,16 @@ def test_durable_goal_action_persists_one_wake_and_explicit_cancel_stops_it(
 
     assert receipt.output["disposition"] == "scheduled"
     assert store.schedules == 1
-    assert actions.pending(turn).output["disposition"] == "already_scheduled"  # type: ignore[union-attr]
+    pending = actions.pending(turn)
+    assert pending and pending.output["disposition"] == "already_scheduled"
+    assert pending.call.arguments == arguments and store.schedules == 1
+    cancel = ConversationActionCall("no", "cancel_active_durable_goal", {"reason": "Stop"})
+    with pytest.raises(ConversationConflict, match="not explicit"):
+        actions.execute(turn, cancel)
+    with pytest.raises(ConversationConflict, match="exactly one"):
+        other = ConversationTurn.private("tenant", "installation", "other", "private", "other", "Stop", turn.occurred_at)
+        actions.execute(other, cancel)
+    assert store.state_value and store.state_value.status == "waiting"
 
     cancelled = actions.execute(
         ConversationTurn.private(
@@ -1090,7 +1115,7 @@ def test_native_pending_resumes_only_incomplete_thread_and_reads_fresh_receipt(
     from unittest.mock import Mock
     from eva.application.task_runtime import engine
 
-    assert engine().ACTIONS_VERSION == 1
+    assert engine().ACTIONS_VERSION == 2
     actions = PostgresConversationActions(sa.create_engine("sqlite://"))
     turn = ConversationTurn.private("tenant", "home", "owner", "dashboard:demo", "item",
                                     "Controleer de taak.", "2026-08-29T14:25:00Z")
@@ -1104,8 +1129,6 @@ def test_native_pending_resumes_only_incomplete_thread_and_reads_fresh_receipt(
     resume = Mock()
     receipt = Mock(return_value=object())
     monkeypatch.setattr(actions, "_timeline", lambda _: timeline)
-    monkeypatch.setattr(actions, "_pending_fanout", lambda _: None)
-    monkeypatch.setattr(actions, "_pending_durable_goal", lambda _: None)
     monkeypatch.setattr(actions, f"_resume_{handler}", resume)
     monkeypatch.setattr(actions, f"_{handler}_receipt", receipt)
     assert actions.pending(turn) is receipt.return_value
@@ -1141,3 +1164,44 @@ def test_native_nested_action_scope_never_exposes_half_a_provider():
             with pytest.raises(ConversationConflict):
                 actions.execute_step(turn, ConversationActionCall("id", "lookup", {}), step_index=1)
         assert actions.available_action_names(turn) == Tools.action_names
+
+
+def test_household_indexed_step_checks_each_provider_once_and_rechecks_revocation():
+    from unittest.mock import Mock
+    from eva.application.conversation import ConversationConflict
+
+    turn = Mock(audience=SimpleNamespace(kind="household"), conversation_id="home", observation_binding=None)
+    call = ConversationActionCall("id", "lookup", {})
+    provider = Mock(action_names=("lookup", "edit"), supports_indexed_steps=True,
+                               available_action_names=Mock(side_effect=[("lookup",), ()]), execute=Mock())
+    actions = PostgresConversationActions(sa.create_engine("sqlite://"), external_tools=(provider,))
+    assert actions.execute_step(turn, call, step_index=1) is provider.execute.return_value
+    with pytest.raises(ConversationConflict, match="unavailable"):
+        actions.execute_step(turn, call, step_index=2)
+    assert provider.available_action_names.call_count == 2
+    provider.execute.assert_called_once_with(turn, call, step_index=1)
+
+
+def test_native_command_and_reuse_require_one_registered_provider():
+    from unittest.mock import Mock
+    from eva.adapters.postgres.conversation_actions import isolated_conversation_tools
+
+    turn = ConversationTurn.private("tenant", "home", "owner", "dashboard:demo", "id", "test", "2026-08-29T14:25:00Z")
+    call = ConversationActionCall("id", "lookup", {})
+    other = ConversationActionCall("two", "search", {})
+    first = Mock(action_names=("lookup", "confirm"), explicit_action=Mock(return_value=call),
+                            reuse_verified_action=Mock(return_value=None))
+    second = Mock(action_names=("search",), explicit_action=Mock(return_value=other),
+                             reuse_verified_action=Mock())
+    actions = PostgresConversationActions(sa.create_engine("sqlite://"), external_tools=(first, second))
+    assert actions.select_explicit_command(turn, first.action_names) is call
+    first.explicit_action.assert_called_once_with(turn)
+    assert actions.select_explicit_command(turn, actions.action_names) is None
+    first.explicit_action.return_value = other
+    second.explicit_action.return_value = None
+    assert actions.select_explicit_command(turn, actions.action_names) is None
+    assert actions.reuse_verified_action(turn) is second.reuse_verified_action.return_value
+    with isolated_conversation_tools("search"):
+        assert actions.reuse_verified_action(turn) is None
+    first.reuse_verified_action.assert_called_once_with(turn)
+    second.reuse_verified_action.assert_called_once_with(turn)

@@ -228,7 +228,8 @@ def test_repeat_only_promotes_the_existing_schema_name_not_provider_text(databas
     assert type(ordinary) is str and ordinary == hints[0]
     assert type(str(hints[0])) is str
 
-    from eva.adapters.model.tool_relevance import compact_catalog, direct_candidates
+    from eva_text_rs import compact_catalog
+    from eva.adapters.model.tool_namespaces import direct_candidates
 
     name = "read_forecast"
     tools = {name: SimpleNamespace(description="Read forecast", input_schema={})}

@@ -41,7 +41,7 @@ def research_program_hash():
         name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in (
             "bootstrap/delegated_research.py", "bootstrap/delegated_work_owner_service.py",
             "adapters/postgres/delegated_work_actions.py", "application/research.py",
-            "adapters/model/research_tools.py", "adapters/model/pydantic_conversation.py", "adapters/model/receipt_context.py",
+            "adapters/model/research_tools.py", "adapters/model/pydantic_conversation.py", "application/task_runtime.py",
             "adapters/model/research_transport.py",
             "adapters/postgres/external_conversation_tools.py",
             "adapters/postgres/conversation_actions.py", "adapters/postgres/conversation_journal.py",

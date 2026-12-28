@@ -6,6 +6,7 @@ import hashlib
 import sqlalchemy as sa
 
 from eva.application.conversation import ConversationTurn, ConversationObservationBinding
+from eva.application.task_runtime import engine as task_engine
 from eva.adapters.postgres.delegated_work import DelegatedWorkStoreError, DelegatedWorkNotFound
 from eva.adapters.postgres import scheduled_login as login, scheduled_work_watch as watch, scheduled_website as website
 from eva.adapters.postgres import scheduled_join as joins, scheduled_catchup as catchup
@@ -132,7 +133,7 @@ class ScheduledOwnerWork:
             if resume or dependency_keys or self.audience_adapter is not None or self.service.digital_profile is None:
                 raise login.UnverifiedLogin("Login requires private digital work")
             request_key = login.key(turn, request["after_login"])
-        request = catchup.normalize(request)
+        request = task_engine().schedule_normalize(request)
         repeat = request.get("repeat_minutes")
         if "repeat_minutes" in request and (
                 repeat is None or resume or dependency_keys
@@ -374,7 +375,6 @@ class ScheduledOwnerWork:
             next_at = row.deadline.isoformat().replace("+00:00", "Z")
         return {"schedule_id": row.thread_id, "state": row.phase,
                 **catchup.view(conn, self.scope, row, request),
-                **watch.view(conn, self.scope, row, request),
                 **({"website_login": "pending" if row.phase == "scheduled" and row.revision == 1
                     else row.phase if row.phase in {"blocked", "cancelled"} else "verified"} if "website" in request else {}),
                 **({"after_login": request["after_login"]} if "login" in request else {}),
@@ -836,7 +836,7 @@ class ScheduledOwnerWork:
             operation_id=operation, phase="launching", status="active",
             event_type="SCHEDULED_WORK_LAUNCH_RESERVED", occurred_at=now, deadline=row.deadline,
             data={"admission_time": now.isoformat().replace("+00:00", "Z"),
-                  **catchup.receipt(row, request, now),
+                  **task_engine().schedule_receipt(row.deadline, request, now),
                   **({"watch_state": watch_state} if watch_state is not None else {}),
                   **({"prior_id": row.operation_id} if repeat else
                      joins.reserve(request, self._task_with_result(request, dependency)))})
@@ -897,8 +897,8 @@ class ScheduledOwnerWork:
                 expected_revision=row.revision, checkpoint_id=f"{row.thread_id}:watch:{row.revision}",
                 operation_id=row.operation_id, phase="scheduled", status="active",
                 event_type="SCHEDULED_WORK_WATCH_CHECKED", occurred_at=now,
-                deadline=watch.next_slot(row.deadline, request["repeat_minutes"], now),
-                data={"watch_state": state, **catchup.receipt(row, request, now)})
+                deadline=task_engine().schedule_next(row.deadline, request["repeat_minutes"], now),
+                data={"watch_state": state, **task_engine().schedule_receipt(row.deadline, request, now)})
             return "watch_unavailable" if observed is None else "unchanged"
 
     def run_once(self):
@@ -948,13 +948,12 @@ class ScheduledOwnerWork:
                 return "idle"
             watch_request = None
             if row.phase == "scheduled":
-                request = self._request(conn, row.thread_id)
                 if catchup.expire(self, conn, row, request):
                     return "skipped"
                 if "watch" in request:
                     if row.status != "active":
                         return "idle"
-                    baseline = watch.progress(conn, self.scope, row, request)["sha256"]
+                    baseline = watch.progress(conn, self.scope, row, request)["watch_state"]["sha256"]
                     watch_request = request
                 elif "website" in request:
                     baseline = login.UNMEASURED
@@ -992,16 +991,17 @@ class ScheduledOwnerWork:
                 task = reserved.get("task", request.get("task"))
                 if joins.bound(request):
                     task = joins.recover(self, conn, row, request, reserved)
+                admission_time = parse_utc_timestamp(reserved["admission_time"])
                 if repeat:
                     # Re-read the scoped predecessor on recovery instead of
                     # persisting a second, possibly expired copy of its text.
                     prior = self._cycle(conn, request, reserved["prior_id"])
                     if prior["state"] not in ("ready", "none"):
                         raise ValueError("the previous cycle or its authorization changed")
-                    if catchup.expire(self, conn, row, request, reserved):
+                    if catchup.expire(self, conn, row, request, reserved, admission_time):
                         return "skipped"
-                    task = catchup.annotate(self._task_with_result(request, prior), reserved)
-                admission_time = parse_utc_timestamp(reserved["admission_time"])
+                    task = task_engine().schedule_annotate(
+                        self._task_with_result(request, prior), reserved, website.session.MARKER)
                 turn = self._restore_turn(request)
                 if "provider_recovery" in request:
                     # Scope and timeline owners require the existing root transaction.
@@ -1060,10 +1060,9 @@ class ScheduledOwnerWork:
             if (repeat or joins.bound(request)) and work_id != row.operation_id:
                 raise ValueError("reserved work identity differs")
             if repeat:
-                # Coalesce missed slots. Advance from the reserved time, not
-                # from completion, so a slow run never shifts the rhythm.
                 finished = self.service.now()
-                next_at = catchup.next_slot(row, repeat, work_view, finished)
+                next_at = task_engine().schedule_next(
+                    row.deadline, repeat, finished, created_at=work_view.get("created_at") or None)
                 transition_timeline_thread(conn, self.scope, thread_id=thread_id,
                     expected_revision=row.revision, checkpoint_id=f"{thread_id}:dispatched:{reservation}",
                     phase="scheduled", status="active", event_type="SCHEDULED_WORK_ADMITTED",

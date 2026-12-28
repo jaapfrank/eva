@@ -11,8 +11,8 @@ import pytest
 
 from eva.adapters.connectors.mcp_gateway import McpGatewayConfig, McpGatewayToolAdapter
 from eva.adapters.model.pydantic_conversation import PydanticConversationModel
-from eva.adapters.model.tool_namespaces import function_defer_loading
-from eva.adapters.model.tool_relevance import direct_candidates
+from eva.adapters.model.tool_namespaces import presentation_rules
+from eva.adapters.model.tool_namespaces import direct_candidates
 from eva.adapters.postgres.conversation_actions import PostgresConversationActions
 from eva.adapters.postgres.operational_timeline import TimelineEvent
 from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
@@ -132,7 +132,7 @@ def dialogue(tmp_path, actions, source, *phases):
     response = LivingConversation(_Memory(), model, IDENTITY, actions, contact_model=model).respond(source)
     assert not script.remaining_phases
     assert all(BUILD in request.offered_tool_names for request in script.captures)
-    assert function_defer_loading(BUILD)  # Presentation does not persist across turns.
+    assert BUILD not in presentation_rules()[1]  # Presentation does not persist across turns.
     return response, script.captures
 
 

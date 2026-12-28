@@ -32,6 +32,9 @@ def workspace_gateway(action_name="save_document"):
         calls=[]
         documents={}
         def do_POST(self):
+            if self.path != "/rpc":
+                self.send_error(404)
+                return
             body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             self.calls.append(body)
             name=body['params']['name'];args=body['params']['arguments']

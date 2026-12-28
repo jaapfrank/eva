@@ -67,6 +67,34 @@ def presentation_rules():
     }
 
 
-def function_defer_loading(name):
-    """Expose common authorized household/public tools without a discovery round."""
-    return name not in presentation_rules()[1]
+def preference_for_turn(turn, memory, descriptors, available, completed, prior, history, deferred):
+    from eva.application.background_execution import background_execution_namespace
+    from eva.application.direct_contact import current_utterance
+    from eva.application.guest_conversation import guest_turn
+    from eva.application.voice_context import current_voice_context
+
+    if (turn.audience.kind != "private_person" or turn.observation_binding is not None
+            or guest_turn(turn) or guest_turn(memory.recall) or background_execution_namespace(turn) is not None):
+        return None
+    voice = current_voice_context()
+    if voice is not None and voice.request_identity is not None:
+        return None
+    # Screen metadata and earlier utterances must not influence matching.
+    # Only ordinary private text turns can carry a host-validated previous name.
+    plain = voice is None and not any((turn.reply_context, turn.media_context, turn.project_id))
+    return direct_candidates(current_utterance(turn.text), descriptors, available, completed, prior,
+                             conversation_id=turn.conversation_id if voice is None else "",
+                             history=history if plain else (), deferred=deferred,
+                             private_voice=(voice is not None and not voice.active_work and not voice.known_results
+                                            and turn.audience.principal_id == turn.principal_id
+                                            and turn.conversation_id.startswith(("voice:", "dashboard:"))))
+
+
+def direct_candidates(text, descriptors, available, completed, prior=(), *, conversation_id="",
+                      history=(), deferred=(), private_voice=False):
+    """Keep useful schemas visible only in this turn. Never schedule or replay a call."""
+    from eva.adapters.local_tokenizer import native_text
+
+    return frozenset(native_text().direct_tools(
+        text, descriptors, available, completed, prior, conversation_id, history, deferred, private_voice,
+    ))

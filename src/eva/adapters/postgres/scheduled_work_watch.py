@@ -8,7 +8,6 @@ from copy import deepcopy
 import sqlalchemy as sa
 
 from eva.adapters.postgres.operational_timeline import operational_events
-from eva.adapters.postgres.scheduled_calendar import next_slot as next_slot
 from eva.application.effect_verification import _pointer_tokens
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
@@ -83,32 +82,17 @@ def current_event(conn, scope, row, *types):
     return event.payload["data"]
 
 
+CHECKPOINTS = ("SCHEDULED_WORK_WATCH_CHECKED", "SCHEDULED_WORK_LAUNCH_RESERVED", "SCHEDULED_WORK_ADMITTED")
+
+
 def progress(conn, scope, row, request) -> dict:
-    """The first event defines the source forever. Later checkpoints only advance the digest."""
+    """Validate the entire checkpoint once for both the watch and its catch-up window."""
     _validate_pin(request["watch"], request["watch_pin"])
     if row.revision == 1:
-        return {"sha256": request["watch_pin"]["sha256"], "status": "armed", "checked_at": None}
-    data = current_event(
-        conn,
-        scope,
-        row,
-        "SCHEDULED_WORK_WATCH_CHECKED",
-        "SCHEDULED_WORK_LAUNCH_RESERVED",
-        "SCHEDULED_WORK_ADMITTED",
-    )
-    state = data["watch_state"]
-    digest(state["sha256"])
-    return state
-
-
-def view(conn, scope, row, request):
-    if "watch" not in request:
-        return {}
-    public = selector(request["watch"])
-    if row.phase in {"scheduled", "launching"}:
-        state = progress(conn, scope, row, request)
-        public.update(status=state["status"], checked_at=state["checked_at"])
-    return {"watch": public}
+        return {"watch_state": {"sha256": request["watch_pin"]["sha256"], "status": "armed", "checked_at": None}}
+    data = current_event(conn, scope, row, *CHECKPOINTS)
+    digest(data["watch_state"]["sha256"])
+    return data
 
 
 def instructions(watch, pin=None):

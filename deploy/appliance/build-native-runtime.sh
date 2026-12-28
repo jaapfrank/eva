@@ -33,17 +33,16 @@ assert eva_text_rs.RENDER_PARTS_VERSION == 1
 assert eva_text_rs.render_parts("a b", 2, 25) == ["a ", "b"] and eva_text_rs.literal_parts("abc") == ["abc"]
 assert backend.prepare_conversation and backend.conversation_generate and eva_text_rs.decode_contract
 assert eva_text_rs.encode_validated and eva_text_rs.model_fits and eva_text_rs.permitted_scalars
-assert eva_text_rs.ProviderStream and eva_text_rs.rank_tools
+assert eva_text_rs.ProviderStream and eva_text_rs.SELECTION_VERSION == 2 and eva_text_rs.direct_tools
 assert hasattr(eva_text_rs.Vocabulary, "bound_recall")
 assert Path(backend.__file__).samefile(Path(sys.argv[1]) / "eva_dialogue_rs.so")
 assert backend.INTERFACE_VERSION == 2
 assert backend.RECEIPT_INDEX_VERSION == 1 and backend.ReceiptIndex and backend.literal_view
 from eva.application import task_runtime
 task_runtime.require_runtime()
-from eva.adapters.model import receipt_context
 assert backend.CONTEXT_PLAN_VERSION == backend.TASK_RUNTIME_VERSION == 1
-assert task_runtime.engine() is backend and receipt_context.planner() is backend
-assert backend.RECEIPT_RENDER_VERSION == 1 and receipt_context.renderer() is backend
+assert task_runtime.engine() is backend
+assert backend.RECEIPT_RENDER_VERSION == 1
 assert backend.RECEIPT_INPUT_VERSION == 1 and backend.receipt_pairs and backend.receipt_phase_input
 assert backend.WORKING_CONTEXT_VERSION == 1 and callable(backend.retain_working_reads)
 assert backend.RECORDER_VERSION == 1 and callable(backend.recorder_matches)
@@ -90,10 +89,11 @@ verify "$dest" "$dest/eva-worker-rs"
 sha256sum native/eva-native-rs/src/{inventory,schedule,wyoming,voiceprint,speaker,enroll,neural,speech_pcm}.rs native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
     native/eva-dialogue-rs/src/{cycle,preparation}/*.rs \
     src/eva/application/{task_runtime,personal_interests,cron_schedule,free_will,eva_heartbeat,holostage,memory_background}.py \
-    src/eva/adapters/postgres/{memory_outbox,sensory_events,conversation_actions}.py \
+    src/eva/adapters/postgres/{memory_outbox,sensory_events,conversation_actions,scheduled_catchup,scheduled_work,scheduled_work_watch,delegated_work_actions}.py \
+    src/eva/voice_service/{media,codex_media,display_reader,pcm,realtime_tts,codex_speaker_audio}.py \
     src/eva/adapters/api/{app,dashboard_holostage}.py src/eva/adapters/connectors/home_assistant.py src/eva/operations/{appliance_realtime_voice,realtime_voice_codec}.py \
     src/eva/contracts/{base,canonical_json}.py \
     src/eva/application/{conversation,conversation_preparation,conversation_guidance}.py \
-    src/eva/adapters/{local_tokenizer,model/pydantic_conversation,model/receipt_context,model/codex_projection,model/tool_namespaces,model/openai_codex_provider,model/tool_relevance,projection/hindsight}.py \
+    src/eva/adapters/{local_tokenizer,model/pydantic_conversation,model/programming_history,model/codex_projection,model/tool_namespaces,model/openai_codex_provider,projection/hindsight}.py \
     src/eva/bootstrap/{runtime_settings,idle_capacity,delegated_work_service,dialogue_runtime,runtime}.py > "$dest/sources.sha256"
 (cd "$dest" && sha256sum eva-worker-rs eva_dialogue_rs.so eva_text_rs.so > artifacts.sha256)

@@ -6,7 +6,7 @@ import random
 
 import pytest
 
-from eva.adapters.model import receipt_context as context
+from eva.application import task_runtime
 from eva.adapters.model.pydantic_conversation import PydanticConversationModel as Model
 from eva.contracts.canonical_json import canonical_json_bytes
 from tests.model.test_authored_artifact_context import _latest, _raw, _version
@@ -15,7 +15,7 @@ from tests.model.test_catalogue_model_view import _coverage_pages, _working_note
 
 @pytest.fixture
 def native():
-    return context.planner()
+    return task_runtime.engine()
 
 
 def test_native_plan_has_identical_wire_and_source_boundaries(native):
@@ -52,7 +52,7 @@ def test_native_plan_has_identical_wire_and_source_boundaries(native):
     for i, rows in enumerate(histories):
         raw = _raw(rows)
         expected_pages = {"duplicate"} if i == 2 else set()
-        assert Model._working_artifact_page_calls(rows) == expected_pages
+        assert task_runtime.engine().working_artifact_page_calls(rows) == expected_pages
         for pressure, (positions, digest) in zip((True, False), cases[2*i:2*i+2], strict=True):
             selected, note = Model._receipt_context_selection(
                 rows, defer_local_reads=pressure, archive_discovery_reads=True,
@@ -85,10 +85,10 @@ def test_plan_revision_and_checkpoint_gate_are_strict(native):
                      for i, (revision, ids) in enumerate(steps)) + (read,) * count
         valid = {i: (rev, frozenset(ids)) for i, (rev, ids) in enumerate(steps)
                  if rev in (1, 2, 3, 4) and ids and len(ids) == len(set(ids))}
-        assert context.research_checkpoint_due(rows, actions) == bool(steps and count >= 4)
+        assert task_runtime.engine().research_checkpoint_due(rows, actions) == bool(steps and count >= 4)
         for i, row in enumerate(rows):
-            assert context.saved_work_progress(row) == valid.get(i)
-        snapshots, latest = context.progress_snapshots(rows)
+            assert task_runtime.engine().saved_work_progress(row) == valid.get(i)
+        snapshots, latest = task_runtime.engine().progress_snapshots(rows)
         if valid:
             end = max(valid)
             revision, keys = valid[end]
@@ -129,5 +129,5 @@ def test_adapter_failure_is_not_replayed(native, monkeypatch):
 
     monkeypatch.setattr(Model, "_receipt_presentation", staticmethod(interrupted))
     with pytest.raises(RuntimeError, match="interrupted presentation"):
-        Model._context_selection_rows(rows, set(), True, False)
+        native.context_selection_rows(Model, rows, set(), True, False)
     assert calls == [("one", True)]

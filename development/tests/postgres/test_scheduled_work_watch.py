@@ -6,8 +6,7 @@ import json
 from tests.postgres.test_scheduled_tool_nullability import (
     _confirm_private_return, _restart_after_admission, strict_arguments,
 )
-from eva.adapters.postgres import scheduled_catchup as catchup
-from eva.adapters.postgres import scheduled_work_watch as watch
+from eva.application.task_runtime import engine
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.adapters.postgres.delegated_work_actions import PostgresDelegatedWorkActions
 from eva.application.conversation import ConversationActionCall, ConversationConflict
@@ -217,7 +216,7 @@ DAILY = {"daily_at": "08:00", "timezone": "Europe/Amsterdam", "grace_minutes": N
 ])
 def test_bad_calendar_rejected(changes):
     with pytest.raises(ValueError):
-        catchup.normalize({"run_at": "2026-10-24T06:00:00Z", "repeat_minutes": {**DAILY, **changes}})
+        engine().schedule_normalize({"run_at": "2026-10-24T06:00:00Z", "repeat_minutes": {**DAILY, **changes}})
 
 
 @pytest.mark.parametrize(("start", "following", "after"), [
@@ -226,12 +225,12 @@ def test_bad_calendar_rejected(changes):
 ])
 def test_daily_wall_clock_and_elapsed_intervals_remain_distinct(start, following, after):
     due, next_day = stamp(start), stamp(following)
-    assert watch.next_slot(due, 1440, due) == due + timedelta(days=1) != next_day
-    assert watch.next_slot(due, DAILY, due) == next_day
-    assert utc(watch.next_slot(due, DAILY, next_day)) == after
+    assert engine().schedule_next(due, 1440, due) == due + timedelta(days=1) != next_day
+    assert engine().schedule_next(due, DAILY, due) == next_day
+    assert utc(engine().schedule_next(due, DAILY, next_day)) == after
     request = {"repeat_minutes": {**DAILY, "grace_minutes": 2}}
-    assert catchup._window(due, request, next_day - timedelta(seconds=1))["due_count"] == 1
-    assert catchup._window(due, request, next_day + timedelta(minutes=2)) == {
+    assert engine().schedule_window(due, request, next_day - timedelta(seconds=1))["due_count"] == 1
+    assert engine().schedule_window(due, request, next_day + timedelta(minutes=2)) == {
         "from_utc": start, "latest_utc": following, "due_count": 2, "expired_count": 1, "decision": "catch_up",
     }
 
@@ -242,13 +241,13 @@ def test_daily_wall_clock_and_elapsed_intervals_remain_distinct(start, following
 ])
 def test_gap_and_repeated_hour_follow_native_cron(first, transition, after):
     rule = {**DAILY, "daily_at": "02:30"}
-    request = catchup.normalize({"run_at": transition, "repeat_minutes": rule})
-    assert utc(watch.next_slot(stamp(first), rule, stamp(first))) == transition
+    request = engine().schedule_normalize({"run_at": transition, "repeat_minutes": rule})
+    assert utc(engine().schedule_next(stamp(first), rule, stamp(first))) == transition
     later = stamp(transition) + timedelta(hours=1)
-    assert utc(watch.next_slot(stamp(transition), rule, later)) == after
-    assert catchup._window(stamp(first), request, later)["due_count"] == 2
+    assert utc(engine().schedule_next(stamp(transition), rule, later)) == after
+    assert engine().schedule_window(stamp(first), request, later)["due_count"] == 2
     with pytest.raises(ValueError, match="UTC start"):
-        catchup.normalize({**request, "run_at": utc(later)})
+        engine().schedule_normalize({**request, "run_at": utc(later)})
 
 
 def test_daily_tool_approval_recovery_and_private_delivery(database, monkeypatch):

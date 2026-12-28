@@ -154,9 +154,9 @@ def test_smart_home_fast_climate_lights_automations_and_security(
     fast = SmartHomeFastActions(settings)
     owner_turn = _private_turn("Wat is de temperatuur in de woonkamer?")
 
-    from eva.adapters.model.tool_namespaces import function_defer_loading
-    assert function_defer_loading(SMART_HOME_LIVE.name) is False
-    assert function_defer_loading(MANAGE_HOLOSTAGE.name) is False
+    from eva.adapters.model.tool_namespaces import presentation_rules
+    assert SMART_HOME_LIVE.name in presentation_rules()[1]
+    assert MANAGE_HOLOSTAGE.name in presentation_rules()[1]
 
     # 1. Instant 1-step room temperature lookup with secret redaction & contact_reply_allowed
     r_clim = fast.execute(

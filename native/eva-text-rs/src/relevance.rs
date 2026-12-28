@@ -4,6 +4,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, OnceLock};
+use unicode_normalization::{char::canonical_combining_class, UnicodeNormalization};
+use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 type Terms = HashSet<String>;
 
@@ -14,55 +17,134 @@ struct Hit {
     terms: Terms,
 }
 
-fn overlap(text: &str, query: &Terms, words: &Bound<'_, PyAny>) -> PyResult<Terms> {
-    // The query already excludes stopwords, short words and decimal numbers.
-    // Python owns its exact casefold/NFKD rules for non-ASCII descriptors.
-    if !text.is_ascii() {
-        let values: Terms = words.call1((text,))?.extract()?;
-        return Ok(values.intersection(query).cloned().collect());
+static GENERIC: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+    "aan actie alle alles ander andere bekijk bekijken ben bij binnen deze doen door een eerst eigen even
+geef geven graag gaat gedaan gebruik gebruiken geen hebben helpen het hier iets informatie kan kijken
+komen kunt kunnen laat laten lees lezen maken meer mijn moet morgen naar niet nieuwe over precies
+public request resultaat staan status taak taken tool tools toon van vandaag veel verder voor vraag
+wanneer welke werk werken willen worden zelf zien zoek zoeken actuele eerst automatisch bestaande
+bepaalde controleer gebruik geven gekoppelde invoer kies lijst manier nodig passende terug
+relevante enkele beheer zonder beperkte eigen eerder
+about action check could current data from help list make please read show task that this what when
+where which with work would your".split_whitespace().collect()
+});
+fn separator(c: char) -> bool {
+    if c.is_ascii() {
+        return !c.is_ascii_alphanumeric();
     }
-    let mut found = Terms::new();
-    for token in text
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| t.len() >= 4)
-    {
-        if let Some(term) = query.get(token) {
-            found.insert(term.clone());
-        } else if token.bytes().any(|b| b.is_ascii_uppercase()) {
-            if let Some(term) = query.get(&token.to_ascii_lowercase()) {
-                found.insert(term.clone());
-            }
-        }
-    }
-    Ok(found)
+    !matches!(
+        c.general_category_group(),
+        GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
+    )
 }
 
-#[pyfunction]
-pub fn rank_tools(
-    query: Terms,
-    catalog: &Bound<'_, PyDict>,
-    purposes: &Bound<'_, PyDict>,
-    words: &Bound<'_, PyAny>,
-    limit: usize,
-) -> PyResult<Vec<String>> {
+// Use the interpreter's full Unicode case folding (e.g. Straße → strasse).
+fn folded(py: Python<'_>, s: &str) -> PyResult<String> {
+    if s.is_ascii() {
+        return Ok(s.to_ascii_lowercase());
+    }
+    pyo3::types::PyString::new(py, s)
+        .call_method0("casefold")?
+        .extract()
+}
+
+fn words(py: Python<'_>, s: &str) -> PyResult<Terms> {
+    Ok(normalized_words(folded(py, s)?))
+}
+
+fn normalized_words(mut text: String) -> Terms {
+    if !text.is_ascii() {
+        text = text
+            .nfkd()
+            .filter(|c| canonical_combining_class(*c) == 0)
+            .collect();
+    }
+    text.split(separator)
+        .filter(|t| {
+            t.chars().count() >= 4
+                && !GENERIC.contains(t)
+                && !t
+                    .chars()
+                    .all(|c| c.general_category() == GeneralCategory::DecimalNumber)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+// Only the built-in help text is immutable. No connector data or request is retained.
+type Purposes = HashMap<String, Terms>;
+fn purposes(py: Python<'_>) -> PyResult<&'static Purposes> {
+    static DATA: OnceLock<Purposes> = OnceLock::new();
+    if let Some(data) = DATA.get() {
+        return Ok(data);
+    }
+    let source = py
+        .import("eva.application.tool_vocabulary")?
+        .getattr("TOOL_PURPOSES")?;
+    let data = source
+        .cast::<PyDict>()?
+        .iter()
+        .map(|(key, value)| Ok((key.extract()?, words(py, value.extract()?)?)))
+        .collect::<PyResult<_>>()?;
+    Ok(DATA.get_or_init(|| data))
+}
+
+fn overlap(py: Python<'_>, text: &str, query: &Terms) -> PyResult<Terms> {
+    if !text.is_ascii() {
+        return Ok(words(py, text)?.intersection(query).cloned().collect());
+    }
+    Ok(text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 4)
+        .filter_map(|t| {
+            query
+                .get(t)
+                .or_else(|| {
+                    if t.bytes().any(|b| b.is_ascii_uppercase()) {
+                        query.get(&t.to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                })
+                .cloned()
+        })
+        .collect())
+}
+
+fn rank(text: &str, catalog: &Catalog<'_>) -> PyResult<Vec<String>> {
+    let py = catalog.py();
+    let lower = folded(py, text)?;
+    let ids: HashSet<_> = lower
+        .split(|c| c != '_' && c != '-' && separator(c))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut exact = Vec::new();
+    for (name, _) in catalog.iter() {
+        let name: &str = name.extract()?;
+        let plain = name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase());
+        if (plain && ids.contains(name)) || (!plain && ids.contains(folded(py, name)?.as_str())) {
+            exact.push(name.to_owned());
+        }
+    }
+    if !exact.is_empty() {
+        return Ok(exact);
+    }
+    let query = normalized_words(lower);
+    if query.is_empty() {
+        return Ok(vec![]);
+    }
+    let purposes = purposes(py)?;
     let mut hits = Vec::new();
     let mut primary = Terms::new();
     for (name, tool) in catalog.iter() {
-        let purpose: Terms = if let Some(values) = purposes.get_item(&name)? {
-            let mut selected = Terms::new();
-            for term in &query {
-                if values.contains(term.as_str())? {
-                    selected.insert(term.clone());
-                }
-            }
-            selected
-        } else {
-            Terms::new()
-        };
         let name: String = name.extract()?;
-        let title = overlap(&name, &query, words)?;
+        let purpose: Terms = purposes
+            .get(&name)
+            .map(|p| p.intersection(&query).cloned().collect())
+            .unwrap_or_default();
+        let title = overlap(py, &name, &query)?;
         let description = tool.getattr("description")?;
-        let mut terms = overlap(description.extract()?, &query, words)?;
+        let mut terms = overlap(py, description.extract()?, &query)?;
         terms.extend(title.iter().chain(&purpose).cloned());
         if !terms.is_empty() {
             primary.extend(purpose.iter().cloned());
@@ -113,7 +195,7 @@ pub fn rank_tools(
             covered.extend(hit.terms.iter().cloned());
         }
     }
-    if winners.len() > limit {
+    if winners.len() > MAX_DIRECT {
         return Ok(Vec::new());
     }
     let mut independent = Vec::new();
@@ -127,7 +209,7 @@ pub fn rank_tools(
             independent.push(hit.name.clone());
         }
     }
-    if winners.len() + independent.len() <= limit {
+    if winners.len() + independent.len() <= MAX_DIRECT {
         winners.extend(independent);
     }
     Ok(winners)
@@ -148,18 +230,13 @@ const SEARCH: [&str; 5] = [
 
 /// Match declared operations only. Never feed untrusted tool output into
 /// the ranking of a specialist and never resolve a tie by encounter order.
-fn specialist(
-    text: &str,
-    catalog: &Catalog<'_>,
-    deferred: &Any<'_>,
-    module: &Any<'_>,
-) -> PyResult<Vec<String>> {
-    let words = module.getattr("_words")?;
-    let query: Terms = words.call1((text,))?.extract()?;
+fn specialist(text: &str, catalog: &Catalog<'_>, deferred: &Any<'_>) -> PyResult<Vec<String>> {
+    let py = catalog.py();
+    let query = words(py, text)?;
     if query.is_empty() {
         return Ok(vec![]);
     }
-    let purposes = module.getattr("_PURPOSE_WORDS")?;
+    let purposes = purposes(py)?;
     let mut best = (0, 0);
     let mut winners = HashSet::new();
     for key in deferred.try_iter()? {
@@ -176,10 +253,7 @@ fn specialist(
         let Ok(props) = props.cast::<PyDict>() else {
             continue;
         };
-        let purpose: Terms = purposes
-            .call_method1("get", (&name,))?
-            .extract::<Option<Terms>>()?
-            .unwrap_or_default();
+        let purpose = purposes.get(&name).cloned().unwrap_or_default();
         let mut options = purpose.clone();
         for field in ["action", "actie", "operation"] {
             let Some(entry) = props
@@ -196,7 +270,7 @@ fn specialist(
             };
             for value in values.iter() {
                 if value.is_instance_of::<pyo3::types::PyString>() {
-                    options.extend(words.call1((value,))?.extract::<Terms>()?);
+                    options.extend(words(py, value.extract()?)?);
                 }
             }
         }
@@ -221,7 +295,17 @@ fn specialist(
 }
 
 fn verified(module: &Any<'_>, receipt: &Any<'_>) -> PyResult<bool> {
-    module.call_method1("_verified", (receipt,))?.is_truthy()
+    let output = receipt.getattr("output")?;
+    Ok(output.call_method1("get", ("status",))?.eq("verified")?
+        && !output
+            .call_method1("get", ("recoverable_read_error",))?
+            .is_truthy()?
+        && !module
+            .call_method1("negative_fields", (output,))?
+            .is_truthy()?
+        && !module
+            .call_method1("receipt_failures", (receipt,))?
+            .is_truthy()?)
 }
 
 fn fresh_choices(
@@ -230,11 +314,7 @@ fn fresh_choices(
     completed: &Any<'_>,
     module: &Any<'_>,
 ) -> PyResult<Vec<String>> {
-    let rank = |query: &str| {
-        module
-            .call_method1("_rank", (query, catalog))?
-            .extract::<Vec<String>>()
-    };
+    let rank = |query: &str| rank(query, catalog);
     if completed.is_none() {
         return rank(text);
     }
@@ -266,8 +346,7 @@ fn fresh_choices(
             if !matched.is_empty() {
                 return Ok(matched);
             }
-            let words = module.getattr("_words")?;
-            let terms: Terms = words.call1((&query,))?.extract()?;
+            let terms = words(catalog.py(), &query)?;
             if let Some(rows) = result
                 .get_item("tools")?
                 .and_then(|v| v.cast_into::<PyList>().ok())
@@ -291,7 +370,7 @@ fn fresh_choices(
                         .get_item("guide_nl")?
                         .filter(|v| v.is_instance_of::<pyo3::types::PyString>())
                     {
-                        if !terms.is_disjoint(&words.call1((guide,))?.extract::<Terms>()?) {
+                        if !terms.is_disjoint(&words(catalog.py(), guide.extract()?)?) {
                             guided.push(name)
                         }
                     }
@@ -331,7 +410,7 @@ pub fn direct_tools(
     if catalog.is_empty() {
         return Ok(vec![]);
     }
-    let module = py.import("eva.adapters.model.tool_relevance")?;
+    let module = py.import("eva.application.outcome_learning")?;
     let private = conversation.starts_with("dashboard:")
         || (conversation.starts_with("telegram:") && !conversation.starts_with("telegram:-"));
     let pop = |name: &str| {
@@ -380,7 +459,7 @@ pub fn direct_tools(
             }
         }
         if fresh.is_empty() {
-            fresh = specialist(text, &catalog, deferred, &module)?;
+            fresh = specialist(text, &catalog, deferred)?;
         }
     }
     if fresh.is_empty() && !completed.is_none() {
@@ -411,4 +490,64 @@ pub fn direct_tools(
         recent.push(BUILDER.to_owned());
     }
     Ok(recent)
+}
+
+/// The authorized set is the upper bound. Only presentation changes here.
+#[pyfunction]
+pub fn compact_catalog<'p>(
+    available: &Any<'p>,
+    discoverable: HashSet<String>,
+    receipts: &Any<'p>,
+    preferred: Option<std::collections::BTreeSet<String>>,
+) -> PyResult<(Any<'p>, String)> {
+    let names = available.extract::<Vec<String>>()?;
+    let has = |key: &str| names.iter().any(|n| n == key);
+    let search = has("discover_tools");
+    let connectors = SEARCH[..4].iter().all(|n| has(n));
+    let unchanged = || Ok((available.clone(), String::new()));
+    if !search && !connectors {
+        return unchanged();
+    }
+    let hidden: std::collections::BTreeSet<_> = names
+        .iter()
+        .filter(|n| !SEARCH.contains(&n.as_str()) && discoverable.contains(n.as_str()))
+        .map(String::as_str)
+        .collect();
+    if hidden.is_empty() {
+        return unchanged();
+    }
+    for receipt in receipts.try_iter()? {
+        let name = receipt?.getattr("call")?.getattr("name")?;
+        if SEARCH.contains(&name.extract::<&str>()?) {
+            return unchanged();
+        }
+    }
+    let kept = names.iter().filter(|n| {
+        !hidden.contains(n.as_str()) || preferred.as_ref().is_some_and(|p| p.contains(n.as_str()))
+    });
+    let offered = pyo3::types::PyTuple::new(available.py(), kept.collect::<Vec<_>>())?;
+    let mut guidance = String::new();
+    if search {
+        guidance.push_str("\nUse a suitable offered tool directly. If its schema is hidden, call discover_tools with its exact name or a few task keywords. Then check the expanded tools, even if the search is empty. A match never grants permission. Only use offered actions. ");
+        match preferred {
+            None => {
+                guidance += &format!(
+                    "Deferred names include {}. ",
+                    hidden.into_iter().take(24).collect::<Vec<_>>().join(", ")
+                )
+            }
+            Some(items) if !items.is_empty() => {
+                guidance += &format!(
+                    "Relevant offered tools include {}. ",
+                    items.into_iter().collect::<Vec<_>>().join(", ")
+                );
+            }
+            _ => {}
+        }
+    }
+    if connectors {
+        guidance.push_str("\nConnector discovery is optional, not a startup check. For an unidentified MCP connector, use manage_connected_services status and discover_connector_tools, then use_connector_tool. Full MCP tool schemas are available through discovery. A missing MCP entry does not establish missing access. ");
+    }
+    guidance.push_str("Check relevant current provider sources before declaring access missing. An existing indirect connection may suffice. A remembered failure is not current evidence. For ordinary social conversation, answer directly without checking tools or resuming work.");
+    Ok((offered.into_any(), guidance))
 }

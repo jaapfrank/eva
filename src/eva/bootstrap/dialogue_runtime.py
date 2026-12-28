@@ -1,16 +1,8 @@
 """Single Rust backend for channel dispatch and conversation execution."""
 
-from importlib import import_module
+from eva.application.task_runtime import engine
 
-
-def _load():
-    native = import_module("eva_dialogue_rs")
-    if native.INTERFACE_VERSION != 2 or getattr(native, "CHANNEL_VERSION", None) != 1:
-        raise ImportError("Incompatible Eva dialogue library")
-    return native
-
-
-backend = _load()
+backend = engine()
 
 
 def inside(scope, callback, *args):

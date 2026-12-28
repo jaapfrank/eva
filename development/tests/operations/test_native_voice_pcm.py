@@ -94,7 +94,51 @@ def test_isolated_display_reader_can_check_pcm_with_no_package_path(tmp_path):
     shutil.copy2(Path(library), site)
     subprocess.run(
         [reader, "-IB", "-c",
-         "import runpy, sys; peak = runpy.run_path(sys.argv[1])['peak_s16le']; "
-         "assert peak(bytes((0, 128))) == 32768", display_reader.__file__],
+         "import runpy, sys; native = runpy.run_path(sys.argv[1])['_native'](); "
+         "assert native.pcm_peak(bytes((0, 128))) == 32768; "
+         "assert native.DisplaySpeechWindow().observe(bytes((0, 128)), False) == (0, 0, False, True); "
+         "assert native.PcmPacketizer(1).push(b'xy') == [b'xy']", display_reader.__file__],
         check=True, cwd=tmp_path, env={"LANG": "C.UTF-8"},
     )
+
+
+def test_packetizer_preserves_order_at_variable_boundaries_and_partial_eof():
+    rng = random.Random(561)
+    original = rng.randbytes(48902)
+    for count in (960, 1920):
+        codec = pcm._native().PcmPacketizer(count)
+        packets = []
+        start = 0
+        while start < len(original):
+            end = start + rng.randrange(1, count * 3) * 2
+            packets.extend(codec.push(original[start:end]))
+            start = end
+        assert all(len(packet) == count * 2 for packet in packets)
+        # Native capture stops on a whole frame. The display also sends EOF.
+        assert b"".join(packets) == original[:len(original) // (count * 2) * count * 2]
+        assert b"".join(packets + codec.finish()) == original
+        assert codec.finish() == []
+        assert codec.push(original[:count * 2]) == [original[:count * 2]]
+
+
+def test_reader_gate_requires_audio_and_a_verified_quiet_tail():
+    gate = pcm._native().DisplaySpeechWindow()
+    assert gate.observe(bytes(16000), True) == (None, None, False, False)
+    assert gate.observe(samples([14]), True) == (None, None, False, True)
+    assert gate.observe(samples([-15]), False) == (2, 2, False, True)
+    assert gate.observe(bytes(16000), False) == (2, 2, False, False)
+    assert gate.observe(bytes(15358), True) == (2, 2, False, False)
+    assert gate.observe(samples([-32768]), True) == (2, 5, False, True)
+    assert gate.observe(bytes(15358), True) == (2, 5, False, False)
+    assert gate.observe(samples([14]), True) == (2, 5, True, True)
+
+
+def test_service_markup_has_distinct_url_emoji_and_spacing_policy():
+    native = pcm._native()
+    text = "## **Goed** 🐬 ( https://example.com ) !\n# Bronnen\nOverzicht"
+    assert native.clean_text_for_tts(text) == "Goed 🐬!"
+    assert native.clean_text_for_tts("https://example.com") == "https://example.com"
+    assert native.clean_text_for_tts("Een * twee * en *drie* .") == "Een * twee * en drie."
+    assert native.clean_text_for_tts("A ## SourcesExtra") == "A ## SourcesExtra"
+    assert native.spoken_text(text) == "Goed 🐬 ( https://example.com ) ! Bronnen Overzicht"
+    assert native.clean_spoken_dutch(text, 500) == "Goed ( ) ! Bronnen Overzicht"

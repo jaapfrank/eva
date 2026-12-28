@@ -6,7 +6,7 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 from eva.adapters.model import openai_codex_provider as provider
-from eva.adapters.model import tool_relevance as relevance
+from eva_text_rs import direct_tools
 from eva.adapters.projection import hindsight
 
 
@@ -70,6 +70,10 @@ def test_completion_without_newline_and_late_error_invalidate_authority():
 
 
 def test_selection_preserves_authorized_order_and_unicode_semantics():
+    def rank(query, tools):
+        return direct_tools(query, tools, tuple(tools), None, (), "", (), (), False)
+
+    assert rank("abc\u1c89", {"abc": SimpleNamespace(description="")}) == ["abc"]
     rng = Random(31)
     descriptions = ["hôtel fiets", "HOTEL FIETS", "fiets hôtel", "日本語の文章",
                     "Straße", "bonnen", "kalender"]
@@ -79,13 +83,13 @@ def test_selection_preserves_authorized_order_and_unicode_semantics():
         available = {name: catalog[name] for name in names}
         if rng.randrange(2):
             available = MappingProxyType(available)
-        assert relevance._rank("HOTEL fiets", available) == [
+        assert rank("HOTEL fiets", available) == [
             name for name in names if name in {"tool_0", "tool_1", "tool_2"}
         ]
-        assert relevance._rank("strasse 日本語の文章", available) == [
+        assert rank("strasse 日本語の文章", available) == [
             name for name in names if name in {"tool_3", "tool_4"}
         ]
-        assert relevance._rank("tool_5", available) == (["tool_5"] if "tool_5" in names else [])
+        assert rank("tool_5", available) == (["tool_5"] if "tool_5" in names else [])
 
 
 def test_native_query_preserves_edges_and_unicode_boundaries():

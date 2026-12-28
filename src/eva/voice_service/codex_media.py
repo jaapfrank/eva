@@ -11,7 +11,7 @@ from uuid import UUID, uuid4, uuid5
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, AudioStreamTrack
 from av import AudioFrame, AudioResampler
 from livekit import rtc
-from eva.voice_service.pcm import peak_s16le
+from eva.voice_service.pcm import _native, peak_s16le, plane_s16le
 from eva.voice_service.codex_backend import EvaVoiceBackend
 from eva.voice_service.codex_session import CodexVoiceSession, normalize_realtime_v3_voice
 
@@ -950,7 +950,7 @@ class CodexMediaSession:
             frame=await track.recv();self.current()
             for pcm in resampler.resample(frame):
                 self.audio_received+=1
-                raw=bytes(pcm.planes[0])[:pcm.samples*2]
+                raw=plane_s16le(pcm)
                 output=rtc.AudioFrame(raw,48000,1,pcm.samples)
                 peak=peak_s16le(raw)
                 signal=peak>80
@@ -1109,16 +1109,18 @@ class CodexMediaSession:
 
     async def capture_native(self, source):
         resampler=AudioResampler(format='s16',layout='mono',rate=48000)
-        pending=bytearray()
+        if self.microphone is None:
+            raise RuntimeError("Microphone track is not initialized")
+        packets=_native().PcmPacketizer(960)
         async for frame in source:
             self.current()
             value=AudioFrame(format='s16',layout='mono',samples=frame.samples_per_channel)
             value.sample_rate=frame.sample_rate;value.planes[0].update(bytes(frame.data))
             for pcm in resampler.resample(value):
-                pending.extend(bytes(pcm.planes[0])[:pcm.samples*2])
-                while len(pending)>=1920:
-                    self.microphone.push(rtc.AudioFrame(bytes(pending[:1920]),48000,1,960))
-                    del pending[:1920]
+                # This wire accepts complete 20 ms frames only. Never flush a
+                # partial packet into a subsequent microphone session.
+                for packet in packets.push(plane_s16le(pcm)):
+                    self.microphone.push(rtc.AudioFrame(packet,48000,1,960))
 
     async def aclose(self):
         if self._closing is None:

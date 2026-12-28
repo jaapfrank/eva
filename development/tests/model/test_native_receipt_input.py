@@ -5,7 +5,7 @@ from hashlib import sha256
 
 import pytest
 
-from eva.adapters.model import receipt_context as context
+from eva.application import task_runtime
 from eva.adapters.model.contracts import ConversationModelError
 from eva.adapters.model.pydantic_conversation import PydanticConversationModel as Model
 from eva.application import connector_receipts
@@ -16,7 +16,7 @@ from tests.model.test_preparation_efficiency import phase_input, preparation_cas
 
 @pytest.fixture
 def native():
-    return context.input_engine()
+    return task_runtime.engine()
 
 
 def test_native_input_projects_each_ancestor_once_and_rechecks_later_requests(native, monkeypatch):
@@ -32,7 +32,7 @@ def test_native_input_projects_each_ancestor_once_and_rechecks_later_requests(na
     rows = (earlier, second, newest)
     body = phase_input(Model, rows)
     assert calls == [earlier.call.call_id, second.call.call_id]
-    args, views = context.input_pairs(Model, rows)
+    args, views = task_runtime.engine().receipt_pairs(Model, rows, canonical_json_bytes, sha256)
     assert calls == [earlier.call.call_id, second.call.call_id] * 2
     for i, (arguments, output) in enumerate(zip(args, views, strict=True)):
         assert canonical_json_bytes(arguments) == body["input"][2 * i + 1]["arguments"].encode()
@@ -70,8 +70,8 @@ def test_native_pairs_preserve_latest_document_and_duplicate_call_boundaries(nat
     )
     for rows, expected in zip(cases, digests, strict=True):
         assert sha256(canonical_json_bytes(phase_input(Model, rows))).hexdigest() == expected
-        arguments, _ = context.input_pairs(Model, rows)
+        arguments, _ = task_runtime.engine().receipt_pairs(Model, rows, canonical_json_bytes, sha256)
         assert arguments[-1] == rows[-1].call.arguments
-    assert context.phase_input(Model, (), "Hello") == [
+    assert task_runtime.engine().receipt_phase_input(Model, (), "Hello", canonical_json_bytes, sha256) == [
         {"content": "Hello", "role": "user", "type": "message"}
     ]
