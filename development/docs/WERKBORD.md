@@ -6,7 +6,7 @@ Automatisch uit development/design/product/execution-workboard-v1.json; geen twe
 
 **E4.16 · Zelf fouten ontdekken, duurzaam repareren en verbeteringen blijven toepassen** — in_progress
 
-Volgende stap: 28 december · Rust verzorgt ook de selectie van gesprekscontext, geheugenwachtrij, periodieke diensten, geplande acties, sensorselectie en profielkeuze tijdens uitvoering. Controleer per installatie de werkprofielen, het eerste gebruik per dienst en het opgewarmde geheugen. De Python-adapters voor opslag, bevoegdheden en providers blijven actief. De verdere omzetting en fysieke hoorproef blijven open. 27 december · #353 · De meetontvanger toetst op 48 kHz de volledige openingszin, de hervatte microfoon en vervolgbeurten. Fysieke hoorproef blijft open. Controleer de gecombineerde GitHub-versie, de video en de gepubliceerde gateway.
+Volgende stap: 28 december · Rust verwerkt nu ook het contextbudget, de spraakbrug, sensorhistorie, planning van eigen initiatieven en de selectie van reflecties. De verkoopwerkers zijn vervallen. Oude resultaten blijven leesbaar. Controleer per installatie de werkprofielen, het eerste gebruik per dienst en het opgewarmde geheugen. De Python-adapters voor opslag, bevoegdheden en providers blijven actief. De verdere omzetting en fysieke hoorproef blijven open. 27 december · #353 · De meetontvanger toetst op 48 kHz de volledige openingszin, de hervatte microfoon en vervolgbeurten. Fysieke hoorproef blijft open. Controleer de gecombineerde GitHub-versie, de video en de gepubliceerde gateway.
 
 ## Voortgang
 

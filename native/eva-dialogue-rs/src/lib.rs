@@ -21,6 +21,8 @@ mod receipt_slices;
 mod retention;
 mod runtime_tasks;
 mod telegram;
+mod working_budget;
+mod working_context;
 mod working_reads;
 const CANCEL: &str = "eva.application.cancellation";
 const CONVERSATION: &str = "eva.application.conversation";
@@ -39,6 +41,11 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("RECEIPT_INDEX_VERSION", 1)?;
     module.add("RECEIPT_RENDER_VERSION", 1)?;
     module.add("RECEIPT_INPUT_VERSION", 1)?;
+    module.add("WORKING_CONTEXT_VERSION", 1)?;
+    module.add_function(wrap_pyfunction!(
+        working_budget::retain_working_reads,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(receipt_input::receipt_pairs, module)?)?;
     module.add_function(wrap_pyfunction!(
         receipt_input::receipt_phase_input,

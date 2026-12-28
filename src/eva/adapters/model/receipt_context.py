@@ -62,6 +62,12 @@ def _load():
         or not callable(getattr(native, "receipt_phase_input", None))
     ):
         raise ImportError("Incompatible Eva receipt input library")
+    working_version = getattr(native, "WORKING_CONTEXT_VERSION", None)
+    if working_version is not None and (
+        working_version != 1 or input_version != 1 or plan_version != 1
+        or not callable(getattr(native, "retain_working_reads", None))
+    ):
+        raise ImportError("Incompatible Eva working context library")
     return native
 
 
@@ -544,10 +550,20 @@ def phase_input(adapter, receipts, prompt: str) -> list[dict[str, Any]]:
         return items
     arguments, views = input_pairs(adapter, receipts)
     for receipt, args, view in zip(receipts, arguments, views, strict=True):
-        items.extend((
-            {"arguments": canonical_json_bytes(args).decode("utf-8"), "call_id": receipt.call.call_id,
-             "name": receipt.call.name, "type": "function_call"},
-            {"call_id": receipt.call.call_id, "output": canonical_json_bytes(view).decode("utf-8"),
-             "type": "function_call_output"},
-        ))
+        items.extend(wire_pair(receipt, args, view))
     return items
+
+
+def wire_pair(receipt, arguments, output) -> list[Any]:
+    """One canonical call and result for both admission and cost estimates."""
+    return [
+        {"arguments": canonical_json_bytes(arguments).decode("utf-8"), "call_id": receipt.call.call_id,
+         "name": receipt.call.name, "type": "function_call"},
+        {"call_id": receipt.call.call_id, "output": canonical_json_bytes(output).decode("utf-8"),
+         "type": "function_call_output"},
+    ]
+
+
+def working_engine():
+    native = input_engine()
+    return native if getattr(native, "WORKING_CONTEXT_VERSION", None) == 1 else None

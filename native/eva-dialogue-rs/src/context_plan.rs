@@ -154,7 +154,7 @@ fn saved_work_progress<'py>(
 type Snapshots<'py> = (Bound<'py, PyDict>, Option<(usize, Obj<'py>)>);
 
 #[pyfunction]
-fn progress_snapshots<'py>(receipts: &Bound<'py, PyTuple>) -> PyResult<Snapshots<'py>> {
+pub(crate) fn progress_snapshots<'py>(receipts: &Bound<'py, PyTuple>) -> PyResult<Snapshots<'py>> {
     let revisions = PyDict::new(receipts.py());
     let mut latest: Option<(usize, Obj<'py>, HashSet<String>)> = None;
     // The last full plan must supersede every previous saved revision.

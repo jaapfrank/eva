@@ -7,11 +7,13 @@ mod memory;
 mod dream;
 mod recovery;
 mod reflection;
+mod selection;
 mod plain;
 mod projection;
 mod events;
 mod reader;
 mod relevance;
+mod voice;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fancy_regex::Regex;
 use pyo3::exceptions::{PyKeyError, PyValueError};
@@ -281,6 +283,9 @@ impl Vocabulary {
 #[pymodule]
 fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INTERFACE_VERSION", 1)?;
+    voice::register(m)?;
+    m.add("MEMORY_SELECTION_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(selection::memory_reflection_candidates, m)?)?;
     m.add("MEMORY_BACKGROUND_VERSION", 1)?;
     m.add("MEMORY_RECOVERY_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(recovery::memory_read_late, m)?)?;

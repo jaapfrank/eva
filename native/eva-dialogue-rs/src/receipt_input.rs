@@ -64,26 +64,44 @@ pub(crate) fn receipt_phase_input<'py>(
     message.set_item("type", "message")?;
     input.append(message)?;
     let (arguments, views) = receipt_pairs(adapter, receipts, canonical, sha256)?;
+    for (i, receipt) in receipts.iter().enumerate() {
+        append_pair(
+            &input,
+            &receipt,
+            arguments.get_item(i)?,
+            views.get_item(i)?,
+            canonical,
+        )?;
+    }
+    Ok(input)
+}
+
+pub(crate) fn append_pair<'py>(
+    input: &Bound<'py, PyList>,
+    receipt: &Obj<'py>,
+    arguments: Obj<'py>,
+    output: Obj<'py>,
+    canonical: &Obj<'py>,
+) -> PyResult<()> {
+    let py = input.py();
     let wire = |value: Obj<'py>| -> PyResult<Obj<'py>> {
         // Canonical JSON has no insignificant whitespace or trailing LF.
         canonical
             .call1((value,))?
             .call_method1(pyo3::intern!(py, "decode"), (pyo3::intern!(py, "utf-8"),))
     };
-    for (i, receipt) in receipts.iter().enumerate() {
-        let call = receipt.getattr(pyo3::intern!(py, "call"))?;
-        let id = call.getattr(pyo3::intern!(py, "call_id"))?;
-        let request = PyDict::new(py);
-        request.set_item("arguments", wire(arguments.get_item(i)?)?)?;
-        request.set_item("call_id", &id)?;
-        request.set_item("name", call.getattr(pyo3::intern!(py, "name"))?)?;
-        request.set_item("type", "function_call")?;
-        input.append(request)?;
-        let response = PyDict::new(py);
-        response.set_item("call_id", id)?;
-        response.set_item("output", wire(views.get_item(i)?)?)?;
-        response.set_item("type", "function_call_output")?;
-        input.append(response)?;
-    }
-    Ok(input)
+    let call = receipt.getattr(pyo3::intern!(py, "call"))?;
+    let id = call.getattr(pyo3::intern!(py, "call_id"))?;
+    let request = PyDict::new(py);
+    request.set_item("arguments", wire(arguments)?)?;
+    request.set_item("call_id", &id)?;
+    request.set_item("name", call.getattr(pyo3::intern!(py, "name"))?)?;
+    request.set_item("type", "function_call")?;
+    input.append(request)?;
+    let response = PyDict::new(py);
+    response.set_item("call_id", id)?;
+    response.set_item("output", wire(output)?)?;
+    response.set_item("type", "function_call_output")?;
+    input.append(response)?;
+    Ok(())
 }

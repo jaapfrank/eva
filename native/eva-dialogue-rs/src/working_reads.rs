@@ -7,9 +7,9 @@ use std::collections::{HashMap, HashSet};
 
 // group is a request-local interned tuple of reader, ingress, version,
 // byte length, pointer, selection length, query and filter.
-type Page = (usize, usize, usize, PyBackedStr);
-type Read = (usize, PyBackedStr, bool, Vec<Page>);
-type Origins = HashMap<PyBackedStr, (PyBackedBytes, usize)>;
+pub(crate) type Page = (usize, usize, usize, PyBackedStr);
+pub(crate) type Read = (usize, PyBackedStr, bool, Vec<Page>);
+pub(crate) type Origins = HashMap<PyBackedStr, (PyBackedBytes, usize)>;
 
 pub(crate) fn excerpt(text: &str, start: usize, end: usize) -> Option<&str> {
     if text.is_ascii() {
@@ -58,7 +58,7 @@ fn covered(page: &Page, coverage: &HashMap<usize, Vec<&Page>>) -> bool {
     true
 }
 
-fn ranked(
+pub(crate) fn ranked(
     rows: &[Read],
     origins: &Origins,
     boundary: Option<usize>,

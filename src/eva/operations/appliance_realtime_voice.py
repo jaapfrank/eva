@@ -36,10 +36,10 @@ import time
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import quote
 from uuid import uuid4
-import xml.etree.ElementTree as ET
 
 from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
+from eva.operations import realtime_voice_codec as voice_codec
 from eva.operations.voice_core_session import CoreTurns, media_instructions
 from eva.operations.realtime_dial import Dial, remaining, retire, send
 from eva.application.character_style import PRIVATE_FILE, personal_style, resolve_character
@@ -1233,130 +1233,9 @@ class _LoopbackEvaVoiceBridge:
     def _extract_delegation_text(cls, body: Mapping[str, Any]) -> str:
         return cls._delegation_request(body)[0]
 
-    @staticmethod
-    def _delegation_request(body: Mapping[str, Any]) -> tuple[str, bool]:
-        """Only V3 envelopes expect speech instructions. Plain Responses clients consume raw text."""
-        def _item_text(item: Mapping[str, Any]) -> str:
-            c = item.get("content")
-            if isinstance(c, str):
-                return c.strip()
-            if isinstance(c, list):
-                parts = [
-                    str(p.get("text") or p.get("transcript") or "").strip()
-                    for p in c
-                    if isinstance(p, Mapping) and str(p.get("text") or p.get("transcript") or "").strip()
-                ]
-                deleg_parts = [t for t in parts if t.startswith("<realtime_delegation>")]
-                return deleg_parts[-1] if deleg_parts else (" ".join(parts).strip() if parts else "")
-            return ""
-
-        framed = False
-        items = body.get("input")
-        if not isinstance(items, list):
-            return "", framed
-        msg_items = [it for it in items if isinstance(it, Mapping) and it.get("role") in {"user", "assistant"}]
-        users = [it for it in msg_items if it.get("role") == "user"]
-        if not users:
-            return "", framed
-        raw = _item_text(users[-1])
-        framed = raw.startswith("<realtime_delegation>")
-        if framed:
-            try:
-                root = ET.fromstring(raw)
-                if root.findtext("source", "").strip() == "transcript_tail_flush":
-                    # The transport is flushing earlier words, not requesting a
-                    # new action. Complete this stream without a spoken fallback.
-                    from eva.operations.spoken_continuation import Superseded
-                    return Superseded(), True
-                raw = (root.findtext("input") or "").strip()
-            except ET.ParseError:
-                return "", framed
-        # Preserve preceding spoken turns from this live voice call so requests like
-        # "zet dit / een samenvatting op mijn Telegram" have full conversation context!
-        prior_lines: list[str] = []
-        last_user_idx = max(i for i, it in enumerate(msg_items) if it is users[-1])
-        for it in msg_items[max(0, last_user_idx - 6) : last_user_idx]:
-            txt = _item_text(it)
-            if not txt or txt.startswith("<realtime_delegation>"):
-                continue
-            if it.get("role") == "assistant" and txt.startswith("Spreek exact uit: "):
-                try:
-                    decoded = json.loads(txt.removeprefix("Spreek exact uit: "))
-                except ValueError:
-                    continue
-                if not isinstance(decoded, str):
-                    continue
-                txt = decoded
-            lbl = "Gebruiker" if it.get("role") == "user" else "Eva"
-            prior_lines.append(f"{lbl}: {txt[:260]}")
-        if prior_lines and raw:
-            combined = f"{raw}\n[Eerder in dit lopende spraakgesprek: {' | '.join(prior_lines[-4:])}]"
-            return combined[:4096], framed
-        return raw[:4096], framed
-
-    @staticmethod
-    def _build_sse_created_chunk(req_id: str) -> bytes:
-        init_ev = {
-            "type": "response.created",
-            "sequence_number": 0,
-            "response": {
-                "id": f"resp_{req_id}",
-                "object": "response",
-                "status": "in_progress",
-                "output": [],
-                "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
-            },
-        }
-        return f"event: response.created\ndata: {json.dumps(init_ev, ensure_ascii=False)}\n\n".encode("utf-8")
-
-    @staticmethod
-    def _build_sse_completion_chunks(reply_text: str, req_id: str, *, start_seq: int = 1) -> bytes:
-        msg = {
-            "id": f"msg_{req_id}",
-            "type": "message",
-            "role": "assistant",
-            "phase": "final_answer",
-            "status": "completed",
-            "content": [{"type": "output_text", "text": reply_text, "annotations": []}],
-        }
-        resp_obj = {
-            "id": f"resp_{req_id}",
-            "object": "response",
-            "status": "completed",
-            "output": [msg] if reply_text else [],
-            "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
-        }
-        events = [
-            {"type": "response.output_item.added", "output_index": 0, "item": {**msg, "status": "in_progress", "content": []}},
-            {
-                "type": "response.content_part.added",
-                "item_id": msg["id"],
-                "output_index": 0,
-                "content_index": 0,
-                "part": {"type": "output_text", "text": "", "annotations": []},
-            },
-            {
-                "type": "response.output_text.delta",
-                "item_id": msg["id"],
-                "output_index": 0,
-                "content_index": 0,
-                "delta": reply_text,
-            },
-            {
-                "type": "response.output_text.done",
-                "item_id": msg["id"],
-                "output_index": 0,
-                "content_index": 0,
-                "text": reply_text,
-            },
-            {"type": "response.output_item.done", "output_index": 0, "item": msg},
-            {"type": "response.completed", "response": resp_obj},
-        ]
-        chunks: list[bytes] = []
-        for offset, ev in enumerate(events if reply_text else events[-1:]):
-            ev["sequence_number"] = start_seq + offset
-            chunks.append(f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
-        return b"".join(chunks)
+    _delegation_request = staticmethod(voice_codec.delegation_request)
+    _build_sse_created_chunk = staticmethod(voice_codec.created)
+    _build_sse_completion_chunks = staticmethod(voice_codec.completion)
 
     @classmethod
     def _build_sse_payload(cls, reply_text: str, req_id: str) -> bytes:
@@ -1409,8 +1288,8 @@ class _LoopbackEvaVoiceBridge:
                     try:
                         clen = min(2 * 1024 * 1024, max(0, int(self.headers.get("Content-Length") or "0")))
                         raw_body = self.rfile.read(clen) if clen else b"{}"
-                        body = json.loads(raw_body.decode("utf-8", errors="replace"))
-                        user_text, framed = bridge._delegation_request(body) if isinstance(body, dict) else ("", False)
+                        user_text, framed = voice_codec.request(raw_body)
+                        del raw_body
                     except Exception:
                         self.send_response(400)
                         self.send_header("Content-Length", "0")
