@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import sqlalchemy as sa
@@ -24,7 +25,7 @@ from eva.bootstrap.native_initiative_work import admit_native_initiative
 from eva.bootstrap.native_work_assets import TaskBoundNativeWorkAssets
 from eva.contracts.delegated_digital_work import DelegatedDigitalWorkResult, PrivateWorkSource
 from eva.contracts.delegated_work import DelegatedWorkUsage, load_delegated_work_spec
-from eva.contracts.canonical_json import canonical_sha256
+from eva.contracts.canonical_json import JsonValue, canonical_sha256
 from eva.operations.delegated_work_worker import DelegatedWorkWorker
 from eva.providers.mcp_autonomy import _SourceTurnLoader
 from tests.postgres.test_owner_initiatives import costless_native, NOW
@@ -91,6 +92,9 @@ def test_admission_is_pending_and_real_completion_returns_to_original_parent(nat
     receipt, work = admitted(f)
     assert isinstance(receipt, NativeInitiativeDelegation)
     assert work.spec.contract == "DelegatedInitiativeDigitalWork/v1"
+    effect = work.effect_state
+    assert effect is not None and effect["effect_status"] == "pending"
+    assert effect["verification_ref"] is None
     assert load_delegated_work_spec(work.spec.to_payload()) == work.spec
     assert f.auth.timeline.load(f.claim.thread_id).phase == "initiative_work_waiting"
     assert f.interests.claim_next(tenant_id=f.claim.tenant_id,
@@ -103,12 +107,18 @@ def test_admission_is_pending_and_real_completion_returns_to_original_parent(nat
     saved = f.store.record_success(call, outcome, now=NOW)
     assert saved.state == "succeeded"
     assert f.control.artifact(f.claim.intent_id, now=NOW)["content"] == outcome.output
+    # Successful model output alone cannot confirm a real external effect.
+    assert saved.effect_state == {**effect, "effect_status": "unknown"}
+    assert replace(saved, state="verified").effect_state == {
+        **effect, "effect_status": "confirmed",
+        "verification_ref": "delegated-result:" + canonical_sha256(cast(JsonValue, outcome.to_payload())),
+    }
     assert f.control.page(now=NOW)["cards"][0]["status"] == "done"
     # Repeated outcome is replayed, never another parent completion/model call.
     assert f.store.record_success(call, outcome, now=NOW) == saved
     events = f.auth.timeline.events(f.claim.thread_id)
     assert sum(e.event_type == "PERSONAL_INITIATIVE_COMPLETED" for e in events) == 1
-    assert events[-1].payload["data"]["result_sha256"] == canonical_sha256(outcome.to_payload())
+    assert events[-1].payload["data"]["result_sha256"] == canonical_sha256(cast(JsonValue, outcome.to_payload()))
     assert events[-1].payload["data"]["semantic_verification"] is False
 
 

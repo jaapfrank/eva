@@ -118,47 +118,21 @@ _SLEEP_RE = re.compile(
 # Isolated persistent subprocess script preferring local `faster-whisper` (base int8, 0 cloud tokens)
 # with clean fallback to `vosk` when `faster_whisper` is not installed.
 _VOSK_WORKER_SCRIPT = r"""
-from array import array as _pcm_array
 import base64
 import json
 import os
 import sys
 
-try:
-    from eva.operations.native_rust_bridge import native_wake_gain, native_whisper_input
-except ImportError:
-    native_wake_gain = native_whisper_input = None
+from eva.operations.native_rust_bridge import native_whisper_input
+from eva_text_rs import pcm_wake
+
 
 vosk_model_path = sys.argv[1] if len(sys.argv) > 1 else ""
 whisper_dir = sys.argv[2] if len(sys.argv) > 2 else ""
 
 
-def _normalize_far_field_pcm16(raw_pcm: bytes, *, wake_numpy=None) -> tuple[bytes, int]:
-    # Boost quiet far-field wall/room speech (peak 320..18000) cleanly up to ~21000 without amplifying silence
-    n_bytes = len(raw_pcm) - (len(raw_pcm) % 2)
-    if n_bytes < 4:
-        return raw_pcm, 0
-    if native_wake_gain is not None:
-        normalized = native_wake_gain(raw_pcm)
-        if normalized is not None:
-            return normalized
-    if wake_numpy is not None:
-        samples = wake_numpy.frombuffer(raw_pcm, dtype="<i2", count=n_bytes // 2)
-        peak = max(abs(int(samples.min())), abs(int(samples.max())))
-    else:
-        samples = _pcm_array("h")
-        samples.frombytes(raw_pcm[:n_bytes])
-        peak = max(abs(min(samples)), abs(max(samples)))
-    if peak < 320 or peak >= 18000:
-        return raw_pcm, peak
-    gain = min(6.0, 21000.0 / float(peak))
-    if gain <= 1.15:
-        return raw_pcm, peak
-    if wake_numpy is not None:
-        # Match Python float and int truncation. The gain caps every sample at 21000.
-        return (samples.astype(wake_numpy.float64) * gain).astype("<i2").tobytes(), peak
-    out = _pcm_array("h", (max(-32768, min(32767, int(s * gain))) for s in samples))
-    return out.tobytes(), peak
+def _normalize_far_field_pcm16(raw_pcm: bytes) -> tuple[bytes, int]:
+    return pcm_wake(raw_pcm)
 
 
 whisper_model = None
@@ -270,14 +244,12 @@ for raw_line in sys.stdin:
         req = json.loads(line)
         pcm = base64.b64decode(req.get("pcm_b64") or "")
         direct = None
-        if whisper_model is not None and not req.get("check_pair") and native_whisper_input is not None:
+        if whisper_model is not None and not req.get("check_pair"):
             direct = native_whisper_input(pcm)
         if direct is not None:
             raw_peak = direct[1]
         else:
-            pcm, raw_peak = _normalize_far_field_pcm16(
-                pcm, wake_numpy=np_mod if req.get("check_pair") is True else None,
-            )
+            pcm, raw_peak = _normalize_far_field_pcm16(pcm)
         if whisper_model is not None and np_mod is not None:
             # Guard against Whisper prompt-echo hallucinations on pure silence/hum
             # Only a neutral wake probe following Rust speech detection may

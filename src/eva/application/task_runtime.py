@@ -11,13 +11,14 @@ def engine():
             "TASK_RUNTIME_VERSION", "SENSORY_AGE_VERSION", "INITIATIVE_VERSION",
             "HEARTBEAT_CONDITION_VERSION", "ROOM_SIGNAL_VERSION", "MICROPHONE_VERSION",
             "RECALL_SIZE_VERSION", "RECORDER_VERSION",
-            "APPLIANCE_VERSION", "POLICY_VERSION", "SCHEDULING_VERSION", "TIMELINE_VERSION",
+            "APPLIANCE_VERSION", "POLICY_VERSION", "SCHEDULING_VERSION", "TIMELINE_VERSION", "WORK_VERSION",
         )
     ) or not all(
         callable(getattr(native, name, None))
         for name in (
             "expression_once", "sensory_once", "revalidate_once",
             "cron_next", "cron_parse",
+            "work_claim", "work_start", "work_terminal", "work_row", "work_result", "work_usage", "work_card", "work_effect",
             "client_permitted", "restore_sessions", "persist_sessions", "renew_session",
             "wall_health", "asset_not_modified",
             "policy_access", "policy_budget", "policy_owner_edge", "policy_home", "policy_domain", "policy_cloud",
@@ -41,10 +42,14 @@ def require_runtime() -> None:
     dialogue = engine()
     text = import_module("eva_text_rs")
     versions = getattr(dialogue, "DIRECT_CYCLE_VERSION", None), getattr(text, "RENDER_PARTS_VERSION", None)
-    if versions != (1, 1) or getattr(text, "WYOMING_VERSION", None) != 1 or any(
+    if versions != (1, 1) or any(
+        getattr(text, key, None) != 1 for key in ("WYOMING_VERSION", "SPEECH_PCM_VERSION", "BIOMETRICS_VERSION")
+    ) or any(
         not callable(getattr(text, name, None)) for name in (
             "presence_lookup", "presence_store", "presence_forget",
             "memory_run", "memory_recover", "memory_reflection_candidates",
+            "voiceprint", "speaker_spaces", "speaker_score", "enroll_vectors",
+            "pcm_peak", "pcm_wake", "pcm_edges", "pcm_level", "pcm_floats", "pcm_cadence",
             "WyomingDecoder", "pcm_normalize", "clean_spoken_dutch", "split_spoken_dutch_chunks", "direct_tools",
             "voice_request", "voice_created", "voice_completion",
             "SpeechChunks", "spoken_text", "render_parts", "literal_parts",

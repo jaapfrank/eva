@@ -1,7 +1,72 @@
 //! Eva's 64-component voice features. One input slice, no per-frame FFI.
-use super::{fft_power_spectrum_512, pitch_correlations};
 use std::f64::consts::PI;
 use std::sync::OnceLock;
+
+pub fn fft_power_spectrum_512(windowed: &[f64; 512]) -> [f64; 257] {
+    let mut re_buf = [0.0f64; 512];
+    let mut im_buf = [0.0f64; 512];
+    for i in 0..512usize {
+        let rev = i.reverse_bits() >> (usize::BITS - 9);
+        re_buf[i] = windowed[rev];
+    }
+    let mut length = 2usize;
+    while length <= 512 {
+        let half = length / 2;
+        let angle = -2.0 * PI / (length as f64);
+        let wlen_r = angle.cos();
+        let wlen_i = angle.sin();
+        let mut start = 0usize;
+        while start < 512 {
+            let mut wr = 1.0f64;
+            let mut wi = 0.0f64;
+            for j in 0..half {
+                let u_idx = start + j;
+                let v_idx = u_idx + half;
+                let vr = re_buf[v_idx] * wr - im_buf[v_idx] * wi;
+                let vi = re_buf[v_idx] * wi + im_buf[v_idx] * wr;
+                let ur = re_buf[u_idx];
+                let ui = im_buf[u_idx];
+                re_buf[u_idx] = ur + vr;
+                im_buf[u_idx] = ui + vi;
+                re_buf[v_idx] = ur - vr;
+                im_buf[v_idx] = ui - vi;
+                let next_wr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = next_wr;
+            }
+            start += length;
+        }
+        length <<= 1;
+    }
+    let mut out = [0.0f64; 257];
+    for k in 0..257 {
+        out[k] = re_buf[k] * re_buf[k] + im_buf[k] * im_buf[k];
+    }
+    out
+}
+
+pub(super) fn pitch_correlations(frame: &[u8], out: &mut [f64]) {
+    let mut samples = [0i64; 512];
+    for (sample, bytes) in samples.iter_mut().zip(frame.chunks_exact(2)) {
+        *sample = i16::from_le_bytes([bytes[0], bytes[1]]) as i64;
+    }
+    // Products of i16 samples and their 256-term sums are exact in both
+    // i64 and the reference Python floats. Multiply norms only after casting.
+    let reference = &samples[..256];
+    let norm: i64 = reference.iter().map(|x| x * x).sum();
+    if norm <= 1 {
+        out.fill(0.0);
+        return;
+    }
+    let mut shifted_norm: i64 = samples[44..300].iter().map(|x| x * x).sum();
+    for (lag, value) in (44..=222).zip(out) {
+        let shifted = &samples[lag..lag + 256];
+        let dot: i64 = reference.iter().zip(shifted).map(|(x, y)| x * y).sum();
+        *value = dot as f64 / (norm as f64 * shifted_norm.max(1) as f64).sqrt();
+        let entering = samples[lag + 256];
+        shifted_norm += entering * entering - shifted[0] * shifted[0];
+    }
+}
 
 struct Tables {
     window: [f64; 512],

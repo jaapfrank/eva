@@ -6,12 +6,12 @@ pub(super) const MAX_CLIP: usize = 320_000;
 const MAX_PLAYBACK: usize = 8 * 1024 * 1024;
 const FRAME: usize = 640; // 20 ms of 16 kHz s16le
 
-fn samples(raw: &[u8]) -> impl Iterator<Item = i16> + '_ {
+pub(super) fn samples(raw: &[u8]) -> impl Iterator<Item = i16> + '_ {
     raw.chunks_exact(2)
         .map(|p| i16::from_le_bytes([p[0], p[1]]))
 }
 
-fn gain(raw: &[u8], target: f64, upper: f64, lower: f64, ceiling: f64) -> Option<f64> {
+pub(super) fn gain(raw: &[u8], target: f64, upper: f64, lower: f64, ceiling: f64) -> Option<f64> {
     let (mut count, mut energy, mut peak) = (0u64, 0u64, 0u16);
     for value in samples(raw) {
         let abs = value.unsigned_abs();
@@ -32,7 +32,7 @@ fn gain(raw: &[u8], target: f64, upper: f64, lower: f64, ceiling: f64) -> Option
     (!(0.94..=1.06).contains(&gain)).then_some(gain)
 }
 
-fn scaled(sample: i16, gain: f64) -> i16 {
+pub(super) fn scaled(sample: i16, gain: f64) -> i16 {
     (f64::from(sample) * gain)
         .round_ties_even()
         .clamp(-32767., 32767.) as i16
@@ -66,10 +66,14 @@ pub unsafe extern "C" fn eva_speech_level_v1(
         return 0;
     };
     let out = unsafe { slice::from_raw_parts_mut(output, len) };
+    apply_gain(pcm, out, multiplier);
+    1
+}
+
+pub(super) fn apply_gain(pcm: &[u8], out: &mut [u8], multiplier: f64) {
     for (sample, dest) in samples(pcm).zip(out.chunks_exact_mut(2)) {
         dest.copy_from_slice(&scaled(sample, multiplier).to_le_bytes());
     }
-    1
 }
 
 /// # Safety
@@ -130,7 +134,7 @@ pub(super) fn prepare(pcm: &[u8], detector: bool, margin: usize, out: &mut [f32]
     true
 }
 
-fn edges(pcm: &[u8]) -> (usize, usize) {
+pub(super) fn edges(pcm: &[u8]) -> (usize, usize) {
     let power = |part: &[u8]| {
         let energy: i64 = samples(part).map(|s| i64::from(s).pow(2)).sum();
         energy as f64 / (part.len() / 2) as f64
@@ -211,7 +215,7 @@ mod tests {
     }
 }
 
-fn peak(raw: &[u8]) -> u16 {
+pub(super) fn peak(raw: &[u8]) -> u16 {
     samples(raw)
         .map(i16::unsigned_abs)
         .max()
@@ -229,7 +233,7 @@ pub unsafe extern "C" fn eva_pcm_peak_v1(raw: *const u8, len: usize) -> i32 {
     i32::from(peak(unsafe { slice::from_raw_parts(raw, len) }))
 }
 
-fn wake_factor(original: u16) -> Option<f64> {
+pub(super) fn wake_factor(original: u16) -> Option<f64> {
     (320..18000)
         .contains(&original)
         .then(|| (21000. / f64::from(original)).min(6.))
@@ -255,14 +259,18 @@ pub unsafe extern "C" fn eva_whisper_input_v1(
         return -1;
     }
     let input = unsafe { slice::from_raw_parts(raw, len) };
+    let out = unsafe { slice::from_raw_parts_mut(output, capacity) };
+    i32::from(whisper(input, out))
+}
+
+pub(super) fn whisper(input: &[u8], out: &mut [f32]) -> u16 {
     let original = peak(input);
     let factor = wake_factor(original);
-    let out = unsafe { slice::from_raw_parts_mut(output, capacity) };
     for (sample, dest) in samples(input).zip(out) {
         let value = factor.map_or(sample, |gain| (f64::from(sample) * gain) as i16);
         *dest = f32::from(value) / 32768.;
     }
-    i32::from(original)
+    original
 }
 
 #[test]
@@ -292,11 +300,15 @@ pub unsafe extern "C" fn eva_wake_gain_v1(raw: *const u8, len: usize, output: *m
     let original = peak(input);
     if let Some(factor) = wake_factor(original) {
         let out = unsafe { slice::from_raw_parts_mut(output, len) };
-        for (sample, dest) in samples(input).zip(out.chunks_exact_mut(2)) {
-            dest.copy_from_slice(&((f64::from(sample) * factor) as i16).to_le_bytes());
-        }
+        apply_wake(input, out, factor);
     }
     i32::from(original)
+}
+
+pub(super) fn apply_wake(input: &[u8], out: &mut [u8], factor: f64) {
+    for (sample, dest) in samples(input).zip(out.chunks_exact_mut(2)) {
+        dest.copy_from_slice(&((f64::from(sample) * factor) as i16).to_le_bytes());
+    }
 }
 
 /// Bound internal digital zeros without deciding whether a pending run is a
@@ -317,6 +329,13 @@ pub unsafe extern "C" fn eva_pcm_cadence_v1(
         return -1;
     }
     let counters = unsafe { slice::from_raw_parts_mut(state, 4) };
+    let pcm = unsafe { slice::from_raw_parts(raw, len) };
+    let out = unsafe { slice::from_raw_parts_mut(output, len) };
+    cadence(pcm, limit, counters, out)
+}
+
+pub(super) fn cadence(pcm: &[u8], limit: u64, counters: &mut [u64], out: &mut [u8]) -> isize {
+    let len = pcm.len();
     let mut seen = counters[0];
     let mut zeros = counters[1];
     let mut pending = counters[2];
@@ -333,8 +352,6 @@ pub unsafe extern "C" fn eva_pcm_cadence_v1(
     {
         return -1;
     }
-    let pcm = unsafe { slice::from_raw_parts(raw, len) };
-    let out = unsafe { slice::from_raw_parts_mut(output, len) };
     let mut used = 0;
     for pair in pcm.chunks_exact(2) {
         if pair != [0, 0] {

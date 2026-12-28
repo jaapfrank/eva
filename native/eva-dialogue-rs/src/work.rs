@@ -1,0 +1,640 @@
+//! Durable child-work policy. The Postgres adapter owns the transaction,
+//! scoped row locks, release selection and compare-and-swap writes. Evaluate
+//! the live authorization on each lease and again before opening a model call.
+use super::Obj;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyTuple};
+
+type Dict<'p> = Bound<'p, PyDict>;
+const API: &str = "eva.adapters.postgres.delegated_work";
+const CONTRACT: &str = "eva.contracts.delegated_work";
+const DIGITAL: &str = "eva.contracts.delegated_digital_work";
+
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("WORK_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(work_claim, m)?)?;
+    m.add_function(wrap_pyfunction!(work_start, m)?)?;
+    m.add_function(wrap_pyfunction!(work_terminal, m)?)?;
+    m.add_function(wrap_pyfunction!(work_row, m)?)?;
+    m.add_function(wrap_pyfunction!(work_result, m)?)?;
+    m.add_function(wrap_pyfunction!(work_usage, m)?)?;
+    m.add_function(wrap_pyfunction!(work_card, m)?)?;
+    m.add_function(wrap_pyfunction!(work_effect, m)?)?;
+    Ok(())
+}
+
+fn conflict<T>(py: Python<'_>, message: &str) -> PyResult<T> {
+    Err(PyErr::from_value(
+        py.import(API)?
+            .call_method1("DelegatedWorkConflict", (message,))?,
+    ))
+}
+
+fn timestamp<'p>(spec: &Obj<'p>, field: &str) -> PyResult<Obj<'p>> {
+    spec.py()
+        .import(API)?
+        .call_method1("_parse_timestamp", (spec.getattr(field)?,))
+}
+
+fn eligible<'p>(
+    store: &Obj<'p>,
+    db: &Obj<'p>,
+    work: &Obj<'p>,
+    now: &Obj<'p>,
+) -> PyResult<Option<Obj<'p>>> {
+    let py = work.py();
+    let spec = work.getattr("spec")?;
+    let deadline = timestamp(&spec, "deadline")?;
+    if now.ge(&deadline)? {
+        store.call_method1("_reject_claim", (db, work, now, "deadline_expired"))?;
+        return Ok(None);
+    }
+    if let Err(e) = store.call_method1("_authorize_claim", (db, &spec)) {
+        if !e.is_instance(py, &py.import(API)?.getattr("DelegatedWorkConflict")?) {
+            return Err(e);
+        }
+        store.call_method1("_reject_claim", (db, work, now, "authority_revoked"))?;
+        return Ok(None);
+    }
+    Ok(Some(deadline))
+}
+
+#[pyfunction]
+fn work_claim<'p>(
+    store: &Obj<'p>,
+    db: &Obj<'p>,
+    work: &Obj<'p>,
+    now: &Obj<'p>,
+    until: &Obj<'p>,
+) -> PyResult<Option<(Obj<'p>, Obj<'p>)>> {
+    let Some(deadline) = eligible(store, db, work, now)? else {
+        return Ok(None);
+    };
+    let count = work.getattr("claim_count")?.add(1)?;
+    if count.gt(work
+        .getattr("spec")?
+        .getattr("grant")?
+        .getattr("maximum_claims_before_call_start")?)?
+    {
+        store.call_method1("_reject_claim", (db, work, now, "claim_budget_exhausted"))?;
+        return Ok(None);
+    }
+    Ok(Some((
+        count,
+        if deadline.lt(until)? {
+            deadline
+        } else {
+            until.clone()
+        },
+    )))
+}
+
+#[pyfunction]
+fn work_start<'p>(
+    store: &Obj<'p>,
+    db: &Obj<'p>,
+    work: &Obj<'p>,
+    attention: &Obj<'p>,
+    claim: &Obj<'p>,
+    now: &Obj<'p>,
+) -> PyResult<bool> {
+    if eligible(store, db, work, now)?.is_none() {
+        return Ok(false);
+    }
+    let spec = work.getattr("spec")?;
+    let expires = work.getattr("lease_expires_at")?;
+    if !spec.eq(claim.getattr("spec")?)?
+        || !work
+            .getattr("revision")?
+            .eq(claim.getattr("work_revision")?)?
+        || !attention.eq(claim.getattr("attention_id")?)?
+        || !work
+            .getattr("lease_owner")?
+            .eq(claim.getattr("lease_owner")?)?
+        || expires.is_none()
+        || expires.lt(now)?
+    {
+        return conflict(work.py(), "delegated work claim is stale");
+    }
+    // A trusted input may have changed since admission. Check it immediately
+    // before the guarded update, and never retry an already started call.
+    let error = store.call_method1("_native_asset_error", (spec,))?;
+    if !error.is_none() {
+        store.call_method1("_reject_claim", (db, work, now, error))?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn digest<'p>(payload: &Obj<'p>) -> PyResult<Obj<'p>> {
+    payload
+        .py()
+        .import(API)?
+        .call_method1("canonical_sha256", (payload,))
+}
+
+fn binary(value: Obj<'_>) -> PyResult<Obj<'_>> {
+    if value.is_none() {
+        return Ok(value);
+    }
+    value
+        .py()
+        .import("builtins")?
+        .getattr("bytes")?
+        .call_method1("fromhex", (&value,))
+}
+
+fn as_hex(raw: Obj<'_>) -> PyResult<Obj<'_>> {
+    raw.py()
+        .import("builtins")?
+        .call_method1("bytes", (&raw,))?
+        .call_method0("hex")
+}
+
+fn json<'p>(model: &Obj<'p>) -> PyResult<Obj<'p>> {
+    let opts = PyDict::new(model.py());
+    opts.set_item("mode", "json")?;
+    model.call_method("model_dump", (), Some(&opts))
+}
+
+type Outcome<'p> = (String, Obj<'p>, Obj<'p>, Obj<'p>, Obj<'p>, Obj<'p>);
+
+#[pyfunction]
+fn work_terminal<'p>(
+    store: &Obj<'p>,
+    db: &Obj<'p>,
+    work: &Obj<'p>,
+    call: &Obj<'p>,
+    outcome: Outcome<'p>,
+    payloads: (Obj<'p>, Obj<'p>),
+    now: &Obj<'p>,
+) -> PyResult<Option<Dict<'p>>> {
+    let py = work.py();
+    let (state, result, usage, code, fingerprint, report) = outcome;
+    let loaded = work.getattr("state")?;
+    let same_call = work.getattr("call_id")?.eq(call.getattr("call_id")?)?;
+    if !loaded.eq("call_started")? {
+        // An identical committed outcome is a replay. Do not write, settle a
+        // parent twice or release any further execution authority.
+        if loaded.eq(&state)?
+            && same_call
+            && work.getattr("result")?.eq(&result)?
+            && work.getattr("usage")?.eq(&usage)?
+            && work.getattr("error_code")?.eq(&code)?
+            && work.getattr("error_fingerprint")?.eq(&fingerprint)?
+            && store
+                .call_method1("_read_failure_report", (db, work))?
+                .eq(&report)?
+        {
+            return Ok(None);
+        }
+        return conflict(py, "delegated work already has another outcome");
+    }
+    if !same_call || !work.getattr("spec")?.eq(call.getattr("spec")?)? {
+        return conflict(py, "delegated call authority differs");
+    }
+    let stopped = !work.getattr("stop_requested_at")?.is_none();
+    match (state.as_str(), stopped) {
+        ("stopped", false) => return conflict(py, "delegated stop was not requested"),
+        ("stopped", true) => {}
+        (_, true) => return conflict(py, "delegated owner stop already won"),
+        _ => {}
+    }
+    let values = PyDict::new(py);
+    values.set_item("state", state)?;
+    let (result_payload, usage_payload) = payloads;
+    if result_payload.is_none() {
+        values.set_item("result_sha256", py.None())?;
+    } else {
+        values.set_item("result_sha256", binary(digest(&result_payload)?)?)?;
+    }
+    values.set_item("result_payload", result_payload)?;
+    values.set_item("usage_sha256", binary(digest(&usage_payload)?)?)?;
+    values.set_item("usage_payload", usage_payload)?;
+    values.set_item("error_code", code)?;
+    values.set_item("error_fingerprint", binary(fingerprint)?)?;
+    values.set_item("lease_owner", py.None())?;
+    values.set_item("lease_expires_at", py.None())?;
+    values.set_item("completed_at", now)?;
+    values.set_item("revision", work.getattr("revision")?.add(1)?)?;
+    values.set_item("updated_at", now)?;
+    Ok(Some(values))
+}
+
+fn result_version(spec: &Obj<'_>, result: &Obj<'_>) -> PyResult<()> {
+    let py = spec.py();
+    let digital = py.import(DIGITAL)?;
+    if spec.is_instance(&digital.getattr("DelegatedDigitalWorkSpec")?)?
+        != result.is_instance(&digital.getattr("DelegatedDigitalWorkResult")?)?
+    {
+        return conflict(py, "delegated result version differs from its work");
+    }
+    if !result.getattr("spec_sha256")?.eq(spec.getattr("sha256")?)? {
+        return conflict(py, "delegated result specification differs");
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn work_result(call: &Obj<'_>, result: &Obj<'_>, now: &Obj<'_>) -> PyResult<()> {
+    let py = call.py();
+    if !result.getattr("work_id")?.eq(call.getattr("work_id")?)?
+        || !result.getattr("call_id")?.eq(call.getattr("call_id")?)?
+    {
+        return conflict(py, "delegated result is bound to another call");
+    }
+    if !timestamp(result, "completed_at")?.eq(now)? {
+        return conflict(py, "delegated result time differs from its commit");
+    }
+    let spec = call.getattr("spec")?;
+    if now.gt(timestamp(&spec, "deadline")?)? {
+        return conflict(py, "delegated result arrived after its deadline");
+    }
+    result_version(&spec, result)?;
+    work_usage(&spec, &result.getattr("usage")?, true)
+}
+
+const BUDGET: [(&str, &str, &str); 6] = [
+    (
+        "completed_model_responses",
+        "maximum_completed_model_responses",
+        "model response",
+    ),
+    ("tool_calls", "maximum_tool_calls", "tool call"),
+    ("input_tokens", "maximum_input_tokens", "input token"),
+    ("output_tokens", "maximum_output_tokens", "output token"),
+    ("total_tokens", "maximum_total_tokens", "total token"),
+    ("cost_usd_micros", "maximum_cost_usd_micros", "cost"),
+];
+
+#[pyfunction]
+fn work_usage(spec: &Obj<'_>, usage: &Obj<'_>, successful: bool) -> PyResult<()> {
+    let py = spec.py();
+    let grant = spec.getattr("grant")?;
+    let digital = spec.is_instance(&py.import(DIGITAL)?.getattr("DelegatedDigitalWorkSpec")?)?;
+    let tools =
+        digital || spec.is_instance(&py.import(CONTRACT)?.getattr("DelegatedResearchSpec")?)?;
+    if successful && !usage.getattr("measurement")?.eq("measured")? {
+        // Subscription cost can be unknown only for fully counted digital work.
+        let mut complete = digital
+            && usage.getattr("measurement")?.eq("partial")?
+            && usage.getattr("cost_usd_micros")?.is_none()
+            && grant.getattr("maximum_cost_usd_micros")?.is_none();
+        for (field, _, _) in &BUDGET[..5] {
+            if !complete || usage.getattr(*field)?.is_none() {
+                complete = false;
+                break;
+            }
+        }
+        if !complete {
+            return conflict(py, "successful delegated usage must be measured");
+        }
+    }
+    for (field, limit, label) in BUDGET {
+        let actual = usage.getattr(field)?;
+        let maximum = if field == "tool_calls" && !tools {
+            0i32.into_pyobject(py)?.into_any()
+        } else {
+            grant.getattr(limit)?
+        };
+        // A provider can report an overrun after returning. Retain the
+        // measured failure without allowing over-budget success.
+        if successful && !actual.is_none() && !maximum.is_none() && actual.gt(maximum)? {
+            return conflict(py, &format!("delegated {label} budget exceeded"));
+        }
+    }
+    Ok(())
+}
+
+fn check_payload(payload: &Obj<'_>, hash: Obj<'_>, label: &str) -> PyResult<()> {
+    if payload.is_none() != hash.is_none() {
+        return Err(PyValueError::new_err(format!(
+            "{label} hash presence differs"
+        )));
+    }
+    if !payload.is_none() && !as_hex(hash)?.eq(digest(payload)?)? {
+        return Err(PyValueError::new_err(format!("{label} hash differs")));
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn work_row<'p>(row: &Obj<'p>) -> PyResult<Obj<'p>> {
+    let py = row.py();
+    let contract = py.import(CONTRACT)?;
+    let spec_payload = row.getattr("spec_payload")?;
+    let spec = contract.call_method1("load_delegated_work_spec", (&spec_payload,))?;
+    check_payload(&spec_payload, row.getattr("spec_sha256")?, "spec")?;
+    let result_payload = row.getattr("result_payload")?;
+    let result = if result_payload.is_none() {
+        py.None().into_bound(py)
+    } else {
+        let result = contract.call_method1("load_delegated_work_result", (&result_payload,))?;
+        result_version(&spec, &result)?;
+        result
+    };
+    let usage_payload = row.getattr("usage_payload")?;
+    let usage = if usage_payload.is_none() {
+        py.None().into_bound(py)
+    } else {
+        contract
+            .getattr("DelegatedWorkUsage")?
+            .call_method1("model_validate", (&usage_payload,))?
+    };
+    check_payload(&result_payload, row.getattr("result_sha256")?, "result")?;
+    check_payload(&usage_payload, row.getattr("usage_sha256")?, "usage")?;
+
+    for field in ["work_id", "generation", "parent_task_id", "worker_name"] {
+        if !row.getattr(field)?.eq(spec.getattr(field)?)? {
+            return Err(PyValueError::new_err("delegated work bindings differ"));
+        }
+    }
+    let episode = row.getattr("storage_episode_id")?;
+    let owner = row.getattr("lease_owner")?;
+    let expires = row.getattr("lease_expires_at")?;
+    let state = row.getattr("state")?;
+    let call_id = row.getattr("call_id")?;
+    if !episode.eq(py
+        .import("uuid")?
+        .call_method1("UUID", (spec.getattr("episode_id")?,))?)?
+        || !row
+            .getattr("owner_principal_id")?
+            .str()?
+            .into_any()
+            .eq(spec.getattr("owner_principal_id")?)?
+        || !row
+            .getattr("principal_binding_id")?
+            .str()?
+            .into_any()
+            .eq(spec.getattr("principal_binding_id")?)?
+        || !row.getattr("deadline")?.eq(timestamp(&spec, "deadline")?)?
+        || (!result.is_none()
+            && (!result.getattr("call_id")?.eq(&call_id)? || !usage.eq(result.getattr("usage")?)?))
+        || owner.is_none() != expires.is_none()
+        || (!owner.is_none() && !state.eq("admitted")? && !state.eq("call_started")?)
+    {
+        return Err(PyValueError::new_err("delegated work bindings differ"));
+    }
+    let fingerprint = row.getattr("error_fingerprint")?;
+    let int = py.import("builtins")?.getattr("int")?;
+    // The positional order is the frozen StoredDelegatedWork contract.
+    let values = PyTuple::new(
+        py,
+        [
+            spec,
+            episode,
+            row.getattr("title")?,
+            row.getattr("summary")?,
+            row.getattr("worker_role")?,
+            state,
+            int.call1((row.getattr("claim_count")?,))?,
+            owner,
+            expires,
+            call_id,
+            result,
+            usage,
+            row.getattr("error_code")?,
+            if fingerprint.is_none() {
+                fingerprint
+            } else {
+                as_hex(fingerprint)?
+            },
+            int.call1((row.getattr("revision")?,))?,
+            row.getattr("created_at")?,
+            row.getattr("updated_at")?,
+            row.getattr("call_started_at")?,
+            row.getattr("stop_requested_at")?,
+            row.getattr("completed_at")?,
+            row.getattr("retention_policy_id")?,
+            row.getattr("retention_until")?,
+        ],
+    )?;
+    py.import(API)?.call_method1("StoredDelegatedWork", values)
+}
+
+#[pyfunction]
+fn work_effect<'p>(work: &Obj<'p>) -> PyResult<Option<Dict<'p>>> {
+    let py = work.py();
+    let spec = work.getattr("spec")?;
+    if !spec.is_instance(
+        &py.import(DIGITAL)?
+            .getattr("DelegatedInitiativeDigitalWorkSpec")?,
+    )? {
+        return Ok(None);
+    }
+    let key = PyDict::new(py);
+    key.set_item("source", json(&spec.getattr("source")?)?)?;
+    key.set_item(
+        "source_ingress_sha256",
+        spec.getattr("source_ingress_sha256")?,
+    )?;
+    key.set_item("intent_id", spec.getattr("origin")?.getattr("intent_id")?)?;
+    key.set_item("execution_id", spec.getattr("execution_id")?)?;
+    let value = PyDict::new(py);
+    value.set_item("effect_key", digest(key.as_any())?)?;
+    let state = work.getattr("state")?.extract::<String>()?;
+    let mut reference = None;
+    // Once a call started, only a verified result is positive evidence.
+    // In particular a timeout is never proof that no effect occurred.
+    let status = if state == "verified" && !work.getattr("result")?.is_none() {
+        let hash = digest(&work.getattr("result")?.call_method0("to_payload")?)?;
+        reference = Some(format!("delegated-result:{}", hash.extract::<String>()?));
+        "confirmed"
+    } else if !work.getattr("call_started_at")?.is_none() {
+        "unknown"
+    } else if matches!(state.as_str(), "needs_help" | "failed" | "stopped") {
+        "blocked"
+    } else {
+        "pending"
+    };
+    value.set_item("effect_status", status)?;
+    value.set_item("verification_ref", reference)?;
+    Ok(Some(value))
+}
+
+fn explanation(work: &Obj<'_>, fallback: &str) -> PyResult<String> {
+    let value = work
+        .py()
+        .import("eva.application.work_failure_notice")?
+        .call_method1("checked_explanation", (work,))?;
+    if value.is_truthy()? {
+        value.extract()
+    } else {
+        Ok(fallback.to_owned())
+    }
+}
+
+fn card_state(
+    work: &Obj<'_>,
+    state: &str,
+    now: &Obj<'_>,
+) -> PyResult<(&'static str, &'static str, &'static str, String)> {
+    const STOPPED: &str = "De taak is veilig gestopt en vraagt aandacht.";
+    let active = || -> PyResult<bool> {
+        let lease = work.getattr("lease_expires_at")?;
+        Ok(!lease.is_none() && lease.ge(now)?)
+    };
+    let view = match state {
+        "admitted" if active()? => (
+            "doing",
+            "active",
+            "not_received",
+            "De worker heeft de taak opgepakt.".into(),
+        ),
+        "admitted" => (
+            "todo",
+            "waiting",
+            "not_received",
+            "De taak wacht op een beschikbare worker.".into(),
+        ),
+        "call_started" => {
+            let stopping = !work.getattr("stop_requested_at")?.is_none();
+            if active()? {
+                let reason = if stopping {
+                    "De stopopdracht is bewaard en wordt door de actieve worker uitgevoerd."
+                } else {
+                    "De subagent werkt aan de afgesproken taak."
+                };
+                ("doing", "active", "not_received", reason.into())
+            } else {
+                let reason = if stopping {
+                    concat!(
+                        "De stopopdracht is bewaard, maar het workercontact is verlopen. ",
+                        "De beëindiging is niet bevestigd en Eva start de modelcall niet opnieuw."
+                    )
+                } else {
+                    "De modelcall begon, maar de worker heeft geen bevestigde uitkomst bewaard."
+                };
+                ("attention", "contact_lost", "ambiguous", reason.into())
+            }
+        }
+        "succeeded" => (
+            "review",
+            "finished",
+            "awaiting_review",
+            "Het resultaat is ontvangen en wacht op controle.".into(),
+        ),
+        "verified" => (
+            "done",
+            "finished",
+            "approved",
+            "Het ontvangen resultaat is gecontroleerd.".into(),
+        ),
+        "failed" => ("attention", "stopped", "failed", STOPPED.into()),
+        "needs_help" => (
+            "attention",
+            "stopped",
+            "failed",
+            explanation(work, STOPPED)?,
+        ),
+        "ambiguous" if work.getattr("error_code")?.eq("cancelled")? => (
+            "attention",
+            "stopped",
+            "ambiguous",
+            concat!(
+                "De worker is tijdens de modelrun netjes gestopt. Er is geen ",
+                "bevestigd resultaat; Eva start deze modelrun niet opnieuw."
+            )
+            .into(),
+        ),
+        "ambiguous" => (
+            "attention",
+            "contact_lost",
+            "ambiguous",
+            explanation(
+                work,
+                "Ik heb nog geen bevestigd eindresultaat voor deze opdracht.",
+            )?,
+        ),
+        "stopped" => (
+            "done",
+            "stopped",
+            "stopped",
+            "De taak is gestopt voordat een resultaat is goedgekeurd.".into(),
+        ),
+        _ => {
+            return Err(PyErr::from_value(work.py().import(API)?.call_method1(
+                "DelegatedWorkStoreError",
+                ("stored delegated work state is unknown",),
+            )?))
+        }
+    };
+    Ok(view)
+}
+
+fn elapsed(end: &Obj<'_>, start: Obj<'_>) -> PyResult<i64> {
+    let seconds = end
+        .sub(start)?
+        .call_method0("total_seconds")?
+        .extract::<f64>()?;
+    Ok((seconds as i64).max(0))
+}
+
+#[pyfunction]
+fn work_card<'p>(work: &Obj<'p>, now: &Obj<'p>) -> PyResult<Dict<'p>> {
+    let py = work.py();
+    let completed = work.getattr("completed_at")?;
+    let duration = elapsed(
+        if completed.is_none() { now } else { &completed },
+        work.getattr("created_at")?,
+    )?
+    .min(31_536_000);
+    let state = work.getattr("state")?.extract::<String>()?;
+    let (column, health, result, reason) = card_state(work, &state, now)?;
+    let changed = match elapsed(now, work.getattr("updated_at")?)? {
+        0..=59 => "just_now",
+        60..=3599 => "minutes_ago",
+        3600..=86399 => "hours_ago",
+        86400..=31_535_999 => "days_ago",
+        _ => "unknown",
+    };
+    let spec = work.getattr("spec")?;
+    let usage = work.getattr("usage")?;
+    let usage = if usage.is_none() {
+        py.import(CONTRACT)?
+            .getattr("DelegatedWorkUsage")?
+            .call_method0("unmeasured")?
+    } else {
+        usage
+    };
+    let used = PyDict::new(py);
+    used.set_item("contract", "EvaWorkBoardUsage/v1")?;
+    used.set_item("schema_version", 1)?;
+    for key in [
+        "measurement",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "cost_usd_micros",
+    ] {
+        used.set_item(key, usage.getattr(key)?)?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("contract", "EvaWorkBoardCard/v1")?;
+    out.set_item("schema_version", 1)?;
+    out.set_item("title", work.getattr("title")?)?;
+    out.set_item("summary", work.getattr("summary")?)?;
+    out.set_item("column", column)?;
+    out.set_item("worker_name", spec.getattr("worker_name")?)?;
+    out.set_item("worker_role", work.getattr("worker_role")?)?;
+    out.set_item("worker_health", health)?;
+    out.set_item("attempt", work.getattr("claim_count")?)?;
+    out.set_item(
+        "maximum_attempts",
+        spec.getattr("grant")?
+            .getattr("maximum_claims_before_call_start")?,
+    )?;
+    out.set_item("deadline", spec.getattr("deadline")?)?;
+    out.set_item("duration_seconds", duration)?;
+    out.set_item(
+        "overdue",
+        now.gt(timestamp(&spec, "deadline")?)?
+            && matches!(state.as_str(), "admitted" | "call_started"),
+    )?;
+    out.set_item("usage", used)?;
+    out.set_item("result_status", result)?;
+    out.set_item("reason", reason)?;
+    out.set_item("changed", changed)?;
+    Ok(out)
+}

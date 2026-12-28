@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
-const SPACES: [(&str, usize); 5] = [
+pub(super) const SPACES: [(&str, usize); 5] = [
     ("dsp64", 64),
     ("ecapa192", 192),
     ("sherpa192", 192),
@@ -20,7 +20,7 @@ const SPACES: [(&str, usize); 5] = [
 struct Snapshot<'a> {
     contract: &'a str,
     #[serde(borrow)]
-    profiles: BTreeMap<&'a str, Object<Member<'a>>>,
+    profiles: BTreeMap<String, Object<Member<'a>>>,
 }
 
 #[derive(Deserialize)]
@@ -94,17 +94,23 @@ pub(super) fn dot(x: &[f64], y: &[f64]) -> f64 {
     (sum + correction).clamp(-1., 1.)
 }
 
-struct Household<'a> {
+pub(super) struct Household<'a> {
     state: Snapshot<'a>,
-    ids: Vec<&'a str>,
+    ids: Vec<(usize, String)>,
 }
 
 impl<'a> Household<'a> {
-    fn read(data: &'a [u8], allowed: &'a [u8]) -> Option<Self> {
+    pub(super) fn read(data: &'a [u8], allowed: &'a [u8]) -> Option<Self> {
         let Object(state): Object<Snapshot> = serde_json::from_slice(data).ok()?;
-        let ids: Vec<&str> = serde_json::from_slice(allowed).ok()?;
-        if state.contract != "EvaLocalVoiceprints/v1" || ids.len() > 64 || state.profiles.len() > 64
-        {
+        let allowed: Vec<String> = serde_json::from_slice(allowed).ok()?;
+        // Only enrolled, active members use a score slot. Keep the caller's
+        // original positions so an unregistered member cannot shift a match.
+        let ids: Vec<_> = allowed
+            .into_iter()
+            .enumerate()
+            .filter(|(_, id)| state.profiles.contains_key(id))
+            .collect();
+        if state.contract != "EvaLocalVoiceprints/v1" || ids.len() > 64 {
             return None;
         }
         Some(Self { state, ids })
@@ -114,10 +120,10 @@ impl<'a> Household<'a> {
         self.ids
             .iter()
             .enumerate()
-            .filter_map(|(i, id)| self.state.profiles.get(id).map(|p| (i, &p.0)))
+            .filter_map(|(i, (_, id))| self.state.profiles.get(id).map(|p| (i, &p.0)))
     }
 
-    fn spaces(&self) -> Option<i32> {
+    pub(super) fn spaces(&self) -> Option<i32> {
         let mut mask = 0;
         for (_, member) in self.members() {
             for (name, row) in &member.spaces {
@@ -131,16 +137,8 @@ impl<'a> Household<'a> {
         Some(mask)
     }
 
-    fn dsp_veto(
-        &self,
-        vector: &[f64],
-        pitch: f64,
-        candidate: usize,
-        live_score: Option<f64>,
-    ) -> Option<Option<f64>> {
+    fn dsp_references(&self) -> Option<Vec<f64>> {
         let mut refs = Vec::new();
-        let mut paired_pitch = None;
-        let mut centers = [f64::NEG_INFINITY; 64];
         let mut buf = [0.; 64];
         for (i, member) in self.members() {
             let Some(Object(row)) = member.spaces.get("dsp64") else {
@@ -150,17 +148,57 @@ impl<'a> Household<'a> {
                 return None;
             }
             let f0 = row.pitch(member)?;
-            if i == candidate {
-                paired_pitch = Some(f0);
-            }
             for (n, raw) in row.rows().enumerate() {
                 normalize(raw, &mut buf)?;
-                if n == 0 {
-                    centers[i] = dot(vector, &buf);
-                }
                 refs.extend_from_slice(&[i as f64, if n == 0 { f0 } else { -1.0 }]);
                 refs.extend_from_slice(&buf);
             }
+        }
+        Some(refs)
+    }
+
+    pub(super) fn compare_dsp(
+        &self,
+        vector: &[f64],
+        pitch: f64,
+        require_pitch: bool,
+        audio: Option<&[u8]>,
+    ) -> Option<[f64; 3]> {
+        let refs = self.dsp_references()?;
+        if refs.is_empty() {
+            return Some([-4., 0., 0.]);
+        }
+        if require_pitch && pitch == 0.0 {
+            return Some([-2., 0., 0.]);
+        }
+        if let Some(pcm) = audio {
+            return Some(super::speaker::analyze(vector, pitch, &refs, pcm));
+        }
+        // Embedding-only comparisons use compensated dot products and the
+        // spectral pitch proxy when either measured pitch is unavailable.
+        let scores = super::speaker::score_rows(vector, pitch, &refs, true)?;
+        Some(match strongest(scores) {
+            None => [-2., 0., 0.],
+            Some((index, score, gap)) => [index as f64, score, gap],
+        })
+    }
+
+    fn dsp_veto(
+        &self,
+        vector: &[f64],
+        pitch: f64,
+        candidate: usize,
+        live_score: Option<f64>,
+    ) -> Option<Option<f64>> {
+        let refs = self.dsp_references()?;
+        let mut paired_pitch = None;
+        let mut centers = [f64::NEG_INFINITY; 64];
+        for row in refs.chunks_exact(66).filter(|row| row[1] >= 0.) {
+            let i = row[0] as usize;
+            if i == candidate {
+                paired_pitch = Some(row[1]);
+            }
+            centers[i] = dot(vector, &row[2..]);
         }
         let scores = profile_scores(vector, pitch, &refs)?;
         let proposed = scores[candidate];
@@ -169,8 +207,10 @@ impl<'a> Household<'a> {
         // separately. An isolated high example cannot silence a stronger
         // competing centroid. A candidate cannot veto itself.
         if scores.iter().enumerate().any(|(i, &s)| {
-            i != candidate && s >= 0.82 && (s > proposed ||
-                (live_score.is_some() && centers[i] >= 0.82 && centers[i] > centroid))
+            i != candidate
+                && s >= 0.82
+                && (s > proposed
+                    || (live_score.is_some() && centers[i] >= 0.82 && centers[i] > centroid))
         }) {
             return Some(Some(-3.));
         }
@@ -192,14 +232,34 @@ impl<'a> Household<'a> {
         Some(None)
     }
 
-    fn compare(
+    pub(super) fn compare(
         &self,
         space: &str,
         v: &[f64],
         pitch: f64,
         require_pitch: u8,
         dsp: Option<&[f64]>,
+        audio: Option<&[u8]>,
     ) -> Option<[f64; 3]> {
+        let mut hit = self.compare_slots(space, v, pitch, require_pitch, dsp, audio)?;
+        if hit[0] >= 0. {
+            hit[0] = self.ids.get(hit[0] as usize)?.0 as f64;
+        }
+        Some(hit)
+    }
+
+    fn compare_slots(
+        &self,
+        space: &str,
+        v: &[f64],
+        pitch: f64,
+        require_pitch: u8,
+        dsp: Option<&[f64]>,
+        audio: Option<&[u8]>,
+    ) -> Option<[f64; 3]> {
+        if space == "dsp64" {
+            return self.compare_dsp(v, pitch, require_pitch != 0, audio);
+        }
         let count = self
             .members()
             .filter(|(_, m)| m.spaces.contains_key(space))
@@ -345,7 +405,7 @@ pub unsafe extern "C" fn eva_neural_speaker_v1(
         {
             return None;
         }
-        household.compare(SPACES[space as usize].0, v, pitch, require_pitch, d)
+        household.compare(SPACES[space as usize].0, v, pitch, require_pitch, d, None)
     });
     let Ok(Some(row)) = result else {
         return -1;
@@ -379,7 +439,7 @@ mod tests {
         let h = Household::read(raw, br#"["active"]"#).unwrap();
         assert_eq!(h.spaces(), Some(0));
         assert_eq!(
-            h.compare("sherpa192", &[0.; 192], 0., 0, None),
+            h.compare("sherpa192", &[0.; 192], 0., 0, None, None),
             Some([-4., 0., 0.])
         );
         assert!(Household::read(br#"["EvaLocalVoiceprints/v1",{}]"#, b"[]").is_none());
