@@ -550,10 +550,7 @@ def test_guest_route_resumes_after_uncertainty_window_breaks(service, monkeypatc
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from eva.operations import appliance_setup
-
     clock = Mock(return_value=monotonic())
-    monkeypatch.setattr(appliance_setup, "time", Mock(wraps=appliance_setup.time, monotonic=clock))
     initial = clock.return_value
     monkeypatch.setattr(routing, "time", SimpleNamespace(monotonic=clock))
     call = start(service)
@@ -707,9 +704,6 @@ def test_unfinished_probe_overflow_requires_a_new_call(service):
     (float("nan"), 1., False), (float("inf"), 1., False),
 ])
 def test_speaker_match_uses_same_inclusive_deadline(service, monkeypatch, stamp, age, allowed):
-    from eva.operations import appliance_setup
-
-    now = Mock(return_value=111.11 + age)
-    monkeypatch.setattr(appliance_setup, "time", Mock(wraps=appliance_setup.time, monotonic=now))
+    monkeypatch.setattr(routing, "time", Mock(monotonic=Mock(return_value=111.11 + age)))
     service._latest_live_speaker_match = (stamp, {"status": "household_voice_candidate"})
     assert (service._recent_live_speaker_match(max_age_s=35.) is not None) is allowed

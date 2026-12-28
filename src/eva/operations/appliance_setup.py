@@ -75,7 +75,7 @@ from eva.operations.appliance_memory import hindsight_allocator_env, postgres_ca
 from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
 from eva.operations.voice_speaker_routing import (
     begin_speaker_probe, bind_live_call_client, clear_live_speaker_match, finish_speaker_probe, prepare_shared_voice_core_turn,
-    record_live_speaker_match, live_codex_reply, start_async_speaker_probe,
+    record_live_speaker_match, recent_live_speaker_match, live_codex_reply, start_async_speaker_probe,
 )
 from eva.adapters.connectors.home_assistant_family_calendar import FAMILY_CALENDAR_ENV, configured_family_calendar_entity
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request, ha_ws_url
@@ -4682,24 +4682,7 @@ class ApplianceSetupService:
         }
 
     def _recent_live_speaker_match(self, *, max_age_s: float = 28.0) -> dict[str, Any] | None:
-        inflight = getattr(self, "_voice_check_inflight", None)
-        if isinstance(inflight, threading.Event) and not inflight.wait(timeout=0.35):
-            return None
-        rec = getattr(self, "_latest_live_speaker_match", None)
-        from eva.application.task_runtime import engine
-
-        if (not isinstance(rec, tuple) or len(rec) != 2
-                or not isinstance(rec[0], (float, int))
-                or not engine().speaker_fresh(rec[0], time.monotonic(), max_age_s)
-                or not isinstance(rec[1], dict) or rec[1].get("status") not in {"household_voice_candidate", "unknown_voice"}):
-            return None
-        # A newer probe or result may have overtaken the one we waited for.
-        current = getattr(self, "_voice_check_inflight", None)
-        if ((current is not None and (current is not inflight or not current.is_set()))
-                or getattr(self, "_voice_latest_probe_start", 0.0) > getattr(self, "_latest_live_speaker_started_at", 0.0)
-                or rec is not getattr(self, "_latest_live_speaker_match", None)):
-            return None
-        return dict(rec[1])
+        return recent_live_speaker_match(self, max_age_s)
 
     def check_living_voice(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Test live speaker recognition against enrolled household voiceprints without mutating profiles."""

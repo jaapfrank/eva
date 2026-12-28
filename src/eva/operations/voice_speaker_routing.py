@@ -70,6 +70,26 @@ def _unresolved_probe(service) -> bool:
             > getattr(service, "_latest_live_speaker_started_at", 0.0))
 
 
+def recent_live_speaker_match(service: Any, max_age_s: float) -> dict[str, Any] | None:
+    inflight = getattr(service, "_voice_check_inflight", None)
+    if isinstance(inflight, threading.Event) and not inflight.wait(timeout=0.35):
+        return None
+    rec = getattr(service, "_latest_live_speaker_match", None)
+    if not isinstance(rec, tuple) or len(rec) != 2:
+        return None
+    stamp, match = rec
+    if not isinstance(stamp, (float, int)) or not task_runtime.engine().speaker_fresh(stamp, time.monotonic(), max_age_s):
+        return None
+    if not isinstance(match, dict) or match.get("status") not in {"household_voice_candidate", "unknown_voice"}:
+        return None
+    # Never use the earlier result if another probe overtook the one we waited for.
+    current = getattr(service, "_voice_check_inflight", None)
+    if ((current is not None and current is not inflight) or _unresolved_probe(service)
+            or rec is not getattr(service, "_latest_live_speaker_match", None)):
+        return None
+    return dict(match)
+
+
 def sanitize_speaker_display_name(raw: Any) -> str:
     """Strip prompt-control characters and cap length for speaker names in prompts/logs."""
     cleaned = re.sub(r"[^\w\s-]", "", str(raw or ""), flags=re.UNICODE)
