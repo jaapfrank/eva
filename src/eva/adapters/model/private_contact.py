@@ -23,6 +23,8 @@ FIRST_CHOICE = (
     "Antwoord direct als je genoeg weet. Ontbreekt persoonlijke geschiedenis, een voorkeur, relatie, correctie "
     "of afspraak die het antwoord of de actie bepaalt? Gebruik dan eerst search_personal_memory met één gerichte "
     "zoekterm. Doe dit ook als iemand vraagt wat die eerder zei of koos en dat ontbreekt. Verzin niets. "
+    "Voor een opgegeven periode voeg je aan de zoekterm since:JJJJ-MM-DD en before:JJJJ-MM-DD toe "
+    "(lokale dagen, einddatum exclusief). Dit begrenst alleen privégesprekken. Controleer de datum van losse feiten. "
     "Controleer achterhaalde informatie en voer een nog gevraagde stap uit met de passende tool."
 )
 
