@@ -1,0 +1,247 @@
+"""An utterance is one atomic update, even with multiple embedding models."""
+
+from __future__ import annotations
+
+import json
+import random
+from unittest.mock import Mock, patch
+
+import pytest
+
+from eva.application import biometric_presence as bio
+from eva.operations import native_rust_bridge as bridge
+from eva.operations import sherpa_speaker_bridge as sherpa
+
+
+@pytest.fixture()
+def store(tmp_path, monkeypatch):
+    settings = Mock()
+    settings.status.return_value = {
+        "members": [
+            {
+                "member_id": "first",
+                "display_name": "First",
+                "role": "gezin",
+                "status": "active",
+            }
+        ]
+    }
+    monkeypatch.setattr(bio, "_speaker_sample", lambda pcm, _: (pcm, None))
+    monkeypatch.setattr(
+        bio,
+        "extract_pcm16_voiceprint",
+        lambda _: ((1.0,) + (0.0,) * 63, {"f0_median_hz": 100}),
+    )
+    monkeypatch.setattr(
+        sherpa,
+        "extract_sherpa_speaker_embedding",
+        lambda *a, **k: ((1.0,) + (0.0,) * 511, "sherpa512"),
+    )
+    monkeypatch.setattr(
+        bio, "extract_ecapa192_onnx_if_available", lambda _: (1.0,) + (0.0,) * 191
+    )
+    return bio.LocalSpeakerBiometrics(tmp_path, settings)
+
+
+def enroll(store):
+    return store.enroll_pcm(member_id="first", pcm_bytes=bytes(32000))
+
+
+def test_one_complete_write_and_no_partial_profile_on_model_error(store, monkeypatch):
+    with patch.object(store, "_write_unlocked", wraps=store._write_unlocked) as writer:
+        result = enroll(store)
+        assert writer.call_count == 1
+    assert result["space"] == "ecapa192"
+    before = store.state_file.read_bytes()
+    spaces = json.loads(before)["profiles"]["first"]["spaces"]
+    assert set(spaces) == {"dsp64", "sherpa512", "ecapa192"}
+    assert store.state_file.stat().st_mode & 0o777 == 0o600
+    monkeypatch.setattr(
+        bio, "extract_ecapa192_onnx_if_available", lambda _: (0.0,) * 192
+    )
+    with pytest.raises(ValueError):
+        enroll(store)
+    assert store.state_file.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "data", [b"{", b"{}", b'{"contract":"EvaLocalVoiceprints/v1","profiles":[]}']
+)
+def test_unreadable_enrollment_never_resets_the_household(store, data):
+    store.state_file.write_bytes(data)
+    with pytest.raises(ValueError):
+        enroll(store)
+    assert store.state_file.read_bytes() == data
+
+
+def test_short_writes_complete_before_publication_and_failure_keeps_prior_state(
+    store, monkeypatch
+):
+    real = bio.os.write
+    monkeypatch.setattr(bio.os, "write", lambda fd, buf: real(fd, buf[:113]))
+    enroll(store)
+    before = store.state_file.read_bytes()
+    assert (
+        json.loads(before)["profiles"]["first"]["spaces"]["sherpa512"]["samples"] == 1
+    )
+    monkeypatch.setattr(bio.os, "write", lambda *_: 0)
+    with pytest.raises(OSError):
+        enroll(store)
+    assert store.state_file.read_bytes() == before
+    assert not list(store.directory.glob("*.tmp.*"))
+
+
+def test_revocation_at_lock_acquisition_prevents_commit(store):
+    active = store.household_settings.status.return_value
+    store.household_settings.status.side_effect = [active, {"members": []}]
+    with pytest.raises(PermissionError):
+        enroll(store)
+    assert not store.state_file.exists()
+
+
+@pytest.mark.parametrize("dim", [64, 192, 256, 512])
+def test_native_enrollment_matches_reference_through_replacement_and_eviction(
+    store, dim
+):
+    if not hasattr(bridge.get_native_rust_lib(), "eva_enroll_vectors_v1"):
+        pytest.skip("Build eva-native-rs for enrollment tests")
+    rng = random.Random(555)
+    timestamp = bio._utc_now(None)
+    vectors = [[rng.uniform(-1, 1) for _ in range(dim)] for _ in range(12)]
+    history = vectors[:2] + vectors + vectors[-3:] * 7
+
+    def apply():
+        for vec in history:
+            result = store.enroll_embedding(
+                member_id="first", embedding=vec, now=timestamp
+            )
+        assert result["samples"] == 32
+        raw = store.state_file.read_bytes()
+        space = json.loads(raw)["profiles"]["first"]["spaces"][result["space"]]
+        assert len(space["exemplars"]) == 10
+        return raw
+
+    with patch.object(bridge, "native_enroll_vectors", return_value=None):
+        expected = apply()
+    store.state_file.unlink()
+    with patch.object(
+        bio, "_enrollment_vectors", side_effect=AssertionError("unexpected fallback")
+    ):
+        assert apply() == expected
+
+
+def test_membership_revoked_during_calculation_cannot_publish(store, monkeypatch):
+    enroll(store)
+    before = store.state_file.read_bytes()
+
+    def revoked(*args):
+        store.household_settings.status.return_value = {"members": []}
+        return None
+
+    monkeypatch.setattr(bridge, "native_enroll_vectors", revoked)
+    with pytest.raises(PermissionError):
+        enroll(store)
+    assert store.state_file.read_bytes() == before
+
+
+def test_real_household_lock_held_for_publication(store, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    settings = bio.HouseholdHeadSettings(store.directory, owner_telegram_id=101)
+    store.household_settings = settings
+    owner = settings.status()["members"][0]["member_id"]
+    original = store._write_unlocked
+
+    def publish(state):
+        with settings.lock_file.open("r+") as check:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(check, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        original(state)
+
+    monkeypatch.setattr(store, "_write_unlocked", publish)
+    store.enroll_pcm(member_id=owner, pcm_bytes=bytes(32000))
+    assert store.state_file.exists()
+
+
+def test_a_single_spectral_example_cannot_supply_missing_centroid_support(
+    store, monkeypatch
+):
+    enroll(store)
+    state = store._read_unlocked()
+    dsp = state["profiles"]["first"]["spaces"]["dsp64"]
+    dsp["vector"] = [0.8, 0.6] + [0.0] * 62
+    store._write_unlocked(state)
+    monkeypatch.setattr(
+        bio,
+        "extract_pcm16_voiceprint",
+        lambda _: (
+            (1.0,) + (0.0,) * 63,
+            dict(
+                f0_median_hz=119, voiced_frames=50, pitched_frames=40, voicing_ratio=0.8
+            ),
+        ),
+    )
+    actual = store.match_pcm(bytes(32000))
+    with patch.object(bridge, "get_native_rust_lib", return_value=None):
+        assert actual == store.match_pcm(bytes(32000))
+    assert actual["status"] == "unknown_voice" and "member_id" not in actual
+
+
+@pytest.mark.parametrize("support,accepted", [(2, False), (3, True)])
+def test_marginal_live_candidate_requires_a_majority_of_enrolled_examples(
+    store, monkeypatch, support, accepted
+):
+    enroll(store)
+    state = store._read_unlocked()
+    row = state["profiles"]["first"]["spaces"]["sherpa512"]
+    row["vector"] = [0.6, 0.8] + [0.0] * 510
+    row["exemplars"] = [row["vector"]] * support + [[0.0, 1.0] + [0.0] * 510] * (
+        4 - support
+    )
+    store._write_unlocked(state)
+    monkeypatch.setattr(
+        bio,
+        "extract_pcm16_voiceprint",
+        lambda _: (
+            (1.0,) + (0.0,) * 63,
+            dict(
+                f0_median_hz=100, voiced_frames=50, pitched_frames=40, voicing_ratio=0.8
+            ),
+        ),
+    )
+    actual = store.match_pcm(bytes(32000))
+    with patch.object(bridge, "get_native_rust_lib", return_value=None):
+        assert actual == store.match_pcm(bytes(32000))
+    assert ("member_id" in actual) is accepted
+
+
+def test_one_example_cannot_cancel_a_stronger_competing_centroid(store, monkeypatch):
+    enroll(store)
+    state = store._read_unlocked()
+    dsp = state["profiles"]["first"]["spaces"]["dsp64"]
+    dsp["vector"] = [0.75, (1 - 0.75**2) ** 0.5] + [0.0] * 62
+    store.household_settings.status.return_value["members"].append(
+        dict(member_id="second", display_name="Second", status="active", role="gezin")
+    )
+    state["profiles"]["second"] = {
+        "spaces": {
+            "dsp64": {
+                "vector": [0.95, (1 - 0.95**2) ** 0.5] + [0.0] * 62,
+                "f0_median_hz": 100.0,
+            }
+        }
+    }
+    store._write_unlocked(state)
+    monkeypatch.setattr(
+        bio,
+        "extract_pcm16_voiceprint",
+        lambda _: (
+            (1.0,) + (0.0,) * 63,
+            dict(
+                f0_median_hz=100, voiced_frames=50, pitched_frames=40, voicing_ratio=0.8
+            ),
+        ),
+    )
+    actual = store.match_pcm(bytes(32000))
+    with patch.object(bridge, "get_native_rust_lib", return_value=None):
+        assert actual == store.match_pcm(bytes(32000))
+    assert actual["reason"] == "ambiguous_household" and "member_id" not in actual

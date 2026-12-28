@@ -198,11 +198,11 @@ jobs:
           "$PYO3_PYTHON" -c 'import eva_dialogue_rs, eva_text_rs; assert eva_dialogue_rs.CHANNEL_VERSION == eva_text_rs.INTERFACE_VERSION == 1'
           cargo build --locked --manifest-path native/Cargo.toml -p eva-native-rs
           export EVA_NATIVE_RS_LIB="$CARGO_TARGET_DIR/debug/libeva_native_rs.so"
-          "$PYO3_PYTHON" -c 'import eva_dialogue_rs, eva_text_rs, ctypes, os; assert eva_dialogue_rs.PREPARATION_VERSION == eva_dialogue_rs.MODEL_CYCLE_VERSION == 1 and eva_text_rs.decode_contract and eva_text_rs.ProviderStream and eva_text_rs.encode_validated and eva_text_rs.model_fits and eva_text_rs.permitted_scalars and ctypes.CDLL(os.environ["EVA_NATIVE_RS_LIB"]).eva_neural_speaker_v1 and ctypes.CDLL(os.environ["EVA_NATIVE_RS_LIB"]).eva_silero_vad_v1'
+          "$PYO3_PYTHON" -c 'import eva_dialogue_rs, eva_text_rs, ctypes, os; assert eva_dialogue_rs.PREPARATION_VERSION == eva_dialogue_rs.MODEL_CYCLE_VERSION == 1 and eva_text_rs.decode_contract and eva_text_rs.ProviderStream and eva_text_rs.encode_validated and eva_text_rs.model_fits and eva_text_rs.permitted_scalars and ctypes.CDLL(os.environ["EVA_NATIVE_RS_LIB"]).eva_neural_speaker_v1 and ctypes.CDLL(os.environ["EVA_NATIVE_RS_LIB"]).eva_silero_vad_v1 and ctypes.CDLL(os.environ["EVA_NATIVE_RS_LIB"]).eva_enroll_vectors_v1'
           "$PYO3_PYTHON" -m pytest -q development/tests/bootstrap/test_native_dialogue*.py \
             development/tests/operations/test_native_silero_vad.py \
             development/tests/contract/test_{native_contract_reader,native_canonical_json,canonical_json,contract_corpus,contract_first_use}.py \
-            development/tests/application/test_{native_conversation_preparation,native_model_cycle,native_neural_speaker,speaker_consistency,paired_speaker_support}.py \
+            development/tests/application/test_{native_conversation_preparation,native_model_cycle,native_neural_speaker,speaker_consistency,paired_speaker_support,atomic_speaker_enrollment}.py \
             development/tests/model/test_{local_tokenizer,native_text_pipeline,tool_relevance,codex_raw_phase_compatibility,openai_codex_provider_shared}.py
           cargo test --locked --manifest-path native/eva-worker-rs/Cargo.toml
 

@@ -107,7 +107,12 @@ def _atomic_write_json_0600(directory: Path, prefix: str, target: Path, payload:
     fd = os.open(str(tmp), flags, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        os.write(fd, json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+        remaining = memoryview(json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+        while remaining:
+            written = os.write(fd, remaining)
+            if written <= 0:
+                raise OSError("incomplete biometric state write")
+            remaining = remaining[written:]
         os.fsync(fd)
     except Exception:
         os.close(fd)
@@ -118,7 +123,11 @@ def _atomic_write_json_0600(directory: Path, prefix: str, target: Path, payload:
         raise
     else:
         os.close(fd)
-    os.replace(str(tmp), str(target))
+    try:
+        os.replace(str(tmp), str(target))
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _normalize_vector(values: list[float] | tuple[float, ...], expected_dim: int) -> tuple[float, ...]:
@@ -546,6 +555,7 @@ def _speaker_veto(
     if native is not None:
         return "ambiguous_household" if native else None
     paired_pitch = None
+    centers: dict[int, float] = {}
     scores: dict[int, float] = {}
     width = NATIVE_VOICEPRINT_DIM + 2
     eligible = False
@@ -562,15 +572,43 @@ def _speaker_veto(
             eligible = gap <= 0.065 and (vector[49] * ref[49] >= 0 or gap <= 0.035)
         if eligible:
             similarity = sum(a * b for a, b in zip(vector, ref))
+            if f0 >= 0:
+                centers[idx] = min(1.0, similarity)
             scores[idx] = max(scores.get(idx, -1.0), min(1.0, similarity))
     proposed = scores.get(candidate, -1.0)
-    if any(score >= 0.82 and score > proposed for score in scores.values()):
+    centroid = centers.get(candidate, -1.0)
+    if any(
+        idx != candidate and score >= 0.82 and (
+            score > proposed or (
+                live_score is not None and centers.get(idx, -1.0) >= 0.82 and centers[idx] > centroid
+            )
+        )
+        for idx, score in scores.items()
+    ):
         return "ambiguous_household"
-    if live_score is not None and paired_pitch is not None and proposed < 0.82:
+    if live_score is not None and paired_pitch is not None and min(centroid, proposed) < 0.82:
         if (live_score < 0.56 + 0.085 or paired_pitch <= 0
                 or abs(12 * math.log2(pitch / paired_pitch)) > 1.0):
             return "unsupported"
     return None
+
+
+def _enrollment_vectors(
+    vector: tuple[float, ...], previous: list[float] | None,
+    examples: list[list[float]], count: int,
+) -> tuple[list[float], list[float], int]:
+    """Compatibility path for installations without a matching Rust library."""
+    if previous is None:
+        return list(vector), list(vector), 0
+    dim = len(vector)
+    old = _normalize_vector(previous, dim)
+    centroid = list(_normalize_vector([a * (count - 1) + b for a, b in zip(old, vector)], dim))
+    for index, example in enumerate(examples):
+        ref = _normalize_vector(example, dim)
+        if sum(a * b for a, b in zip(vector, ref)) >= 0.975:
+            changed = _normalize_vector([a * 0.5 + b * 0.5 for a, b in zip(ref, vector)], dim)
+            return centroid, list(changed), index
+    return centroid, list(vector), len(examples)
 
 
 class LocalSpeakerBiometrics:
@@ -604,7 +642,10 @@ class LocalSpeakerBiometrics:
                 os.close(fd)
 
     def _active_household_map(self, now: datetime) -> dict[str, dict[str, Any]]:
-        st = self.household_settings.status(now=now)
+        return self._active_members(self.household_settings.status(now=now))
+
+    @staticmethod
+    def _active_members(st: dict[str, Any]) -> dict[str, dict[str, Any]]:
         allowed: dict[str, dict[str, Any]] = {}
         for m in st.get("members") or []:
             if (
@@ -658,40 +699,64 @@ class LocalSpeakerBiometrics:
         except Exception:
             sherpa_hit = None
         ecapa_vec = extract_ecapa192_onnx_if_available(pcm_bytes)
-        # Recheck after the potentially slow VAD and embedding operations,
-        # before the first profile update.
-        allowed = self._active_household_map(_utc_now(now))
-        if member_id not in allowed:
-            raise PermissionError("Steminscriptie is uitsluitend toegestaan voor actieve gezinsleden")
-        disp = str(allowed[member_id]["display_name"])
-        res = self._upsert_vector(
-            member_id=member_id,
-            display_name=disp,
-            space="dsp64",
-            vector=vec,
-            meta=meta,
-            now=ts,
-        )
+        updates = [("dsp64", vec, meta)]
         if sherpa_hit is not None:
             s_vec, s_space = sherpa_hit
-            res = self._upsert_vector(
-                member_id=member_id,
-                display_name=disp,
-                space=s_space,
-                vector=s_vec,
-                meta={**meta, "source": s_space},
-                now=ts,
-            )
+            updates.append((s_space, s_vec, {**meta, "source": s_space}))
         if ecapa_vec is not None:
-            res = self._upsert_vector(
-                member_id=member_id,
-                display_name=disp,
-                space="ecapa192",
-                vector=ecapa_vec,
-                meta={**meta, "source": "ecapa192_onnx"},
-                now=ts,
-            )
-        return res
+            updates.append(("ecapa192", ecapa_vec, {**meta, "source": "ecapa192_onnx"}))
+        return self._enroll(member_id, updates, ts, now, allowed[member_id])
+
+    @contextmanager
+    def _enrollment_members(self, now: datetime | None) -> Iterator[dict[str, dict[str, Any]]]:
+        # Lock order: voiceprints, then household. Do not call status() while
+        # holding the household lock: it would acquire the same lock again.
+        settings = self.household_settings
+        if isinstance(settings, HouseholdHeadSettings):
+            with settings._locked():
+                yield self._active_members(settings._read_unlocked(_utc_now(now)))
+        else:
+            yield self._active_household_map(_utc_now(now))
+
+    def _enroll(
+        self, member_id: str,
+        updates: list[tuple[str, tuple[float, ...], dict[str, Any]]],
+        timestamp: datetime, now: datetime | None, member: dict[str, Any],
+    ) -> dict[str, Any]:
+        # Run expensive inference outside the lock. Commit the entire utterance
+        # only after the final membership check, never one space at a time.
+        with self._locked():
+            state = self._enrollment_state()
+            identity = ("principal_id", "principal_binding_id", "role", "display_name")
+            expected = tuple(member.get(key) for key in identity)
+            display = str(member["display_name"])
+            result = {}
+            for space, vector, meta in updates:
+                result = self._update_space(state, member_id=member_id, display_name=display,
+                                            space=space, vector=vector, meta=meta, now=timestamp)
+            with self._enrollment_members(now) as current:
+                final = current.get(member_id)
+                if final is None or tuple(final.get(key) for key in identity) != expected:
+                    raise PermissionError("Steminscriptie is uitsluitend toegestaan voor actieve gezinsleden")
+                self._write_unlocked(state)
+            return result
+
+    def _enrollment_state(self) -> dict[str, Any]:
+        # Recognition can abstain on unreadable data. Enrollment must never
+        # overwrite that file with a new, empty household.
+        if not self.state_file.is_file():
+            return {"contract": "EvaLocalVoiceprints/v1", "profiles": {}}
+        def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            value = dict(pairs)
+            if len(value) != len(pairs):
+                raise ValueError("Dubbele sleutel in stemprofielen")
+            return value
+
+        state = json.loads(self.state_file.read_text(encoding="utf-8"), object_pairs_hook=unique)
+        if (not isinstance(state, dict) or state.get("contract") != "EvaLocalVoiceprints/v1"
+                or not isinstance(state.get("profiles"), dict)):
+            raise ValueError("Ongeldig bestand met stemprofielen")
+        return state
 
     def enroll_embedding(
         self, *, member_id: str, embedding: list[float] | tuple[float, ...], now: datetime | None = None
@@ -709,14 +774,7 @@ class LocalSpeakerBiometrics:
             else ("ecapa192" if dim == ECAPA_VOICEPRINT_DIM else f"sherpa{dim}")
         )
         vec = _normalize_vector(embedding, dim)
-        return self._upsert_vector(
-            member_id=member_id,
-            display_name=str(allowed[member_id]["display_name"]),
-            space=space,
-            vector=vec,
-            meta={"source": space},
-            now=ts,
-        )
+        return self._enroll(member_id, [(space, vec, {"source": space})], ts, now, allowed[member_id])
 
     def _upsert_vector(
         self,
@@ -728,73 +786,88 @@ class LocalSpeakerBiometrics:
         meta: dict[str, Any],
         now: datetime,
     ) -> dict[str, Any]:
-        dim = len(vector)
         with self._locked():
-            state = self._read_unlocked()
-            profiles = dict(state.get("profiles") or {})
-            entry = dict(profiles.get(member_id) or {})
-            spaces = dict(entry.get("spaces") or {})
-            existing = spaces.get(space)
-            rounded_new = [round(v, 6) for v in vector]
-            prev_exemplars: list[list[float]] = []
-            if isinstance(existing, dict) and isinstance(existing.get("vector"), list) and len(existing["vector"]) == dim:
-                old_vec = _normalize_vector(existing["vector"], dim)
-                count = min(32, int(existing.get("samples", 1)) + 1)
-                blended = [old_vec[i] * (count - 1) + vector[i] for i in range(dim)]
-                new_vec = _normalize_vector(blended, dim)
-                for ex in existing.get("exemplars") or []:
-                    if isinstance(ex, list) and len(ex) == dim:
-                        prev_exemplars.append([round(float(x), 6) for x in ex])
-                if not prev_exemplars:
-                    prev_exemplars.append([round(v, 6) for v in old_vec])
-            else:
-                count = 1
-                new_vec = vector
-            # Retain up to 10 acoustically diverse per-microphone/room exemplars alongside centroid!
-            replaced_close = False
-            for idx, ex in enumerate(prev_exemplars):
-                ex_norm = _normalize_vector(ex, dim)
-                sim = sum(a * b for a, b in zip(vector, ex_norm))
-                if sim >= 0.975:
-                    blended_ex = _normalize_vector([ex_norm[i] * 0.5 + vector[i] * 0.5 for i in range(dim)], dim)
-                    prev_exemplars[idx] = [round(v, 6) for v in blended_ex]
-                    replaced_close = True
-                    break
-            if not replaced_close:
-                prev_exemplars.append(rounded_new)
-            new_f0 = meta.get("f0_median_hz")
-            old_f0 = existing.get("f0_median_hz") if isinstance(existing, dict) else None
-            resolved_f0: float | None = None
-            if isinstance(new_f0, (int, float)) and 65.0 <= float(new_f0) <= 380.0:
-                if isinstance(old_f0, (int, float)) and 65.0 <= float(old_f0) <= 380.0:
-                    resolved_f0 = round(0.65 * float(old_f0) + 0.35 * float(new_f0), 1)
-                else:
-                    resolved_f0 = round(float(new_f0), 1)
-            elif isinstance(old_f0, (int, float)) and 65.0 <= float(old_f0) <= 380.0:
-                resolved_f0 = round(float(old_f0), 1)
+            state = self._enrollment_state()
+            result = self._update_space(state, member_id=member_id, display_name=display_name,
+                                        space=space, vector=vector, meta=meta, now=now)
+            self._write_unlocked(state)
+            return result
 
-            space_doc: dict[str, Any] = {
-                "vector": [round(v, 6) for v in new_vec],
-                "exemplars": prev_exemplars[-10:],
-                "samples": count,
+    @staticmethod
+    def _update_space(
+        state: dict[str, Any], *, member_id: str, display_name: str,
+        space: str, vector: tuple[float, ...], meta: dict[str, Any], now: datetime,
+    ) -> dict[str, Any]:
+        from eva.operations.native_rust_bridge import native_enroll_vectors
+
+        dim = len(vector)
+        if {"dsp64": 64, "ecapa192": 192, "sherpa192": 192, "sherpa256": 256, "sherpa512": 512}.get(space) != dim:
+            raise ValueError("Ongeldige dimensie van stemprofiel")
+        profiles = state["profiles"]
+        entry = dict(profiles.get(member_id) or {})
+        spaces = dict(entry.get("spaces") or {})
+        existing = spaces.get(space)
+        previous = None
+        count = 1
+        prev_exemplars: list[list[float]] = []
+        if existing is not None:
+            previous = existing["vector"]
+            if not isinstance(previous, list) or len(previous) != dim:
+                raise ValueError("Ongeldig bestaand stemprofiel")
+            old_count = existing.get("samples", 1)
+            if type(old_count) is not int or old_count < 1:
+                raise ValueError("Ongeldig aantal stemvoorbeelden")
+            count = min(32, old_count + 1)
+            for ex in existing.get("exemplars") or []:
+                if not isinstance(ex, list) or len(ex) != dim:
+                    raise ValueError("Ongeldig bestaand stemvoorbeeld")
+                prev_exemplars.append([round(float(x), 6) for x in ex])
+            if not prev_exemplars:
+                prev_exemplars.append([round(v, 6) for v in _normalize_vector(previous, dim)])
+
+        update = native_enroll_vectors(vector, previous, prev_exemplars, count)
+        if update is None:
+            _normalize_vector(vector, dim)  # Validate even a first sample.
+            new_vec, changed, slot = _enrollment_vectors(vector, previous, prev_exemplars, count)
+        else:
+            new_vec, changed, slot = update
+        rounded = [round(v, 6) for v in changed]
+        if slot < len(prev_exemplars):
+            prev_exemplars[slot] = rounded
+        else:
+            prev_exemplars.append(rounded)
+        new_f0 = meta.get("f0_median_hz")
+        old_f0 = existing.get("f0_median_hz") if isinstance(existing, dict) else None
+        resolved_f0: float | None = None
+        if isinstance(new_f0, (int, float)) and 65.0 <= float(new_f0) <= 380.0:
+            if isinstance(old_f0, (int, float)) and 65.0 <= float(old_f0) <= 380.0:
+                resolved_f0 = round(0.65 * float(old_f0) + 0.35 * float(new_f0), 1)
+            else:
+                resolved_f0 = round(float(new_f0), 1)
+        elif isinstance(old_f0, (int, float)) and 65.0 <= float(old_f0) <= 380.0:
+            resolved_f0 = round(float(old_f0), 1)
+
+        space_doc: dict[str, Any] = {
+            "vector": [round(v, 6) for v in new_vec],
+            "exemplars": prev_exemplars[-10:],
+            "samples": count,
+            "updated_at": _iso(now),
+        }
+        if resolved_f0 is not None:
+            space_doc["f0_median_hz"] = resolved_f0
+        spaces[space] = space_doc
+        if resolved_f0 is not None:
+            entry["f0_median_hz"] = resolved_f0
+        entry.update(
+            {
+                "member_id": member_id,
+                "display_name": display_name,
+                "spaces": spaces,
                 "updated_at": _iso(now),
             }
-            if resolved_f0 is not None:
-                space_doc["f0_median_hz"] = resolved_f0
-            spaces[space] = space_doc
-            if resolved_f0 is not None:
-                entry["f0_median_hz"] = resolved_f0
-            entry.update(
-                {
-                    "member_id": member_id,
-                    "display_name": display_name,
-                    "spaces": spaces,
-                    "updated_at": _iso(now),
-                }
-            )
-            profiles[member_id] = entry
-            state["profiles"] = profiles
-            self._write_unlocked(state)
+        )
+        profiles[member_id] = entry
+        state["profiles"] = profiles
         return {
             "member_id": member_id,
             "display_name": display_name,
@@ -1007,6 +1080,7 @@ class LocalSpeakerBiometrics:
                 return self._native_result(hit, tuple(row[0] for row in eligible_entries), allowed, space)
 
         scored: list[tuple[float, str, str]] = []
+        divided: set[str] = set()
         for mid, entry, sp in eligible_entries:
             ref = _normalize_vector(sp["vector"], dim)
             ref_f0 = sp.get("f0_median_hz") or entry.get("f0_median_hz")
@@ -1023,12 +1097,17 @@ class LocalSpeakerBiometrics:
                 if (vec[49] * ref[49] < 0.0 and abs(vec[49] - ref[49]) > 0.035) or abs(vec[49] - ref[49]) > 0.065:
                     continue
             cosine = max(-1.0, min(1.0, sum(a * b for a, b in zip(vec, ref))))
-            for ex in sp.get("exemplars") or []:
+            examples = sp.get("exemplars") or []
+            supporting = 0
+            for ex in examples:
                 if isinstance(ex, list) and len(ex) == dim:
                     ex_ref = _normalize_vector(ex, dim)
                     ex_cos = max(-1.0, min(1.0, sum(a * b for a, b in zip(vec, ex_ref))))
+                    supporting += int(ex_cos >= 0.56)
                     if ex_cos > cosine:
                         cosine = ex_cos
+            if require_support and len(examples) >= 2 and supporting * 2 <= len(examples):
+                divided.add(mid)
             scored.append((cosine, mid, str(allowed[mid]["display_name"])))
         if not scored:
             return {"status": "unknown_voice", "reason": "f0_pitch_mismatch", "evidence_kind": VOICE_EVIDENCE_KIND}
@@ -1039,7 +1118,7 @@ class LocalSpeakerBiometrics:
         min_margin = 0.085 if len(scored) > 1 else 0.0
         if live_pcm is not None and space == "dsp64" and len(scored) > 1 and scored[1][0] >= min_cos and margin < min_margin:
             return {"status": "unknown_voice", "reason": "ambiguous_household", "evidence_kind": VOICE_EVIDENCE_KIND}
-        if best_cos < min_cos or margin < min_margin:
+        if best_cos < min_cos or margin < min_margin or (best_id in divided and best_cos < 0.56 + 0.085):
             return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
         # A short or unpitched clip cannot bypass a paired enrollment's
         # corroboration merely because more than one profile is active.
