@@ -413,6 +413,15 @@ class _ApplianceInvite:
     device: tuple[str, str] | None = None  # (label, form factor)
 
 
+def _stream_lines(resp: http.client.HTTPResponse, conn: http.client.HTTPConnection) -> Iterator[bytes]:
+    """Relay bounded stream chunks and release the connection on close or failure."""
+    try:
+        while line := resp.readline(65_536):
+            yield line
+    finally:
+        conn.close()
+
+
 class ApplianceSetupService:
     """Stateful, fail-closed backend for the 1-click character, module, and appliance wizard."""
 
@@ -3424,18 +3433,7 @@ class ApplianceSetupService:
 
             is_stream = "application/x-ndjson" in content_type or "text/event-stream" in content_type
             if is_stream and method.upper() != "HEAD":
-
-                def _iter_chunks() -> Iterator[bytes]:
-                    try:
-                        while True:
-                            line = resp.readline(65_536)
-                            if not line:
-                                break
-                            yield line
-                    finally:
-                        conn.close()
-
-                return resp.status, resp_headers, _iter_chunks()
+                return resp.status, resp_headers, _stream_lines(resp, conn)
 
             raw_body = resp.read()
             conn.close()
@@ -6393,18 +6391,7 @@ class ApplianceSetupService:
                     resp_headers[hk] = hv
 
             if "application/x-ndjson" in content_type and method.upper() != "HEAD":
-
-                def _iter_ndjson() -> Iterator[bytes]:
-                    try:
-                        while True:
-                            line = resp.readline(65_536)
-                            if not line:
-                                break
-                            yield line
-                    finally:
-                        conn.close()
-
-                return resp.status, resp_headers, _iter_ndjson()
+                return resp.status, resp_headers, _stream_lines(resp, conn)
 
             raw_out = resp.read(262_144)
             conn.close()

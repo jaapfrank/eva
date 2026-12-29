@@ -34,7 +34,7 @@ from urllib.parse import urlsplit
 from eva.data_paths import core_model_provider_dir
 from eva.application.biometric_presence import BiometricPresenceFusion
 from eva.application.home_proprioception import HomeProprioceptionManager, is_safe_lan_ipv4
-from eva.application.household_head_settings import HouseholdHeadSettings
+from eva.application.household_head_settings import HouseholdHeadSettings, _clean_text
 from eva.contracts.holostage import (
     ShoppingListItem,
     StageCardKind,
@@ -89,17 +89,6 @@ def _iso(dt: datetime) -> str:
 
 def _parse_iso(raw: str) -> datetime:
     return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(UTC)
-
-
-def _clean_text(value: str, *, field_name: str, max_len: int) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{field_name} moet tekst zijn")
-    cleaned = re.sub(r"\s+", " ", value).strip()
-    if not cleaned:
-        raise ValueError(f"{field_name} mag niet leeg zijn")
-    if len(cleaned) > max_len:
-        raise ValueError(f"{field_name} is te lang (max {max_len} tekens)")
-    return cleaned
 
 
 def _strip_markdown_for_speech(text: str) -> str:
