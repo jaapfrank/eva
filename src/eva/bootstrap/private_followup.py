@@ -1,22 +1,22 @@
 """One private, evidence-backed review on the existing idle worker."""
 
 from datetime import UTC, datetime, timedelta
-import math
 import os
 from zoneinfo import ZoneInfo
 
-from eva.adapters.postgres.initiative_execution import InitiativeMandateDenied
+from eva.application import task_runtime
+from eva.adapters.postgres.initiative_execution import InitiativeMandateDenied as InitiativeMandateDenied
 from eva.application.calm_escalation import default_attention_policy
 from eva.application.free_will import SensoryDecisionWorker
 from eva.application.resident_attention import _inside_quiet_hours
 from eva.bootstrap.calm_escalation_runtime import is_guest_mode_active
 from eva.bootstrap.native_initiative_work import admit_initiative_review
 from eva.bootstrap.private_continuity import (
-    private_day_exchange_reply,
+    private_day_exchange_reply as private_day_exchange_reply,
     private_initiative_day_context,
     private_initiative_day_context_current,
 )
-from eva.contracts.canonical_json import canonical_json_bytes
+from eva.contracts.canonical_json import canonical_json_bytes as canonical_json_bytes
 from eva.contracts.timestamps import parse_utc_timestamp
 from eva.data_paths import core_model_provider_dir
 
@@ -68,27 +68,7 @@ class PrivateExchangeSource:
                 return None
         except (TypeError, ValueError, KeyError):
             return None
-        from eva.application.telegram_ingress import private_response_kind
-        if not item.get("truncated") and private_response_kind(item["text"]):
-            return None
-        reply = private_day_exchange_reply(runtime, item, now=now)
-        if reply is None:
-            return None
-        try:
-            completed = parse_utc_timestamp(reply.generated_at)
-        except (ValueError, TypeError):
-            return None
-        if not stamp <= completed <= now - timedelta(minutes=20):
-            return None
-        exchange = {**item, "reply_text": reply.text[:450], "reply_truncated": len(reply.text) > 450,
-            "reply_classification": "unconfirmed_model_output_not_delivery_proof"}
-        selected = {**view, "sources": [exchange],
-                    "truncated": view["truncated"] or len(view["sources"]) > 1}
-        if len(canonical_json_bytes(selected)) > 4096:
-            return None
-        from eva.bootstrap.family_life import exchange_hash
-        binding = {"local_date": today, "source_sha256": exchange_hash(item, reply)}
-        return binding, selected
+        return task_runtime.engine().initiative_exchange(runtime, view, now, stamp, today)
 
 
 def guest_present():
@@ -111,24 +91,7 @@ def private_window_open(now: datetime) -> bool:
 
 def private_followup_check(store, *, now=None):
     """Last heartbeat consumed in this process, independent of durable reviews."""
-    check = getattr(store, "_last_private_check", None)
-    if check is None:
-        tick = getattr(store, "_private_check_tick", None)
-        if tick is not None and tick.is_set() is True:
-            return {"state": "queued", "at": None}
-    if not isinstance(check, tuple) or len(check) != 2:
-        return None
-    state, at = check
-    if (state not in ("checking", "blocked", "no_source", "waiting", "silence", "decision",
-                      "cancelled", "failed", "unknown")
-            or not isinstance(at, datetime) or at.tzinfo is None):
-        return None
-    elapsed = (now or _clock()) - at
-    if elapsed < timedelta(0):
-        return None
-    # An idle cycle is normally five minutes, even with one house hook per minute.
-    timeout = getattr(store, "_private_check_timeout", timedelta(minutes=5))
-    return {"state": "stale" if elapsed >= timeout else state, "at": at.isoformat()}
+    return task_runtime.engine().initiative_private_check(store, now)
 
 
 def build_private_followup(*, tick, runtime, store, settings, model, memory, identity, budget,
@@ -170,57 +133,20 @@ def build_private_followup(*, tick, runtime, store, settings, model, memory, ide
     last_decision = None
 
     def consider():
+        nonlocal last_decision
         if not tick.is_set():
             return "idle"
         tick.clear()
         now = clock()
         store._last_private_check = ("checking", now)
         try:
-            result, state = evaluate(now)
+            interval = float(os.environ.get("EVA_WILL_MIN_INTERVAL_SECONDS", "2700"))
+            result, state, last_decision = task_runtime.engine().initiative_private_evaluate(
+                now, last_decision, interval, ready, model, authority, store, outcomes, worker, clock)
         except Exception:
             store._last_private_check = ("failed", now)
             raise
         store._last_private_check = (state, now)
         return result
-
-    def evaluate(now):
-        nonlocal last_decision
-        interval = float(os.environ.get("EVA_WILL_MIN_INTERVAL_SECONDS", "2700"))
-        if (not math.isfinite(interval) or interval < 0
-                or not ready() or model.autonomous_admission_blocker() is not None
-                or model.credential_status().ready is not True):
-            return "idle", "blocked"
-        # Verify the current owner, revision and revocation before reading even
-        # retained work. Rechecked by the scheduler, worker and delivery guard.
-        try:
-            authority().policy()
-        except InitiativeMandateDenied:
-            return "idle", "blocked"
-        store.refresh_private_family(now)
-        if not ready():
-            return "idle", "blocked"
-        # A previous thought must not throttle an unrelated personal exchange.
-        # Keep the host interval for other autonomous sources.
-        personal_only = last_decision is not None and (now - last_decision).total_seconds() < interval
-        scheduled = store.schedule_context_review(
-            now=now, source_outcomes=outcomes(now), exchanges_only=personal_only, explain_idle=True)
-        if scheduled == "mandate_unavailable" or not ready():
-            return "idle", "blocked"
-        # 'idle' can mean a previously deferred claim still owns this source.
-        store.private_check_outcome = None
-        result = worker.run_once(now=clock())
-        if result not in {"idle", "deferred", "cancelled", "waiting_for_model_access"}:
-            last_decision = clock()
-        if result in ("respond", "silence"):
-            return result, store.private_check_outcome or "unknown"
-        if result == "idle":
-            if scheduled == "source_unavailable":
-                return result, "failed"
-            return result, "no_source" if scheduled == "no_source" else "waiting"
-        if result in ("deferred", "waiting_for_model_access", "waiting_for_admission", "waiting_for_budget"):
-            return result, "waiting"
-        if result in ("failed", "cancelled"):
-            return result, result
-        return result, "unknown"
 
     return consider

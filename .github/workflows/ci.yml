@@ -210,6 +210,13 @@ jobs:
           assert native.eva_wyoming_clear_v1 and native.eva_wyoming_close_v1
           PY
           "$PYO3_PYTHON" -m pytest -q development/tests/bootstrap/test_native_dialogue*.py \
+            development/tests/api/test_native_dashboard_rules.py \
+            development/tests/application/test_{native_improvement,native_stage,observation_selection,private_day_context}.py \
+            development/tests/bootstrap/test_initiative_rules.py \
+            development/tests/connectors/test_connector_results.py \
+            development/tests/operations/test_{component_resume_readiness,spoken_facts,voice_core_session}.py \
+            development/tests/postgres/test_{conversation_rules,delivery_store,memory_rules}.py \
+            development/tests/providers/test_telegram_contacts.py \
             development/tests/operations/test_{native_silero_vad,voice_publication,native_wyoming,wyoming_voice_pe,wyoming_binding,live_speaker_presence_order,codex_live_voice_delegation}.py \
             development/tests/contract/test_{native_contract_reader,native_canonical_json,canonical_json,contract_corpus,contract_first_use}.py \
             development/tests/application/test_{native_conversation_preparation,native_model_cycle,native_neural_speaker,speaker_consistency,paired_speaker_support,atomic_speaker_enrollment}.py \
@@ -226,6 +233,8 @@ jobs:
             development/tests/postgres/test_feedback_completion_delivery.py \
             development/tests/postgres/test_private_initiative_contact.py \
             development/tests/postgres/test_next_attention.py \
+            development/tests/postgres/test_household_observation_initiative.py \
+            development/tests/postgres/test_memory_recovery_window.py \
             development/tests/postgres/test_heartbeat_delivery.py
           # The channel fixture owns its migration cycle. The first pytest
           # process must finish its session downgrade before this one starts.

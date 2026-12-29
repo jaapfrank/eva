@@ -3,6 +3,7 @@ from datetime import timedelta
 import sqlalchemy as sa
 from eva.adapters.postgres.operational_timeline import operational_events as events, operational_checkpoints as checkpoints
 from eva.adapters.postgres.sensor_inbox import observations
+from eva.application.task_runtime import engine
 from eva.application.resident_attention import NextAttention, validate_attention_reference
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.timestamps import format_required_utc_timestamp, parse_utc_timestamp
@@ -162,59 +163,39 @@ def _read_selected_observations(connection, store, context, source_outcomes, now
     A tool receipt is not a sensory event. Missing history/current provider coverage
     leaves a target unavailable; no synthetic change, connector call or new grant.
     """
-    import re
     from eva.application.sensory import SensoryEvent
     if (now is None or now.tzinfo is None or now.utcoffset() != timedelta(0)
             or now.microsecond or context["observed_at_utc"] != now.isoformat()):
         raise ValueError("read-selected attention context clock differs")
     e, scope = observations.c, store._timeline._scope_value
-    selected, seen = [], set()
-    text = lambda value, limit: value[:limit] if isinstance(value, str) else None
-    for outcome in source_outcomes[:3]:
-        for read in outcome.get("verified_reads", ())[:4]:
-            if read.get("status") != "verified_original_read":
-                continue
-            receipt_sha = read.get("source", {}).get("receipt_sha256")
-            if re.fullmatch(r"[0-9a-f]{64}", str(receipt_sha)) is None:
-                continue
-            for target in read.get("attention_selectors", ())[:4]:
-                keys = {"source", "event_type", "selector_key", "selector_value"}
-                if (not isinstance(target, dict) or set(target) != keys
-                        or any(not isinstance(v, str) or not v or len(v) > 255 for v in target.values())
-                        or not target["selector_key"].isidentifier() or len(target["selector_key"]) > 80):
-                    continue
-                key = tuple(target[k] for k in sorted(keys))
-                if key in seen:
-                    continue
-                seen.add(key)
-                row = _latest_observation(connection, target, sa.select(e.payload, e.payload_sha256, e.occurred_at).where(
-                    e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
-                    e.payload["data"]["source"].astext == target["source"],
-                    e.payload["data"]["event_type"].astext == target["event_type"],
-                    e.payload["data"]["payload"][target["selector_key"]].astext == target["selector_value"],
-                    e.occurred_at >= now - timedelta(hours=24), e.occurred_at <= now,
-                ))
-                if row is None:
-                    continue
-                if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
-                    raise ValueError("read-selected attention observation hash differs")
-                data = row.payload["data"]; payload = data["payload"]
-                event = SensoryEvent(data["source"], data["source_event_id"], data["event_type"], row.occurred_at, payload)
-                try:
-                    _current_source(store, event)
-                except Exception:
-                    continue
-                selected.append({"source": event.source, "source_event_id": event.source_event_id,
-                    "source_sha256": bytes(row.payload_sha256).hex(), "observed_at": row.occurred_at.isoformat(),
-                    "entity_id": text(payload.get("entity_id"), 255), "friendly_name": text(payload.get("friendly_name"), 80),
-                    "state": text(payload.get("new_state"), 80), "device_class": text(payload.get("device_class"), 40),
-                    "unit_of_measurement": text(payload.get("unit_of_measurement"), 24),
-                    "historical": True, "is_current_proof": False,
-                    "attention_selection": {"kind": "verified_native_read_target",
-                        "work_id": outcome.get("work_id"), "receipt_sha256": receipt_sha}})
-                if len(selected) == 4:
-                    return selected
-    context.get("coverage", {})["read_selected_sources_without_current_coverage"] = len(seen) - len(selected)
+    selected = []
+    selectors = engine().sensor_selectors(source_outcomes)
+    for target, work_id, receipt_sha in selectors:
+        row = _latest_observation(connection, target, sa.select(e.payload, e.payload_sha256, e.occurred_at).where(
+            e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
+            e.payload["data"]["source"].astext == target["source"],
+            e.payload["data"]["event_type"].astext == target["event_type"],
+            e.payload["data"]["payload"][target["selector_key"]].astext == target["selector_value"],
+            e.occurred_at >= now - timedelta(hours=24), e.occurred_at <= now,
+        ))
+        if row is None:
+            continue
+        if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
+            raise ValueError("read-selected attention observation hash differs")
+        data = row.payload["data"]; payload = data["payload"]
+        event = SensoryEvent(data["source"], data["source_event_id"], data["event_type"], row.occurred_at, payload)
+        try:
+            _current_source(store, event)
+        except Exception:
+            continue
+        observation = engine().sensor_projection(event.source, event.source_event_id, payload,
+            row.payload_sha256, row.occurred_at)
+        observation["attention_selection"] = {"kind": "verified_native_read_target",
+            "work_id": work_id, "receipt_sha256": receipt_sha}
+        selected.append(observation)
+        if len(selected) == 4:
+            return selected
+    context.get("coverage", {})["read_selected_sources_without_current_coverage"] = len(selectors) - len(selected)
     return selected
 
 
@@ -290,7 +271,7 @@ SAME_SECOND_LIMIT = 16
 def _latest_observation(connection, target, query):
     e = observations.c
     ordered = query.order_by(e.occurred_at.desc())
-    if target["source"] != "home_assistant" or target["event_type"] != "state_changed":
+    if target["source"] not in ("home_assistant", "home-assistant") or target["event_type"] != "state_changed":
         return connection.execute(ordered.order_by(e.thread_id).limit(1)).first()
     # Read only rows sharing the most recent second, plus one overflow witness.
     tied = ordered.fetch(1, with_ties=True).subquery()
@@ -299,30 +280,7 @@ def _latest_observation(connection, target, query):
 
 def latest_push(rows):
     """The journal uses whole seconds. A hash cannot order concurrent changes."""
-    from eva.application.sensory import source_event_time
-
-    if not rows:
-        return None
-    latest = rows[0]
-    if len(rows) == 1 or rows[1].occurred_at != latest.occurred_at:
-        return latest
-    if len(rows) > SAME_SECOND_LIMIT and rows[-1].occurred_at == latest.occurred_at:
-        return None  # Incomplete second. Leave the scheduled read intact.
-    newest = None
-    selected = None
-    for row in rows:
-        if row.occurred_at != latest.occurred_at:
-            break
-        if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
-            raise ValueError("changed source hash differs")
-        stamp = source_event_time(row.payload["data"]["payload"].get("time_fired"))
-        if stamp is None or stamp.replace(microsecond=0) != row.occurred_at:
-            return None
-        if newest is None or stamp > newest:
-            newest, selected = stamp, row
-        elif stamp == newest:
-            selected = None
-    return selected
+    return engine().sensor_latest(rows, SAME_SECOND_LIMIT)
 
 
 def source_attention_trigger(connection, store, reference, *, now):

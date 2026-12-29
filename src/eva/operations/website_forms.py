@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from functools import cache
 import html
 import json
 import re
 import secrets
 import time
 from urllib.parse import urlsplit
+
+if __package__:
+    from eva.adapters.local_tokenizer import native_text as _native
+
 
 _UNAVAILABLE = "De formulierwijziging is niet bevestigd."
 _SAVE = re.compile(r"(?:opslaan|bewaren|wijzigingen (?:opslaan|bewaren)|save(?: changes)?)", re.IGNORECASE)
@@ -81,29 +84,6 @@ _VALUES = """el => Array.from(el.form.elements).filter(e=> e.type!=='hidden' && 
 })"""
 
 
-@cache
-def _native():
-    if __package__:
-        from eva.adapters.local_tokenizer import native_text
-        return native_text()
-
-    # The isolated driver receives only the extension path, never Eva's sys.path.
-    from importlib import util
-    from importlib.machinery import ExtensionFileLoader
-    import os
-    import sys
-
-    _require(sys.flags.isolated and sys.implementation.name == "cpython" and sys.version_info >= (3, 12))
-    _require(len(sys.argv) == 2 and os.path.isabs(sys.argv[1]))
-    spec = util.spec_from_file_location("eva_text_rs", sys.argv[1])
-    if spec is None or not isinstance(spec.loader, ExtensionFileLoader):
-        raise ValueError(_UNAVAILABLE)
-    module = util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    _require(getattr(module, "INTERFACE_VERSION", None) == 1 and callable(getattr(module, "form_submission", None)))
-    return module
-
-
 def _plain(value, *, optional=False, limit=400):
     _native().form_plain(value, optional=optional, limit=limit)
 
@@ -150,36 +130,14 @@ def _approve(context, url, action, plan, deadline, click):
     address = "about:blank#eva-" + secrets.token_hex(18)
     tab.goto(address)
 
-    def cell(title, value):
-        return f"<div><dt>{title}</dt><dd><bdi>{html.escape(value)}</bdi></dd></div>"
-
-    targets = _targets(plan)
     steps = _steps(action)
-    previous = plan["old"] if "steps" in action else [plan["old"]]
-    _require(len(previous) == len(targets) == len(steps))
-    details = cell("Pagina", url) + cell("Opslaan bij", plan["shape"]["action"])
-    route = plan["shape"].get("route")
-    if route:
-        details += cell("Startpagina voor deze toestemming", route[0][1])
-        for label, destination in route[1:]:
-            details += cell("Via " + label, destination)
-    stages = plan["shape"].get("submissions")
+    details, changes, rows = _native().form_preview(url, plan, steps, "steps" in action)
     overview = ""
-    if stages:
-        _require(2 <= len(stages) <= len(steps))
-        rows = "".join(
-            f'<li><bdi>{html.escape(", ".join(s["labels"]))}</bdi><br>'
-            f'<bdi>{html.escape(s["action"])}</bdi></li>' for s in stages
-        )
+    if rows:
         overview = ("<h2>Afzonderlijke opslagstappen</h2>"
                     "<p>Je keurt alle stappen hieronder in één keer goed. Ik controleer elke stap voordat "
                     "ik verderga. Als ik stop, kunnen eerdere wijzigingen al zijn opgeslagen.</p>"
                     f'<ol style="overflow-wrap:anywhere">{rows}</ol>')
-    changes = []
-    for step, old in zip(steps, previous, strict=True):
-        label = targets[step["field"].casefold()]["label"]
-        cells = cell("Veld", label) + cell("Huidige waarde", old or "(leeg)") + cell("Nieuwe waarde", step["value"])
-        changes.append(f'<dl class="field">{cells}</dl>')
     heading = f'{len(steps)} velden op' if "steps" in action else "Wijziging op"
     scope = "Deze combinatie van velden" if "steps" in action else "Dit veld"
     tab.set_content(f"""<!doctype html><meta charset="utf-8"><title>Eva · wijziging controleren</title>
@@ -192,7 +150,7 @@ def _approve(context, url, action, plan, deadline, click):
       button{{font:inherit;cursor:pointer;background:#075956;color:white;padding:.6em 1em;
       border:0;border-radius:8px}}</style>
       <h1>{heading} {html.escape(urlsplit(url).hostname or '')}</h1>
-      <dl>{details}</dl>{''.join(changes)}{overview}
+      <dl>{details}</dl>{changes}{overview}
       <p>Controleer het adres en de waarden. Sluit dit tabblad om te stoppen.</p>
       <label style="display:block;border-top:1px solid #d5e0dc;padding:1em 0 .4em;font-weight:600">
         <input type="checkbox" id="remember" style="width:1.15em;height:1.15em;accent-color:#075956"
@@ -251,10 +209,7 @@ def _submit(page, url, action, plan, deadline, authorize, remaining):
             except Exception:  # noqa: BLE001 - no retry or network details on lost response
                 delivered = False
                 return
-            if 500 <= response.status < 600:
-                delivered = False
-            elif 200 <= response.status < 300 or response.status in {302, 303}:
-                delivered = True
+            delivered = _native().site_delivery(response.status, False)
             response.dispose()
         except Exception:  # noqa: BLE001 - invalid requests and refused authorization are terminal
             delivered = None
@@ -350,7 +305,7 @@ def apply(context, url, action, deadline, *, rules, validate_url, click, remaini
     original.close()
     proof = json.dumps(action, ensure_ascii=False)
     if plan["old"] == _desired(action):
-        return "Stond al goed bij controle. " + proof
+        return _native().site_receipt(proof, False, None)
     _require(callable(authorize))
     approve(plan)
     editor, current = fresh()
@@ -361,6 +316,4 @@ def apply(context, url, action, deadline, *, rules, validate_url, click, remaini
     check, result = fresh()
     _require(result == {**plan, "old": _desired(action)} and not _scripted(check, action))
     check.close()
-    if delivered is False:
-        return "Waarde teruggelezen na verbindingsverlies. " + proof
-    return "Opgeslagen en opnieuw gecontroleerd. " + proof
+    return _native().site_receipt(proof, True, delivered)

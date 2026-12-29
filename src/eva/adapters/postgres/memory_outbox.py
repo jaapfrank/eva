@@ -29,6 +29,7 @@ from eva.adapters.postgres.operational_timeline import (
     insert_initial_timeline_thread,
 )
 from eva.adapters.postgres.scope import PostgresScopedRole
+from eva.application.task_runtime import engine
 from eva.application.memory import ConversationMemoryDocument, MemoryRetentionReceipt
 from eva.application.memory_source_lifecycle import (
     CompactedPrivateMemorySource, MemorySourceCompactionProof, NON_PRIVATE_DAY_PREFIXES,
@@ -88,62 +89,18 @@ def conversation_memory_document_from_outbox_data(
         except ValueError as error:
             raise RuntimeError("durable compacted memory source is invalid") from error
 
-    if not isinstance(data, dict) or data.get("kind") != "hindsight_memory_document":
-        raise RuntimeError("durable memory outbox document is malformed")
-    legacy_keys = {
-        "content",
-        "conversation_id",
-        "document_id",
-        "evidence_ref",
-        "installation_id",
-        "kind",
-        "occurred_at",
-        "principal_id",
-        "privacy_class",
-        "source_ref",
-        "tenant_id",
-        "trust",
-    }
-    audience_keys = {*legacy_keys, "audience"}
-    required_keys = audience_keys if "audience" in data else legacy_keys
-    optional_keys = {"project_id", "retention_until", "retention_mode"}
-    if not required_keys <= set(data) or set(data) - required_keys - optional_keys:
-        raise RuntimeError("durable memory outbox document fields are malformed")
-    scalar_keys = set(data) - {"audience"}
-    if not all(isinstance(data[key], str) for key in scalar_keys):
-        raise RuntimeError("durable memory outbox document fields are malformed")
-    raw_audience = data.get("audience")
+    fields = engine().memory_document_fields(data)
+    raw_audience = fields.get("audience")
     if raw_audience is None:
-        conversation_id = data["conversation_id"]
-        principal_id = data["principal_id"]
-        if not isinstance(conversation_id, str) or not isinstance(principal_id, str):
-            raise RuntimeError("durable memory outbox document fields are malformed")
-        if conversation_id.startswith("telegram:-"):
-            raise RuntimeError("legacy Telegram group memory lacks an audience")
-        audience = MemoryAudience.private_person(principal_id=principal_id)
+        audience = MemoryAudience.private_person(principal_id=fields["principal_id"])
     else:
         try:
             audience = memory_audience_from_wire(raw_audience)
         except ValueError as error:
             raise RuntimeError("durable memory outbox audience is invalid") from error
     try:
-        return ConversationMemoryDocument(
-            tenant_id=data["tenant_id"],
-            installation_id=data["installation_id"],
-            principal_id=data["principal_id"],
-            conversation_id=data["conversation_id"],
-            document_id=data["document_id"],
-            content=data["content"],
-            occurred_at=data["occurred_at"],
-            source_ref=data["source_ref"],
-            evidence_ref=data["evidence_ref"],
-            privacy_class=data["privacy_class"],  # type: ignore[arg-type]
-            trust=data["trust"],  # type: ignore[arg-type]
-            audience=audience,
-            project_id=data.get("project_id"),
-            retention_until=data.get("retention_until"),
-            retention_mode=data.get("retention_mode", "immediate"),
-        )
+        fields["audience"] = audience
+        return ConversationMemoryDocument(**fields)
     except (KeyError, TypeError, ValueError) as error:
         raise RuntimeError("durable memory outbox document is invalid") from error
 
@@ -391,6 +348,9 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             raise ValueError("memory pending limit is invalid")
         c, e = operational_checkpoints.c, operational_events.c
         with self._engine.begin() as connection:
+            # Snapshot both the held cohort and its ordered window. Revisions
+            # and evidence must not straddle a concurrent ack or erasure.
+            connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             self._scope(connection)
             held = set()
             blocked = connection.execute(sa.select(c.thread_id, e.payload).select_from(
@@ -401,11 +361,11 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                 c.installation_id == self._scope_value.installation_id,
                 c.thread_id.startswith("memory-dream:"), sa.or_(c.status == "needs_help",
                     c.phase.in_(("memory_dream_dispatched", "memory_dream_receipts_bound"))),
-            )).all()
+            ))
             for thread_id, payload in blocked:
                 held.update(self._thread_id(member["document_id"])
                             for member in self._dream_members(payload.get("data"), thread_id))
-            query = sa.select(c.thread_id, c.revision).where(
+            query = sa.select(operational_checkpoints).where(
                 c.tenant_id == self._scope_value.tenant_id,
                 c.installation_id == self._scope_value.installation_id,
                 c.thread_id.startswith("memory-retain:"),
@@ -417,22 +377,24 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             # Keep the original ordered window. Filtering in SQL before LIMIT
             # would grow the buffered backlog on every idle poll.
             rows = connection.execute(query.order_by(c.updated_at.desc(), c.thread_id).limit(limit))
-            thread_ids = tuple(thread for thread, revision in rows if buffered.get(thread) != revision)
-        states = tuple(self._timeline.load(thread_id) for thread_id in thread_ids)
-        jobs: list[DurableMemoryRetentionJob] = []
-        for state in reversed(states):
-            events = self._timeline.events(state.thread_id)
-            queued = next(
-                (event for event in events if event.event_type == "MEMORY_RETAIN_QUEUED"),
-                None,
-            )
-            data = (
-                queued.payload.get("data")
-                if queued is not None and isinstance(queued.payload, dict)
-                else None
-            )
-            jobs.append(DurableMemoryRetentionJob(self._document_from_data(data), state))
-        return tuple(jobs)
+            runtime = engine()
+            states = [runtime.timeline_state(row) for row in rows
+                      if buffered.get(row.thread_id) != row.revision]
+            states.reverse()
+            jobs: list[DurableMemoryRetentionJob] = []
+            # Fetch each page once. Keep at most 32 full histories in memory;
+            # never cache a source or treat this read as dispatch authority.
+            for start in range(0, len(states), 32):
+                page = states[start:start + 32]
+                histories = self._timeline._event_groups(connection, page)
+                for state in page:
+                    events = tuple(histories.pop(state.thread_id))
+                    runtime.timeline_verify(state, events)
+                    queued = next((event for event in events
+                                   if event.event_type == "MEMORY_RETAIN_QUEUED"), None)
+                    data = queued.payload.get("data") if queued is not None else None
+                    jobs.append(DurableMemoryRetentionJob(self._document_from_data(data), state))
+            return tuple(jobs)
 
     @contextmanager
     def retention_guard(self):
@@ -447,21 +409,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
 
     @staticmethod
     def _dream_members(data, thread_id):
-        if (not isinstance(data, dict) or set(data) != {"contract", "members"}
-                or data["contract"] != "EvaDreamMemoryBatch/v1"
-                or not isinstance(data["members"], list) or not 1 <= len(data["members"]) <= 32
-                or thread_id != "memory-dream:" + canonical_sha256(data)):
-            raise RuntimeError("dream batch manifest differs")
-        for member in data["members"]:
-            if (not isinstance(member, dict)
-                    or set(member) != {"document_id", "source_payload_sha256"}
-                    or not isinstance(member["document_id"], str)
-                    or not isinstance(member["source_payload_sha256"], str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", member["source_payload_sha256"])):
-                raise RuntimeError("dream batch source binding is invalid")
-        if len({member["document_id"] for member in data["members"]}) != len(data["members"]):
-            raise RuntimeError("dream batch contains duplicate sources")
-        return data["members"]
+        return engine().memory_dream_members(data, thread_id)
 
     def prepare_dream_batch(self, candidates: tuple[DurableMemoryRetentionJob, ...], *, now: datetime):
         """Pin a bounded, immutable private cohort; blocked cohorts hold only their members."""
@@ -1488,20 +1436,6 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         )
 
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_CHECKPOINT_SNAPSHOT_KEYS = frozenset({
-    "checkpoint_id",
-    "deadline",
-    "last_error_fingerprint",
-    "operation_id",
-    "phase",
-    "retry_count",
-    "revision",
-    "status",
-    "updated_at",
-})
-
-
 @dataclass(frozen=True, slots=True)
 class ValidatedHistoricalRetainPrefix:
     """Verified structural, identity, and receipt facts for one retain timeline prefix."""
@@ -1534,22 +1468,7 @@ def _parse_utc_second_text(value: object, message: str) -> datetime:
 
 def memory_event_parts(event: TimelineEvent, error: type[RuntimeError], source: str) -> tuple[dict, dict]:
     """The outbox and the people view must bind the same immutable checkpoint."""
-    if not isinstance(event.payload, dict) or set(event.payload) != {"checkpoint", "data"}:
-        raise error(f"{source} event payload is malformed")
-    checkpoint, data = event.payload["checkpoint"], event.payload["data"]
-    if not isinstance(checkpoint, dict) or not isinstance(data, dict):
-        raise error(f"{source} event payload is malformed")
-    if set(checkpoint) != _CHECKPOINT_SNAPSHOT_KEYS:
-        raise error(f"{source} event checkpoint is malformed")
-    if (
-        checkpoint["checkpoint_id"] != event.checkpoint_id
-        or checkpoint["operation_id"] != event.operation_id
-        or checkpoint["revision"] != event.sequence
-        or checkpoint["updated_at"] != event.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ")
-        or checkpoint["deadline"] is not None
-    ):
-        raise error(f"{source} event checkpoint differs")
-    return checkpoint, data
+    return engine().memory_event_parts(event, error, source, False)
 
 
 def retention_receipt(data: dict) -> MemoryRetentionReceipt:
@@ -1558,63 +1477,13 @@ def retention_receipt(data: dict) -> MemoryRetentionReceipt:
 
 
 def _validate_retain_event_envelope(event: TimelineEvent) -> tuple[dict[str, object], dict[str, object]]:
-    checkpoint, data = memory_event_parts(event, RuntimeError, "historical chronology")
-    retry_count, fingerprint = checkpoint["retry_count"], checkpoint["last_error_fingerprint"]
-    if (
-        type(retry_count) is not int
-        or not 0 <= retry_count <= 3
-        or (fingerprint is not None and (not isinstance(fingerprint, str) or not _SHA256_RE.fullmatch(fingerprint)))
-    ):
-        raise RuntimeError("historical chronology event checkpoint differs")
-    return checkpoint, data
+    return engine().memory_event_parts(event, RuntimeError, "historical chronology", True)
 
 
 def _validate_erased_queued_data(
     data: dict[str, object],
 ) -> tuple[str, str, str, str, MemoryAudience, str, str | None, str | None, datetime, dict[str, object]]:
-    required = {
-        "conversation_id",
-        "document_id",
-        "evidence_ref",
-        "installation_id",
-        "kind",
-        "occurred_at",
-        "principal_id",
-        "privacy_class",
-        "source_ref",
-        "tenant_id",
-        "trust",
-        "content_erasure",
-    }
-    optional = {"audience", "project_id", "retention_until", "retention_mode", "content_compaction"}
-    if (
-        not required <= set(data)
-        or set(data) - required - optional
-        or data["kind"] != "hindsight_memory_document"
-        or any(
-            not isinstance(data[key], str) or not data[key]
-            for key in required - {"content_erasure"}
-        )
-    ):
-        raise RuntimeError("erased memory source metadata is malformed")
-    proof = data["content_erasure"]
-    if (
-        not isinstance(proof, dict)
-        or set(proof) != {"contract", "erased_at", "message_sha256", "operation_sha256", "principal_sha256", "status"}
-        or proof["contract"] != "EvaConversationContentErasure/v1"
-        or proof["status"] != "erased"
-        or any(
-            not isinstance(proof[key], str) or not _SHA256_RE.fullmatch(proof[key])
-            for key in ("message_sha256", "operation_sha256", "principal_sha256")
-        )
-        or proof["message_sha256"] != hashlib.sha256(str(data["source_ref"]).encode("utf-8")).hexdigest()
-        or proof["principal_sha256"] != hashlib.sha256(str(data["principal_id"]).encode("utf-8")).hexdigest()
-    ):
-        raise RuntimeError("erased memory source proof differs")
-    occurred = _parse_utc_second_text(data["occurred_at"], "erased memory source time is malformed")
-    erased_at = _parse_utc_second_text(proof["erased_at"], "erased memory source time is malformed")
-    if erased_at < occurred:
-        raise RuntimeError("memory erasure precedes its source")
+    proof, occurred, erased_at = engine().memory_source_erasure(data)
     if "content_compaction" in data:
         compacted = compacted_private_memory_source_from_data(
             {key: value for key, value in data.items() if key != "content_erasure"}
@@ -1640,45 +1509,8 @@ def _validate_erased_queued_data(
     else:
         audience = MemoryAudience.private_person(principal_id=principal_id)
     mode = str(data.get("retention_mode", "immediate"))
-    if (
-        audience.principal_id != principal_id
-        or mode not in {"dream", "immediate"}
-        or data["privacy_class"] not in {"public", "internal", "confidential", "restricted"}
-        or data["trust"] not in {
-            "direct_user",
-            "verified_external",
-            "host_policy",
-            "model_inference_unconfirmed",
-            "legacy_unverified",
-        }
-    ):
-        raise RuntimeError("erased memory source scope is invalid")
-    project = data.get("project_id")
-    if project is not None and (not isinstance(project, str) or not project.strip() or len(project) > 200):
-        raise RuntimeError("erased memory source project is invalid")
-    if data.get("retention_until") is not None:
-        retention_until = _parse_utc_second_text(
-            data["retention_until"], "erased memory retention time is malformed"
-        )
-        if retention_until < occurred:
-            raise RuntimeError("erased memory retention precedes its source")
+    engine().memory_source_scope(data, audience, mode, occurred)
     document_id = str(data["document_id"])
-    if mode == "dream" and (
-        audience.kind != "private_person"
-        or data["trust"] != "direct_user"
-        or project is not None
-        or document_id != f"{conversation_id}:exchange:{data['source_ref']}"
-    ):
-        raise RuntimeError("erased dream source scope is invalid")
-    if audience.kind == "household":
-        prefix_conv = f"household:{audience.household_id}:conversation:"
-        if (
-            not conversation_id.startswith(prefix_conv)
-            or not conversation_id.removeprefix(prefix_conv)
-            or project is not None
-            or any(not str(data[key]).startswith(conversation_id + ":") for key in ("document_id", "source_ref", "evidence_ref"))
-        ):
-            raise RuntimeError("erased household source has cross-scope provenance")
     return (
         str(data["tenant_id"]),
         str(data["installation_id"]),
@@ -1692,6 +1524,25 @@ def _validate_erased_queued_data(
         proof,
     )
 
+
+def memory_retain_records(prefix: tuple[TimelineEvent, ...], queued_data: dict):
+    """Use the original queue hash when source compaction rewrote the first payload."""
+    compaction = queued_data.get("content_compaction")
+    first_hash = (
+        compaction.get("queued_payload_sha256")
+        if isinstance(compaction, dict) and isinstance(compaction.get("queued_payload_sha256"), str)
+        else prefix[0].payload_sha256
+    )
+    return [
+        {
+            "event_id": str(item.event_id),
+            "sequence": item.sequence,
+            "event_type": item.event_type,
+            "occurred_at": item.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "payload_sha256": first_hash if idx == 0 else item.payload_sha256,
+        }
+        for idx, item in enumerate(prefix)
+    ]
 
 def validate_historical_retain_prefix(
     timeline: PostgresOperationalTimeline,
@@ -1755,395 +1606,24 @@ def validate_historical_retain_prefix(
     if any(item.operation_id != operation_id for item in prefix):
         raise RuntimeError("historical chronology isolation operation binding differs")
 
-    compaction = queued_data.get("content_compaction")
-    first_hash = (
-        compaction.get("queued_payload_sha256")
-        if isinstance(compaction, dict) and isinstance(compaction.get("queued_payload_sha256"), str)
-        else prefix[0].payload_sha256
-    )
-    history_records = [
-        {
-            "event_id": str(item.event_id),
-            "sequence": item.sequence,
-            "event_type": item.event_type,
-            "occurred_at": item.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "payload_sha256": first_hash if idx == 0 else item.payload_sha256,
-        }
-        for idx, item in enumerate(prefix)
-    ]
+    history_records = memory_retain_records(prefix, queued_data)
     source_history_sha256 = canonical_sha256(history_records)
 
-    observed_content_sha256 = source_content_sha256
-    has_succeeded_receipt = False
-    has_zero_receipt = False
-    defect_code: str | None = None
-    strict_attempt = 0
-    strict_prior_type = prefix[0].event_type
-    strict_last_error: str | None = None
-    strict_result = "processing"
-
-    for index, event in enumerate(prefix[1:], 1):
-        cp, data = _validate_retain_event_envelope(event)
-        etype = event.event_type
-        if etype == "MEMORY_RETAIN_ATTEMPTED":
-            attempt_val = data.get("attempt")
-            if (
-                set(data) != {"attempt", "document_id"}
-                or data.get("document_id") != document_id
-                or type(attempt_val) is not int
-                or not 1 <= attempt_val <= 3
-                or cp["phase"] != "memory_retaining"
-                or cp["status"] != "waiting_for_proof"
-                or cp["retry_count"] != attempt_val
-            ):
-                raise RuntimeError("historical chronology attempt event is malformed")
-            if defect_code is None:
-                next_attempt = strict_attempt + 1
-                if (
-                    strict_prior_type not in {"MEMORY_RETAIN_QUEUED", "MEMORY_RETAIN_RETRY_SCHEDULED"}
-                    or next_attempt > 3
-                    or attempt_val != next_attempt
-                    or cp["last_error_fingerprint"] != strict_last_error
-                ):
-                    defect_code = "attempt_out_of_order"
-                else:
-                    strict_attempt = next_attempt
-                    strict_result = "processing"
-        elif etype == "MEMORY_DREAM_SOURCE_RECONCILED":
-            if (
-                retention_mode != "dream"
-                or set(data) != {"document_id", "batch_thread_id", "bank_id", "operation_id"}
-                or data["document_id"] != document_id
-                or any(not isinstance(data[k], str) or not str(data[k]).strip() for k in ("batch_thread_id", "bank_id", "operation_id"))
-                or cp["phase"] != "memory_retaining"
-                or cp["status"] != "waiting_for_proof"
-            ):
-                raise RuntimeError("historical chronology dream reconciliation is malformed")
-            batch_events = timeline.events(str(data["batch_thread_id"]))
-            if not batch_events or batch_events[0].event_type != "MEMORY_DREAM_BATCH_ASSIGNED":
-                raise RuntimeError("historical chronology dream manifest is missing")
-            _, manifest_data = _validate_retain_event_envelope(batch_events[0])
-            members = PostgresMemoryOutbox._dream_members(manifest_data, str(data["batch_thread_id"]))
-            bindings = [
-                _validate_retain_event_envelope(candidate)[1]
-                for candidate in batch_events
-                if candidate.event_type == "MEMORY_DREAM_DISPATCH_BOUND"
-            ]
-            member_matches = [
-                item
-                for item in members
-                if item["document_id"] == document_id
-                and (source_payload_sha256 is None or item["source_payload_sha256"] == source_payload_sha256)
-            ]
-            if len(member_matches) != 1 or bindings != [{"bank_id": data["bank_id"], "operation_id": data["operation_id"]}]:
-                raise RuntimeError("historical chronology dream binding differs")
-            if defect_code is None:
-                if (
-                    strict_prior_type not in {"MEMORY_RETAIN_RETRY_SCHEDULED", "MEMORY_RETAIN_NEEDS_HELP"}
-                    or cp["retry_count"] != strict_attempt
-                    or cp["last_error_fingerprint"] != strict_last_error
-                ):
-                    defect_code = "attempt_out_of_order"
-                else:
-                    strict_result = "processing"
-        elif etype == "MEMORY_RETAIN_SUCCEEDED":
-            if set(data) != {"bank_id", "content_sha256", "document_id"}:
-                raise RuntimeError("historical chronology success event is malformed")
-            receipt = retention_receipt(data)
-            if (
-                receipt.document_id != document_id
-                or (observed_content_sha256 is not None and receipt.content_sha256 != observed_content_sha256)
-                or cp["phase"] != "memory_retained"
-                or cp["status"] != "completed"
-                or cp["last_error_fingerprint"] is not None
-            ):
-                raise RuntimeError("historical chronology success receipt differs")
-            observed_content_sha256 = receipt.content_sha256
-            has_succeeded_receipt = True
-            if defect_code is None:
-                if (
-                    strict_prior_type not in {"MEMORY_RETAIN_ATTEMPTED", "MEMORY_DREAM_SOURCE_RECONCILED"}
-                    or cp["retry_count"] != strict_attempt
-                ):
-                    defect_code = "success_out_of_order"
-                else:
-                    strict_result = "up_to_date"
-        elif etype == "MEMORY_REFLECTION_CLAIMED":
-            expected_claim = {
-                "principal_sha256": hashlib.sha256(principal_id.encode("utf-8")).hexdigest(),
-                "document_sha256": hashlib.sha256(document_id.encode("utf-8")).hexdigest(),
-                "meaning": "dispatch claimed; completion and outcome recorded separately",
-            }
-            if (
-                audience.kind != "private_person"
-                or data != expected_claim
-                or cp["phase"] != "memory_retained"
-                or cp["status"] != "completed"
-                or cp["last_error_fingerprint"] is not None
-            ):
-                raise RuntimeError("historical chronology reflection claim is malformed")
-            if defect_code is None:
-                if strict_prior_type != "MEMORY_RETAIN_SUCCEEDED" or cp["retry_count"] != strict_attempt:
-                    defect_code = "success_out_of_order"
-                else:
-                    strict_result = "up_to_date"
-        elif etype == "MEMORY_RETAIN_NOT_SELECTED":
-            content_digest = data.get("content_sha256")
-            if (
-                set(data) != {"bank_id", "content_sha256", "document_id", "selected_fact_count", "operation_id"}
-                or data["document_id"] != document_id
-                or not isinstance(content_digest, str)
-                or not _SHA256_RE.fullmatch(content_digest)
-                or (observed_content_sha256 is not None and content_digest != observed_content_sha256)
-                or type(data["selected_fact_count"]) is not int
-                or data["selected_fact_count"] != 0
-                or not isinstance(data["bank_id"], str)
-                or not data["bank_id"].strip()
-                or not isinstance(data["operation_id"], str)
-                or not data["operation_id"].strip()
-                or cp["phase"] != "memory_not_selected"
-                or cp["status"] != "completed"
-                or cp["last_error_fingerprint"] is not None
-            ):
-                raise RuntimeError("historical chronology zero-selection receipt differs")
-            observed_content_sha256 = content_digest
-            has_zero_receipt = True
-            if defect_code is None:
-                if (
-                    strict_prior_type not in {"MEMORY_RETAIN_ATTEMPTED", "MEMORY_DREAM_SOURCE_RECONCILED"}
-                    or cp["retry_count"] != strict_attempt
-                ):
-                    defect_code = "success_out_of_order"
-                else:
-                    strict_result = "up_to_date"
-        elif etype == "MEMORY_RETAIN_RESULT_RECONCILED":
-            content_digest = data.get("content_sha256")
-            prev_event = prefix[index - 1]
-            prev_cp, _ = _validate_retain_event_envelope(prev_event)
-            expected_subhistory = canonical_sha256(history_records[:index])
-            if (
-                set(data) != {
-                    "document_id",
-                    "bank_id",
-                    "content_sha256",
-                    "operation_id",
-                    "selected_fact_count",
-                    "disposition",
-                    "proof_sha256",
-                    "source_history_sha256",
-                }
-                or data["document_id"] != document_id
-                or not isinstance(content_digest, str)
-                or not _SHA256_RE.fullmatch(content_digest)
-                or (observed_content_sha256 is not None and content_digest != observed_content_sha256)
-                or not isinstance(data["source_history_sha256"], str)
-                or not _SHA256_RE.fullmatch(data["source_history_sha256"])
-                or (erased_at is None and data["source_history_sha256"] != expected_subhistory)
-                or type(data["selected_fact_count"]) is not int
-                or data["selected_fact_count"] != 0
-                or data["disposition"] != "not_selected"
-                or not isinstance(data["proof_sha256"], str)
-                or not _SHA256_RE.fullmatch(data["proof_sha256"])
-                or any(
-                    not isinstance(data[key], str) or not str(data[key]).strip() or len(str(data[key])) > 512
-                    for key in ("bank_id", "operation_id")
-                )
-                or cp["phase"] != "memory_not_selected"
-                or cp["status"] != "completed"
-            ):
-                raise RuntimeError("historical chronology closed reconciliation is malformed")
-            observed_content_sha256 = content_digest
-            has_zero_receipt = True
-            if defect_code is None:
-                if (
-                    prev_event.event_type not in {"MEMORY_RETAIN_NEEDS_HELP", "MEMORY_RETAIN_RETRY_SCHEDULED"}
-                    or prev_cp["status"] not in {"failed", "needs_help"}
-                    or cp["retry_count"] != prev_cp["retry_count"]
-                    or cp["last_error_fingerprint"] != prev_cp["last_error_fingerprint"]
-                ):
-                    defect_code = "terminal_state_out_of_order"
-                else:
-                    strict_result = "up_to_date"
-        elif etype == "MEMORY_RETAIN_ERASED":
-            if (
-                erasure is None
-                or data != {
-                    "contract": "EvaMemoryOutboxErasure/v1",
-                    "document_sha256": hashlib.sha256(document_id.encode("utf-8")).hexdigest(),
-                    "operation_sha256": erasure["operation_sha256"],
-                    "principal_sha256": erasure["principal_sha256"],
-                    "status": "erased",
-                }
-                or cp["phase"] != "memory_erased"
-                or cp["status"] != "completed"
-            ):
-                raise RuntimeError("historical chronology erasure receipt differs")
-            if defect_code is None:
-                if (
-                    event is not prefix[-1]
-                    or strict_prior_type in {
-                        "MEMORY_RETAIN_SUCCEEDED",
-                        "MEMORY_RETAIN_NOT_SELECTED",
-                        "MEMORY_RETAIN_RESULT_RECONCILED",
-                        "MEMORY_REFLECTION_CLAIMED",
-                        "MEMORY_RETAIN_ERASED",
-                    }
-                    or event.occurred_at != erased_at
-                    or cp["retry_count"] != strict_attempt
-                    or cp["last_error_fingerprint"] != strict_last_error
-                ):
-                    defect_code = "erased_not_terminal"
-                else:
-                    strict_result = "no_signals"
-        elif etype == "MEMORY_RETAIN_RETRY_SCHEDULED":
-            err_fp = data.get("error_fingerprint")
-            retry_val = data.get("retry_count")
-            if (
-                set(data) != {"document_id", "error_fingerprint", "retry_count"}
-                or data["document_id"] != document_id
-                or type(retry_val) is not int
-                or not 1 <= retry_val <= 3
-                or not isinstance(err_fp, str)
-                or not _SHA256_RE.fullmatch(err_fp)
-                or cp["phase"] != "memory_retry"
-                or cp["status"] != "failed"
-                or cp["retry_count"] != retry_val
-                or cp["last_error_fingerprint"] != err_fp
-            ):
-                raise RuntimeError("historical chronology retry event is malformed")
-            if defect_code is None:
-                if (
-                    strict_prior_type != "MEMORY_RETAIN_ATTEMPTED"
-                    or strict_attempt >= 3
-                    or retry_val != strict_attempt
-                ):
-                    defect_code = "attempt_out_of_order"
-                else:
-                    strict_last_error = err_fp
-                    strict_result = "retrying"
-        elif etype == "MEMORY_RETAIN_NEEDS_HELP":
-            failure_keys = {"document_id", "error_fingerprint", "retry_count"}
-            restart_keys = {"document_id", "reason"}
-            next_strict_error = strict_last_error
-            if set(data) == failure_keys:
-                err_fp = data.get("error_fingerprint")
-                retry_val = data.get("retry_count")
-                if (
-                    data["document_id"] != document_id
-                    or type(retry_val) is not int
-                    or not 1 <= retry_val <= 3
-                    or not isinstance(err_fp, str)
-                    or not _SHA256_RE.fullmatch(err_fp)
-                    or cp["retry_count"] != retry_val
-                    or cp["last_error_fingerprint"] != err_fp
-                ):
-                    raise RuntimeError("historical chronology terminal failure is malformed")
-                next_strict_error = err_fp
-                strict_retry_matches = retry_val == 3
-            elif set(data) == restart_keys:
-                if (
-                    data["document_id"] != document_id
-                    or data["reason"] != "retry_budget_exhausted_after_ambiguous_restart"
-                    or not 1 <= int(cp["retry_count"]) <= 3
-                ):
-                    raise RuntimeError("historical chronology terminal restart is malformed")
-                strict_retry_matches = cp["retry_count"] == 3 and cp["last_error_fingerprint"] == strict_last_error
-            else:
-                raise RuntimeError("historical chronology terminal state is malformed")
-            if cp["phase"] != "memory_needs_help" or cp["status"] != "needs_help":
-                raise RuntimeError("historical chronology terminal checkpoint is malformed")
-            if defect_code is None:
-                if (
-                    strict_prior_type != "MEMORY_RETAIN_ATTEMPTED"
-                    or strict_attempt != 3
-                    or not strict_retry_matches
-                ):
-                    defect_code = "terminal_state_out_of_order"
-                else:
-                    strict_last_error = next_strict_error
-                    strict_result = "needs_help"
-        else:
-            raise RuntimeError("historical chronology event is unknown")
-        strict_prior_type = etype
-
-    last_cp, _ = _validate_retain_event_envelope(prefix[-1])
-    prefix_phase = str(last_cp["phase"])
-    prefix_status = str(last_cp["status"])
-    prefix_retry_count = int(last_cp["retry_count"])
-    prefix_last_error = (
-        None if last_cp["last_error_fingerprint"] is None else str(last_cp["last_error_fingerprint"])
+    result = engine().memory_prefix(
+        timeline, prefix, first_cp, history_records, document_id, principal_id,
+        audience, retention_mode, source_content_sha256, source_payload_sha256,
+        erased_at, erasure,
     )
-
-    if defect_code is None and erased_at is not None:
-        if (
-            prefix_status != "completed"
-            or strict_result not in {"up_to_date", "no_signals"}
-            or erased_at < prefix[-1].occurred_at
-        ):
-            defect_code = "erased_not_terminal"
-    if defect_code is None and any(
-        later.occurred_at < earlier.occurred_at
-        for earlier, later in zip(prefix, prefix[1:])
-    ):
-        defect_code = "backwards_timestamp"
-
-    terminal_disposition: str | None = None
-    target_phase: str | None = None
-    target_status: str | None = None
-    if erased_at is not None:
-        terminal_disposition = "erased"
-        target_phase = (
-            prefix_phase
-            if prefix_phase in {"memory_erased", "memory_not_selected", "memory_retained"}
-            else "memory_erased"
-        )
-        target_status = "completed"
-    elif (
-        prefix_phase == "memory_retained"
-        and prefix_status == "completed"
-        and prefix[-1].event_type in {"MEMORY_RETAIN_SUCCEEDED", "MEMORY_REFLECTION_CLAIMED"}
-        and has_succeeded_receipt
-        and source_content_sha256 is not None
-    ):
-        terminal_disposition = "retained"
-        target_phase = "memory_retained"
-        target_status = "completed"
-    elif (
-        prefix_phase == "memory_not_selected"
-        and prefix_status == "completed"
-        and prefix[-1].event_type in {"MEMORY_RETAIN_NOT_SELECTED", "MEMORY_RETAIN_RESULT_RECONCILED"}
-        and has_zero_receipt
-        and source_content_sha256 is not None
-    ):
-        terminal_disposition = "not_selected"
-        target_phase = "memory_not_selected"
-        target_status = "completed"
-    elif (
-        prefix_phase == "memory_needs_help"
-        and prefix_status == "needs_help"
-        and prefix[-1].event_type == "MEMORY_RETAIN_NEEDS_HELP"
-        and source_content_sha256 is not None
-    ):
-        terminal_disposition = "needs_help"
-        target_phase = "memory_needs_help"
-        target_status = "needs_help"
-
     return ValidatedHistoricalRetainPrefix(
         document_id=document_id,
         principal_id=principal_id,
         audience=audience,
         retention_mode=retention_mode,
         source_content_sha256=source_content_sha256,
-        observed_content_sha256=observed_content_sha256,
         source_history_sha256=source_history_sha256,
         erased_at=erased_at,
         erasure=erasure,
-        defect_code=defect_code,
-        terminal_disposition=terminal_disposition,
-        target_phase=target_phase,
-        target_status=target_status,
-        prefix_retry_count=prefix_retry_count,
-        prefix_last_error_fingerprint=prefix_last_error,
+        **result,
     )
 
 

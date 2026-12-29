@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import datetime
 import os
-import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -14,11 +13,11 @@ from eva.operations.public_computation import compute_public
 from eva.operations.spoken_fact_request import indoor_measurement, parse_fact
 
 
-def _ambient(provider: Any, question: re.Match[str]) -> str | None:
+def _ambient(provider: Any, question: dict[str, str | None]) -> str | None:
     """One current measurement only. Never return names, setpoints, modes or other state."""
     from eva.operations.spoken_facts import _degrees, _fmt, _number
 
-    room = question["room"]
+    room = question["room"] or ""
     humidity = bool(question["humidity"])
     kind = "humidity" if humidity else "temperature"
     unit = "%" if humidity else "°C"

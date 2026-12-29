@@ -18,7 +18,6 @@ import http.client
 import importlib
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
@@ -34,6 +33,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Protocol
 
 from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, native_recall_text
+from eva.application.task_runtime import engine
 from eva.application.memory import (
     ConversationMemoryDocument,
     MemoryRetentionReceipt,
@@ -47,6 +47,7 @@ from eva.application.memory_audience import (
     HouseholdConsentReference,
     TelegramGroupConsentReference,
 )
+from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.memory import MemoryRecall, RecalledFact
 from eva.contracts.planning import ConfirmedFact
@@ -1132,79 +1133,7 @@ class HindsightMemoryEngine:
     def _observation_source_candidates(
         observation: dict[str, Any], source_facts: dict[str, Any]
     ) -> list[tuple[str, dict[str, str]]] | None:
-        source_ids = observation.get("source_fact_ids")
-        if (
-            not isinstance(source_ids, list)
-            or not source_ids
-            or not all(isinstance(value, str) and value for value in source_ids)
-        ):
-            return None
-        sources = [source_facts.get(source_id) for source_id in source_ids]
-        if not all(isinstance(source, dict) for source in sources):
-            return None
-        candidates: list[tuple[str, dict[str, str]]] = []
-        for source in sources:
-            assert isinstance(source, dict)
-            metadata = source.get("metadata")
-            timestamp = (
-                source.get("mentioned_at")
-                or source.get("occurred_start")
-                or observation.get("mentioned_at")
-            )
-            if (
-                not isinstance(metadata, dict)
-                or not isinstance(timestamp, str)
-                or any(
-                    not isinstance(key, str) or not isinstance(value, str)
-                    for key, value in metadata.items()
-                )
-                or any(not isinstance(metadata.get(key), str) or not 0 < len(metadata[key]) <= 1024
-                       for key in ("principal_id", "source_ref", "evidence_ref"))
-                or metadata.get("trust")
-                not in {
-                    "direct_user",
-                    "verified_external",
-                    "host_policy",
-                    "model_inference_unconfirmed",
-                }
-            ):
-                return None
-            candidates.append((_canonical_timestamp(timestamp), dict(metadata)))
-        authorities = {
-            (
-                metadata.get("principal_id"),
-                metadata.get("privacy_class"),
-                metadata.get("trust"),
-                metadata.get("audience_kind"),
-                metadata.get("audience_id"),
-                metadata.get("household_id"),
-                metadata.get("group_chat_id"),
-                metadata.get("consent_operation_id"),
-                metadata.get("project_id"),
-                metadata.get("observation_binding_sha256"),
-            )
-            for _timestamp, metadata in candidates
-        }
-        if len(authorities) != 1:
-            return None
-        for _timestamp, metadata in candidates:
-            if metadata.get("audience_kind") == "household":
-                household_id = metadata.get("household_id")
-                conversation = metadata.get("conversation_id")
-                prefix = f"household:{household_id}:conversation:"
-                if (not isinstance(conversation, str) or not conversation.startswith(prefix)
-                        or not conversation.removeprefix(prefix)
-                        or not all(isinstance(metadata.get(key), str)
-                                   and metadata[key].startswith(conversation + ":")
-                                   for key in ("source_ref", "evidence_ref"))):
-                    return None
-        # Multiple extracted facts can share one original event. Retain every
-        # distinct event, or reject the observation rather than trim its support.
-        unique = {}
-        for candidate in sorted(candidates, key=lambda row: row[0]):
-            metadata = candidate[1]
-            unique[tuple(metadata[key] for key in ("principal_id", "source_ref", "evidence_ref"))] = candidate
-        return list(unique.values()) if len(unique) <= 3 else None
+        return engine().memory_observation_candidates(observation, source_facts)
 
     def _request(
         self,
@@ -1910,24 +1839,7 @@ class HindsightMemoryEngine:
         source/derived memory. Eva's journal/outbox remains source authority.
         """
         strategy = "eva-ordinary-dream-v1"
-        if not documents or len(documents) > 32:
-            raise HindsightMemoryScopeError("dream batch must contain 1..32 documents")
-        scopes = {
-            (d.tenant_id, d.installation_id, d.principal_id, d.privacy_class,
-             d.audience.audience_id)
-            for d in documents
-        }
-        if (len(scopes) != 1 or len({d.occurred_at[:10] for d in documents}) != 1
-                or any(d.audience.kind != "private_person" or d.project_id is not None
-                       or d.trust != "direct_user"
-                       or getattr(d, "retention_mode", None) != "dream"
-                       or len(d.document_id) > 512
-                       or d.document_id != f"{d.conversation_id}:exchange:{d.source_ref}"
-                       for d in documents)
-                or len({d.document_id for d in documents}) != len(documents)
-                or sum(len(d.content.encode("utf-8")) for d in documents) > 262_144):
-            raise HindsightMemoryScopeError("dream batch is not bounded ordinary private evidence")
-        sorted_docs = sorted(documents, key=lambda d: d.document_id)
+        sorted_docs = engine().memory_dream_documents(documents)
         base_prepared = tuple(
             self._conversation_item(d, _ensure_bank=False, _enrich_context=False)
             for d in sorted_docs
@@ -1996,29 +1908,7 @@ class HindsightMemoryEngine:
         )
         if status == 404:
             return {"operation_id": operation_id, "status": "not_found"}
-        if response.get("operation_id") != operation_id:
-            raise HindsightProjectionProtocolError("Hindsight dream operation identity differs")
-        state = response.get("status")
-        if state == "not_found":
-            return response
-        if state in {"pending", "processing"}:
-            raise HindsightProjectionUnavailable("Hindsight dream operation is still unsettled")
-        metadata = response.get("result_metadata")
-        children = response.get("child_operations")
-        if (state not in {"completed", "failed"} or not isinstance(metadata, dict)
-                or metadata.get("is_parent") is not True
-                or type(metadata.get("num_sub_batches")) is not int
-                or metadata["num_sub_batches"] < 1 or not isinstance(children, list)
-                or len(children) != metadata["num_sub_batches"]
-                or any(not isinstance(child, dict) or child.get("status") not in {"completed", "failed"}
-                       or not isinstance(child.get("operation_id"), str)
-                       or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
-                                           child["operation_id"]) for child in children)
-                or len({child["operation_id"] for child in children}) != len(children)
-                or (state == "completed" and any(child["status"] != "completed" for child in children))):
-            # Native cancellation only marks the parent; children may still run.
-            # Missing children cannot be used as proof that remote writes ended.
-            raise HindsightProjectionProtocolError("Hindsight dream operation has no settled child proof")
+        engine().memory_dream_operation(response, operation_id)
         return response
 
     def settle_dream_operation(self, *, bank_id: str, operation_id: str) -> str:
@@ -2039,18 +1929,7 @@ class HindsightMemoryEngine:
         )
         if status == 404 and allow_absent:
             return None
-        digest = hashlib.sha256(item["content"].encode("utf-8")).hexdigest()
-        count = record.get("memory_unit_count")
-        if (record.get("id") != item["document_id"] or record.get("bank_id") != bank_id
-                or record.get("content_hash") != digest
-                or record.get("document_metadata") != item["metadata"]
-                or not isinstance(record.get("tags"), list)
-                or not all(isinstance(tag, str) for tag in record["tags"])
-                or sorted(record["tags"]) != sorted(item["tags"])
-                or "original_text" not in record or record["original_text"] is not None
-                or type(count) is not int or count < 0):
-            raise HindsightProjectionProtocolError("Hindsight dream document evidence differs")
-        return count
+        return engine().memory_dream_count(record, bank_id, item)
 
     def _dream_receipts(
         self, documents: tuple[ConversationMemoryDocument, ...], bank_id: str,
@@ -2336,6 +2215,125 @@ class HindsightMemoryEngine:
                 )
             time.sleep(0.25)
 
+    def _active_source_consent(
+        self, audience: MemoryAudience, subject_id: str, operation_id: str,
+    ) -> bool:
+        """Re-read consent for the exact subject and recorded operation at recall time."""
+        if audience.kind == "telegram_group":
+            assert audience.group_chat_id is not None
+            try:
+                reference = TelegramGroupConsentReference(
+                    principal_id=subject_id, group_chat_id=audience.group_chat_id,
+                    operation_id=operation_id,
+                )
+            except ValueError as error:
+                raise HindsightMemoryScopeError(
+                    "Hindsight group memory has invalid consent metadata"
+                ) from error
+            return self._resolve_active_group_reference(
+                principal_id=subject_id, group_chat_id=audience.group_chat_id,
+            ) == reference
+        assert audience.kind == "household" and audience.household_id is not None
+        try:
+            retained = HouseholdConsentReference(
+                principal_id=subject_id, household_id=audience.household_id, operation_id=operation_id,
+            )
+        except ValueError as error:
+            raise HindsightMemoryScopeError("Hindsight household memory lacks exact mandate") from error
+        return self._resolve_active_household_reference(
+            principal_id=retained.principal_id, household_id=retained.household_id,
+        ) == retained
+
+    @staticmethod
+    def _append_recalled_fact(
+        query: RecallCurrentFacts, raw: dict[str, Any], metadata: dict[str, Any], fact_id: str,
+        subject_id: str, memory_type: str,
+        trust: Literal["direct_user", "verified_external", "host_policy",
+                       "model_inference_unconfirmed", "legacy_unverified"],
+        selected: list[RecalledFact], confirmed: list[ConfirmedFact],
+    ) -> None:
+        text = raw["text"]
+        observed_at_raw = (
+            raw.get("mentioned_at")
+            or raw.get("occurred_start")
+            or query.requested_valid_at
+        )
+        if not isinstance(observed_at_raw, str):
+            raise HindsightProjectionProtocolError(
+                "Hindsight memory timestamp is not text"
+            )
+        observed_at = _canonical_timestamp(observed_at_raw)
+        source_ref = metadata.get("source_ref") or raw.get("document_id")
+        evidence_ref = metadata.get("evidence_ref") or fact_id
+        if not isinstance(source_ref, str) or not source_ref:
+            source_ref = fact_id
+        if not isinstance(evidence_ref, str) or not evidence_ref:
+            evidence_ref = fact_id
+        original_references = {"source_ref": source_ref, "evidence_ref": evidence_ref}
+        source_ref = _bounded_memory_reference(source_ref)
+        evidence_ref = _bounded_memory_reference(evidence_ref)
+        reference_provenance: dict[str, JsonValue] = {
+            key: original for key, original in original_references.items()
+            if original != {"source_ref": source_ref, "evidence_ref": evidence_ref}[key]
+        }
+        observation_refs = raw.get("_eva_observation_source_refs", []) if memory_type == "observation" else []
+        rank = len(selected) + 1
+        selected.append(
+            RecalledFact(
+                rank=rank,
+                fact_id=fact_id,
+                source_event_ids=list(dict.fromkeys(_bounded_memory_reference(item["source_ref"])
+                    for item in observation_refs)) if observation_refs else [source_ref],
+                trust=(
+                    "confirmed_direct_user"
+                    if trust == "direct_user"
+                    else (
+                        "verified_external"
+                        if trust == "verified_external"
+                        else (
+                            "legacy_unverified"
+                            if trust == "legacy_unverified"
+                            else "model_inference_unconfirmed"
+                        )
+                    )
+                ),
+                ranking_reason="hindsight_temporal_semantic_match",
+            )
+        )
+        value: dict[str, JsonValue] = {
+            "context": raw.get("context"),
+            "memory_type": memory_type,
+            "semantic_trust": trust,
+            # Event time and recall time can differ from the original statement.
+            "source_observed_at": (
+                _canonical_timestamp(raw["mentioned_at"]) if raw.get("mentioned_at") else None
+            ),
+            "text": text,
+        }
+        if query.query_purpose == "owner_memory_view":
+            entities = raw.get("entities")
+            names: list[JsonValue] = [
+                name for name in (entities if isinstance(entities, list) else [])
+                if isinstance(name, str) and 0 < len(name) <= 120
+            ]
+            value["mentioned_names"] = names[:32]
+        if observation_refs:
+            value["observation_source_refs"] = observation_refs
+        if reference_provenance:
+            value["reference_provenance"] = reference_provenance
+        confirmed.append(
+            ConfirmedFact(
+                fact_id=fact_id,
+                subject=subject_id,
+                predicate=f"memory.{memory_type}",
+                value=value,
+                source_ref=source_ref,
+                evidence_ref=evidence_ref,
+                observed_at=observed_at,
+                trust=trust if trust == "direct_user" or trust == "verified_external" else "host_policy",
+            )
+        )
+
     def recall_for_presence(self, query: RecallCurrentFacts) -> PresenceMemory:
         """Recall semantic memories directly from Hindsight for model Presence."""
 
@@ -2435,352 +2433,9 @@ class HindsightMemoryEngine:
                 )
             )
 
-        # Use the strongest score seen across the full sentence and its neutral
-        # lexical anchors. This preserves Hindsight's own ranking while preventing
-        # one unique topic word from disappearing in a long conversational phrase.
-        fused: dict[str, dict[str, Any]] = {}
-        for batch in batches:
-            for raw in batch:
-                memory_id = raw.get("id")
-                scores = raw.get("scores")
-                final_score = scores.get("final") if isinstance(scores, dict) else None
-                if (
-                    not isinstance(memory_id, str)
-                    or not memory_id
-                    or isinstance(final_score, bool)
-                    or not isinstance(final_score, (int, float))
-                    or not math.isfinite(final_score)
-                    or final_score < 0
-                ):
-                    raise HindsightProjectionProtocolError(
-                        "Hindsight returned an invalid semantic memory"
-                    )
-                previous = fused.get(memory_id)
-                previous_scores = None if previous is None else previous.get("scores")
-                previous_final = (
-                    previous_scores.get("final")
-                    if isinstance(previous_scores, dict)
-                    else None
-                )
-                if not isinstance(previous_final, (int, float)) or (
-                    isinstance(final_score, (int, float))
-                    and final_score > previous_final
-                ):
-                    fused[memory_id] = raw
-        results = sorted(
-            fused.values(),
-            key=lambda item: (
-                item.get("scores", {}).get("final", -1)
-                if isinstance(item.get("scores"), dict)
-                else -1
-            ),
-            reverse=True,
+        results, selected, confirmed, excluded_reasons = engine().memory_recall_select(
+            self, query, batches, private_principals, observation_binding_sha256
         )
-
-        # Native reranker scores are query-relative, not calibrated relevance
-        # probabilities. A conversational paraphrase can rank the correct memory
-        # first while every score falls below our normal noise floor. Preserve
-        # only that best candidate in this case; source, audience and privacy
-        # checks below still apply, and the reply model decides whether to use it.
-        # An observation without source authority is discarded below. It
-        # cannot occupy the one low-score fallback and suppress an admissible
-        # source fact. All existing scope, time and privacy checks still apply.
-        best_candidate_id = next(
-            (item["id"] for item in results
-             if (isinstance(item.get("_eva_source_metadata"), dict)
-                 if item.get("type") == "observation"
-                 else not (group_recall or household_recall) or bool(item.get("metadata")))),
-            None,
-        )
-
-        selected: list[RecalledFact] = []
-        confirmed: list[ConfirmedFact] = []
-        excluded_reasons: dict[str, str] = {}
-        seen: set[str] = set()
-        admitted_text_chars = 0
-        admitted_text_char_limit = self._config.recall_max_tokens * 4
-        for raw in results:
-            memory_id = raw.get("id")
-            text = raw.get("text")
-            memory_type = raw.get("type") or "world"
-            source_metadata = raw.get("_eva_source_metadata")
-            if memory_type == "observation" and not isinstance(source_metadata, dict):
-                continue
-            metadata = (
-                source_metadata
-                if isinstance(source_metadata, dict)
-                else raw.get("metadata") or {}
-            )
-            scores = raw.get("scores")
-            final_score = scores.get("final") if isinstance(scores, dict) else None
-            if (
-                not isinstance(memory_id, str)
-                or not memory_id
-                or not isinstance(text, str)
-                or not text.strip()
-                or memory_type not in {"world", "experience", "observation"}
-                or not isinstance(metadata, dict)
-                or isinstance(final_score, bool)
-                or not isinstance(final_score, (int, float))
-                or not math.isfinite(final_score)
-                or final_score < 0
-                or any(
-                    not isinstance(key, str) or not isinstance(value, str)
-                    for key, value in metadata.items()
-                )
-            ):
-                raise HindsightProjectionProtocolError(
-                    "Hindsight returned an invalid semantic memory"
-                )
-            if (group_recall or household_recall) and not metadata:
-                # Some historical source facts have no authority metadata at all.
-                # They are unavailable memory, not evidence for another audience.
-                # Never infer their owner from a retrieval tag or let them occupy
-                # the low-score fallback ahead of a verifiable source. Explicit
-                # contradictory/partial authority still fails closed below.
-                excluded_reasons[f"hindsight:{memory_id}"] = "missing_shared_source_authority"
-                continue
-            score_floor = self._config.minimum_final_score
-            if (
-                observation_binding_sha256 is not None
-                and raw.get("_eva_memory_observation_binding_sha256")
-                == observation_binding_sha256
-            ):
-                # The observation bank is already isolated by the exact media and
-                # subject-region digest. Hindsight's cross-domain reranker assigns
-                # short proper-name queries lower absolute scores, so this bank can
-                # safely use a narrower floor without admitting weak matches from
-                # the person's global or project memories.
-                score_floor = self._config.exact_binding_minimum_final_score
-            if final_score < score_floor and (
-                memory_id != best_candidate_id or final_score == 0
-            ):
-                continue
-            fact_id = f"hindsight:{memory_id}"
-            if (not group_recall and not household_recall
-                    and len(private_principals) > 1
-                    and not metadata.get("principal_id")
-                    and metadata.get("audience_kind") in {None, "private_person"}
-                    and metadata.get("audience_id") in {None, query.audience.audience_id}):
-                # Linked private banks require explicit source authority. An
-                # unproven legacy candidate is unavailable memory, not a reason
-                # to prevent the entire conversation. Never infer its owner.
-                excluded_reasons[fact_id] = "missing_private_source_authority"
-                continue
-            if fact_id in seen:
-                continue
-            if admitted_text_chars + len(text) > admitted_text_char_limit:
-                continue
-            seen.add(fact_id)
-            admitted_text_chars += len(text)
-            subject_id = metadata.get("principal_id", query.principal_id)
-            if group_recall:
-                assert query.audience.group_chat_id is not None
-                required_group_metadata = {
-                    "audience_id": query.audience.audience_id,
-                    "audience_kind": "telegram_group",
-                    "conversation_id": query.conversation_id,
-                    "group_chat_id": query.audience.group_chat_id,
-                }
-                if any(
-                    metadata.get(key) != value
-                    for key, value in required_group_metadata.items()
-                ):
-                    raise HindsightMemoryScopeError(
-                        "Hindsight returned memory for another audience"
-                    )
-                group_prefix = f"telegram:{query.audience.group_chat_id}:"
-                if not all(
-                    isinstance(metadata.get(key), str)
-                    and metadata[key].startswith(group_prefix)
-                    for key in ("source_ref", "evidence_ref")
-                ):
-                    raise HindsightMemoryScopeError(
-                        "Hindsight group memory has cross-scope provenance"
-                    )
-                consent_operation_id = metadata.get("consent_operation_id")
-                if not isinstance(subject_id, str) or not isinstance(
-                    consent_operation_id, str
-                ):
-                    raise HindsightMemoryScopeError(
-                        "Hindsight group memory lacks consent metadata"
-                    )
-                try:
-                    retained_reference = TelegramGroupConsentReference(
-                        principal_id=subject_id,
-                        group_chat_id=query.audience.group_chat_id,
-                        operation_id=consent_operation_id,
-                    )
-                except ValueError as error:
-                    raise HindsightMemoryScopeError(
-                        "Hindsight group memory has invalid consent metadata"
-                    ) from error
-                if (
-                    self._resolve_active_group_reference(
-                        principal_id=subject_id,
-                        group_chat_id=query.audience.group_chat_id,
-                    )
-                    != retained_reference
-                ):
-                    continue
-            elif household_recall:
-                assert query.audience.household_id is not None
-                required = {"audience_id": query.audience.audience_id,
-                            "audience_kind": "household",
-                            "household_id": query.audience.household_id}
-                if any(metadata.get(key) != value for key, value in required.items()):
-                    raise HindsightMemoryScopeError("Hindsight returned memory for another household audience")
-                conversation = metadata.get("conversation_id")
-                prefix = f"household:{query.audience.household_id}:conversation:"
-                if (not isinstance(conversation, str) or not conversation.startswith(prefix)
-                        or not conversation.removeprefix(prefix)
-                        or not all(isinstance(metadata.get(key), str)
-                                   and metadata[key].startswith(conversation + ":")
-                                   for key in ("source_ref", "evidence_ref"))):
-                    raise HindsightMemoryScopeError("Hindsight household memory has cross-scope provenance")
-                try:
-                    retained = HouseholdConsentReference(
-                        principal_id=subject_id, household_id=query.audience.household_id,
-                        operation_id=metadata.get("consent_operation_id"),
-                    )
-                except ValueError as error:
-                    raise HindsightMemoryScopeError("Hindsight household memory lacks exact mandate") from error
-                if self._resolve_active_household_reference(
-                    principal_id=retained.principal_id, household_id=retained.household_id,
-                ) != retained:
-                    continue
-            elif metadata.get("audience_kind") not in {None, "private_person"}:
-                raise HindsightMemoryScopeError("Hindsight returned shared memory for a private audience")
-            elif subject_id not in {*query.subject_ids, *private_principals}:
-                raise HindsightMemoryScopeError(
-                    "Hindsight returned memory for another subject"
-                )
-            if not group_recall and not household_recall and len(private_principals) > 1:
-                # Original identities and exact private Telegram provenance stay intact.
-                if (metadata.get("principal_id") not in private_principals
-                        or metadata.get("audience_id") not in {None, f"person:{subject_id}"}
-                        or (subject_id.startswith("telegram:")
-                            and metadata.get("conversation_id") != subject_id)):
-                    raise HindsightMemoryScopeError("private alias source authority differs")
-            privacy_class = metadata.get("privacy_class", "internal")
-            returned_project_id = metadata.get(
-                "project_id", raw.get("_eva_memory_project_id")
-            )
-            if (
-                returned_project_id is not None
-                and returned_project_id != query.project_id
-            ):
-                continue
-            returned_observation_binding = metadata.get(
-                "observation_binding_sha256",
-                raw.get("_eva_memory_observation_binding_sha256"),
-            )
-            if returned_observation_binding is not None and (
-                returned_observation_binding != observation_binding_sha256
-            ):
-                continue
-            if privacy_class not in query.allowed_privacy_classes:
-                continue
-            # Observations are Hindsight's derived conclusions, even when their
-            # source was a direct message. They inform Eva but never become a
-            # confirmed user fact merely through consolidation.
-            trust = (
-                "model_inference_unconfirmed"
-                if memory_type == "observation"
-                else metadata.get("trust", "host_policy")
-            )
-            if trust not in {
-                "direct_user",
-                "verified_external",
-                "host_policy",
-                "model_inference_unconfirmed",
-                "legacy_unverified",
-            }:
-                raise HindsightProjectionProtocolError(
-                    "Hindsight returned memory with invalid trust"
-                )
-            observed_at_raw = (
-                raw.get("mentioned_at")
-                or raw.get("occurred_start")
-                or query.requested_valid_at
-            )
-            if not isinstance(observed_at_raw, str):
-                raise HindsightProjectionProtocolError(
-                    "Hindsight memory timestamp is not text"
-                )
-            observed_at = _canonical_timestamp(observed_at_raw)
-            source_ref = metadata.get("source_ref") or raw.get("document_id")
-            evidence_ref = metadata.get("evidence_ref") or fact_id
-            if not isinstance(source_ref, str) or not source_ref:
-                source_ref = fact_id
-            if not isinstance(evidence_ref, str) or not evidence_ref:
-                evidence_ref = fact_id
-            original_references = {"source_ref": source_ref, "evidence_ref": evidence_ref}
-            source_ref = _bounded_memory_reference(source_ref)
-            evidence_ref = _bounded_memory_reference(evidence_ref)
-            reference_provenance = {
-                key: original for key, original in original_references.items()
-                if original != {"source_ref": source_ref, "evidence_ref": evidence_ref}[key]
-            }
-            observation_refs = raw.get("_eva_observation_source_refs", []) if memory_type == "observation" else []
-            rank = len(selected) + 1
-            selected.append(
-                RecalledFact(
-                    rank=rank,
-                    fact_id=fact_id,
-                    source_event_ids=list(dict.fromkeys(_bounded_memory_reference(item["source_ref"])
-                        for item in observation_refs)) if observation_refs else [source_ref],
-                    trust=(
-                        "confirmed_direct_user"
-                        if trust == "direct_user"
-                        else (
-                            "verified_external"
-                            if trust == "verified_external"
-                            else (
-                                "legacy_unverified"
-                                if trust == "legacy_unverified"
-                                else "model_inference_unconfirmed"
-                            )
-                        )
-                    ),
-                    ranking_reason="hindsight_temporal_semantic_match",
-                )
-            )
-            confirmed.append(
-                ConfirmedFact(
-                    fact_id=fact_id,
-                    subject=subject_id,
-                    predicate=f"memory.{memory_type}",
-                    value={
-                        "context": raw.get("context"),
-                        "memory_type": memory_type,
-                        "semantic_trust": trust,
-                        # Event time and recall time are not the date on which
-                        # the person made a relative-date statement.
-                        "source_observed_at": (
-                            _canonical_timestamp(raw["mentioned_at"])
-                            if raw.get("mentioned_at") else None
-                        ),
-                        "text": text,
-                        **({"mentioned_names": [name for name in (raw["entities"] if isinstance(raw.get("entities"), list) else [])
-                            if isinstance(name, str) and 0 < len(name) <= 120][:32]}
-                           if query.query_purpose == "owner_memory_view" else {}),
-                        **({"observation_source_refs": observation_refs} if observation_refs else {}),
-                        **({"reference_provenance": reference_provenance}
-                           if reference_provenance else {}),
-                    },
-                    source_ref=source_ref,
-                    evidence_ref=evidence_ref,
-                    observed_at=observed_at,
-                    trust=(
-                        "host_policy"
-                        if trust in {"model_inference_unconfirmed", "legacy_unverified"}
-                        else trust
-                    ),
-                )
-            )
-            if len(confirmed) >= query.maximum_facts:
-                break
 
         if household_recall and not self._household_admitted(query.audience):
             return self._empty_presence(query)

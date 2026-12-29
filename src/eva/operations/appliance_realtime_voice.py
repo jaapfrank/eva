@@ -35,6 +35,7 @@ from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import quote
 from uuid import uuid4
 
+from eva.adapters.local_tokenizer import native_text
 from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
 from eva.operations import realtime_voice_codec as voice_codec
@@ -125,47 +126,10 @@ def _clean_voice_memory_lines(values: Iterable[object]) -> list[str]:
 def _load_owner_person_card_voice_lines() -> list[str]:
     """Load the compact 0600 owner person & project card + open connection goals in <0.2ms for Live Voice."""
     mp_dir = model_provider_dir()
-    out: list[str] = []
-    pc_raw = _read_voice_json_mtime_cached(mp_dir / "owner-person-card.json")
-    if isinstance(pc_raw, dict):
-        facts_raw = pc_raw.get("facts")
-        if isinstance(facts_raw, list):
-            seen_facts: set[str] = set()
-            facts: list[str] = []
-            for f in facts_raw:
-                if not isinstance(f, str):
-                    continue
-                clean_f = _clean_dutch_voice_fact(f, max_chars=160)
-                key = clean_f.lower()
-                if clean_f and key not in seen_facts:
-                    seen_facts.add(key)
-                    facts.append(clean_f)
-                    if len(facts) >= 8:
-                        break
-            if facts:
-                out.append(
-                    "Parate persoons- & projectkennis over de eigenaar (uit jouw geheugen): "
-                    + " · ".join(facts)
-                )
-        style_raw = pc_raw.get("style_mirror")
-        if isinstance(style_raw, str) and style_raw.strip():
-            out.append(
-                "Bekende spreek- & communicatievoorkeur van de eigenaar: "
-                + _clean_dutch_voice_fact(style_raw, max_chars=340)
-            )
-    cg_raw = _read_voice_json_mtime_cached(mp_dir / "connection-goals.json")
-    if isinstance(cg_raw, dict):
-        goals_map = cg_raw.get("goals")
-        if isinstance(goals_map, dict):
-            open_goals: list[str] = []
-            for gv in list(goals_map.values())[:4]:
-                if isinstance(gv, dict) and gv.get("goal_nl") and gv.get("status") != "completed":
-                    svc = str(gv.get("service_or_integration") or "").strip()
-                    goal_txt = _clean_dutch_voice_fact(str(gv.get("goal_nl") or ""), max_chars=140)
-                    if goal_txt:
-                        open_goals.append(f"{svc + ': ' if svc else ''}{goal_txt}")
-            if open_goals:
-                out.append("Openstaande koppel- & vervolgklussen: " + " ; ".join(open_goals))
+    out = native_text().voice_owner_card(
+        _read_voice_json_mtime_cached(mp_dir / "owner-person-card.json"),
+        _read_voice_json_mtime_cached(mp_dir / "connection-goals.json"),
+    )
     hwm_raw = _read_voice_json_mtime_cached(mp_dir / "hermes-working-memory.json")
     if isinstance(hwm_raw, dict):
         env_jobs = _clean_voice_memory_lines((hwm_raw.get("environment_and_active_jobs") or [])[:6])
@@ -534,7 +498,6 @@ def build_codex_v3_dutch_initial_items(stage_snapshot: Mapping[str, Any] | None 
 
 build_codex_v3_initial_items = build_codex_v3_dutch_initial_items
 
-_RECENT_CONTEXT_MAX_CHARS = 1800
 _REFERENCE_RULE_NL = (
     "VERWIJZINGEN: Gebruik eerder werk alleen als de spreker daar duidelijk naar verwijst. Het is geen actueel bewijs."
 )
@@ -544,28 +507,7 @@ def _build_recent_context_lines(stage_snapshot: Mapping[str, Any]) -> list[str]:
     """Render recent work, never conversation text from a shared Stage snapshot."""
     if public_voice(stage_snapshot):
         return []
-    body: list[str] = []
-    for w in stage_snapshot.get("recent_work") or []:
-        if not isinstance(w, Mapping):
-            continue
-        prompt = str(w.get("prompt") or "").strip()
-        outcome = str(w.get("outcome") or "").strip()
-        if prompt or outcome:
-            body.append(
-                f"- Lopend/recent werk ({w.get('status') or 'onbekend'}, {int(w.get('steps') or 0)} stappen): "
-                f"{prompt} → {outcome}"
-            )
-    if not body:
-        return []
-    header = "RECENTE CONTEXT (eerder werk, geen lopend gesprek of toestemming):"
-    out = [header]
-    used = len(header)
-    for line in body:
-        if used + len(line) + 1 > _RECENT_CONTEXT_MAX_CHARS:
-            break
-        out.append(line)
-        used += len(line) + 1
-    return out if len(out) > 1 else []
+    return native_text().voice_recent(stage_snapshot)
 
 
 def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
@@ -575,69 +517,12 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         return f"{lang.lock_top}\n{GUEST_INSTRUCTIONS}\n{_shared_voice_direction()}\n{lang.lock_bottom}"
     eva = _voice_profile(stage_snapshot)
     hh = stage_snapshot.get("household") or {}
-    sh = (stage_snapshot.get("channels") or {}).get("smart_home") or {}
-    integ = stage_snapshot.get("integrations") or {}
-
-    eva_name = profile_name(eva) or "Eva"
-    owner_name = str(hh.get("owner_name") or "de eigenaar")
-    family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
-    fam_str = f" en {', '.join(family)}" if family else ""
-    rules = [str(r) for r in (hh.get("custom_rules") or [])[:10]]
-
-    ha_health = str(sh.get("health_status") or "")
-    ha_status = (
-        f"SLEUTEL VERLOPEN (HTTP 401 op {sh.get('url')} — herstelkaart staat rechts klaar op het scherm)"
-        if ha_health == "auth_invalid"
-        else (
-            f"ACTIEF verbonden op {sh.get('url')}"
-            if (sh.get("enabled") and sh.get("secret_present"))
-            else (
-                f"gevonden op {sh.get('lan_detected', {}).get('ip')}, nog te koppelen"
-                if (sh.get("lan_detected") or {}).get("reachable")
-                else "nog niet gekoppeld"
-            )
-        )
-    )
-    vault_svcs = [
-        f"{s.get('title') or s.get('service_id')} (id='{s.get('service_id')}')"
-        for s in (integ.get("services") or [])
-        if s.get("has_credential")
-    ]
-    caps = [
-        f"{c.get('title') or c.get('capability_id')} (id='{c.get('capability_id')}')"
-        for c in (integ.get("capabilities") or [])
-    ]
-    kb_items = [
-        str(k.get("title") or k.get("item_id"))
-        for k in (integ.get("knowledge_bank") or [])[:12]
-        if isinstance(k, Mapping)
-    ]
-    md = stage_snapshot.get("main_display") or {}
-    cam_list = [
-        f"{c.get('label') or c.get('entity_id')} ({c.get('entity_id')})"
-        for c in (md.get("available_cameras") or [])[:16]
-        if isinstance(c, Mapping)
-    ]
-    recent_vis = [
-        f"{v.get('camera_label') or v.get('camera_entity_id')}: {v.get('scene_description')}"
-        for v in (stage_snapshot.get("recent_camera_observations") or [])[:4]
-        if isinstance(v, Mapping) and v.get("scene_description")
-    ]
-    mods_snap = stage_snapshot.get("modules") or {}
-    mod_items = [m for m in (mods_snap.get("items") or []) if isinstance(m, Mapping)]
-    mods_on = [str(m.get("title") or m.get("id")).split("(")[0].strip() for m in mod_items if m.get("enabled")]
-    mods_off = [str(m.get("title") or m.get("id")).split("(")[0].strip() for m in mod_items if not m.get("enabled")]
-    hv_info = mods_snap.get("ha_voice") or {}
-    hv_status_nl = (
-        "ACTIEF gekoppeld met Home Assistant"
-        if hv_info.get("ha_auto_configured")
-        else ("module AAN (klaar om te koppelen)" if hv_info.get("enabled") else "module staat nog UIT")
-    )
-
+    identity, rules = native_text().voice_household(hh, profile_name(eva) or "Eva", False)
+    home_status, recent_vis = native_text().voice_status(stage_snapshot)
     lang_profile = _snapshot_language(stage_snapshot)
     lines = [
         lang_profile.lock_top,
-        f"Je bent {eva_name}, de digitale huisgenoot van {owner_name}{fam_str}.",
+        identity,
         *profile_direction(eva, codex=False),
         "1. Geef een kort gesproken antwoord in de ingestelde taal, meestal één tot drie zinnen.",
         "2. Stuur ook begroetingen, meedenken, meningen, uitleg en algemene kennis via `raadpleeg_eva_kern_en_huis` letterlijk naar Eva Core. Spreek het antwoord woordelijk uit.",
@@ -649,13 +534,13 @@ def build_realtime_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         "8. Spreek de vrijgegeven tekst van `raadpleeg_eva_kern_en_huis` één keer woordelijk uit. Voeg geen beloftes, stappen of vragen toe.",
         "9. VISITE-MODUS UITSLUITEND OP EXPLICIET VERZOEK: Roep `zet_visite_modus` ALLEEN aan wanneer de spreker letterlijk over visite, gasten, bezoek of privéschild spreekt — NOOIT bij algemene reacties als 'dat hoeft niet' of 'laat maar'.",
         "10. Verzin nooit zelf sensorwaarden, camerabeelden, firmwarebestanden, e-mails of apparaatstatussen: haal ze altijd echt op via je tools.",
-        f"Huidige huisstatus: Home Assistant is {ha_status}. Hey Eva huiskamerspeakers in Home Assistant: {hv_status_nl}. Eva-modules AAN: {', '.join(mods_on) if mods_on else 'standaard'}; UIT: {', '.join(mods_off) if mods_off else 'geen'}. Beschikbare camera's ({len(cam_list)}): {', '.join(cam_list) if cam_list else 'nog niet ontdekt (probeer bekijk_camera_beeld gerust)'}. Gekoppelde kluis-diensten: {', '.join(vault_svcs) if vault_svcs else 'nog geen'}. Zelfgebouwde skills (direct uitvoerbaar!): {', '.join(caps) if caps else '0'}. Gezins-Kennisbank naslagitems: {', '.join(kb_items) if kb_items else '0'}.",
+        home_status,
     ]
     lines.extend(_load_owner_person_card_voice_lines())
     if recent_vis:
         lines.append("Recente eigen camerawaarnemingen van jou (onthoud dat je dit net zelf hebt gezien!): " + " | ".join(recent_vis))
     if rules:
-        lines.append("Actieve huisafspraken: " + "; ".join(rules))
+        lines.append(rules)
     lines.extend(_build_recent_context_lines(stage_snapshot))
     lines.append(lang_profile.lock_bottom)
     return "\n".join(lines)
@@ -668,20 +553,15 @@ def build_codex_v3_eva_instructions(stage_snapshot: Mapping[str, Any]) -> str:
         return f"{lang_profile.lock_top}\n{PUBLIC_CODEX}\n{_shared_voice_direction()}\n{CODEX_HANDOFF}\n{lang_profile.lock_bottom}"
     eva = _voice_profile(stage_snapshot)
     hh = stage_snapshot.get("household") or {}
-    eva_name = profile_name(eva) or "Eva"
-    owner_name = str(hh.get("owner_name") or "de eigenaar")
-    family = [str(x) for x in (hh.get("family_members") or []) if str(x).strip()]
-    fam_str = f" en {', '.join(family)}" if family else ""
-    rules = [str(r) for r in (hh.get("custom_rules") or [])[:8]]
-
+    identity, rules = native_text().voice_household(hh, profile_name(eva) or "Eva", True)
     lines = [
         lang_profile.lock_top,
-        f"Je bent {eva_name}, de digitale huisgenoot van {owner_name}{fam_str}.",
+        identity,
         *profile_direction(eva, codex=True),
     ]
     lines.extend(_load_owner_person_card_voice_lines())
     if rules:
-        lines.append("Actieve huisafspraken: " + "; ".join(rules))
+        lines.append(rules)
     lines.append(_REFERENCE_RULE_NL)
     lines.extend(_build_recent_context_lines(stage_snapshot))
     lines.extend((CODEX_HANDOFF, lang_profile.lock_bottom))

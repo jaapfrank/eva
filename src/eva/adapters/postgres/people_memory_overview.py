@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.memory_outbox import (
-    PostgresMemoryOutbox, memory_event_parts, retention_receipt,
+    PostgresMemoryOutbox, memory_event_parts, memory_retain_records,
     conversation_memory_document_from_outbox_data,
     validate_historical_retain_prefix,
 )
@@ -37,6 +37,7 @@ from eva.application.people_memory_overview import (
     PeopleMemoryOverview,
     PeopleMemoryOverviewError,
 )
+from eva.application.task_runtime import engine as memory_engine
 from eva.application.memory import ConversationMemoryDocument, RecallCurrentFacts
 from eva.application.memory_source_lifecycle import (
     CompactedPrivateMemorySource, compacted_private_memory_source_from_data,
@@ -1026,25 +1027,13 @@ def _erased_memory_status_source(data: dict):
     The original content hash cannot be recalculated after deliberate erasure.
     Preserved historical receipts remain structurally and identity checked.
     """
-    required = {"tenant_id", "installation_id", "principal_id", "conversation_id", "document_id",
-        "occurred_at", "source_ref", "evidence_ref", "privacy_class", "trust", "kind", "content_erasure"}
-    optional = {"audience", "project_id", "retention_until", "retention_mode", "content_compaction"}
-    if (not required <= set(data) or set(data) - required - optional
-            or data["kind"] != "hindsight_memory_document"
-            or any(not isinstance(data[key], str) or not data[key] for key in required - {"content_erasure"})):
-        raise PeopleMemoryOverviewError("erased memory source metadata is malformed")
-    proof = data["content_erasure"]
-    if (not isinstance(proof, dict) or set(proof) != {"contract", "erased_at", "message_sha256",
-                "operation_sha256", "principal_sha256", "status"}
-            or proof["contract"] != "EvaConversationContentErasure/v1" or proof["status"] != "erased"
-            or any(not isinstance(proof[key], str) or not _SHA256.fullmatch(proof[key])
-                   for key in ("message_sha256", "operation_sha256", "principal_sha256"))
-            or proof["message_sha256"] != hashlib.sha256(data["source_ref"].encode()).hexdigest()
-            or proof["principal_sha256"] != hashlib.sha256(data["principal_id"].encode()).hexdigest()):
-        raise PeopleMemoryOverviewError("erased memory source proof differs")
+    try:
+        proof, _, _ = memory_engine().memory_source_erasure(data)
+    except RuntimeError as error:
+        raise PeopleMemoryOverviewError(str(error)) from error
+    # The status projection additionally requires canonical UTC spellings.
     occurred = _memory_status_timestamp(data["occurred_at"])
-    if _memory_status_timestamp(proof["erased_at"]) < occurred:
-        raise PeopleMemoryOverviewError("memory erasure precedes its source")
+    _memory_status_timestamp(proof["erased_at"])
     if "content_compaction" in data:
         # The compaction identity hash predates the later erasure marker.
         return compacted_private_memory_source_from_data({key: value for key, value in data.items()
@@ -1056,26 +1045,14 @@ def _erased_memory_status_source(data: dict):
     else:
         audience = MemoryAudience.private_person(principal_id=data["principal_id"])
     mode = data.get("retention_mode", "immediate")
-    if (audience.principal_id != data["principal_id"] or mode not in {"dream", "immediate"}
-            or data["privacy_class"] not in {"public", "internal", "confidential", "restricted"}
-            or data["trust"] not in {"direct_user", "verified_external", "host_policy",
-                                    "model_inference_unconfirmed", "legacy_unverified"}):
+    if not isinstance(mode, str):
         raise PeopleMemoryOverviewError("erased memory source scope is invalid")
-    project = data.get("project_id")
-    if project is not None and (not isinstance(project, str) or not project.strip() or len(project) > 200):
-        raise PeopleMemoryOverviewError("erased memory source project is invalid")
-    if data.get("retention_until") is not None and _memory_status_timestamp(data["retention_until"]) < occurred:
-        raise PeopleMemoryOverviewError("erased memory retention precedes its source")
-    if mode == "dream" and (audience.kind != "private_person" or data["trust"] != "direct_user"
-            or project is not None or data["document_id"] != f"{data['conversation_id']}:exchange:{data['source_ref']}"):
-        raise PeopleMemoryOverviewError("erased dream source scope is invalid")
-    if audience.kind == "household":
-        conversation = data["conversation_id"]
-        if (not conversation.startswith(f"household:{audience.household_id}:conversation:")
-                or not conversation.removeprefix(f"household:{audience.household_id}:conversation:")
-                or project is not None or any(not data[key].startswith(conversation + ":")
-                    for key in ("document_id", "source_ref", "evidence_ref"))):
-            raise PeopleMemoryOverviewError("erased household source has cross-scope provenance")
+    try:
+        memory_engine().memory_source_scope(data, audience, mode, occurred)
+    except RuntimeError as error:
+        raise PeopleMemoryOverviewError(str(error)) from error
+    if data.get("retention_until") is not None:
+        _memory_status_timestamp(data["retention_until"])
     return _ErasedMemoryStatusSource(data["tenant_id"], data["installation_id"], data["document_id"], mode,
                                      data["principal_id"], audience)
 
@@ -1781,6 +1758,8 @@ class PostgresPeopleMemoryOverview:
         first = events[0]
         queued_data = self._event_data(first)
         erasure = queued_data.get("content_erasure")
+        if erasure is not None and not isinstance(erasure, dict):
+            raise PeopleMemoryOverviewError("erased memory source proof differs")
         document = (_erased_memory_status_source(queued_data) if erasure is not None
                     else conversation_memory_document_from_outbox_data(queued_data))
         source_content_sha256 = (None if isinstance(document, _ErasedMemoryStatusSource) else
@@ -1804,198 +1783,42 @@ class PostgresPeopleMemoryOverview:
             first, phase="memory_queued", status="active", retry_count=0
         )
 
-        attempt = 0
-        prior_type = first.event_type
-        last_error: str | None = None
-        result: MemoryFlowState = "processing"
-        for index, event in enumerate(events[1:], 1):
-            data = self._event_data(event)
-            if event.event_type == "MEMORY_RETAIN_ATTEMPTED":
-                if prior_type not in {
-                    "MEMORY_RETAIN_QUEUED",
-                    "MEMORY_RETAIN_RETRY_SCHEDULED",
-                }:
-                    raise PeopleMemoryOverviewError(
-                        "memory retention attempt is out of order"
-                    )
-                attempt += 1
-                if (
-                    attempt > 3
-                    or set(data) != {"attempt", "document_id"}
-                    or data.get("attempt") != attempt
-                    or data.get("document_id") != document.document_id
-                ):
-                    raise PeopleMemoryOverviewError(
-                        "memory retention attempt is malformed"
-                    )
-                self._require_event_state(
-                    event,
-                    phase="memory_retaining",
-                    status="waiting_for_proof",
-                    retry_count=attempt,
-                    last_error_fingerprint=last_error,
-                )
-                result = "processing"
-            elif event.event_type == "MEMORY_DREAM_SOURCE_RECONCILED":
-                if (prior_type not in {"MEMORY_RETAIN_RETRY_SCHEDULED", "MEMORY_RETAIN_NEEDS_HELP"}
-                        or document.retention_mode != "dream"
-                        or set(data) != {"document_id", "batch_thread_id", "bank_id", "operation_id"}
-                        or data["document_id"] != document.document_id
-                        or not isinstance(data["batch_thread_id"], str)):
-                    raise PeopleMemoryOverviewError("dream receipt reconciliation is malformed")
-                batch_events = self._timeline.events(data["batch_thread_id"])
-                if not batch_events or batch_events[0].event_type != "MEMORY_DREAM_BATCH_ASSIGNED":
-                    raise PeopleMemoryOverviewError("dream reconciliation has no original manifest")
-                members = PostgresMemoryOutbox._dream_members(
-                    self._event_data(batch_events[0]), data["batch_thread_id"])
-                bindings = [self._event_data(candidate) for candidate in batch_events
-                            if candidate.event_type == "MEMORY_DREAM_DISPATCH_BOUND"]
-                member_matches = [item for item in members if item["document_id"] == document.document_id
-                    and (source_payload_sha256 is None or item["source_payload_sha256"] == source_payload_sha256)]
-                if (len(member_matches) != 1
-                        or bindings != [{"bank_id": data["bank_id"], "operation_id": data["operation_id"]}]):
-                    raise PeopleMemoryOverviewError("dream reconciliation operation/source differs")
-                self._require_event_state(event, phase="memory_retaining", status="waiting_for_proof",
-                    retry_count=attempt, last_error_fingerprint=last_error)
-                result = "processing"
-            elif event.event_type == "MEMORY_RETAIN_SUCCEEDED":
-                if prior_type not in {"MEMORY_RETAIN_ATTEMPTED", "MEMORY_DREAM_SOURCE_RECONCILED"}:
-                    raise PeopleMemoryOverviewError("memory retention success is out of order")
-                if set(data) != {"bank_id", "content_sha256", "document_id"}:
-                    raise PeopleMemoryOverviewError("memory retention success is malformed")
-                receipt = retention_receipt(data)
-                if (
-                    receipt.document_id != document.document_id
-                    or (source_content_sha256 is not None
-                        and receipt.content_sha256 != source_content_sha256)
-                ):
-                    raise PeopleMemoryOverviewError(
-                        "memory retention receipt differs"
-                    )
-                self._require_event_state(
-                    event,
-                    phase="memory_retained",
-                    status="completed",
-                    retry_count=attempt,
-                )
-                result = "up_to_date"
-            elif event.event_type == "MEMORY_REFLECTION_CLAIMED":
-                # This consumes an already retained private source for dispatch.
-                # It is not evidence that reflection completed or learned anything.
-                if (prior_type != "MEMORY_RETAIN_SUCCEEDED"
-                        or document.audience.kind != "private_person"
-                        or data != {"principal_sha256": hashlib.sha256(document.principal_id.encode()).hexdigest(),
-                            "document_sha256": hashlib.sha256(document.document_id.encode()).hexdigest(),
-                            "meaning": "dispatch claimed; completion and outcome recorded separately"}):
-                    raise PeopleMemoryOverviewError("memory reflection claim is malformed")
-                self._require_event_state(event, phase="memory_retained", status="completed",
-                                          retry_count=attempt)
-                result = "up_to_date"
-            elif event.event_type == "MEMORY_RETAIN_NOT_SELECTED":
-                if prior_type not in {"MEMORY_RETAIN_ATTEMPTED", "MEMORY_DREAM_SOURCE_RECONCILED"}:
-                    raise PeopleMemoryOverviewError("memory retention success is out of order")
-                if (set(data) != {"bank_id", "content_sha256", "document_id", "selected_fact_count", "operation_id"}
-                        or data["document_id"] != document.document_id
-                        or not isinstance(data["content_sha256"], str)
-                        or not _SHA256.fullmatch(data["content_sha256"])
-                        or (source_content_sha256 is not None and data["content_sha256"] != source_content_sha256)
-                        or type(data["selected_fact_count"]) is not int or data["selected_fact_count"] != 0
-                        or not isinstance(data["bank_id"], str) or not data["bank_id"]
-                        or not isinstance(data["operation_id"], str) or not data["operation_id"]):
-                    raise PeopleMemoryOverviewError("memory zero-selection receipt differs")
-                self._require_event_state(event, phase="memory_not_selected", status="completed", retry_count=attempt)
-                result = "up_to_date"
-            elif event.event_type == "MEMORY_RETAIN_RESULT_RECONCILED":
-                self._validate_closed_reconciliation(document, source_content_sha256, events[:index + 1])
-                result = "up_to_date"
-            elif event.event_type == "MEMORY_RETAIN_ERASED":
-                if (erasure is None or event is not events[-1]
-                        or prior_type in {"MEMORY_RETAIN_SUCCEEDED", "MEMORY_RETAIN_NOT_SELECTED",
-                                          "MEMORY_RETAIN_RESULT_RECONCILED", "MEMORY_REFLECTION_CLAIMED", "MEMORY_RETAIN_ERASED"}
-                        or data != {"contract": "EvaMemoryOutboxErasure/v1",
-                            "document_sha256": hashlib.sha256(document.document_id.encode()).hexdigest(),
-                            "operation_sha256": erasure["operation_sha256"],
-                            "principal_sha256": erasure["principal_sha256"], "status": "erased"}
-                        or event.occurred_at != _memory_status_timestamp(erasure["erased_at"])):
-                    raise PeopleMemoryOverviewError("memory erasure receipt differs")
-                self._require_event_state(event, phase="memory_erased", status="completed",
-                    retry_count=attempt, last_error_fingerprint=last_error)
-                result = "no_signals"
-            elif event.event_type == "MEMORY_RETAIN_RETRY_SCHEDULED":
-                error_fingerprint = data.get("error_fingerprint")
-                if (
-                    prior_type != "MEMORY_RETAIN_ATTEMPTED"
-                    or attempt >= 3
-                    or set(data)
-                    != {"document_id", "error_fingerprint", "retry_count"}
-                    or data.get("document_id") != document.document_id
-                    or data.get("retry_count") != attempt
-                    or not isinstance(error_fingerprint, str)
-                    or not _SHA256.fullmatch(error_fingerprint)
-                ):
-                    raise PeopleMemoryOverviewError(
-                        "memory retention retry is malformed"
-                    )
-                last_error = error_fingerprint
-                self._require_event_state(
-                    event,
-                    phase="memory_retry",
-                    status="failed",
-                    retry_count=attempt,
-                    last_error_fingerprint=last_error,
-                )
-                result = "retrying"
-            elif event.event_type == "MEMORY_RETAIN_NEEDS_HELP":
-                if prior_type != "MEMORY_RETAIN_ATTEMPTED" or attempt != 3:
-                    raise PeopleMemoryOverviewError(
-                        "memory retention terminal state is out of order"
-                    )
-                failure_keys = {"document_id", "error_fingerprint", "retry_count"}
-                restart_keys = {"document_id", "reason"}
-                if set(data) == failure_keys:
-                    error_fingerprint = data.get("error_fingerprint")
-                    if (
-                        data.get("document_id") != document.document_id
-                        or data.get("retry_count") != 3
-                        or not isinstance(error_fingerprint, str)
-                        or not _SHA256.fullmatch(error_fingerprint)
-                    ):
-                        raise PeopleMemoryOverviewError(
-                            "memory retention terminal failure is malformed"
-                        )
-                    last_error = error_fingerprint
-                elif set(data) == restart_keys:
-                    if (
-                        data.get("document_id") != document.document_id
-                        or data.get("reason")
-                        != "retry_budget_exhausted_after_ambiguous_restart"
-                    ):
-                        raise PeopleMemoryOverviewError(
-                            "memory retention terminal restart is malformed"
-                        )
-                else:
-                    raise PeopleMemoryOverviewError(
-                        "memory retention terminal state is malformed"
-                    )
-                self._require_event_state(
-                    event,
-                    phase="memory_needs_help",
-                    status="needs_help",
-                    retry_count=3,
-                    last_error_fingerprint=last_error,
-                )
-                result = "needs_help"
-            else:
-                raise PeopleMemoryOverviewError(
-                    "memory retention event is unknown"
-                )
-            prior_type = event.event_type
+        # Reuse the outbox proof validator. Unlike the repair tool, the live
+        # overview may never accept an ordering defect as evidence of success.
+        has_closed = any(event.event_type == "MEMORY_RETAIN_RESULT_RECONCILED" for event in events)
+        records = memory_retain_records(events, queued_data) if has_closed else []
+        erased_at = _memory_status_timestamp(erasure["erased_at"]) if erasure is not None else None
+        try:
+            proof = memory_engine().memory_prefix(
+                self._timeline, events, first.payload["checkpoint"], records,
+                document.document_id, document.principal_id, document.audience, document.retention_mode,
+                source_content_sha256, source_payload_sha256, erased_at, erasure,
+                status_view=True,
+            )
+        except RuntimeError as error:
+            raise PeopleMemoryOverviewError(str(error)) from error
+        if proof["defect_code"] is not None:
+            detail = {
+                "attempt_out_of_order": "memory retention attempt is out of order",
+                "success_out_of_order": "memory retention success is out of order",
+                "terminal_state_out_of_order": "memory retention terminal state is out of order",
+                "erased_not_terminal": "erased memory source is not terminal",
+            }.get(proof["defect_code"], "people and memory timeline time moved backwards")
+            raise PeopleMemoryOverviewError(detail)
         if erasure is not None:
-            if (state.status != "completed" or result not in {"up_to_date", "no_signals"}
-                    or _memory_status_timestamp(erasure["erased_at"]) < events[-1].occurred_at):
+            if state.status != "completed":
                 raise PeopleMemoryOverviewError("erased memory source is not terminal")
+            if has_closed and isinstance(document, CompactedPrivateMemorySource):
+                # The original queue hash is still verifiable for a compacted source.
+                for index, event in enumerate(events):
+                    if event.event_type == "MEMORY_RETAIN_RESULT_RECONCILED":
+                        self._validate_closed_reconciliation(document, source_content_sha256, events[:index + 1])
             return "no_signals"
-        return result
+        if proof["terminal_disposition"] in {"retained", "not_selected"}:
+            return "up_to_date"
+        if proof["terminal_disposition"] == "needs_help":
+            return "needs_help"
+        return "retrying" if events[-1].event_type == "MEMORY_RETAIN_RETRY_SCHEDULED" else "processing"
 
     @staticmethod
     def _parse_timestamp(value: object) -> datetime:

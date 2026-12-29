@@ -7,10 +7,10 @@ by the site. Only the exact action supplied by the owner can be a receipt.
 from __future__ import annotations
 
 import base64
-import os
-import re
 import time
-from urllib.parse import urlsplit
+
+if __package__:
+    from eva.adapters.local_tokenizer import native_text as _native
 
 
 def _check(ok):
@@ -97,8 +97,7 @@ def _capture(page, source, link, timeout):
 
     def intercept(route):
         req = route.request
-        good = (not received and req.method == "GET" and req.url == link["href"]
-                and req.is_navigation_request() and req.frame == page.main_frame and not req.redirected_from)
+        good = _native().site_navigation(req, link["href"], page, bool(received)) == "document"
         received.append(good)
         route.fulfill(status=204, body="")
 
@@ -120,46 +119,9 @@ def _capture(page, source, link, timeout):
             context.set_offline(False)
 
 
-def _allowed(link, start, validate_url, rules):
-    label = link["label"]
-    target = link["href"]
-    try:
-        validate_url(target)
-    except ValueError:
-        return False
-    path = urlsplit(target).path
-    return (urlsplit(start).netloc == urlsplit(target).netloc and label.isprintable()
-            and not rules.risky_target(label) and not rules.risky_target(path)
-            and not re.search(r"(?i)\b(?:approve|reject|unsubscribe|confirm|accept|disconnect|"
-                              r"bevestig|ontkoppel|accepteer|download|execute|run)\b", label+" "+path))
-
-
 def _next(page, pending, fields, visited, rules, validate_url):
-    all_links = page.locator("a[href]").evaluate_all(_LINKS)
-    _check(isinstance(all_links, list))
-    if pending:
-        exact = [link for link in all_links if link["label"].casefold() == pending[0].casefold()]
-        if exact:
-            _check(len(exact) == 1 and _allowed(exact[0], page.url, validate_url, rules))
-            _check(exact[0]["href"] not in visited)
-            return exact[0], pending[1:]
-    links = [a for a in all_links if a["href"] not in visited and _allowed(a, page.url, validate_url, rules)]
-    # Prefer links sharing a word or stem with the requested field/destination.
-    # Otherwise continue through a unique menu item. Never guess between peers.
-    terms = [word for name in (*pending, *fields) for word in re.findall(r"\w+", name.casefold())]
-
-    def score(a):
-        words = re.findall(r"\w+", a["label"].casefold())
-        return max((len(os.path.commonprefix((word, term))) for word in words for term in terms), default=0)
-
-    scores = [score(a) for a in links]
-    best = max(scores, default=0)
-    if best >= 4:
-        links = [a for a, n in zip(links, scores) if n == best]
-    elif len(links) > 1:
-        links = [a for a in links if a["menu"]]
-    _check(len(links) == 1)
-    return links[0], pending
+    links = page.locator("a[href]").evaluate_all(_LINKS)
+    return _native().site_next(links, page.url, pending, fields, visited, rules, validate_url)
 
 
 def _pin_navigation(page, target, timeout):
@@ -174,11 +136,11 @@ def _pin_navigation(page, target, timeout):
     def document(route):
         nonlocal dispatched
         request = route.request
-        if not request.is_navigation_request():
+        decision = _native().site_navigation(request, target, page, dispatched)
+        if decision == "other":
             route.fallback()
             return
-        if (dispatched or request.url != target or request.method != "GET"
-                or request.redirected_from or request.frame != page.main_frame):
+        if decision != "document":
             route.abort()
             return
         dispatched = True

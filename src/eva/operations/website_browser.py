@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from functools import cache
 from importlib import util
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -33,34 +34,42 @@ def _require(ok):
         raise ValueError(_ERROR)
 
 
+@cache
+def _native():
+    if __package__:
+        from eva.adapters.local_tokenizer import native_text
+        return native_text()
+
+    # The isolated driver receives only the extension path, never Eva's sys.path.
+    from importlib.machinery import ExtensionFileLoader
+
+    _require(sys.flags.isolated and sys.implementation.name == "cpython" and sys.version_info >= (3, 12))
+    if len(sys.argv) == 1:
+        # A standalone isolated worker may have its own installed extension.
+        spec = util.find_spec("eva_text_rs")
+    else:
+        _require(len(sys.argv) == 2 and os.path.isabs(sys.argv[1]))
+        spec = util.spec_from_file_location("eva_text_rs", sys.argv[1])
+    if spec is None or not isinstance(spec.loader, ExtensionFileLoader):
+        raise ValueError(_ERROR)
+    module = util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _require(getattr(module, "INTERFACE_VERSION", None) == 1 and callable(getattr(module, "site_action", None)))
+    return module
+
+
 def _host(host):
-    _require(host and len(host) <= 253 and "." in host)
-    for label in host.split("."):
-        _require(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label))
-    suffix = host.rsplit(".", 1)[1]
-    _require(re.fullmatch(r"[a-z]{2,63}|xn--[a-z0-9-]+", suffix))
-    _require(suffix not in {"localhost", "local", "internal", "lan", "home", "arpa", "onion", "intranet"})
+    _native().site_host(host)
 
 
 def _https(url):
-    _require(isinstance(url, str) and url.startswith("https://") and not re.search(r"[\x00-\x20\\\x7f]", url))
-    p = urlsplit(url)
-    _host(p.hostname)
-    _require(p.netloc in {p.hostname, f"{p.hostname}:443"})
-    return p
+    return _native().site_https(url, False)
 
 
 def validate_url(url: str) -> None:
     """The owner approves a stable resource, never an authorization URL or a redirect."""
     try:
-        p = _https(url)
-        _require(len(url) <= 260 and re.fullmatch(r"[/a-zA-Z0-9_.~-]*", p.path))
-        _require("?" not in url and "#" not in url and "//" not in p.path)
-        _require(not {".", ".."}.intersection(p.path.split("/")))
-        _require(not re.search(
-            r"(?i)/(sign[-_]?in|log[-_]?in|inloggen|aanmelden|sign[-_]?out|log[-_]?out|"
-            r"oauth2?|auth|authorize|callback|access[-_]?token|reset[-_]?password)([/._-]|$)", p.path))
-        _require(not re.search(r"[a-zA-Z0-9_~-]{64,}", p.path))
+        _native().site_https(url, True)
     except (ValueError, TypeError, UnicodeError):
         raise ValueError(_ERROR) from None
 
@@ -215,18 +224,7 @@ _TEXT = r"""() => {
 
 
 def _clean(value):
-    rows = []
-    for line in value.splitlines():
-        if re.search(r"(?i)password|wachtwoord|verificatiecode|passcode|secret|bearer|token|"
-                     r"client.id|api.key|sessiecode|cookie|oauth|authorization|access.key|"
-                     r"[a-z0-9_=-]{30,}|[a-z][a-z0-9.+-]*://|[?&#][a-z0-9_-]+=", line):
-            continue
-        row = " ".join("".join(c if c.isprintable() else " " for c in line).split())
-        if row:
-            rows.append(row)
-    text = "\n".join(rows).encode("utf-8")[:6000].decode("utf-8", "ignore").strip()
-    _require(text)
-    return text
+    return _native().site_clean(value)
 
 
 def _remaining(deadline):
@@ -236,17 +234,7 @@ def _remaining(deadline):
 
 
 def _oauth_redirect(request):
-    # Some providers first redirect to a passwordless identity picker. Detect
-    # the protocol in the navigation chain, never extract parameter values.
-    cursor = request
-    for _ in range(12):
-        if not cursor or not cursor.redirected_from:
-            return False
-        query = _https(cursor.url).query
-        if all(re.search(rf"(?:^|&){key}=", query) for key in ("client_id", "response_type", "redirect_uri")):
-            return True
-        cursor = cursor.redirected_from
-    return False
+    return _native().site_oauth(request)
 
 
 def _read(context, url, deadline, *, anonymous, form=False, dynamic=False, allow_expired=False, on_page=None):
@@ -343,7 +331,13 @@ def _clear(context):
 
 def _sibling(name):
     if __package__:
-        from eva.operations import website_action, website_dynamic, website_forms, website_visual, website_wizard
+        from eva.operations import (
+            website_action,
+            website_dynamic,
+            website_forms,
+            website_visual,
+            website_wizard,
+        )
 
         return {"website_action": website_action, "website_forms": website_forms, "website_dynamic": website_dynamic,
                 "website_wizard": website_wizard, "website_visual": website_visual}[name]
@@ -356,6 +350,7 @@ def _sibling(name):
     if spec is None or spec.loader is None:
         raise ValueError(_ERROR)
     module = util.module_from_spec(spec)
+    module.__dict__["_native"] = _native  # Shared host extension, without exposing the application path.
     spec.loader.exec_module(module)
     return module
 
@@ -453,16 +448,7 @@ def _permit(fd, mode="once", digest: str | list[int] = ""):
     # The private parent channel survives for all independently verified stages.
     with socket.socket(fileno=os.dup(fd)) as peer:
         peer.settimeout(8)
-        if mode == "verified":
-            if not isinstance(digest, list) or not 1 <= len(digest) <= 8:
-                raise ValueError(_ERROR)
-            _require(all(type(i) is int and 0 <= i < 8 for i in digest) and len(set(digest)) == len(digest))
-            peer.sendall(b"V" + bytes([sum(1 << i for i in digest)]))
-        else:
-            if not isinstance(digest, str):
-                raise ValueError(_ERROR)
-            tag = {"once": b"?", "remember": b"S", "reuse": b"R"}[mode]
-            peer.sendall(tag + digest.encode("ascii"))
+        peer.sendall(_native().site_permit(mode, digest))
         return peer.recv(1) == b"+"
 
 

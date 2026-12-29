@@ -342,3 +342,116 @@ def test_managed_pocket_opt_in_is_private_voice_only_and_explicit_disable_wins(m
     assert settings is not None and settings.verified_voice_only and settings.pocket_only
     monkeypatch.setenv("EVA_TELEGRAM_CONTACTS_ENABLED", "false")
     assert TelegramContactsProviderFactory.load_settings() is None
+
+
+def test_shared_voice_only_explicit_verified_owner_handoff_to_loopback(monkeypatch):
+    """Use a real isolated Bot API adapter. The wall gets no contact profile."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    from threading import Thread
+
+    from eva.application.private_voice_effects import private_voice_effect_scope
+    from eva.adapters.connectors.telegram import TelegramBotApiAdapter
+
+    captured = []
+
+    class LocalBot(BaseHTTPRequestHandler):
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            captured.append((self.path.split("/")[-1], data))
+            response = json.dumps({"ok": True, "result": {
+                "message_id": 88, "chat": {"id": 101, "type": "private"}, "text": data["text"],
+            }}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, *args):
+            pass
+
+    turn = ConversationTurn.private("tenant", "installation", "owner", "voice:session", "voice:session:one",
+        "Stuur mij de samenvatting via Telegram.", "2026-10-23T16:00:00Z")
+    entries = TelegramPrincipalBindings((
+        TelegramPrincipalBinding(101, "owner", ("101",), "11111111-1111-4111-8111-111111111111"),
+        TelegramPrincipalBinding(102, "namesake", ("102",), "22222222-2222-4222-8222-222222222222"),
+    ))
+
+    class Owner:
+        chat = "telegram:101"
+
+        def __call__(self, source):
+            return "owner" if source.principal_id == "owner" else None
+
+        def aliases(self, source):
+            return ("owner", self.chat)
+
+    owner = Owner()
+    provider = TelegramContacts(authority=TelegramContactAuthority(
+        owner, tenant_id="11111111-1111-4111-8111-111111111111",
+        installation_id="22222222-2222-4222-8222-222222222222", owner_id="owner"),
+        load_source=lambda _: turn, bindings=lambda: entries, credential=lambda: "123456:fixture",
+        configuration_sha256="b" * 64, ensure_running=lambda _: None)
+    with pytest.raises(ConversationConflict):
+        command(provider, turn, LIST, {})
+    for text in ("Stuur mij de samenvatting.", "Stuur mijn collega via Telegram een bericht.",
+                 "Stuur mij dit niet via Telegram.", "Oké\n[Eerder in dit lopende spraakgesprek: Stuur mij via Telegram"):
+        other = replace(turn, text=text)
+        with private_voice_effect_scope(other, lambda: None), pytest.raises(ConversationConflict):
+            command(provider, other, LIST, {})
+    with ThreadingHTTPServer(("127.0.0.1", 0), LocalBot) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        original = TelegramBotApiAdapter.__init__
+
+        def local(api, **kwargs):
+            kwargs["api_base_url"] = f"http://127.0.0.1:{server.server_port}"
+            original(api, **kwargs)
+
+        monkeypatch.setattr(TelegramBotApiAdapter, "__init__", local)
+        current = True
+
+        def check():
+            if not current:
+                raise ValueError("speaker changed")
+
+        try:
+            with private_voice_effect_scope(turn, check):
+                listing = command(provider, turn, LIST, {})
+                directory = asyncio.run(provider.execute(listing)).details["result"]
+                assert isinstance(directory, dict)
+                contacts = directory["contacts"]
+                assert isinstance(contacts, list) and len(contacts) == 1
+                own = contacts[0]
+                assert isinstance(own, dict) and own["is_caller"] is True
+                assert set(own) == {"contact_ref", "identity_source", "is_caller"}
+                contact_ref = own["contact_ref"]
+                assert isinstance(contact_ref, str) and contact_ref.startswith("telegram-contact:")
+                other_ref = next(k for k, v in provider._contacts().items() if v["principal_id"] == "namesake")
+                args = {"text": "Resultaat van de proef", "request_quote": turn.text}
+                with pytest.raises(ConversationConflict):
+                    command(provider, turn, SEND, dict(args, contact_ref=other_ref))
+                req = command(provider, turn, SEND, dict(args, contact_ref=contact_ref))
+                owner.chat = "telegram:102"
+                with pytest.raises(ConversationConflict):
+                    asyncio.run(provider.execute(req))
+                owner.chat = "telegram:101"
+                provider.ensure_running = lambda _: setattr(owner, "chat", "telegram:102")
+                with pytest.raises(ConversationConflict):
+                    asyncio.run(provider.execute(req))
+                owner.chat = "telegram:101"
+                provider.ensure_running = lambda _: None
+                assert not captured
+                result = asyncio.run(provider.execute(req))
+                assert result.provider_ref == "telegram:101:88"
+                assert args["text"] not in str(result.details)
+                assert asyncio.run(provider.observe(req, result)).disposition == "verified"
+                current = False
+                with pytest.raises(ConversationConflict):
+                    asyncio.run(provider.execute(req))
+                assert captured == [("sendMessage", {
+                    "chat_id": "101", "text": args["text"], "disable_notification": True})]
+        finally:
+            server.shutdown()
+            thread.join(3)

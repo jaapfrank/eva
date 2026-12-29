@@ -131,8 +131,20 @@ def test_telegram_delivery_requires_exact_reply_and_private_route(selected_priva
     assert _read(c, telegram=True)[0]["steps"][-1]["kind"] == "reply"
     if case == "ambiguous":
         store.mark_delivery_ambiguous(claimed, RuntimeError("private error"), now=NOW)
+    elif case == "other_chat":
+        with pytest.raises(ValueError, match="Telegram provider receipt is invalid"):
+            store.acknowledge_delivery(claimed, "telegram:102:160", now=NOW)
+        # Older stores accepted any telegram: prefix. Recreate that historical
+        # row below the current writer to keep testing the independent reader.
+        thread = "telegram-inbound:150"
+        store._timeline.transition(
+            thread_id=thread, expected_revision=claimed.revision, checkpoint_id=thread + ":delivered",
+            operation_id="telegram-update:150", occurred_at=NOW,
+            data={"provider_message_id": "telegram:102:160", "update_id": 150},
+            event_type="TELEGRAM_REPLY_DELIVERED", phase="reply_delivered", status="completed", retry_count=0,
+        )
     else:
-        store.acknowledge_delivery(claimed, "telegram:102:160" if case == "other_chat" else "telegram:101:160", now=NOW)
+        store.acknowledge_delivery(claimed, "telegram:101:160", now=NOW)
     row, = _read(c, telegram=True)
     if case in {"delivered", "ambiguous"}:
         assert row["steps"][-1]["kind"] == "telegram"

@@ -21,6 +21,7 @@ from eva.application.orchestration import ToolDispatchResult, ToolProofObservati
 from eva.application.background_execution import authorize_background_dispatch
 from eva.application.private_voice_effects import require_current_private_voice_effect
 from eva.application.cancellation import check_cancellation
+from eva.application.task_runtime import engine
 from eva.contracts.canonical_json import canonical_sha256
 from eva.providers.contracts import ProviderContribution
 from eva.providers.mcp_autonomy import _SourceTurnLoader
@@ -34,6 +35,12 @@ def _source(turn):
     return {**{key: getattr(turn, key) for key in (
         "tenant_id", "installation_id", "principal_id", "conversation_id", "message_id")},
         "audience": {"kind": turn.audience.kind, "principal_id": turn.audience.principal_id}}
+
+
+def _shared_voice(turn):
+    # Pocket has its own grants. Room and household sessions must prove the
+    # speaker on the server for this exact turn, never via a display name.
+    return turn.conversation_id.startswith("voice:") and not turn.conversation_id.startswith("voice:pocket:")
 
 
 class TelegramContactAuthority:
@@ -52,10 +59,12 @@ class TelegramContactAuthority:
                 or turn.audience.kind != "private_person"
                 or turn.audience.principal_id != turn.principal_id):
             raise ConversationConflict("Telegram contact requires the current private owner instruction")
+        if _shared_voice(turn):
+            require_current_private_voice_effect(turn)
         if self.resolver is not None and self.resolver(turn) == self.owner_id:
             if self.pocket_only and not turn.conversation_id.startswith("voice:pocket:"):
                 raise ConversationConflict("Telegram contact requires the current private Pocket turn")
-            if self.verified_voice_only:
+            if self.verified_voice_only and not _shared_voice(turn):
                 require_current_private_voice_effect(turn)
             return self.owner_id, ""
         if self.pocket_only or self.verified_voice_only or self.bindings_loader is None:
@@ -117,6 +126,8 @@ class TelegramContacts:
             "vroeg te delen. Een profielnaam is een label, geen identiteitsbewijs. Bij dubbelzinnige namen vraag "
             "wie bedoeld wordt. Gebruik nooit /link om een ander gezinslid toe te voegen. Een Telegram-receipt "
             "bewijst verzending aan het contact, niet dat het bericht gelezen of beantwoord is. "
+            "Op een gedeelde spreker kan alleen de bevestigde eigenaar op uitdrukkelijk verzoek naar "
+            "de eigen Telegram-chat sturen. Gebruik uitsluitend is_caller. Lees geen privé-inhoud hardop. "
             "Bij onzekere verzending nooit opnieuw sturen met een nieuwe toolaanroep.")
         return (
             ConversationToolDescriptor(LIST, "Lees toegelaten privécontacten en hun huidige Telegram-profielnaam.",
@@ -138,14 +149,7 @@ class TelegramContacts:
     def _contacts(self):
         # The existing loader validates this trusted host file. Names never grant access.
         bindings = self.bindings()
-        contacts = {}
-        for entry in bindings._by_user.values():
-            chat = str(entry.telegram_user_id)
-            if chat not in entry.allowed_chat_ids or entry.principal_binding_id is None:
-                continue
-            identity = {"chat_id": chat, "principal_id": entry.principal_id,
-                        "principal_binding_id": entry.principal_binding_id}
-            contacts["telegram-contact:" + canonical_sha256(identity)] = identity
+        contacts = engine().dispatch_contacts(bindings._by_user.values(), canonical_sha256)
         if len(contacts) > 32:
             raise ConversationConflict("Telegram private contact list exceeds its bound")
         return contacts
@@ -173,24 +177,33 @@ class TelegramContacts:
             pass
         return {k: v for k, v in raw.items() if v.get("principal_id") in allowed_family_pids}
 
+    def _current_contacts(self, turn, caller):
+        contacts = self._contacts_for_caller(caller)
+        if not _shared_voice(turn):
+            return contacts
+        # The trusted host must independently resolve the unique owner alias.
+        # Neither an identically named profile nor a model-selected ID suffices.
+        authority = self.authority
+        if caller != authority.owner_id or turn.principal_id != caller or not engine().dispatch_voice(turn):
+            raise ConversationConflict("Explicit private Telegram transfer to the owner required")
+        aliases = getattr(authority.resolver, "aliases", None)
+        current = aliases(turn) if callable(aliases) else ()
+        own = {ref: identity for ref, identity in contacts.items()
+               if identity["principal_id"] == caller and "telegram:" + identity["chat_id"] in current}
+        if len(own) != 1:
+            raise ConversationConflict("Telegram owner binding is absent or ambiguous")
+        return own
+
     def _validate(self, turn, name, arguments):
         if name == LIST and arguments == {}:
+            if _shared_voice(turn):
+                self._current_contacts(turn, turn.principal_id)
             return
-        norm_quote = (
-            " ".join(arguments.get("request_quote", "").split()).casefold()
-            if isinstance(arguments, dict) and isinstance(arguments.get("request_quote"), str)
-            else ""
-        )
-        current_text = turn.text.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0]
-        norm_turn = " ".join(current_text.split()).casefold()
-        if (name != SEND or set(arguments) != {"contact_ref", "text", "request_quote"}
-                or any(not isinstance(arguments[key], str) or not arguments[key].strip() for key in arguments)
-                or len(arguments["text"]) > 4096
-                or not norm_quote or norm_quote not in norm_turn):
+        if name != SEND or not engine().dispatch_contact(turn, arguments):
             raise ConversationActionInputRejected(("contact_ref", "text", "request_quote"),
                 prompt="Gebruik het exacte toegelaten contact en een citaat uit de echte huidige opdracht om te sturen.")
         caller_pid = str(getattr(turn, "principal_id", "") or "")
-        if arguments["contact_ref"] not in self._contacts_for_caller(caller_pid):
+        if arguments["contact_ref"] not in self._current_contacts(turn, caller_pid):
             raise ConversationConflict("Telegram recipient binding is absent or changed")
 
     async def prepare(self, turn, call):
@@ -229,7 +242,12 @@ class TelegramContacts:
         )
         caller_pid, caller_label = str(caller_info[0] or ""), str(caller_info[1] or "")
         if command.tool_name == LIST:
-            contacts = self._contacts_for_caller(caller_pid)
+            contacts = self._current_contacts(turn, caller_pid)
+            if _shared_voice(turn):
+                # No getChat lookup, profile names or third-party references on a shared device.
+                result = {"contacts": [{"contact_ref": next(iter(contacts)), "is_caller": True,
+                           "identity_source": "trusted_private_binding"}], "conversation_content_read": False}
+                return ToolDispatchResult(True, None, {"result": result})
             api = TelegramBotApiAdapter(bot_token=self.credential(), timeout_seconds=2)
             rows = []
             last_err: Exception | None = None
@@ -252,20 +270,25 @@ class TelegramContacts:
             if contacts and not rows and last_err is not None:
                 raise last_err
             self.authorize_turn(turn)
-            if contacts != self._contacts_for_caller(caller_pid):
+            if contacts != self._current_contacts(turn, caller_pid):
                 raise ConversationConflict("Telegram contacts changed during discovery")
             result = {"contacts": rows, "conversation_content_read": False}
             return ToolDispatchResult(True, None, {"result": result})
         arguments = command.arguments["request"]
         ref = arguments["contact_ref"]
-        identity = self._contacts_for_caller(caller_pid)[ref]
+        identity = self._current_contacts(turn, caller_pid).get(ref)
+        if identity is None:
+            raise ConversationConflict("Telegram recipient changed before dispatch")
         def current_recipient():
-            self.authorize_turn(turn)
-            current = self._contacts_for_caller(caller_pid).get(ref)
-            if current != identity:
-                raise ConversationConflict("Telegram recipient changed before dispatch")
             self.ensure_running(turn)
             authorize_background_dispatch(turn)
+            check_cancellation()
+            self.authorize_turn(turn)
+            current = self._current_contacts(turn, caller_pid).get(ref)
+            if current != identity:
+                raise ConversationConflict("Telegram recipient changed before dispatch")
+            if _shared_voice(turn):
+                require_current_private_voice_effect(turn)
             check_cancellation()
             return current["chat_id"]
         delivery = TelegramProactiveDelivery(bot_token=self.credential(),
@@ -276,7 +299,9 @@ class TelegramContacts:
             else arguments["text"]
         )
         receipt = delivery.deliver_text(wire_text, expected_chat_id=identity["chat_id"])
-        result = {"contact_ref": ref, "text": arguments["text"], "receipt": receipt,
+        content = ({"text_sha256": canonical_sha256(arguments["text"])} if _shared_voice(turn)
+                   else {"text": arguments["text"]})
+        result = {"contact_ref": ref, **content, "receipt": receipt,
                   "delivery": "telegram_accepted", "read_by_recipient": False}
         return ToolDispatchResult(True, receipt, {"result": result})
 
@@ -284,7 +309,7 @@ class TelegramContacts:
         return await asyncio.to_thread(self._execute, command)
 
     async def observe(self, command, dispatch):
-        await asyncio.to_thread(self._bound, command)
+        turn = await asyncio.to_thread(self._bound, command)
         # Telegram has no idempotency key or general sent-message readback API.
         # Missing durable acceptance must never authorize a second send.
         if dispatch is None:
@@ -294,13 +319,16 @@ class TelegramContacts:
             return ToolProofObservation("conflict", {}, {})
         if command.tool_name == SEND:
             arguments = command.arguments["request"]
-            identity = self._contacts()[arguments["contact_ref"]]
-            prefix = "telegram:" + identity["chat_id"] + ":"
+            identity = self._contacts().get(arguments["contact_ref"])
+            if identity is None:
+                return ToolProofObservation("conflict", {}, {})
+            content_matches = (result.get("text_sha256") == canonical_sha256(arguments["text"])
+                               and "text" not in result if _shared_voice(turn)
+                               else result.get("text") == arguments["text"])
             receipt = result.get("receipt")
             if (result.get("contact_ref") != arguments["contact_ref"]
-                    or result.get("text") != arguments["text"]
-                    or not isinstance(receipt, str) or not receipt.startswith(prefix)
-                    or not receipt[len(prefix):].isdigit() or int(receipt[len(prefix):]) < 1
+                    or not content_matches
+                    or not engine().dispatch_proof(identity["chat_id"], receipt)
                     or dispatch.provider_ref != receipt or result.get("delivery") != "telegram_accepted"):
                 return ToolProofObservation("conflict", {}, {})
         return ToolProofObservation("verified", command.expected_proof,

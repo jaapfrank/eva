@@ -493,7 +493,9 @@ pub(super) fn observation_members<'p>(
     let keys = PySet::empty(py)?;
     let mut budget = Budget::new(codec.as_any())?;
     let multiple = rows.len() > 1;
-    for (event, key, normalized) in rows {
+    let winners = crate::sensor_rules::household_winners(&rows, truncated_at.as_ref())?;
+    for ((event, key, normalized), keep) in rows.into_iter().zip(winners) {
+        if !keep { continue; }
         if keys.contains(&key)? {
             continue;
         }

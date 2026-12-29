@@ -14,6 +14,7 @@ import sqlalchemy as sa
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope, operational_checkpoints, operational_events,
 )
+from eva.application.task_runtime import engine
 from eva.application.durable_goals import DurableGoalSpec
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
@@ -30,10 +31,6 @@ def _verified_data(payload, digest):
     if not isinstance(data, dict):
         raise RuntimeError("initiative context source is malformed")
     return data
-
-
-def _text(value, limit):
-    return value[:limit] if isinstance(value, str) else None
 
 
 def _ordinary_work_snapshot(value, now):
@@ -240,19 +237,8 @@ def read_private_initiative_context(connection, scope: TimelineScope,
         entity_id = payload.get("entity_id")
         if not isinstance(entity_id, str) or len(entity_id) > 255 or not _ENTITY.fullmatch(entity_id):
             continue
-        observations.append({
-            "source": data["source"],
-            "source_event_id": _text(data.get("source_event_id"), 240),
-            "source_sha256": bytes(row["payload_sha256"]).hex(),
-            "observed_at": row["occurred_at"].isoformat(),
-            "entity_id": entity_id,
-            "friendly_name": _text(payload.get("friendly_name"), 80),
-            "state": _text(payload.get("new_state"), 80),
-            "device_class": _text(payload.get("device_class"), 40),
-            "unit_of_measurement": _text(payload.get("unit_of_measurement"), 24),
-            "historical": True,
-            "is_current_proof": False,
-        })
+        observations.append(engine().sensor_projection(data["source"], data.get("source_event_id"),
+            payload, row["payload_sha256"], row["occurred_at"]))
 
     original, latest = operational_events.alias("commitment_original"), operational_events.alias("commitment_latest")
     goals = connection.execute(sa.select(
@@ -326,6 +312,7 @@ def read_private_initiative_context(connection, scope: TimelineScope,
             "own_orientation_history_truncated": orientation_truncated,
             "own_orientation_history_source": "same-owner completed WILL_DECIDED with measured model usage; contacts use separate history",
             "household_observation_window_hours": 24,
+            "household_history": "Latest per entity only. Older history requires an authorized Home Assistant read. Missing history is unknown.",
             "observations_are_current_proof": False,
             "observations_truncated": uncertain or len(rows) + len(maintenance_observations) > _OBSERVATIONS,
             "commitments_truncated": len(goals) > _COMMITMENTS,

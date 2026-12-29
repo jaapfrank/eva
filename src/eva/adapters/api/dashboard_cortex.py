@@ -28,6 +28,7 @@ from eva.data_paths import configured_data_dir, core_model_provider_dir
 from eva.adapters.api.dashboard_initiatives import require_private_view
 from eva.adapters.api.installer_request_json import read_small_json_request
 from eva.application.home_proprioception import HomeProprioceptionManager
+from eva.application.task_runtime import engine as native_engine
 from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.application.living_entity_pulse import (
     LivingEntityPulseEngine,
@@ -166,7 +167,6 @@ def _build_cloud_providers_summary(runtime: Any, sub_state: dict[str, Any]) -> d
         mp_state = {"selected_id": None, "connections": {}}
 
     codex_ready = False
-    codex_state_text = "Beschikbaarheid van de ChatGPT-verbinding is niet bevestigd."
     conv_model = getattr(runtime, "_conversation_model", None)
     if conv_model is None and getattr(runtime, "_conversation", None) is not None:
         conv_model = getattr(runtime._conversation, "_model", None)
@@ -174,41 +174,12 @@ def _build_cloud_providers_summary(runtime: Any, sub_state: dict[str, Any]) -> d
         try:
             cred = conv_model.credential_status()
             codex_ready = bool(cred.ready)
-            if codex_ready:
-                codex_state_text = "ChatGPT Plus/Pro OAuth-lease actief en klaar (geen lokale GPU nodig)."
         except Exception:
             pass
 
-    selected_id = mp_state.get("selected_id")
-    connections_out: list[dict[str, Any]] = []
-    for cid, row in (mp_state.get("connections") or {}).items():
-        blocked = control is not None and getattr(control, "external_spend_disabled", False) and control.budget_blocked(row)
-        connections_out.append({
-                "id": cid,
-                "kind": row.get("kind", ""),
-                "label": row.get("label", ""),
-                "model": row.get("model", ""),
-                "endpoint": row.get("endpoint", ""),
-                "enabled": bool(row.get("enabled", False)),
-                "check_state": "budget_blocked" if blocked else row.get("check_state", "unchecked"),
-                "checked_at": row.get("checked_at"),
-                "selected": cid == selected_id,
-            })
-    return {
-        "selected_id": selected_id,
-        "auto_failover": sub_state.get("auto_fallback") is True,
-        "local_gpu_required": False,
-        "default_codex": {
-            "id": "openai_codex_oauth",
-            "label": "Bestaande OpenAI ChatGPT / Codex (OAuth)",
-            "ready": codex_ready,
-            "selected": selected_id is None,
-            "detail_nl": codex_state_text,
-        },
-        "connections": connections_out,
-        "presets": [dict(p) for p in MODEL_PROVIDER_PRESETS],
-        "has_live_sdk_verifier": control is not None,
-    }
+    return native_engine().dashboard_cloud(
+        mp_state, control, sub_state, codex_ready, [dict(p) for p in MODEL_PROVIDER_PRESETS],
+    )
 
 
 def _build_subscription_providers(
@@ -216,70 +187,7 @@ def _build_subscription_providers(
     sub_state: dict[str, Any],
     cloud_summary: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    selected_id: SubscriptionProviderId = sub_state.get("selected_provider", "gemini_argon")
-    codex_ready = bool(cloud_summary["default_codex"]["ready"])
-    codex_state_text = str(cloud_summary["default_codex"]["detail_nl"])
-
-    conns = cloud_summary.get("connections") or []
-    gemini_conn = next((c for c in conns if c["kind"] == "gemini" and c["enabled"] and c["check_state"] == "ready"), None)
-    claude_conn = next((c for c in conns if c["kind"] == "anthropic" and c["enabled"] and c["check_state"] == "ready"), None)
-
-    providers = [
-        SubscriptionProviderInfo(
-            id="gemini_argon",
-            name="Google Gemini Cloud",
-            vendor="Google DeepMind",
-            model_id=gemini_conn["model"] if gemini_conn else "gemini-2.5-pro",
-            subscription_plan="Google AI Studio / Gemini Cloud API",
-            auth_mode="ide_bridge",
-            session_ready=gemini_conn is not None,
-            quota_state="available" if gemini_conn is not None else "standby",
-            selected=(selected_id == "gemini_argon"),
-            fallback_priority=1,
-            latency_profile="~0.6s eerste token · Cloud (geen GPU vereist)",
-            strengths_nl="Razendsnel redeneren en 1M context via Google Cloud; geen lokale videokaart nodig.",
-            status_detail_nl=(
-                f"Geverifieerde Gemini Cloud verbinding actief ({gemini_conn['model']})."
-                if gemini_conn
-                else "Koppel in tabblad 'Brein & Cloud' een Google AI Studio sleutel voor directe cloud-activering."
-            ),
-        ),
-        SubscriptionProviderInfo(
-            id="claude_subscription",
-            name="Anthropic Claude Cloud",
-            vendor="Anthropic",
-            model_id=claude_conn["model"] if claude_conn else "claude-sonnet-4-5",
-            subscription_plan="Anthropic Cloud API",
-            auth_mode="oauth_session",
-            session_ready=claude_conn is not None,
-            quota_state="available" if claude_conn is not None else "standby",
-            selected=(selected_id == "claude_subscription"),
-            fallback_priority=2,
-            latency_profile="~0.8s eerste token · Cloud (geen GPU vereist)",
-            strengths_nl="Natuurlijke Nederlandse toon, empathische nuance en sterk in zelf-ontwikkeling (AIDE²).",
-            status_detail_nl=(
-                f"Geverifieerde Claude Cloud verbinding actief ({claude_conn['model']})."
-                if claude_conn
-                else "Koppel in tabblad 'Brein & Cloud' een Anthropic API-sleutel voor directe cloud-activering."
-            ),
-        ),
-        SubscriptionProviderInfo(
-            id="openai_codex",
-            name="OpenAI ChatGPT / Codex (OAuth Lease)",
-            vendor="OpenAI",
-            model_id="gpt-6-astra",
-            subscription_plan="ChatGPT Plus / Pro Abonnement (OAuth Lease)",
-            auth_mode="consumer_lease",
-            session_ready=codex_ready,
-            quota_state="available" if codex_ready else "exhausted",
-            selected=(selected_id == "openai_codex"),
-            fallback_priority=3,
-            latency_profile="~1.1s eerste token · OAuth-lease",
-            strengths_nl="Bestaande geautoriseerde OAuth-lease voor gesprekken, achtergrondwerk en verificatie.",
-            status_detail_nl=codex_state_text,
-        ),
-    ]
-    return [p.model_dump(mode="json") for p in providers]
+    return native_engine().dashboard_subscriptions(sub_state, cloud_summary, SubscriptionProviderInfo)
 
 
 def build_cortex_state_payload(runtime: Any) -> dict[str, Any]:
@@ -359,6 +267,12 @@ CORTEX_HTML = _load_cortex_html()
 def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None:
     """Mount the 3D Eva Split-Shell Cockpit, Jarvis World Model & Multi-Brain Cloud LLM routes."""
 
+    def current_state() -> JSONResponse:
+        return JSONResponse(
+            build_cortex_state_payload(runtime),
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
     @app.get("/internal/v1/dashboard/cortex", response_class=HTMLResponse)
     def cortex_page(request: Request) -> HTMLResponse:
         access.require(request)
@@ -412,10 +326,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
     def cortex_state(request: Request) -> JSONResponse:
         access.require(request)
         require_private_view()
-        return JSONResponse(
-            build_cortex_state_payload(runtime),
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        return current_state()
 
     @app.post("/internal/v1/dashboard/cortex/subscription")
     def select_subscription(request: Request, payload: dict[str, Any]) -> JSONResponse:
@@ -430,10 +341,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
             raise HTTPException(422, "external model spend is disabled")
         _save_subscription_state(parsed.provider_id, parsed.auto_fallback)
         _ensure_pulse_engine(runtime).apply_sensory_stimulus(kind="provider_recovered", intensity=0.7)
-        return JSONResponse(
-            build_cortex_state_payload(runtime),
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        return current_state()
 
     @app.post("/internal/v1/dashboard/cortex/cloud-provider")
     def configure_cloud_provider(request: Request, payload: dict[str, Any]) -> JSONResponse:
@@ -498,10 +406,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
         access.require(request)
         require_private_view()
         _ensure_pulse_engine(runtime).run_sleep_consolidation()
-        return JSONResponse(
-            build_cortex_state_payload(runtime),
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        return current_state()
 
     @app.post("/internal/v1/dashboard/cortex/jarvis-action")
     def decide_jarvis_action(request: Request, payload: dict[str, Any]) -> JSONResponse:
@@ -520,10 +425,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
                 obs_ledger.record_proactive_decision(accepted=(parsed.decision == "confirm"))
             except Exception:
                 pass
-        return JSONResponse(
-            build_cortex_state_payload(runtime),
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        return current_state()
 
     @app.post("/internal/v1/dashboard/cortex/stimulus")
     def apply_stimulus(request: Request, payload: dict[str, Any]) -> JSONResponse:
@@ -534,55 +436,29 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
         except Exception as exc:
             raise HTTPException(status_code=422, detail="invalid cortex stimulus") from exc
         engine = _ensure_pulse_engine(runtime)
-        if parsed.kind == "resident_feedback":
-            owner_id = str(
-                parsed.resident_id
-                or getattr(runtime, "_dashboard_owner_principal_id", None)
-                or "owner"
-            )
-            engine.record_resident_signal(
-                principal_id=owner_id,
-                display_name=parsed.resident_name or "Gezinslid",
-                actual_receptivity=parsed.actual_receptivity if parsed.actual_receptivity is not None else 0.3,
-                observed_mood=parsed.observed_mood,
-                context_hypothesis=parsed.context_hypothesis,
-            )
-        else:
-            engine.apply_sensory_stimulus(kind=parsed.kind, intensity=parsed.intensity)
-        return JSONResponse(
-            build_cortex_state_payload(runtime),
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        )
+        native_engine().dashboard_stimulus(engine, parsed, runtime)
+        return current_state()
+
+    def retired(request, payload, model, label):
+        access.require(request)
+        require_private_view()
+        try:
+            model.model_validate(payload)
+        except Exception as exc:
+            raise HTTPException(422, f"invalid {label}") from exc
+        raise HTTPException(410, "Deze oude bediening is vervallen. Er is niets gewijzigd.")
 
     @app.post("/internal/v1/dashboard/cortex/routine")
     def record_routine_observation(request: Request, payload: dict[str, Any]) -> JSONResponse:
-        access.require(request)
-        require_private_view()
-        try:
-            RoutineObservationRequest.model_validate(payload)
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail="invalid routine observation") from exc
-        raise HTTPException(410, "Deze oude bediening is vervallen. Er is niets gewijzigd.")
+        return retired(request, payload, RoutineObservationRequest, "routine observation")
 
     @app.post("/internal/v1/dashboard/cortex/source-watch")
     def record_source_watch(request: Request, payload: dict[str, Any]) -> JSONResponse:
-        access.require(request)
-        require_private_view()
-        try:
-            SourceWatchEventRequest.model_validate(payload)
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail="invalid source watch event") from exc
-        raise HTTPException(410, "Deze oude bediening is vervallen. Er is niets gewijzigd.")
+        return retired(request, payload, SourceWatchEventRequest, "source watch event")
 
     @app.post("/internal/v1/dashboard/cortex/responsibility")
     def manage_responsibility(request: Request, payload: dict[str, Any]) -> JSONResponse:
-        access.require(request)
-        require_private_view()
-        try:
-            ResponsibilityActionRequest.model_validate(payload)
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail="invalid responsibility action") from exc
-        raise HTTPException(410, "Deze oude bediening is vervallen. Er is niets gewijzigd.")
+        return retired(request, payload, ResponsibilityActionRequest, "responsibility action")
 
     @app.post("/internal/v1/dashboard/cortex/household-head")
     def manage_household_head(request: Request, payload: dict[str, Any]) -> JSONResponse:
@@ -590,65 +466,9 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
         require_private_view()
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Ongeldig verzoek")
-        action = str(payload.get("action") or "").strip()
         hh = _resolve_household_head_settings(runtime)
-        created_invite: dict[str, Any] | None = None
         try:
-            if action == "update_profile":
-                rules_raw = payload.get("household_rules")
-                rules_list = (
-                    [str(x) for x in rules_raw]
-                    if isinstance(rules_raw, list)
-                    else None
-                )
-                hh.update_eva_profile(
-                    display_name=payload.get("display_name"),
-                    persona_summary=payload.get("persona_summary"),
-                    tone_guidelines=payload.get("tone_guidelines"),
-                    household_rules=rules_list,
-                )
-            elif action == "rollback_profile":
-                hh.rollback_eva_profile()
-            elif action == "create_invite":
-                role_val = "gezin" if payload.get("role") == "gezin" else "gast"
-                ttl_raw = payload.get("ttl_hours", 48)
-                if isinstance(ttl_raw, bool) or not isinstance(ttl_raw, int):
-                    ttl_raw = 48
-                invite_res = hh.create_invite(
-                    label=str(payload.get("label") or ""),
-                    role=role_val,
-                    notes=str(payload.get("notes") or ""),
-                    ttl_hours=ttl_raw,
-                )
-                created_invite = {
-                    "invite_id": invite_res["invite_id"],
-                    "label": invite_res["label"],
-                    "role": invite_res["role"],
-                    "expires_at": invite_res["expires_at"],
-                    "start_command": invite_res["start_command"],
-                    "deep_link": invite_res["deep_link"],
-                    "bot_username": invite_res["bot_username"],
-                }
-            elif action in (
-                "pause_member",
-                "activate_member",
-                "remove_member",
-                "set_role",
-                "revoke_invite",
-                "upsert_member",
-            ):
-                role_val = "gezin" if payload.get("role") == "gezin" else "gast"
-                tg_id = payload.get("telegram_user_id")
-                hh.update_member_or_invite(
-                    action=action,  # type: ignore[arg-type]
-                    target=str(payload.get("target") or ""),
-                    role=role_val,
-                    display_name=str(payload.get("display_name") or ""),
-                    telegram_user_id=tg_id if isinstance(tg_id, int) and not isinstance(tg_id, bool) else None,
-                    notes=str(payload.get("notes") or ""),
-                )
-            else:
-                raise ValueError("Onbekende gezinshoofd-actie")
+            created_invite = native_engine().dashboard_household(hh, payload)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -695,29 +515,6 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
                     f"✓ Netwerkscan voltooid ({len(st.get('devices', []))} apparaten op het thuisnetwerk).",
                     None,
                 )
-            if action == "approve_device":
-                room_raw = str(payload.get("room_id") or "").strip() or None
-                hp.set_device_consent(
-                    device_id=str(payload.get("device_id") or ""),
-                    consent_status="approved",
-                    room_id=room_raw,
-                )
-                return "✓ Apparaat goedgekeurd en digitaal orgaan geactiveerd.", None
-            if action == "ignore_device":
-                hp.set_device_consent(
-                    device_id=str(payload.get("device_id") or ""),
-                    consent_status="ignored",
-                )
-                return "✓ Apparaat op negeren gezet.", None
-            if action == "assign_room":
-                hp.assign_device_room(
-                    device_id=str(payload.get("device_id") or ""),
-                    room_id=str(payload.get("room_id") or ""),
-                )
-                return "✓ Kamer gekoppeld aan apparaat.", None
-            if action == "pair_hue":
-                res = hp.pair_philips_hue_bridge(str(payload.get("device_id") or ""))
-                return str(res.get("message") or "✓ Hue Bridge gekoppeld."), res
             if action == "store_vault_secret":
                 meta = hp.store_device_secret(
                     device_ref=str(payload.get("device_id") or ""),
@@ -730,31 +527,7 @@ def install_dashboard_cortex(app: FastAPI, *, access: Any, runtime: Any) -> None
                 deleted = hp.vault.delete_secret(str(payload.get("device_id") or ""))
                 msg = "🗑️ Kluis-geheim verwijderd." if deleted else "Geen geheim gevonden voor dit apparaat."
                 return msg, None
-            if action == "poll_organ":
-                res = hp.poll_organ(str(payload.get("device_id") or ""))
-                return f"⚡ {res['summary']} ({res['latency_ms']} ms)", res
-            if action == "ingest_signal":
-                metric_raw = str(payload.get("metric_kind") or "zigbee_lqi")
-                if metric_raw not in ("zigbee_lqi", "wifi_rtt_ms", "motion_binary", "light_state"):
-                    raise ValueError("Ongeldig signaaltype")
-                val_raw = payload.get("value", 0.0)
-                if isinstance(val_raw, bool) or not isinstance(val_raw, (int, float)):
-                    raise ValueError("Signaalwaarde moet numeriek zijn")
-                room_snap = hp.ingest_signal_sample(
-                    room_id=str(payload.get("room_id") or "algemeen"),
-                    source_id=str(payload.get("source_id") or "manual"),
-                    metric_kind=metric_raw,  # type: ignore[arg-type]
-                    value=float(val_raw),
-                )
-                return f"🌊 Ruimtelijk huisveld bijgewerkt voor '{room_snap['room_id']}'.", room_snap
-            if action == "register_custom_organ":
-                organ = hp.register_custom_organ(
-                    device_id=str(payload.get("device_id") or ""),
-                    source_code=str(payload.get("source_code") or ""),
-                    run_live_probe=(payload.get("run_live_probe") is True),
-                )
-                return f"🧬 Custom digitaal orgaan '{organ['organ_id']}' gevalideerd en geactiveerd.", organ
-            raise ValueError("Onbekende proprioceptie-actie")
+            return native_engine().dashboard_device(hp, action, payload)
 
         try:
             message_nl, result_meta = await asyncio.to_thread(_execute_sync)

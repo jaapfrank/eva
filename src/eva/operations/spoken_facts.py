@@ -10,6 +10,7 @@ import threading
 import time
 from zoneinfo import ZoneInfo
 
+from eva.adapters.local_tokenizer import native_text
 from eva.operations.spoken_fact_request import FactRequest, parse_fact
 from eva.operations.spoken_numbers import spoken_numbers
 
@@ -103,62 +104,7 @@ def _weather_line(req, now, row, units):
         return None
     current = req.day is None
     label = "Nu" if current else _when(req.day, now.date())
-    condition = _WEATHER_STATE_NL.get(str(row.get("condition") or ""))
-    temp = _number(row.get("temperature"))
-    if units.get("temperature_unit") == "°F" and temp is not None:
-        temp = round((temp - 32) / 1.8, 1)
-    elif units.get("temperature_unit") != "°C":
-        temp = None
-    rain = _number(row.get("precipitation"), 0, 5000)
-    chance = _number(row.get("precipitation_probability"), 0, 100)
-    speed = _number(row.get("wind_speed"), 0, 600)
-    if req.focus == "wind":
-        factor = {"km/h": 1, "m/s": 3.6, "mph": 1.609344, "kn": 1.852}.get(units.get("wind_speed_unit"))
-        if factor is None or speed is None:
-            return None
-        bearing = _number(row.get("wind_bearing"), 0, 360)
-        directions = "noorden noordoosten oosten zuidoosten zuiden zuidwesten westen noordwesten".split()
-        direction = "" if bearing is None else " uit het " + directions[int((bearing+22.5)//45) % 8]
-        return f"{label} waait het met ongeveer {round(speed*factor)} kilometer per uur{direction}."
-    if req.focus == "temperature":
-        if temp is None:
-            return None
-        return (f"Buiten is het nu {_degrees(temp)}." if current else
-                f"{label} wordt het maximaal {_degrees(round(temp))}.")
-    wet = row.get("condition") in {"rainy", "pouring", "snowy", "snowy-rainy", "hail", "lightning-rainy"}
-    dry = not wet and rain == 0 and chance in (None, 0)
-    if req.focus == "amount":
-        if rain is None or units.get("precipitation_unit") != "mm":
-            return None
-        return f"{label} verwacht ik {_fmt(rain)} millimeter neerslag."
-    if req.focus == "chance":
-        if chance is not None:
-            return f"{label} is de kans op neerslag {_fmt(chance)} procent."
-        if dry:
-            return f"{label} wordt er geen neerslag verwacht. Ik heb geen exact percentage."
-        return None
-    if req.focus == "rain":
-        if current:
-            if row.get("condition") in {"rainy", "pouring", "lightning-rainy"}:
-                return "Ja, het regent nu."
-            if row.get("condition") in {"sunny", "clear-night", "cloudy", "partlycloudy"}:
-                return "Nee, het is nu droog."
-            return f"Buiten is het nu {condition}." if condition else None
-        if chance is not None:
-            return f"{label} is de kans op neerslag {_fmt(chance)} procent."
-        if dry:
-            return f"{label} blijft het naar verwachting droog."
-        if rain is not None and rain > 0 and units.get("precipitation_unit") == "mm":
-            return f"{label} verwacht ik ongeveer {_fmt(rain)} millimeter neerslag."
-        if wet:
-            return f"{label} wordt het {condition}."
-        return None
-    if not condition or temp is None:
-        return None
-    if current:
-        return f"Buiten is het nu {condition} en {_degrees(temp)}."
-    sky = condition + (" en droog" if dry else "")
-    return f"{label} wordt het {sky}, met een maximum van {_degrees(round(temp))}."
+    return native_text().voice_weather(req.focus, current, label, row, units, _WEATHER_STATE_NL)
 
 
 def _weather(engine, req, now):

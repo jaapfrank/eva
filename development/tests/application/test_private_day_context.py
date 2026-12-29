@@ -145,3 +145,33 @@ def test_person_oriented_default_recall_is_private_only(source,private):
         assert query.query_text.startswith("Persoonlijke plannen, dagelijkse behoeften")
         assert "Context bij deze waarneming: home-assistant state_changed" in query.query_text
     assert (query.query_purpose == "private_opportunity_review") is private
+
+
+@pytest.mark.parametrize("channel", ["voice:test", "dashboard:test", "telegram:123"])
+def test_delayed_turn_cannot_inherit_future_local_or_searched_reply(channel):
+    from eva.application.conversation import ConversationTurn, RecentConversationMessage
+    from eva.bootstrap.private_continuity import search_private_history, with_private_continuity
+
+    before, at, after = (f"2026-10-18T20:30:{s:02d}Z" for s in (1, 2, 3))
+    turn = ConversationTurn.private("tenant", "instance", "person", channel, "next", "En die?", at)
+    def doc(stamp):
+        return SimpleNamespace(tenant_id=turn.tenant_id, installation_id=turn.installation_id,
+            principal_id=turn.principal_id, audience=turn.audience, project_id=None, source_ref="first",
+            conversation_id="voice:other", content="Eerste voorstel", occurred_at=stamp)
+    reader = SimpleNamespace(search_private_history=lambda *a, **k: [(doc(after), None), (doc(before), None)])
+    journal = SimpleNamespace(committed_reply=lambda _: SimpleNamespace(generated_at=after, text="Te laat"))
+    runtime = SimpleNamespace(private_person_memory_sources=lambda _: reader, _journal=lambda _: journal)
+    local = RecentConversationMessage("Gebruiker", "Eerder", before)
+    later = RecentConversationMessage("Eva", "Later", after)
+    assert with_private_continuity(runtime, turn, (local, later)) == (local,)
+    hits = search_private_history(runtime, turn, "voorstel")
+    assert len(hits) == 1
+    hit = hits[0]
+    assert hit.occurred_at == before and "Eerste voorstel" in hit.text and "Te laat" not in hit.text
+
+
+def test_revalidation_binds_the_selected_excerpt_as_well_as_the_full_hash():
+    runtime, _, _ = fixture()
+    view = private_initiative_day_context(runtime, now=NOW)
+    view["sources"][0]["text"] = "Unrelated content, same digest field"
+    assert not private_initiative_day_context_current(runtime, view, now=NOW)

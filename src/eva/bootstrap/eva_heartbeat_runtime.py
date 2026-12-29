@@ -7,11 +7,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
+
+from eva.application import task_runtime
 
 from eva.adapters.postgres.household_triggers import (
     HouseholdTrigger,
@@ -108,36 +110,21 @@ def _build_calendar_reader(
         return None
     tz_name = os.environ.get("EVA_TIMEZONE", "Europe/Amsterdam").strip() or "Europe/Amsterdam"
 
+    reservation = Lock()
     last_poll: dict[str, datetime] = {}
 
     def _read_events(principal_id: str, now: datetime) -> list[dict[str, Any]]:
         try:
-            from eva.application.household_head_settings import HouseholdHeadSettings
+            native = task_runtime.engine()
+            # Serialize only reservation. Never retain appointments or access decisions.
+            with reservation:
+                current = native.initiative_calendar_member(last_poll, principal_id, now, settings_dir)
+            if current is None:
+                return []
+            member, unique = current
             from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
             from eva.operations.personal_briefing_daemon import PersonalBriefingService
 
-            hh = HouseholdHeadSettings(settings_dir)
-            if not hh.state_file.is_file():
-                return []
-            members = (hh.status() or {}).get("members") or []
-            member = next(
-                (
-                    m
-                    for m in members
-                    if isinstance(m, dict)
-                    and str(m.get("principal_id") or "") == str(principal_id)
-                    and str(m.get("status") or "") == "active"
-                ),
-                None,
-            )
-            if member is None:
-                return []
-            # The service loop may tick multiple times per second. Never replay
-            # a cached appointment after a change, removal or loss of access.
-            last = last_poll.get(principal_id)
-            if last is not None and 0 <= (now - last).total_seconds() < 30:
-                return []
-            last_poll[principal_id] = now
             hub = UniversalIntegrationHub(runtime_root)
             svc = PersonalBriefingService(runtime_root, hub=hub)
             try:
@@ -145,25 +132,9 @@ def _build_calendar_reader(
             except Exception:
                 now_local = now.astimezone(timezone.utc)
             from eva.bootstrap.personal_day import event_start
-            names = [str(m.get("display_name", "")).strip().casefold() for m in members if isinstance(m, dict)]
-            display = str(member.get("display_name", "")).strip().casefold()
-            raw_events = svc.collect_member_events(member, now_local=now_local, days=2,
-                personal_only=True, unique_display=bool(display and names.count(display) == 1)) or []
-            out: list[dict[str, Any]] = []
-            for ev in raw_events:
-                if not isinstance(ev, dict):
-                    continue
-                start = event_start(ev, now_local.tzinfo)
-                if start is None:
-                    continue
-                out.append(
-                    {
-                        "uid": str(ev.get("uid") or ev.get("id") or ev.get("summary") or ""),
-                        "summary": str(ev.get("summary") or ev.get("title") or ""),
-                        "start": start.isoformat(),
-                    }
-                )
-            return out
+            events = svc.collect_member_events(member, now_local=now_local, days=2,
+                personal_only=True, unique_display=unique) or []
+            return native.initiative_calendar_rows(events, now_local.tzinfo, event_start)
         except Exception:
             return []
 
@@ -212,8 +183,9 @@ def _build_house_hooks(runtime_root: Path | None) -> Callable[[datetime], None] 
             hub = None
 
         # 2. Nightly SleepTimeConsolidator once per local day in 03:00-04:59
-        day_key = local_now.strftime("%Y-%m-%d")
-        if 3 <= local_now.hour < 5 and state["last_sleep_day"] != day_key:
+        ts_sec = now.timestamp()
+        day_key, health_due = task_runtime.engine().initiative_house_due(local_now, state, ts_sec)
+        if day_key is not None:
             try:
                 from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
 
@@ -225,8 +197,7 @@ def _build_house_hooks(runtime_root: Path | None) -> Callable[[datetime], None] 
                 pass
 
         # 3. Deterministic 4-hour AIDE2 health check during daytime (07:00-22:00, 0 LLM tokens)
-        ts_sec = now.timestamp()
-        if hub is not None and 7 <= local_now.hour < 22 and (ts_sec - state["last_aide2_ts"]) >= 14_400.0:
+        if hub is not None and health_due:
             state["last_aide2_ts"] = ts_sec
             try:
                 hub.aide2.diagnose_and_self_heal(auto_repair=True)
@@ -294,35 +265,7 @@ def build_eva_heartbeat_bundle(
     ) -> bool:
         if dispatcher is None:
             return fallback_deliver(trigger, text, context)
-        payload = trigger.action_payload if isinstance(trigger.action_payload, dict) else {}
-        req_tier = payload.get("requested_tier")
-        if not isinstance(req_tier, int) or isinstance(req_tier, bool):
-            req_tier = 2
-        topic_key = str(payload.get("topic_key") or f"trigger:{trigger.trigger_kind}:{trigger.name}").strip()[:120]
-        device_class = str(context.get("device_class") or payload.get("device_class") or "").strip() or None
-        personal_condition = trigger.trigger_kind in ("ha_state", "arrival") and (
-            trigger.match_config.get("_condition", {}).get("status") == "confirmed")
-        private = personal_condition or trigger.trigger_kind in ("one_shot", "cron", "calendar")
-        fires = trigger.match_config.get("_fires", [])
-        req = EscalationRequest(
-            requested_by_recipient=(trigger.trigger_kind == "one_shot" and trigger.execution_mode == "deterministic"
-                and trigger.match_config.get("_requested_by_recipient") == trigger.principal_id),
-            requested_timer_return=(len(fires) >= 2 and trigger.trigger_kind == "one_shot"
-                and fires[-2]["state"] == "delivered"
-                and fires[-2]["token"] == trigger.match_config.get("_postponed_after")),
-            principal_id=trigger.principal_id,
-            topic_key=topic_key,
-            title=trigger.name,
-            body=text,
-            requested_tier=max(0, min(4, req_tier)),
-            is_safety_override=bool(payload.get("is_safety_override") or context.get("is_safety_override")),
-            device_class=device_class,
-            time_sensitive=bool(payload.get("time_sensitive") or trigger.trigger_kind in ("arrival", "calendar")),
-            wait_until_greeted=bool(payload.get("wait_until_greeted")),
-            action_payload={**payload, "private_reminder": private,
-                            "personal_timer": trigger.trigger_kind == "one_shot" and trigger.execution_mode == "deterministic",
-                            "private_fire": fires[-1]["token"] if private and fires else None},
-        )
+        req = task_runtime.engine().initiative_escalation(trigger, text, context, EscalationRequest)
         decision, sent = dispatcher.dispatch(req)
         if decision.suppressed or decision.effective_tier == 0:
             raise TriggerSuppressed

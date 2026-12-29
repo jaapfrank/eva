@@ -243,3 +243,16 @@ def test_time_scope_is_not_just_the_word_now():
     assert local_only("Alleen voor nu graag de korte versie.")
     assert local_only("Ik heb nu zin in thee.")
     assert local_only("Vanavond even anders dan altijd.")
+
+
+@pytest.mark.parametrize("text", ["Alleen dit antwoord graag wat korter.",
+                                 "Voor dit gesprek mag het wat rustiger.",
+                                 "Gebruik uitsluitend deze keer een formele toon."])
+def test_scoped_style_choice_cannot_become_a_permanent_personality_delta(text):
+    from eva.application.human_understanding import build_human_understanding_document
+    choice = dict(kind="personality_delta", interpretation="Voortaan zakelijk.",
+                  uncertainty_reason="Alleen dit gesprek.", review_at=None, outcome="open",
+                  previous_source_ref=None, previous_evidence_ref=None)
+    with pytest.raises(ValueError, match="one-off adjustment"):
+        build_human_understanding_document(turn(text=text), choice)
+    assert build_human_understanding_document(turn(text="Vanaf nu graag altijd korter."), choice)

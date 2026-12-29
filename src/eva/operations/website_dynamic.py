@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import time
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+
+if __package__:
+    from eva.adapters.local_tokenizer import native_text as _native
 
 _ERROR = "De website ondersteunt deze gecontroleerde wijziging niet."
-_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,79}")
-_ALLOWED = {"POST", "PUT", "PATCH"}
-_HEADERS = {"x-csrftoken", "x-csrf-token", "x-xsrf-token", "x-requested-with"}
-_MAX_READ = 524288
 
 
 def _check(value):
@@ -22,73 +19,24 @@ def _check(value):
         raise ValueError(_ERROR)
 
 
-def _unique(items):
-    result = dict(items)
-    _check(len(items) == len(result))
-    return result
-
-
 def _digest(obj):
-    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    return hashlib.sha256(raw.encode()).hexdigest()
+    return _native().site_digest(obj)
 
 
 def _payload(raw, media, count):
-    _check(1 <= count <= 8 and isinstance(raw, bytes) and 0 < len(raw) <= 8192 * count)
-    if media == "application/json":
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
-    else:
-        _check(media == "application/x-www-form-urlencoded")
-        data = _unique(parse_qsl(raw.decode("ascii"), keep_blank_values=True, strict_parsing=True,
-                                 errors="strict", max_num_fields=count))
-    _check(isinstance(data, dict) and len(data) == count)
-    return data
+    return _native().site_payload(raw, media, count)
 
 
 def _body(raw, media):
     return next(iter(_payload(raw, media, 1).items()))
 
 
-def _destination(url, endpoint, rules, validate_url):
-    validate_url(endpoint)
-    target = urlsplit(endpoint)
-    _check(target.netloc == urlsplit(url).netloc and not rules.risky_target(target.path))
-
-
 def _wire_fields(request, url, fields, rules, validate_url):
-    """Allow one same-origin request for exactly the selected keys and raw values."""
-    _destination(url, request.url, rules, validate_url)
-    _check(request.method in _ALLOWED and request.resource_type in {"fetch", "xhr"})
-    _check(not request.redirected_from and not request.is_navigation_request())
-    # Cookies remain in the browser transport. Check names only except for media type and origin.
-    headers = request.headers
-    allowed = _HEADERS | {"cookie", "accept", "accept-language", "accept-encoding", "content-type", "content-length",
-                          "origin", "referer", "user-agent", "cache-control", "priority", "pragma"}
-    _check(all(k in allowed or k.startswith(("sec-ch-", "sec-fetch-")) for k in headers))
-    _check(headers.get("origin", "https://" + urlsplit(url).netloc) == "https://" + urlsplit(url).netloc)
-    mime = (headers.get("content-type") or "").lower()
-    _check(re.fullmatch(r"(?:application/json|application/x-www-form-urlencoded)(?:;\s*charset=utf-8)?", mime))
-    media = mime.split(";")[0]
-    payload = _payload(request.post_data_buffer, media, len(fields))
-    encodings = {}
-    for field, expected in fields:
-        key = field["name"] or field["id"]
-        _check(key in payload and key not in encodings and not rules.risky_target(key))
-        value = payload[key]
-        if type(value) is bool and field["type"] == "checkbox":
-            _check(expected in {"true", "false"} and value is (expected == "true"))
-        else:
-            _check(isinstance(value, str) and value == expected)
-        encodings[key] = type(value).__name__
-    _check(len({key.casefold() for key in encodings}) == len(fields))
-    return {"method": request.method, "action": request.url, "media": media,
-            "transport": request.resource_type, "encodings": encodings}
+    return _native().site_wire(request, url, fields, rules, validate_url, False)
 
 
 def _wire(request, url, field, expected, rules, validate_url):
-    wire = _wire_fields(request, url, [(field, expected)], rules, validate_url)
-    key, encoding = wire.pop("encodings").popitem()
-    return {**wire, "key": key, "encoding": encoding}
+    return _native().site_wire(request, url, [(field, expected)], rules, validate_url, True)
 
 
 # All information used for authorization is structural. Never include a field
@@ -133,22 +81,7 @@ _CHOICES = """e => !e.options || e.options.length>120 ? null : Array.from(e.opti
 
 def _header(locator, button, pattern, url, rules, validate_url, forms, *, allow_disabled=False):
     meta = locator.evaluate(_META, [button.element_handle(), allow_disabled])
-    _check(isinstance(meta, dict))
-    forms._safe_info(meta["button"], rules)
-    _check(pattern.fullmatch(meta["button"]["label"]))
-    headings = meta.pop("headings")
-    _check(len(headings) <= 64 and not any(rules.risky_target(h) for h in headings))
-    # A shared editor URL and endpoint can show a different active project
-    # after handoff. Bind to the displayed context without retaining its text.
-    meta["context_sha256"] = _digest(headings)
-    if meta["form"] is not None:
-        forms._safe_info(meta["form"], rules)
-    if meta["actionHint"] is not None:
-        _destination(url, meta["actionHint"], rules, validate_url)
-    for info in (meta["button"], meta["form"]):
-        if info:
-            info.pop("title", None)
-    return meta
+    return _native().site_header(meta, pattern, url, rules, validate_url)
 
 
 def _inspect(page, url, action, rules, validate_url, forms, *, navigation=None):
@@ -160,29 +93,10 @@ def _inspect(page, url, action, rules, validate_url, forms, *, navigation=None):
     _check(locator.is_visible() and locator.is_enabled() and button.is_visible())
     meta = _header(locator, button, pattern, url, rules, validate_url, forms, allow_disabled=navigation is not None)
     field = meta["fields"][0]
-    _check(field["label"] and field["label"].casefold() == action["field"].casefold())
-    _check(_KEY.fullmatch(field["name"] or field["id"]) and field["autocomplete"] in {"", "off"})
-    forms._safe_info(field, rules)
-    kind, expected = field["type"], action["value"]
-    _check(kind in {"text", "textarea", "checkbox", "select-one"})
+    kind = _native().site_control(field, action, rules)
     raw = str(locator.is_checked()).lower() if kind == "checkbox" else locator.input_value()
-    old = raw
-    if kind == "checkbox":
-        _check(expected in {"true", "false"})
-    if kind == "select-one":
-        choices = locator.evaluate(_CHOICES)
-        _check(choices and len({c["label"] for c in choices}) == len({c["value"] for c in choices}) == len(choices))
-        before = next((c for c in choices if c["value"] == raw and not c["blocked"]), None)
-        after = next((c for c in choices if c["label"] == expected and not c["blocked"]), None)
-        if before is None or after is None:
-            raise ValueError(_ERROR)
-        old, expected = before["label"], after["value"]
-        forms._plain(expected)
-        _check(not any(rules.risky_target(s) for s in (old, expected, raw, action["value"])))
-        field["choices_sha256"] = _digest(choices)
-    forms._plain(old, optional=True)
-    field.pop("title", None)
-    field.pop("placeholder", None)
+    choices = locator.evaluate(_CHOICES) if kind == "select-one" else None
+    old, expected = _native().site_values(field, action, raw, choices, rules)
     return meta, old, raw, expected, locator, button
 
 
@@ -224,38 +138,7 @@ class _Document(HTMLParser):
 
 
 def _proof(responses, page, url, field, raw, rules, validate_url):
-    key = field["name"] or field["id"]
-    sources = []
-    for r in responses:
-        if (r.frame != page.main_frame or r.request.method != "GET" or r.status != 200 or
-                r.request.redirected_from or r.from_service_worker):
-            continue
-        if int(r.headers.get("content-length", "0")) > _MAX_READ:
-            continue
-        media = r.headers.get("content-type", "").lower().split(";")[0]
-        if media == "text/html" and r.url == url and r.request.resource_type == "document":
-            doc = _Document(field)
-            blob = r.body()
-            _check(len(blob) <= _MAX_READ)
-            doc.feed(blob.decode("utf-8"))
-            if doc.values == [raw]:
-                sources.append(("document", r.url))
-        elif media == "application/json" and r.request.resource_type in {"fetch", "xhr"}:
-            blob = r.body()
-            if len(blob) > _MAX_READ:
-                continue
-            data = json.loads(blob.decode("utf-8"), object_pairs_hook=_unique)
-            if isinstance(data, dict) and key in data:
-                _destination(url, r.url, rules, validate_url)
-                value = data[key]
-                if type(value) is bool and field["type"] == "checkbox":
-                    value = str(value).lower()
-                if value != raw:
-                    return None
-                sources.append(("json", r.url))
-    _check(len(sources) <= 1)
-    return list(sources[0]) if sources else None
-
+    return _native().site_proof(responses, page, url, field, raw, rules, validate_url, _Document)
 
 
 # Minimize persistent client-side changes in common page scripts. These
@@ -311,11 +194,11 @@ class _Trial:
 
     def _route(self, route):
         request = route.request
-        if not self.sealed and request.method in {"GET", "HEAD"}:
+        decision = _native().site_intercept(self, request)
+        if decision == "read":
             route.fallback()
             return
-        if (self.armed and self.pending is None and request.method in _ALLOWED and
-                request.resource_type in {"fetch", "xhr"}):
+        if decision == "capture":
             # Resolve the route locally even when the editor awaits a save
             # response before displaying the next screen. Never continue it.
             self.pending = request
@@ -397,10 +280,9 @@ class _Trial:
                 return False
             raise ValueError(_ERROR) from None
         try:
-            if 500 <= response.status < 600 and remaining(deadline) > 4000:
-                return False
-            _check(200 <= response.status < 300)
-            return True
+            delivered = _native().site_delivery(response.status, True)
+            _check(delivered is True or (delivered is False and remaining(deadline) > 4000))
+            return delivered
         finally:
             response.dispose()
 
@@ -439,15 +321,8 @@ def apply(context, url, action, deadline, *, rules, validate_url, remaining, ope
             else:
                 raise ValueError(_ERROR)
             _check(not trial.blocked and page.url == url)
-            if not initial and confirmed is None:
-                raise ValueError(_ERROR)
-            if verify and confirmed is not None:
-                _check(old == action["value"] and raw == expected and meta == confirmed["structure"])
+            if not _native().site_recheck(initial, verify, confirmed, meta, old, action["value"], raw, expected):
                 return None
-            if initial and old == action["value"]:
-                return None
-            if confirmed is not None:
-                _check(old == confirmed["old"] and meta == confirmed["structure"])
             # Include workers and any other pages in the network pause. Only
             # this page's higher-priority interception may hold a candidate.
             trial.seal(context)
@@ -470,7 +345,7 @@ def _complete(visit, action, authorize, approve, *, execute=None):
     proof = json.dumps(action, ensure_ascii=False)
     candidate = visit(initial=True)
     if candidate is None:
-        return "Stond al goed bij controle. " + proof
+        return _native().site_receipt(proof, False, None)
     _check(callable(approve) and callable(authorize))
     invitation = json.loads(json.dumps({"shape": candidate["shape"], "old": candidate["old"]}))
     _check(approve(invitation) is True)
@@ -479,6 +354,4 @@ def _complete(visit, action, authorize, approve, *, execute=None):
         visit(confirmed=candidate, verify=True)
     else:
         delivered = execute(candidate)
-    if delivered is False:
-        return "Waarde teruggelezen na verbindingsverlies. " + proof
-    return "Opgeslagen en opnieuw gecontroleerd. " + proof
+    return _native().site_receipt(proof, True, delivered)

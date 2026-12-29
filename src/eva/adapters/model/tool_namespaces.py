@@ -68,26 +68,12 @@ def presentation_rules():
 
 
 def preference_for_turn(turn, memory, descriptors, available, completed, prior, history, deferred):
-    from eva.application.background_execution import background_execution_namespace
-    from eva.application.direct_contact import current_utterance
-    from eva.application.guest_conversation import guest_turn
+    from eva.adapters.local_tokenizer import native_text
     from eva.application.voice_context import current_voice_context
 
-    if (turn.audience.kind != "private_person" or turn.observation_binding is not None
-            or guest_turn(turn) or guest_turn(memory.recall) or background_execution_namespace(turn) is not None):
-        return None
-    voice = current_voice_context()
-    if voice is not None and voice.request_identity is not None:
-        return None
-    # Screen metadata and earlier utterances must not influence matching.
-    # Only ordinary private text turns can carry a host-validated previous name.
-    plain = voice is None and not any((turn.reply_context, turn.media_context, turn.project_id))
-    return direct_candidates(current_utterance(turn.text), descriptors, available, completed, prior,
-                             conversation_id=turn.conversation_id if voice is None else "",
-                             history=history if plain else (), deferred=deferred,
-                             private_voice=(voice is not None and not voice.active_work and not voice.known_results
-                                            and turn.audience.principal_id == turn.principal_id
-                                            and turn.conversation_id.startswith(("voice:", "dashboard:"))))
+    names = native_text().model_preference(
+        turn, memory, descriptors, available, completed, prior, history, deferred, current_voice_context())
+    return None if names is None else frozenset(names)
 
 
 def direct_candidates(text, descriptors, available, completed, prior=(), *, conversation_id="",
@@ -105,14 +91,10 @@ def phase_catalog(names, discoverable, receipts, preferred, background, context,
     from eva.adapters.local_tokenizer import native_text
     from eva.providers.home_assistant_policy import visible_guidance
 
-    from eva.application.direct_contact import current_utterance
     from eva.application.voice_context import current_voice_context
 
-    plain = preferred is not None and not receipts and not background and current_voice_context() is None
-    question = (current_utterance(turn.text) if plain and not
-                (turn.reply_context or turn.media_context or turn.project_id) else None)
-    offered, guidance = native_text().compact_catalog(
-        names, discoverable, receipts, preferred, background=background, question=question)
+    offered, guidance = native_text().model_catalog(
+        names, discoverable, receipts, preferred, background, turn, current_voice_context() is not None)
     if guidance and not receipts and preferred is not None and not background:
         from eva.application.conversation_guidance import RESEARCH
         from eva.application.independent_work import DIGITAL_WORK_GUIDANCE

@@ -21,7 +21,6 @@ from datetime import datetime, timedelta
 import fcntl
 import hashlib
 import hmac
-from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -31,6 +30,7 @@ import threading
 from typing import Any, Iterator, Literal
 from urllib.parse import urlsplit
 
+from eva.adapters.local_tokenizer import native_text
 from eva.data_paths import core_model_provider_dir
 from eva.application.biometric_presence import BiometricPresenceFusion
 from eva.application.home_proprioception import HomeProprioceptionManager, is_safe_lan_ipv4
@@ -68,25 +68,16 @@ _DUTCH_WEEKDAYS = (
     "zondag",
 )
 
-_ADD_SHOPPING_RE = re.compile(
-    r"\b(?:zet|voeg|plaats|schrijf)\s+(.{1,200}?)\s+(?:op|aan|bij)\s+(?:de\s+)?boodschappen(?:lijst|lijstje)?\b",
-    re.IGNORECASE,
-)
-_REMOVE_SHOPPING_RE = re.compile(
-    r"\b(?:haal|verwijder|streep)\s+(.{1,200}?)\s+(?:van|uit|door\s+op)\s+(?:de\s+)?boodschappen(?:lijst|lijstje)?\b",
-    re.IGNORECASE,
-)
-
 
 def _strip_markdown_for_speech(text: str) -> str:
-    return import_module("eva_text_rs").spoken_text(text)
+    return native_text().spoken_text(text)
 
 
 class SentenceBoundaryChunker:
     """One native speech buffer per streamed reply, shared across channels."""
 
     def __init__(self, *, first_clause_min_words: int = 5, steady_min_words: int = 9) -> None:
-        self._native = import_module("eva_text_rs").SpeechChunks(
+        self._native = native_text().SpeechChunks(
             max(3, first_clause_min_words), max(5, steady_min_words)
         )
 
@@ -185,7 +176,7 @@ class HoloStageManager:
         except Exception:
             return self._default_state(now)
 
-        if import_module("eva_text_rs").expire_stage(raw, now, _parse_iso, VALID_STAGE_CARD_KINDS):
+        if native_text().expire_stage(raw, now, _parse_iso, VALID_STAGE_CARD_KINDS):
             self._write_unlocked(raw)
         return raw
 
@@ -227,19 +218,9 @@ class HoloStageManager:
         ttl_minutes: int = 15,
     ) -> None:
         clamped = max(1, min(1440, int(ttl_minutes)))
-        entry = {
-            "card_kind": card_kind,
-            "conjured_at": _iso(ts),
-            "expires_at": _iso(ts + timedelta(minutes=clamped)),
-        }
-        existing = [
-            dict(c)
-            for c in (state.get("conjured_cards") or [])
-            if isinstance(c, dict) and c.get("card_kind") != card_kind
-        ]
-        existing.insert(0, entry)
-        state["conjured_cards"] = existing[: len(VALID_STAGE_CARD_KINDS)]
-        state["active_card_focus"] = card_kind
+        native_text().stage_conjure(
+            state, card_kind, _iso(ts), _iso(ts + timedelta(minutes=clamped)), len(VALID_STAGE_CARD_KINDS)
+        )
 
     def conjure_card(
         self,
@@ -272,33 +253,10 @@ class HoloStageManager:
         target = (card_kind or "all").strip()
         with self._locked():
             state = self._read_unlocked(ts)
-            current = [dict(c) for c in (state.get("conjured_cards") or []) if isinstance(c, dict)]
-            if target in ("", "all", "*"):
-                kept = [
-                    c
-                    for c in current
-                    if (c.get("card_kind") in PRIVATE_STAGE_CARD_KINDS and not allow_private)
-                ]
-                if allow_private:
-                    state["spotlights"] = []
-                else:
-                    state["spotlights"] = [
-                        s
-                        for s in (state.get("spotlights") or [])
-                        if isinstance(s, dict) and s.get("privacy_level") == "private_household"
-                    ]
-                state["conjured_cards"] = kept
-                state["active_card_focus"] = str(kept[0]["card_kind"]) if kept else "none"
-            else:
-                if target in PRIVATE_STAGE_CARD_KINDS and not allow_private:
-                    raise PermissionError("Privé-gezinskaart kan niet vanaf een gedeeld scherm worden gesloten")
-                kept = [c for c in current if c.get("card_kind") != target]
-                state["conjured_cards"] = kept
-                if state.get("active_card_focus") == target:
-                    state["active_card_focus"] = str(kept[0]["card_kind"]) if kept else "none"
+            remaining = native_text().stage_dismiss(state, target, allow_private, PRIVATE_STAGE_CARD_KINDS)
             state["updated_at"] = _iso(ts)
             self._write_unlocked(state)
-            return [str(x["card_kind"]) for x in state["conjured_cards"]]
+            return remaining
 
     def record_stage_utterance(
         self,
@@ -341,47 +299,16 @@ class HoloStageManager:
     ) -> ShoppingListItem:
         ts = _utc_now(now)
         clean_label = _clean_text(label, field_name="Boodschap", max_len=120)
-        clean_qty = re.sub(r"\s+", " ", (quantity or "")).strip()[:32]
-        clean_by = re.sub(r"\s+", " ", (added_by or "gezin")).strip()[:48] or "gezin"
-        norm_key = clean_label.casefold()
-
         with self._locked():
             state = self._read_unlocked(ts)
-            items = [dict(x) for x in (state.get("shopping_list") or []) if isinstance(x, dict)]
-            for existing in items:
-                if str(existing.get("label") or "").casefold() == norm_key:
-                    existing["checked"] = False
-                    if clean_qty:
-                        existing["quantity"] = clean_qty
-                    existing["added_by"] = clean_by
-                    existing["updated_at"] = _iso(ts)
-                    validated = ShoppingListItem.model_validate(existing)
-                    state["shopping_list"] = items
-                    self._conjure_in_state_unlocked(state, "shopping_list", ts=ts)
-                    state["updated_at"] = _iso(ts)
-                    self._write_unlocked(state)
-                    return validated
-
-            if len(items) >= MAX_SHOPPING_ITEMS:
-                # Evict oldest checked item first, else oldest item
-                checked_idx = next((i for i, x in enumerate(items) if x.get("checked")), None)
-                items.pop(checked_idx if checked_idx is not None else 0)
-
-            item_id = "shop_" + hashlib.sha256(f"{norm_key}:{ts.timestamp()}".encode("utf-8")).hexdigest()[:10]
-            created = ShoppingListItem(
-                item_id=item_id,
-                label=clean_label,
-                quantity=clean_qty,
-                checked=False,
-                added_by=clean_by,
-                updated_at=_iso(ts),
+            item = native_text().stage_shopping_add(
+                state, clean_label, quantity or "", added_by or "gezin", _iso(ts), ts,
+                MAX_SHOPPING_ITEMS, ShoppingListItem,
             )
-            items.append(created.model_dump(mode="json"))
-            state["shopping_list"] = items
             self._conjure_in_state_unlocked(state, "shopping_list", ts=ts)
             state["updated_at"] = _iso(ts)
             self._write_unlocked(state)
-            return created
+            return item
 
     def toggle_or_remove_shopping_item(
         self,
@@ -393,32 +320,7 @@ class HoloStageManager:
         ts = _utc_now(now)
         with self._locked():
             state = self._read_unlocked(ts)
-            items = [dict(x) for x in (state.get("shopping_list") or []) if isinstance(x, dict)]
-            if action == "clear_checked":
-                items = [x for x in items if not x.get("checked")]
-            else:
-                needle = (target or "").strip().casefold()
-                if not needle:
-                    raise ValueError("Kies een boodschap om bij te werken")
-                matched = False
-                next_items: list[dict[str, Any]] = []
-                for x in items:
-                    is_hit = (
-                        str(x.get("item_id") or "").casefold() == needle
-                        or str(x.get("label") or "").casefold() == needle
-                    )
-                    if is_hit:
-                        matched = True
-                        if action == "toggle":
-                            x["checked"] = not bool(x.get("checked"))
-                            x["updated_at"] = _iso(ts)
-                            next_items.append(ShoppingListItem.model_validate(x).model_dump(mode="json"))
-                    else:
-                        next_items.append(x)
-                if not matched:
-                    raise ValueError("Boodschap niet gevonden op de lijst")
-                items = next_items
-            state["shopping_list"] = items
+            items = native_text().stage_shopping_edit(state, target or "", action, _iso(ts), ShoppingListItem)
             state["updated_at"] = _iso(ts)
             self._write_unlocked(state)
             return items
@@ -434,86 +336,7 @@ class HoloStageManager:
         """Fast (<1ms) deterministic stage card update & conjure-on-demand when asked to show/hide cards."""
         if not isinstance(text, str) or not text.strip():
             return []
-        sample = text[:360]
-        lowered = sample.casefold()
-        ts = _utc_now(now)
-        effects: list[str] = []
-
-        # 1. Dismiss / clear conjured cards ("haal maar weg", "haal de kaarten maar weg", "sluit de kaarten", "alleen eva")
-        if "boodschap" not in lowered and (
-            any(
-                phrase in lowered
-                for phrase in (
-                    "haal maar weg",
-                    "haal weg",
-                    "sluit kaart",
-                    "sluit de kaart",
-                    "verberg kaart",
-                    "verberg het overzicht",
-                    "maak het scherm leeg",
-                    "alleen eva",
-                )
-            )
-            or re.search(r"\b(?:haal|doe|verberg|sluit)\b[\w\s]{0,36}\b(?:weg|kaart|kaarten|overzicht)\b", lowered)
-        ):
-            self.dismiss_conjured_card("all", allow_private=allow_private, now=ts)
-            return ["~ kaarten verborgen"]
-
-        # 2. Shopping list mutations & conjuring
-        if "boodschap" in lowered:
-            add_match = _ADD_SHOPPING_RE.search(sample)
-            if add_match:
-                raw_items = re.split(r"\s*(?:,|\ben\b)\s*", add_match.group(1))
-                for part in raw_items[:8]:
-                    cleaned = re.sub(
-                        r"^(?:een|wat|nog|ook|graag)\s+", "", part.strip(), flags=re.IGNORECASE
-                    ).strip(" .!?")
-                    if 1 < len(cleaned) <= 80:
-                        item = self.add_shopping_item(label=cleaned, added_by=speaker_name, now=ts)
-                        effects.append(f"+ {item.label}")
-            rem_match = _REMOVE_SHOPPING_RE.search(sample)
-            if rem_match:
-                target_txt = rem_match.group(1).strip(" .!?")
-                try:
-                    self.toggle_or_remove_shopping_item(target=target_txt, action="remove", now=ts)
-                    self.conjure_card("shopping_list", now=ts)
-                    effects.append(f"- {target_txt}")
-                except ValueError:
-                    pass
-            if not effects and any(
-                kw in lowered for kw in ("laat", "toon", "zien", "tover", "staat er", "welke", "lees")
-            ):
-                self.conjure_card("shopping_list", now=ts)
-                effects.append("✨ boodschappenlijst")
-
-        # 3. Conjure household day / cooking schedule on demand (only when private access is allowed)
-        if allow_private and any(
-            kw in lowered for kw in ("kookdag", "wie kookt", "gezinsdag", "gezinsagenda")
-        ):
-            self.conjure_card("household_today", allow_private=True, now=ts)
-            effects.append("✨ gezinsdag")
-        elif allow_private and ("planning" in lowered or "agenda" in lowered) and any(
-            kw in lowered for kw in ("laat", "toon", "zien", "tover", "scherm")
-        ):
-            self.conjure_card("household_today", allow_private=True, now=ts)
-            effects.append("✨ gezinsdag")
-
-        # 4. Conjure home / rooms overview on demand
-        if any(
-            kw in lowered
-            for kw in ("huisoverzicht", "kamers zien", "toon kamers", "laat het huis zien", "cast zien")
-        ):
-            self.conjure_card("home_overview", now=ts)
-            effects.append("✨ huisoverzicht")
-
-        # 5. Conjure visitors review on demand (private)
-        if allow_private and any(
-            kw in lowered for kw in ("bezoekers zien", "toon bezoekers", "wie stond er aan de deur")
-        ):
-            self.conjure_card("visitors_review", allow_private=True, now=ts)
-            effects.append("✨ bezoekers")
-
-        return effects
+        return native_text().stage_spoken(self, text, speaker_name, allow_private, _utc_now(now))
 
     def trigger_stage_animation(
         self,
@@ -525,24 +348,11 @@ class HoloStageManager:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         ts = _utc_now(now)
-        valid_effects = {
-            "aurora_reveal",
-            "celebration",
-            "cinema_spotlight",
-            "pulse_energy",
-            "wave_greeting",
-        }
-        clean_effect = effect if effect in valid_effects else "aurora_reveal"
-        clean_label = re.sub(r"\s+", " ", (label_nl or "")).strip()[:96]
-        clamped_ttl = max(6, min(120, int(ttl_seconds)))
-        anim = {
-            "animation_id": "anim_" + secrets.token_hex(6),
-            "effect": clean_effect,
-            "label_nl": clean_label,
-            "privacy_level": privacy_level,
-            "created_at": _iso(ts),
-            "expires_at": _iso(ts + timedelta(seconds=clamped_ttl)),
-        }
+        ttl = max(6, min(120, int(ttl_seconds)))
+        anim = native_text().stage_animation(
+            "anim_" + secrets.token_hex(6), effect, label_nl or "", privacy_level,
+            _iso(ts), _iso(ts + timedelta(seconds=ttl)),
+        )
         with self._locked():
             state = self._read_unlocked(ts)
             state["stage_animation"] = anim
@@ -566,7 +376,7 @@ class HoloStageManager:
         clean_title = _clean_text(title, field_name="Kaarttitel", max_len=96)
         clean_body = _clean_text(body_nl, field_name="Kaartinhoud", max_len=800)
         clean_items = [_clean_text(str(x), field_name="Kaartregel", max_len=140) for x in (items or [])[:16] if str(x).strip()]
-        clean_theme = theme if theme in {"spotlight", "leaderboard", "climate", "celebration", "aurora"} else "spotlight"
+        clean_theme = native_text().stage_theme(theme)
         clamped_ttl = max(1, min(1440, int(ttl_minutes)))
         card_id = "card_" + secrets.token_hex(5)
         card = StageSpotlightCard(
@@ -595,13 +405,7 @@ class HoloStageManager:
         ts = _utc_now(now)
         with self._locked():
             state = self._read_unlocked(ts)
-            cards = [c for c in (state.get("spotlights") or []) if isinstance(c, dict)]
-            for c in cards:
-                if c.get("card_id") == card_id and c.get("privacy_level") == "private_household" and not allow_private:
-                    raise PermissionError(
-                        "Privé-gezinskaart kan niet vanaf een gedeeld of afgeschermd scherm worden gesloten"
-                    )
-            state["spotlights"] = [c for c in cards if c.get("card_id") != card_id]
+            native_text().stage_hide_spotlight(state, card_id, allow_private)
             state["updated_at"] = _iso(ts)
             self._write_unlocked(state)
 
@@ -621,9 +425,6 @@ class HoloStageManager:
         clean_label = _clean_text(label, field_name="Schermnaam", max_len=80)
         clean_room = re.sub(r"[^a-z0-9_-]+", "_", (room_id or "woonkamer").lower()).strip("_")[:40] or "woonkamer"
         clamped_ttl = max(1, min(2160, int(ttl_hours)))
-        eff_allow_priv = bool(allow_private_cards_when_alone and form_factor != "tv_cast")
-        eff_owner_voice = bool(allow_owner_voice and form_factor == "pocket" and eff_allow_priv)
-
         raw_token = "stg_" + secrets.token_urlsafe(32)
         token_sha256 = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
         grant_id = "stg_" + token_sha256[:12]
@@ -636,43 +437,20 @@ class HoloStageManager:
             "label": clean_label,
             "form_factor": form_factor,
             "room_id": clean_room,
-            "allow_private_cards_when_alone": eff_allow_priv,
-            "allow_owner_voice": eff_owner_voice,
+            "allow_private_cards_when_alone": allow_private_cards_when_alone,
+            "allow_owner_voice": allow_owner_voice,
             "status": "active",
             "created_at": created_iso,
             "expires_at": expires_iso,
         }
         with self._locked():
             state = self._read_unlocked(ts)
-            grants = [g for g in (state.get("device_grants") or []) if isinstance(g, dict)]
-            if form_factor == "tv_cast":
-                for g in grants:
-                    if (
-                        g.get("status") == "active"
-                        and g.get("form_factor") == "tv_cast"
-                        and g.get("label") == clean_label
-                    ):
-                        g["status"] = "revoked"
-            active_grants = [g for g in grants if g.get("status") == "active"]
-            if len(active_grants) >= MAX_DEVICE_GRANTS:
-                raise ValueError(f"Maximaal {MAX_DEVICE_GRANTS} actieve schermkoppelingen toegestaan")
-            grants.insert(0, record)
-            state["device_grants"] = grants[: MAX_DEVICE_GRANTS * 2]
+            summary = native_text().stage_pair(state, record, MAX_DEVICE_GRANTS, StageDeviceGrantSummary)
             state["updated_at"] = created_iso
             self._write_unlocked(state)
 
         return {
-            "grant": StageDeviceGrantSummary(
-                grant_id=grant_id,
-                label=clean_label,
-                form_factor=form_factor,
-                room_id=clean_room,
-                allow_private_cards_when_alone=eff_allow_priv,
-                allow_owner_voice=eff_owner_voice,
-                status="active",
-                created_at=created_iso,
-                expires_at=expires_iso,
-            ).model_dump(mode="json"),
+            "grant": summary,
             "raw_token": raw_token,
             "pair_path": f"/internal/v1/dashboard/holostage?mode={form_factor}#{raw_token}",
         }
@@ -688,25 +466,7 @@ class HoloStageManager:
             return None
         with self._locked():
             state = self._read_unlocked(ts)
-            for gr in state.get("device_grants") or []:
-                if not isinstance(gr, dict) or gr.get("status") != "active":
-                    continue
-                stored_hash = str(gr.get("token_sha256") or "")
-                if hmac.compare_digest(stored_hash, candidate_hash):
-                    ff = gr.get("form_factor")
-                    allow_priv = bool(gr.get("allow_private_cards_when_alone", False) and ff != "tv_cast")
-                    return {
-                        "grant_id": gr["grant_id"],
-                        "label": gr["label"],
-                        "form_factor": ff,
-                        "room_id": gr["room_id"],
-                        "allow_private_cards_when_alone": allow_priv,
-                        "allow_owner_voice": bool(
-                            gr.get("allow_owner_voice", False) and ff == "pocket" and allow_priv
-                        ),
-                        "expires_at": gr["expires_at"],
-                    }
-        return None
+            return native_text().stage_authenticate(state, candidate_hash, hmac.compare_digest)
 
     @staticmethod
     def validate_lan_stage_origin(origin: str) -> str:
@@ -823,13 +583,7 @@ class HoloStageManager:
         ts = _utc_now(now)
         with self._locked():
             state = self._read_unlocked(ts)
-            found = False
-            for gr in state.get("device_grants") or []:
-                if isinstance(gr, dict) and gr.get("grant_id") == grant_id:
-                    gr["status"] = "revoked"
-                    found = True
-            if not found:
-                raise ValueError("Schermkoppeling niet gevonden")
+            native_text().stage_grant_edit(state, grant_id, StageDeviceGrantSummary, None)
             state["updated_at"] = _iso(ts)
             self._write_unlocked(state)
 
@@ -839,32 +593,11 @@ class HoloStageManager:
         ts = _utc_now(now)
         with self._locked():
             state = self._read_unlocked(ts)
-            target: dict[str, Any] | None = None
-            for gr in state.get("device_grants") or []:
-                if isinstance(gr, dict) and gr.get("grant_id") == grant_id:
-                    target = gr
-                    break
-            if target is None or target.get("status") != "active":
-                raise ValueError("Actieve schermkoppeling niet gevonden")
-            if target.get("form_factor") != "pocket" or not target.get("allow_private_cards_when_alone", False):
-                raise ValueError("Live eigenaarsspraak kan alleen op een privé Eva Pocket-koppeling worden ingesteld")
-            eff_voice = bool(allow_owner_voice)
-            target["allow_owner_voice"] = eff_voice
+            summary = native_text().stage_grant_edit(state, grant_id, StageDeviceGrantSummary, bool(allow_owner_voice))
             state["updated_at"] = _iso(ts)
             self._write_unlocked(state)
-            return StageDeviceGrantSummary(
-                grant_id=str(target["grant_id"]),
-                label=str(target["label"]),
-                form_factor=target["form_factor"],
-                room_id=str(target["room_id"]),
-                allow_private_cards_when_alone=bool(target.get("allow_private_cards_when_alone", False)),
-                allow_owner_voice=eff_voice,
-                status=target["status"],
-                created_at=str(target["created_at"]),
-                expires_at=str(target["expires_at"]),
-            ).model_dump(mode="json")
+            return summary
 
-    # --- Ephemeral In-Memory Camera Co-Pilot Context (Never Written to Disk) ---
     def _visual_store_key(self) -> str:
         return str(self.directory.resolve(strict=False))
 
@@ -940,6 +673,13 @@ class HoloStageManager:
             return self._SHARED_VISUAL_CONTEXT.pop(key, None) is not None
 
     # --- Full Stage Payload with Strict Server-Side Privacy Redaction ---
+    def conversation_card_names(self, *, now: datetime) -> list[str]:
+        """Only read card names for a private turn. Avoid device scans and the biometric admin snapshot."""
+        raw = self._read_readonly(now)
+        if self.biometrics.is_privacy_shield_active(now=now)[0]:
+            return []
+        return native_text().stage_cards(raw, True, VALID_STAGE_CARD_KINDS, PRIVATE_STAGE_CARD_KINDS)[1]
+
     def build_stage_state(
         self,
         *,
@@ -983,30 +723,14 @@ class HoloStageManager:
             visitors_card = []
             redacted_count += 2
 
-        native = import_module("eva_text_rs")
+        native = native_text()
         visible_spotlights, visible_conjured, visible_utterance, animation, hidden = native.stage_cards(
             raw, allow_private, VALID_STAGE_CARD_KINDS, PRIVATE_STAGE_CARD_KINDS
         )
         redacted_count += hidden
         rooms_out, cast_targets = native.stage_home(hp_status, viewer_kind == "owner")
 
-        grants_summary = []
-        if viewer_kind == "owner":
-            for gr in (raw.get("device_grants") or [])[:MAX_DEVICE_GRANTS]:
-                if isinstance(gr, dict):
-                    grants_summary.append(
-                        StageDeviceGrantSummary(
-                            grant_id=str(gr["grant_id"]),
-                            label=str(gr["label"]),
-                            form_factor=gr["form_factor"],
-                            room_id=str(gr["room_id"]),
-                            allow_private_cards_when_alone=bool(gr.get("allow_private_cards_when_alone", False)),
-                            allow_owner_voice=bool(gr.get("allow_owner_voice", False)),
-                            status=gr["status"],
-                            created_at=str(gr["created_at"]),
-                            expires_at=str(gr["expires_at"]),
-                        ).model_dump(mode="json")
-                    )
+        grants_summary = native.stage_grants(raw, MAX_DEVICE_GRANTS, StageDeviceGrantSummary) if viewer_kind == "owner" else []
 
         return {
             "contract": "EvaHoloStageState/v1",
@@ -1063,7 +787,23 @@ class HoloStageManager:
         }
 
 
+def resolve_stage_manager(runtime: Any) -> HoloStageManager:
+    existing = getattr(runtime, "_holostage_manager", None)
+    if isinstance(existing, HoloStageManager):
+        return existing
+    ctrl = getattr(runtime, "_model_provider_control", None) or getattr(runtime, "_optional_model_providers", None)
+    settings = getattr(ctrl, "settings", None)
+    directory = getattr(settings, "directory", None) or core_model_provider_dir()
+    mgr = HoloStageManager(directory)
+    try:
+        setattr(runtime, "_holostage_manager", mgr)
+    except Exception:
+        pass
+    return mgr
+
+
 __all__ = [
+    "resolve_stage_manager",
     "HoloStageManager",
     "PRIVATE_STAGE_CARD_KINDS",
     "STAGE_TOKEN_PATTERN",

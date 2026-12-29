@@ -99,8 +99,11 @@ fn observed_sources<'p>(value: &Obj<'p>, now: &Obj<'p>) -> PyResult<Option<Bound
         let text = get(&s, "text")?;
         let digest = if get(&s, "raw_state")?.eq("compacted")? {
             let digest = get(&s, "content_sha256")?;
-            if !text.is_instance_of::<PyString>() && (!text.is_none() || !digest.is_instance_of::<PyString>()
-                || api.getattr("_SHA256")?.call_method1("fullmatch", (&digest,))?.is_none()) { return Ok(None); }
+            if !text.is_instance_of::<PyString>()
+                && (!text.is_none() || !digest.extract::<&str>().is_ok_and(crate::valid_sha256))
+            {
+                return Ok(None);
+            }
             s.get_item("content_sha256")?
         } else if text.is_instance_of::<PyString>() {
             api.getattr("hashlib")?.call_method1("sha256", (text.call_method0("encode")?,))?.call_method0("hexdigest")?

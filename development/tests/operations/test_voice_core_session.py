@@ -266,3 +266,46 @@ def test_reader_pins_microphone_transport_after_setting_change(tmp_path, monkeyp
         assert len(calls) == 4
     finally:
         hub.close_all()
+
+
+def test_quiet_input_preserves_one_weather_subject_without_extending_it(call):
+    from eva.operations.appliance_core_reply import PublicFact
+    from eva.operations.voice_core_session import microphone
+    from eva.operations.voice_speaker_routing import InconclusiveVoice
+
+    service, request, handler = call
+    _, turns = microphone(service._realtime_hub, request)
+    turns.server_audio = True
+    handler.side_effect = [PublicFact("Het is droog."), InconclusiveVoice("Nog eens?"),
+                           PublicFact("Het blijft droog."), "Ik weet het niet."]
+    submit_voice_turn(service, request)
+    prior = turns.last_public
+    assert prior and prior[0].kind == "weather"
+    submit_voice_turn(service, dict(request, turn_id="quiet", transcript="eh"))
+    assert turns.last_public is prior
+    submit_voice_turn(service, dict(request, turn_id="visitor", transcript="En morgen?"))
+    assert handler.call_args.args == ("En morgen? [Opnieuw lezen uit Home Assistant: het weer morgen]",)
+    turns.last_public = prior[0], 0
+    submit_voice_turn(service, dict(request, turn_id="expired", transcript="En morgen?"))
+    assert handler.call_args.args == ("En morgen?",)
+    assert turns.last_public is None
+
+
+def test_native_preview_budget_recovers_without_reopening_a_completed_input(call, monkeypatch):
+    from eva.operations import voice_core_session as sessions
+
+    service, request, handler = call
+    _, turns = sessions.microphone(service._realtime_hub, request)
+    turns.server_audio = True
+    clock = SimpleNamespace(monotonic=lambda: 10.)
+    monkeypatch.setattr(sessions, "time", clock)
+    for i in range(60):
+        turns.preview(f"fragment_{i}")
+    with pytest.raises(InactiveTurn):
+        turns.preview("another")
+    turns.admit("fragment_0")
+    clock.monotonic = lambda: 40.
+    turns.preview("another")
+    with pytest.raises(InactiveTurn):
+        turns.preview("fragment_0")
+    handler.assert_not_called()

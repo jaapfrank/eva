@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 from datetime import datetime
 import hashlib
 
@@ -90,33 +92,14 @@ class PostgresFanoutDeliveryStore:
         events = self._timeline.events(thread_id)
         if self._request(events) != request:
             raise FanoutDeliveryError("fan-out durable request differs")
-        return thread_id, events
-
-    @staticmethod
-    def _prepared(events: tuple[TimelineEvent, ...], recipient: str):
-        return [data for event in events if event.event_type == "FANOUT_RECIPIENT_PREPARED"
-                and isinstance(data := event.payload.get("data"), dict)
-                and data.get("recipient") == recipient]
-
-    @staticmethod
-    def _recorded(events: tuple[TimelineEvent, ...], wanted: set[str]) -> dict[str, FanoutRecipientReceipt]:
-        # Index a single validated history, never reuse the snapshot across operations.
-        recorded = {}
-        for event in events:
-            if event.event_type != "FANOUT_RECIPIENT_RECORDED":
-                continue
-            data = event.payload.get("data")
-            recipient = data.get("recipient") if isinstance(data, dict) else None
-            if isinstance(recipient, str) and recipient in wanted:
-                if recipient in recorded:
-                    raise FanoutDeliveryError("fan-out recipient has duplicate results")
-                recorded[recipient] = FanoutRecipientReceipt.from_payload(data)
-        return recorded
+        prepared, recorded = engine().fanout_index(
+            request, events, FanoutRecipientReceipt, FanoutDeliveryError)
+        return thread_id, events, prepared, recorded
 
     def result_for(
         self, request: FanoutDeliveryRequest, recipient: str
     ) -> FanoutRecipientReceipt | None:
-        return self._recorded(self._history(request)[1], {recipient}).get(recipient)
+        return self._history(request)[3].get(recipient)
 
     def _revision(self, thread_id: str, events: tuple[TimelineEvent, ...]) -> int:
         revision = self._timeline.load(thread_id).revision
@@ -141,51 +124,41 @@ class PostgresFanoutDeliveryStore:
         return stage
 
     def prepare(self, request: FanoutDeliveryRequest, recipient: str) -> str:
-        thread_id, events = self._history(request)
+        thread_id, events, prepared, recorded = self._history(request)
         if recipient not in request.recipients:
             raise FanoutDeliveryError("fan-out recipient is outside request")
-        if self._recorded(events, {recipient}):
+        if recipient in recorded:
             return "already_recorded"
+        if recipient in prepared:
+            return "already_prepared"
         data = {
             "idempotency_key": request.idempotency_key(recipient),
             "message_sha256": request.message_sha256,
             "recipient": recipient,
             "request_sha256": request.request_sha256,
         }
-        existing = self._prepared(events, recipient)
-        if existing:
-            if existing != [data]:
-                raise FanoutDeliveryError("fan-out preparation differs")
-            return "already_prepared"
         now = datetime.now(tz=request.created_at.tzinfo).replace(microsecond=0)
         return self._append_recipient(thread_id, events, request, recipient, "prepared", now, data)
 
     def record(
         self, request: FanoutDeliveryRequest, receipt: FanoutRecipientReceipt
     ) -> str:
-        thread_id, events = self._history(request)
-        if (
-            receipt.recipient not in request.recipients
-            or receipt.idempotency_key
-            != request.idempotency_key(receipt.recipient)
-            or receipt.message_sha256 != request.message_sha256
-        ):
+        thread_id, events, prepared, recorded = self._history(request)
+        if not engine().fanout_matches(request, receipt, receipt.recipient):
             raise FanoutDeliveryError("fan-out receipt authority differs")
-        existing = self._recorded(events, {receipt.recipient}).get(receipt.recipient)
+        existing = recorded.get(receipt.recipient)
         if existing is not None:
             if existing != receipt:
                 raise FanoutDeliveryError("fan-out provider result changed")
             return "already_recorded"
-        if len(self._prepared(events, receipt.recipient)) != 1:
+        if receipt.recipient not in prepared:
             raise FanoutDeliveryError("fan-out recipient was not durably prepared")
         return self._append_recipient(thread_id, events, request, receipt.recipient,
                                       "recorded", receipt.observed_at, receipt.to_payload())
 
     def complete(self, request: FanoutDeliveryRequest) -> FanoutDeliveryResult:
-        thread_id, events = self._history(request)
-        wanted = set(request.recipients)
-        recorded = self._recorded(events, wanted)
-        if len(recorded) != len(wanted):
+        thread_id, events, prepared, recorded = self._history(request)
+        if len(recorded) != len(request.recipients):
             raise FanoutDeliveryError("fan-out delivery is not complete")
         result = FanoutDeliveryResult(request, tuple(recorded[r] for r in request.recipients))
         completed = [event for event in events if event.event_type == "FANOUT_DELIVERY_COMPLETED"]

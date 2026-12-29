@@ -55,7 +55,7 @@ pub(super) fn initiative_once(
     let completed = store.call_method("completed_unprojected", (), Some(&scope))?;
     let time = kw!(py,"now"=>now);
     if !completed.is_none() {
-        worker.call_method("_project", (completed,), Some(&time))?;
+        crate::initiative_rules::reviews::initiative_project_exploration(worker, &completed, now)?;
         return Ok("projected");
     }
     let claim = store.call_method("claim_next", (), Some(&scope))?;
@@ -84,7 +84,7 @@ pub(super) fn initiative_once(
     };
     // Persist first. If the projection fails, resume it before any new claim.
     let saved = store.call_method("complete", (claim, exploration), Some(&time))?;
-    match worker.call_method("_project", (saved,), Some(&time)) {
+    match crate::initiative_rules::reviews::initiative_project_exploration(worker, &saved, now) {
         Ok(_) => Ok("completed"),
         Err(e) if e.is_instance_of::<PyException>(py) => Ok("projection_failed"),
         Err(e) => Err(e),

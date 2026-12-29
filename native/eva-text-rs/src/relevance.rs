@@ -220,7 +220,7 @@ type Any<'a> = Bound<'a, PyAny>;
 type Catalog<'a> = Bound<'a, PyDict>;
 const MAX_DIRECT: usize = 3;
 const BUILDER: &str = "build_and_run_capability";
-const SEARCH: [&str; 5] = [
+pub(super) const SEARCH: [&str; 5] = [
     "connect_service",
     "discover_connector_tools",
     "manage_connected_services",
@@ -294,7 +294,7 @@ fn specialist(text: &str, catalog: &Catalog<'_>, deferred: &Any<'_>) -> PyResult
     })
 }
 
-fn verified(module: &Any<'_>, receipt: &Any<'_>) -> PyResult<bool> {
+pub(super) fn verified(module: &Any<'_>, receipt: &Any<'_>) -> PyResult<bool> {
     let output = receipt.getattr("output")?;
     Ok(output.call_method1("get", ("status",))?.eq("verified")?
         && !output

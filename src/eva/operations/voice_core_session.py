@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
+from eva.adapters.local_tokenizer import native_text
 from eva.operations.spoken_fact_request import FactRequest, wall_followup
 
 
@@ -72,15 +73,11 @@ class CoreTurns:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.seen: set[str] = set()
+        self.seen = native_text().VoiceInputs()
         self.token = secrets.token_urlsafe(32)
-        self.previews = 0
-        self.preview_id = ""
-        self.preview_times: list[float] = []
         self.zone: str | None = None
         self.local = False
         self.bind_speaker_turn = False
-        self.audio_count = 0
         self.server_audio = False
         self.server_pcm = False
         self.gemini_language: str | None = None
@@ -98,28 +95,16 @@ class CoreTurns:
 
     def preview(self, turn_id: str) -> None:
         with self.lock:
-            now = time.monotonic()
-            if self.server_audio:
-                self.preview_times = [t for t in self.preview_times if t > now-30]
-                if turn_id != self.preview_id:
-                    self.preview_id, self.previews = turn_id, 0
-            if (turn_id in self.seen or len(self.seen) >= 512 or self.previews >= 12
-                    or len(self.preview_times) >= 60):
+            if not self.seen.preview(turn_id, self.server_audio, time.monotonic()):
                 raise InactiveTurn()
-            self.previews += 1
-            if self.server_audio:
-                self.preview_times.append(now)
 
     def admit(self, turn_id: str) -> None:
         with self.lock:
-            if turn_id in self.seen or len(self.seen) >= 512:
+            if not self.seen.claim(turn_id):
                 raise InactiveTurn()
-            self.seen.add(turn_id)
             self.current = turn_id
             self.expected = None
             self.public_fact = False
-            self.audio_count = 0
-            self.previews = 0
 
 
 def microphone(hub, payload: Mapping[str, Any]):
@@ -148,8 +133,7 @@ def _validated_input(service, payload: Mapping[str, Any]):
     call, turns = microphone(service._realtime_hub, payload)
     turn_id = payload.get("turn_id")
     words = payload.get("transcript")
-    if (not isinstance(turn_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", turn_id)
-            or not isinstance(words, str) or not words.strip() or len(words.encode()) > 4096):
+    if not native_text().voice_input_valid(turn_id, words):
         raise InactiveTurn()
     require_live_microphone(service, call)
     return call, turns, turn_id, words
@@ -163,14 +147,12 @@ def prepare_voice_audio(service, payload: Mapping[str, Any]) -> dict[str, Any]:
 
     call, turns = microphone(service._realtime_hub, payload)
     turn_id, sample = payload.get("turn_id"), payload.get("pcm")
-    if (not isinstance(turn_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", turn_id)
-            or not isinstance(sample, str) or len(sample) > 171000):
+    if not isinstance(turn_id, str) or not isinstance(sample, str) or len(sample) > 171000:
         raise InactiveTurn()
     require_live_microphone(service, call)
     with turns.lock:
-        if not turns.local or turns.audio_count >= 2 or turn_id in turns.seen or len(turns.seen) >= 512:
+        if not turns.local or not turns.seen.audio(turn_id):
             raise InactiveTurn()
-        turns.audio_count += 1
     words = recognize(sample)
     require_live_microphone(service, call)
     with turns.lock:
@@ -236,7 +218,13 @@ def submit_voice_turn(service, payload: Mapping[str, Any]) -> dict[str, Any]:
         if turns.server_audio:
             from eva.operations.display_speech import WallReply, authorize
             from eva.operations.appliance_core_reply import PublicFact
+            from eva.operations.voice_speaker_routing import InconclusiveVoice
             authorize(turns, turn_id, reply)
+            if isinstance(reply, InconclusiveVoice) and prior:
+                # Restore only the public request, never text, a result or identity.
+                with turns.lock:
+                    if turns.current == turn_id and time.monotonic() < prior[1]:
+                        turns.last_public = prior
             if isinstance(reply, PublicFact):
                 with turns.lock:
                     if turns.current == turn_id and topic and topic.kind == "weather":

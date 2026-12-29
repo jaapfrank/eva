@@ -1,6 +1,6 @@
 """Owner-bound inspection and deliberate changes using existing memory routes."""
 from functools import wraps
-from uuid import UUID
+from eva.application.task_runtime import engine
 from eva.adapters.api.dashboard_initiatives import require_private_view
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -25,15 +25,14 @@ def install_dashboard_memory(app, *, access, runtime):
         return checked
 
     def require_source(request, source_id):
-        try:
-            if request.query_params or str(UUID(source_id)) != source_id:
-                raise ValueError()
-        except ValueError as error:
-            raise HTTPException(422, "memory source request is invalid", headers=headers) from error
-        if request.method == "POST" and request.headers.get("origin") not in {
-            None, str(request.base_url).rstrip("/"),
-        }:
-            raise HTTPException(403, "memory change origin differs", headers=headers)
+        if request.query_params or not engine().dashboard_source_id(source_id):
+            raise HTTPException(422, "memory source request is invalid", headers=headers)
+        if request.method == "POST":
+            require_origin(request, "change")
+
+    def require_origin(request, action):
+        if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}:
+            raise HTTPException(403, f"memory {action} origin differs", headers=headers)
 
     def invoke(name, *args):
         method = getattr(runtime, name, None)
@@ -56,14 +55,7 @@ def install_dashboard_memory(app, *, access, runtime):
         from eva.application.people_memory_overview import MemorySourcePage, memory_source_page_request
 
         try:
-            if (set(request.query_params) - {"limit", "before"}
-                    or len(request.query_params.multi_items()) != len(request.query_params)):
-                raise ValueError("unknown or repeated query field")
-            raw_limit = request.query_params.get("limit", "20")
-            if not raw_limit.isascii() or not raw_limit.isdecimal():
-                raise ValueError("invalid limit")
-            limit = int(raw_limit)
-            before = request.query_params.get("before")
+            limit, before = engine().dashboard_source_page(request.query_params)
             memory_source_page_request(limit, before)
         except ValueError as error:
             raise HTTPException(422, "memory source page is invalid") from error
@@ -88,7 +80,7 @@ def install_dashboard_memory(app, *, access, runtime):
     @private_memory
     def forget(request: Request, source_id: str, payload: dict):
         require_source(request, source_id)
-        if payload != {"confirm": True} or type(payload.get("confirm")) is not bool:
+        if not engine().dashboard_memory_change("forget", payload, True):
             raise HTTPException(422, "explicit source erasure confirmation is required", headers=headers)
         return JSONResponse(invoke("dashboard_forget_memory_source", source_id), headers=headers)
 
@@ -96,8 +88,7 @@ def install_dashboard_memory(app, *, access, runtime):
     @private_memory
     def correct(request: Request, source_id: str, payload: dict):
         require_source(request, source_id)
-        if (set(payload) != {"text"} or not isinstance(payload["text"], str)
-                or not payload["text"].strip() or len(payload["text"]) > 12000):
+        if not engine().dashboard_memory_change("correct", payload, True):
             raise HTTPException(422, "memory correction is invalid", headers=headers)
         return JSONResponse(invoke("dashboard_correct_memory_source", source_id, payload["text"]),
                             status_code=202, headers=headers)
@@ -114,8 +105,9 @@ def install_dashboard_memory(app, *, access, runtime):
     @app.post("/internal/v1/dashboard/memory-view/search")
     @private_memory
     def search(request: Request, payload: dict):
-        if request.query_params or set(payload) != {"text"}: raise HTTPException(422, "memory search is invalid", headers=headers)
-        if request.headers.get("origin") not in {None, str(request.base_url).rstrip("/")}: raise HTTPException(403, "memory search origin differs", headers=headers)
+        if request.query_params or not engine().dashboard_memory_change("search", payload, True):
+            raise HTTPException(422, "memory search is invalid", headers=headers)
+        require_origin(request, "search")
         from eva.bootstrap.dashboard_memory import memory_view
         try: return JSONResponse(memory_view(runtime, payload["text"]), headers=headers)
         except ValueError: raise HTTPException(422, "memory search is invalid", headers=headers) from None
@@ -135,8 +127,7 @@ def install_dashboard_memory(app, *, access, runtime):
     def source_change(request: Request, source_id: str, operation: str, payload: dict):
         require_source(request, source_id)
         from eva.bootstrap.dashboard_memory import correct_source, forget_source
-        if ((operation == "forget" and (payload != {"confirm": True} or type(payload.get("confirm")) is not bool))
-            or (operation == "correct" and set(payload) != {"text"}) or operation not in {"correct", "forget"}):
+        if not engine().dashboard_memory_change(operation, payload, False):
             raise HTTPException(422, "memory change is invalid", headers=headers)
         try:
             result = forget_source(runtime, source_id) if operation == "forget" else correct_source(runtime, source_id, payload["text"])

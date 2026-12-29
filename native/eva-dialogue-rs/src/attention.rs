@@ -262,7 +262,7 @@ fn fields(value: &Obj<'_>, keys: &[&str]) -> PyResult<bool> {
 fn digest(value: &Obj<'_>) -> bool {
     let Ok(s) = value.cast::<PyString>() else { return false; };
     let text = s.to_string_lossy();
-    text.len() == 64 && text.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    crate::valid_sha256(&text)
 }
 
 #[pyfunction]
