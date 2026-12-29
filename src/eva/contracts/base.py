@@ -43,6 +43,10 @@ def _native_json() -> ModuleType | None:
 
 
 _NATIVE_JSON = _native_json()
+# The pinned native encoder uses Unicode 15.0. Other interpreters and
+# standalone schema tools retain the matching Python reference rules.
+_CHECKED_JSON = (_NATIVE_JSON if unicodedata.unidata_version == "15.0.0"
+                 and hasattr(_NATIVE_JSON, "valid_json_tree") else None)
 CANONICAL_JSON_PROFILE = "EvaCanonicalJSON/v1"
 MAX_CONTRACT_BYTES = 1_048_576
 MAX_NESTING_DEPTH = 64
@@ -171,6 +175,8 @@ def _validate_unicode(value: str) -> None:
 def validate_json_value(value: Any, *, depth: int = 0) -> None:
     """Validate the language-neutral subset used by durable JSON fields."""
 
+    if depth == 0 and _CHECKED_JSON is not None and _CHECKED_JSON.valid_json_tree(value):
+        return
     if depth > MAX_NESTING_DEPTH:
         raise ValueError("maximum JSON nesting depth exceeded")
     if value is None or isinstance(value, bool):

@@ -100,3 +100,15 @@ def test_forbidden_scalars_across_all_unicode_planes() -> None:
         with pytest.raises(ValueError):
             canonical_json_bytes(text)
     assert native.permitted_scalars("é" + chr(0x10FFFD))
+
+
+@pytest.mark.parametrize("bad", [
+    {"nested": [0, "e\u0301"]}, {"bad\x00key": True}, [0] * 1025,
+    {str(i): None for i in range(1025)}, {"x": JSON_SAFE_INTEGER_MAX + 1},
+])
+def test_native_traversal_never_returns_invalid_bytes_or_size(bad):
+    assert not native.valid_json_tree(bad)
+    assert native.encode_validated(bad, MAX_CONTRACT_BYTES, 64) is None
+    assert native.validated_size(bad, MAX_CONTRACT_BYTES, 64) is None
+    with pytest.raises(ValueError):
+        canonical_json_bytes(bad)

@@ -12,9 +12,9 @@ import os
 from pathlib import Path
 import stat
 import threading
-import uuid
 
 from eva.operations.component_release_import import canonical, checked_evidence, digest, load_object
+from eva.operations.private_file_owner import write_private_receipt
 from eva.operations.reviewed_release_validation import (
     ARTIFACTS as _ARTIFACTS,
     behavior_proof_confirms as _behavior_confirms,
@@ -33,23 +33,7 @@ _TERMINAL = {"cancelled", "rejected", "completed", "unconfirmed", "recovered"}
 
 
 def _save(path, value, *, initial=False):
-    temporary = path if initial else path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(canonical(value))
-            stream.flush()
-            os.fsync(stream.fileno())
-        if not initial:
-            os.replace(temporary, path)
-        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-    finally:
-        if not initial and temporary.exists():
-            temporary.unlink()
+    write_private_receipt(path, canonical(value), initial=initial)
 
 
 class ReviewedComponentApplications:

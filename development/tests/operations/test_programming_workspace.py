@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 import threading
@@ -514,3 +516,39 @@ def test_restart_reconciliation_does_not_ignore_daemon_inspection_failure(tmp_pa
     monkeypatch.setattr(pw.subprocess, "check_output", output)
     with pytest.raises(RuntimeError, match="not confirmed"):
         pw._reconcile_containers(config)
+
+
+def test_private_receipts_atomic_across_writers(tmp_path, monkeypatch):
+    from eva.operations.reviewed_component_application import _save
+    path = tmp_path / "receipt.json"
+    initial = {"state": "started", "text": "é"}
+    pw._save_receipt(path, initial, initial=True)
+    expected = pw._canonical(initial)
+    assert path.read_bytes() == expected and path.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(FileExistsError):
+        _save(path, {}, initial=True)
+    assert path.read_bytes() == expected
+
+    def interrupted(fd):
+        raise OSError("disk error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", interrupted)
+        with pytest.raises(OSError, match="disk error"):
+            _save(path, {})
+        with pytest.raises(OSError, match="disk error"):
+            pw._save_receipt(tmp_path / "new.json", initial, initial=True)
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == expected
+    synced = []
+    fsync = os.fsync
+
+    def track(fd):
+        synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", track)
+    _save(path, {"state": "completed"})
+    assert synced == [False, True]
+    assert path.read_bytes() == b'{"state":"completed"}'
+    assert path.stat().st_mode & 0o777 == 0o600

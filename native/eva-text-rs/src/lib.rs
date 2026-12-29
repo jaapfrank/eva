@@ -28,6 +28,10 @@ use pyo3::types::{PyBytes, PyDict};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+fn space(ch: char) -> bool {
+    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
+}
+
 const EMPTY: u32 = u32::MAX;
 
 struct Table {
@@ -322,6 +326,10 @@ fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SELECTION_VERSION", 2)?;
     m.add_function(wrap_pyfunction!(relevance::compact_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(relevance::direct_tools, m)?)?;
+    m.add_function(wrap_pyfunction!(canonical::valid_json_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(speech::speaker_display_name, m)?)?;
+    m.add_function(wrap_pyfunction!(speech::clean_voice_fact, m)?)?;
+    m.add_function(wrap_pyfunction!(speech::microphone_offer, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::encode_validated, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::validated_size, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::model_fits, m)?)?;

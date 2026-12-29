@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from eva.application import task_runtime
+from eva.operations.realtime_voice_codec import require_native
 from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
 
 _SPEAKER_STATE_LOCK = threading.Lock()
@@ -92,8 +93,12 @@ def recent_live_speaker_match(service: Any, max_age_s: float) -> dict[str, Any] 
 
 def sanitize_speaker_display_name(raw: Any) -> str:
     """Strip prompt-control characters and cap length for speaker names in prompts/logs."""
-    cleaned = re.sub(r"[^\w\s-]", "", str(raw or ""), flags=re.UNICODE)
-    return re.sub(r"\s+", " ", cleaned).strip()[:40]
+    text = str(raw or "")
+    try:
+        return require_native().speaker_display_name(text)
+    except UnicodeEncodeError:
+        # Escaped, unpaired surrogates are not valid name characters.
+        return require_native().speaker_display_name(text.encode("utf-8", "ignore").decode())
 
 
 def _clean_client_id(raw: Any) -> str:
@@ -278,18 +283,12 @@ def live_microphone_offer(service: Any, payload: Mapping[str, Any]) -> bool:
         if not hasattr(service, "_voice_call_client_bindings"):
             service._voice_call_client_bindings = {}
     offer = payload.get("offer_sdp")
-    if payload.get("for_live_call") is not True or not isinstance(offer, str) or offer.splitlines()[:1] != ["v=0"]:
+    if payload.get("for_live_call") is not True or not isinstance(offer, str):
         return False
-    # SDP is only a negative signal. It cannot grant an audience or a lease.
-    sections = re.split(r"(?m)^m=", offer)
-    def direction(section, default):
-        found = re.findall(r"(?m)^a=(recvonly|inactive|sendrecv|sendonly)\r?$", section)
-        return found[-1] if found else default
-    default = direction(sections[0], "sendrecv")
-    return any(
-        re.match(r"audio [1-9][0-9]* ", section)
-        and direction(section, default) in {"sendrecv", "sendonly"}
-        for section in sections[1:])
+    try:
+        return require_native().microphone_offer(offer)
+    except UnicodeEncodeError:
+        return False
 
 
 def require_live_microphone(service, call):

@@ -1,4 +1,4 @@
-//! Encode the validated JSON subset without a second, full Python Unicode
+//! Validate and encode the JSON subset without a second, full Python Unicode
 //! string. Count-only mode is used after a contract model has been validated.
 //! Return None for subclasses, nonstandard model output and unsupported values:
 //! their Python serialization behavior belongs to the reference implementation.
@@ -11,6 +11,7 @@ struct Output {
     count: usize,
     limit: usize,
     depth_limit: usize,
+    check_only: bool,
 }
 
 impl Write for Output {
@@ -31,12 +32,27 @@ impl Write for Output {
 
 impl Output {
     fn raw(&mut self, value: &[u8]) -> Option<()> {
-        self.write_all(value).ok()
+        if self.check_only {
+            Some(())
+        } else {
+            self.write_all(value).ok()
+        }
     }
 
     fn string(&mut self, text: &Bound<'_, PyString>) -> Option<()> {
         let s = text.to_str().ok()?;
-        serde_json::to_writer(self, s).ok()
+        if s.is_ascii() {
+            if s.as_bytes().contains(&0) {
+                return None;
+            }
+        } else if !allowed(s) || !unicode_normalization::is_nfc(s) {
+            return None;
+        }
+        if self.check_only {
+            Some(())
+        } else {
+            serde_json::to_writer(self, s).ok()
+        }
     }
 
     fn value(&mut self, obj: &Bound<'_, PyAny>, depth: usize) -> Option<()> {
@@ -53,9 +69,20 @@ impl Output {
             return self.string(value);
         }
         if let Ok(value) = obj.cast_exact::<PyInt>() {
-            return serde_json::to_writer(self, &value.extract::<i64>().ok()?).ok();
+            let n = value.extract::<i64>().ok()?;
+            if n.unsigned_abs() > 9_007_199_254_740_991 {
+                return None;
+            }
+            return if self.check_only {
+                Some(())
+            } else {
+                serde_json::to_writer(self, &n).ok()
+            };
         }
         if let Ok(items) = obj.cast_exact::<PyList>() {
+            if items.len() > 1024 {
+                return None;
+            }
             self.raw(b"[")?;
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
@@ -66,6 +93,9 @@ impl Output {
             return self.raw(b"]");
         }
         let items = obj.cast_exact::<PyDict>().ok()?;
+        if items.len() > 1024 {
+            return None;
+        }
         self.raw(b"{")?;
         if self.data.is_none() {
             // Key order cannot change the UTF-8 length.
@@ -99,9 +129,9 @@ impl Output {
     }
 }
 
-// Validation remains in eva.contracts. Limits are passed from the contract;
-// an unsupported object falls back to the original encoder, never to a
-// partially encoded value. The guard bounds recursion even for direct callers.
+// The same traversal validates, measures or emits. Unsupported input returns
+// no partial result. Python supplies the precise error or subclass semantics.
+// The guard bounds recursion even for direct callers.
 #[pyfunction]
 pub fn encode_validated<'py>(
     py: Python<'py>,
@@ -114,6 +144,7 @@ pub fn encode_validated<'py>(
         count: 0,
         limit,
         depth_limit: depth.min(64),
+        check_only: false,
     };
     output.value(value, 0)?;
     Some(PyBytes::new(py, output.data.as_deref()?))
@@ -121,17 +152,24 @@ pub fn encode_validated<'py>(
 
 #[pyfunction]
 pub fn model_fits(value: &Bound<'_, PyAny>, limit: usize, depth: usize) -> bool {
-    let mut output = Output {
-        data: None,
-        count: 0,
-        limit,
-        depth_limit: depth.min(64),
-    };
-    output.value(value, 0).is_some()
+    validated_size(value, limit, depth).is_some()
 }
 
-// Keep Python's version of the Unicode NFC tables. Only the fixed set of
-// forbidden scalar values is checked here. Surrogates fail UTF-8 conversion
+#[pyfunction]
+pub fn valid_json_tree(value: &Bound<'_, PyAny>) -> bool {
+    Output {
+        data: None,
+        count: 0,
+        limit: 0,
+        depth_limit: 64,
+        check_only: true,
+    }
+    .value(value, 0)
+    .is_some()
+}
+
+// This scalar helper checks only the fixed set of
+// forbidden scalar values. Surrogates fail UTF-8 conversion
 // and are diagnosed by the original validator.
 #[pyfunction]
 pub fn permitted_scalars(value: &Bound<'_, PyString>) -> bool {
@@ -154,6 +192,7 @@ pub fn validated_size(value: &Bound<'_, PyAny>, limit: usize, depth: usize) -> O
         count: 0,
         limit,
         depth_limit: depth.min(64),
+        check_only: false,
     };
     output.value(value, 0)?;
     Some(output.count)

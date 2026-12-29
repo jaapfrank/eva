@@ -4,10 +4,9 @@ use pyo3::prelude::*;
 use regex::Regex;
 use std::borrow::Cow;
 use std::sync::LazyLock;
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
-fn space(ch: char) -> bool {
-    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
-}
+use super::space;
 
 #[pyfunction]
 pub(super) fn spoken_text(text: &str) -> String {
@@ -78,16 +77,110 @@ fn clean_markup(text: &str, profile: Markup) -> String {
             Markup::Service => (),
         }
     }
+    collapse(&cleaned, profile == Markup::Service)
+}
+
+fn collapse(cleaned: &str, tighten: bool) -> String {
     let mut out = String::with_capacity(cleaned.len());
     for word in cleaned.split(space).filter(|s| !s.is_empty()) {
-        if !out.is_empty()
-            && !(profile == Markup::Service && word.starts_with(['.', ',', '!', '?', ';', ':']))
-        {
+        if !out.is_empty() && !(tighten && word.starts_with(['.', ',', '!', '?', ';', ':'])) {
             out.push(' ');
         }
         out.push_str(word);
     }
     out
+}
+
+// Python's Unicode word class includes numerical symbols but excludes combining marks.
+fn word_char(c: char) -> bool {
+    c == '_'
+        || matches!(
+            c.general_category_group(),
+            GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
+        )
+}
+
+#[pyfunction]
+pub(super) fn speaker_display_name(text: &str) -> String {
+    let safe: String = text
+        .chars()
+        .filter(|&c| c == '-' || space(c) || word_char(c))
+        .collect();
+    collapse(&safe, false).chars().take(40).collect()
+}
+
+#[pyfunction]
+pub(super) fn clean_voice_fact(text: &str, max_chars: isize) -> String {
+    // Metadata may start after a wrapped pipe. Its value may not span a newline.
+    static META: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\|[\s\x1c-\x1f]*(?:[iİı]nvolv[iİı]ng|where|when|who|what|why|context|source)",
+        )
+        .unwrap()
+    });
+    let mut text = text.strip_suffix('\n').unwrap_or(text);
+    if text.contains('|') {
+        let last_line = text.rfind('\n').unwrap_or(0);
+        if let Some(m) = META
+            .find_iter(text)
+            .find(|m| m.end() > last_line && !text[m.end()..].chars().next().is_some_and(word_char))
+        {
+            text = &text[..m.start()];
+        }
+    }
+    let mut out = collapse(text, false);
+    let Some(end) = clip_at(&out, max_chars) else {
+        return out;
+    };
+    let head = &out[..end];
+    let cut = match head.rfind(' ') {
+        Some(i) if max_chars < 0 || head[..i].chars().count() >= max_chars as usize / 2 => i,
+        None if max_chars < 0 => head.char_indices().next_back().map_or(0, |p| p.0),
+        _ => end,
+    };
+    out.truncate(
+        out[..cut]
+            .trim_end_matches([' ', ',', ';', ':', '-', '|'])
+            .len(),
+    );
+    out
+}
+
+// SDP can rule out a microphone. It never grants access or a session.
+#[pyfunction]
+pub(super) fn microphone_offer(offer: &str) -> bool {
+    let Some(rest) = offer.strip_prefix("v=0") else {
+        return false;
+    };
+    if !rest.starts_with([
+        '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
+    ]) {
+        return false;
+    }
+    let sends = |section: &str, default| {
+        section
+            .rsplit('\n')
+            .find_map(|line| match line.strip_suffix('\r').unwrap_or(line) {
+                "a=sendrecv" | "a=sendonly" => Some(true),
+                "a=recvonly" | "a=inactive" => Some(false),
+                _ => None,
+            })
+            .unwrap_or(default)
+    };
+    let mut sections = offer.split("\nm=");
+    let default = sends(sections.next().unwrap_or_default(), true);
+    sections.any(|section| {
+        let Some((port, _)) = section
+            .strip_prefix("audio ")
+            .and_then(|s| s.split_once(' '))
+        else {
+            return false;
+        };
+        !port.is_empty()
+            && !port.starts_with('0')
+            && port.bytes().all(|c| c.is_ascii_digit())
+            && sends(section, default)
+    })
 }
 
 fn boundary(text: &str, marks: &[char]) -> Option<usize> {
@@ -301,6 +394,17 @@ fn sentence_spaces(text: &str) -> impl DoubleEndedIterator<Item = usize> + '_ {
     })
 }
 
+fn clip_at(text: &str, max_chars: isize) -> Option<usize> {
+    let n = if max_chars < 0 {
+        text.chars()
+            .count()
+            .saturating_sub(max_chars.unsigned_abs())
+    } else {
+        max_chars as usize
+    };
+    text.char_indices().nth(n).map(|p| p.0)
+}
+
 #[pyfunction]
 pub(super) fn clean_spoken_dutch(text: &str, max_chars: isize) -> String {
     let mut clean = clean_markup(text, Markup::Neural);
@@ -310,17 +414,10 @@ pub(super) fn clean_spoken_dutch(text: &str, max_chars: isize) -> String {
     {
         return String::new();
     }
-    let limit = if max_chars < 0 {
-        clean
-            .chars()
-            .count()
-            .saturating_sub(max_chars.unsigned_abs())
-    } else {
-        max_chars as usize
-    };
-    let Some((end, _)) = clean.char_indices().nth(limit) else {
+    let Some(end) = clip_at(&clean, max_chars) else {
         return clean;
     };
+    let limit = max_chars.max(0) as usize;
     let head = &clean[..end];
     let last = sentence_spaces(head).next_back();
     let cut = match last {

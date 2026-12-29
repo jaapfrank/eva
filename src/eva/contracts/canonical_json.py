@@ -22,6 +22,7 @@ from .base import (
     MAX_CONTRACT_BYTES,
     MAX_NESTING_DEPTH,
     _NATIVE_JSON,
+    _CHECKED_JSON,
     ContractModel,
     JsonValue,
     validate_json_value,
@@ -96,13 +97,13 @@ def decode_json_bytes(
 
 def canonical_json_bytes(value: BaseModel | JsonValue) -> bytes:
     payload = value.model_dump(mode="json") if isinstance(value, BaseModel) else value
-    validate_json_value(payload)
-    if _NATIVE_JSON is not None:
-        native = _NATIVE_JSON.encode_validated(
+    if _CHECKED_JSON is not None:
+        native = _CHECKED_JSON.encode_validated(
             payload, MAX_CONTRACT_BYTES, MAX_NESTING_DEPTH
         )
         if native is not None:
             return native
+    validate_json_value(payload)
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
@@ -117,10 +118,8 @@ def canonical_json_bytes(value: BaseModel | JsonValue) -> bytes:
 
 def canonical_json_size(value: JsonValue) -> int:
     """Count wire bytes while retaining validation of every omitted field."""
-    count = getattr(_NATIVE_JSON, "validated_size", None)
-    if count is not None:
-        validate_json_value(value)
-        size = count(value, MAX_CONTRACT_BYTES, MAX_NESTING_DEPTH)
+    if _CHECKED_JSON is not None:
+        size = _CHECKED_JSON.validated_size(value, MAX_CONTRACT_BYTES, MAX_NESTING_DEPTH)
         if size is not None:
             return size
     return len(canonical_json_bytes(value))

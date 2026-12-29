@@ -57,6 +57,21 @@ def _trial(*detections):
     return frame, match
 
 
+def test_identity_thresholds_and_malformed_public_labels():
+    visitor = _face(similarity=600000, margin_ppm=90000)
+    assert confirmed([visitor]) is visitor
+    assert confirmed([dict(visitor, similarity_ppm=599999)]) is None
+    weak = _face(similarity=340000, margin_ppm=65000)
+    assert confirmed([visitor], [weak]) is None
+    current = dict(weak, role="gezin")
+    prior = dict(current, similarity_ppm=460000, margin_ppm=90000)
+    assert confirmed([current], [prior]) is current
+    for changes in ({"member_id": " "}, {"person_label": " "}, {"sharpness": True},
+                    {"member_id": "\x1c"}, {"person_label": "\x1f"},
+                    {"similarity_ppm": 600000.0}, {"bbox": [False, 0, 100, 100]}):
+        assert confirmed([dict(visitor, **changes)]) is None
+
+
 def test_six_shots_return_the_sharpest_supported_profile_with_its_own_exact_photo():
     selected, name = _trial([], [_face(.1, sharpness=.1)], [_face(.3, similarity=660000, sharpness=.6)],
                             RuntimeError(), [_face(.6, sharpness=.98)], [_face(.4, frontal_pose=.3)])
