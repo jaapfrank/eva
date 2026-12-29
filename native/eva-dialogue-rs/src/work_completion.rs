@@ -33,13 +33,26 @@ fn explanation(work: &Obj<'_>, state: &str, code: &str) -> PyResult<Option<Strin
     Ok(match (state, code) {
         ("needs_help", "deadline_expired")
             if work.getattr_opt("call_id")?.is_some_and(|id| id.is_none())
-                && work.py().import(API)?.getattr("PRE_CALL_DEADLINE")?.eq(field(work, "error_fingerprint")?)? =>
-            Some("De tijdslimiet was al verstreken. Ik ben deze poging niet gestart.".into()),
+                && work
+                    .py()
+                    .import(API)?
+                    .getattr("PRE_CALL_DEADLINE")?
+                    .eq(field(work, "error_fingerprint")?)? =>
+        {
+            Some("De tijdslimiet was al verstreken. Ik ben deze poging niet gestart.".into())
+        }
         ("failed", "budget_exceeded")
-            if work.py().import(API)?.getattr("_STEP_LIMIT")?.eq(field(work, "error_fingerprint")?)? => {
+            if work
+                .py()
+                .import(API)?
+                .getattr("_STEP_LIMIT")?
+                .eq(field(work, "error_fingerprint")?)? =>
+        {
             // A free-form report is never a host-authored continuity message.
             let report = field(work, "failure_report")?;
-            (0..=32).any(|n| step_limit_notice(n) == report).then_some(report)
+            (0..=32)
+                .any(|n| step_limit_notice(n) == report)
+                .then_some(report)
         }
         ("ambiguous", "internal_error") => {
             let value = field(work, "execution_check")?;
@@ -55,7 +68,10 @@ fn checked_explanation(work: &Obj<'_>) -> PyResult<Option<String>> {
     if let Some(text) = &reason {
         let api = work.py().import(API)?;
         if api.getattr("BLOCKED_BEFORE_DISPATCH")?.eq(text.as_str())?
-            && api.getattr("_UNADMITTED")?.eq(field(work, "error_fingerprint")?)? {
+            && api
+                .getattr("_UNADMITTED")?
+                .eq(field(work, "error_fingerprint")?)?
+        {
             return Ok(Some("Ik probeerde een hulpmiddel via de verkeerde route te gebruiken. Die stap is niet gestart. De opdracht is nog niet af.".into()));
         }
     }
@@ -68,11 +84,25 @@ fn blank(c: char) -> bool {
 }
 
 fn excerpt(report: &str, limit: usize) -> String {
-    let clean = report.split(blank).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-    if clean.chars().count() <= limit {
-        return clean;
+    // Bound allocations even for a very long report with no word boundaries.
+    let mut space = false;
+    let mut chars = report
+        .chars()
+        .skip_while(|c| blank(*c))
+        .filter_map(|c| {
+            if blank(c) {
+                space = true;
+                return None;
+            }
+            let prefix = std::mem::take(&mut space).then_some(' ');
+            Some(prefix.into_iter().chain(std::iter::once(c)))
+        })
+        .flatten();
+    let mut head: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_none() {
+        return head;
     }
-    let head: String = clean.chars().take(limit - 1).collect();
+    head.pop();
     let head = head.trim_end();
     for sep in [". ", "! ", "? "] {
         if let Some(i) = head.rfind(sep) {
@@ -81,8 +111,14 @@ fn excerpt(report: &str, limit: usize) -> String {
             }
         }
     }
-    let cut = head.rsplit_once(' ').map_or(head, |(s, _)| s.trim_end_matches(&[' ', ',', ';', ':', '-'][..]));
-    if cut.is_empty() { String::new() } else { format!("{cut}…") }
+    let cut = head.rsplit_once(' ').map_or(head, |(s, _)| {
+        s.trim_end_matches(&[' ', ',', ';', ':', '-'][..])
+    });
+    if cut.is_empty() {
+        String::new()
+    } else {
+        format!("{cut}…")
+    }
 }
 
 #[pyfunction]
@@ -98,18 +134,34 @@ fn delivery_outcome<'py>(work: &Obj<'py>, include_execution_check: bool) -> PyRe
         _ => return Ok(py.None().into_bound(py)),
     }
     let api = py.import(API)?;
-    let redact = |s: &str| api.getattr("_INTERNAL_WORK_ID_RE")?.call_method1("sub", ("", s))?.extract::<String>();
-    let title: String = work.getattr("title")?.extract::<String>()?.chars().take(160).collect();
+    let redact = |s: &str| {
+        api.getattr("_INTERNAL_WORK_ID_RE")?
+            .call_method1("sub", ("", s))?
+            .extract::<String>()
+    };
+    let title: String = work
+        .getattr("title")?
+        .extract::<String>()?
+        .chars()
+        .take(160)
+        .collect();
     let mut context = title.trim_matches(blank).to_owned();
     let code = field(work, "error_code")?;
     let repair = work.getattr_opt("repair_notice")?;
     let has_repair = repair.as_ref().map_or(Ok(false), |v| v.is_truthy())?;
-    let report = if state == "failed" && matches!(code.as_str(), "budget_exceeded" | "incomplete_work") {
-        field(work, "failure_report")?
-    } else { String::new() };
+    let report =
+        if state == "failed" && matches!(code.as_str(), "budget_exceeded" | "incomplete_work") {
+            field(work, "failure_report")?
+        } else {
+            String::new()
+        };
     let text = if state == "ambiguous" {
         context = redact(&context)?.trim_matches(blank).to_owned();
-        let reason = if include_execution_check { explanation(work, &state, &code)? } else { None };
+        let reason = if include_execution_check {
+            explanation(work, &state, &code)?
+        } else {
+            None
+        };
         reason.unwrap_or_else(|| {
             let msg = match code.as_str() {
                 "timed_out" => "De tijdslimiet verstreek voordat ik het resultaat kon controleren.",
@@ -120,15 +172,40 @@ fn delivery_outcome<'py>(work: &Obj<'py>, include_execution_check: bool) -> PyRe
             };
             format!("{msg} Een mogelijke wijziging moet ik eerst teruglezen, zodat ik die niet nog eens uitvoer.")
         })
-    } else if has_repair && repair.as_ref().is_some_and(|v| v.is_instance_of::<PyString>()) {
+    } else if has_repair
+        && repair
+            .as_ref()
+            .is_some_and(|v| v.is_instance_of::<PyString>())
+    {
         field(work, "repair_notice")?
-    } else if !report.trim_matches(blank).is_empty() && !report.starts_with("input_budget_exceeded:") {
+    } else if !report.trim_matches(blank).is_empty()
+        && !report.starts_with("input_budget_exceeded:")
+    {
         context = redact(&context)?.trim_matches(blank).to_owned();
-        let prefix = if code == "budget_exceeded" { "De limiet voor deze poging is bereikt. " } else { "Nog open. " };
-        let overhead = if context.is_empty() { 0 } else { 7 + context.chars().count() };
-        let part = excerpt(&redact(report.trim_matches(blank))?, 390 - overhead - prefix.chars().count());
-        format!("{prefix}{}", if part.is_empty() { "Er ontbreekt een controleerbaar resultaat." } else { &part })
-    } else if let Some(reason) = explanation(work, &state, &code)?.filter(|_| state == "needs_help") {
+        let prefix = if code == "budget_exceeded" {
+            "De limiet voor deze poging is bereikt. "
+        } else {
+            "Nog open. "
+        };
+        let overhead = if context.is_empty() {
+            0
+        } else {
+            7 + context.chars().count()
+        };
+        let part = excerpt(
+            &redact(report.trim_matches(blank))?,
+            390 - overhead - prefix.chars().count(),
+        );
+        format!(
+            "{prefix}{}",
+            if part.is_empty() {
+                "Er ontbreekt een controleerbaar resultaat."
+            } else {
+                &part
+            }
+        )
+    } else if let Some(reason) = explanation(work, &state, &code)?.filter(|_| state == "needs_help")
+    {
         context = redact(&context)?.trim_matches(blank).to_owned();
         reason
     } else {
@@ -142,8 +219,15 @@ fn delivery_outcome<'py>(work: &Obj<'py>, include_execution_check: bool) -> PyRe
     };
     let output = if !context.is_empty() && (!has_repair || state == "ambiguous") {
         format!("Over {context}: {text}")
-    } else { text };
+    } else {
+        text
+    };
     let spec = work.getattr("spec")?;
-    api.getattr("WorkFailureNotice")?.call1((spec.getattr("work_id")?, spec.getattr("sha256")?,
-        state, work.getattr("updated_at")?.call_method0("isoformat")?, output))
+    api.getattr("WorkFailureNotice")?.call1((
+        spec.getattr("work_id")?,
+        spec.getattr("sha256")?,
+        state,
+        work.getattr("updated_at")?.call_method0("isoformat")?,
+        output,
+    ))
 }

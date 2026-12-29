@@ -246,7 +246,9 @@ def test_docker_boundary_only_tmpfs_and_immutable_image(tmp_path):
     assert args[args.index("--cap-drop") + 1] == "ALL"
     assert "--read-only" in args and "no-new-privileges" in args
     assert "--mount" not in args and str(path) not in args
-    assert args.count("--tmpfs") == 2
+    assert args.count("--tmpfs") == 3
+    assert any(value.startswith("/build:rw,exec,nosuid,nodev,size=134217728,") for value in args)
+    assert all(",exec," not in arg for arg in args if arg.startswith(("/tmp:", "/workspace:")))
     assert any(value.startswith("/workspace:") and "size=67108864" in value for value in args)
     assert not any("docker.sock" in value or str(config.receipt_root) in value for value in args)
     assert args[args.index("--name") + 1] == pw._container_name(config, SESSION)

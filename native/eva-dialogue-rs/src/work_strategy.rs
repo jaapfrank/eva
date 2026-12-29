@@ -8,9 +8,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn work_strategy_context<'py>(
-    available: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyTuple>> {
+fn work_strategy_context<'py>(available: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
     let mut lines = Vec::with_capacity(4);
     if available.contains("use_connector_tool")? {
         lines.push("Controleer aangeboden bronnen vóór je gegevens vraagt. Ongelezen informatie blijft \
@@ -21,7 +19,8 @@ fn work_strategy_context<'py>(
             Pas de handleiding toe zonder omweg via curl, menu of nieuwe toestemming. Rond bij \
             leesproblemen onafhankelijke lokale controles af.");
     }
-    if available.contains("write_programming_file")? || available.contains("use_programming_tool")?
+    if available.contains("write_programming_file")?
+        || available.contains("use_programming_tool")?
         || available.contains("draft_own_component_improvement")?
     {
         lines.push("Bij een bouwopdracht maak en test je de toegestane lokale kandidaat. Een login \
@@ -36,11 +35,13 @@ fn work_strategy_context<'py>(
             een onafhankelijk geverifieerde teruglezing. Lees alleen opnieuw bij onvoldoende bewijs.");
     }
     if available.contains("save_work_progress")? {
-        lines.push("Maak voor grotere opdrachten via save_work_progress een kort plan \
+        lines.push(
+            "Maak voor grotere opdrachten via save_work_progress een kort plan \
             met bestaande stap-ID's en actualiseer bij betekenisvolle voortgang. Markeer afgerond \
             onderzoek done, oude stappen buiten de opdracht skipped met reden, en alleen een echt \
             beletsel voor het huidige doel blocked met hervatactie. Werknotities vervangen het \
-            gevraagde resultaat niet.");
+            gevraagde resultaat niet.",
+        );
     }
     PyTuple::new(available.py(), lines)
 }

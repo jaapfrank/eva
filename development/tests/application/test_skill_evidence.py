@@ -320,7 +320,7 @@ def test_new_code_cannot_repeat_rejected_fixtures_but_valid_repair_can_run(neste
         assert not skill_followup_allowed([rejected], changed.call)
     assert not review.allows([rejected], rewritten.call)
     assert review.retry_source()
-    assert "vÃ³Ã³r uitvoering" in review.instructions(rejected, [rejected])[0]
+    assert "vóór uitvoering" in review.instructions(rejected, [rejected])[0]
     assert not review.allows([rejected], rewritten.call)
     assert not review.retry_source()
     assert review.allows([rejected], fixed.call)

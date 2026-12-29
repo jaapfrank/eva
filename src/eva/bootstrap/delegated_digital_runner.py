@@ -1,6 +1,7 @@
 """Execute admitted private digital work with Eva's existing conversation loop."""
 from __future__ import annotations
 
+from eva.application.action_rejection import _BACKGROUND_REJECTION as _INTERNAL_TOOL_REJECTION_MARKER
 from eva.bootstrap import background_research
 from eva.application.skill_guidance import background_guidance, recovery_guidance
 from eva.application.skill_evidence import skill_followup_allowed, skill_gap
@@ -59,12 +60,6 @@ class _StepNotStarted(_DigitalBudgetExceeded):
 
 class _UnfinishedWorkPlan(ConversationConflict):
     """Preserved progress exists, but this bounded attempt cannot finish it."""
-
-
-_INTERNAL_TOOL_REJECTION_MARKER = (
-    "Die stap is nog niet gestart omdat mijn eigen zoek- of toolopdracht intern niet goed was "
-    "opgebouwd."
-)
 
 
 class _BlockedWorkPlan(_UnfinishedWorkPlan):

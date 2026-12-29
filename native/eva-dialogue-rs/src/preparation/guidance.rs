@@ -62,12 +62,8 @@ impl<'py> Preparation<'py> {
             }
         }
         if !self.voice.is_none() {
-            let args = PyDict::new(py);
-            args.set_item("voice", true)?;
-            let revised = skills.call_method(
-                "skill_instructions",
-                (PyTuple::new(py, lines.drain(..))?, &self.names),
-                Some(&args),
+            let revised = crate::skills::skill_instructions(
+                py, PyTuple::new(py, lines.drain(..))?.as_any(), &self.names, true,
             )?;
             extend(&mut lines, &revised)?;
         }

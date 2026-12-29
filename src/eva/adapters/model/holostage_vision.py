@@ -16,7 +16,6 @@ import json
 import os
 from pathlib import Path
 import re
-import struct
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -35,8 +34,6 @@ _MODEL_LEASE_OWNER_UID = 1000
 _MODEL_LEASE_READER_GID = 65532
 _MODEL_LEASE_FILE_MODE = 0o640
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-_PNG_SAFE_CHUNKS = frozenset({b"IHDR", b"PLTE", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"IDAT", b"IEND"})
 
 _VISUAL_PERCEPTION_INSTRUCTIONS = (
     "Fungeer uitsluitend als feitelijk visueel waarnemingsorgaan voor Eva. "
@@ -87,121 +84,11 @@ def sanitize_visual_frame_bytes(raw_bytes: bytes, media_type: str) -> tuple[byte
     if norm_mime in ("", "image/jpg"):
         norm_mime = "image/jpeg"
 
-    if norm_mime == "image/jpeg" or (not media_type and buf.startswith(b"\xff\xd8\xff")):
-        clean = _strip_jpeg_metadata(buf)
-        return clean, "image/jpeg", hashlib.sha256(clean).hexdigest()
-
-    if norm_mime == "image/png" or (not media_type and buf.startswith(_PNG_MAGIC)):
-        clean = _strip_png_metadata(buf)
-        return clean, "image/png", hashlib.sha256(clean).hexdigest()
-
-    raise ValueError("Alleen JPEG- en PNG-camerabeelden worden ondersteund")
-
-
-def _strip_jpeg_metadata(buf: bytes) -> bytes:
-    if len(buf) < 4 or buf[:3] != b"\xff\xd8\xff":
-        raise ValueError("Ongeldig JPEG-camerabeeld")
-    out = bytearray(b"\xff\xd8")
-    pos = 2
-    n = len(buf)
-    saw_image_stream = False
-    saw_eoi = False
-
-    while pos < n:
-        if buf[pos] != 0xFF:
-            raise ValueError("Beschadigde JPEG-segmentstructuur")
-        while pos < n and buf[pos] == 0xFF:
-            pos += 1
-        if pos >= n:
-            break
-        marker = buf[pos]
-        pos += 1
-
-        if marker == 0xD9:  # Primary EOI — drop any trailing MPF/GainMap/secondary image bytes
-            saw_eoi = True
-            out.extend(b"\xff\xd9")
-            break
-        if marker == 0x00 or marker == 0x01 or 0xD0 <= marker <= 0xD8:
-            out.extend((0xFF, marker))
-            continue
-
-        if pos + 2 > n:
-            raise ValueError("Onvolledige JPEG-segmentkop")
-        seg_len = struct.unpack(">H", buf[pos : pos + 2])[0]
-        if seg_len < 2 or pos + seg_len > n:
-            raise ValueError("Ongeldige JPEG-segmentlengte")
-
-        if marker == 0xDA:  # SOS — scan entropy-coded data up to the next real JPEG marker
-            saw_image_stream = True
-            out.extend((0xFF, marker))
-            out.extend(buf[pos : pos + seg_len])
-            scan_start = pos + seg_len
-            i = scan_start
-            next_marker_pos = -1
-            while i < n:
-                ff = buf.find(b"\xff", i)
-                if ff < 0:
-                    raise ValueError("JPEG mist geldige eindmarkering")
-                j = ff + 1
-                while j < n and buf[j] == 0xFF:
-                    j += 1
-                if j >= n:
-                    raise ValueError("JPEG mist geldige eindmarkering")
-                m = buf[j]
-                if m == 0x00 or 0xD0 <= m <= 0xD7:
-                    # Byte-stuffed 0xFF00 or RST0..RST7 restart marker inside entropy stream
-                    i = j + 1
-                    continue
-                next_marker_pos = ff
-                break
-            if next_marker_pos < 0:
-                raise ValueError("JPEG mist geldige eindmarkering")
-            out.extend(buf[scan_start:next_marker_pos])
-            pos = next_marker_pos
-            continue
-
-        # Strip APP1..APP15 (EXIF/GPS/XMP/ICC/MakerNotes) and COM (comments) across all scans
-        if not (0xE1 <= marker <= 0xEF or marker == 0xFE):
-            out.extend((0xFF, marker))
-            out.extend(buf[pos : pos + seg_len])
-        pos += seg_len
-
-    if not (saw_image_stream and saw_eoi):
-        raise ValueError("JPEG bevat geen geldige afbeeldingsscan")
-    return bytes(out)
-
-
-def _strip_png_metadata(buf: bytes) -> bytes:
-    if len(buf) < 33 or not buf.startswith(_PNG_MAGIC):
-        raise ValueError("Ongeldig PNG-camerabeeld")
-    out = bytearray(_PNG_MAGIC)
-    pos = 8
-    n = len(buf)
-    saw_ihdr = False
-    saw_idat = False
-    saw_iend = False
-
-    while pos + 12 <= n:
-        chunk_len = struct.unpack(">I", buf[pos : pos + 4])[0]
-        chunk_type = buf[pos + 4 : pos + 8]
-        end = pos + 12 + chunk_len
-        if end > n:
-            raise ValueError("Beschadigde PNG-chunklengte")
-        if chunk_type == b"IHDR":
-            saw_ihdr = True
-        elif chunk_type == b"IDAT":
-            saw_idat = True
-        elif chunk_type == b"IEND":
-            saw_iend = True
-        if chunk_type in _PNG_SAFE_CHUNKS:
-            out.extend(buf[pos:end])
-        pos = end
-        if saw_iend:
-            break
-
-    if not (saw_ihdr and saw_idat and saw_iend):
-        raise ValueError("PNG mist verplichte afbeeldingsdata")
-    return bytes(out)
+    if norm_mime not in ("image/jpeg", "image/png"):
+        raise ValueError("Alleen JPEG- en PNG-camerabeelden worden ondersteund")
+    from eva_text_rs import camera_frame
+    clean = camera_frame(buf, norm_mime == "image/png")
+    return clean, norm_mime, hashlib.sha256(clean).hexdigest()
 
 
 def _is_local_http_endpoint(raw_url: str) -> bool:

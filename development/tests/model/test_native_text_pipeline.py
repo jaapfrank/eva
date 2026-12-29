@@ -176,3 +176,19 @@ def test_background_catalog_follows_selection_and_reopens_without_restoring_revo
     assert menu(search, "a", "use_connector_tool", "save_work_progress") == names[:4]
     assert menu(search, "a", allowed=names[:3] + ("b",)) == names[:3]
     assert menu(search, "a", background=False) == names
+
+
+def test_worker_without_general_search_keeps_local_providers_after_connector_read():
+    local = ("home_assistant_request", "read_home_assistant_inventory", "list_reusable_procedures",
+             "resolve_reusable_procedure", "designate_reusable_procedure")
+    connectors = ("connect_service", "discover_connector_tools", "manage_connected_services", "use_connector_tool")
+    actions = (*connectors, *local, "save_work_progress", "gateway_extra")
+    hidden = frozenset((*local, "gateway_extra"))
+    def menu(*names):
+        receipts = tuple(SimpleNamespace(call=SimpleNamespace(name=name)) for name in names)
+        return compact_catalog(actions, hidden, receipts, None, background=True)[0]
+
+    assert menu() == actions[:-1]
+    assert menu("discover_connector_tools") == actions
+    assert menu("discover_connector_tools", "use_connector_tool") == actions[:-1]
+    assert menu("use_connector_tool", "discover_connector_tools") == actions

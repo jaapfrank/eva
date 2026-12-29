@@ -24,12 +24,17 @@ fn invalid_build_checks(py: Python<'_>, call: &Obj<'_>) -> PyResult<bool> {
     }
     let args = request.get_item(1)?;
     Ok(get(&args, "action")?.eq("create_or_update")?
-        && !api.call_method1("_checks", (request.get_item(0)?, args))?.is_truthy()?)
+        && !api
+            .call_method1("_checks", (request.get_item(0)?, args))?
+            .is_truthy()?)
 }
 
 #[pyfunction]
-fn skill_followup_allowed(
-    py: Python<'_>, receipts: &Obj<'_>, call: &Obj<'_>, recovering: bool,
+fn skill_followup_allowed<'p>(
+    py: Python<'p>,
+    receipts: &Obj<'p>,
+    call: &Obj<'p>,
+    recovering: bool,
 ) -> PyResult<bool> {
     let api = py.import(API)?;
     let attempts = PyList::empty(py);
@@ -61,8 +66,11 @@ fn skill_followup_allowed(
     }
     if request.is_none() {
         let args = call.getattr("arguments")?;
-        return Ok(!recovering || discovery || (tool.eq("manage_connected_services")?
-            && args.len()? == 1 && get(&args, "action")?.eq("status")?));
+        return Ok(!recovering
+            || discovery
+            || (tool.eq("manage_connected_services")?
+                && args.len()? == 1
+                && get(&args, "action")?.eq("status")?));
     }
 
     let name = request.get_item(0)?;
@@ -80,8 +88,9 @@ fn skill_followup_allowed(
     // Check the whole retained test suite even when a proposed identity changed.
     if evolve || build {
         let checks = api.call_method1("_checks", (&name, &args))?;
-        if !checks.is_truthy()? || (!previous.is_none()
-            && !previous.getattr("required_checks")?.le(checks)?) {
+        if !checks.is_truthy()?
+            || (!previous.is_none() && !previous.getattr("required_checks")?.le(checks)?)
+        {
             return Ok(false);
         }
     }
@@ -97,22 +106,34 @@ fn skill_followup_allowed(
     } else {
         let inputs = api.call_method1("_inputs", (&args,))?.get_item(0)?;
         let prior = previous.getattr("inputs")?;
-        if get(&args, "service_id")?.is_truthy()? || !inputs.is_truthy()?
-            || (prior.is_truthy()? && prior.ne(inputs)?) {
+        if get(&args, "service_id")?.is_truthy()?
+            || !inputs.is_truthy()?
+            || (prior.is_truthy()? && prior.ne(inputs)?)
+        {
             return Ok(false);
         }
         if action.eq("run")? {
-            return previous.getattr("gap")?.getattr("reason")?.eq("run_required");
+            return previous
+                .getattr("gap")?
+                .getattr("reason")?
+                .eq("run_required");
         }
-        if !build || !api.call_method1("_pure_code", (get(&args, "python_code")?,))?.is_truthy()? {
+        if !build
+            || !api
+                .call_method1("_pure_code", (get(&args, "python_code")?,))?
+                .is_truthy()?
+        {
             return Ok(false);
         }
         ("python_code", "params_json")
     };
 
     // No second connector decode. Fingerprint the candidate once per decision.
-    let fingerprint = |row: &Obj<'_>| {
-        api.call_method1("_fingerprint", (api.call_method1("_json", (get(row, field)?,))?,))
+    let fingerprint = |row: &Obj<'p>| {
+        api.call_method1(
+            "_fingerprint",
+            (api.call_method1("_json", (get(row, field)?,))?,),
+        )
     };
     let code = get(&args, source)?;
     let digest = fingerprint(&args)?;
@@ -123,9 +144,13 @@ fn skill_followup_allowed(
         let old = entry.get_item(1)?;
         if code.eq(get(&old, source)?)?
             && id.eq(api.call_method1("_identity", (&old, &name))?)?
-            && digest.eq(fingerprint(&old)?)? {
+            && digest.eq(fingerprint(&old)?)?
+        {
             return Ok(false);
         }
     }
-    Ok(!repair || api.call_method1("_candidate_hashes", (code,))?.is_truthy()?)
+    Ok(!repair
+        || api
+            .call_method1("_candidate_hashes", (code,))?
+            .is_truthy()?)
 }

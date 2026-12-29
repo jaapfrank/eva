@@ -97,15 +97,15 @@ def completion_capacity(remaining, receipts, response_headroom):
                 "spare_turns_after_check_and_progress": max(0, usable - reserve)}
     guidance = ""
     if not usable:
-        guidance = ("Er is geen ruimte meer voor een actie Ã©n een antwoord. Geef nu het gecontroleerde "
+        guidance = ("Er is geen ruimte meer voor een actie én een antwoord. Geef nu het gecontroleerde "
                     "resultaat en benoem precies wat nog onbevestigd is. ")
     elif usable <= reserve + max(2, open_steps):
         guidance = ("Rond nu gericht af. Gebruik de bewaarde resultaten en besteed de beschikbare acties "
                     "aan ontbrekend bewijs of een andere bruikbare bron. Laat extra detailonderzoek achterwege. "
                     "Herhaal geen mislukte bron of onzekere wijziging. ")
         if open_steps:
-            guidance += ("Reserveer Ã©Ã©n actie voor het actualiseren van de bestaande stappen na controle, "
-                         "vÃ³Ã³r je slotantwoord. Een open of geblokkeerde stap is geen voltooiing. ")
+            guidance += ("Reserveer één actie voor het actualiseren van de bestaande stappen na controle, "
+                         "vóór je slotantwoord. Een open of geblokkeerde stap is geen voltooiing. ")
     return {"completion": capacity}, guidance
 
 
@@ -214,9 +214,9 @@ def interrupted_program_notice(receipts):
                 and result.get("error", {}).get("code") in {"unusable_local_report", "tool_not_admitted"}
                 and not completed_tool_evidence(receipts)):
             if result["error"]["code"] == "tool_not_admitted":
-                return ("De gekozen route stopte vÃ³Ã³r de eerste aanroep van een dienst. "
+                return ("De gekozen route stopte vóór de eerste aanroep van een dienst. "
                         "Ik heb nog geen gecontroleerd eindresultaat voor je.")
-            return ("Mijn lokale hulpmiddel viel uit vÃ³Ã³r het een dienst aanriep. "
+            return ("Mijn lokale hulpmiddel viel uit vóór het een dienst aanriep. "
                     "Ik heb nog geen gecontroleerd eindresultaat voor je.")
         break
     return None

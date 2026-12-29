@@ -7,7 +7,7 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
  && node --version && git --version && cargo --version && rustc --version
 COPY tools.py snapshot.py /opt/programming/
 ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1 \
-    CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/tmp/eva-target CARGO_INCREMENTAL=0
+    CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/build CARGO_INCREMENTAL=0
 USER 10001:10001
 WORKDIR /workspace
 ENTRYPOINT ["python", "-I", "-B", "/opt/programming/tools.py"]

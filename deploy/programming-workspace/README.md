@@ -15,6 +15,7 @@ using Eva's development environment for the tests.
 
 ```sh
 set -e
+# Set EVA_NODE_BINARY to a compatible standalone Node executable if needed.
 image=$(bash deploy/programming-workspace/build.sh)
 EVA_TEST_PROGRAMMING_IMAGE="$image" PYTHONPATH=src:development:. python -m pytest -q \
   development/tests/operations/test_programming_{workspace,service}.py
@@ -54,16 +55,16 @@ run the following command with its immutable local image ID.
 sudo bash deploy/programming-workspace/update-image.sh "$image"
 ```
 
-The updater saves the previous ID beside the configuration, switches only the
-image and restores the previous ID if startup fails. It leaves the token,
+The updater saves the previous ID and workspace launcher beside the configuration.
+It switches both and restores them if startup fails. It leaves the token,
 workspaces and receipts untouched. Probe a fresh workspace before resuming
-admission. To revert later, repeat this procedure with the saved image ID.
+admission. For a later rollback, use the matching source revision and saved image ID.
 
 ## Rust
 
 The image includes Debian rustc, Cargo and a C linker. Use `cargo test --offline`
 for projects using the standard library or vendored dependencies. Registry
-downloads are unavailable. Cargo places build artifacts in `/tmp/eva-target`
+downloads are unavailable. Cargo places build artifacts in `/build`
 so the task stores source and lockfiles without checkpointing compiler caches.
 Copy any required deliverable to `/workspace` before closing the session.
 
@@ -73,7 +74,8 @@ Copy any required deliverable to `/workspace` before closing the session.
   network, host bind, package credentials, Docker socket or installation rights.
   The root filesystem is read-only. CPU, memory, processes and file descriptors
   are limited. The service admits four concurrent isolated attempts.
-- The task has 64 MiB each for temporary files and `/workspace`. Only regular
+- The task has 64 MiB each for temporary files and `/workspace`, plus a private
+  128 MiB executable build directory in memory for compiled programs. Only regular
   files and directories in `/workspace` persist. Use ordinary source files,
   avoiding symlinks, hardlinks, sockets and device files there. If saving fails,
   the current session can correct the problem. Keep virtual environments and
