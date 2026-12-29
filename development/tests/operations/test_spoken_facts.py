@@ -167,4 +167,5 @@ def test_daily_rain_reply_requires_some_precipitation_evidence():
     request = facts.FactRequest("weather", _NOW.date(), "rain")
     assert facts._weather_line(request, _NOW, {"condition": "sunny"}, {}) is None
     assert facts._weather_line(request, _NOW, {"condition": "cloudy", "precipitation_probability": False}, {}) is None
-    assert "droog" in facts._weather_line(request, _NOW, {"condition": "sunny", "precipitation": 0}, {})
+    line = facts._weather_line(request, _NOW, {"condition": "sunny", "precipitation": 0}, {})
+    assert line is not None and "droog" in line

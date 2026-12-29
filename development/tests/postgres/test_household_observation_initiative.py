@@ -659,8 +659,11 @@ def test_inbox_and_journal_choose_same_subsecond_change_after_restart(postgres_e
         for event in reversed(events):
             assert store.retain(event) == "retained"
         selected = _shared(postgres_engine, tenant).next_household_observation(now=at)
-        assert selected.event_type == "household_observation_batch"
-        assert [item["source_event_id"] for item in selected.payload["observations"]] == [events[-1].source_event_id]
+        assert selected is not None and selected.event_type == "household_observation_batch"
+        observations = selected.payload["observations"]
+        assert isinstance(observations, list) and len(observations) == 1
+        latest = observations[0]
+        assert isinstance(latest, dict) and latest["source_event_id"] == events[-1].source_event_id
         assert store.retain(events[-1]) == "already_retained"
         assert _shared(postgres_engine, tenant).next_household_observation(now=at) == selected
         assert len(store._timeline.events("sensory:" + selected.source_event_id)) == 1

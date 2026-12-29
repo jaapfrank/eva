@@ -159,13 +159,14 @@ class NativeResearchTool:
         guard = require_initiative_context(turn)
         binding_reader = getattr(guard, "explicit_resume_binding", None)
         binding = binding_reader(turn) if callable(binding_reader) else None
-        if not isinstance(binding, dict):
+        spec = getattr(guard, "work_spec", None)
+        if not isinstance(binding, dict) or spec is None:
             return None
         try:
             from eva.contracts.timestamps import parse_utc_timestamp
             read = native_text().model_failed_read(
                 self, turn, events, binding.get("execution_namespace"),
-                parse_utc_timestamp(guard.work_spec.created_at), None)
+                parse_utc_timestamp(spec.created_at), None)
             if read is None:
                 return None
             raw, body, checks, _ = read

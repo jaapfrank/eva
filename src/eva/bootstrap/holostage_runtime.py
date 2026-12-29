@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any, Callable
 
 from eva.adapters.local_tokenizer import native_text
-from typing import Any, Callable
 
 from eva.adapters.connectors.holostage_speech import HoloStageSpeechBridge
 from eva.adapters.model.holostage_vision import HoloStageVisionBridge
@@ -15,6 +15,7 @@ from eva.application.conversation import (
     ConversationConflict,
     ConversationToolDescriptor,
 )
+from eva.contracts.base import JsonValue
 from eva.application.holostage import (
     PRIVATE_STAGE_CARD_KINDS,
     VALID_STAGE_CARD_KINDS,
@@ -200,7 +201,7 @@ class HoloStageConversationActions:
         mgr = self._resolve_manager(runtime)
         now = datetime.now(UTC).replace(microsecond=0)
         try:
-            output = native.stage_operation(
+            output: dict[str, JsonValue] = native.stage_operation(
                 mgr, args, op, now, VALID_STAGE_CARD_KINDS, PRIVATE_STAGE_CARD_KINDS,
                 query_or_launch_approved_cast_device,
             )

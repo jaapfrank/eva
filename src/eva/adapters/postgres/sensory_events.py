@@ -895,7 +895,8 @@ class PostgresSensoryEventStore:
         if not rows:
             return False, None
         authority = self._household_recovery_authority()
-        if authority is None:
+        binding = self._household_binding
+        if authority is None or binding is None:
             return True, None
 
         def history(thread):
@@ -911,7 +912,7 @@ class PostgresSensoryEventStore:
                     return True, None
                 events, original = history(row["thread_id"])
                 predecessor = task_runtime.engine().sensor_failure_anchor(
-                    row, events, original, authority, self._household_binding.policy_sha256)
+                    row, events, original, authority, binding.policy_sha256)
                 if predecessor is None:
                     return True, None
                 links = connection.execute(sa.select(operational_events).where(

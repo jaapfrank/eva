@@ -1758,6 +1758,8 @@ class PostgresPeopleMemoryOverview:
         first = events[0]
         queued_data = self._event_data(first)
         erasure = queued_data.get("content_erasure")
+        if erasure is not None and not isinstance(erasure, dict):
+            raise PeopleMemoryOverviewError("erased memory source proof differs")
         document = (_erased_memory_status_source(queued_data) if erasure is not None
                     else conversation_memory_document_from_outbox_data(queued_data))
         source_content_sha256 = (None if isinstance(document, _ErasedMemoryStatusSource) else

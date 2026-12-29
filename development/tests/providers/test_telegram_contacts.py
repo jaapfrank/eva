@@ -419,14 +419,20 @@ def test_shared_voice_only_explicit_verified_owner_handoff_to_loopback(monkeypat
         try:
             with private_voice_effect_scope(turn, check):
                 listing = command(provider, turn, LIST, {})
-                contacts = asyncio.run(provider.execute(listing)).details["result"]["contacts"]
-                assert len(contacts) == 1 and contacts[0]["is_caller"]
-                assert set(contacts[0]) == {"contact_ref", "identity_source", "is_caller"}
+                directory = asyncio.run(provider.execute(listing)).details["result"]
+                assert isinstance(directory, dict)
+                contacts = directory["contacts"]
+                assert isinstance(contacts, list) and len(contacts) == 1
+                own = contacts[0]
+                assert isinstance(own, dict) and own["is_caller"] is True
+                assert set(own) == {"contact_ref", "identity_source", "is_caller"}
+                contact_ref = own["contact_ref"]
+                assert isinstance(contact_ref, str) and contact_ref.startswith("telegram-contact:")
                 other_ref = next(k for k, v in provider._contacts().items() if v["principal_id"] == "namesake")
                 args = {"text": "Resultaat van de proef", "request_quote": turn.text}
                 with pytest.raises(ConversationConflict):
                     command(provider, turn, SEND, dict(args, contact_ref=other_ref))
-                req = command(provider, turn, SEND, dict(args, contact_ref=contacts[0]["contact_ref"]))
+                req = command(provider, turn, SEND, dict(args, contact_ref=contact_ref))
                 owner.chat = "telegram:102"
                 with pytest.raises(ConversationConflict):
                     asyncio.run(provider.execute(req))

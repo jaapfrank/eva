@@ -350,7 +350,7 @@ def _sibling(name):
     if spec is None or spec.loader is None:
         raise ValueError(_ERROR)
     module = util.module_from_spec(spec)
-    module._native = _native  # Shared host extension, without exposing the application path.
+    module.__dict__["_native"] = _native  # Shared host extension, without exposing the application path.
     spec.loader.exec_module(module)
     return module
 

@@ -1343,7 +1343,13 @@ def test_recovered_reply_must_match_admission_and_content():
         events.append(SimpleNamespace(event_type=record["event_type"], payload={"data": record["data"]}))
         return SimpleNamespace(phase=record["phase"], revision=len(events))
 
-    store._timeline = SimpleNamespace(transition=transition, events=lambda _: tuple(events))
+    from unittest.mock import create_autospec
+    from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline
+
+    timeline = create_autospec(PostgresOperationalTimeline, instance=True, spec_set=True)
+    timeline.transition.side_effect = transition
+    timeline.events.side_effect = lambda _: tuple(events)
+    store._timeline = timeline
     store.prepare_reply(job, reply, now=msg.occurred_at)
     assert store._prepared_reply("telegram-inbound:91") == reply
     original = events[-1].payload["data"]

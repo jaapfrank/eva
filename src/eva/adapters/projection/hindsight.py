@@ -47,6 +47,7 @@ from eva.application.memory_audience import (
     HouseholdConsentReference,
     TelegramGroupConsentReference,
 )
+from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.memory import MemoryRecall, RecalledFact
 from eva.contracts.planning import ConfirmedFact
@@ -2246,7 +2247,9 @@ class HindsightMemoryEngine:
     @staticmethod
     def _append_recalled_fact(
         query: RecallCurrentFacts, raw: dict[str, Any], metadata: dict[str, Any], fact_id: str,
-        subject_id: str, memory_type: str, trust: Any,
+        subject_id: str, memory_type: str,
+        trust: Literal["direct_user", "verified_external", "host_policy",
+                       "model_inference_unconfirmed", "legacy_unverified"],
         selected: list[RecalledFact], confirmed: list[ConfirmedFact],
     ) -> None:
         text = raw["text"]
@@ -2269,7 +2272,7 @@ class HindsightMemoryEngine:
         original_references = {"source_ref": source_ref, "evidence_ref": evidence_ref}
         source_ref = _bounded_memory_reference(source_ref)
         evidence_ref = _bounded_memory_reference(evidence_ref)
-        reference_provenance = {
+        reference_provenance: dict[str, JsonValue] = {
             key: original for key, original in original_references.items()
             if original != {"source_ref": source_ref, "evidence_ref": evidence_ref}[key]
         }
@@ -2297,37 +2300,37 @@ class HindsightMemoryEngine:
                 ranking_reason="hindsight_temporal_semantic_match",
             )
         )
+        value: dict[str, JsonValue] = {
+            "context": raw.get("context"),
+            "memory_type": memory_type,
+            "semantic_trust": trust,
+            # Event time and recall time can differ from the original statement.
+            "source_observed_at": (
+                _canonical_timestamp(raw["mentioned_at"]) if raw.get("mentioned_at") else None
+            ),
+            "text": text,
+        }
+        if query.query_purpose == "owner_memory_view":
+            entities = raw.get("entities")
+            names: list[JsonValue] = [
+                name for name in (entities if isinstance(entities, list) else [])
+                if isinstance(name, str) and 0 < len(name) <= 120
+            ]
+            value["mentioned_names"] = names[:32]
+        if observation_refs:
+            value["observation_source_refs"] = observation_refs
+        if reference_provenance:
+            value["reference_provenance"] = reference_provenance
         confirmed.append(
             ConfirmedFact(
                 fact_id=fact_id,
                 subject=subject_id,
                 predicate=f"memory.{memory_type}",
-                value={
-                    "context": raw.get("context"),
-                    "memory_type": memory_type,
-                    "semantic_trust": trust,
-                    # Event time and recall time are not the date on which
-                    # the person made a relative-date statement.
-                    "source_observed_at": (
-                        _canonical_timestamp(raw["mentioned_at"])
-                        if raw.get("mentioned_at") else None
-                    ),
-                    "text": text,
-                    **({"mentioned_names": [name for name in (raw["entities"] if isinstance(raw.get("entities"), list) else [])
-                        if isinstance(name, str) and 0 < len(name) <= 120][:32]}
-                       if query.query_purpose == "owner_memory_view" else {}),
-                    **({"observation_source_refs": observation_refs} if observation_refs else {}),
-                    **({"reference_provenance": reference_provenance}
-                       if reference_provenance else {}),
-                },
+                value=value,
                 source_ref=source_ref,
                 evidence_ref=evidence_ref,
                 observed_at=observed_at,
-                trust=(
-                    "host_policy"
-                    if trust in {"model_inference_unconfirmed", "legacy_unverified"}
-                    else trust
-                ),
+                trust=trust if trust == "direct_user" or trust == "verified_external" else "host_policy",
             )
         )
 

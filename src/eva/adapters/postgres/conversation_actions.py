@@ -18,6 +18,7 @@ from eva.adapters.postgres.durable_goals import PostgresDurableGoalStore
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict,
     CheckpointState,
+    CheckpointStatus,
     PostgresOperationalTimeline,
     TimelineEvent,
     TimelineScope,
@@ -522,7 +523,8 @@ class PostgresConversationActions:
 
     def _admit_action(self, timeline: PostgresOperationalTimeline, turn: ConversationTurn,
                       thread_id: str, data: dict[str, JsonValue], *, checkpoint: str, event_type: str,
-                      phase: str, operation_id: str, conflict: str, status: str = "active") -> tuple[TimelineEvent, ...]:
+                      phase: str, operation_id: str, conflict: str,
+                      status: CheckpointStatus = "active") -> tuple[TimelineEvent, ...]:
         """Resume a competing admission only when its complete durable payload matches."""
         try:
             timeline.create_thread(

@@ -164,7 +164,9 @@ def test_delayed_turn_cannot_inherit_future_local_or_searched_reply(channel):
     local = RecentConversationMessage("Gebruiker", "Eerder", before)
     later = RecentConversationMessage("Eva", "Later", after)
     assert with_private_continuity(runtime, turn, (local, later)) == (local,)
-    hit, = search_private_history(runtime, turn, "voorstel")
+    hits = search_private_history(runtime, turn, "voorstel")
+    assert len(hits) == 1
+    hit = hits[0]
     assert hit.occurred_at == before and "Eerste voorstel" in hit.text and "Te laat" not in hit.text
 
 

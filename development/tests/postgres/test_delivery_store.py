@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import create_autospec
+
+from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline
 
 from eva.adapters.postgres.delivery import PostgresFanoutDeliveryStore
 from eva.application.delivery import FanoutDeliveryRequest, FanoutRecipientReceipt
@@ -36,10 +39,20 @@ class Timeline:
         )
 
 
+def _store(timeline: Timeline) -> PostgresFanoutDeliveryStore:
+    port = create_autospec(PostgresOperationalTimeline, instance=True, spec_set=True)
+    port.create_thread.side_effect = timeline.create_thread
+    port.events.side_effect = timeline.events
+    port.load.side_effect = timeline.load
+    port.transition.side_effect = timeline.transition
+    store = object.__new__(PostgresFanoutDeliveryStore)
+    store._timeline = port
+    return store
+
+
 def test_store_records_one_result_per_recipient_and_exact_summary() -> None:
     timeline = Timeline()
-    store = object.__new__(PostgresFanoutDeliveryStore)
-    store._timeline = timeline  # type: ignore[attr-defined]
+    store = _store(timeline)
     request = FanoutDeliveryRequest(
         "fanout:test", "jaap", "Test", ("sink-a", "sink-b", "sink-c"), NOW
     )
@@ -80,8 +93,8 @@ def test_readback_rejects_receipt_from_another_delivery():
     import pytest
     from eva.application.delivery import FanoutDeliveryError
 
-    store = object.__new__(PostgresFanoutDeliveryStore)
-    store._timeline = timeline = Timeline()
+    timeline = Timeline()
+    store = _store(timeline)
     request = FanoutDeliveryRequest("fanout:one", "owner", "Check", ("sink",), NOW)
     store.admit(request)
     store.prepare(request, "sink")

@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from eva.application.task_runtime import engine
+from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
 
@@ -51,8 +52,8 @@ def test_household_and_attention_use_same_source_clock_or_defer():
         return SensoryEvent("home_assistant", key, "state_changed", at,
             {"entity_id": "sensor.fixture", "time_fired": stamp})
 
-    def push(item):
-        payload = {"data": {"payload": item.payload}}
+    def push(item: SensoryEvent):
+        payload: dict[str, JsonValue] = {"data": {"payload": item.payload}}
         return SimpleNamespace(occurred_at=at, payload=payload, payload_sha256=bytes.fromhex(canonical_sha256(payload)))
 
     first = event("z", "2026-12-01T00:00:00.000100Z")

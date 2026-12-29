@@ -2,8 +2,10 @@
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pytest
+from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.conversation_grounding import _fragment
 from eva.application.conversation import ConversationConflict, ConversationModelUsage, ConversationTurn
@@ -13,6 +15,7 @@ from eva.application.repository_improvements import (
 )
 from eva.application.task_runtime import engine
 from eva.application.validated_edits import FocusedAssertionResult, FocusedValidationResult, ValidatedTextEditPlan
+from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
 
 
@@ -104,7 +107,7 @@ def test_batch_terminal_state_follows_persisted_evidence(turn):
 
 
 def test_bounded_fragment_hash_covers_even_omitted_characters():
-    data = {"é": "📻", "a": "test"}
+    data: dict[str, JsonValue] = {"é": "📻", "a": "test"}
     assert _fragment(data, 7) == {"text": '{"a":"t', "source_characters": len('{"a":"test","é":"📻"}'),
                                   "truncated": True, "sha256": canonical_sha256(data)}
 
@@ -124,14 +127,15 @@ def test_repeated_request_selects_only_unique_latest_authorized_schema(turn):
 
 
 def test_replay_needs_same_initial_event_and_payload(turn):
-    from eva.adapters.postgres.conversation_actions import CheckpointConflict, PostgresConversationActions
+    from eva.adapters.postgres.conversation_actions import PostgresConversationActions
+    from eva.adapters.postgres.operational_timeline import CheckpointConflict, PostgresOperationalTimeline
 
     original = event("FILE_BATCH_ADMITTED", action_call_id="one")
-    def conflict(**kwargs):
-        raise CheckpointConflict()
+    actions = PostgresConversationActions(create_autospec(Engine, instance=True))
+    timeline = create_autospec(PostgresOperationalTimeline, instance=True)
+    timeline.create_thread.side_effect = CheckpointConflict
+    timeline.events.return_value = (original,)
 
-    actions = PostgresConversationActions(None)
-    timeline = SimpleNamespace(create_thread=conflict, events=lambda thread: (original,))
     def replay(call_id):
         return actions._admit_action(timeline, turn, "thread", {"action_call_id": call_id},
             checkpoint="admitted", event_type="FILE_BATCH_ADMITTED", phase="file_batch_admitted",
