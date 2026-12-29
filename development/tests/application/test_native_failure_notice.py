@@ -30,7 +30,8 @@ def test_explanation_requires_exact_fingerprint_and_journal():
     work = SimpleNamespace(state="needs_help", error_code="deadline_expired", error_fingerprint=PRE_CALL_DEADLINE)
     assert checked_explanation(work) is None
     work.call_id = None
-    assert "niet gestart" in checked_explanation(work)
+    explanation = checked_explanation(work)
+    assert explanation is not None and "niet gestart" in explanation
     work.state, work.error_code = "failed", "budget_exceeded"
     work.error_fingerprint = sha256(b"_StepNotStarted:step limit before dispatch").hexdigest()
     for n in (0, 1, 2, 32, 33):
