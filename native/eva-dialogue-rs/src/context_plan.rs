@@ -67,8 +67,10 @@ pub(crate) fn pages<'py>(result: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
     }
 }
 
-#[pyfunction]
-fn research_checkpoint_due(receipts: &Bound<'_, PyTuple>, actions: &Obj<'_>) -> PyResult<bool> {
+#[pyfunction(signature = (receipts, actions, *, archived_job=false))]
+fn research_checkpoint_due(
+    receipts: &Bound<'_, PyTuple>, actions: &Obj<'_>, archived_job: bool,
+) -> PyResult<bool> {
     if !actions.contains("save_work_progress")? {
         return Ok(false);
     }
@@ -93,7 +95,9 @@ fn research_checkpoint_due(receipts: &Bound<'_, PyTuple>, actions: &Obj<'_>) -> 
             return Ok(false);
         }
     }
-    Ok(false)
+    // A long unplanned investigation otherwise never gets its first reminder.
+    // Only the host-bound worker can archive and retrieve the earlier sources.
+    Ok(archived_job && reads >= 4)
 }
 
 type Progress<'py> = (Obj<'py>, HashSet<String>);

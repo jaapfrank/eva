@@ -11,7 +11,7 @@ RECEIPT_FEATURES = {
         "context_selection_rows", "working_artifact_page_calls", "deferred_read_index",
     ),
     "RECEIPT_RENDER_VERSION": ("receipt_projection", "render_receipts", "referenced_calls"),
-    "RECEIPT_INPUT_VERSION": ("receipt_pairs", "receipt_phase_input"),
+    "RECEIPT_INPUT_VERSION": ("receipt_pairs", "receipt_phase_input", "receipt_navigation"),
     "WORKING_CONTEXT_VERSION": ("retain_working_reads",),
 }
 
@@ -40,6 +40,7 @@ def engine():
             "action_names", "action_available", "action_providers", "action_continuations",
             "action_step", "action_interests", "action_pending", "action_execute", "action_explicit", "action_reuse",
             "worker_release_orders", "worker_idle_delays",
+            "background_guidance", "progress_advances", "service_fields", "receipt_failures", "only_discovery",
             "work_claim", "work_start", "work_terminal", "work_row", "work_result", "work_usage", "work_card", "work_effect",
             "spoken_numbers", "dashboard_number",
             "client_permitted", "restore_sessions", "persist_sessions", "renew_session",
@@ -71,7 +72,7 @@ def require_runtime() -> None:
     dialogue = engine()
     text = import_module("eva_text_rs")
     versions = getattr(dialogue, "DIRECT_CYCLE_VERSION", None), getattr(text, "RENDER_PARTS_VERSION", None)
-    if versions != (1, 1) or getattr(text, "SELECTION_VERSION", None) != 2 or any(
+    if versions != (1, 1) or getattr(text, "SELECTION_VERSION", None) != 3 or any(
         getattr(text, key, None) != 1 for key in ("WYOMING_VERSION", "SPEECH_PCM_VERSION", "BIOMETRICS_VERSION", "FACE_VERSION", "MODEL_ADAPTER_VERSION")
     ) or any(
         not callable(getattr(text, name, None)) for name in (

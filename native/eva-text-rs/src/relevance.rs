@@ -492,13 +492,44 @@ pub fn direct_tools(
     Ok(recent)
 }
 
+// These local tools have no individual gateway search result. Any discovery
+// receipt reopens the authorized catalog, including after an empty search.
+// Never defer cancellation, voice controls or unrecognized extensions here.
+const SECONDARY_TOOLS: &[&str] = &[
+    "save_workspace_document",
+    "read_workspace_document",
+    "list_workspace_directory",
+    "find_workspace_files",
+    "inspect_workspace_file",
+    "checkpoint_document_task",
+    "convert_text_batch_to_markdown",
+    "edit_text_file_with_focused_validation",
+    "start_document_project",
+    "get_document_project",
+    "list_document_projects",
+    "start_prepared_document_project",
+    "get_prepared_document_project",
+    "workspace_create_document_project_1",
+    "workspace_create_document_project_2",
+    "workspace_create_document_project_dynamic",
+    "get_related_work",
+    "revise_digital_work",
+    "schedule_work_resume",
+    "list_scheduled_work",
+    "list_own_initiatives",
+    "get_own_initiative_result",
+    "give_initiative_feedback",
+    "adopt_personal_interest",
+];
+
 /// The authorized set is the upper bound. Only presentation changes here.
-#[pyfunction]
+#[pyfunction(signature = (available, discoverable, receipts, preferred, *, background=false))]
 pub fn compact_catalog<'p>(
     available: &Any<'p>,
     discoverable: HashSet<String>,
     receipts: &Any<'p>,
     preferred: Option<std::collections::BTreeSet<String>>,
+    background: bool,
 ) -> PyResult<(Any<'p>, String)> {
     let names = available.extract::<Vec<String>>()?;
     let has = |key: &str| names.iter().any(|n| n == key);
@@ -516,38 +547,69 @@ pub fn compact_catalog<'p>(
     if hidden.is_empty() {
         return unchanged();
     }
+    // A discovery unlocks the whole authorized catalog for selection. Once a
+    // worker switches back to execution, retain used tools, not every schema
+    // for the rest of the job. A new search always reopens the full list.
+    let mut expanded = false;
+    let mut used = HashSet::new();
     for receipt in receipts.try_iter()? {
-        let name = receipt?.getattr("call")?.getattr("name")?;
-        if SEARCH.contains(&name.extract::<&str>()?) {
-            return unchanged();
+        let receipt = receipt?;
+        let name = receipt.getattr("call")?.getattr("name")?.extract::<String>()?;
+        if SEARCH.contains(&name.as_str()) {
+            if !background || !search {
+                return unchanged();
+            }
+            expanded = name != "use_connector_tool";
+        } else if name != "save_work_progress" {
+            expanded = false;
+            if background && search && hidden.contains(name.as_str()) {
+                let module = available.py().import("eva.application.outcome_learning")?;
+                if verified(&module, &receipt)? {
+                    used.insert(name);
+                } else {
+                    used.remove(&name);
+                    expanded = true;
+                }
+            }
         }
     }
-    let kept = names.iter().filter(|n| {
-        !hidden.contains(n.as_str()) || preferred.as_ref().is_some_and(|p| p.contains(n.as_str()))
-    });
-    let offered = pyo3::types::PyTuple::new(available.py(), kept.collect::<Vec<_>>())?;
+    if expanded || hidden.len() == used.len() {
+        return unchanged();
+    }
+    // Only the first phase of a private turn can omit extra schemas. A
+    // connector-only lookup cannot stand in for general tool discovery.
+    let first = search && preferred.is_some() && !receipts.is_truthy()?;
+    let mut local = Vec::new();
+    let mut kept = Vec::with_capacity(names.len());
+    for name in names.iter().map(String::as_str) {
+        if !preferred.as_ref().is_some_and(|p| p.contains(name)) {
+            if hidden.contains(name) && !used.contains(name) {
+                continue;
+            }
+            if first && SECONDARY_TOOLS.contains(&name) {
+                local.push(name);
+                continue;
+            }
+        }
+        kept.push(name);
+    }
+    let offered = pyo3::types::PyTuple::new(available.py(), kept)?;
     let mut guidance = String::new();
     if search {
-        guidance.push_str("\nUse a suitable offered tool directly. If its schema is hidden, call discover_tools with its exact name or a few task keywords. Then check the expanded tools, even if the search is empty. A match never grants permission. Only use offered actions. ");
-        match preferred {
-            None => {
-                guidance += &format!(
-                    "Deferred names include {}. ",
-                    hidden.into_iter().take(24).collect::<Vec<_>>().join(", ")
-                )
-            }
-            Some(items) if !items.is_empty() => {
-                guidance += &format!(
-                    "Relevant offered tools include {}. ",
-                    items.into_iter().collect::<Vec<_>>().join(", ")
-                );
-            }
-            _ => {}
+        guidance.push_str("\nUse offered tools directly. For missing schemas call discover_tools by name or keywords, then check expanded tools even after empty results. Matches grant no permissions. Only use offered actions. ");
+        if !local.is_empty() {
+            guidance += &format!("Also revealed on discovery: {}. ", local.join(", "));
+        }
+        if preferred.is_none() {
+            guidance += &format!(
+                "Deferred names include {}. ",
+                hidden.into_iter().filter(|n| !used.contains(*n)).take(24).collect::<Vec<_>>().join(", ")
+            );
         }
     }
     if connectors {
-        guidance.push_str("\nConnector discovery is optional, not a startup check. For an unidentified MCP connector, use manage_connected_services status and discover_connector_tools, then use_connector_tool. Full MCP tool schemas are available through discovery. A missing MCP entry does not establish missing access. ");
+        guidance.push_str("\nConnector discovery is optional, not a startup check. For unknown MCP connectors use manage_connected_services status, discover_connector_tools, then use_connector_tool. Full MCP tool schemas are available through discovery. ");
     }
-    guidance.push_str("Check relevant current provider sources before declaring access missing. An existing indirect connection may suffice. A remembered failure is not current evidence. For ordinary social conversation, answer directly without checking tools or resuming work.");
+    guidance.push_str("Before denying access, check current providers including indirect connections, regardless of earlier failures or missing MCP entries. For social conversation, answer directly without tools or resuming work.");
     Ok((offered.into_any(), guidance))
 }

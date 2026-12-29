@@ -72,6 +72,10 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
         working_budget::retain_working_reads,
         module
     )?)?;
+    module.add_function(wrap_pyfunction!(
+        receipt_input::receipt_navigation,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(receipt_input::receipt_pairs, module)?)?;
     module.add_function(wrap_pyfunction!(
         receipt_input::receipt_phase_input,

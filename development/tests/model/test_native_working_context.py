@@ -106,3 +106,41 @@ def test_failed_estimate_is_not_replayed(engine, rows, monkeypatch):
     with pytest.raises(RuntimeError, match="unavailable vocabulary"):
         _restore(model, rows, (rows[0], rows[-2]))
     assert count == [1]
+
+
+def test_scoped_archive_does_not_refill_the_window_after_progress(rows):
+    from eva.adapters.model.pydantic_conversation import _input_tokenizer, ordinary_length
+    from eva.contracts.canonical_json import canonical_json_bytes
+    model = object.__new__(Model)
+    model._resource_budget = SimpleNamespace(max_input_tokens=65536)
+    original = _raw(rows)
+    prior = (rows[0], rows[-2])
+    full = _restore(model, rows, prior)
+    compact = model._retain_working_reads(
+        rows, prior, rows[-1], prompt="Question", instructions="Use retained evidence.",
+        tools=(), compact_history=True)
+    assert compact == (rows[0], rows[4], rows[-2])
+    assert _raw(rows) == original
+
+    def tokens(actions):
+        body = model._phase_admission_body(
+            prompt="Question", instructions="Use retained evidence.", tools=(),
+            prior_actions=actions, completed_action=rows[-1])
+        return ordinary_length(_input_tokenizer(), canonical_json_bytes(body).decode())
+
+    base = tokens(prior)
+    assert tokens(compact) - base < (tokens(full) - base) / 2
+
+
+def test_scoped_archive_preserves_authored_pages_and_current_phase():
+    model = object.__new__(Model)
+    model._resource_budget = SimpleNamespace(max_input_tokens=65536)
+    source = _version("Synthetic")
+    pages = tuple(source.page(f"page-{n}", offset=2000 * n, limit=1100) for n in range(4))
+    saved = _working_note("checkpoint", 2, "Use verified earlier evidence.")
+    history = (source.write, source.read, *pages[:2], saved, *pages[2:], _latest())
+    prior = (source.write, source.read, saved)
+    restored = model._retain_working_reads(
+        history, prior, history[-1], prompt="Question", instructions="Use retained evidence.",
+        tools=(), compact_history=True)
+    assert restored == history[:-1]

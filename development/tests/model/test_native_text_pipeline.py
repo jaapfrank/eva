@@ -6,7 +6,7 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 from eva.adapters.model import openai_codex_provider as provider
-from eva_text_rs import direct_tools
+from eva_text_rs import compact_catalog, direct_tools
 from eva.adapters.projection import hindsight
 
 
@@ -130,3 +130,48 @@ def test_optional_sse_space_cannot_hide_a_contradiction(separator, pattern):
             instance.feed(bytes([byte]))
         instance.finish()
     assert instance.terminal is None
+
+
+def test_private_catalog_defers_only_unmatched_specialists_until_discovery():
+    names = ("discover_tools", "read_workspace_document", "get_document_project",
+             "stop_document_project", "speak_and_continue", "custom_extension", "gateway_tool")
+    deferred = frozenset({"gateway_tool"})
+    preferred = frozenset({"read_workspace_document", "not_authorized"})
+    offered, guidance = compact_catalog(names, deferred, (), preferred)
+    assert offered == (names[0], names[1], *names[3:6])
+    assert "get_document_project" in guidance
+    assert "not_authorized" not in guidance
+    # A local schema must return even if the gateway reports zero hits.
+    receipt = SimpleNamespace(call=SimpleNamespace(name="discover_tools"), result=[])
+    assert compact_catalog(names, deferred, (receipt,), preferred) == (names, "")
+    receipt.call.name = "speak_and_continue"
+    assert compact_catalog(names, deferred, (receipt,), preferred)[0] == names[:-1]
+    assert compact_catalog(names, deferred, (), None)[0] == names[:-1]
+    assert compact_catalog(names, frozenset(), (), preferred) == (names, "")
+    assert compact_catalog(names[1:], deferred, (), preferred) == (names[1:], "")
+
+
+def test_connector_only_catalog_keeps_local_specialists_direct():
+    names = ("connect_service", "manage_connected_services", "discover_connector_tools",
+             "use_connector_tool", "get_document_project", "gateway_tool")
+    offered, _ = compact_catalog(names, frozenset({"gateway_tool"}), (), frozenset())
+    assert offered == names[:-1]
+
+
+def test_background_catalog_follows_selection_and_reopens_without_restoring_revoked_tools():
+    names = ("discover_tools", "use_connector_tool", "save_work_progress", "a", "b", "c")
+    deferred = frozenset({"a", "b", "c"})
+
+    def menu(*actions, allowed=names, background=True):
+        history = tuple(SimpleNamespace(call=SimpleNamespace(name=name), output={"status": "verified"})
+                        for name in actions)
+        return compact_catalog(allowed, deferred, history, None, background=background)[0]
+
+    search = "discover_tools"
+    assert menu(search, "save_work_progress") == names
+    assert menu(search, "a") == names[:4]
+    assert menu(search, "a", search) == names
+    assert menu(search, "a", search, "b") == names[:5]
+    assert menu(search, "a", "use_connector_tool", "save_work_progress") == names[:4]
+    assert menu(search, "a", allowed=names[:3] + ("b",)) == names[:3]
+    assert menu(search, "a", background=False) == names

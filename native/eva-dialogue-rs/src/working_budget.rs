@@ -14,6 +14,7 @@ fn latest<'py>(body: &Obj<'py>) -> PyResult<Bound<'py, PyList>> {
 }
 
 #[pyfunction]
+#[pyo3(signature=(adapter, receipts, prior, completed, prompt, instructions, tools, compact_history=false))]
 pub(crate) fn retain_working_reads<'py>(
     adapter: &Obj<'py>,
     receipts: &Tuple<'py>,
@@ -22,6 +23,7 @@ pub(crate) fn retain_working_reads<'py>(
     prompt: &Obj<'py>,
     instructions: &Obj<'py>,
     tools: &Obj<'py>,
+    compact_history: bool,
 ) -> PyResult<Tuple<'py>> {
     let py = receipts.py();
     let budget = adapter.getattr("_resource_budget")?;
@@ -63,7 +65,15 @@ pub(crate) fn retain_working_reads<'py>(
     drop(baseline);
 
     let mut accepted = Vec::new();
+    // A saved plan already carries the findings. In scoped archive mode
+    // restore only the newest fitting historical read for continuity. Keep
+    // authored document material and post-checkpoint observations eligible.
+    let mut restored_history = false;
     for at in plan.ordered {
+        let historical = compact_history && plan.historical.contains(&at);
+        if historical && restored_history {
+            continue;
+        }
         let receipt = receipts.get_item(at)?;
         let (args, output) = match plan.pairs.remove(&at) {
             Some(pair) => pair,
@@ -76,6 +86,7 @@ pub(crate) fn retain_working_reads<'py>(
         let cost = tokens(pair.as_any())?;
         if cost <= available {
             accepted.push(at);
+            restored_history |= historical;
             available -= cost;
         }
     }

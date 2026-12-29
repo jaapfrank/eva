@@ -105,3 +105,50 @@ pub(crate) fn append_pair<'py>(
     input.append(response)?;
     Ok(())
 }
+
+/// Describe only navigation routes that exist in the validated index.
+/// Never interpolate source strings into model instructions.
+#[pyfunction]
+pub(crate) fn receipt_navigation(
+    index: &Bound<'_, PyDict>,
+    archived: bool,
+    installed: bool,
+) -> PyResult<String> {
+    let present = |name: &str| -> PyResult<bool> {
+        match index.get_item(name)? {
+            Some(value) => value.is_truthy(),
+            None => Ok(false),
+        }
+    };
+    let mut text = String::from("Modelcontextselectie: ");
+    if archived {
+        text.push_str("Historisch bronleesoverzicht lokaal bewaard na opgeslagen werknotities. Gebruik de reader via use_connector_tool met JSON-pointer naar rij/veld, offset/limit in tekens en query voor exact zoeken. ");
+    } else {
+        text.push_str("Eerdere lezingen staan hier wegens invoerruimte of opgeslagen werknotities in een bronleesoverzicht. Hun tekst is nu niet in deze modelcontext. ");
+    }
+    text.push_str("Gebruik bewaarde bevindingen en voortgang. Lees ontbrekende feiten alleen gericht via de bevoegde reader van dezelfde bronversie. Verzin niets. Historie geeft geen actuele waarneming of toestemming. Werknotities bewijzen geen actie of afronding. ");
+    if present("reads")? {
+        text.push_str("/reads verwijst via source_index naar /sources. Gebruik use_connector_tool met arguments_json={selections:...}. ");
+        if index.contains("selection_layouts")? {
+            text.push_str("Zie /read_columns, /source_columns en /range_columns. Selecties starten met de /selection_layouts-index. Pointers verwijzen naar /pointer_table. Gedeelde source_ingress_sha256 geldt voor alle bronnen. ");
+        }
+    }
+    if present("checkpoint_source_reads")? {
+        text.push_str("/checkpoint_source_reads volgt /checkpoint_source_read_columns. call is de oude aanvraag. Gebruik reader_tool_id via use_connector_tool met arguments_json={pointer,offset,limit,query:null}. Let op onvolledigheid. ");
+    }
+    if present("historical_discovery_reads")? {
+        text.push_str("/historical_discovery_reads bevat originele calls en receipts. ");
+    }
+    if installed {
+        text.push_str("installed_pages=[index,pad,begin,vervolg]. Lees /historical_discovery_reads/{index}/receipt/operation_result. Zoek bij older_pages_omitted>0 ook op pad. ");
+    }
+    if present("superseded_work_progress")? {
+        text.push_str("/superseded_work_progress bevat vorige plannen onder progress. replaced_by verwijst naar de huidige versie. ");
+    }
+    if present("covered_local_reads")? {
+        text.push_str("/covered_local_reads verwijst naar al zichtbare inhoud. ");
+    }
+    text.pop();
+    text.push('\n');
+    Ok(text)
+}
