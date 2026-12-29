@@ -43,6 +43,22 @@ service and leaves task state intact. During upgrades keep the same image until
 existing work finishes. Receipts bind to the image and do not replay under a
 different image.
 
+## Updating an existing image
+
+Use a maintenance window. Pause new task admission, wait for **all** ongoing
+tasks to finish and resolve any abandoned programming containers. Keep the
+old image locally for rollback. Build and test the new image as above, then
+run the following command with its immutable local image ID.
+
+```sh
+sudo bash deploy/programming-workspace/update-image.sh "$image"
+```
+
+The updater saves the previous ID beside the configuration, switches only the
+image and restores the previous ID if startup fails. It leaves the token,
+workspaces and receipts untouched. Probe a fresh workspace before resuming
+admission. To revert later, repeat this procedure with the saved image ID.
+
 ## Rust
 
 The image includes Debian rustc, Cargo and a C linker. Use `cargo test --offline`
