@@ -374,5 +374,7 @@ forms = worker['_sibling']('website_forms')
 forms._matches(b'name=ok', {'expected': {'name': 'ok'}, 'hidden': []})
 assert 'eva' not in sys.modules
 """
-    subprocess.run([sys.executable, "-I", "-B", "-c", script, forms._native().__file__, site.__file__],
+    path = forms._native().__file__
+    assert path and site.__file__
+    subprocess.run([sys.executable, "-I", "-B", "-c", script, path, site.__file__],
                    check=True, cwd=tmp_path, timeout=15)

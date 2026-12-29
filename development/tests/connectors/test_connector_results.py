@@ -522,7 +522,7 @@ def test_ancestor_presentation_reaches_sdk_wire_without_rewriting_newest_receipt
     reader = earlier["retained_action_body"]["reader"]
     single, batch = reader["arguments_schema"]["oneOf"]
     assert batch["properties"]["selections"]["items"] == {"$ref": "#/oneOf/0"}
-    sealed = projected.model_output["ancestor_model_projection"]["manifest"]["reader"]
+    sealed = json.loads(_encoded(projected.model_output))["ancestor_model_projection"]["manifest"]["reader"]
     assert sealed["arguments_schema"]["oneOf"][1]["properties"]["selections"]["items"] == single
     assert reader["tool_id"] == sealed["tool_id"]
     call = next(part for part in bounded["input"] if part.get("call_id") == original.call.call_id and part["type"] == "function_call")

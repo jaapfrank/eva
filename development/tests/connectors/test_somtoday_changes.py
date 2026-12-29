@@ -219,6 +219,8 @@ def test_identical_repeated_results_are_not_assigned_to_the_wrong_row(tmp_path):
 
 
 def test_isolated_browser_loads_installed_native_policy_without_project(tmp_path):
+    module_path = source.engine().__file__
+    assert module_path and source.__file__
     subprocess.run([sys.executable, "-I", "-B", "-c", (
         "import runpy,sys;"
         "paths=list(sys.path);"
@@ -227,7 +229,7 @@ def test_isolated_browser_loads_installed_native_policy_without_project(tmp_path
         "assert m['table_records']('lessons',['Datum','Vak','Tijd'],[['1 mei','Engels','09:00']])"
         "==[dict(when='1 mei 09:00',subject='Engels')];"
         "assert 'eva' not in sys.modules and paths==sys.path"
-    ), str(Path(source.engine().__file__).resolve()), str(Path(source.__file__).resolve())],
+    ), str(Path(module_path).resolve()), str(Path(source.__file__).resolve())],
         cwd=tmp_path, check=True, timeout=10)
 
 

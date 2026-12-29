@@ -96,7 +96,8 @@ def _native():
     _require(sys.flags.isolated and sys.implementation.name == "cpython" and sys.version_info >= (3, 12))
     _require(len(sys.argv) == 2 and os.path.isabs(sys.argv[1]))
     spec = util.spec_from_file_location("eva_text_rs", sys.argv[1])
-    _require(spec is not None and isinstance(spec.loader, ExtensionFileLoader))
+    if spec is None or not isinstance(spec.loader, ExtensionFileLoader):
+        raise ValueError(_UNAVAILABLE)
     module = util.module_from_spec(spec)
     spec.loader.exec_module(module)
     _require(getattr(module, "INTERFACE_VERSION", None) == 1 and callable(getattr(module, "form_submission", None)))

@@ -83,10 +83,13 @@ def test_namesake_read_requires_an_account_of_every_source():
     from eva.providers.learned_controls import first_read_result
 
     call = ConversationActionCall("eva_source_live_multi_1", "home", {"operation": "read_status", "target": "Kas"})
-    data = {"status": "partial", "operation": "read_status", "matched_count": 2, "unknown_count": 1,
+    from eva.contracts.base import JsonValue
+    data: dict[str, JsonValue] = {"status": "partial", "operation": "read_status", "matched_count": 2, "unknown_count": 1,
             "entities": [{"name": "Kas", "state": "on"}], "sources_unavailable": ["kas"]}
     assert first_read_result(None, ConversationActionReceipt(call, data), "home") == (
         "Ik zie Kas dubbel. Eén bron meldt aan, de andere is onbereikbaar."
     )
-    for change in ({"matched_count": 3}, {"unknown_count": 0}, {"sources_unavailable": ["kas noord"]}):
-        assert first_read_result(None, ConversationActionReceipt(call, data | change), "home") is None
+    changes: list[dict[str, JsonValue]] = [{"matched_count": 3}, {"unknown_count": 0}, {"sources_unavailable": ["kas noord"]}]
+    for change in changes:
+        changed: dict[str, JsonValue] = {**data, **change}
+        assert first_read_result(None, ConversationActionReceipt(call, changed), "home") is None

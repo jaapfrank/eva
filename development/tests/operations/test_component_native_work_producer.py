@@ -888,7 +888,7 @@ def test_cache_key_does_not_identify_physical_requests(setup, tmp_path, monkeypa
     from eva.adapters.model import openai_codex_provider as provider, pydantic_conversation as models
 
     guard = accounting(setup, tmp_path)
-    guard.native_projection_check = lambda: ({"source_sha256": setup.identity["source_sha256"]}, "literal")
+    monkeypatch.setattr(guard, "native_projection_check", lambda: ({"source_sha256": setup.identity["source_sha256"]}, "literal"))
     sent = []
 
     def respond(request, **kwargs):
@@ -903,16 +903,19 @@ def test_cache_key_does_not_identify_physical_requests(setup, tmp_path, monkeypa
         body = {"model": "gpt-6-astra", "reasoning": {"effort": "medium"}, "input": "literal", **extra}
         return Request("https://example.invalid/responses", data=p.canonical(body), headers={"session-id": "shared"})
 
+    def send(req):
+        return models.open_research_response(req, deadline=time.monotonic() + 10, maximum_bytes=8192)
+
     guard.install()
     try:
         with guard.case(setup.identity):
             first = request()
-            models.open_research_response(first)
+            send(first)
             with pytest.raises(p.ComponentWorkProductionError, match="identity replay"):
-                models.open_research_response(first)
-            models.open_research_response(request())
+                send(first)
+            send(request())
             with pytest.raises(p.ComponentWorkProductionError, match="pre-dispatch"):
-                models.open_research_response(request(tools=[{"type": "web_search"}]))
+                send(request(tools=[{"type": "web_search"}]))
         assert len(sent) == 2
         with guard._ledger() as state:
             assert len({r["request_id"] for r in state["requests"]}) == 2
