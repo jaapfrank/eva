@@ -113,7 +113,50 @@ fn enroll_vectors(
     })
 }
 
-use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyTuple};
+
+// Direct embeddings use ECAPA for 192 values. Sherpa labels its own audio
+// features explicitly. Both enrollment and matching use the same dimension map.
+#[pyfunction(signature=(values, enrolling=false))]
+fn speaker_embedding<'p>(
+    values: &Bound<'p, PyAny>,
+    enrolling: bool,
+) -> PyResult<(&'static str, Bound<'p, PyTuple>)> {
+    let dim = if values.is_instance_of::<PyList>() || values.is_instance_of::<PyTuple>() {
+        values.len()?
+    } else {
+        0
+    };
+    let Some(&(space, _)) = neural::SPACES.iter().find(|(_, n)| *n == dim) else {
+        return Err(PyValueError::new_err(if enrolling {
+            "Stem-embedding moet 64-D (DSP) of 192/256/512-D (Neuraal) zijn"
+        } else {
+            "Stem-embedding moet 64-D of 192/256/512-D zijn"
+        }));
+    };
+    let mut row = [0.0_f64; 512];
+    let row = &mut row[..dim];
+    let invalid = || PyValueError::new_err("voiceprint vector contains non-finite value");
+    let mut parts = values.try_iter()?;
+    for x in row.iter_mut() {
+        let v = parts.next().ok_or_else(invalid)??;
+        if !(v.is_instance_of::<PyFloat>() || v.is_instance_of::<PyInt>())
+            || v.is_instance_of::<PyBool>()
+        {
+            return Err(invalid());
+        }
+        *x = v.extract()?;
+        if !x.is_finite() {
+            return Err(invalid());
+        }
+    }
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    enroll::normalize(row)
+        .ok_or_else(|| PyValueError::new_err("voiceprint vector norm must be positive"))?;
+    Ok((space, PyTuple::new(values.py(), row.iter().copied())?))
+}
 
 // Mirror the compensated float summation in Python 3.12. Single ulps at
 // the similarity and separation boundaries must not change a decision.
@@ -472,6 +515,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(face_confirmed, m)?)?;
     m.add("BIOMETRICS_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(features, m)?)?;
+    m.add_function(wrap_pyfunction!(speaker_embedding, m)?)?;
     m.add_function(wrap_pyfunction!(speaker_spaces, m)?)?;
     m.add_function(wrap_pyfunction!(speaker_score, m)?)?;
     m.add_function(wrap_pyfunction!(enroll_vectors, m)?)

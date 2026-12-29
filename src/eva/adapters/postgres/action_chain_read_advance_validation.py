@@ -1,7 +1,6 @@
 """Reload validation for read-proof-driven action-chain step advances."""
 
 from __future__ import annotations
-from eva.contracts.timestamps import format_utc_timestamp as _format_timestamp
 
 from datetime import datetime
 from typing import Any, Sequence
@@ -12,15 +11,16 @@ import sqlalchemy as sa
 from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
-    operational_events,
 )
 from eva.adapters.postgres.action_chain_validation_common import (
+    latest_event,
+    select_scoped,
+    release_events,
+    advance_context,
     validated_released_step_ids,
 )
 from eva.application.action_chain import action_chain_thread_id
-from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.execution import ReadAttempt, ReadObservation
-from eva.contracts.lifecycle import AttentionWake
 from eva.contracts.planning import ValidatedPlan
 
 
@@ -48,25 +48,15 @@ def validate_action_chain_read_advances(
         if row.effect_class == "read" and row.state == "succeeded"
     }
     root_thread_id = action_chain_thread_id(plan)
-    events = connection.execute(
-        sa.select(operational_events)
-        .where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
-            operational_events.c.thread_id == root_thread_id,
-            operational_events.c.event_type
-            == "ACTION_CHAIN_READ_DEPENDENCIES_RELEASED",
-        )
-        .order_by(operational_events.c.sequence)
-    ).all()
+    events = release_events(connection, scope, root_thread_id, "read")
     if len(events) != len(completed_reads):
         raise corrupt("succeeded read advance cardinality differs")
 
     seen: set[UUID] = set()
     context_by_sequence: dict[int, dict[str, object]] = {}
     for event in events:
-        context = _validated_event_context(
-            event,
+        context = advance_context(
+            "read", event,
             plan_id=plan_id,
             plan=plan,
             root_thread_id=root_thread_id,
@@ -117,14 +107,7 @@ def validate_action_chain_read_advances(
         raise corrupt("dependent step progress lacks one read advance")
 
     latest = connection.execute(
-        sa.select(operational_events)
-        .where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
-            operational_events.c.thread_id == root_thread_id,
-        )
-        .order_by(operational_events.c.sequence.desc())
-        .limit(1)
+        latest_event(scope, root_thread_id)
     ).one()
     current_context = root_current.get("transition_context")
     if latest.event_type == "ACTION_CHAIN_READ_DEPENDENCIES_RELEASED":
@@ -140,62 +123,6 @@ def validate_action_chain_read_advances(
     return None
 
 
-def _validated_event_context(
-    event: sa.Row,
-    *,
-    plan_id: UUID,
-    plan: ValidatedPlan,
-    root_thread_id: str,
-    corrupt: type[RuntimeError],
-) -> dict[str, object]:
-    payload = event.payload
-    if (
-        event.operation_id != root_thread_id
-        or set(payload) != {"checkpoint", "data"}
-        or canonical_sha256(payload) != bytes(event.payload_sha256).hex()
-    ):
-        raise corrupt("read advance event envelope differs")
-    checkpoint = payload.get("checkpoint")
-    data = payload.get("data")
-    if not isinstance(checkpoint, dict) or not isinstance(data, dict):
-        raise corrupt("read advance event payload is invalid")
-    expected_checkpoint = {
-        "checkpoint_id": str(event.checkpoint_id),
-        "deadline": plan.deadline,
-        "last_error_fingerprint": None,
-        "operation_id": root_thread_id,
-        "phase": "action_chain_continuation",
-        "retry_count": 0,
-        "revision": int(event.sequence),
-        "status": "active",
-        "updated_at": _format_timestamp(event.occurred_at),
-    }
-    attention_payload = data.get("attention")
-    context = data.get("transition_context")
-    try:
-        attention = AttentionWake.model_validate(attention_payload)
-    except ValueError as error:
-        raise corrupt("read advance attention is invalid") from error
-    if (
-        checkpoint != expected_checkpoint
-        or not isinstance(context, dict)
-        or set(data)
-        != {
-            "attention",
-            "attention_payload_sha256",
-            "attention_revision",
-            "plan_id",
-            "transition_context",
-        }
-        or attention.state not in {"pending", "waiting"}
-        or data.get("attention_payload_sha256") != canonical_sha256(attention)
-        or data.get("attention_revision") != event.sequence
-        or data.get("plan_id") != str(plan_id)
-    ):
-        raise corrupt("read advance attention binding differs")
-    return dict(context)
-
-
 def _validate_read_proof(
     connection: sa.Connection,
     scope: TimelineScope,
@@ -208,16 +135,12 @@ def _validate_read_proof(
     attempt_id = uuid5(read_row.read_intent_id, "read-attempt:1")
     observation_id = uuid5(attempt_id, "observation:v1")
     attempt_row = connection.execute(
-        sa.select(read_attempts).where(
-            read_attempts.c.tenant_id == scope.tenant_id,
-            read_attempts.c.installation_id == scope.installation_id,
+        select_scoped(read_attempts, scope).where(
             read_attempts.c.read_attempt_id == attempt_id,
         )
     ).one_or_none()
     observation_row = connection.execute(
-        sa.select(read_observations).where(
-            read_observations.c.tenant_id == scope.tenant_id,
-            read_observations.c.installation_id == scope.installation_id,
+        select_scoped(read_observations, scope).where(
             read_observations.c.observation_id == observation_id,
             read_observations.c.read_attempt_id == attempt_id,
         )

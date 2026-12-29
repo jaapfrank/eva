@@ -30,13 +30,16 @@ pub(crate) fn skill_instructions<'p>(
         lines.push(line);
     }
     if builder {
-        lines.push(rules.getattr(if voice {
+        let guidance = rules.getattr(if voice {
             "SKILL_GUIDANCE"
         } else if reuse {
             "REUSE_GUIDANCE"
         } else {
             "DEVELOPMENT_GUIDANCE"
-        })?);
+        })?;
+        if !context.contains(&guidance)? {
+            lines.push(guidance);
+        }
     }
     PyTuple::new(py, lines)
 }

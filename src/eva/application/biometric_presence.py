@@ -49,9 +49,7 @@ SHIELD_HOLD_SECONDS = 25.0
 
 MAX_PCM_BYTES = 320_000  # 10 seconds at 16 kHz mono s16le
 PCM_SAMPLE_RATE = 16_000
-NATIVE_VOICEPRINT_DIM = 64
 ECAPA_VOICEPRINT_DIM = 192
-SHERPA_VOICEPRINT_DIMS: frozenset[int] = frozenset({192, 256, 512})
 _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{1,79}$")
 MIN_SPEECH_PCM_BYTES = 8_000  # 0.25s @ 16 kHz mono s16le of Silero-confirmed speech
 SUSTAINED_WHISPER_SECONDS = 0.35  # Silero-confirmed human speech >= 0.35s always scored fail-closed
@@ -114,18 +112,7 @@ def _atomic_write_json_0600(directory: Path, prefix: str, target: Path, payload:
 def _normalize_vector(values: list[float] | tuple[float, ...], expected_dim: int) -> tuple[float, ...]:
     if not isinstance(values, (list, tuple)) or len(values) != expected_dim:
         raise ValueError(f"voiceprint vector must contain {expected_dim} finite floats")
-    out: list[float] = []
-    sq_sum = 0.0
-    for item in values:
-        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(float(item)):
-            raise ValueError("voiceprint vector contains non-finite value")
-        val = float(item)
-        out.append(val)
-        sq_sum += val * val
-    norm = math.sqrt(sq_sum)
-    if not math.isfinite(norm) or norm <= 1e-9:
-        raise ValueError("voiceprint vector norm must be positive")
-    return tuple(v / norm for v in out)
+    return _biometrics().speaker_embedding(values)[1]
 
 
 _ONNX_ECAPA_LOCK = threading.Lock()
@@ -392,33 +379,8 @@ class LocalSpeakerBiometrics:
         allowed = self._active_household_map(ts)
         if member_id not in allowed:
             raise PermissionError("Steminscriptie is uitsluitend toegestaan voor actieve gezinsleden")
-        dim = len(embedding) if isinstance(embedding, (list, tuple)) else 0
-        if dim not in (NATIVE_VOICEPRINT_DIM, ECAPA_VOICEPRINT_DIM, *SHERPA_VOICEPRINT_DIMS):
-            raise ValueError("Stem-embedding moet 64-D (DSP) of 192/256/512-D (Neuraal) zijn")
-        space = (
-            "dsp64"
-            if dim == NATIVE_VOICEPRINT_DIM
-            else ("ecapa192" if dim == ECAPA_VOICEPRINT_DIM else f"sherpa{dim}")
-        )
-        vec = _normalize_vector(embedding, dim)
+        space, vec = _biometrics().speaker_embedding(embedding, enrolling=True)
         return self._enroll(member_id, [(space, vec, {"source": space})], ts, now, allowed[member_id])
-
-    def _upsert_vector(
-        self,
-        *,
-        member_id: str,
-        display_name: str,
-        space: str,
-        vector: tuple[float, ...],
-        meta: dict[str, Any],
-        now: datetime,
-    ) -> dict[str, Any]:
-        with self._locked():
-            state = self._enrollment_state()
-            result = self._update_space(state, member_id=member_id, display_name=display_name,
-                                        space=space, vector=vector, meta=meta, now=now)
-            self._write_unlocked(state)
-            return result
 
     @staticmethod
     def _update_space(
@@ -459,46 +421,27 @@ class LocalSpeakerBiometrics:
             prev_exemplars[slot] = rounded
         else:
             prev_exemplars.append(rounded)
-        new_f0 = meta.get("f0_median_hz")
-        old_f0 = existing.get("f0_median_hz") if isinstance(existing, dict) else None
-        resolved_f0: float | None = None
-        if isinstance(new_f0, (int, float)) and 65.0 <= float(new_f0) <= 380.0:
-            if isinstance(old_f0, (int, float)) and 65.0 <= float(old_f0) <= 380.0:
-                resolved_f0 = round(0.65 * float(old_f0) + 0.35 * float(new_f0), 1)
-            else:
-                resolved_f0 = round(float(new_f0), 1)
-        elif isinstance(old_f0, (int, float)) and 65.0 <= float(old_f0) <= 380.0:
-            resolved_f0 = round(float(old_f0), 1)
 
+        def pitch(record: dict[str, Any]) -> float | None:
+            value = record.get("f0_median_hz")
+            return float(value) if isinstance(value, (int, float)) and 65.0 <= float(value) <= 380.0 else None
+
+        prior, current = pitch(existing or {}), pitch(meta)
+        estimate = 0.65 * prior + 0.35 * current if prior is not None and current is not None else current or prior
+        stamp = _iso(now)
         space_doc: dict[str, Any] = {
             "vector": [round(v, 6) for v in new_vec],
             "exemplars": prev_exemplars[-10:],
             "samples": count,
-            "updated_at": _iso(now),
+            "updated_at": stamp,
         }
-        if resolved_f0 is not None:
-            space_doc["f0_median_hz"] = resolved_f0
+        if estimate is not None:
+            space_doc["f0_median_hz"] = entry["f0_median_hz"] = round(estimate, 1)
         spaces[space] = space_doc
-        if resolved_f0 is not None:
-            entry["f0_median_hz"] = resolved_f0
-        entry.update(
-            {
-                "member_id": member_id,
-                "display_name": display_name,
-                "spaces": spaces,
-                "updated_at": _iso(now),
-            }
-        )
+        entry.update(member_id=member_id, display_name=display_name, spaces=spaces, updated_at=stamp)
         profiles[member_id] = entry
-        state["profiles"] = profiles
-        return {
-            "member_id": member_id,
-            "display_name": display_name,
-            "space": space,
-            "samples": count,
-            "updated_at": _iso(now),
-            "meta": meta,
-        }
+        return dict(member_id=member_id, display_name=display_name, space=space,
+                    samples=count, updated_at=stamp, meta=meta)
 
     def delete_voiceprint(self, member_id: str) -> bool:
         with self._locked():
@@ -621,15 +564,7 @@ class LocalSpeakerBiometrics:
         self, embedding: list[float] | tuple[float, ...], *, now: datetime | None = None
     ) -> dict[str, Any]:
         ts = _utc_now(now)
-        dim = len(embedding) if isinstance(embedding, (list, tuple)) else 0
-        if dim not in (NATIVE_VOICEPRINT_DIM, ECAPA_VOICEPRINT_DIM, *SHERPA_VOICEPRINT_DIMS):
-            raise ValueError("Stem-embedding moet 64-D of 192/256/512-D zijn")
-        space = (
-            "dsp64"
-            if dim == NATIVE_VOICEPRINT_DIM
-            else ("ecapa192" if dim == ECAPA_VOICEPRINT_DIM else f"sherpa{dim}")
-        )
-        vec = _normalize_vector(embedding, dim)
+        space, vec = _biometrics().speaker_embedding(embedding, enrolling=False)
         return self._match_vector(vec, space=space, now=ts)
 
     @staticmethod

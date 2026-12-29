@@ -10,7 +10,12 @@ from uuid import UUID, uuid5
 import sqlalchemy as sa
 
 from eva.adapters.postgres.catalog import metadata
-from eva.adapters.postgres.action_chain_validation_common import parse_provider_result
+from eva.adapters.postgres.action_chain_validation_common import (
+    connector_envelope,
+    latest_event,
+    select_scoped,
+    parse_provider_result,
+)
 from eva.adapters.postgres.action_chain_effect_readback_validation import (
     validate_action_chain_effect_readback_preparation,
 )
@@ -24,7 +29,7 @@ from eva.adapters.postgres.operational_timeline import (
     operational_events,
 )
 from eva.contracts.canonical_json import canonical_sha256
-from eva.contracts.connector import ConnectorEnvelope, ConnectorManifest
+from eva.contracts.connector import ConnectorManifest
 from eva.contracts.connector_rpc import (
     ConnectorInitializeRequest,
     ConnectorInvokeRequest,
@@ -136,19 +141,10 @@ def validate_action_chain_effect_history(
     """Validate authorization, call claim and any terminal provider result."""
 
     latest = connection.execute(
-        sa.select(operational_events)
-        .where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
-            operational_events.c.thread_id == operation_id,
-        )
-        .order_by(operational_events.c.sequence.desc())
-        .limit(1)
+        latest_event(scope, operation_id)
     ).one()
     checkpoint = connection.execute(
-        sa.select(operational_checkpoints).where(
-            operational_checkpoints.c.tenant_id == scope.tenant_id,
-            operational_checkpoints.c.installation_id == scope.installation_id,
+        select_scoped(operational_checkpoints, scope).where(
             operational_checkpoints.c.thread_id == operation_id,
         )
     ).one()
@@ -158,9 +154,7 @@ def validate_action_chain_effect_history(
     if state.verified:
         verification_latest = latest
         terminal_latest = connection.execute(
-            sa.select(operational_events).where(
-                operational_events.c.tenant_id == scope.tenant_id,
-                operational_events.c.installation_id == scope.installation_id,
+            select_scoped(operational_events, scope).where(
                 operational_events.c.thread_id == operation_id,
                 operational_events.c.sequence == int(latest.sequence) - 1,
             )
@@ -281,9 +275,7 @@ def validate_action_chain_effect_history(
         call_data = dict(current_event_data)
         started_at = call_data.pop("provider_call_started_at", None)
         previous = connection.execute(
-            sa.select(operational_events).where(
-                operational_events.c.tenant_id == scope.tenant_id,
-                operational_events.c.installation_id == scope.installation_id,
+            select_scoped(operational_events, scope).where(
                 operational_events.c.thread_id == operation_id,
                 operational_events.c.sequence == int(latest.sequence) - 1,
             )
@@ -326,9 +318,7 @@ def _validate_cancelled_before_call_history(
     """Prove owner cancellation happened after permit, before provider I/O."""
 
     previous = connection.execute(
-        sa.select(operational_events).where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
+        select_scoped(operational_events, scope).where(
             operational_events.c.thread_id == operation_id,
             operational_events.c.sequence == int(latest.sequence) - 1,
         )
@@ -432,9 +422,7 @@ def validate_action_chain_effect_terminal(
         if key not in _RESULT_KEYS and key != "provider_call_started_at"
     }
     previous = connection.execute(
-        sa.select(operational_events).where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
+        select_scoped(operational_events, scope).where(
             operational_events.c.thread_id == latest.thread_id,
             operational_events.c.sequence == int(latest.sequence) - 1,
         )
@@ -533,16 +521,12 @@ def _validate_evidence_and_receipt(
 ) -> None:
     evidence = projected.evidence
     evidence_row = connection.execute(
-        sa.select(evidence_envelopes).where(
-            evidence_envelopes.c.tenant_id == scope.tenant_id,
-            evidence_envelopes.c.installation_id == scope.installation_id,
+        select_scoped(evidence_envelopes, scope).where(
             evidence_envelopes.c.evidence_id == UUID(evidence.evidence_id),
         )
     ).one_or_none()
     receipt_rows = connection.execute(
-        sa.select(effect_receipts).where(
-            effect_receipts.c.tenant_id == scope.tenant_id,
-            effect_receipts.c.installation_id == scope.installation_id,
+        select_scoped(effect_receipts, scope).where(
             effect_receipts.c.effect_attempt_id
             == UUID(projected.attempt.effect_attempt_id),
         )
@@ -634,28 +618,11 @@ def _build_exchange(
             },
         }
     )
-    envelope = ConnectorEnvelope.model_validate(
-        {
-            "schema_version": 1,
-            "contract": "ConnectorEnvelope/v1",
-            "installation_id": str(scope.installation_id),
-            "tenant_id": str(scope.tenant_id),
-            "request_id": intent.idempotency_key,
-            "correlation_id": correlation_id,
-            "episode_id": plan.episode_id,
-            "generation": plan.generation,
-            "connector_id": binding.provider_id,
-            "connector_binding_id": binding.binding_id,
-            "capability_id": intent.capability_id,
-            "operation": intent.operation,
-            "resource_scope": intent.resource_scope.model_dump(mode="json"),
-            "deadline": intent.deadline,
-            "request_payload_sha256": intent.frozen_payload_sha256,
-            "connector_manifest_sha256": attempt.connector_manifest_sha256,
-            "capability_grant_id": capability_grant.grant_id,
-            "credential_grant_id": credential_grant.credential_grant_id,
-            "request_payload": action_arguments,
-        }
+    envelope = connector_envelope(
+        scope, plan, intent, binding, capability_grant, credential_grant, action_arguments,
+        request_id=intent.idempotency_key,
+        correlation_id=correlation_id,
+        manifest_sha256=attempt.connector_manifest_sha256,
     )
     invoke = ConnectorInvokeRequest.model_validate(
         {

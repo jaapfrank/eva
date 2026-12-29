@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from eva.application import biometric_presence as bio
+from tests.native_biometrics import enroll_reference
 from eva.operations import native_rust_bridge as bridge
 from eva.operations import sherpa_speaker_bridge as sherpa
 
@@ -42,14 +43,7 @@ def test_same_speaker_must_be_supported(
     }
     store = bio.LocalSpeakerBiometrics(tmp_path, settings)
     for name, length in (("sherpa512", 512), ("dsp64", 64)):
-        store._upsert_vector(
-            member_id="owner-test",
-            display_name="Test",
-            space=name,
-            vector=vector(length, 1.0),
-            meta={"f0_median_hz": 100.0},
-            now=bio._utc_now(None),
-        )
+        enroll_reference(store, "owner-test", name, vector(length, 1.0), 100.0)
     before = store.state_file.read_bytes()
     monkeypatch.setattr(sherpa, "extract_sherpa_vad_speech_pcm", lambda *a, **k: None)
     monkeypatch.setattr(
@@ -99,14 +93,7 @@ def test_missing_pitch_or_damaged_reference_cannot_remove_the_paired_check(
     store = bio.LocalSpeakerBiometrics(tmp_path, settings)
     for name in ("first", "second"):
         for space, size in (("sherpa512", 512), ("dsp64", 64)):
-            store._upsert_vector(
-                member_id=name,
-                display_name=name,
-                space=space,
-                vector=vector(size, 1.0 if name == "first" else 0.0),
-                meta={"f0_median_hz": 100.0},
-                now=bio._utc_now(None),
-            )
+            enroll_reference(store, name, space, vector(size, 1.0 if name == "first" else 0.0), 100.0)
     monkeypatch.setattr(sherpa, "extract_sherpa_vad_speech_pcm", lambda pcm, **kw: pcm)
     monkeypatch.setattr(sherpa, "normalize_pcm16_loudness", lambda pcm, **kw: pcm)
     monkeypatch.setattr(

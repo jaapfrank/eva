@@ -192,3 +192,24 @@ def test_worker_without_general_search_keeps_local_providers_after_connector_rea
     assert menu("discover_connector_tools") == actions
     assert menu("discover_connector_tools", "use_connector_tool") == actions[:-1]
     assert menu("use_connector_tool", "discover_connector_tools") == actions
+
+
+def test_private_specialists_return_after_discovery_without_dropping_controls():
+    from eva.providers.home_assistant_policy import (
+        API_SOURCE_GUIDANCE, DIRECT_EFFECT_GUIDANCE, LOCAL_SOURCE_GUIDANCE, visible_guidance,
+    )
+    names = ("discover_tools", "schedule_digital_work", "cancel_scheduled_work",
+             "stop_related_work", "cronjob_manage", "home_assistant_request", "set_home_assistant_light")
+    hidden = frozenset(names[-2:])
+    tools, note = compact_catalog(names, hidden, (), frozenset())
+    assert tools == (names[0], names[2], names[3])
+    assert "schedule_digital_work" in note
+    context = ("state", LOCAL_SOURCE_GUIDANCE, DIRECT_EFFECT_GUIDANCE, API_SOURCE_GUIDANCE)
+    assert visible_guidance(context, tools) == ("state",)
+    preferred, _ = compact_catalog(names, hidden, (), frozenset({names[1], names[-1]}))
+    assert names[1] in preferred and names[-1] in preferred
+    assert visible_guidance(context, preferred) == ("state", DIRECT_EFFECT_GUIDANCE)
+    receipt = SimpleNamespace(call=SimpleNamespace(name="discover_tools"), result=[])
+    restored, _ = compact_catalog(names, hidden, (receipt,), frozenset())
+    assert restored == names and visible_guidance(context, restored) == context
+    assert compact_catalog(names, hidden, (), frozenset(), background=True)[0] == names[:-2]

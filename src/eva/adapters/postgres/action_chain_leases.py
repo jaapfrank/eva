@@ -13,6 +13,8 @@ from uuid import UUID
 
 import sqlalchemy as sa
 
+from eva.adapters.postgres.action_chain_validation_common import select_scoped
+
 from eva.adapters.postgres.action_chain_ledger import (
     PostgresActionChainStore,
     StoredActionChain,
@@ -279,11 +281,7 @@ class PostgresActionChainLeases(PostgresActionChainStore):
     ) -> bool:
         operation_id = action_chain_step_operation_id(chain.plan, logical_step_key)
         checkpoint = connection.execute(
-            sa.select(operational_checkpoints)
-            .where(
-                operational_checkpoints.c.tenant_id == self._scope_value.tenant_id,
-                operational_checkpoints.c.installation_id
-                == self._scope_value.installation_id,
+            select_scoped(operational_checkpoints, self._scope_value).where(
                 operational_checkpoints.c.thread_id == operation_id,
             )
             .with_for_update()
@@ -389,10 +387,7 @@ def write_action_chain_attention(
 
     root_thread_id = action_chain_thread_id(chain.plan)
     checkpoint = connection.execute(
-        sa.select(operational_checkpoints)
-        .where(
-            operational_checkpoints.c.tenant_id == scope.tenant_id,
-            operational_checkpoints.c.installation_id == scope.installation_id,
+        select_scoped(operational_checkpoints, scope).where(
             operational_checkpoints.c.thread_id == root_thread_id,
         )
         .with_for_update()
@@ -432,10 +427,7 @@ def _locked_attention(
     connection: sa.Connection, scope: TimelineScope, attention_id: UUID
 ) -> sa.Row | None:
     return connection.execute(
-        sa.select(attention_items)
-        .where(
-            attention_items.c.tenant_id == scope.tenant_id,
-            attention_items.c.installation_id == scope.installation_id,
+        select_scoped(attention_items, scope).where(
             attention_items.c.attention_id == attention_id,
         )
         .with_for_update()

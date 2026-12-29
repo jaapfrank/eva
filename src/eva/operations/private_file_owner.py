@@ -67,30 +67,49 @@ def write_private_state(path: Path, data: bytes, *, inherit_owner: bool = False)
 
 def write_private_readonly(path: Path, content: str) -> None:
     """Create a fresh UTF-8 token or catalog without replacing an earlier file."""
+    raw = content.encode("utf-8")
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(content.encode("utf-8"))
-        stream.flush()
-        os.fsync(fd)
+    write_and_close(fd, raw)
     path.chmod(0o400)
+
+
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def create_private_fd(path: Path) -> int:
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+
+
+def write_and_close(fd: int, raw: bytes, *, set_mode: bool = False) -> None:
+    """Consume the descriptor, including on failure before the stream is opened."""
+    try:
+        if set_mode:
+            os.fchmod(fd, 0o600)
+        stream = os.fdopen(fd, "wb")
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+    with stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def write_private_receipt(path: Path, raw: bytes, *, initial: bool = False) -> None:
     """Publish complete 0600 records, without overwriting an initial claim."""
     fd, temp = mkstemp(dir=path.parent, suffix=".tmp")
     try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
+        write_and_close(fd, raw)
         if initial:
             os.link(temp, path)  # Atomic no-replace, even for competing writers.
         else:
             os.replace(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    sync_directory(path.parent)

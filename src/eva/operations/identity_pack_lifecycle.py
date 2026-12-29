@@ -29,6 +29,7 @@ from eva.adapters.objects.identity_verifier import verify_identity_pack_bytes
 from eva.application.identity_verifier import IdentityPackTrustBinding
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.contracts.identity import IdentityPack, IdentityPackDraft
+from eva.operations.private_file_owner import create_private_fd, sync_directory, write_and_close
 
 
 class IdentityPackLifecycleError(RuntimeError):
@@ -179,19 +180,10 @@ def bootstrap_identity_authority(
             ("trust.json", trust),
         ):
             path = output_directory / name
-            descriptor = os.open(
-                path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-            )
+            descriptor = create_private_fd(path)
             created.append(path)
-            with os.fdopen(descriptor, "wb", closefd=True) as handle:
-                handle.write(raw)
-                handle.flush()
-                os.fsync(handle.fileno())
-        directory = os.open(output_directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+            write_and_close(descriptor, raw)
+        sync_directory(output_directory)
     except OSError as exc:
         for path in reversed(created):
             try:
@@ -294,17 +286,9 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise IdentityPackLifecycleError("identity target file must not be a symlink")
     descriptor, temporary = tempfile.mkstemp(prefix=".identity-pack-", dir=path.parent)
     try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "wb", closefd=True) as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
+        write_and_close(descriptor, data, set_mode=True)
         os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory(path.parent)
     except OSError as exc:
         try:
             os.unlink(temporary)

@@ -19,15 +19,17 @@ from uuid import UUID
 
 import sqlalchemy as sa
 
+from eva.adapters.postgres.action_chain_validation_common import latest_event, select_scoped
+
 from eva.adapters.postgres.action_chain_effect_cancellations import (
     ActionChainEffectOwner,
+    lock_effect_step,
     validate_action_chain_effect_owner,
 )
 from eva.adapters.postgres.action_chain_effects import ActionChainEffectConflict
 from eva.adapters.postgres.action_chain_ledger import (
     PostgresActionChainStore,
     StoredActionChain,
-    plan_steps,
 )
 from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import (
@@ -41,7 +43,6 @@ from eva.contracts.canonical_json import canonical_sha256, is_hex_sha256 as _is_
 from eva.contracts.execution import EffectAttempt, EffectIntent
 
 
-effect_intents = metadata.tables["eva_effects.effect_intents"]
 effect_attempts = metadata.tables["eva_effects.effect_attempts"]
 episodes = metadata.tables["eva_core.episodes"]
 ingress_requests = metadata.tables["eva_core.ingress_requests"]
@@ -79,36 +80,11 @@ class PostgresActionChainEffectStopRequester(PostgresActionChainStore):
         _require_utc_second(now, "now")
         with self._engine.begin() as connection:
             self._scope(connection)
-            intent_row = connection.execute(
-                sa.select(effect_intents)
-                .where(
-                    effect_intents.c.tenant_id == self._scope_value.tenant_id,
-                    effect_intents.c.installation_id
-                    == self._scope_value.installation_id,
-                    effect_intents.c.effect_intent_id == effect_intent_id,
-                )
-                .with_for_update()
-            ).one_or_none()
-            if intent_row is None:
-                raise ActionChainEffectStopRequestConflict("effect intent is absent")
-            step_row = connection.execute(
-                sa.select(plan_steps)
-                .where(
-                    plan_steps.c.tenant_id == self._scope_value.tenant_id,
-                    plan_steps.c.installation_id == self._scope_value.installation_id,
-                    plan_steps.c.plan_step_id == intent_row.plan_step_id,
-                    plan_steps.c.effect_intent_id == effect_intent_id,
-                )
-                .with_for_update()
-            ).one_or_none()
-            if step_row is None:
-                raise ActionChainEffectStopRequestConflict("effect step is absent")
+            intent_row, step_row = lock_effect_step(
+                connection, self._scope_value, effect_intent_id, ActionChainEffectStopRequestConflict
+            )
             attempt_row = connection.execute(
-                sa.select(effect_attempts)
-                .where(
-                    effect_attempts.c.tenant_id == self._scope_value.tenant_id,
-                    effect_attempts.c.installation_id
-                    == self._scope_value.installation_id,
+                select_scoped(effect_attempts, self._scope_value).where(
                     effect_attempts.c.effect_intent_id == effect_intent_id,
                     effect_attempts.c.ordinal == 1,
                 )
@@ -123,11 +99,7 @@ class PostgresActionChainEffectStopRequester(PostgresActionChainStore):
             attempt = _attempt(attempt_row)
             thread_id = _stop_thread_id(attempt)
             existing = connection.execute(
-                sa.select(operational_checkpoints)
-                .where(
-                    operational_checkpoints.c.tenant_id == self._scope_value.tenant_id,
-                    operational_checkpoints.c.installation_id
-                    == self._scope_value.installation_id,
+                select_scoped(operational_checkpoints, self._scope_value).where(
                     operational_checkpoints.c.thread_id == thread_id,
                 )
                 .with_for_update()
@@ -216,14 +188,7 @@ def _call_start_event(
 ) -> sa.Row:
     operation_id = action_chain_step_operation_id(chain.plan, step_row.logical_step_key)
     event = connection.execute(
-        sa.select(operational_events)
-        .where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
-            operational_events.c.thread_id == operation_id,
-        )
-        .order_by(operational_events.c.sequence.desc())
-        .limit(1)
+        latest_event(scope, operation_id)
     ).one_or_none()
     data = None if event is None else event.payload.get("data")
     if (
@@ -292,14 +257,7 @@ def _require_existing_request(
     principal_binding_id: UUID,
 ) -> None:
     event = connection.execute(
-        sa.select(operational_events)
-        .where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
-            operational_events.c.thread_id == thread_id,
-        )
-        .order_by(operational_events.c.sequence.desc())
-        .limit(1)
+        latest_event(scope, thread_id)
     ).one()
     data = event.payload.get("data")
     required_keys = {
@@ -376,9 +334,7 @@ def _require_existing_request(
             "stored stop request differs"
         ) from error
     call_start = connection.execute(
-        sa.select(operational_events).where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
+        select_scoped(operational_events, scope).where(
             operational_events.c.event_id == call_start_event_id,
         )
     ).one_or_none()
@@ -473,10 +429,7 @@ def has_valid_post_call_stop_request(
         raise ActionChainEffectStopRequestConflict("effect attempt differs")
     thread_id = _stop_thread_id(attempt)
     checkpoint = connection.execute(
-        sa.select(operational_checkpoints)
-        .where(
-            operational_checkpoints.c.tenant_id == scope.tenant_id,
-            operational_checkpoints.c.installation_id == scope.installation_id,
+        select_scoped(operational_checkpoints, scope).where(
             operational_checkpoints.c.thread_id == thread_id,
         )
         .with_for_update()
@@ -484,14 +437,7 @@ def has_valid_post_call_stop_request(
     if checkpoint is None:
         return False
     event = connection.execute(
-        sa.select(operational_events)
-        .where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
-            operational_events.c.thread_id == thread_id,
-        )
-        .order_by(operational_events.c.sequence.desc())
-        .limit(1)
+        latest_event(scope, thread_id)
     ).one_or_none()
     data = None if event is None else event.payload.get("data")
     try:

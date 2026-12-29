@@ -3,6 +3,7 @@ from unittest.mock import Mock
 import pytest
 
 from eva.application import biometric_presence as bio
+from tests.native_biometrics import enroll_reference
 from eva.operations import native_rust_bridge, sherpa_speaker_bridge
 
 
@@ -100,12 +101,10 @@ def test_mixed_profiles_still_detect_a_competing_voice(tmp_path, monkeypatch, wi
     if without_edge_library:
         monkeypatch.setattr(native_rust_bridge, "get_native_rust_lib", lambda: None)
     store = _store(tmp_path)
-    store._upsert_vector(member_id="one", display_name="one", space="sherpa512", vector=_axis(512, 0),
-                         meta={"f0_median_hz": 120.0}, now=bio._utc_now(None))
+    enroll_reference(store, "one", "sherpa512", _axis(512, 0), 120.0)
     store.enroll_embedding(member_id="two", embedding=_axis(64, 1))
     if not missing:
-        store._upsert_vector(member_id="one", display_name="one", space="dsp64", vector=_axis(64, 0),
-                             meta={"f0_median_hz": 230.0}, now=bio._utc_now(None))
+        enroll_reference(store, "one", "dsp64", _axis(64, 0), 230.0)
     verdict = store._match_vector(_axis(512, 0), space="sherpa512", now=bio._utc_now(None),
                                   observed_f0_hz=120.0, require_f0=True, dsp_vector=_axis(64, 1))
     assert verdict["status"] == "unknown_voice" and verdict["reason"] == "ambiguous_household"

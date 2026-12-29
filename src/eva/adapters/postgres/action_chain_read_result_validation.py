@@ -10,7 +10,10 @@ from uuid import UUID
 import sqlalchemy as sa
 
 from eva.adapters.postgres.catalog import metadata
-from eva.adapters.postgres.action_chain_validation_common import parse_provider_result
+from eva.adapters.postgres.action_chain_validation_common import (
+    select_scoped,
+    parse_provider_result,
+)
 from eva.adapters.postgres.operational_timeline import TimelineScope
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.connector import ConnectorManifest
@@ -157,9 +160,7 @@ def _validate_evidence(
 ) -> None:
     evidence = projected.evidence
     row = connection.execute(
-        sa.select(evidence_envelopes).where(
-            evidence_envelopes.c.tenant_id == scope.tenant_id,
-            evidence_envelopes.c.installation_id == scope.installation_id,
+        select_scoped(evidence_envelopes, scope).where(
             evidence_envelopes.c.evidence_id == UUID(evidence.evidence_id),
         )
     ).one_or_none()
@@ -187,9 +188,7 @@ def _validate_evidence(
         raise corrupt("terminal read evidence binding differs")
     observation = projected.observation
     rows = connection.execute(
-        sa.select(read_observations).where(
-            read_observations.c.tenant_id == scope.tenant_id,
-            read_observations.c.installation_id == scope.installation_id,
+        select_scoped(read_observations, scope).where(
             read_observations.c.read_attempt_id
             == UUID(projected.attempt.read_attempt_id),
         )

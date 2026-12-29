@@ -35,6 +35,7 @@ mod telegram;
 mod timeline;
 mod evidence;
 mod rejections;
+mod related;
 mod recovery;
 mod skills;
 mod work;
@@ -59,6 +60,8 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     timeline::register(module)?;
     evidence::register(module)?;
     rejections::register(module)?;
+    module.add_function(wrap_pyfunction!(related::related_work, module)?)?;
+    module.add_function(wrap_pyfunction!(related::stop_related_work, module)?)?;
     recovery::register(module)?;
     skills::register(module)?;
     work::register(module)?;

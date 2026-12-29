@@ -42,6 +42,33 @@ def digital_setup(database, label):
     return x
 
 
+def _climate_api(monkeypatch, dispatched):
+    """Only a separate full state read can verify a service call's target setting."""
+    api = HomeAssistantApiTool(base_url="http://ha.invalid", token="fixture")
+    temperature = 18
+
+    def request(arguments):
+        nonlocal temperature
+        method = arguments["method"]
+        if method == "POST":
+            assert arguments["path"] == "/api/services/climate/set_temperature"
+            body = json.loads(arguments["body_json"])
+            assert body["entity_id"] == "climate.lounge", "Stopped task B must never dispatch"
+            temperature = body["temperature"]
+            value: list[object] | dict[str, object] = []
+        else:
+            assert method == "GET" and arguments["path"] == "/api/states/climate.lounge"
+            value = {"entity_id": "climate.lounge", "state": "heat",
+                     "attributes": {"temperature": temperature, "current_temperature": 18}}
+        dispatched.append((method, temperature))
+        return {"success": True, "response_json": json.dumps(value), "http_status": 200,
+                "truncated": False, "total": len(value), "next_offset": None,
+                "external_state_verified": False}
+
+    monkeypatch.setattr(api, "_request", request)
+    return api
+
+
 def test_household_digital_stop_resume_preserves_effects_and_returns_to_speaker(database, monkeypatch):
     x = digital_setup(database, "hh-digital-flow")
     turn = x.service.turn(str(uuid4()), "Zet de verwarming op 20 graden en controleer dit")
@@ -55,11 +82,7 @@ def test_household_digital_stop_resume_preserves_effects_and_returns_to_speaker(
     foreground = GroundedReply(turn.conversation_id, turn.message_id, "Ik ga ermee aan de slag.", (), turn.occurred_at, "contact")
     journal.commit_reply(turn, foreground)
     dispatched = []
-    api = HomeAssistantApiTool(base_url="http://ha.invalid", token="fixture")
-    def request(arguments):
-        dispatched.append(arguments["method"])
-        return {"success":True,"response_json":json.dumps({"temperature":20}),"external_state_verified":False}
-    monkeypatch.setattr(api, "_request", request)
+    api = _climate_api(monkeypatch, dispatched)
     class Memory:
         def recall_for_presence(self, query):
             assert query.audience.kind == "household"
@@ -94,7 +117,7 @@ def test_household_digital_stop_resume_preserves_effects_and_returns_to_speaker(
     claim = store.claim_next(worker_id="worker:hh-digital",release=x.profile.release,now=x.clock[0])
     call = store.start_call(claim,now=x.clock[0])
     outcome = asyncio.run(runner.run(first,call_id=call.call_id))
-    assert outcome.result is None and dispatched == ["POST"], outcome
+    assert outcome.result is None and dispatched == [("POST", 20)], outcome
     store.record_stopped(call,usage=outcome.usage,now=x.clock[0])
     x.clock[0] += timedelta(seconds=1)
     resume = x.service.turn(str(uuid4()),"Ga verder")
@@ -105,7 +128,7 @@ def test_household_digital_stop_resume_preserves_effects_and_returns_to_speaker(
     call = store.start_call(claim,now=x.clock[0])
     outcome = asyncio.run(runner.run(second,call_id=call.call_id))
     assert outcome.status=="succeeded",outcome
-    assert dispatched==["POST","GET"]
+    assert dispatched == [("POST", 20), ("GET", 20)]
     store.record_success(call,outcome.result,now=x.clock[0])
     delivered=x.service.poll(turn)
     assert delivered["result"]==outcome.result.output and delivered["origin_message_id"]==turn.message_id
@@ -170,16 +193,7 @@ def test_household_correction_survives_new_session_close_and_resumes_once(databa
     instruction = "Gebruik 19 graden in plaats van 20 en controleer de uiteindelijke temperatuur."
     corrected = []
     dispatched = []
-    temperature = [18]
-    api = HomeAssistantApiTool(base_url="http://ha.invalid", token="fixture")
-
-    def request(arguments):
-        if arguments["method"] == "POST":
-            temperature[0] = json.loads(arguments["body_json"])["temperature"]
-        dispatched.append((arguments["method"], temperature[0]))
-        return {"success": True, "response_json": json.dumps({"temperature": temperature[0]}),
-                "external_state_verified": False}
-    monkeypatch.setattr(api, "_request", request)
+    api = _climate_api(monkeypatch, dispatched)
 
     class Memory:
         def recall_for_presence(self, query):
@@ -334,19 +348,8 @@ def test_two_running_tasks_correct_stop_reconnect_and_return_once(database, monk
     second = original_b.service._load(work_b, original_b.service.origin(turn_b)).spec
     instruction = "Gebruik 19 graden in plaats van 20 en controleer de uiteindelijke temperatuur."
     corrected, dispatched, model_sources = [], [], []
-    temperature = [18]
     b_entered, b_release = Event(), Event()
-    api = HomeAssistantApiTool(base_url="http://ha.invalid", token="fixture")
-
-    def request(arguments):
-        if arguments["method"] == "POST":
-            body = json.loads(arguments["body_json"])
-            assert body["entity_id"] == "climate.lounge", "Stopped task B must never dispatch"
-            temperature[0] = body["temperature"]
-        dispatched.append((arguments["method"], temperature[0]))
-        return {"success": True, "response_json": json.dumps({"temperature": temperature[0]}),
-                "external_state_verified": False}
-    monkeypatch.setattr(api, "_request", request)
+    api = _climate_api(monkeypatch, dispatched)
 
     class Memory:
         def recall_for_presence(self, query):

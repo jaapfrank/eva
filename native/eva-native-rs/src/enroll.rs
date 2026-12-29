@@ -6,7 +6,7 @@ use std::slice;
 const APPEND: i32 = 10;
 const FIRST: i32 = 11;
 
-fn normalize(row: &mut [f64]) -> Option<()> {
+pub(super) fn normalize(row: &mut [f64]) -> Option<()> {
     let magnitude = row.iter().map(|x| x * x).sum::<f64>().sqrt();
     if !magnitude.is_finite() || magnitude <= 1e-9 {
         return None;

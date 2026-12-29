@@ -11,6 +11,8 @@ from typing import Any, Literal
 from uuid import UUID, uuid5
 
 import sqlalchemy as sa
+
+from eva.adapters.postgres.action_chain_validation_common import latest_event, select_scoped
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.action_chain_effect_validation import (
@@ -388,9 +390,7 @@ class PostgresActionChainLedger(PostgresScopedRole):
         decision: ModelDecision,
     ) -> None:
         row = connection.execute(
-            sa.select(model_attempts).where(
-                model_attempts.c.tenant_id == self._scope_value.tenant_id,
-                model_attempts.c.installation_id == self._scope_value.installation_id,
+            select_scoped(model_attempts, self._scope_value).where(
                 model_attempts.c.attempt_id == model_attempt_id,
             )
         ).one_or_none()
@@ -422,9 +422,7 @@ class PostgresActionChainLedger(PostgresScopedRole):
 
     def _load(self, connection: sa.Connection, plan_id: UUID) -> StoredActionChain:
         row = connection.execute(
-            sa.select(plans).where(
-                plans.c.tenant_id == self._scope_value.tenant_id,
-                plans.c.installation_id == self._scope_value.installation_id,
+            select_scoped(plans, self._scope_value).where(
                 plans.c.plan_id == plan_id,
             )
         ).one_or_none()
@@ -516,10 +514,7 @@ class PostgresActionChainLedger(PostgresScopedRole):
             raise ActionChainCorrupt("action-chain admission bindings differ")
 
         step_rows = connection.execute(
-            sa.select(plan_steps)
-            .where(
-                plan_steps.c.tenant_id == self._scope_value.tenant_id,
-                plan_steps.c.installation_id == self._scope_value.installation_id,
+            select_scoped(plan_steps, self._scope_value).where(
                 plan_steps.c.plan_id == plan_id,
             )
             .order_by(plan_steps.c.created_at, plan_steps.c.logical_step_key)
@@ -712,9 +707,7 @@ class PostgresActionChainLedger(PostgresScopedRole):
 
         attention_id = uuid5(plan_id, "continuation:1")
         attention_row = connection.execute(
-            sa.select(attention_items).where(
-                attention_items.c.tenant_id == self._scope_value.tenant_id,
-                attention_items.c.installation_id == self._scope_value.installation_id,
+            select_scoped(attention_items, self._scope_value).where(
                 attention_items.c.attention_id == attention_id,
             )
         ).one_or_none()
@@ -845,9 +838,7 @@ def _origin_data(
     occurred_at: datetime,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     event = connection.execute(
-        sa.select(operational_events).where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
+        select_scoped(operational_events, scope).where(
             operational_events.c.thread_id == thread_id,
             operational_events.c.sequence == 1,
         )
@@ -901,21 +892,12 @@ def _current_timeline_data(
     root: bool,
 ) -> dict[str, Any]:
     checkpoint = connection.execute(
-        sa.select(operational_checkpoints).where(
-            operational_checkpoints.c.tenant_id == scope.tenant_id,
-            operational_checkpoints.c.installation_id == scope.installation_id,
+        select_scoped(operational_checkpoints, scope).where(
             operational_checkpoints.c.thread_id == thread_id,
         )
     ).one_or_none()
     latest = connection.execute(
-        sa.select(operational_events)
-        .where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
-            operational_events.c.thread_id == thread_id,
-        )
-        .order_by(operational_events.c.sequence.desc())
-        .limit(1)
+        latest_event(scope, thread_id)
     ).one_or_none()
     if checkpoint is None or latest is None:
         raise ActionChainCorrupt("action-chain current timeline is absent")
@@ -1039,9 +1021,7 @@ def _validate_action_chain_effect_cancellation(
     ):
         raise corrupt("cancelled action-chain effect binding differs")
     intent_row = connection.execute(
-        sa.select(effect_intents).where(
-            effect_intents.c.tenant_id == scope.tenant_id,
-            effect_intents.c.installation_id == scope.installation_id,
+        select_scoped(effect_intents, scope).where(
             effect_intents.c.effect_intent_id == step_row.effect_intent_id,
         )
     ).one_or_none()
@@ -1114,10 +1094,7 @@ def _validate_action_chain_effect_cancellation(
         )
     )
     attempts = connection.execute(
-        sa.select(effect_attempts)
-        .where(
-            effect_attempts.c.tenant_id == scope.tenant_id,
-            effect_attempts.c.installation_id == scope.installation_id,
+        select_scoped(effect_attempts, scope).where(
             effect_attempts.c.effect_intent_id == step_row.effect_intent_id,
         )
         .order_by(effect_attempts.c.ordinal)
@@ -1184,14 +1161,7 @@ def _latest_timeline_event(
     corrupt: type[RuntimeError],
 ) -> sa.Row:
     event = connection.execute(
-        sa.select(operational_events)
-        .where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
-            operational_events.c.thread_id == thread_id,
-        )
-        .order_by(operational_events.c.sequence.desc())
-        .limit(1)
+        latest_event(scope, thread_id)
     ).one_or_none()
     if (
         event is None

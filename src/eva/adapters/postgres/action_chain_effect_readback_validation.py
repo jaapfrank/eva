@@ -9,6 +9,8 @@ from uuid import UUID, uuid5
 
 import sqlalchemy as sa
 
+from eva.adapters.postgres.action_chain_validation_common import binding_differs, select_scoped
+
 from eva.adapters.postgres.action_chain_read_validation import (
     validate_authorized_action_chain_read,
 )
@@ -178,14 +180,10 @@ def accepted_effect(
         if stored_effect.state == "verified"
         else stored_effect
     )
-    attempt_statement = sa.select(effect_attempts).where(
-        effect_attempts.c.tenant_id == scope.tenant_id,
-        effect_attempts.c.installation_id == scope.installation_id,
+    attempt_statement = select_scoped(effect_attempts, scope).where(
         effect_attempts.c.effect_intent_id == effect_row.effect_intent_id,
     )
-    receipt_statement = sa.select(effect_receipts).where(
-        effect_receipts.c.tenant_id == scope.tenant_id,
-        effect_receipts.c.installation_id == scope.installation_id,
+    receipt_statement = select_scoped(effect_receipts, scope).where(
         effect_receipts.c.effect_intent_id == effect_row.effect_intent_id,
     )
     if lock:
@@ -243,9 +241,7 @@ def readback_authority(
     policy_statement = (
         None
         if activation is None
-        else sa.select(policy_pack_versions).where(
-            policy_pack_versions.c.tenant_id == scope.tenant_id,
-            policy_pack_versions.c.installation_id == scope.installation_id,
+        else select_scoped(policy_pack_versions, scope).where(
             policy_pack_versions.c.policy_id == activation.policy_id,
             policy_pack_versions.c.policy_version == activation.policy_pack_version,
         )
@@ -276,16 +272,7 @@ def readback_authority(
         or activation.connector_binding_id != binding_row.binding_id
         or binding.binding_id != effect.connector_binding_id
         or binding.binding_id != str(binding_id)
-        or binding.binding_id != str(binding_row.binding_id)
-        or binding.installation_id != str(binding_row.installation_id)
-        or binding.tenant_id != str(binding_row.tenant_id)
-        or binding.owner_principal_id != str(binding_row.owner_principal_id)
-        or binding.provider_id != binding_row.provider_id
-        or binding.provider_account_id != binding_row.provider_account_id
-        or binding.provider_resource_id != binding_row.provider_resource_id
-        or binding.confirmed_operations != list(binding_row.confirmed_operations)
-        or binding.confirmed_scopes != list(binding_row.confirmed_scopes)
-        or binding.credential_reference != binding_row.credential_reference
+        or binding_differs(binding, binding_row)
         or manifest_row.capability_id != manifest.capability_id
         or manifest_row.connector_id != manifest.connector_id
         or manifest_row.operation != manifest.operation
@@ -347,17 +334,12 @@ def _validate_thread(
 ) -> None:
     thread_id = effect_readback_thread_id(UUID(intent.read_intent_id))
     checkpoint = connection.execute(
-        sa.select(operational_checkpoints).where(
-            operational_checkpoints.c.tenant_id == scope.tenant_id,
-            operational_checkpoints.c.installation_id == scope.installation_id,
+        select_scoped(operational_checkpoints, scope).where(
             operational_checkpoints.c.thread_id == thread_id,
         )
     ).one_or_none()
     events = connection.execute(
-        sa.select(operational_events)
-        .where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
+        select_scoped(operational_events, scope).where(
             operational_events.c.thread_id == thread_id,
         )
         .order_by(operational_events.c.sequence)
@@ -402,9 +384,7 @@ def _validate_thread(
     ):
         raise corrupt("effect verification timeline differs")
     attempts = connection.execute(
-        sa.select(read_attempts).where(
-            read_attempts.c.tenant_id == scope.tenant_id,
-            read_attempts.c.installation_id == scope.installation_id,
+        select_scoped(read_attempts, scope).where(
             read_attempts.c.read_intent_id == UUID(intent.read_intent_id),
         )
     ).all()
@@ -513,9 +493,7 @@ def _validate_physical_readback(
     corrupt: type[RuntimeError],
 ) -> None:
     rows = connection.execute(
-        sa.select(effect_readbacks).where(
-            effect_readbacks.c.tenant_id == scope.tenant_id,
-            effect_readbacks.c.installation_id == scope.installation_id,
+        select_scoped(effect_readbacks, scope).where(
             effect_readbacks.c.effect_intent_id == UUID(effect.effect_intent_id),
         )
     ).all()
@@ -526,17 +504,13 @@ def _validate_physical_readback(
     try:
         attempt = ReadAttempt.model_validate(attempt_rows[0].payload)
         observation_row = connection.execute(
-            sa.select(read_observations).where(
-                read_observations.c.tenant_id == scope.tenant_id,
-                read_observations.c.installation_id == scope.installation_id,
+            select_scoped(read_observations, scope).where(
                 read_observations.c.read_attempt_id == UUID(attempt.read_attempt_id),
             )
         ).one()
         observation = ReadObservation.model_validate(observation_row.payload)
         evidence_row = connection.execute(
-            sa.select(evidence_envelopes).where(
-                evidence_envelopes.c.tenant_id == scope.tenant_id,
-                evidence_envelopes.c.installation_id == scope.installation_id,
+            select_scoped(evidence_envelopes, scope).where(
                 evidence_envelopes.c.evidence_id == UUID(observation.evidence_ref),
             )
         ).one()
@@ -588,9 +562,7 @@ def verification_rows(
 ) -> list[sa.Row]:
     return list(
         connection.execute(
-            sa.select(read_intents).where(
-                read_intents.c.tenant_id == scope.tenant_id,
-                read_intents.c.installation_id == scope.installation_id,
+            select_scoped(read_intents, scope).where(
                 read_intents.c.effect_intent_id == effect_intent_id,
                 read_intents.c.purpose == "effect_verify",
             )
@@ -609,9 +581,7 @@ def _row(
 ) -> sa.Row | None:
     if value is None:
         return None
-    statement = sa.select(table).where(
-        table.c.tenant_id == scope.tenant_id,
-        table.c.installation_id == scope.installation_id,
+    statement = select_scoped(table, scope).where(
         table.c[key] == value,
     )
     if lock:
