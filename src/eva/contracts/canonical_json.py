@@ -95,6 +95,38 @@ def decode_json_bytes(
     return value
 
 
+def execution_json_bytes(value: object, *, context: str) -> bytes:
+    """Host input for offline executors. Unlike contracts, finite floats are valid."""
+    if _CHECKED_JSON is not None:
+        encoded = _CHECKED_JSON.encode_validated(value, 32768, 64)
+        if encoded is not None:
+            return encoded
+
+    def validate(item, depth=0):
+        if depth > 64:
+            raise ValueError(f"{context} JSON nesting exceeds bound")
+        if item is None or type(item) in (bool, int, float, str):
+            return
+        if type(item) is list:
+            for child in item:
+                validate(child, depth + 1)
+            return
+        if type(item) is dict and all(type(key) is str for key in item):
+            for child in item.values():
+                validate(child, depth + 1)
+            return
+        raise ValueError("program data must be JSON values with string keys" if context == "program"
+                         else "procedure input must contain JSON values only")
+    validate(value)
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, UnicodeError, OverflowError) as error:
+        if context == "program":
+            raise
+        raise ValueError("procedure input is not valid bounded JSON") from error
+
+
 def canonical_json_bytes(value: BaseModel | JsonValue) -> bytes:
     payload = value.model_dump(mode="json") if isinstance(value, BaseModel) else value
     if _CHECKED_JSON is not None:
