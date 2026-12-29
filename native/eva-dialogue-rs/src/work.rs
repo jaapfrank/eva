@@ -4,7 +4,7 @@
 use super::Obj;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyInt, PySet, PyString, PyTuple};
 
 #[path = "../../eva-native-rs/src/schedule.rs"]
 mod schedule;
@@ -39,6 +39,10 @@ const DIGITAL: &str = "eva.contracts.delegated_digital_work";
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("WORK_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(progress_advances, m)?)?;
+    m.add_function(wrap_pyfunction!(service_fields, m)?)?;
+    m.add_function(wrap_pyfunction!(receipt_failures, m)?)?;
+    m.add_function(wrap_pyfunction!(only_discovery, m)?)?;
     m.add_function(wrap_pyfunction!(worker_release_orders, m)?)?;
     m.add_function(wrap_pyfunction!(worker_idle_delays, m)?)?;
     m.add_function(wrap_pyfunction!(work_claim, m)?)?;
@@ -50,6 +54,110 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(work_card, m)?)?;
     m.add_function(wrap_pyfunction!(work_effect, m)?)?;
     Ok(())
+}
+
+/// Exactly one open step may change. Existing blockers must survive intact.
+#[pyfunction(signature = (before, steps, blocked_only=false))]
+fn progress_advances(before: &Dict<'_>, steps: &Obj<'_>, blocked_only: bool) -> PyResult<bool> {
+    if before.len() != steps.len()? {
+        return Ok(false);
+    }
+    let seen = PySet::empty(before.py())?;
+    let mut changed = false;
+    for step in steps.try_iter()? {
+        let step = step?;
+        let id = step.get_item("id")?;
+        let Some(old) = before.get_item(&id)? else { return Ok(false) };
+        if seen.contains(&id)? {
+            return Ok(false);
+        }
+        seen.add(id)?;
+        if old.eq(&step)? {
+            continue;
+        }
+        let state = old.get_item("state")?;
+        let next = step.get_item("state")?;
+        let evidence = step.call_method1("get", ("evidence",))?;
+        if changed || !(state.eq("pending")? || state.eq("working")?)
+            || !old.call_method1("get", ("title",))?.eq(step.call_method1("get", ("title",))?)?
+            || !(next.eq("blocked")? || (!blocked_only && next.eq("done")?))
+            || !evidence.is_truthy()? || !evidence.str()?.call_method0("strip")?.is_truthy()?
+        {
+            return Ok(false);
+        }
+        changed = true;
+    }
+    Ok(changed && seen.len() == before.len())
+}
+
+/// None means no assertion, an empty tuple means success. Explicit failure wins.
+#[pyfunction]
+fn service_fields<'p>(data: &Obj<'p>) -> PyResult<Option<Bound<'p, PyTuple>>> {
+    let Ok(data) = data.cast::<PyDict>() else { return Ok(None) };
+    let mut bad = Vec::new();
+    let mut asserted = false;
+    for (name, failure) in [("ok", false), ("success", false), ("isError", true)] {
+        if let Some(value) = data.get_item(name)?.filter(|v| v.is_exact_instance_of::<PyBool>()) {
+            asserted = true;
+            if value.is_truthy()? == failure {
+                bad.push(name);
+            }
+        }
+    }
+    if let Some(code) = data.get_item("returncode")?.filter(|v| v.is_exact_instance_of::<PyInt>()) {
+        asserted = true;
+        if code.ne(0)? {
+            bad.push("returncode");
+        }
+    }
+    if let Some(status) = data.get_item("status")?.filter(|v| v.is_instance_of::<PyString>()) {
+        let folded = status.call_method0("casefold")?;
+        if matches!(folded.extract::<&str>()?, "failed" | "error" | "failure" | "unavailable"
+            | "verification_failed" | "needs_credentials" | "invalid_result" | "execution_failed" | "blocked") {
+            bad.push("status");
+        }
+    }
+    if !asserted && bad.is_empty() {
+        return Ok(None);
+    }
+    PyTuple::new(data.py(), bad).map(Some)
+}
+
+#[pyfunction]
+fn receipt_failures<'p>(receipt: &Obj<'p>) -> PyResult<Bound<'p, PyTuple>> {
+    let empty = PyTuple::empty(receipt.py());
+    if receipt.is_none() {
+        return Ok(empty);
+    }
+    let data = receipt.getattr("output")?;
+    if !data.call_method1("get", ("status",))?.eq("verified")? {
+        return Ok(empty);
+    }
+    'source: for path in [&["result"][..], &["operation_result"], &["proof", "evidence", "observation"]] {
+        let mut value = data.clone();
+        for key in path {
+            let Ok(dict) = value.cast::<PyDict>() else { continue 'source };
+            let Some(next) = dict.get_item(*key)? else { continue 'source };
+            value = next;
+        }
+        if let Some(fields) = service_fields(&value)?.filter(|v| !v.is_empty()) {
+            return Ok(fields);
+        }
+    }
+    Ok(empty)
+}
+
+#[pyfunction]
+fn only_discovery(receipt: &Obj<'_>, catalog: &Obj<'_>) -> PyResult<bool> {
+    let call = receipt.getattr("call")?;
+    let name = call.getattr("name")?;
+    let args = call.getattr("arguments")?;
+    if name.eq("build_and_run_capability")? {
+        let action = args.call_method1("get", ("action",))?;
+        return Ok(action.eq("list")? || action.eq("inspect")?);
+    }
+    Ok(catalog.contains(&name)? || (name.eq("use_vault_service")?
+        && args.call_method1("get", ("operation",))?.eq("list_public")?))
 }
 
 fn conflict<T>(py: Python<'_>, message: &str) -> PyResult<T> {

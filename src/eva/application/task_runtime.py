@@ -40,6 +40,7 @@ def engine():
             "action_names", "action_available", "action_providers", "action_continuations",
             "action_step", "action_interests", "action_pending", "action_execute", "action_explicit", "action_reuse",
             "worker_release_orders", "worker_idle_delays",
+            "progress_advances", "service_fields", "receipt_failures", "only_discovery",
             "work_claim", "work_start", "work_terminal", "work_row", "work_result", "work_usage", "work_card", "work_effect",
             "spoken_numbers", "dashboard_number",
             "client_permitted", "restore_sessions", "persist_sessions", "renew_session",

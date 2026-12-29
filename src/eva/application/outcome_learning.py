@@ -7,6 +7,7 @@ import re
 
 from eva.application.direct_contact import _SPEAKER, after_unbound_turn
 from eva.application.guest_conversation import guest_turn
+from eva.application.task_runtime import engine
 from eva.contracts.canonical_json import canonical_sha256
 
 # Shared, fixed patterns for PostgreSQL and the current private turn. These
@@ -81,45 +82,20 @@ def revisit(turn, recent):
     return signal if signal and previous_exchange(turn, recent) else None
 
 
-BAD_STATUS = frozenset({"failed", "error", "failure", "unavailable", "verification_failed",
-                        "needs_credentials", "invalid_result", "execution_failed", "blocked"})
 CATALOG = frozenset({"discover_tools", "discover_connector_tools", "manage_connected_services",
                      "discover_network_and_vault", "list_reusable_procedures"})
 
 
 def negative_fields(result):
-    if not isinstance(result, dict):
-        return ()
-    bad = [name for name in ("ok", "success") if result.get(name) is False]
-    if result.get("isError") is True:
-        bad.append("isError")
-    if type(result.get("returncode")) is int and result["returncode"] != 0:
-        bad.append("returncode")
-    if isinstance(result.get("status"), str) and result["status"].casefold() in BAD_STATUS:
-        bad.append("status")
-    return tuple(bad)
+    return engine().service_fields(result) or ()
 
 
 def receipt_failures(receipt):
-    if receipt is None or receipt.output.get("status") != "verified":
-        return ()
-    data = receipt.output
-    for name in ("result", "operation_result"):
-        failure = negative_fields(data.get(name))
-        if failure:
-            return failure
-    proof = data.get("proof")
-    evidence = proof.get("evidence") if isinstance(proof, dict) else None
-    if isinstance(evidence, dict):
-        return negative_fields(evidence.get("observation"))
-    return ()
+    return engine().receipt_failures(receipt)
 
 
 def only_discovery(receipt):
-    args = receipt.call.arguments
-    return (receipt.call.name in CATALOG or
-            (receipt.call.name == "use_vault_service" and args.get("operation") == "list_public") or
-            (receipt.call.name == "build_and_run_capability" and args.get("action") in ("list", "inspect")))
+    return engine().only_discovery(receipt, CATALOG)
 
 
 @dataclass(frozen=True)
@@ -136,13 +112,8 @@ class Case:
 
 def service_case(data):
     """Only unambiguous service assertions provide labels. Ignore arbitrary JSON data."""
-    if not isinstance(data, dict):
-        return None
-    fields = negative_fields(data)
-    if not fields and not (data.get("ok") is True or data.get("success") is True
-                           or data.get("isError") is False or (type(data.get("returncode")) is int and data["returncode"] == 0)):
-        return None
-    return Case("service", bool(fields), fields)
+    fields = engine().service_fields(data)
+    return None if fields is None else Case("service", bool(fields), fields)
 
 
 def predict(case, policy):

@@ -10,6 +10,7 @@ from eva.application.connector_receipts import (
 )
 from eva.application.conversation import ConversationConflict
 from eva.application.outcome_learning import receipt_failures
+from eva.application.task_runtime import engine
 from eva.contracts.canonical_json import canonical_sha256, decode_json_bytes
 
 _HOME = {"read_home_assistant_inventory", "read_home_assistant_state", "read_home_assistant_history"}
@@ -223,12 +224,4 @@ class IndependentChecks:
 
 def progress_advances(before, steps, blocked_only=False):
     """One new finding may resolve one open item. Preserve every existing blocker."""
-    updated = {step["id"]: step for step in steps}
-    if updated.keys() != before.keys() or len(updated) != len(steps):
-        return False
-    changes = [(old, updated[key]) for key, old in before.items() if old != updated[key]]
-    if len(changes) != 1:
-        return False
-    old, new = changes[0]
-    return (old["state"] in {"pending", "working"} and old.get("title") == new.get("title")
-            and (new["state"] == "blocked" or not blocked_only and new["state"] == "done") and bool(str(new.get("evidence") or "").strip()))
+    return engine().progress_advances(before, steps, blocked_only)
