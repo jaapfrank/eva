@@ -48,19 +48,15 @@ REUSE_GUIDANCE = (
 
 def skill_instructions(context, available, *, voice):
     """Offer the verified pattern only when this turn can actually use the builder."""
-    if "build_and_run_capability" not in available:
-        return tuple(line for line in context if not isinstance(line, SkillSummary))
-    if voice:
-        return (*context, SKILL_GUIDANCE)
-    if any(isinstance(line, SkillInputHint) for line in context):
-        return (*context, REUSE_GUIDANCE)
-    return (*context, DEVELOPMENT_GUIDANCE)
+    from eva.application.task_runtime import engine
+
+    return engine().skill_instructions(context, available, voice)
 
 
 # Additional construction rules only for text turns and authorized digital work.
 DEVELOPMENT_GUIDANCE = (
     "Gebruik de beschikbare tools voor het doel van de gebruiker. Bij een terugkerend probleem ga je "
-    "zelf na welke stap ontbreekt. Zoek vóór zelfbouw bij onbekend werk met discover_tools op vaktermen. "
+    "zelf na welke stap ontbreekt. Zoek vóór zelfbouw bij onbekend werk op vaktermen via de aangeboden zoekfunctie. "
     "Zoek naslag per categorie via skill:catalog of lokaal leesbare naslag via skill:local. "
     "Volg skill_catalog.next_query voor meer resultaten. Lees relevante skills via read_query en "
     "zo nodig next_query. Gebruik bronnen als naslag, "
@@ -88,59 +84,15 @@ DEVELOPMENT_GUIDANCE = (
     "via aide2_zelfontwikkeling_en_herstel horen actie=evolueer_vaardigheid, doel_pad_of_id, "
     "hypothese_of_doel, nieuwe_code_of_json, test_cases_of_pytest als JSON en pas_direct_toe=true "
     "bij elkaar. Controleer dan opnieuw via action=run. Een geslaagde proef bewijst geen uitvoering. "
-    "Gebruik alleen aangeboden tools, zo nodig via discover_tools. Herhaal nooit een onzekere externe actie."
+    "Gebruik alleen aangeboden tools. Herhaal nooit een onzekere externe actie."
 )
 
 
 def recovery_guidance(reason: str) -> str:
     """Return host-owned diagnostics only. Never copy a tool response into instructions."""
-    if reason == "public_connection_retry":
-        return ("De eerste openbare koppeling gaf geen geldige meting. Controleer de gedocumenteerde velden. "
-                "Probeer connect_public één keer opnieuw met dezelfde service_id, URL en query. Corrigeer "
-                "alleen zo nodig expect_keys. Gebruik uitsluitend de nieuwe geverifieerde meting en voltooi "
-                "daarmee de oorspronkelijke opdracht, inclusief gevraagde bewaking.")
-    if reason == "public_schema_changed":
-        return ("De openbare bron heeft een andere veldindeling. Reken niet met eerdere of geschatte waarden. "
-                "Bij een door de gebruiker of documentatie bevestigde hernoeming met dezelfde betekenis en "
-                "eenheid gebruik je use_vault_service met dezelfde service_id en operation=repair_public. "
-                'Geef params_json als JSON-string met dezelfde query, de ontvangen source_version en '
-                'field_map van oude naar nieuwe naam, bijvoorbeeld {"oud":"nieuw"}. '
-                "Controleer de nieuwe uitlezing. De gegevens komen terug onder de oorspronkelijke namen. "
-                "Gebruik precies die waarden. Als de naam onbekend is, vraag naar de juiste veldnaam.")
-    if reason == "public_current_required":
-        return ("De berekening is niet uitgevoerd. Neem de actuele invoer exact over uit de laatste "
-                "geverifieerde bronlezing. Voer de bedoelde berekening alsnog uit met dezelfde capability_id "
-                "en de overige gevraagde parameters. Controleer het resultaat voor je antwoord.")
-    if reason == "public_source_unverified":
-        return ("Er is geen gecontroleerde actuele bronwaarde. Gebruik geen oude gegevens en meld geen "
-                "geslaagde uitvoering. Respecteer ingetrokken rechten.")
-    rejected = {"fixture_input": "de proefinvoer", "fixture_output": "_expect",
-                "fixture_both": "zowel de proefinvoer als _expect"}.get(reason)
-    if rejected:
-        step = (f"De proeven zijn afgekeurd op veldnamen of waarden in {rejected}. "
-                "Herstel de bestaande proeven. Gebruik ook in geneste objecten neutrale sleutels "
-                "zoals item of result (geen id, name of mail), kleine getallen en voor tekst abc of xyz. "
-                "Houd minstens twee verschillende invoeren met volledige juiste _expect. "
-                "Herschrijf niet steeds de code. Laat de functie neutrale data teruggeven, "
-                "zet vrije tekst en de uiteindelijke labels pas in je antwoord. "
-                'Voorbeeldvorm voor verdubbelen: [{"x":2,"_expect":{"result":4}},'
-                '{"x":3,"_expect":{"result":6}}]. Maak eigen juiste voorbeelden voor deze opdracht.')
-    elif reason == "checks_required":
-        step = ("Vul _checks aan met twee verschillende fictieve invoeren met elk een volledige "
-                "onafhankelijk berekende _expect. Alleen veldnamen zijn onvoldoende.")
-    elif reason == "run_required":
-        step = ("Er is alleen test- of installatiebewijs. Controleer de geteste versie met action=run "
-                "en de oorspronkelijke actuele invoer.")
-    elif reason == "repair_required":
-        step = ("Controleer invoervelden, code en de mislukte proef. Maak een fictief tegenvoorbeeld. "
-                "Corrigeer de oorzaak met action=create_or_update en behoud de bestaande controles. "
-                "Verzwak de verwachte resultaten niet.")
-    else:
-        return ("De uitvoering is onbevestigd. Herhaal geen handeling en meld geen succes. "
-                "Geef precies aan welk bewijs nog ontbreekt.")
-    return ("De huidige opdracht is nog niet aangetoond. " + step +
-            " Gebruik dezelfde capability_id en oorspronkelijke invoer binnen de bestaande toestemming. "
-            "Controleer de actuele output. Herhaal geen externe handeling.")
+    from eva.application.task_runtime import engine
+
+    return engine().recovery_guidance(reason)
 
 
 PUBLIC_CONNECTION_GUIDANCE = (

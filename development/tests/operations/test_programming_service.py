@@ -317,6 +317,13 @@ def test_image_programming_lifecycle(tmp_path):
                 "test('synthetic dashboard',()=>assert.equal(['Today','Week'].length,2))"))
             run = call("start_process", command="node --test dashboard.test.js", timeout_ms=5000)
             assert run.startswith("Exit code 0") and "synthetic dashboard" in run
+            call("write_file", path="Cargo.toml", content=(
+                '[package]\nname="probe"\nversion="0.1.0"\nedition="2021"\n[lib]\npath="probe.rs"\n'))
+            call("write_file", path="probe.rs", content="#[test] fn task_probe() { assert_eq!(2 + 3, 5); }")
+            rust = call("start_process", command=(
+                'test "$CARGO_NET_OFFLINE" = true && cargo test --offline --lib && test ! -e target'),
+                timeout_ms=20000)
+            assert rust.startswith("Exit code 0") and "task_probe ... ok" in rust, rust
             isolation = call("start_process", command=(
                 "set -eu; test ! -e /var/run/docker.sock; test ! -e /etc/eva2; "
                 "test $(id -u) = 10001; test ! -w /opt/programming; git --version; "

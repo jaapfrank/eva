@@ -539,9 +539,18 @@ pub fn compact_catalog<'p>(
     if !search && !connectors {
         return unchanged();
     }
+    // A worker can have the four connector functions but no general search.
+    // Its host-local providers are not part of the connector registry.
+    let connector_job = background && connectors && !search;
+    let local_action = |name: &str| {
+        name.contains("home_assistant_")
+            || name.ends_with("_reusable_procedure")
+            || name == "list_reusable_procedures"
+    };
     let hidden: std::collections::BTreeSet<_> = names
         .iter()
         .filter(|n| !SEARCH.contains(&n.as_str()) && discoverable.contains(n.as_str()))
+        .filter(|n| !connector_job || !local_action(n))
         .map(String::as_str)
         .collect();
     if hidden.is_empty() {
@@ -554,15 +563,18 @@ pub fn compact_catalog<'p>(
     let mut used = HashSet::new();
     for receipt in receipts.try_iter()? {
         let receipt = receipt?;
-        let name = receipt.getattr("call")?.getattr("name")?.extract::<String>()?;
+        let name = receipt
+            .getattr("call")?
+            .getattr("name")?
+            .extract::<String>()?;
         if SEARCH.contains(&name.as_str()) {
-            if !background || !search {
+            if !background {
                 return unchanged();
             }
             expanded = name != "use_connector_tool";
         } else if name != "save_work_progress" {
             expanded = false;
-            if background && search && hidden.contains(name.as_str()) {
+            if background && hidden.contains(name.as_str()) {
                 let module = available.py().import("eva.application.outcome_learning")?;
                 if verified(&module, &receipt)? {
                     used.insert(name);
@@ -610,7 +622,12 @@ pub fn compact_catalog<'p>(
         } else {
             guidance += &format!(
                 "Deferred names include {}. ",
-                hidden.into_iter().filter(|n| !used.contains(*n)).take(24).collect::<Vec<_>>().join(", ")
+                hidden
+                    .into_iter()
+                    .filter(|n| !used.contains(*n))
+                    .take(24)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
         }
     }

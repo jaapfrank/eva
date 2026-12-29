@@ -65,6 +65,16 @@ def write_private_state(path: Path, data: bytes, *, inherit_owner: bool = False)
     replace_private_bytes(path, data, sync="best_effort", inherit_owner=inherit_owner)
 
 
+def write_private_readonly(path: Path, content: str) -> None:
+    """Create a fresh UTF-8 token or catalog without replacing an earlier file."""
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(content.encode("utf-8"))
+        stream.flush()
+        os.fsync(fd)
+    path.chmod(0o400)
+
+
 def write_private_receipt(path: Path, raw: bytes, *, initial: bool = False) -> None:
     """Publish complete 0600 records, without overwriting an initial claim."""
     fd, temp = mkstemp(dir=path.parent, suffix=".tmp")

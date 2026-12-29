@@ -18,6 +18,7 @@ from eva.application.conversation import ConversationTurn, IdentityProfile
 from eva.application.memory import PresenceMemory
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.memory import MemoryRecall
+from eva.operations.private_file_owner import write_private_readonly as _write_private
 from eva.providers.runtime import (
     build_external_provider_bundle,
     load_external_provider_settings,
@@ -116,16 +117,6 @@ def _request_count(base_url: str, token: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise RuntimeError("real time MCP server omitted its request count")
     return value
-
-
-def _write_private(path: Path, content: str) -> None:
-    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    try:
-        os.write(descriptor, content.encode("utf-8"))
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-    path.chmod(0o400)
 
 
 def _configure_provider(base_url: str, token: str, row: dict[str, object]) -> str:

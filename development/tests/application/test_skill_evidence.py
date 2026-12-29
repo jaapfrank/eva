@@ -448,3 +448,19 @@ def test_proven_rejection_before_execution_is_not_an_uncertain_effect_message():
         review.instructions(first, [first])
         assert ("niet gestart" in review.storage_notice) is expected
         assert not review.allows([first], durable_build("read", INSPECT, STORED).call)
+
+def test_recovery_decodes_each_connector_call_once_including_colliding_ids(monkeypatch):
+    from eva.application import skill_evidence as evidence
+
+    reads = []
+    decode = evidence._request
+
+    def counted(call):
+        reads.append(call.call_id)
+        return decode(call)
+
+    monkeypatch.setattr(evidence, "_request", counted)
+    history = [invocation("first", request(), FAILED), invocation("first", create(), FAILED)]
+    candidate = invocation("again", create(), BUILT)
+    assert not skill_followup_allowed(history, candidate.call, recovering=True)
+    assert reads == ["first", "first", "again"]

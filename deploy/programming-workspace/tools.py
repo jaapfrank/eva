@@ -70,7 +70,7 @@ def result(pid, timeout_ms):
 
 @server.tool(structured_output=False)
 def start_process(command: str, timeout_ms: int = 10000) -> str:
-    """Run /bin/sh in /workspace with Python, Git and Node. Wait at most 30 seconds."""
+    """Run /bin/sh in /workspace with Python, Git, Node and offline Rust/Cargo (builds in /build). Wait at most 30 seconds."""
     if len(jobs) >= 4:
         raise ValueError("Collect earlier output before starting more processes")
     output = tempfile.TemporaryFile(dir="/tmp")

@@ -120,6 +120,7 @@ def _docker_arguments(config, session_key):
             "--env", "HOME=/tmp", "--env", "TMPDIR=/tmp",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=67108864,mode=1777",
             "--tmpfs", "/workspace:rw,nosuid,nodev,size=67108864,nr_inodes=4096,uid=10001,gid=10001,mode=0700",
+            "--tmpfs", "/build:rw,exec,nosuid,nodev,size=134217728,nr_inodes=8192,uid=10001,gid=10001,mode=0700",
             config.image]
 
 
@@ -177,7 +178,7 @@ def _reconcile_containers(config):
         labels = info["Config"]["Labels"]
         if info.get("Image") != config.image or labels.get("eva.programming") != config.namespace:
             raise RuntimeError("Programming orphan image or namespace differs")
-        if (set(info["HostConfig"]["Tmpfs"]) != {"/tmp", "/workspace"}
+        if (set(info["HostConfig"]["Tmpfs"]) not in ({"/tmp", "/workspace"}, {"/tmp", "/workspace", "/build"})
                 or any(m["Type"] != "tmpfs" for m in info.get("Mounts", ()))):
             raise RuntimeError("Programming orphan has unexpected mounts")
         _remove_container(config, name.rsplit("-", 1)[-1])
