@@ -20,6 +20,7 @@ mod cycle;
 mod deferred_reads;
 mod gate;
 mod microphone;
+mod numbers;
 mod preparation;
 mod receipt_index;
 mod receipt_input;
@@ -53,6 +54,8 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     work::register(module)?;
     rooms::register(module)?;
     microphone::register(module)?;
+    module.add_function(wrap_pyfunction!(numbers::spoken_numbers, module)?)?;
+    module.add_function(wrap_pyfunction!(numbers::dashboard_number, module)?)?;
     module.add("ROOM_SIGNAL_VERSION", 1)?;
     context_plan::register(module)?;
     module.add("INTERFACE_VERSION", 2)?;
@@ -272,8 +275,7 @@ fn run_turn<'py>(
         let text = turn.getattr("text")?;
         let answer = if turn.getattr("audience")?.getattr("kind")?.eq("household")? {
             // An admitted shared speaker can calculate, never read private room data here.
-            py.import("eva.operations.spoken_numbers")?
-                .call_method1("spoken_numbers", (text,))?
+            numbers::spoken_numbers(py, text.extract()?)?.into_pyobject(py)?.into_any()
         } else {
             let utterance = py
                 .import("eva.application.direct_contact")?
