@@ -122,15 +122,17 @@ def _operation(args):
     return str(args.get("operation") or "").strip().lower()
 
 
-def _public_key(args, connector):
+def _public_request(args, connector):
+    """Normalize once for native proof binding and recovery assessment."""
+    operation = _operation(args)
     sid = args.get("service_id")
     if (not isinstance(sid, str) or not re.fullmatch(r"public_[a-z][a-z0-9_-]{1,54}", sid)
-            or _operation(args) not in ("request", "connect_public", "repair_public")):
+            or operation not in ("request", "connect_public", "repair_public")):
         return None
     params = _json(args.get("params_json"))
     if not isinstance(params, dict) or not isinstance(params.get("query", {}), dict):
         return None
-    return connector, sid, _fingerprint(params.get("query", {}))
+    return (connector, sid, _fingerprint(params.get("query", {}))), operation, params
 
 
 def _verified_data(result, sid):
@@ -149,102 +151,3 @@ def calculation_target(call):
     if request and request[0] == _BUILD and request[1].get("action") in ("run", "create_or_update"):
         return request[2], request[1].get("capability_id")
     return None
-
-
-class PublicReads:
-    """Reconstruct public reads from this turn's verified receipts, including on resume."""
-
-    def __init__(self):
-        self.missing = {}
-        self.current = {}
-        self.retry_url = {}
-        self.attempted = set()
-        self.invalid = False
-
-    def observe(self, request, receipt):
-        name, args, connector, spec = request
-        if name != _VAULT:
-            if name == _BUILD and not self.permits(request):
-                self.invalid = True
-            return
-        key = _public_key(args, connector)
-        if key is None:
-            return
-        result = _trusted_result(receipt, connector, spec)
-        data = _verified_data(result, key[1])
-        if key in self.retry_url:
-            permitted = self.permits(request)
-            self.retry_url.pop(key)
-            if not permitted:
-                self.invalid = True
-                return
-            if data:
-                self.current[key] = data
-                self.missing.pop(key, None)
-                return
-        if data and (key not in self.missing or self.permits(request)):
-            self.current[key] = data
-            self.missing.pop(key, None)
-            return
-        status = (result or {}).get("status")
-        # The host explicitly rejected an initial public GET. Allow the model
-        # one correction on this exact endpoint, never a new service or a
-        # credentialed request. Missing evidence or uncertain effects stay closed.
-        if (result and status == "invalid_public_connection" and result.get("ok") is False
-                and _operation(args) == "connect_public" and key not in self.attempted
-                and key not in self.current and not self.missing
-                and result.get("retry_safe") is not False and not result.get("interrupted")):
-            params = _json(args["params_json"])
-            url = params.get("url") if isinstance(params, dict) else None
-            if isinstance(url, str) and url.startswith("https://"):
-                self.attempted.add(key)
-                self.retry_url[key] = url
-        if result and status == "public_schema_changed" and result.get("service_id") == key[1]:
-            version = result.get("source_version")
-            if isinstance(version, str) and re.fullmatch(r"[a-f0-9]{20}", version):
-                self.missing[key] = version
-                self.current.pop(key, None)
-                return
-        # A failed read cannot be cleared by a catalog, an unrelated service or a calculation.
-        self.missing[key] = None
-        self.current.pop(key, None)
-
-    def gap(self):
-        if not self.invalid and self.retry_url and self.retry_url.keys() == self.missing.keys():
-            return SkillGap("public_connection_retry", True)
-        if self.invalid or (self.missing and not all(self.missing.values())):
-            return SkillGap("public_source_unverified", False)
-        if self.missing:
-            return SkillGap("public_schema_changed", True)
-        return None
-
-    def permits(self, request):
-        name, args, connector, _ = request
-        if self.invalid:
-            return False
-        if self.missing:
-            if name != _VAULT:
-                return name == _BUILD and args.get("action") in ("list", "inspect")
-            if _operation(args) == "list_public":
-                return True
-            key = _public_key(args, connector)
-            version = self.missing.get(key)
-            params = _json(args.get("params_json"))
-            if key in self.retry_url:
-                return bool(_operation(args) == "connect_public" and isinstance(params, dict)
-                            and set(params) <= {"url", "query", "expect_keys"}
-                            and params.get("url") == self.retry_url[key])
-            return bool(version and _operation(args) == "repair_public"
-                        and isinstance(params, dict) and params.get("source_version") == version)
-        if name != _BUILD or args.get("action") not in ("run", "create_or_update") or not self.current:
-            return True
-        # Bind like-named inputs only. Additional user-supplied parameters are independent.
-        from eva.operations.mcp_plugins.common import canonical_safe_value
-        params = _json(args.get("params_json"))
-        if not isinstance(params, dict):
-            return False
-        for field, value in params.items():
-            supplied = {row[field] for key, row in self.current.items() if key[0] == connector and field in row}
-            if supplied and _fingerprint(canonical_safe_value(value)) not in supplied:
-                return False
-        return True

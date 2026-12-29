@@ -38,7 +38,7 @@ from eva.adapters.postgres.operational_timeline import external_timeline_scope
 from eva.adapters.subagents.tool_free_child import ToolFreeChildOutcome
 from eva.application.background_execution import BackgroundExecutionScope, background_execution, independent_task
 from eva.application.initiative_execution import initiative_execution
-from eva.application.cancellation import CancellationSignal, cancellation_scope
+from eva.application.cancellation import CancellationSignal, await_owned_thread, cancellation_scope
 from eva.application.conversation import ConversationActionReceipt, ConversationConflict, ConversationExecutionLimitReached, ConversationModelUsage, ConversationTurn, LivingConversation
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.delegated_work import DelegatedWorkUsage
@@ -519,6 +519,7 @@ class BackgroundConnectorActions:
         self.duplicate_read_declined = False
         self.calls = 0
         self.dispatches = 0
+        self._receipt_slots: dict[int, tuple[int, int, str, str, str]] = {}
         self.receipts = []
         names = [name for tool in self._tools for name in tool.action_names]
         if len(names) != len(set(names)) or not self._allowed.issubset(names):
@@ -660,44 +661,57 @@ class BackgroundConnectorActions:
         high = max((slot[0] for slot in self._recovered_slots), default=-1)
         return high + 1 + step_index - len(self._recovered_slots), None
 
+    def _remember_receipt(self, logical, physical, receipt):
+        # Historical physical slots may collide. Pin the call, including mutable
+        # arguments, but refresh the provider's latest result in its original place.
+        call = receipt.call
+        identity = (physical, call.name, call.call_id, canonical_sha256(call.arguments))
+        previous = self._receipt_slots.get(logical)
+        if previous is None:
+            self._receipt_slots[logical] = (len(self.receipts), *identity)
+            self.receipts.append(receipt)
+        elif previous[1:] != identity:
+            raise ConversationConflict("background action changed during recovery")
+        else:
+            self.receipts[previous[0]] = receipt
+        return receipt
+
     def pending_step(self, turn, *, step_index):
         self._authorize(turn)
-        step_index, binding = self._physical_step(step_index)
+        physical, binding = self._physical_step(step_index)
         if binding is not None:
             _, name, call_id = binding
             provider = self._by_name.get(name)
             if provider is None or name not in self._allowed:
                 raise ConversationConflict("recorded background action is no longer admitted")
-            receipt = provider.pending(turn, step_index=step_index)
-            if receipt is None or receipt.call.name != name or receipt.call.call_id != call_id:
+            found = provider.pending(turn, step_index=physical)
+            if found is None or found.call.name != name or found.call.call_id != call_id:
                 raise ConversationConflict("recorded background action requires reconciliation")
-            found = self._receipt(receipt)
-            self.receipts.append(found)
-            self.recovered_call_ids.add(found.call.call_id)
-            return found
-        found = None
-        for tool in self._tools:
-            if not self._allowed.intersection(tool.action_names):
-                continue
-            receipt = tool.pending(turn, step_index=step_index)
-            if receipt is not None:
-                if receipt.call.name not in self._allowed or found is not None:
-                    raise ConversationConflict("background action admission differs")
-                found = self._receipt(receipt)
-        if found is not None:
-            # The admitted execution's recovered results remain usable without
-            # replaying completed effects or consuming this attempt's call budget.
-            self.receipts.append(found)
-            self.recovered_call_ids.add(found.call.call_id)
-        return found
+        else:
+            found = None
+            for tool in self._tools:
+                if not self._allowed.intersection(tool.action_names):
+                    continue
+                receipt = tool.pending(turn, step_index=physical)
+                if receipt is not None:
+                    if receipt.call.name not in self._allowed or found is not None:
+                        raise ConversationConflict("background action admission differs")
+                    found = receipt
+        if found is None:
+            return None
+        # Recovery never consumes this attempt's call or dispatch budget.
+        receipt = self._remember_receipt(step_index, physical, self._receipt(found))
+        self.recovered_call_ids.add(receipt.call.call_id)
+        return receipt
 
     def execute(self, turn, call):
         return self.execute_step(turn, call, step_index=0)
 
     def execute_step(self, turn, call, *, step_index):
         self._authorize(turn)
-        step_index, binding = self._physical_step(step_index)
-        if binding is not None:
+        logical = step_index
+        step_index, binding = self._physical_step(logical)
+        if binding is not None or logical in self._receipt_slots:
             raise ConversationConflict("recorded background action must be recovered before new work")
         if call.name not in self.available_action_names(turn):
             if self._final_checks is not None:
@@ -748,7 +762,7 @@ class BackgroundConnectorActions:
         self.connector_repair = None
         if self._activity_observer is not None:
             self._activity_observer()
-        self.receipts.append(receipt)
+        self._remember_receipt(logical, step_index, receipt)
         result = receipt.output.get("program_result") if call.name == "run_tool_program" else None
         failure = result.get("error") if isinstance(result, dict) else None
         if isinstance(failure, dict) and failure.get("code") == "step_limit":
@@ -854,6 +868,8 @@ class DelegatedDigitalRunner:
             consumed = actual.output_tokens if actual.measurement == "measured" else 0
             if actual.measurement == "partial" or consumed is None:
                 raise ConversationModelUsageError("background model output usage is incomplete", model_usage=actual)
+            if actual.input_tokens is not None and actual.input_tokens >= spec.grant.maximum_input_tokens:
+                raise _DigitalBudgetExceeded("background model input budget exhausted")
             remaining = spec.grant.maximum_output_tokens - consumed
             if remaining <= 0:
                 raise _DigitalBudgetExceeded("background model output budget exhausted")
@@ -1238,21 +1254,7 @@ class DelegatedDigitalRunner:
                                 "tools voor het ontbrekende werk binnen dezelfde opdracht. Als uitvoering "
                                 "echt niet kan, leg concreet uit welke mogelijkheid of bron ontbreekt; "
                                 "verzin geen afronding en herhaal geen onzekere externe handeling.",)
-            worker = asyncio.create_task(asyncio.to_thread(execute))
-            try:
-                reply = await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                signal.cancel()
-                while not worker.done():
-                    try:
-                        await asyncio.shield(worker)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
-                if not worker.cancelled():
-                    worker.exception()
-                raise
+            reply = await await_owned_thread(execute, signal)
             authorize(source)
             actual = journal.model_usage(source)
             checkpoint(source, actual)

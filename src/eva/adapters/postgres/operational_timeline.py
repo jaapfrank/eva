@@ -19,7 +19,7 @@ from eva.application.task_runtime import engine as _timeline
 from eva.application.episode_repository import TransactionRequired
 from eva.application.conversation import ConversationModelUsage
 from eva.contracts.base import JsonValue, validate_json_value
-from eva.contracts.canonical_json import canonical_sha256
+from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
 
 living_metadata = sa.MetaData()
@@ -177,6 +177,24 @@ class TimelineScope:
     tenant_id: UUID
     installation_id: UUID
 
+    @classmethod
+    def for_installation(cls, tenant_id: str, installation_id: str) -> TimelineScope:
+        return cls(
+            tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
+            installation_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"),
+        )
+
+
+def redact_event(connection: sa.Connection, row, payload: dict, data: dict) -> bool:
+    """Replace only the data of the expected event version inside the caller's transaction."""
+    encoded = canonical_json_bytes({**payload, "data": data})
+    return connection.scalar(
+        sa.text("SELECT eva_core.erase_conversation_event_content("
+                ":event_id, :expected_hash, :payload, :new_hash)"),
+        {"event_id": row.event_id, "expected_hash": bytes(row.payload_sha256),
+         "payload": encoded.decode("utf-8"), "new_hash": hashlib.sha256(encoded).digest()},
+    ) is True
+
 
 def thread_filter(table: sa.Table, scope: TimelineScope | _ScopedIds, thread_id: str):
     return sa.and_(
@@ -213,12 +231,7 @@ def external_timeline_scope(
 ) -> TimelineScope:
     if not tenant_id.strip() or not installation_id.strip():
         raise ValueError(missing_error)
-    return TimelineScope(
-        tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-        installation_id=uuid5(
-            NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"
-        ),
-    )
+    return TimelineScope.for_installation(tenant_id, installation_id)
 
 
 @dataclass(frozen=True, slots=True)

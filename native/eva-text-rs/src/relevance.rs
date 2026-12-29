@@ -28,7 +28,7 @@ relevante enkele beheer zonder beperkte eigen eerder
 about action check could current data from help list make please read show task that this what when
 where which with work would your".split_whitespace().collect()
 });
-fn separator(c: char) -> bool {
+pub(super) fn separator(c: char) -> bool {
     if c.is_ascii() {
         return !c.is_ascii_alphanumeric();
     }
@@ -39,7 +39,7 @@ fn separator(c: char) -> bool {
 }
 
 // Use the interpreter's full Unicode case folding (e.g. Straße → strasse).
-fn folded(py: Python<'_>, s: &str) -> PyResult<String> {
+pub(super) fn folded(py: Python<'_>, s: &str) -> PyResult<String> {
     if s.is_ascii() {
         return Ok(s.to_ascii_lowercase());
     }
@@ -542,13 +542,14 @@ const SECONDARY_TOOLS: &[&str] = &[
 ];
 
 /// The authorized set is the upper bound. Only presentation changes here.
-#[pyfunction(signature = (available, discoverable, receipts, preferred, *, background=false))]
+#[pyfunction(signature = (available, discoverable, receipts, preferred, *, background=false, question=None))]
 pub fn compact_catalog<'p>(
     available: &Any<'p>,
     discoverable: HashSet<String>,
     receipts: &Any<'p>,
     preferred: Option<std::collections::BTreeSet<String>>,
     background: bool,
+    question: Option<&str>,
 ) -> PyResult<(Any<'p>, String)> {
     let names = available.extract::<Vec<String>>()?;
     let has = |key: &str| names.iter().any(|n| n == key);
@@ -610,6 +611,14 @@ pub fn compact_catalog<'p>(
     // Only the first phase of a private turn can omit extra schemas. A
     // connector-only lookup cannot stand in for general tool discovery.
     let first = !background && search && preferred.is_some() && !receipts.is_truthy()?;
+    // Only change the first presentation. Never remove ranked, unknown or stop tools.
+    let concise = first && question.and_then(|s| s.split_whitespace().next()).is_some_and(|word|
+        matches!(word.to_ascii_lowercase().as_str(), "wie" | "wat" | "waar" | "wanneer" | "waarom" |
+            "hoe" | "hoeveel" | "welke" | "what" | "who" | "where" | "why" | "how"));
+    let extra = |n: &str| concise && matches!(n, "connect_service" | "use_connector_tool" |
+        "manage_connected_services" | "discover_connector_tools" | "request_owner_connection" |
+        "use_vault_service" | "control_or_read_smart_home" | "start_background_research" |
+        "start_delegated_work" | "start_digital_work");
     let mut local = Vec::new();
     let mut kept = Vec::with_capacity(names.len());
     for name in names.iter().map(String::as_str) {
@@ -617,7 +626,7 @@ pub fn compact_catalog<'p>(
             if hidden.contains(name) && !used.contains(name) {
                 continue;
             }
-            if first && SECONDARY_TOOLS.contains(&name) {
+            if first && (SECONDARY_TOOLS.contains(&name) || extra(name)) {
                 local.push(name);
                 continue;
             }
@@ -650,7 +659,7 @@ pub fn compact_catalog<'p>(
             );
         }
     }
-    if connectors {
+    if connectors && !concise {
         guidance.push_str("\nConnector discovery is optional, not a startup check. For unknown MCP connectors use manage_connected_services status, discover_connector_tools, then use_connector_tool. Full MCP tool schemas are available through discovery. ");
     }
     guidance.push_str("Before denying access, check current providers including indirect connections, regardless of earlier failures or missing MCP entries. For social conversation, answer directly without tools or resuming work.");

@@ -1693,7 +1693,7 @@ class PydanticConversationModel:
         checkpoint_due = engine().research_checkpoint_due(
             receipts, available_actions, archived_job=background and archive is not None)
         available_actions, discovery_guidance, self_context = phase_catalog(
-            available_actions, self._discoverable_action_names, receipts, preferred, background, self_context)
+            available_actions, self._discoverable_action_names, receipts, preferred, background, self_context, turn)
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
         offer_memory = not guest and not social and (not receipts or all(
             receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts))
@@ -2375,9 +2375,8 @@ class PydanticConversationModel:
                     or household_proposal_context.get("is_execution_permission") is not False
                     or len(canonical_json_bytes(household_proposal_context)) > 4096):
                 raise ValueError("extension proposal requires bounded household observation context")
-        from eva.application.human_understanding import current_person_context, person_context_fact_ids
-        person_context = current_person_context(memory) if event.source == "initiative-review" else None
-        projected_ids = person_context_fact_ids(memory, person_context) if person_context else set()
+        from eva.application.human_understanding import person_projection
+        person_context, projected_ids = person_projection(memory) if event.source == "initiative-review" else (None, set())
         remembered = [fact.model_dump(mode="json") for fact in memory.confirmed_facts
                       if fact.fact_id not in projected_ids]
         private_learning = (
@@ -3288,9 +3287,8 @@ class PydanticConversationModel:
     ) -> str:
         if guest_turn(memory.recall):
             return guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)
-        from eva.application.human_understanding import current_person_context, person_context_fact_ids
-        person_context = current_person_context(memory)
-        projected_ids = person_context_fact_ids(memory, person_context)
+        from eva.application.human_understanding import person_projection
+        person_context, projected_ids = person_projection(memory)
         person_context.pop("contract", None)  # Internal schema identity is not the configured speaker's name.
         remembered: list[str] = [memory.preference_hint] if memory.preference_hint else []
         for rank, fact in enumerate(memory.confirmed_facts, start=1):
@@ -3569,7 +3567,7 @@ class PydanticConversationModel:
                     "duurzaam vastgelegd. Baseer je antwoord op precies die receipt."
                 )
         if completed_action is None or completed_action.call.name == MEMORY_SEARCH_ACTION:
-            if not set(available_actions).intersection({
+            if "discover_tools" not in available_actions and not set(available_actions).intersection({
                 CREATE_GOAL, "cronjob_manage", "schedule_digital_work", "schedule_work_resume", "start_delegated_work",
                 "start_background_research", "start_digital_work", "resume_delegated_work",
             }):

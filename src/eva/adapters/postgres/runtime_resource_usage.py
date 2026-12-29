@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
 import re
-from uuid import NAMESPACE_URL, uuid5
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
@@ -106,15 +105,7 @@ class PostgresDailyReflectionBudget:
             raise ValueError("reflection budget crossed its runtime scope")
         self._tenant_id = tenant_id
         self._installation_id = installation_id
-        self._timeline = PostgresOperationalTimeline(
-            engine,
-            TimelineScope(
-                tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-                installation_id=uuid5(
-                    NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"
-                ),
-            ),
-        )
+        self._timeline = PostgresOperationalTimeline(engine, TimelineScope.for_installation(tenant_id, installation_id))
         self._person_limit = resource_budget.background_reflections_per_person_day
         self._installation_limit = (
             resource_budget.background_reflections_per_installation_day
@@ -451,10 +442,7 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
         self._engine = engine
         self._tenant_id = tenant_id
         self._installation_id = installation_id
-        self._scope_value = TimelineScope(
-            tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-            installation_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"),
-        )
+        self._scope_value = TimelineScope.for_installation(tenant_id, installation_id)
         self._timeline = PostgresOperationalTimeline(engine, self._scope_value)
         self._person_record_limit = resource_budget.memory_records_per_person
         self._person_byte_limit = resource_budget.memory_bytes_per_person

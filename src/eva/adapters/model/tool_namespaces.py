@@ -100,13 +100,27 @@ def direct_candidates(text, descriptors, available, completed, prior=(), *, conv
     ))
 
 
-def phase_catalog(names, discoverable, receipts, preferred, background, context):
+def phase_catalog(names, discoverable, receipts, preferred, background, context, turn):
     """Match instructions to the tools visible in this phase without changing grants."""
     from eva.adapters.local_tokenizer import native_text
     from eva.providers.home_assistant_policy import visible_guidance
 
+    from eva.application.direct_contact import current_utterance
+    from eva.application.voice_context import current_voice_context
+
+    plain = preferred is not None and not receipts and not background and current_voice_context() is None
+    question = (current_utterance(turn.text) if plain and not
+                (turn.reply_context or turn.media_context or turn.project_id) else None)
     offered, guidance = native_text().compact_catalog(
-        names, discoverable, receipts, preferred, background=background)
+        names, discoverable, receipts, preferred, background=background, question=question)
     if guidance and not receipts and preferred is not None and not background:
-        context = visible_guidance(context, offered)
+        from eva.application.conversation_guidance import RESEARCH
+        from eva.application.independent_work import DIGITAL_WORK_GUIDANCE
+        from eva.application.skill_guidance import PUBLIC_CONNECTION_GUIDANCE, PRIVATE_LOGIN_GUIDANCE
+
+        # Only exact host rules for hidden actions. Keep user text, grants and task state.
+        rules = {"start_digital_work": DIGITAL_WORK_GUIDANCE, "start_background_research": RESEARCH,
+                 "use_vault_service": PUBLIC_CONNECTION_GUIDANCE, "request_owner_connection": PRIVATE_LOGIN_GUIDANCE}
+        skip = tuple(rule for name, rule in rules.items() if name in names and name not in offered)
+        context = tuple(line for line in visible_guidance(context, offered) if line not in skip)
     return offered, guidance, context

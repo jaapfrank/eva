@@ -609,3 +609,46 @@ def test_unchosen_catalog_drift_changes_the_sealed_plan_identity() -> None:
         changed_plan.steps[0].capability_manifest_id
     )
     assert action_chain_thread_id(original_plan) != action_chain_thread_id(changed_plan)
+
+
+def test_reload_binds_each_step_to_the_original_catalog() -> None:
+    decision = _valid_decision()
+    catalog = _catalog(_policy())
+    plan = _validate(decision, catalog=catalog)
+    snapshot = catalog.authority_snapshot()
+    check = action_chain_module.validate_admitted_action_chain
+    assert check(decision, plan, snapshot) == catalog.sha256
+    action_chain_module.validate_action_chain_requests(decision, catalog)
+
+    for changed, expected in (
+        ({"resource": "another-room"}, "model action differs"),
+        ({"proof_floor": "changed"}, "metadata differs"),
+        ({"capability_manifest_id": "capability:other"}, "catalog authority"),
+    ):
+        step = plan.steps[0].model_copy(update=changed)
+        stale = plan.model_copy(update={"steps": [step, *plan.steps[1:]]})
+        with pytest.raises(ActionChainValidationError, match=expected):
+            check(decision, stale, snapshot)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "error"),
+    [
+        ("enabled", 1, "effect class"),
+        ("operation", "éva", "operation"),
+        ("proof_floor", "  ", "policy metadata"),
+        ("validator_sha256", "F" * 64, "digest"),
+        ("unexpected", True, "fields"),
+        ("capability_manifest_id", "changed", "content address"),
+    ],
+)
+def test_native_catalog_rejects_malformed_authority(
+    key: str, value: JsonValue, error: str,
+) -> None:
+    snapshot = _catalog(_policy()).authority_snapshot()
+    rows = snapshot["descriptors"]
+    assert isinstance(rows, list) and isinstance(rows[0], dict)
+    rows[0][key] = value
+    snapshot["catalog_sha256"] = canonical_sha256(rows)
+    with pytest.raises(ActionChainValidationError, match=error):
+        action_chain_module._validate_authority_snapshot(snapshot)

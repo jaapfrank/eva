@@ -9,7 +9,6 @@ from datetime import datetime
 import hashlib
 import re
 from typing import cast
-from uuid import NAMESPACE_URL, uuid5
 
 import sqlalchemy as sa
 
@@ -1008,13 +1007,7 @@ class PostgresExternalConversationTools:
     def _timeline(self, turn: ConversationTurn) -> PostgresOperationalTimeline:
         return PostgresOperationalTimeline(
             self._engine,
-            TimelineScope(
-                tenant_id=uuid5(NAMESPACE_URL, f"eva2:{turn.tenant_id}"),
-                installation_id=uuid5(
-                    NAMESPACE_URL,
-                    f"eva2:{turn.tenant_id}:{turn.installation_id}",
-                ),
-            ),
+            TimelineScope.for_installation(turn.tenant_id, turn.installation_id),
         )
 
 

@@ -14,6 +14,8 @@ from uuid import UUID, uuid4
 import sqlalchemy as sa
 
 from eva.adapters.postgres.operational_timeline import (
+    redact_event,
+    thread_filter,
     CheckpointConflict,
     CheckpointState,
     PostgresOperationalTimeline,
@@ -35,7 +37,7 @@ from eva.application.conversation import (
     RecentConversationMessage,
 )
 from eva.application.memory_source_lifecycle import compaction_proof_from_data
-from eva.contracts.canonical_json import JsonValue, canonical_json_bytes, canonical_sha256
+from eva.contracts.canonical_json import JsonValue, canonical_sha256
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -227,9 +229,7 @@ class PostgresConversationJournal(PostgresScopedRole):
         rows = connection.execute(sa.select(
             operational_events.c.event_type, operational_events.c.payload,
         ).where(
-            operational_events.c.tenant_id == self._scope_value.tenant_id,
-            operational_events.c.installation_id == self._scope_value.installation_id,
-            operational_events.c.thread_id == thread_id,
+            thread_filter(operational_events, self._scope_value, thread_id),
         )).all()
         if not rows:
             return False
@@ -1032,21 +1032,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                 redacted_data.pop("text", None)
                 redacted_data.pop("text_sha256", None)
                 redacted_data["content_erasure"] = erasure
-                redacted_payload = dict(payload)
-                redacted_payload["data"] = redacted_data
-                changed = connection.scalar(
-                    sa.text(
-                        "SELECT eva_core.erase_conversation_event_content("
-                        ":event_id, :expected_hash, :payload, :new_hash)"
-                    ),
-                    {
-                        "event_id": row.event_id,
-                        "expected_hash": bytes(row.payload_sha256),
-                        "payload": canonical_json_bytes(redacted_payload).decode("utf-8"),
-                        "new_hash": bytes.fromhex(canonical_sha256(redacted_payload)),
-                    },
-                )
-                if changed is not True:
+                if not redact_event(connection, row, payload, redacted_data):
                     raise ConversationConflict("conversation erasure target vanished")
                 redacted += 1
 

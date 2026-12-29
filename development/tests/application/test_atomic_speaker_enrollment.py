@@ -271,3 +271,45 @@ def test_bad_speaker_input_cannot_replace_reference(store, bad):
     with pytest.raises(ValueError):
         store.match_embedding(values)
     assert store.state_file.read_bytes() == before
+
+
+def test_summary_never_materializes_vectors_and_retains_feature_order(store):
+    enroll(store)
+    enrollment = enroll(store)
+    with patch.object(store, "_decode_snapshot", side_effect=AssertionError("profile data decoded")):
+        members = store.status_summary()["members"]
+    assert members == [{
+        "member_id": "first", "display_name": "First", "role": "gezin",
+        "spaces": ["dsp64", "sherpa512", "ecapa192"], "enrolled": True,
+        "sample_count": 6, "updated_at": enrollment["updated_at"],
+    }]
+    store.household_settings.status.return_value = {"members": []}
+    assert not store.status_summary()["members"]
+
+
+@pytest.mark.parametrize("seconds,frames,pitched,ratio,reason", [
+    (None, 10, 5, 0.20, None), (0.349, 9, 5, 0.20, "non_speech_ambient_audio"),
+    (None, 10, 4, 0.20, "non_speech_ambient_audio"), (None, 10, 5, 0.199, "non_speech_ambient_audio"),
+    (0.35, 1, 0, 0, None), (0.35, None, 0, 0, "unvoiced_silero_speech"),
+    (None, None, 0, 0, "insufficient_voiced_audio"),
+])
+def test_native_speech_gate_preserves_whisper_boundaries(seconds, frames, pitched, ratio, reason):
+    verdict = bio._biometrics().speaker_signal(True, seconds, frames, pitched, ratio)
+    if reason is None:
+        assert verdict is None
+    else:
+        assert verdict["reason"] == reason
+        assert verdict["status"] == ("unknown_voice" if reason == "unvoiced_silero_speech" else "no_speech")
+
+
+@pytest.mark.parametrize("hit,reason", [
+    ((-3, 0, 0), "ambiguous_household"), ((-2, 0, 0), "f0_pitch_mismatch"),
+    ((2, 1, 1), None), ((0, float("nan"), 1), None), ((0, 1, float("nan")), None),
+    ((0, 0.819999, 1), None), ((0, 1, 0.084999), None),
+])
+def test_native_speaker_verdict_hides_identity_for_inconclusive_results(store, hit, reason):
+    allowed = store._active_household_map(bio._utc_now(None))
+    verdict = store._native_result(hit, tuple(allowed), allowed, "dsp64")
+    assert verdict["status"] == "unknown_voice"
+    assert verdict.get("reason") == reason
+    assert "member_id" not in verdict and "display_name" not in verdict

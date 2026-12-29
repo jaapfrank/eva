@@ -1278,3 +1278,47 @@ def test_model_rate_limit_delivers_one_notice_without_repeating_turn(streaming, 
     assert reply.text_sha256 == hashlib.sha256(reply.text.encode()).hexdigest()
     assert "private provider details" not in reply.text
     assert "tijdelijk" in reply.text
+
+
+@pytest.mark.parametrize("change", ["revoked", "renewed", "unreadable", "unchanged"])
+def test_group_reply_requires_original_consent_after_delivery_claim(change):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    message = TelegramInboundMessage(51, "-109", 41, 101, NOW, "Vraag")
+    bindings = TelegramPrincipalBindings((TelegramPrincipalBinding(101, "owner", ("-109", "101")),))
+    consent = TelegramGroupConsentReference("owner", "-109", "telegram-group-consent:1")
+    reply = replace(TelegramIngressWorker._local_reply(message, "Resultaat"),
+                    group_consent_operation=consent.operation_id)
+    prepared = TelegramIngressJob(message, "owner", "reply_prepared", 2, reply)
+    claimed = replace(prepared, phase="delivery_claimed", revision=3)
+    provider, group, store = Mock(), Mock(), Mock()
+    store.admit.return_value = prepared
+    group.active_reference.return_value = consent
+
+    def claim(job, *, now):
+        assert job == prepared
+        if change == "revoked":
+            group.active_reference.return_value = None
+        elif change == "renewed":
+            group.active_reference.return_value = replace(consent, operation_id="telegram-group-consent:2")
+        elif change == "unreadable":
+            group.active_reference.side_effect = OSError("consent unavailable")
+        return claimed
+
+    store.claim_delivery.side_effect = claim
+    worker = TelegramIngressWorker(provider, Mock(), store, bindings, group_consent=group)
+    if change == "unreadable":
+        with pytest.raises(OSError):
+            worker._process_updates((message,))
+    else:
+        assert worker._process_updates((message,)) == "processed"
+    if change == "unchanged":
+        provider.send_reply.assert_called_once_with(message, reply.text)
+        store.finish_unsent.assert_not_called()
+    else:
+        provider.send_reply.assert_not_called()
+        store.acknowledge_delivery.assert_not_called()
+        store.finish_unsent.assert_called_once()
+        assert store.finish_unsent.call_args.args == (claimed,)
+        assert store.finish_unsent.call_args.kwargs["retry"] is (change == "unreadable")

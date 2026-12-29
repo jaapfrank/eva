@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from eva.contracts.canonical_json import canonical_sha256
+from eva.application.task_runtime import engine
 
 START = "start_digital_work"
 MARKER = "[independent]"
@@ -148,58 +148,12 @@ def group_guidance(turn) -> tuple[str, ...]:
 
 
 def group_slot(turn, call, index):
-    if (call.name != START or call.arguments.get("acceptance_message", False) is not None
-            or call.arguments.get("prior_work_id") is not None):
-        return None
-    items = independent_items(turn)
-    if not items or not 0 <= index < len(items) or call.arguments.get("task") != group_request(items):
-        return None
-    return {"index": index, "count": len(items), "digest": canonical_sha256(list(items))}
+    return engine().group_slot(turn, call, index)
 
 
 def admitted(receipt) -> bool:
-    result = receipt.output.get("operation_result")
-    work = result.get("work") if isinstance(result, dict) else None
-    return (receipt.output.get("status") == "verified" and isinstance(result, dict) and isinstance(work, dict)
-            and not result.get("status") and isinstance(work.get("work_id"), str) and bool(work["work_id"])
-            and work.get("stop_requested") is False
-            and work.get("state") in {"admitted", "call_started", "succeeded", "verified"})
+    return engine().admitted(receipt)
 
 
 def continue_group(turn, receipts, actions, checkpoint) -> str:
-    """Replay already admitted slots, then submit only pending ones without more model calls."""
-    from eva.application.cancellation import check_cancellation
-    from eva.application.conversation import ConversationActionCall, ConversationConflict
-
-    items = independent_items(turn)
-    if not items or len(receipts) > len(items):
-        raise ConversationConflict("independent admission context changed")
-    ids = set()
-    for index in range(len(items)):
-        if index == len(receipts):
-            checkpoint()
-            check_cancellation()
-            if START not in actions.continuation_action_names(turn):
-                break
-            call_id = "independent_" + canonical_sha256([receipts[0].call.call_id, index])[:32]
-            call = ConversationActionCall(call_id, START, {
-                "task": group_request(items), "acceptance_message": None, "prior_work_id": None})
-            receipt = actions.execute_step(turn, call, step_index=index)
-            if receipt.call != call:
-                raise ConversationConflict("independent admission changed its slot")
-            receipts.append(receipt)
-        receipt = receipts[index]
-        slot = group_slot(turn, receipt.call, index)
-        if not slot or slot != receipt.output.get("independent_slot"):
-            raise ConversationConflict("independent admission does not match the request")
-        if not admitted(receipt):
-            break
-        ids.add(receipt.output["operation_result"]["work"]["work_id"])
-        if len(ids) != index + 1:
-            raise ConversationConflict("duplicate independent work identity")
-    checkpoint()
-    check_cancellation()
-    if len(ids) == len(items):
-        return f"Ik heb alle {len(items)} opdrachten apart ingepland. Je kunt me intussen gewoon iets vragen."
-    return (f"Ik heb {len(ids)} van de {len(items)} opdrachten kunnen bevestigen. "
-            "De overige opdrachten heb ik niet opnieuw gestart.")
+    return engine().continue_group(turn, receipts, actions, checkpoint)

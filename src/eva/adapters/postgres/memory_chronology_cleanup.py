@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 import re
 from typing import Any, Mapping
-from uuid import NAMESPACE_URL, uuid5
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
@@ -522,10 +521,7 @@ def classify_memory_remnants(
     _require_utc_whole_second(now, "now")
     if cutoff_utc is not None:
         _require_utc_whole_second(cutoff_utc, "cutoff_utc")
-    scope = TimelineScope(
-        tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-        installation_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"),
-    )
+    scope = TimelineScope.for_installation(tenant_id, installation_id)
     timeline = PostgresOperationalTimeline(engine, scope)
     overview = PostgresPeopleMemoryOverview(engine, tenant_id=tenant_id, installation_id=installation_id)
     overview_flow, overview_diagnostic = overview._memory_flow_status()
@@ -870,10 +866,7 @@ def apply_verified_memory_cleanup(
             after=before,
         )
 
-    scope = TimelineScope(
-        tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-        installation_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"),
-    )
+    scope = TimelineScope.for_installation(tenant_id, installation_id)
     outbox = PostgresMemoryOutbox(
         engine,
         tenant_id=tenant_id,

@@ -10,7 +10,6 @@ import hashlib
 import json
 import re
 import os
-from typing import Any
 
 import sqlalchemy as sa
 
@@ -29,37 +28,12 @@ from eva.application.conversation import (
     ConversationConflict, ConversationToolDescriptor, ConversationTurn,
 )
 from eva.adapters.credentials.runtime_files import read_runtime_secret_file
-from eva.contracts.base import validate_json_value
+from eva.adapters.local_tokenizer import native_text
 from eva.adapters.connectors.browser_autostart import BrowserAutostartConfig, ManagedBrowserAutostart, managed_browser_session_id
 from eva.adapters.connectors.browser_session import BrowserSessionClient
 from eva.adapters.connectors.mcp_registration import canonical_mcp_endpoint
 from eva.application.schema_validation import validate_schema_value
 from eva.providers.contracts import ProviderContribution
-
-
-_CONTRACT_V1 = "EvaMcpGatewayProvider/v1"
-_CONTRACT_V2 = "EvaMcpGatewayProvider/v2"
-_CONTRACT_V3 = "EvaMcpGatewayProvider/v3"
-_CONTRACT_V4 = "EvaMcpGatewayProvider/v4"
-_TOOL_FIELDS_V1 = {
-    "completion_guidance",
-    "description",
-    "eva_name",
-    "execute_catalog_name",
-    "execute_catalog_sha256",
-    "execute_tool_name",
-    "input_schema",
-    "observe_catalog_name",
-    "observe_catalog_sha256",
-    "observe_tool_name",
-    "proof_bindings",
-}
-_TOOL_FIELDS_V2 = _TOOL_FIELDS_V1 | {
-    "execute_argument_bindings",
-    "observe_argument_bindings",
-}
-
-_TOOL_FIELDS_V3 = _TOOL_FIELDS_V2 | {"operation_kind"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,151 +102,18 @@ def _environment_value(name: str) -> str:
     return os.environ.get(name, "").strip()
 
 
-def _required_text(payload: dict[str, Any], name: str, limit: int) -> str:
-    value = payload.get(name)
-    if (
-        not isinstance(value, str)
-        or not value.strip()
-        or len(value.encode("utf-8")) > limit
-    ):
-        raise RuntimeError("MCP gateway tool configuration is invalid")
-    return value
-
-
-def _argument_bindings(
-    payload: object,
-    *,
-    schema: dict[str, Any],
-    identity_default: bool,
-) -> tuple[McpGatewayArgumentBinding, ...]:
-    if identity_default:
-        properties = schema.get("properties")
-        if not isinstance(properties, dict):
-            raise RuntimeError("MCP gateway argument bindings are invalid")
-        payload = [
-            {"argument_name": name, "provider_name": name} for name in properties
-        ]
-    if not isinstance(payload, list) or len(payload) > 128:
-        raise RuntimeError("MCP gateway argument bindings are invalid")
-    bindings: list[McpGatewayArgumentBinding] = []
-    for binding in payload:
-        if not isinstance(binding, dict) or set(binding) != {
-            "argument_name",
-            "provider_name",
-        }:
-            raise RuntimeError("MCP gateway argument bindings are invalid")
-        try:
-            bindings.append(
-                McpGatewayArgumentBinding(
-                    _required_text(binding, "argument_name", 80),
-                    _required_text(binding, "provider_name", 80),
-                )
-            )
-        except ValueError as exc:
-            raise RuntimeError("MCP gateway argument bindings are invalid") from exc
-    return tuple(bindings)
-
-
-def _tool_spec(payload: object, *, contract: str) -> McpGatewayToolSpec:
-    expected_fields = {
-        _CONTRACT_V1: _TOOL_FIELDS_V1,
-        _CONTRACT_V2: _TOOL_FIELDS_V2,
-        _CONTRACT_V3: _TOOL_FIELDS_V3,
-        _CONTRACT_V4: _TOOL_FIELDS_V3,
-    }.get(contract)
-    if not isinstance(payload, dict) or set(payload) != expected_fields:
-        raise RuntimeError("MCP gateway tool configuration is invalid")
-    schema = payload.get("input_schema")
-    try:
-        validate_json_value(schema)
-    except ValueError as exc:
-        raise RuntimeError("MCP gateway tool configuration is invalid") from exc
-    if not isinstance(schema, dict):
-        raise RuntimeError("MCP gateway tool configuration is invalid")
-    operation_kind = payload.get("operation_kind") if contract in {_CONTRACT_V3, _CONTRACT_V4} else "effect"
-    allowed_kinds = {"read", "effect", "invoke"} if contract == _CONTRACT_V4 else {"read", "effect"}
-    if not isinstance(operation_kind, str) or operation_kind not in allowed_kinds:
-        raise RuntimeError("MCP gateway operation kind is invalid")
-    bindings_payload = payload.get("proof_bindings")
-    if (
-        not isinstance(bindings_payload, list)
-        or (operation_kind == "effect" and not bindings_payload)
-        or len(bindings_payload) > 32
-    ):
-        raise RuntimeError("MCP gateway proof bindings are invalid")
-    bindings: list[McpGatewayProofBinding] = []
-    for binding in bindings_payload:
-        if not isinstance(binding, dict) or set(binding) != {
-            "argument_name",
-            "observed_name",
-        }:
-            raise RuntimeError("MCP gateway proof bindings are invalid")
-        try:
-            bindings.append(
-                McpGatewayProofBinding(
-                    _required_text(binding, "argument_name", 80),
-                    _required_text(binding, "observed_name", 80),
-                )
-            )
-        except ValueError as exc:
-            raise RuntimeError("MCP gateway proof bindings are invalid") from exc
-    try:
-        descriptor = ConversationToolDescriptor(
-            name=_required_text(payload, "eva_name", 120),
-            description=_required_text(payload, "description", 4_096),
-            input_schema=schema,
-            completion_guidance=_required_text(payload, "completion_guidance", 4_096),
-        )
-        return McpGatewayToolSpec(
-            contract=contract,
-            operation_kind=operation_kind,
-            descriptor=descriptor,
-            execute_tool_name=_required_text(payload, "execute_tool_name", 240),
-            observe_tool_name=_required_text(payload, "observe_tool_name", 240),
-            execute_catalog_name=_required_text(payload, "execute_catalog_name", 240),
-            observe_catalog_name=_required_text(payload, "observe_catalog_name", 240),
-            execute_catalog_sha256=_required_text(
-                payload, "execute_catalog_sha256", 64
-            ),
-            observe_catalog_sha256=_required_text(
-                payload, "observe_catalog_sha256", 64
-            ),
-            execute_argument_bindings=_argument_bindings(
-                payload.get("execute_argument_bindings"),
-                schema=schema,
-                identity_default=contract == _CONTRACT_V1,
-            ),
-            observe_argument_bindings=_argument_bindings(
-                payload.get("observe_argument_bindings"),
-                schema=schema,
-                identity_default=contract == _CONTRACT_V1,
-            ),
-            proof_bindings=tuple(bindings),
-        )
-    except ValueError as exc:
-        raise RuntimeError("MCP gateway tool configuration is invalid") from exc
-
-
 def parse_mcp_gateway_catalog(raw: str) -> tuple[McpGatewayToolSpec, ...]:
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise RuntimeError("MCP gateway catalog is invalid JSON") from exc
-    if (
-        not isinstance(payload, dict)
-        or set(payload) != {"contract", "tools"}
-        or not isinstance(payload.get("contract"), str)
-        or payload.get("contract") not in {_CONTRACT_V1, _CONTRACT_V2, _CONTRACT_V3, _CONTRACT_V4}
-        or not isinstance(payload.get("tools"), list)
-        or not 1 <= len(payload["tools"]) <= 128
-    ):
-        raise RuntimeError("MCP gateway catalog is invalid")
-    contract = payload["contract"]
-    specs = tuple(_tool_spec(item, contract=contract) for item in payload["tools"])
-    names = [item.descriptor.name for item in specs]
-    if len(names) != len(set(names)):
-        raise RuntimeError("MCP gateway catalog contains duplicate Eva tools")
-    return specs
+    try:
+        return native_text().gateway_catalog(
+            payload, McpGatewayToolSpec, ConversationToolDescriptor,
+            McpGatewayArgumentBinding, McpGatewayProofBinding,
+        )
+    except ValueError as exc:
+        raise RuntimeError("MCP gateway tool configuration is invalid") from exc
 
 
 class McpGatewayProviderFactory:

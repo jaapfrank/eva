@@ -15,6 +15,7 @@ from uuid import UUID, uuid5
 
 import sqlalchemy as sa
 
+from eva.adapters.credentials.telegram_bindings import load_principal_bindings
 from eva.adapters.postgres.current_catalog import metadata
 from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, TimelineScope
 from eva.application.household_head_settings import HouseholdHeadSettings, INVITE_TOKEN_PATTERN
@@ -126,19 +127,23 @@ class PersonDirectoryTelegramBridge:
         except OSError:
             return 0
 
-    def _hh(self) -> HouseholdHeadSettings:
-        state_file = self._mp_dir / "household-head-state.json"
-        inferred_owner_tg: int | None = None
-        if not state_file.is_file() and self._bindings_path is not None and self._bindings_path.is_file():
-            try:
-                raw = json.loads(self._bindings_path.read_text(encoding="utf-8"))
-                rows = [r for r in (raw.get("bindings") or []) if isinstance(r, dict) and isinstance(r.get("telegram_user_id"), int)]
-                matched = next((r for r in rows if self._owner_pid and r.get("principal_id") == self._owner_pid), rows[0] if rows else None)
-                if matched is not None and int(matched["telegram_user_id"]) > 0:
-                    inferred_owner_tg = int(matched["telegram_user_id"])
-            except Exception:
-                pass
-        return HouseholdHeadSettings(self._mp_dir, owner_telegram_id=inferred_owner_tg)
+    def _hh(self) -> HouseholdHeadSettings | None:
+        if (self._mp_dir / "household-head-state.json").is_file():
+            return HouseholdHeadSettings(self._mp_dir)
+        # A delivery address or the order of the file cannot establish ownership.
+        # Leave recoverable bindings untouched when the directory is incomplete.
+        if not self._owner_pid or self._bindings_path is None:
+            return None
+        try:
+            rows = load_principal_bindings(str(self._bindings_path)).bindings
+        except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
+            return None
+        owners = [r for r in rows if r.principal_id == self._owner_pid
+                  and type(r.telegram_user_id) is int and str(r.telegram_user_id) in r.allowed_chat_ids
+                  and (not self._owner_bid or r.principal_binding_id in (None, self._owner_bid))]
+        if len(owners) != 1:
+            return None
+        return HouseholdHeadSettings(self._mp_dir, owner_telegram_id=owners[0].telegram_user_id)
 
     def bootstrap(self, *, now: datetime | None = None) -> TelegramPrincipalBindings | None:
         if not self._bootstrapped:
@@ -147,8 +152,9 @@ class PersonDirectoryTelegramBridge:
             if callable(call_fn):
                 try:
                     me = call_fn("getMe", {}, maximum_response_bytes=4096)
-                    if isinstance(me, dict) and isinstance(me.get("username"), str):
-                        self._hh().register_bot_username(me["username"], force=True, now=now)
+                    hh = self._hh()
+                    if hh is not None and isinstance(me, dict) and isinstance(me.get("username"), str):
+                        hh.register_bot_username(me["username"], force=True, now=now)
                 except Exception:
                     pass
         return self.sync_all(now=now)
@@ -289,6 +295,8 @@ class PersonDirectoryTelegramBridge:
     def sync_all(self, *, now: datetime | None = None) -> TelegramPrincipalBindings | None:
         current = (now or datetime.now(UTC)).replace(microsecond=0)
         hh = self._hh()
+        if hh is None:
+            return None
         members = [dict(m) for m in (hh.status(now=current).get("members") or []) if isinstance(m, dict)]
         rebound_ids = self._sync_postgres_principals(members, now=current)
         if rebound_ids and hh.state_file.is_file():
@@ -354,7 +362,10 @@ class PersonDirectoryTelegramBridge:
         token = extract_invite_token(message.text)
         if token is None:
             return None
-        redeemed = self._hh().redeem_telegram_invite(raw_token=token, telegram_user_id=message.sender_id, now=now)
+        hh = self._hh()
+        if hh is None:
+            return None
+        redeemed = hh.redeem_telegram_invite(raw_token=token, telegram_user_id=message.sender_id, now=now)
         if redeemed is None or not redeemed.get("admitted"):
             return None
         updated_bindings = self.sync_all(now=now)
@@ -367,6 +378,8 @@ class PersonDirectoryTelegramBridge:
         raw = message.text.strip()
         is_secret = is_secret_slash_command(raw)
         hh = self._hh()
+        if hh is None:
+            return None
         reply = hh.handle_owner_telegram_command(telegram_user_id=message.sender_id, chat_id=message.chat_id, text=raw, now=now)
         if reply is None:
             reply = hh.handle_member_telegram_command(telegram_user_id=message.sender_id, chat_id=message.chat_id, text=raw, now=now)

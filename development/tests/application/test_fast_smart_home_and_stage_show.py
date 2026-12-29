@@ -158,6 +158,21 @@ def test_smart_home_fast_climate_lights_automations_and_security(
     assert SMART_HOME_LIVE.name in presentation_rules()[1]
     assert MANAGE_HOLOSTAGE.name in presentation_rules()[1]
 
+    # Tied single-target writes must not use HA ordering.
+    for domain, operation, extra in (
+        ("climate", "set_climate", {"temperature_c": 19}),
+        ("scene", "activate_scene", {}),
+        ("media_player", "control_media", {"media_action": "play"}),
+        ("automation", "list_or_toggle_automation", {"automation_action": "turn_on"}),
+    ):
+        states.extend({"entity_id": f"{domain}.study_{i}", "state": "off",
+                       "attributes": {"friendly_name": "Study"}} for i in ("a", "b"))
+        tied = fast.execute(owner_turn, ConversationActionCall(f"tie-{domain}", SMART_HOME_LIVE.name,
+            {"operation": operation, "target": "study", **extra}))
+        assert tied.output["status"] == "ambiguous_target" and not tied.output["action_admitted"]
+        assert not service_calls
+        del states[-2:]
+
     # 1. Instant 1-step room temperature lookup with secret redaction & contact_reply_allowed
     r_clim = fast.execute(
         owner_turn,
@@ -389,6 +404,19 @@ def test_holostage_cast_fallback_auto_consent_and_animated_leaderboard(
         ),
     )
     assert r_no_approve.output["status"] == "consent_required"
+
+    with stage.proprioception._locked():
+        st = stage.proprioception._read_unlocked(now=NOW)
+        st["devices"]["cast_woonkamer"].update(room_id="schuur", consent_status="pending_consent")
+        stage.proprioception._write_unlocked(st, now=NOW)
+    attempted_ids.clear()
+    monkeypatch.setattr(stage.proprioception, "set_device_consent", lambda **kw: pytest.fail("unrelated consent"))
+    monkeypatch.setattr(stage, "issue_device_token", lambda **kw: pytest.fail("unrelated pairing"))
+    for idx, target in enumerate(("woonkamer", "huiskamer", "tv woonkamer DIW7022", "living")):
+        result = actions.execute(owner_turn, ConversationActionCall(f"no-room-{idx}", MANAGE_HOLOSTAGE.name,
+            {"operation": "cast_stage", "target_device": target, "approve_device": True}))
+        assert result.output["status"] == "device_not_found"
+    assert not attempted_ids
 
     # Stage HTML includes the animated FX layer and leaderboard styling
     assert 'id="stage-fx-layer"' in HOLOSTAGE_HTML

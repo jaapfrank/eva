@@ -129,3 +129,27 @@ def test_restart_reads_accepted_effect_and_does_not_send_it_twice() -> None:
     assert result.accepted_count == 2
     assert result.rejected_count == 1
     assert sink.calls.count("sink-a") == 1
+
+
+def test_concurrent_record_between_lookup_and_prepare_skips_even_stale_provider():
+    class RacingStore(Store):
+        def prepare(self, request: FanoutDeliveryRequest, recipient: str) -> str:
+            if recipient != "sink-a":
+                return super().prepare(request, recipient)
+            # Another worker committed after our empty lookup. The provider
+            # read replica still has no receipt for the winning request.
+            self.record(request, FanoutRecipientReceipt(
+                recipient, request.idempotency_key(recipient), request.message_sha256,
+                "accepted", "provider:winning-worker", None, NOW,
+            ))
+            return "already_recorded"
+
+    class StaleSink(Sink):
+        async def readback(self, *, recipient: str, idempotency_key: str) -> FanoutRecipientReceipt | None:
+            assert recipient != "sink-a"
+            return None
+
+    sink = StaleSink()
+    result = asyncio.run(FanoutDeliveryWorker(RacingStore(), sink).run(request()))
+    assert result.receipts[0].provider_receipt_id == "provider:winning-worker"
+    assert sink.calls == ["sink-b", "sink-c"]

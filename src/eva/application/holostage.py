@@ -185,75 +185,7 @@ class HoloStageManager:
         except Exception:
             return self._default_state(now)
 
-        dirty = False
-        # Expire spotlight cards, conjured overlays, live utterances & device grants
-        kept_spotlights = []
-        for sp in raw.get("spotlights") or []:
-            if isinstance(sp, dict):
-                try:
-                    if _parse_iso(str(sp["expires_at"])) > now:
-                        kept_spotlights.append(sp)
-                    else:
-                        dirty = True
-                except Exception:
-                    dirty = True
-        raw["spotlights"] = kept_spotlights
-
-        kept_conjured = []
-        seen_kinds: set[str] = set()
-        for cj in raw.get("conjured_cards") or []:
-            if isinstance(cj, dict):
-                kind = str(cj.get("card_kind") or "")
-                if kind not in VALID_STAGE_CARD_KINDS or kind in seen_kinds:
-                    dirty = True
-                    continue
-                try:
-                    if _parse_iso(str(cj["expires_at"])) > now:
-                        kept_conjured.append(cj)
-                        seen_kinds.add(kind)
-                    else:
-                        dirty = True
-                except Exception:
-                    dirty = True
-        raw["conjured_cards"] = kept_conjured
-
-        utt = raw.get("live_utterance")
-        if isinstance(utt, dict):
-            try:
-                if _parse_iso(str(utt["expires_at"])) <= now:
-                    raw["live_utterance"] = None
-                    dirty = True
-            except Exception:
-                raw["live_utterance"] = None
-                dirty = True
-        elif utt is not None:
-            raw["live_utterance"] = None
-            dirty = True
-
-        anim = raw.get("stage_animation")
-        if isinstance(anim, dict):
-            try:
-                if _parse_iso(str(anim["expires_at"])) <= now:
-                    raw["stage_animation"] = None
-                    dirty = True
-            except Exception:
-                raw["stage_animation"] = None
-                dirty = True
-        elif anim is not None:
-            raw["stage_animation"] = None
-            dirty = True
-
-        for gr in raw.get("device_grants") or []:
-            if isinstance(gr, dict) and gr.get("status") == "active":
-                try:
-                    if _parse_iso(str(gr["expires_at"])) <= now:
-                        gr["status"] = "expired"
-                        dirty = True
-                except Exception:
-                    gr["status"] = "expired"
-                    dirty = True
-
-        if dirty:
+        if import_module("eva_text_rs").expire_stage(raw, now, _parse_iso, VALID_STAGE_CARD_KINDS):
             self._write_unlocked(raw)
         return raw
 
@@ -1051,81 +983,12 @@ class HoloStageManager:
             visitors_card = []
             redacted_count += 2
 
-        visible_spotlights: list[dict[str, Any]] = []
-        for sp in raw.get("spotlights") or []:
-            if not isinstance(sp, dict):
-                continue
-            if sp.get("privacy_level") == "private_household" and not allow_private:
-                redacted_count += 1
-                continue
-            visible_spotlights.append(sp)
-
-        visible_conjured: list[str] = []
-        for cj in raw.get("conjured_cards") or []:
-            if not isinstance(cj, dict):
-                continue
-            kind = str(cj.get("card_kind") or "")
-            if kind not in VALID_STAGE_CARD_KINDS:
-                continue
-            if kind in PRIVATE_STAGE_CARD_KINDS and not allow_private:
-                continue
-            if kind == "custom_spotlight" and not visible_spotlights:
-                continue
-            visible_conjured.append(kind)
-        if visible_spotlights and "custom_spotlight" not in visible_conjured:
-            visible_conjured.insert(0, "custom_spotlight")
-
-        raw_utt = raw.get("live_utterance")
-        visible_utterance: dict[str, Any] | None = None
-        if isinstance(raw_utt, dict):
-            if raw_utt.get("privacy_level") == "private_household" and not allow_private:
-                visible_utterance = None
-            else:
-                visible_utterance = {
-                    "utterance_id": str(raw_utt.get("utterance_id") or ""),
-                    "speaker_text": str(raw_utt.get("speaker_text") or ""),
-                    "eva_text": str(raw_utt.get("eva_text") or ""),
-                    "created_at": str(raw_utt.get("created_at") or ""),
-                }
-
-        # Summarize rooms & Cast devices without exposing sensitive LAN metadata to ambient viewers
-        rooms_out = []
-        raw_rooms = hp_status.get("rooms") or hp_status.get("spatial_presence", {}).get("rooms") or []
-        for rm in raw_rooms[:8]:
-            if isinstance(rm, dict):
-                rooms_out.append(
-                    {
-                        "room_id": rm.get("room_id", "algemeen"),
-                        "occupancy_probability": rm.get("occupancy_probability", 0.0),
-                        "motion_energy": rm.get("motion_energy", 0.0),
-                    }
-                )
-
-        cast_targets = []
-        if viewer_kind == "owner":
-            for dev in hp_status.get("devices") or []:
-                if not isinstance(dev, dict):
-                    continue
-                dev_port = dev.get("approved_port") or dev.get("port")
-                ports = list(dev.get("open_ports") or [])
-                if isinstance(dev_port, int):
-                    ports.append(dev_port)
-                proto_blob = " ".join(
-                    [
-                        str(dev.get("kind") or ""),
-                        str(dev.get("protocol_family") or ""),
-                        " ".join(str(x) for x in (dev.get("protocols") or [])),
-                    ]
-                ).lower()
-                if 8009 in ports or "cast" in proto_blob:
-                    cast_targets.append(
-                        {
-                            "device_id": dev.get("device_id"),
-                            "label": dev.get("display_name") or dev.get("label") or dev.get("device_id"),
-                            "room_id": dev.get("room_id"),
-                            "consent_status": dev.get("consent_status"),
-                        }
-                    )
+        native = import_module("eva_text_rs")
+        visible_spotlights, visible_conjured, visible_utterance, animation, hidden = native.stage_cards(
+            raw, allow_private, VALID_STAGE_CARD_KINDS, PRIVATE_STAGE_CARD_KINDS
+        )
+        redacted_count += hidden
+        rooms_out, cast_targets = native.stage_home(hp_status, viewer_kind == "owner")
 
         grants_summary = []
         if viewer_kind == "owner":
@@ -1180,15 +1043,7 @@ class HoloStageManager:
                 "household_candidate": bio_snap["household_candidate"] if allow_private else None,
             },
             "live_utterance": visible_utterance,
-            "stage_animation": (
-                raw.get("stage_animation")
-                if isinstance(raw.get("stage_animation"), dict)
-                and (
-                    raw["stage_animation"].get("privacy_level") != "private_household"
-                    or allow_private
-                )
-                else None
-            ),
+            "stage_animation": animation,
             "cards": {
                 "active_focus": str(visible_conjured[0] if visible_conjured else "none"),
                 "conjured_cards": visible_conjured,

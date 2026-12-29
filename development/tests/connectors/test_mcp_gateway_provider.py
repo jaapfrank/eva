@@ -594,3 +594,38 @@ def test_gateway_provider_build_survives_startup_timeout_with_bounded_probe(
             ext.execute(turn, ConversationActionCall("c1", "echo_proof", {"message": "hi"}), step_index=0)
     finally:
         engine.dispose()
+
+
+def test_catalog_requires_exact_fields_even_when_field_count_matches() -> None:
+    payload = json.loads(_provider_catalog())
+    tool = payload["tools"][0]
+    for key in list(tool):
+        tool["unknown"] = tool.pop(key)
+        with pytest.raises(RuntimeError):
+            parse_mcp_gateway_catalog(json.dumps(payload))
+        tool[key] = tool.pop("unknown")
+    payload["tools"].append(tool)
+    with pytest.raises(RuntimeError, match="duplicate Eva tools"):
+        parse_mcp_gateway_catalog(json.dumps(payload))
+
+
+def test_catalog_limits_are_bytes_and_v1_identity_projection_remains_bounded() -> None:
+    description = "é" * 2048
+    assert parse_mcp_gateway_catalog(_provider_catalog(extra={"description": description}))[0].descriptor.description == description
+    with pytest.raises(RuntimeError, match="configuration"):
+        parse_mcp_gateway_catalog(_provider_catalog(extra={"description": description + "a"}))
+    properties = {f"x{i}": {"type": "string"} for i in range(128)}
+    properties["message"] = {"type": "string"}
+    with pytest.raises(RuntimeError, match="argument bindings"):
+        parse_mcp_gateway_catalog(_provider_catalog(extra={"input_schema": {**SCHEMA, "properties": properties}}))
+
+
+def test_connector_field_hints_bound_and_redact_unsafe_names() -> None:
+    from eva.providers.mcp_discovery import McpArgumentFieldsRejected
+
+    missing = {f"key_{i:02}" for i in range(16)}
+    rejected = McpArgumentFieldsRejected("example", missing | {"7bad", "non-ascii-é"}, {"valid": "secret"})
+    assert rejected.fields == tuple(f"arguments_json.key_{i:02}" for i in range(12))
+    assert rejected.prompt.endswith("Follow the registered schema.")
+    assert all(value not in rejected.prompt for value in ("secret", "7bad", "non-ascii-é"))
+    assert McpArgumentFieldsRejected("example", set(), {}).fields == ("arguments_json",)

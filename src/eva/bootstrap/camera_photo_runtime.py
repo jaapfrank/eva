@@ -444,47 +444,8 @@ class CameraPhotoConversationActions:
             if isinstance(kb_raw, dict):
                 kb_items = kb_raw.get("items")
                 if isinstance(kb_items, dict) and kb_items:
-                    turn_txt = str(getattr(turn, "text", "") or "").lower()
-                    q_tokens = [
-                        w
-                        for w in re.split(r"\W+", turn_txt)
-                        if len(w) >= 3
-                        and w
-                        not in {
-                            "het", "een", "van", "voor", "wat", "waar", "hoe", "wie", "kan",
-                            "kun", "mijn", "onze", "ons", "met", "naar", "over", "even", "eva",
-                            "wil", "heb", "hebt", "zijn", "niet", "wel", "ook", "nog", "dan",
-                        }
-                    ]
-                    scored_kb: list[tuple[int, dict[str, Any]]] = []
-                    all_titles: list[str] = []
-                    for rec in kb_items.values():
-                        if not isinstance(rec, dict):
-                            continue
-                        title = str(rec.get("title") or "").strip()
-                        content = str(rec.get("content") or "").strip()
-                        cat = str(rec.get("category") or "huisinfo").strip()
-                        if title:
-                            all_titles.append(title)
-                        if not q_tokens:
-                            continue
-                        hay = f"{title} {cat} {content}".lower()
-                        score = sum(15 for tok in q_tokens if tok in hay)
-                        if title and title.lower() in turn_txt:
-                            score += 60
-                        if score >= 15:
-                            scored_kb.append((score, rec))
-                    scored_kb.sort(key=lambda pair: -pair[0])
-                    for _, rec in scored_kb[:3]:
-                        lines.append(
-                            f"Gezins-Kennisbank ({rec.get('category', 'huisinfo')} · {rec.get('title')}): "
-                            f"{str(rec.get('content') or '')[:420]}"
-                        )
-                    if all_titles and not scored_kb:
-                        lines.append(
-                            "Beschikbare items in Gezins-Kennisbank (direct opvraagbaar met `beheer_gezins_kennisbank`): "
-                            + ", ".join(all_titles[:12])
-                        )
+                    from eva.adapters.local_tokenizer import native_text
+                    lines.extend(native_text().camera_context(kb_items, str(getattr(turn, "text", "") or "")))
         except Exception:
             pass
 
@@ -979,25 +940,25 @@ def _deliver_photo_to_verified_telegram(
         from eva.adapters.credentials.telegram_bindings import load_principal_bindings
 
         token = read_runtime_secret_file(token_file, setting_name="EVA_TELEGRAM_BOT_TOKEN_FILE")
-        chat_id = ""
         bindings_file = os.environ.get("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE", "").strip()
         caller_pid = str(getattr(turn, "principal_id", "") or "").strip()
-        is_owner_caller = bool(owner_principal_id and caller_pid == owner_principal_id)
-        member_slug = caller_pid.removeprefix("household-member:").removeprefix("family-").strip().lower() if caller_pid.startswith("household-member:") else ""
-        if bindings_file and Path(bindings_file).is_file():
-            bindings = load_principal_bindings(bindings_file)
-            for entry in bindings._by_user.values():
-                cand = str(entry.telegram_user_id)
-                if cand not in entry.allowed_chat_ids:
-                    continue
-                if entry.principal_id == caller_pid:
-                    chat_id = cand
-                    break
-                if member_slug and entry.principal_id.lower().startswith(f"household:{member_slug}:"):
-                    chat_id = cand
-                    break
-        if not chat_id and is_owner_caller:
+        if not caller_pid:
+            return None
+        if bindings_file:
+            entries = load_principal_bindings(bindings_file).bindings
+            candidates = [b for b in entries if b.principal_id == caller_pid]
+            if not candidates and caller_pid.startswith("household-member:"):
+                slug = caller_pid.removeprefix("household-member:").removeprefix("family-").strip().casefold()
+                candidates = [b for b in entries if slug and b.principal_id.casefold().startswith(f"household:{slug}:")]
+            if len(candidates) != 1:
+                return None
+            chat_id = str(candidates[0].telegram_user_id)
+            if chat_id not in candidates[0].allowed_chat_ids:
+                return None
+        elif owner_principal_id and caller_pid == owner_principal_id:
             chat_id = os.environ.get("EVA_TELEGRAM_PROACTIVE_CHAT_ID", "").strip()
+        else:
+            return None
         if not chat_id or not chat_id.isdigit():
             return None
         ext = {"image/png": "png", "image/webp": "webp"}.get(str(meta.get("content_type") or ""), "jpg")

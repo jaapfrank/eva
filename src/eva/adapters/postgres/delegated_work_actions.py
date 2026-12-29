@@ -455,76 +455,24 @@ class PostgresDelegatedWorkActions:
         reply_work_id = listing.get("reply_work_id")
         if reply_work_id is not None and not isinstance(reply_work_id, str):
             raise ConversationConflict("referenced work identity is malformed")
-        active = [job for job in listing.get("jobs", ())
-                  if job.get("state") in {"admitted", "call_started"}
-                  and not job.get("stop_requested", False)]
-        # Rank only authorized identity metadata; never inspect task payloads.
-        import math
-        import re
-        import unicodedata
-
-        def normalize(value):
-            return "".join(char for char in unicodedata.normalize(
-                "NFKD", str(value).casefold()) if not unicodedata.combining(char))
-
-        def tokens(value):
-            return set(re.findall(r"[^\W_]+", normalize(value)))
-
-        query = normalize(getattr(turn, "text", "") or "")
-        query_tokens = tokens(query)
-        rows = [job for job in listing.get("jobs", ())
-                if (job.get("state") in {"admitted", "call_started"}
-                    and not job.get("stop_requested", False))
-                or job.get("recent_outcome", False)]
-        title_tokens = [tokens(job.get("title", "")) for job in rows]
-
-        def fragments(word):
-            # Bounded character features support inflections and compounds,
-            # without a language dictionary or semantic/payload lookup.
-            return {word} | {word[start:start + size]
-                             for size in range(4, min(8, len(word)) + 1)
-                             for start in range(len(word) - size + 1)}
-
-        title_features = {}
-        frequency = {}
-        for job, words in zip(rows, title_tokens):
-            features = set().union(*(fragments(word) for word in words))
-            title_features[job["work_id"]] = features
-            for feature in features:
-                frequency[feature] = frequency.get(feature, 0) + 1
-        # Count presence per authorized title, not occurrences within a word.
-        # Shared generic stems are consequently downweighted too.
-        query_features = [(term, fragments(term)) for term in query_tokens]
-
-        def relevance(job):
-            identity = normalize(job["work_id"])
-            explicit_id = bool(identity and re.search(
-                r"(?<![\w:.-])" + re.escape(identity) + r"(?![\w:.-])", query))
-            words = tokens(job.get("title", ""))
-            features = title_features.get(job["work_id"], set())
-            score = 0.0
-            for term, candidates in query_features:
-                best = 0.0
-                for feature in candidates & features:
-                    specificity = math.log(1 + len(rows) / frequency[feature])
-                    coverage = math.sqrt(len(feature) / max(1, len(term)))
-                    # Short whole-word matches remain possible, but should
-                    # not outweigh a substantive fragment of a compound.
-                    strength = min(1.0, len(feature) / 4)
-                    best = max(best, specificity * specificity * coverage * strength)
-                # Overlapping fragments of one query word count only once.
-                score += best
-            # Stable ties retain the service ordering (recency for outcomes).
-            return (explicit_id, job["work_id"] == reply_work_id, score / math.sqrt(max(1, len(words))))
-
-        active = sorted(active, key=relevance, reverse=True)
+        from eva.adapters.local_tokenizer import native_text
+        rows = [job for job in listing.get("jobs", ()) if job.get("recent_outcome") or (
+            job.get("state") in {"admitted", "call_started"} and not job.get("stop_requested"))]
+        # Keep source order for active jobs and recency order for equally relevant outcomes.
+        active = [job for job in rows if job.get("state") in {"admitted", "call_started"}
+                  and not job.get("stop_requested")]
+        outcomes = sorted((job for job in rows if job.get("recent_outcome")),
+                          key=lambda job: job.get("updated_at", ""), reverse=True)
+        if rows:
+            rows = active + [job for job in outcomes if job not in active]
+            order = native_text().rank_titles(getattr(turn, "text", "") or "",
+                [(job["work_id"], str(job.get("title", ""))) for job in rows], reply_work_id)
+            ranks = {rows[i]["work_id"]: rank for rank, i in enumerate(order)}
+            active.sort(key=lambda job: ranks[job["work_id"]])
+            outcomes.sort(key=lambda job: ranks[job["work_id"]])
         selected = [{"work_id": job["work_id"], "title": job["title"][:160], "state": job["state"],
                      "created_at": job.get("created_at"), "updated_at": job.get("updated_at")}
                     for job in active[:8]]
-        outcomes = sorted((job for job in listing.get("jobs", ())
-                           if job.get("recent_outcome", False)),
-                          key=lambda job: job.get("updated_at", ""), reverse=True)
-        outcomes = sorted(outcomes, key=relevance, reverse=True)
         recent = [{"work_id": job["work_id"], "title": job["title"][:120],
                    "state": job["state"], "result_available": job.get("result_available", False),
                    "created_at": job.get("created_at"), "updated_at": job.get("updated_at"),

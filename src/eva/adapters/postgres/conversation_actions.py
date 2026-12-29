@@ -10,7 +10,6 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 import re
 import time
-from uuid import NAMESPACE_URL, uuid5
 
 import sqlalchemy as sa
 
@@ -2242,13 +2241,7 @@ class PostgresConversationActions:
     ) -> PostgresOperationalTimeline:
         return PostgresOperationalTimeline(
             self._engine,
-            TimelineScope(
-                tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-                installation_id=uuid5(
-                    NAMESPACE_URL,
-                    f"eva2:{tenant_id}:{installation_id}",
-                ),
-            ),
+            TimelineScope.for_installation(tenant_id, installation_id),
         )
 
 

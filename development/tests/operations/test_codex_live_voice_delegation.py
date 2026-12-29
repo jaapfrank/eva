@@ -14,6 +14,9 @@ from tests.api.test_appliance_wizard import _service
 @pytest.fixture
 def service(tmp_path, monkeypatch):
     svc = _service(tmp_path)
+    monkeypatch.setattr(svc, "_read_household_view", lambda: {"members": [
+        {"member_id": "owner-test", "display_name": "Test", "role": "gezinshoofd", "status": "active"},
+    ]})
     monkeypatch.setattr(svc, "_try_core_conversation_turn", Mock(return_value=("Bevestigd.", None)))
     monkeypatch.setattr(svc, "_find_realtime_api_key", lambda name: None)
     monkeypatch.setattr(svc, "_fast_realtime_stage_snapshot", lambda state: {})

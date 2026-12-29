@@ -4,7 +4,6 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 from pathlib import Path
 import threading
-import time
 
 import pytest
 
@@ -525,7 +524,7 @@ def test_designation_requires_a_verified_reference_before_counting_completion():
     assert _has_completed_tool_evidence([receipt("designated", reference={"document_id": "verified-save-reference"})])
 
 
-@pytest.mark.parametrize("limit", ["input", "output", "models", "request_admission"])
+@pytest.mark.parametrize("limit", ["input", "output", "models", "request_admission", "input_at_limit"])
 def test_exhausted_attempt_is_budget_failure_with_preserved_usage(monkeypatch, limit):
     from types import SimpleNamespace
     from eva.application.conversation import ConversationExecutionLimitReached
@@ -538,6 +537,8 @@ def test_exhausted_attempt_is_budget_failure_with_preserved_usage(monkeypatch, l
         model_attempts=spec.grant.maximum_model_runs + 1 if limit == "models" else 5,
         input_tokens=66910 if limit == "input" else 60,
         output_tokens=spec.grant.maximum_output_tokens + 1 if limit == "output" else 521)
+    if limit == "input_at_limit":
+        actual.input_tokens = spec.grant.maximum_input_tokens
     journal.model_usage = lambda turn: actual
     monkeypatch.setattr(module, "BackgroundWorkProgress", lambda *a: SimpleNamespace(action_names=()))
     monkeypatch.setattr(module, "ComponentImprovementActions", lambda *a: SimpleNamespace(action_names=()))
@@ -549,6 +550,9 @@ def test_exhausted_attempt_is_budget_failure_with_preserved_usage(monkeypatch, l
             if limit == "request_admission":
                 raise ConversationExecutionLimitReached("conversation request limit reached")
             before_step(turn, actual)
+            if limit == "input_at_limit":
+                from eva.application.background_execution import background_model_output_limit
+                background_model_output_limit(turn)
             raise AssertionError("exhausted checkpoint must not continue")
 
     monkeypatch.setattr(module, "LivingConversation", ControlledConversation)
@@ -1846,6 +1850,10 @@ def test_sparse_background_history_advances_all_action_types_without_replay(miss
         return
     recovered = [router.pending_step(source, step_index=i) for i in range(len(saved))]
     assert [item.call.call_id for item in recovered if item is not None] == [x[2] for x in saved]
+    # Historical providers may share physical slot 7, but remain distinct on replay.
+    for index in (3, 1, 3):
+        assert router.pending_step(source, step_index=index) == recovered[index]
+    assert router.receipts == recovered
     assert router.pending_step(source, step_index=len(saved)) is None
     assert router.calls == router.dispatches == 0
     call = ConversationActionCall("new-progress", "save_work_progress", {})
@@ -1854,6 +1862,40 @@ def test_sparse_background_history_advances_all_action_types_without_replay(miss
     with pytest.raises(ConversationConflict, match="must be recovered"):
         router.execute_step(source, call, step_index=0)
     assert len(executed) == 1
+
+
+def test_rereading_background_slots_updates_evidence_in_place_without_dispatch(monkeypatch):
+    from dataclasses import replace
+    from eva.bootstrap.delegated_digital_runner import BackgroundConnectorActions
+
+    source, _, _, tools, *_ = fixture()
+    tools.release.set()
+    authorized, reads = [], []
+    router = BackgroundConnectorActions([tools], tools.action_names, authorized.append, 3)
+    saved = [router.execute_step(source, ConversationActionCall(str(i), name, {"page": 1}), step_index=i)
+             for i, name in enumerate(tools.action_names)]
+    authorized.clear()
+
+    def pending(turn, *, step_index):
+        reads.append(step_index)
+        assert authorized == [turn] * len(reads)
+        return replace(saved[step_index], model_output={"revision": len(reads)})
+
+    monkeypatch.setattr(tools, "pending", pending)
+    for index in (0, 1, 0):
+        assert router.pending_step(source, step_index=index) == saved[index]
+    assert reads == [0, 1, 0] and router.receipts == saved
+    assert [r.model_output for r in router.receipts] == [{"revision": 3}, {"revision": 2}]
+    assert router.recovered_call_ids == {"0", "1"}
+    assert router.calls == len(tools.calls) == 2 and router.dispatches == 0
+
+    # Python equates 1 and True, but the original JSON request must not change.
+    saved[0] = replace(saved[0], call=replace(saved[0].call, arguments={"page": True}))
+    with pytest.raises(ConversationConflict, match="changed during recovery"):
+        router.pending_step(source, step_index=0)
+    with pytest.raises(ConversationConflict, match="must be recovered"):
+        router.execute_step(source, saved[1].call, step_index=1)
+    assert router.receipts[0].model_output == {"revision": 3} and len(tools.calls) == 2
 
 
 def test_background_recovery_does_not_translate_tool_program_substeps():

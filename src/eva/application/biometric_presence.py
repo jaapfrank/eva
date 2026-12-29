@@ -52,10 +52,6 @@ PCM_SAMPLE_RATE = 16_000
 ECAPA_VOICEPRINT_DIM = 192
 _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{1,79}$")
 MIN_SPEECH_PCM_BYTES = 8_000  # 0.25s @ 16 kHz mono s16le of Silero-confirmed speech
-SUSTAINED_WHISPER_SECONDS = 0.35  # Silero-confirmed human speech >= 0.35s always scored fail-closed
-MIN_DSP_VOICED_FRAMES = 10
-MIN_DSP_PITCHED_FRAMES = 5
-MIN_DSP_VOICING_RATIO = 0.20
 
 
 def _biometrics() -> Any:
@@ -169,13 +165,16 @@ def extract_ecapa192_onnx_if_available(pcm_bytes: bytes) -> tuple[float, ...] | 
     return None
 
 
-def extract_pcm16_voiceprint(pcm_bytes: bytes | bytearray) -> tuple[tuple[float, ...], dict[str, Any]]:
-    """Extract a gain-invariant 64-D Mel-cepstral + prosodic voiceprint from 16 kHz mono s16le PCM."""
-    if not isinstance(pcm_bytes, (bytes, bytearray)) or len(pcm_bytes) < 6400:
+def _validate_pcm(pcm: bytes | bytearray) -> None:
+    if not isinstance(pcm, (bytes, bytearray)) or len(pcm) < 6400:
         raise ValueError("Spraakfragment is te kort (minimaal 0,2s 16 kHz PCM vereist)")
-    if len(pcm_bytes) > MAX_PCM_BYTES or len(pcm_bytes) % 2 != 0:
+    if len(pcm) > MAX_PCM_BYTES or len(pcm) % 2:
         raise ValueError("Ongeldige PCM-framegrootte voor lokale stemanalyse")
 
+
+def extract_pcm16_voiceprint(pcm_bytes: bytes | bytearray) -> tuple[tuple[float, ...], dict[str, Any]]:
+    """Extract a gain-invariant 64-D Mel-cepstral + prosodic voiceprint from 16 kHz mono s16le PCM."""
+    _validate_pcm(pcm_bytes)
     values = _biometrics().voiceprint(bytes(pcm_bytes))
     # Keep the original decimal rounding used in stored enrollments and pitch gates.
     return tuple(values[:64]), {
@@ -456,11 +455,7 @@ class LocalSpeakerBiometrics:
 
     def match_pcm(self, pcm_bytes: bytes, *, now: datetime | None = None) -> dict[str, Any]:
         ts = _utc_now(now)
-        if not isinstance(pcm_bytes, (bytes, bytearray)) or len(pcm_bytes) < 6400:
-            raise ValueError("Spraakfragment is te kort (minimaal 0,2s 16 kHz PCM vereist)")
-        if len(pcm_bytes) > MAX_PCM_BYTES or len(pcm_bytes) % 2 != 0:
-            raise ValueError("Ongeldige PCM-framegrootte voor lokale stemanalyse")
-
+        _validate_pcm(pcm_bytes)
         allowed = self._active_household_map(ts)
         if not self.state_file.is_file():
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
@@ -475,90 +470,55 @@ class LocalSpeakerBiometrics:
         if not spaces:
             return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
 
-        eval_pcm, silero_speech_s = _speaker_sample(bytes(pcm_bytes), self.directory)
-        if not eval_pcm and silero_speech_s is not None:
-            return {
-                "status": "no_speech",
-                "reason": "silero_vad_no_speech",
-                "voiced_frames": 0,
-                "speech_seconds": round(silero_speech_s, 3),
-                "evidence_kind": VOICE_EVIDENCE_KIND,
-            }
-
-        sustained_whisper = silero_speech_s is not None and silero_speech_s >= SUSTAINED_WHISPER_SECONDS
-        try:
-            vec, meta = extract_pcm16_voiceprint(eval_pcm)
-        except ValueError:
-            if sustained_whisper:
-                return {
-                    "status": "unknown_voice",
-                    "reason": "unvoiced_silero_speech",
-                    "voiced_frames": 0,
-                    "evidence_kind": VOICE_EVIDENCE_KIND,
-                }
-            return {
-                "status": "no_speech",
-                "reason": "insufficient_voiced_audio",
-                "voiced_frames": 0,
-                "evidence_kind": VOICE_EVIDENCE_KIND,
-            }
-
-        voiced_frames = int(meta.get("voiced_frames") or 0)
-        pitched_frames = int(meta.get("pitched_frames") or 0)
-        voicing_ratio = float(meta.get("voicing_ratio") or 0.0)
-        # Household ambient noises (coughs, footsteps, clatter, appliances) lack sustained
-        # vocal-fold periodicity. Any Silero-confirmed human speech >= 0.35s (including
-        # quiet/short whispered commands) is still scored fail-closed!
-        if not sustained_whisper and (
-            voiced_frames < MIN_DSP_VOICED_FRAMES
-            or pitched_frames < MIN_DSP_PITCHED_FRAMES
-            or voicing_ratio < MIN_DSP_VOICING_RATIO
-        ):
-            return {
-                "status": "no_speech",
-                "reason": "non_speech_ambient_audio",
-                "voiced_frames": voiced_frames,
-                "pitched_frames": pitched_frames,
-                "voicing_ratio": round(voicing_ratio, 3),
-                "evidence_kind": VOICE_EVIDENCE_KIND,
-            }
-
-        obs_f0 = (
-            float(meta["f0_median_hz"])
-            if isinstance(meta.get("f0_median_hz"), (int, float))
-            and pitched_frames >= 3
-            else None
+        sample, seconds = _speaker_sample(bytes(pcm_bytes), self.directory)
+        meta = {}
+        vec = None
+        if sample or seconds is None:
+            try:
+                vec, meta = extract_pcm16_voiceprint(sample)
+            except ValueError:
+                pass  # The signal gate distinguishes confirmed whispers from silence.
+        voiced = int(meta.get("voiced_frames") or 0)
+        pitched = int(meta.get("pitched_frames") or 0)
+        rejected = _biometrics().speaker_signal(
+            bool(sample), seconds, voiced if vec is not None else None, pitched,
+            float(meta.get("voicing_ratio") or 0.0),
         )
-        try:
-            from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
+        if rejected is not None:
+            return rejected
+        if vec is None:
+            raise RuntimeError("Missing speaker features after signal gate")
+        pitch = meta.get("f0_median_hz")
+        observed = float(pitch) if isinstance(pitch, (int, float)) and pitched >= 3 else None
+        # Try only enrolled models. Each scorer refreshes consent and references;
+        # only an unconfigured model permits moving on to another one.
+        for vector, space in self._neural_features(sample, spaces):
+            result = self._match_vector(vector, space=space, now=ts, observed_f0_hz=observed,
+                                        require_f0=True, dsp_vector=vec, require_support=True)
+            if result.get("status") != "unconfigured":
+                break
+        else:
+            result = self._match_vector(vec, space="dsp64", now=ts, observed_f0_hz=observed,
+                                        require_f0=True, live_pcm=sample)
+        result["voiced_frames"] = voiced
+        if observed is not None:
+            result["f0_median_hz"] = round(observed, 1)
+        return result
 
-            # Only compute representations for which an active reference exists.
-            sherpa_hit = (extract_sherpa_speaker_embedding(eval_pcm, biometric_dir=self.directory, enrolled_spaces=spaces)
-                          if any(name.startswith("sherpa") for name in spaces) else None)
-        except Exception:
-            sherpa_hit = None
-        if sherpa_hit is not None:
-            s_vec, s_space = sherpa_hit
-            s_res = self._match_vector(s_vec, space=s_space, now=ts, observed_f0_hz=obs_f0, require_f0=True, dsp_vector=vec, require_support=True)
-            if s_res.get("status") != "unconfigured":
-                s_res["voiced_frames"] = voiced_frames
-                if obs_f0 is not None:
-                    s_res["f0_median_hz"] = round(obs_f0, 1)
-                return s_res
-        ecapa_vec = extract_ecapa192_onnx_if_available(eval_pcm) if "ecapa192" in spaces else None
-        if ecapa_vec is not None:
-            ecapa_res = self._match_vector(ecapa_vec, space="ecapa192", now=ts, observed_f0_hz=obs_f0, require_f0=True, dsp_vector=vec, require_support=True)
-            if ecapa_res.get("status") != "unconfigured":
-                ecapa_res["voiced_frames"] = voiced_frames
-                if obs_f0 is not None:
-                    ecapa_res["f0_median_hz"] = round(obs_f0, 1)
-                return ecapa_res
-        res = self._match_vector(vec, space="dsp64", now=ts, observed_f0_hz=obs_f0, require_f0=True,
-                                 live_pcm=eval_pcm)
-        res["voiced_frames"] = voiced_frames
-        if obs_f0 is not None:
-            res["f0_median_hz"] = round(obs_f0, 1)
-        return res
+    def _neural_features(self, sample: bytes, spaces: set[str]) -> Iterator[tuple[tuple[float, ...], str]]:
+        if any(name.startswith("sherpa") for name in spaces):
+            try:
+                from eva.operations.sherpa_speaker_bridge import extract_sherpa_speaker_embedding
+
+                hit = extract_sherpa_speaker_embedding(sample, biometric_dir=self.directory, enrolled_spaces=spaces)
+            except Exception:
+                hit = None
+            if hit is not None:
+                yield hit
+        if "ecapa192" in spaces:
+            vector = extract_ecapa192_onnx_if_available(sample)
+            if vector is not None:
+                yield vector, "ecapa192"
 
     def match_embedding(
         self, embedding: list[float] | tuple[float, ...], *, now: datetime | None = None
@@ -570,20 +530,7 @@ class LocalSpeakerBiometrics:
     @staticmethod
     def _native_result(hit: tuple[int, float, float], active: tuple[str, ...],
                        allowed: dict[str, dict[str, Any]], space: str) -> dict[str, Any]:
-        index, score, gap = hit
-        if index == -4:
-            return {"status": "unconfigured", "evidence_kind": VOICE_EVIDENCE_KIND}
-        if index in (-3, -2):
-            reason = "ambiguous_household" if index == -3 else "f0_pitch_mismatch"
-            return {"status": "unknown_voice", "reason": reason, "evidence_kind": VOICE_EVIDENCE_KIND}
-        minimum = 0.82 if space == "dsp64" else 0.56
-        if not 0 <= index < len(active) or not minimum <= score <= 1 or not 0.085 <= gap <= 2:
-            return {"status": "unknown_voice", "evidence_kind": VOICE_EVIDENCE_KIND}
-        mid = active[index]
-        return {"status": "household_voice_candidate", "member_id": mid,
-                "display_name": str(allowed[mid]["display_name"]), "space": space,
-                "similarity_ppm": round(score * 1_000_000), "margin_ppm": round(gap * 1_000_000),
-                "evidence_kind": VOICE_EVIDENCE_KIND}
+        return _biometrics().speaker_result(hit, active, allowed, space)
 
     def _match_vector(
         self,
@@ -621,36 +568,18 @@ class LocalSpeakerBiometrics:
         """Public status summary without disclosing any stored voiceprint vectors."""
         ts = _utc_now(now)
         allowed = self._active_household_map(ts)
-        raw_profiles: dict[str, Any] = {}
+        snapshot = b""
         if self.state_file.is_file():
             with self._locked():
-                raw_profiles = dict(self._read_unlocked().get("profiles") or {})
-        enrolled_out = []
+                snapshot = self._snapshot_unlocked()
+        stats = _biometrics().speaker_profile_stats(snapshot, tuple(allowed)) if snapshot else {}
+        members = []
         for mid, member in allowed.items():
-            prof = raw_profiles.get(mid)
-            spaces = list((prof.get("spaces") or {}).keys()) if isinstance(prof, dict) else []
-            samples = (
-                sum(int(v.get("samples", 0)) for v in (prof.get("spaces") or {}).values() if isinstance(v, dict))
-                if isinstance(prof, dict)
-                else 0
-            )
-            enrolled_out.append(
-                {
-                    "member_id": mid,
-                    "display_name": member["display_name"],
-                    "role": member["role"],
-                    "enrolled": bool(spaces),
-                    "spaces": spaces,
-                    "sample_count": samples,
-                    "updated_at": prof.get("updated_at") if isinstance(prof, dict) else None,
-                }
-            )
-        return {
-            "contract": "EvaSpeakerBiometricsSummary/v1",
-            "evidence_kind": VOICE_EVIDENCE_KIND,
-            "cloud_storage": False,
-            "members": enrolled_out,
-        }
+            spaces, count, stamp = stats.get(mid, ([], 0, None))
+            members.append(dict(member_id=mid, display_name=member["display_name"], role=member["role"],
+                                enrolled=bool(spaces), spaces=spaces, sample_count=count, updated_at=stamp))
+        return {"contract": "EvaSpeakerBiometricsSummary/v1", "evidence_kind": VOICE_EVIDENCE_KIND,
+                "cloud_storage": False, "members": members}
 
 
 class BiometricPresenceFusion:

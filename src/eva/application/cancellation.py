@@ -108,7 +108,12 @@ async def run_in_cancellation_thread(operation: Callable[[], T]) -> T:
         with cancellation_scope(signal):
             signal.check()
             return operation()
-    worker = asyncio.create_task(asyncio.to_thread(execute))
+    return await await_owned_thread(execute, signal)
+
+
+async def await_owned_thread(operation: Callable[[], T], signal: CancellationSignal) -> T:
+    """Drain the worker before propagating cancellation to its owner."""
+    worker = asyncio.create_task(asyncio.to_thread(operation))
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:

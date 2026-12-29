@@ -18,10 +18,10 @@ from eva.contracts.memory import (
     ExperienceSourceEvent,
     MemoryFact,
     MemoryRecall,
-    RecalledFact,
 )
 from eva.contracts.planning import ConfirmedFact
 from eva.application.memory_audience import MemoryAudience
+from eva.application.task_runtime import engine
 
 
 class MemoryAuthorityError(RuntimeError):
@@ -360,71 +360,6 @@ class MemoryRepository(Protocol):
     ) -> tuple[RecalledMemoryFact, ...]: ...
 
 
-_FACT_TRUST_FOR_SOURCE_TRUST = {
-    "confirmed_direct_user": "confirmed_direct_user",
-    "verified_external": "verified_external",
-    "model_inference_unconfirmed": "model_inference_unconfirmed",
-    "legacy_unverified": "legacy_unverified",
-}
-
-_PRESENCE_TRUST = {
-    "confirmed_direct_user": "direct_user",
-    "verified_external": "verified_external",
-    "model_inference_unconfirmed": "host_policy",
-    "legacy_unverified": "host_policy",
-}
-
-
-def _validate_remember(command: RememberFact) -> None:
-    validate_json_value(command.scope)
-    event = command.source_event
-    fact = command.fact
-    if event.tenant_id != fact.tenant_id:
-        raise InvalidMemoryAssertion("source event and fact must share a tenant")
-    if event.subject_id != fact.subject_id:
-        raise InvalidMemoryAssertion("source event and fact must share a subject")
-    if event.source_event_id not in fact.source_event_ids:
-        raise InvalidMemoryAssertion("the asserted fact must cite its source event")
-    expected_trust = _FACT_TRUST_FOR_SOURCE_TRUST.get(event.trust)
-    if expected_trust is None:
-        raise InvalidMemoryAssertion(
-            "untrusted external content cannot become a canonical memory fact"
-        )
-    if fact.trust != expected_trust:
-        raise InvalidMemoryAssertion("fact trust does not match source trust")
-    if fact.assertion_status != "active":
-        raise InvalidMemoryAssertion("a newly remembered fact must be active")
-    if fact.valid_from < event.valid_from:
-        raise InvalidMemoryAssertion("fact validity cannot precede its source")
-    if fact.observed_at < event.observed_at:
-        raise InvalidMemoryAssertion("fact observation cannot precede its source")
-    if command.committed_at < event.ingested_at:
-        raise InvalidMemoryAssertion("memory commit cannot precede source ingestion")
-    if not command.installation_id or not command.current_fact_id:
-        raise InvalidMemoryAssertion("installation and current-fact IDs are required")
-    if not command.retention_policy_id:
-        raise InvalidMemoryAssertion("retention policy is required")
-
-
-def _validate_recall(query: RecallCurrentFacts) -> None:
-    validate_json_value(query.scope)
-    if not query.conversation_id and not query.project_id:
-        raise InvalidMemoryAssertion("recall requires conversation or project scope")
-    if not query.subject_ids:
-        raise InvalidMemoryAssertion("recall requires an admitted subject set")
-    if len(set(query.subject_ids)) != len(query.subject_ids):
-        raise InvalidMemoryAssertion("recall subject IDs must be unique")
-    if not 1 <= query.maximum_facts <= 64:
-        raise InvalidMemoryAssertion("Presence recall is limited to 64 facts")
-    if not query.allowed_privacy_classes:
-        raise InvalidMemoryAssertion("recall requires an admitted privacy set")
-    if query.candidate_fact_ids is not None:
-        if len(query.candidate_fact_ids) > 256:
-            raise InvalidMemoryAssertion("projection returned too many candidate facts")
-        if len(set(query.candidate_fact_ids)) != len(query.candidate_fact_ids):
-            raise InvalidMemoryAssertion("projection candidate fact IDs must be unique")
-
-
 class MemoryAuthority:
     """Host-owned memory semantics over a caller-supplied durable repository."""
 
@@ -432,74 +367,13 @@ class MemoryAuthority:
         self._repository = repository
 
     def remember(self, command: RememberFact) -> MemoryWriteReceipt:
-        _validate_remember(command)
+        validate_json_value(command.scope)
+        engine().validate_memory_write(command)
         return self._repository.remember(command)
 
     def recall_for_presence(self, query: RecallCurrentFacts) -> PresenceMemory:
-        _validate_recall(query)
-        recalled = self._repository.recall_current(query)
-        if len(recalled) > query.maximum_facts:
-            raise InvalidMemoryAssertion(
-                "repository exceeded the admitted recall limit"
-            )
-
-        selected: list[RecalledFact] = []
-        confirmed: list[ConfirmedFact] = []
-        seen_fact_ids: set[str] = set()
-        for rank, item in enumerate(recalled, start=1):
-            fact = item.fact
-            if fact.fact_id in seen_fact_ids:
-                raise InvalidMemoryAssertion("repository returned a duplicate fact")
-            seen_fact_ids.add(fact.fact_id)
-            if (
-                fact.tenant_id != query.tenant_id
-                or fact.subject_id not in query.subject_ids
-            ):
-                raise InvalidMemoryAssertion(
-                    "repository widened the admitted memory scope"
-                )
-            if fact.assertion_status != "active" or not item.source_events:
-                raise InvalidMemoryAssertion(
-                    "recall returned a non-current or sourceless fact"
-                )
-            source_by_id = {
-                source.source_event_id: source for source in item.source_events
-            }
-            if set(fact.source_event_ids) != set(source_by_id):
-                raise InvalidMemoryAssertion("recall source provenance is incomplete")
-            source = source_by_id[fact.source_event_ids[0]]
-            if source.tenant_id != query.tenant_id:
-                raise InvalidMemoryAssertion("recall source belongs to another tenant")
-            evidence_ref = source.provenance_refs[0]
-            selected.append(
-                RecalledFact(
-                    rank=rank,
-                    fact_id=fact.fact_id,
-                    source_event_ids=fact.source_event_ids,
-                    trust=fact.trust,
-                    ranking_reason=item.ranking_reason,
-                )
-            )
-            value = fact.value
-            if fact.trust in {"model_inference_unconfirmed", "legacy_unverified"}:
-                # The Presence wire enum uses host_policy for these facts; keep
-                # their original uncertainty visible to the existing model view.
-                value = {**value, "semantic_trust": fact.trust} if isinstance(value, dict) else {
-                    "value": value, "semantic_trust": fact.trust,
-                }
-            confirmed.append(
-                ConfirmedFact(
-                    fact_id=fact.fact_id,
-                    subject=fact.subject_id,
-                    predicate=fact.predicate,
-                    value=value,
-                    source_ref=source.source_ref,
-                    evidence_ref=evidence_ref,
-                    observed_at=fact.observed_at,
-                    trust=_PRESENCE_TRUST[fact.trust],
-                )
-            )
-
+        validate_json_value(query.scope)
+        seen_fact_ids, selected, confirmed = engine().recollect_memory(self._repository, query)
         admitted_fact_ids = sorted(seen_fact_ids)
         scope_sha256 = canonical_sha256(query.scope)
         recall = MemoryRecall(
@@ -513,13 +387,13 @@ class MemoryAuthority:
             project_id=query.project_id,
             requested_valid_at=query.requested_valid_at,
             admitted_fact_ids_sha256=canonical_sha256(admitted_fact_ids),
-            selected=[item.model_dump(mode="json") for item in selected],
+            selected=selected,
             excluded_reasons={},
             projection_version=query.projection_version,
             scope_sha256=scope_sha256,
             created_at=query.requested_valid_at,
         )
-        return PresenceMemory(recall=recall, confirmed_facts=tuple(confirmed))
+        return PresenceMemory(recall=recall, confirmed_facts=confirmed)
 
 
 __all__ = [

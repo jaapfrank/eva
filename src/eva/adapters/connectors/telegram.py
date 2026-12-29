@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, Coroutine, Sequence, TypeVar
 from urllib import error, request as urllib_request
 from urllib.parse import urlsplit
 
+from eva.adapters.local_tokenizer import native_text
 from eva.application.free_will import ProactiveExpressionClaim
 from eva.application.installer import (
     InstallerProviderProbeError,
@@ -383,41 +384,13 @@ class TelegramProactiveDelivery:
         return f"telegram:{chat_id}:{message_id}:sha256:{hashlib.sha256(stored).hexdigest()}"
 
 
-def _direct_codex_source(message: dict) -> bool:
-    """Check the raw Telegram envelope before forwarding and quotation details are discarded."""
-    sender, chat = message["from"], message["chat"]
-    if (chat.get("type") != "private" or sender.get("is_bot") is not False
-            or sender["id"] <= 0 or chat["id"] != sender["id"]):
-        return False
-    # Only ordinary text metadata. Even a malformed or deliberately redacted
-    # reply, a forwarded message, a bot, or media must never confer authority.
-    if message.keys() - {"message_id", "date", "from", "chat", "text", "entities",
-                         "message_thread_id", "is_topic_message", "has_protected_content",
-                         "link_preview_options"}:
-        return False
-    entities = message.get("entities", [])
-    return entities == [] or entities == [{"type": "bot_command", "offset": 0, "length": 6}]
-
-
 def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyContext | None:
     """Read plain, same-dialogue replies only. A quote never provides an identity."""
-    source = message.get("reply_to_message")
-    if not isinstance(source, dict) or not isinstance(message.get("text"), str):
+    source = native_text().telegram_reply_source(message, bot_id)
+    if source is None:
         return None
-    chat, sender = message["chat"], message["from"]["id"]
-    original, author = source.get("chat"), source.get("from")
-    number, date, text = source.get("message_id"), source.get("date"), source.get("text")
-    if (chat.get("type") != "private" or chat["id"] != sender or sender <= 0
-            or not isinstance(original, dict) or original.get("type") != "private"
-            or type(original.get("id")) is not int or original["id"] != sender
-            or not isinstance(author, dict) or type(author.get("id")) is not int
-            or not ((author.get("is_bot") is True and str(author["id"]) == bot_id)
-                    or (author.get("is_bot") is False and author["id"] == sender))
-            or type(number) is not int or not 0 < number < message["message_id"]
-            or type(date) is not int or not 0 < date <= message["date"]
-            or any(m.get(k) for m in (source, message) for k in (
-                "forward_origin", "forward_from", "forward_date", "sender_chat", "via_bot", "external_reply"))):
-        return None
+    sender, author = message["from"]["id"], source["from"]
+    number, date, text = source["message_id"], source["date"], source.get("text")
     if source.get("photo"):
         if not author["is_bot"] or not bot_id or not isinstance(source["photo"], list) or message.get("quote"):
             return None
@@ -444,6 +417,25 @@ def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyCo
             selection=selected)
     except (ValueError, OverflowError, OSError):
         return None
+
+
+def _telegram_content(message: dict, bot_id: str | None, plain: bool):
+    ref = private_print(message)
+    text = message["caption"].strip() if ref else message.get("text")
+    quote = _private_quotation(message, bot_id)
+    if (isinstance(text, str) and not plain
+            and (re.match(r"^\s*/codex(?:\s|@|$)", text, re.I) or
+                 (quote is None and re.search(
+                     r"\bcodex(?:sessies?|gesprek(?:ken)?|chats?|project(?:en)?)?\b", text, re.I)))):
+        # Metadata lost on a forward must never turn it into a new owner instruction.
+        # A retained quotation disqualifies a conversational turn at the tool boundary.
+        text, quote = "/codex", None
+    # If privacy checks removed the quote, remember only that this
+    # control had a target. It must not turn into a general stop.
+    unresolved_stop = (quote is None and isinstance(text, str)
+        and text.strip().casefold() in STOP_COMMANDS
+        and any(message.get(key) is not None for key in ("reply_to_message", "external_reply", "quote")))
+    return text if isinstance(text, str) else None, quote, ref, unresolved_stop
 
 
 class TelegramPollingSession:
@@ -831,93 +823,7 @@ class TelegramBotApiAdapter:
 
     @staticmethod
     def _parse_updates(result: object, *, bot_id: str | None = None) -> tuple[TelegramInboundMessage, ...]:
-        if not isinstance(result, list) or len(result) > 32:
-            raise RuntimeError("Telegram getUpdates result is invalid")
-        updates: list[TelegramInboundMessage] = []
-        for item in result:
-            if not isinstance(item, dict):
-                raise RuntimeError("Telegram update is invalid")
-            update_id = item.get("update_id")
-            if not isinstance(update_id, int):
-                raise RuntimeError("Telegram update identity is invalid")
-            callback = item.get("callback_query")
-            if isinstance(callback, dict):
-                cb_id = callback.get("id")
-                sender = callback.get("from")
-                cb_msg = callback.get("message")
-                cb_chat = cb_msg.get("chat") if isinstance(cb_msg, dict) else None
-                cb_msg_id = cb_msg.get("message_id") if isinstance(cb_msg, dict) else None
-                cb_date = cb_msg.get("date") if isinstance(cb_msg, dict) else None
-                cb_data = callback.get("data")
-                if not isinstance(cb_id, str) or not cb_id.strip():
-                    raise RuntimeError("Telegram callback_query id is invalid")
-                sender_id_val = sender.get("id") if isinstance(sender, dict) else None
-                if type(sender_id_val) is not int or sender_id_val < 1:
-                    sender_id_val = 1
-                chat_id_val = (
-                    cb_chat.get("id")
-                    if isinstance(cb_chat, dict) and type(cb_chat.get("id")) is int
-                    else 0  # Non-message/inline callback -> never matches private sender_id
-                )
-                msg_id_val = cb_msg_id if type(cb_msg_id) is int and cb_msg_id >= 1 else 1
-                ts_sec = cb_date if type(cb_date) is int and cb_date >= 0 else int(datetime.now(tz=UTC).timestamp())
-                updates.append(
-                    TelegramInboundMessage(
-                        update_id,
-                        str(chat_id_val),
-                        msg_id_val,
-                        sender_id_val,
-                        datetime.fromtimestamp(ts_sec, tz=UTC),
-                        None,
-                        callback_query_id=cb_id.strip(),
-                        callback_data=cb_data[:256] if isinstance(cb_data, str) else None,
-                    )
-                )
-                continue
-            message = item.get("message")
-            if not isinstance(message, dict):
-                raise RuntimeError("Telegram update identity is invalid")
-            chat = message.get("chat")
-            sender = message.get("from")
-            message_id = message.get("message_id")
-            occurred_at = message.get("date")
-            if (
-                not isinstance(chat, dict)
-                or not isinstance(sender, dict)
-                or type(chat.get("id")) is not int
-                or type(sender.get("id")) is not int
-                or type(message_id) is not int
-                or type(occurred_at) is not int
-                or occurred_at < 0
-            ):
-                raise RuntimeError("Telegram message envelope is invalid")
-            ref = private_print(message)
-            text = message["caption"].strip() if ref else message.get("text")
-            quote = _private_quotation(message, bot_id)
-            if (isinstance(text, str) and not _direct_codex_source(message)
-                    and (re.match(r"^\s*/codex(?:\s|@|$)", text, re.I) or
-                         (quote is None and re.search(
-                             r"\bcodex(?:sessies?|gesprek(?:ken)?|chats?|project(?:en)?)?\b", text, re.I)))):
-                # Metadata lost on a forward must never turn it into a new owner instruction.
-                # A retained quotation disqualifies a conversational turn at the tool boundary.
-                text, quote = "/codex", None
-            # If privacy checks removed the quote, remember only that this
-            # control had a target. It must not turn into a general stop.
-            unresolved_stop = (quote is None and isinstance(text, str)
-                and text.strip().casefold() in STOP_COMMANDS
-                and any(message.get(key) is not None for key in ("reply_to_message", "external_reply", "quote")))
-            updates.append(
-                TelegramInboundMessage(
-                    update_id,
-                    str(chat["id"]),
-                    message_id,
-                    sender["id"],
-                    datetime.fromtimestamp(occurred_at, tz=UTC),
-                    text if isinstance(text, str) else None,
-                    reply_context=quote, print_photo=ref, unresolved_stop_target=unresolved_stop,
-                )
-            )
-        return tuple(updates)
+        return native_text().telegram_updates(result, bot_id)
 
     def send_reply(self, message: TelegramInboundMessage, text: str) -> str:
         if not text.strip() or len(text) > TELEGRAM_MAXIMUM_TEXT_CHARACTERS:

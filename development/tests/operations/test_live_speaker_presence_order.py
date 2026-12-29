@@ -33,6 +33,9 @@ def live(tmp_path, monkeypatch):
     service.dry_run_apply = False
     service.runtime_root = tmp_path
     monkeypatch.setattr(service, "_load_state", dict)
+    member = {"member_id": OWNER["member_id"], "display_name": OWNER["display_name"],
+              "role": "gezinshoofd", "status": "active"}
+    monkeypatch.setattr(service, "_read_household_view", lambda: {"members": [member]})
     monkeypatch.setattr(service, "_lock", Lock(), raising=False)
     monkeypatch.setattr(service, "_model_providers_dir", lambda: tmp_path)
     stage = Mock(return_value={"not_for_live_monitor": True})
@@ -56,6 +59,11 @@ def test_light_probe_has_no_stage_or_biometric_diagnostics_and_wizard_keeps_its_
     for extra in ({}, {"monitor_only": "yes"}):
         response = live.service.check_living_voice({"audio_pcm_b64": CLIP, **extra})
         assert response["stage"] == live.stage.return_value and response["match"] == dict(OWNER, similarity_pct=93)
+
+
+def test_wall_hides_revoked_owner_even_when_voiceprint_still_matches(live, monkeypatch):
+    monkeypatch.setattr(live.service, "_read_household_view", lambda: {"members": []})
+    assert live.service.check_living_voice(live.request) == {"ok": True, "match": {"status": "unknown_voice"}}
 
 
 def test_scoring_alone_does_not_change_presence_and_direct_fusion_still_applies_it(live):

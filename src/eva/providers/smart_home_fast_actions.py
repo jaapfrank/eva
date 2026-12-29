@@ -24,12 +24,11 @@ from eva.adapters.connectors.home_assistant_family_calendar import (
     CalendarScopeRequired, calendar_dates, calendar_sort_key, configured_family_calendar_entity,
     read_calendar_batch, read_family_calendar,
 )
+from eva.adapters.local_tokenizer import native_text
 from eva.adapters.connectors.home_assistant_rooms import (
-    ROOM_SYNONYMS,
+    AmbiguousHomeTarget, ROOM_SYNONYMS,
     ha_http_request,
     normalize_room_tokens as _normalize_room_tokens,
-    rank_ha_entities as _rank_ha_entities,
-    score_entity_match as _score_entity_match,
 )
 from eva.application.conversation import (
     ConversationActionCall, ConversationActionInputRejected,
@@ -88,35 +87,6 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
     ),
 )
 
-def _normalize_tokens(target: str | None) -> tuple[str, tuple[str, ...]]:
-    raw, _, tokens = _normalize_room_tokens(target)
-    return raw, tokens
-
-
-def _matches_entity(row: dict[str, Any], raw_needle: str, tokens: tuple[str, ...]) -> int:
-    return _score_entity_match(row, raw_needle, tokens)
-
-
-def _rank_domain(states: list[dict[str, Any]], prefix: str, raw_needle: str, tokens: tuple[str, ...], *, exclude_unavailable: bool = False) -> list[dict[str, Any]]:
-    if raw_needle or not tokens:
-        return _rank_ha_entities(
-            states,
-            prefix,
-            raw_needle,
-            exclude_unavailable=exclude_unavailable,
-            deprioritize_climate_home=True,
-        )
-    scored = [
-        (_score_entity_match(r, raw_needle, tokens), r)
-        for r in states
-        if str(r["entity_id"]).startswith(prefix)
-        and (not exclude_unavailable or str(r.get("state") or "") != "unavailable")
-    ]
-    scored = [item for item in scored if item[0] > 0]
-    scored.sort(key=lambda x: (-x[0], 1 if str(x[1]["entity_id"]) == "climate.home" else 0))
-    return [r for _, r in scored]
-
-
 def _scalar(val: Any) -> Any:
     if isinstance(val, bool) or val is None or isinstance(val, int):
         return val
@@ -143,22 +113,6 @@ def _completeness_level(checked_count: int, unavailable_count: int) -> str:
     if checked_count <= 0:
         return "unavailable"
     return "partial" if unavailable_count > 0 else "complete"
-
-
-def _match_calendar_scope(calendars: list[tuple[str, str]], target: str) -> list[tuple[str, str]]:
-    # Resolve exact ID/name before considering a unique whole-word name fragment.
-    by_id = [entry for entry in calendars if target == entry[0].casefold()]
-    if by_id:
-        return by_id
-
-    def words(value: str) -> str:
-        return " ".join(re.findall(r"[^\W_]+", value.casefold()))
-
-    normalized = words(target)
-    if not normalized:
-        return []
-    exact = [entry for entry in calendars if normalized == words(entry[1])]
-    return exact or [entry for entry in calendars if f" {normalized} " in f" {words(entry[1])} "]
 
 
 def _safe_summary(row: dict[str, Any]) -> dict[str, Any]:
@@ -558,6 +512,8 @@ class SmartHomeFastActions:
                     return learned_controls.missed(call)
                 return receipt
             return self._dispatch(call, args, turn=turn, step=step_index, op=op)
+        except AmbiguousHomeTarget:
+            return ConversationActionReceipt(call, {"status": "ambiguous_target", "action_admitted": False})
         except (ConversationActionInputRejected, ConversationConflict, WorkInterrupted):
             raise
         except error.HTTPError as exc:
@@ -628,7 +584,7 @@ class SmartHomeFastActions:
             raise ConversationActionInputRejected(("calendar_date", "calendar_limit", "target"))
         zone = ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC"))
         now = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(zone)
-        raw_needle, _ = _normalize_tokens(raw_target)
+        raw_needle, _, _ = _normalize_room_tokens(raw_target)
         query = args.get("calendar_query")
         if query is not None and (not isinstance(query, str) or not query.strip() or len(query) > 80):
             raise ConversationActionInputRejected(("calendar_query",))
@@ -671,7 +627,7 @@ class SmartHomeFastActions:
                 family = configured_family_calendar_entity()
                 selected = [entry for entry in valid_cals if entry[0] == family]
             else:
-                selected = _match_calendar_scope(valid_cals, raw_needle)
+                selected = native_text().ha_calendar(valid_cals, raw_needle)
             if len(selected) != 1:
                 return ConversationActionReceipt(call, {
                     "status": "target_not_found",
@@ -724,7 +680,7 @@ class SmartHomeFastActions:
         return ConversationActionReceipt(call, output)
 
     def _dispatch(self, call: Any, args: dict[str, Any], *, turn, step, op: str, current=None) -> ConversationActionReceipt:
-        raw_needle, tokens = _normalize_tokens(args.get("target"))
+        raw_needle, room, tokens = _normalize_room_tokens(args.get("target"))
         exact = re.fullmatch(r"[a-z_]+\.[a-z0-9_]+", raw_needle)
         if (current is None and exact and op in {"read_status", "read_climate"}
                 and raw_needle.partition(".")[0] in _READABLE_DOMAINS):
@@ -737,27 +693,32 @@ class SmartHomeFastActions:
                             "control_media", "list_or_toggle_automation"}:
             states = [r for r in states if r["entity_id"] == raw_needle]
 
+        def ranked(rows, prefix, *, exclude_unavailable=False, unique=True):
+            hits = native_text().ha_matches(rows, raw_needle, tokens, room=room, prefix=prefix, rank=True,
+                                           blocked=["unavailable"] if exclude_unavailable else [], home_last=True, unique=unique)
+            if hits is None:
+                raise AmbiguousHomeTarget(raw_needle)
+            return [row for _, row in hits]
+
         if op == "read_climate":
             climates, temp_sensors, weather_items, unavailable_sources = [], [], [], []
             outdoor_overview = raw_needle in {"", "buiten", "weer", "het weer"}
-            for row in states:
+            for score, row in native_text().ha_matches(
+                    states, raw_needle, tokens, domains={"climate", "sensor", "weather"}, weather=outdoor_overview):
                 eid = str(row["entity_id"])
                 dom = eid.partition(".")[0]
-                if dom not in {"climate", "sensor", "weather"}:
-                    continue
                 is_unavail = str(row.get("state") or "") in {"unavailable", "unknown", ""}
-                score = _matches_entity(row, raw_needle, tokens)
-                if dom == "climate" and score > 0:
+                if dom == "climate":
                     if is_unavail:
                         unavailable_sources.append(_friendly_source_name(row))
                     else:
                         climates.append((score, _safe_summary(row)))
-                elif dom == "weather" and (outdoor_overview or score > 0):
+                elif dom == "weather":
                     if is_unavail:
                         unavailable_sources.append(_friendly_source_name(row))
                     else:
                         weather_items.append(_safe_summary(row))
-                elif dom == "sensor" and score > 0:
+                elif dom == "sensor":
                     attrs = row["attributes"] if isinstance(row.get("attributes"), dict) else {}
                     unit, dcls = str(attrs.get("unit_of_measurement") or ""), str(attrs.get("device_class") or "")
                     if (dcls in {"temperature", "humidity"} or "°c" in unit.casefold() or unit == "%") and "cpu" not in eid and "processor" not in eid and "battery" not in dcls:
@@ -811,7 +772,7 @@ class SmartHomeFastActions:
                     raise ConversationActionInputRejected(("temperature_c",)) from None
                 if not 10.0 <= parsed_temp <= 26.0:
                     raise ConversationActionInputRejected(("temperature_c",))
-            candidates = _rank_domain(states, "climate.", raw_needle, tokens)
+            candidates = ranked(states, "climate.")
             if not candidates:
                 return ConversationActionReceipt(call, {"status": "target_not_found", "available_climate_zones": [_safe_summary(r) for r in states if str(r["entity_id"]).startswith("climate.")]})
             chosen_id = str(candidates[0]["entity_id"])
@@ -841,14 +802,8 @@ class SmartHomeFastActions:
 
         if op == "read_status":
             domain, state_filter = args.get("domain"), args.get("state")
-            matched = []
-            for row in states:
-                row_domain = str(row["entity_id"]).partition(".")[0]
-                if row_domain not in _READABLE_DOMAINS or (domain is not None and row_domain != domain):
-                    continue
-                score = _matches_entity(row, raw_needle, tokens) if raw_needle else 1
-                if score > 0:
-                    matched.append((score, row))
+            domains = _READABLE_DOMAINS if domain is None else _READABLE_DOMAINS.intersection((domain,))
+            matched = native_text().ha_matches(states, raw_needle, tokens, domains=domains)
             known = [(score, row) for score, row in matched
                      if row.get("state") and row["state"] not in ("unknown", "unavailable")]
             unavailable_rows = [row for _, row in matched if not row.get("state") or row["state"] in ("unknown", "unavailable")]
@@ -885,16 +840,10 @@ class SmartHomeFastActions:
             if rgb is not None and (kelvin is not None or not isinstance(rgb, list) or len(rgb) != 3
                                     or not all(type(c) is int and 0 <= c <= 255 for c in rgb)):
                 raise ConversationActionInputRejected(("rgb_color",))
-            hits = [
-                (_matches_entity(r, raw_needle, tokens), r)
-                for r in states
-                if str(r["entity_id"]).partition(".")[0] in {"light", "switch"}
-                and not ("led_ring" in str(r["entity_id"]) and "ring" not in raw_needle)
-            ]
-            hits = [h for h in hits if h[0] > 0]
+            hits = native_text().ha_matches(states, raw_needle, tokens, domains={"light", "switch"},
+                                              lights=True, rank=True)
             if not hits:
                 return ConversationActionReceipt(call, {"status": "target_not_found", "target": raw_needle})
-            hits.sort(key=lambda x: -x[0])
             exact = [r for sc, r in hits if sc >= 100]
             selected = exact or [r for sc, r in hits if sc >= max(15, hits[0][0] - 15)]
             if not selected or len(selected) > 8:
@@ -927,7 +876,7 @@ class SmartHomeFastActions:
         if op == "activate_scene":
             if not raw_needle:
                 raise ConversationActionInputRejected(("target",))
-            scenes = _rank_domain(states, "scene.", raw_needle, tokens)
+            scenes = ranked(states, "scene.")
             if not scenes:
                 options: dict[str, Any] = {"status": "target_not_found",
                     "available_scenes": [_safe_summary(r) for r in states if str(r["entity_id"]).startswith("scene.")][:12]}
@@ -939,7 +888,7 @@ class SmartHomeFastActions:
         if op == "control_media":
             if not raw_needle:
                 raise ConversationActionInputRejected(("target",))
-            players = _rank_domain(states, "media_player.", raw_needle, tokens, exclude_unavailable=True)
+            players = ranked(states, "media_player.", exclude_unavailable=True)
             if not players:
                 return ConversationActionReceipt(call, {"status": "target_not_found", "target": raw_needle})
             chosen_mp = str(players[0]["entity_id"])
@@ -956,11 +905,11 @@ class SmartHomeFastActions:
         auto_action = str(args.get("automation_action") or "list")
         autos = [r for r in states if str(r["entity_id"]).startswith("automation.")]
         if auto_action == "list":
-            filtered = _rank_domain(autos, "automation.", raw_needle, tokens) if raw_needle else autos
+            filtered = ranked(autos, "automation.", unique=False) if raw_needle else autos
             return ConversationActionReceipt(call, {"status": "verified", "operation": "list_or_toggle_automation", "automations": [_safe_summary(r) for r in filtered[:24]]})
         if not raw_needle:
             raise ConversationActionInputRejected(("target",))
-        matched_autos = _rank_domain(autos, "automation.", raw_needle, tokens)
+        matched_autos = ranked(autos, "automation.")
         if not matched_autos:
             return ConversationActionReceipt(call, {"status": "target_not_found", "available_automations": [_safe_summary(r) for r in autos[:16]]})
         chosen_auto = str(matched_autos[0]["entity_id"])
