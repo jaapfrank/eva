@@ -1308,17 +1308,11 @@ class ApplianceFastPathEngine:
         low = text.lower()
 
         # Reuse the public, side-effect-free calculator before loading tools.
-        if any(c.isdigit() for c in text):
-            from eva.operations.spoken_numbers import spoken_numbers
-            started = time.monotonic()
-            # These restrictions are satisfied by a local calculation without a tool or history.
-            question = re.sub(
-                r"[.?!,] (?:gebruik geen (?:hulpmiddelen|tools)(?: en sla niets op)?|sla niets op)[.!]?$",
-                "", low,
-            )
-            if answer := spoken_numbers(question):
-                return {"reply_text": answer, "fastpath_kind": "local_number",
-                        "latency_ms": round((time.monotonic() - started) * 1000)}
+        from eva.operations.spoken_numbers import dashboard_number
+        started = time.monotonic()
+        if answer := dashboard_number(text):
+            return {"reply_text": answer, "fastpath_kind": "local_number",
+                    "latency_ms": round((time.monotonic() - started) * 1000)}
 
         if re.search(r"\b(?:geen|niet|nooit|zonder|behalve|waarom|stel dat|wat als|hoe werkt|bedoelde)\b", low):
             return None

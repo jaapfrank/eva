@@ -26,3 +26,21 @@ def test_local_number_without_model_or_devices(text, answer):
 ])
 def test_no_partial_calculation(text):
     assert spoken_numbers(text) is None
+
+
+def test_guest_calculation_has_no_private_state_or_device_access():
+    from unittest.mock import Mock
+    from eva.operations.appliance_setup import ApplianceSetupService
+    service = Mock()
+    service._load_state.return_value = {"guest_mode_active": True}
+    text = "Hoeveel is 12 maal 4? Antwoord met alleen het getal. Gebruik geen hulpmiddelen en sla niets op."
+    reply = ApplianceSetupService._guest_stage_reply(service, {}, text)
+    assert reply["reply_text"] == "48"
+    assert reply["stage"] is None and reply["applied_changes"] == []
+    service._runtime_health.assert_not_called()
+    service._try_core_conversation_turn.assert_not_called()
+    service._fastpath.try_fast_conversational_turn.assert_not_called()
+    service._try_core_conversation_turn.return_value = ("gast", None)
+    second = ApplianceSetupService._guest_stage_reply(service, {}, "12 maal 4 en doe de lamp aan")
+    assert second["reply_text"] == "gast"
+    service._try_core_conversation_turn.assert_called_once_with("12 maal 4 en doe de lamp aan", audience_mode="guest")

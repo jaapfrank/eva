@@ -6587,9 +6587,12 @@ class ApplianceSetupService:
                 "change_id": change["change_id"], "kind": "guest_mode", "title": "Gastmodus uit",
                 "summary": "Privémodus hersteld", "undoable": True}])
             return result
+        from eva.operations.spoken_numbers import dashboard_number
         reply = None
         if not text or text.startswith("/") or payload.get("preset_id"):
             reply = "Instellingen kun je op je eigen gekoppelde scherm aanpassen."
+        elif answer := dashboard_number(text):
+            return {**result, "reply_text": answer, "fastpath_kind": "local_number"}
         elif self._runtime_health().get("core_ready"):
             reply, _ = self._try_core_conversation_turn(
                 text.split("\n[Eerder in dit lopende spraakgesprek:", 1)[0], audience_mode="guest")
