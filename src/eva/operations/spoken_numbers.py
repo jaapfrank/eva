@@ -41,6 +41,16 @@ def _answer(value, unit=""):
     return f"Dat is {qualifier}{spoken}."
 
 
+def dashboard_number(text: str) -> str | None:
+    """A standalone calculation may opt out of tool use and storage."""
+    if len(text) > 280 or not any(c.isdigit() for c in text):
+        return None
+    return spoken_numbers(re.sub(
+        r"[.?!,] (?:gebruik geen (?:hulpmiddelen|tools)(?: en sla niets op)?|sla niets op)[.!]?$",
+        "", text.casefold(),
+    ))
+
+
 def spoken_numbers(text: str) -> str | None:
     words = " ".join(text.casefold().rstrip("?! .").split())
     # Only an explicit answer format can follow a single calculation.
