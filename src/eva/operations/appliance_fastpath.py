@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import base64
-import http.client
 import json
 import os
 from pathlib import Path
@@ -15,7 +14,6 @@ import threading
 import time
 from typing import Any, Mapping
 import urllib.request
-from urllib.parse import urlsplit
 import zipfile
 
 from eva.adapters.connectors.home_assistant_rooms import (
@@ -27,6 +25,7 @@ from eva.adapters.connectors.home_assistant_rooms import (
 )
 from eva.domain.lean_policy_gate import is_forbidden_ha_domain
 from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
+from eva.operations.voice_process import terminate_process_tree
 
 _WEATHER_STATE_NL: dict[str, str] = {
     "clear-night": "helder",
@@ -445,33 +444,7 @@ class LocalDutchWakeWordDaemon:
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None:
-                if os.name != "nt":
-                    import signal
-
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                    except OSError:
-                        proc.terminate()
-                else:
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    if os.name != "nt":
-                        import signal
-
-                        try:
-                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                        except OSError:
-                            proc.kill()
-                    else:
-                        proc.kill()
-        except Exception:
-            pass
+        terminate_process_tree(proc, timeout_s=1.5)
 
     def _ensure_reaper_locked(self) -> None:
         if self._reaper_running:
