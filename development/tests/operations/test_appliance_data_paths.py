@@ -224,3 +224,24 @@ def test_cortex_cloud_provider_select_and_activate_preserve_zero_cost_fallback(t
     assert act_res.status_code == 200
     assert act_res.json()["subscriptions"]["selected_provider"] == "gemini_argon"
     assert act_res.json()["subscriptions"]["auto_fallback"] is False
+
+
+def test_private_state_distinguishes_optional_and_required_sync(tmp_path, monkeypatch):
+    from eva.operations import private_file_owner as files
+
+    def disk_error(fd):
+        raise OSError("sync failed")
+
+    path = tmp_path / "cache" / "state"
+    monkeypatch.setattr(files.os, "fsync", disk_error)
+    files.write_private_state(path, b"cached")
+    with pytest.raises(OSError, match="sync failed"):
+        files.replace_private_bytes(path, b"partial", sync="required")
+    assert path.read_bytes() == b"cached"
+    assert list(path.parent.iterdir()) == [path]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    alias = path.with_name("link")
+    alias.symlink_to(path)
+    with pytest.raises(PermissionError):
+        files.write_private_state(alias, b"changed")
+    assert path.read_bytes() == b"cached"

@@ -61,8 +61,9 @@ _KNOWN_FORWARD_REVISIONS = {
     "4e_0013_agentmail_drafts",
     "4e_0014_household_triggers",
     "4e_0015_proactive_feedback",
+    "4e_0016_sensor_inbox",
 }
-_HEAD_REVISION = "4e_0015_proactive_feedback"
+_HEAD_REVISION = "4e_0016_sensor_inbox"
 
 
 @dataclass(frozen=True, slots=True)

@@ -2,6 +2,7 @@
 from datetime import timedelta
 import sqlalchemy as sa
 from eva.adapters.postgres.operational_timeline import operational_events as events, operational_checkpoints as checkpoints
+from eva.adapters.postgres.sensor_inbox import observations
 from eva.application.resident_attention import NextAttention, validate_attention_reference
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.timestamps import format_required_utc_timestamp, parse_utc_timestamp
@@ -121,16 +122,18 @@ def assign_attention_sequence(connection, store, data):
     data["next_attention"]["selection_sequence"] = (previous or 0) + 1
 
 
-def _retained_source(connection, store, source_event_id):
+def _retained_source(connection, store, source_event_id, *, preview=False):
     """Read an exact retained observation under the existing installation scope."""
     from eva.application.sensory import SensoryEvent
     if not isinstance(source_event_id, str) or not 0 < len(source_event_id) <= 240:
         raise ValueError("attention source identity is invalid")
-    e, scope = events.c, store._timeline._scope_value
-    row = connection.execute(sa.select(e.payload, e.payload_sha256, e.occurred_at).where(
+    e, scope = (observations if preview else events).c, store._timeline._scope_value
+    query = sa.select(e.payload, e.payload_sha256, e.occurred_at).where(
         e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
-        e.thread_id == "sensory:" + source_event_id, e.sequence == 1,
-        e.event_type == "SENSORY_EVENT_OBSERVED")).one()
+        e.thread_id == "sensory:" + source_event_id)
+    if not preview:
+        query = query.where(e.sequence == 1, e.event_type == "SENSORY_EVENT_OBSERVED")
+    row = connection.execute(query).one()
     if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
         raise ValueError("attention observation hash differs")
     data = row.payload["data"]
@@ -164,7 +167,7 @@ def _read_selected_observations(connection, store, context, source_outcomes, now
     if (now is None or now.tzinfo is None or now.utcoffset() != timedelta(0)
             or now.microsecond or context["observed_at_utc"] != now.isoformat()):
         raise ValueError("read-selected attention context clock differs")
-    e, scope = events.c, store._timeline._scope_value
+    e, scope = observations.c, store._timeline._scope_value
     selected, seen = [], set()
     text = lambda value, limit: value[:limit] if isinstance(value, str) else None
     for outcome in source_outcomes[:3]:
@@ -186,7 +189,6 @@ def _read_selected_observations(connection, store, context, source_outcomes, now
                 seen.add(key)
                 row = _latest_observation(connection, target, sa.select(e.payload, e.payload_sha256, e.occurred_at).where(
                     e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
-                    e.event_type == "SENSORY_EVENT_OBSERVED", e.sequence == 1,
                     e.payload["data"]["source"].astext == target["source"],
                     e.payload["data"]["event_type"].astext == target["event_type"],
                     e.payload["data"]["payload"][target["selector_key"]].astext == target["selector_value"],
@@ -228,7 +230,7 @@ def annotate_attention_sources(connection, store, context, *, source_outcomes=()
             context.get("coverage", {})["observations_truncated"] = True
     for observation in context.get("observations", ()):
         try:
-            row, event = _retained_source(connection, store, observation["source_event_id"])
+            row, event = _retained_source(connection, store, observation["source_event_id"], preview=True)
             if bytes(row.payload_sha256).hex() != observation["source_sha256"]:
                 raise ValueError("offered observation hash differs")
             source = _current_source(store, event)
@@ -286,7 +288,7 @@ SAME_SECOND_LIMIT = 16
 
 
 def _latest_observation(connection, target, query):
-    e = events.c
+    e = observations.c
     ordered = query.order_by(e.occurred_at.desc())
     if target["source"] != "home_assistant" or target["event_type"] != "state_changed":
         return connection.execute(ordered.order_by(e.thread_id).limit(1)).first()
@@ -355,9 +357,9 @@ def source_attention_trigger(connection, store, reference, *, now):
         return {"source": source, "change": None}
     # Pure indexed source selection; no provider/model polling. One attention
     # identity consumes all reconnects/duplicates until Eva explicitly chooses again.
+    e = observations.c
     changed = _latest_observation(connection, current, sa.select(e.payload, e.payload_sha256, e.occurred_at).where(
         e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
-        e.event_type == "SENSORY_EVENT_OBSERVED", e.sequence == 1,
         e.payload["data"]["source"].astext == current["source"],
         e.payload["data"]["event_type"].astext == current["event_type"],
         e.payload["data"]["payload"][current["selector_key"]].astext == current["selector_value"],

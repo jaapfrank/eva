@@ -12,7 +12,6 @@ from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 import json
 from pathlib import Path
-import re
 
 from eva.adapters.model.openai_codex_provider import (
     CodexProviderError,
@@ -27,7 +26,7 @@ from eva.adapters.subagents.tool_free_child import (
     ToolFreeChildProfile,
 )
 from eva.contracts.canonical_json import canonical_sha256
-from eva.adapters.credentials.runtime_files import read_shared_runtime_file_bytes
+from eva.adapters.credentials.runtime_files import model_access_credentials, read_shared_runtime_file_bytes
 from eva.contracts.delegated_work import (
     DelegatedWorkGrant, DelegatedWorkSpec, DelegatedWorkUsage,
 )
@@ -35,7 +34,6 @@ from eva.contracts.delegated_work import (
 _MODEL_LEASE_OWNER_UID = 1000
 _MODEL_LEASE_READER_GID = 65532
 _MODEL_LEASE_FILE_MODE = 0o640
-_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 # Owner-selected work model, 2026-12-13.
 # API-equivalent accounting rates, not a ChatGPT subscription invoice:
@@ -244,25 +242,7 @@ def _read_access_lease(auth_file: Path) -> tuple[str, str]:
         value = json.loads(raw.decode("utf-8"))
     except (OSError, RuntimeError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise RuntimeError("delegated child model access lease is unavailable") from error
-    if not isinstance(value, dict) or set(value) != {
-        "access_token",
-        "account_id",
-        "contract",
-        "source_sha256",
-    }:
-        raise RuntimeError("delegated child model access lease shape differs")
-    if value.get("contract") != "EvaModelAccessLease/v1":
-        raise RuntimeError("delegated child model access lease contract differs")
-    source_sha256 = value.get("source_sha256")
-    access_token = value.get("access_token")
-    account_id = value.get("account_id")
-    if not isinstance(source_sha256, str) or _SHA256.fullmatch(source_sha256) is None:
-        raise RuntimeError("delegated child model access lease hash is invalid")
-    if not isinstance(access_token, str) or not access_token:
-        raise RuntimeError("delegated child model access token is missing")
-    if not isinstance(account_id, str) or not account_id:
-        raise RuntimeError("delegated child model account ID is missing")
-    return access_token, account_id
+    return model_access_credentials(value, error=RuntimeError, delegated=True)
 
 
 def validate_delegated_model_access_lease(auth_file: Path) -> None:

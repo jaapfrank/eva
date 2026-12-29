@@ -28,6 +28,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("HEARTBEAT_CONDITION_VERSION", 1)?;
     m.add("INITIATIVE_VERSION", 1)?;
     m.add("SENSORY_AGE_VERSION", 1)?;
+    m.add("SENSOR_ROUTING_VERSION", 1)?;
     m.add("RECORDER_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(history::recorder_matches, m)?)?;
     m.add("OBSERVATION_VERSION", 1)?;

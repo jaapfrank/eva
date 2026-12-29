@@ -1,4 +1,4 @@
-"""Append-only persistence for normalized connector sensory events."""
+"""Connector input, bounded HA observations and append-only decision evidence."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import sqlalchemy as sa
 
+from eva.adapters.postgres import sensor_inbox
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict,
     CheckpointState,
@@ -74,7 +75,9 @@ class PostgresSensoryEventStore:
         initiative_failure_context_reader=None,
         deduplicate_silence_seconds: int = 3600,
         max_historical_batch_age_seconds: int | None = None,
+        buffer_home_assistant: bool = False,
     ) -> None:
+        self._buffer_home_assistant = buffer_home_assistant
         self._timeline = PostgresOperationalTimeline(
             engine,
             TimelineScope(
@@ -739,6 +742,8 @@ class PostgresSensoryEventStore:
                     status="completed", operation_id=source_id)
             except CheckpointConflict:
                 return "idle"
+            if self._household_binding is None:
+                sensor_inbox.promote_review(connection, scope, payload)
         return "scheduled"
 
     def _capture_private_capabilities(self, policy, mandate_sha, now):
@@ -818,6 +823,7 @@ class PostgresSensoryEventStore:
                 e.occurred_at >= now - self._observation_freshness,
             ).order_by(e.occurred_at.desc(), c.thread_id).limit(32)
                 .with_for_update(of=operational_checkpoints, skip_locked=True)).mappings().all()
+            rows = sensor_inbox.household_candidates(connection, scope, rows, now, self._observation_freshness)
             pending = []
             for row in rows:
                 event = self._retained_household_observation(row)
@@ -846,6 +852,8 @@ class PostgresSensoryEventStore:
             if not selected:
                 return None
             if len(pending) == 1:
+                row = pending[0][0]
+                sensor_inbox.promote(connection, scope, row["thread_id"], bytes(row["source_sha256"]).hex())
                 return selected[0]
             if len(pending) > 1:
                 payload = {"observations": members, "selection_limit": 16,
@@ -860,17 +868,25 @@ class PostgresSensoryEventStore:
                           "event_type": batch.event_type, "payload": payload},
                     event_type="SENSORY_EVENT_OBSERVED", phase="sensory_observed",
                     status="completed", operation_id=source_id)
+                superseded = []
                 for row, event in pending:
                     if _household_observation_selection_key(event) not in keys:
                         continue
+                    if "revision" not in row:
+                        if event not in selected:
+                            superseded.append(row["thread_id"])
+                            continue
+                        sensor_inbox.promote(connection, scope, row["thread_id"], bytes(row["source_sha256"]).hex())
+                    revision = row.get("revision", 1)
                     transition_timeline_thread(connection, scope, thread_id=row["thread_id"],
-                        expected_revision=row["revision"],
-                        checkpoint_id=f"{row['thread_id']}:household-grouped:{row['revision'] + 1}",
-                        operation_id=row["operation_id"], phase="will_household_grouped", status="completed",
+                        expected_revision=revision,
+                        checkpoint_id=f"{row['thread_id']}:household-grouped:{revision + 1}",
+                        operation_id=event.source_event_id, phase="will_household_grouped", status="completed",
                         event_type="SENSORY_EVENT_HOUSEHOLD_GROUPED", occurred_at=now,
                         data={"group_thread_id": thread, "source_payload_sha256": bytes(row["source_sha256"]).hex(),
                               "latest_state_selected": event in selected, "replayed": False},
-                        retry_count=row["retry_count"])
+                        retry_count=row.get("retry_count", 0))
+                sensor_inbox.supersede(connection, scope, superseded)
                 return batch
         return None
 
@@ -1537,6 +1553,9 @@ class PostgresSensoryEventStore:
             "source": event.source,
             "source_event_id": event.source_event_id,
         }
+        if (self._buffer_home_assistant and event.source == "home_assistant"
+                and event.event_type == "state_changed"):
+            return sensor_inbox.stage(self._timeline, event, data)
         try:
             self._timeline.create_thread(
                 thread_id=thread_id,

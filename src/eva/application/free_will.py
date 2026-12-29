@@ -13,7 +13,7 @@ from eva.application.memory import PresenceMemory, RecallCurrentFacts
 from eva.application.memory_audience import MemoryAudience
 from eva.application.sensory import (
     SensoryEvent,
-    SensoryEventRevalidatorPort, protected_sensor as protected_sensor, routine_motion_event as routine_motion_event,
+    SensoryEventRevalidatorPort,
     SensoryObservationCurrentlyUnavailable as SensoryObservationCurrentlyUnavailable,
 )
 from eva.application.resident_attention import ResidentAttentionDecision, NextAttention
@@ -1019,14 +1019,6 @@ def _bounded_private_memory_search_context(memory: PresenceMemory, query_text: s
 def passive_sensory_state_key(event: SensoryEvent) -> tuple[str, str] | None:
     """Return deterministic `(entity_id, state_digest)` for passive Home Assistant events."""
     return task_runtime.engine().state_key(event)
-
-
-_ROUTINE_BINARY_SENSOR_CLASSES = frozenset({
-    "motion", "occupancy", "presence", "connectivity", "update", "battery", "moving",
-})
-_LEGACY_NL_ROUTINE_BINARY_SENSOR_TOKENS = frozenset({
-    "beweging", "bewegingsmelder", "bezetting", "aanwezigheid",
-})
 
 
 def _bounded_routine_decision(event: SensoryEvent) -> FreeWillDecision | None:

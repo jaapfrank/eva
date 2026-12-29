@@ -1,11 +1,11 @@
 """Telemetry retains event types and numbers, never provider content."""
 import json
-from eva.adapters.model.research_timing import ResearchTiming
+from eva.adapters.model.research_transport import ResearchTiming
 
 
 def test_split_frames_and_oversized_payloads_do_not_leak(monkeypatch):
     records = []
-    monkeypatch.setattr('eva.adapters.model.research_timing.LOG.info', lambda _, value: records.append(value))
+    monkeypatch.setattr('eva.adapters.model.research_transport.LOG.info', lambda _, value: records.append(value))
     timing = ResearchTiming()
     frame = b'data: {"type":"response.output_text.delta","delta":"PRIVATE"}\n\n'
     for byte in frame:

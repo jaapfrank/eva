@@ -52,18 +52,29 @@ def _label(value: object) -> str:
     return value
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class EnrolledFaceProfile:
     person_label: str = field(repr=False)
-    vector: tuple[float, ...] = field(repr=False)
+    _packed: bytes = field(repr=False)
     quality: float | None
 
-    def __post_init__(self) -> None:
-        _label(self.person_label)
-        object.__setattr__(self, "vector", import_module("eva_text_rs").face_vector(self.vector))
-        if self.quality is not None and (type(self.quality) not in (int, float)
-                                        or not math.isfinite(self.quality)):
+    def __init__(self, person_label: str, vector: tuple[float, ...], quality: float | None) -> None:
+        object.__setattr__(self, "person_label", _label(person_label))
+        object.__setattr__(self, "_packed", import_module("eva_text_rs").face_packed(vector))
+        if quality is not None and (type(quality) not in (int, float) or not math.isfinite(quality)):
             raise ValueError("invalid enrolled face quality")
+        object.__setattr__(self, "quality", quality)
+
+    @property
+    def vector(self) -> tuple[float, ...]:
+        """Only materialize individual floats when the caller actually needs them."""
+        return struct.unpack("<512d", self._packed)
+
+    @classmethod
+    def from_blob(cls, label: str, blob: bytes, quality: float | None) -> EnrolledFaceProfile:
+        if not isinstance(blob, bytes) or len(blob) != 2048:
+            raise ValueError("enrolled profile encoding differs from ArcFace float32")
+        return cls(label, struct.unpack("<512f", blob), quality)
 
 
 def read_enrolled_profiles(path: str | Path) -> tuple[tuple[EnrolledFaceProfile, ...], str]:
@@ -86,18 +97,16 @@ def read_enrolled_profiles(path: str | Path) -> tuple[tuple[EnrolledFaceProfile,
     profiles = []
     digest = hashlib.sha256()
     for identifier, person, blob, quality in rows:
-        if not isinstance(blob, bytes) or len(blob) != 2048:
-            raise ValueError("enrolled profile encoding differs from ArcFace float32")
-        profile = EnrolledFaceProfile(person, struct.unpack("<512f", blob), quality)
-        profiles.append(profile)
+        profiles.append(EnrolledFaceProfile.from_blob(person, blob, quality))
         digest.update(json.dumps([identifier, person, quality], ensure_ascii=False,
                                  separators=(",", ":"), allow_nan=False).encode())
         digest.update(blob)
     return tuple(profiles), digest.hexdigest()
 
 
-def match_face(vector: object, profiles: tuple[EnrolledFaceProfile, ...], *, area: int) -> dict:
-    result = import_module("eva_text_rs").face_candidate(vector, profiles, area=area)
+def match_face(vector: object, profiles: tuple[EnrolledFaceProfile, ...], *, area: int,
+               require_unique: bool = False) -> dict:
+    result = import_module("eva_text_rs").face_candidate(vector, profiles, area=area, require_unique=require_unique)
     if result is None:
         return {"status": "unknown"}
     label, similarity, margin = result

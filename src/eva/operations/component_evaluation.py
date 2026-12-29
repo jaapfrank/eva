@@ -52,20 +52,24 @@ class EvaluationConfig:
 WORK_STRATEGY_PATH = "bootstrap/delegated_digital_runner.py"
 
 
-def _work_strategy_surroundings(raw):
-    """Only one literal-return body may vary; all surrounding UTF-8 bytes are fixed."""
+def method_surroundings(raw: bytes, *, active_context: bool = False):
+    """Compare exact UTF-8 bytes around the one allowed synchronous method body."""
+    if active_context:
+        target, name, scope = "PostgresDelegatedWorkActions", "active_context", "active_context scope"
+    else:
+        target, name, scope = "_TaskModel", "_work_strategy", "work strategy"
     module = ast.parse(raw.decode("utf-8"))
     classes = [node for node in module.body if isinstance(node, ast.ClassDef)
-               and node.name == "_TaskModel"]
+               and node.name == target]
     if len(classes) != 1:
-        raise ValueError("work strategy requires exactly one target class")
+        raise ValueError(f"{scope} requires exactly one target class")
     methods = [node for node in classes[0].body
                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-               and node.name == "_work_strategy"]
+               and node.name == name]
     if len(methods) != 1 or not isinstance(methods[0], ast.FunctionDef):
-        raise ValueError("work strategy requires exactly one synchronous method")
+        raise ValueError(f"{scope} requires exactly one synchronous method")
     method = methods[0]
-    if (len(method.body) != 1 or not isinstance(method.body[0], ast.Return)
+    if not active_context and (len(method.body) != 1 or not isinstance(method.body[0], ast.Return)
             or not isinstance(method.body[0].value, ast.Constant)
             or not isinstance(method.body[0].value.value, str)
             or not method.body[0].value.value.strip()
@@ -79,7 +83,7 @@ def _work_strategy_surroundings(raw):
 
 
 def validate_work_strategy_candidate(baseline, candidate):
-    if _work_strategy_surroundings(baseline) != _work_strategy_surroundings(candidate):
+    if method_surroundings(baseline) != method_surroundings(candidate):
         raise ValueError("candidate changes bytes outside the work strategy body")
 
 

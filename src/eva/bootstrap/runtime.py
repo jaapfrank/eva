@@ -1120,7 +1120,7 @@ def create_runtime_app() -> FastAPI:
             tenant_id=settings.background_tenant_id,
             installation_id=settings.background_installation_id,
             recovery_started_at=datetime.now(tz=UTC).replace(microsecond=0),
-            historical_group_size=16,
+            historical_group_size=16, buffer_home_assistant=True,
             decision_lease_seconds=300,
             max_historical_batch_age_seconds=1800,
             initiative_principal_id=settings.background_principal_id,
@@ -1142,6 +1142,9 @@ def create_runtime_app() -> FastAPI:
     idle_tasks = ()
     from eva.adapters.postgres.owner_result_mail import mail_tasks
     service_tasks = mail_tasks(delegated_work_service)
+    if sensory_store is not None:
+        from eva.adapters.postgres.sensor_inbox import maintenance
+        service_tasks = (*service_tasks, maintenance(sensory_store))
     from eva.adapters.postgres.work_source_retention import WorkSourceRetention
     memory_outbox = PostgresMemoryOutbox(
         engine,

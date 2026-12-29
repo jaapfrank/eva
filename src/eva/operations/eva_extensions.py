@@ -14,11 +14,11 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping
 
+from eva.operations.private_file_owner import replace_private_bytes
 from eva.operations.wall_overlay import (
     dismiss_wall_overlay,
     show_wall_overlay,
@@ -55,17 +55,7 @@ def _slugify_ext_id(raw: str) -> str:
 def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     raw = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        try: os.chmod(tmp_path, 0o600)
-        except OSError: pass
-        with os.fdopen(fd, "wb", closefd=True) as fh:
-            fh.write(raw); fh.flush()
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    replace_private_bytes(path, raw)
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:

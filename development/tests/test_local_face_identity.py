@@ -379,3 +379,18 @@ def test_cpu_extract_uses_single_thread_no_graph_opt_and_skips_recognizer_when_e
     with pytest.raises(RuntimeError, match="CPU-only"):
         local_face_cpu.extract(jpeg_bytes, models)
 
+
+
+def test_household_margin_uses_raw_nearest_other_even_when_weighted_rank_is_lower():
+    def profile(label, score, quality):
+        return EnrolledFaceProfile(label, vector(score, math.sqrt(1 - score ** 2)), quality)
+
+    winner = profile("A", .9, 1)
+    same = profile("A", .98, .25)
+    runner = profile("B", .82, 1)
+    closer = profile("C", .89, .25)
+    for profiles in ((winner, same, runner, closer), (closer, same, winner, runner)):
+        assert match_face(vector(), profiles, area=1400)["margin_ppm"] == 80_000
+        assert match_face(vector(), profiles, area=1400, require_unique=True) == {"status": "unknown"}
+    accepted = match_face(vector(), (same, winner, runner), area=1400, require_unique=True)
+    assert accepted["person_label"] == "A" and accepted["margin_ppm"] == 80_000

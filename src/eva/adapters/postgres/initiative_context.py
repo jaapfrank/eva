@@ -193,7 +193,8 @@ def read_private_initiative_context(connection, scope: TimelineScope,
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("initiative context clock must be timezone-aware")
     now = now.astimezone(UTC)
-    e, c = operational_events, operational_checkpoints
+    from eva.adapters.postgres.sensor_inbox import observations as e
+    c = operational_checkpoints
     source = e.c.payload["data"]["source"].astext
     entity = e.c.payload["data"]["payload"]["entity_id"].astext
     from eva.adapters.postgres.initiative_attention import SAME_SECOND_LIMIT, latest_push
@@ -201,7 +202,6 @@ def read_private_initiative_context(connection, scope: TimelineScope,
     # inspect its original source times, just like the selected attention.
     filters = (
         e.c.tenant_id == scope.tenant_id, e.c.installation_id == scope.installation_id,
-        e.c.event_type == "SENSORY_EVENT_OBSERVED",
         source.in_(("home_assistant", "home-assistant")),
         e.c.payload["data"]["event_type"].astext == "state_changed",
         e.c.occurred_at >= now - timedelta(hours=24), e.c.occurred_at <= now,
@@ -254,7 +254,7 @@ def read_private_initiative_context(connection, scope: TimelineScope,
             "is_current_proof": False,
         })
 
-    original, latest = e.alias("commitment_original"), e.alias("commitment_latest")
+    original, latest = operational_events.alias("commitment_original"), operational_events.alias("commitment_latest")
     goals = connection.execute(sa.select(
         original.c.payload.label("original"), original.c.payload_sha256.label("original_sha"),
         latest.c.payload.label("latest"), latest.c.payload_sha256.label("latest_sha"),

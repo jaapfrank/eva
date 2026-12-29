@@ -23,7 +23,7 @@ def engine():
         getattr(native, feature, None) != 1 for feature in (
             "CHANNEL_VERSION", "CONSOLIDATION_VERSION", "STAGE_PROJECTION_VERSION",
             "OBSERVATION_VERSION", "WALL_PROJECTION_VERSION",
-            "TASK_RUNTIME_VERSION", "SENSORY_AGE_VERSION", "INITIATIVE_VERSION",
+            "TASK_RUNTIME_VERSION", "SENSORY_AGE_VERSION", "SENSOR_ROUTING_VERSION", "INITIATIVE_VERSION",
             "HEARTBEAT_CONDITION_VERSION", "ROOM_SIGNAL_VERSION", "MICROPHONE_VERSION",
             "RECALL_SIZE_VERSION", "RECORDER_VERSION",
             "APPLIANCE_VERSION", "POLICY_VERSION", "SCHEDULING_VERSION", "TIMELINE_VERSION", "WORK_VERSION",
@@ -77,6 +77,7 @@ def require_runtime() -> None:
             "memory_run", "memory_recover", "memory_reflection_candidates",
             "voiceprint", "speaker_spaces", "speaker_score", "enroll_vectors",
             "valid_json_tree", "microphone_offer", "clean_voice_fact", "speaker_display_name",
+            "snapshot_window", "face_unit", "face_packed", "face_cosine", "face_cluster", "face_correction_quality",
             "face_vector", "face_candidate", "face_quality", "face_plausible", "face_clear_match", "face_confirmed",
             "pcm_peak", "pcm_wake", "pcm_edges", "pcm_level", "pcm_floats", "pcm_cadence",
             "WyomingDecoder", "pcm_normalize", "clean_spoken_dutch", "split_spoken_dutch_chunks", "direct_tools", "compact_catalog",

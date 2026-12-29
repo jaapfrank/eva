@@ -23,7 +23,6 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 import time
 from typing import Any
@@ -36,6 +35,7 @@ from eva.domain.lean_policy_gate import (
     BudgetState,
     decide_background_budget,
 )
+from eva.operations.private_file_owner import ensure_private_dir, replace_private_bytes
 from eva.operations.hermes_working_memory import (
     MAX_ENV_CARD_CHARS,
     MAX_ENV_CARD_ITEMS,
@@ -65,16 +65,6 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _ensure_private_dir(path: Path) -> Path:
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        if path.stat().st_mode & 0o077:
-            os.chmod(path, 0o700)
-    except OSError:
-        pass
-    return path
-
-
 def _read_json(path: Path, *, counts_only: bool = False) -> dict[str, Any] | None:
     if not path.is_file() or path.is_symlink():
         return None
@@ -93,26 +83,9 @@ def _read_json(path: Path, *, counts_only: bool = False) -> dict[str, Any] | Non
 def _atomic_write_json_0600(path: Path, payload: dict[str, Any]) -> None:
     if path.is_symlink():
         raise PermissionError(f"Refusing symlink write: {path}")
-    parent = _ensure_private_dir(path.parent)
+    ensure_private_dir(path.parent)
     raw = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(parent))
-    tmp_path = Path(tmp_str)
-    try:
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "wb", closefd=True) as fh:
-            fh.write(raw)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    replace_private_bytes(path, raw, sync="best_effort")
 
 
 class SleepTimeConsolidator:
@@ -120,7 +93,7 @@ class SleepTimeConsolidator:
 
     def __init__(self, runtime_root: Path, *, time_zone: str = "Europe/Amsterdam") -> None:
         self.runtime_root = runtime_root
-        self.mp_dir = _ensure_private_dir(runtime_root / "work" / "model-providers")
+        self.mp_dir = ensure_private_dir(runtime_root / "work" / "model-providers")
         self.state_file = self.mp_dir / "sleep-consolidation-state.json"
         self.fase5b_file = self.mp_dir / "fase5b-acceptance-status.json"
         self.time_zone = time_zone

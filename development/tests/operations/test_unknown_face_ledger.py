@@ -277,3 +277,15 @@ def test_who_is_this_goes_only_to_the_owner_on_telegram(monkeypatch: pytest.Monk
     sent_to.clear()
     doorbell_tts_ring.notify_household_telegram(bot_token="t", household_status=status, text="Hoi", image_bytes=image)
     assert sent_to == ["7001", "7002"] + (["9999"] if fallback == "9999" else [])
+
+
+def test_native_cluster_matching_skips_invalid_records_and_keeps_first_tie():
+    from eva.operations.camera_identity import nearest_cluster, unit
+
+    query = unit(_one_hot(7))
+    first = {"embedding": [str(v) for v in _one_hot(7)]}
+    duplicate = {"embedding": _one_hot(7)}
+    invalid = [{}, {"embedding": [0] * 512}, {"embedding": [float("nan")] * 512}]
+    assert nearest_cluster(query, invalid + [first, duplicate], .36) is first
+    assert nearest_cluster(query, invalid + [{"embedding": _one_hot(8)}], .36) is None
+    assert unit([1e-9] + [0.] * 511) is None

@@ -545,3 +545,98 @@ def test_restarted_household_keeps_model_interval_without_extending_signal_fresh
     assert restarted.next_household_observation(now=NOW + interval) == fresh
     assert restarted.schedule_household_observation(fresh, now=NOW + interval) == "scheduled"
     assert restarted.resume_household_interval(now=NOW - timedelta(seconds=1), interval=interval) is None
+
+
+def test_live_ha_input_only_journals_selected_evidence(postgres_engine):
+    from datetime import UTC, datetime
+    from eva.adapters.postgres.initiative_context import read_private_initiative_context
+    from eva.adapters.postgres.sensor_inbox import inbox, maintenance
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    tenant = "temporary-household-input"
+
+    def start():
+        return PostgresSensoryEventStore(postgres_engine, tenant_id=tenant, installation_id="home",
+                                        buffer_home_assistant=True)
+
+    original = start()
+    timeline = original._timeline
+    shared = _shared(postgres_engine, tenant)
+    light = _signal("routine-telemetry", domain="light", at=now)
+    recent = _signal("recent", at=now - timedelta(hours=12), domain="event")
+    earlier = _signal("earlier", at=now - timedelta(seconds=2))
+    fresh = _signal("latest", at=now - timedelta(seconds=1))
+    inputs = (light, recent, earlier, fresh)
+    keys = ["sensory:" + event.source_event_id for event in inputs]
+    assert original.retain(_signal("expired", at=now - timedelta(days=2))) == "expired"
+    assert original.retain(_signal("misdated", at=now + timedelta(days=2))) == "future"
+    with pytest.raises(ValueError, match="whole-second"):
+        original.retain(_signal("rounded", at=now.replace(microsecond=999999)))
+    for event in inputs:
+        assert original.retain(event) == "retained"
+    assert start().retain(fresh) == "already_retained"
+    with pytest.raises(RuntimeError, match="identity collision"):
+        start().retain(replace(fresh, payload={**fresh.payload, "new_state": "changed"}))
+    assert not timeline.existing_threads(keys)
+    with postgres_engine.begin() as conn:
+        timeline.apply_scope(conn)
+        context = read_private_initiative_context(conn, timeline._scope_value, "owner", now)
+        assert {o["source_event_id"] for o in context["observations"]} == {
+            light.source_event_id, recent.source_event_id, fresh.source_event_id}
+        assert conn.scalar(sa.select(sa.func.count()).select_from(inbox)) == 4
+    with postgres_engine.begin() as conn:
+        _shared(postgres_engine, "other-tenant")._timeline.apply_scope(conn)
+        assert conn.scalar(sa.select(sa.func.count()).select_from(inbox)) == 0
+    selected = shared.next_household_observation(now=now)
+    assert selected is not None and selected.event_type == "household_observation_batch"
+    assert timeline.existing_threads(keys) == {keys[-1]}
+    assert timeline.events(keys[-1])[0].payload_sha256 == next(
+        o["source_sha256"] for o in context["observations"] if o["source_event_id"] == fresh.source_event_id)
+    assert start().retain(fresh) == "already_retained"
+    assert shared.schedule_household_observation(selected, now=now) == "scheduled"
+    assert shared.next_household_observation(now=now) is None
+
+    # Age one unselected row as fixture owner, then exercise the live expiry path.
+    with postgres_engine.begin() as conn:
+        conn.execute(inbox.update().where(inbox.c.thread_id == keys[1]).values(
+            occurred_at=now - timedelta(days=2)))
+    assert maintenance(original)() == "idle"
+    assert start().retain(earlier) == "already_retained"
+    with postgres_engine.begin() as conn:
+        timeline.apply_scope(conn)
+        assert set(conn.scalars(sa.select(inbox.c.thread_id))) == {keys[0], keys[2]}
+
+
+def test_inbox_compacts_ties_and_private_selection_is_transactional(postgres_engine):
+    from datetime import UTC, datetime
+    from eva.adapters.postgres.initiative_attention import annotate_attention_sources
+    from eva.adapters.postgres.initiative_context import read_private_initiative_context
+    from eva.adapters.postgres.sensor_inbox import inbox, maintenance
+
+    now = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=1)
+    original = PostgresSensoryEventStore(postgres_engine, tenant_id="compact-ha", installation_id="home",
+                                        buffer_home_assistant=True)
+    timeline = original._timeline
+    older = _signal("old-light", at=now - timedelta(minutes=6), domain="light")
+    same = _signal("first-light", at=now, domain="light")
+    newer = _signal("last-light", at=now, domain="light")
+    for event, fraction in ((older, 0), (same, 100), (newer, 200)):
+        event.payload["time_fired"] = event.occurred_at.replace(microsecond=fraction).isoformat()
+        original.retain(event)
+    assert maintenance(original)() == "idle"
+    key = "sensory:" + newer.source_event_id
+    for commit in (False, True):
+        with postgres_engine.begin() as conn:
+            timeline.apply_scope(conn)
+            assert set(conn.scalars(sa.select(inbox.c.thread_id))) == {key, "sensory:" + same.source_event_id}
+            context = read_private_initiative_context(conn, timeline._scope_value, "owner", now)
+            assert [o["source_event_id"] for o in context["observations"]] == [newer.source_event_id]
+            annotate_attention_sources(conn, original, context, now=now)
+            from eva.adapters.postgres.sensor_inbox import promote_review
+            assert not conn.scalar(sa.select(sa.exists().where(operational_events.c.thread_id == key)))
+            promote_review(conn, timeline._scope_value, {"life_context": context})
+            if not commit:
+                conn.rollback()
+        assert bool(timeline.existing_threads([key])) is commit
+    assert original.retain(newer) == "already_retained"
+    assert len(timeline.events(key)) == 1
