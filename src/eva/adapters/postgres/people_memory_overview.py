@@ -502,6 +502,27 @@ class PostgresOwnerMemorySources:
             references.add(reference)
         return tuple(sorted(references))
 
+    def _reference_ids(self, conn, owners, now):
+        """Narrow nested lookups in this snapshot. Never cache content or grants."""
+        e = operational_events.c
+        data = e.payload["data"]
+        refs = {}
+        # Bound work for large archives. An incomplete index must never hide
+        # duplicate sources or corrections, so fall back to the full query.
+        rows = conn.execute(sa.select(
+            e.event_id, data["principal_id"].astext, data["source_ref"].astext,
+            data["evidence_ref"].astext,
+        ).where(
+            e.tenant_id == self._scope.tenant_id, e.installation_id == self._scope.installation_id,
+            e.event_type == "MEMORY_RETAIN_QUEUED", e.sequence == 1, e.occurred_at <= now,
+            data["principal_id"].astext.in_(owners),
+        ).limit(4097))
+        for index, (event_id, principal, source, evidence) in enumerate(rows):
+            if index == 4096:
+                return None
+            refs.setdefault((principal, source, evidence), []).append(event_id)
+        return refs
+
     def _read(self, *, now: datetime, limit: int, before: str | None = None,
               source_id: str | None = None, context_conversations=None, after=None,
               context_voice=False, exclude_conversation=None, history_query=None,
@@ -524,7 +545,7 @@ class PostgresOwnerMemorySources:
                 if _connection is None:
                     conn.exec_driver_sql("SET TRANSACTION READ ONLY")
                 if _connection is not None and _verified_auth is not None:
-                    authority, alias, owners = _verified_auth
+                    authority, alias, owners, reference_ids = _verified_auth
                 else:
                     # Local dashboard authority and conversation storage have distinct
                     # namespaces on an existing installation. Never infer one from the other.
@@ -541,7 +562,8 @@ class PostgresOwnerMemorySources:
                     }:
                         raise PeopleMemoryOverviewError("owner bridge provider is not verified")
                     owners = [str(self._owner)] + ([alias] if alias else [])
-                    _verified_auth = (authority, alias, owners)
+                    reference_ids = None
+                    _verified_auth = (authority, alias, owners, reference_ids)
                 private = sa.or_(
                     sa.and_(audience["kind"].astext == "private_person",
                             audience["principal_id"].astext == data["principal_id"].astext),
@@ -746,6 +768,12 @@ class PostgresOwnerMemorySources:
                     else:
                         query = query.ext(distinct_on(ingress.c.event_id)).order_by(
                             ingress.c.event_id, e.occurred_at.desc(), e.event_id.desc())
+                if reference_ids is not None:
+                    if _reference_lookup is not None:
+                        query = query.where(e.event_id.in_(reference_ids.get(_reference_lookup, ())))
+                    elif _learning_document:
+                        query = query.where(e.event_id.in_(
+                            [eid for ref in selected_refs for eid in reference_ids.get(ref, ())]))
                 if _reference_lookup is not None:
                     query = query.where(data["principal_id"].astext == _reference_lookup[0],
                         data["source_ref"].astext == _reference_lookup[1],
@@ -802,6 +830,8 @@ class PostgresOwnerMemorySources:
                         conn, selected_query, owners=owners, now=now
                     )
                     learning_doc_cache = {}
+                    if len(rows) > 1:
+                        _verified_auth = (authority, alias, owners, self._reference_ids(conn, owners, now))
                 sources = []
                 for row in rows[:limit]:
                     if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
