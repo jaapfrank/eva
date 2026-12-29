@@ -11,7 +11,7 @@ RECEIPT_FEATURES = {
         "context_selection_rows", "working_artifact_page_calls", "deferred_read_index",
     ),
     "RECEIPT_RENDER_VERSION": ("receipt_projection", "render_receipts", "referenced_calls"),
-    "RECEIPT_INPUT_VERSION": ("receipt_pairs", "receipt_phase_input"),
+    "RECEIPT_INPUT_VERSION": ("receipt_pairs", "receipt_phase_input", "receipt_navigation"),
     "WORKING_CONTEXT_VERSION": ("retain_working_reads",),
 }
 

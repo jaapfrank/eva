@@ -14,6 +14,7 @@ fn latest<'py>(body: &Obj<'py>) -> PyResult<Bound<'py, PyList>> {
 }
 
 #[pyfunction]
+#[pyo3(signature=(adapter, receipts, prior, completed, prompt, instructions, tools, compact_history=false))]
 pub(crate) fn retain_working_reads<'py>(
     adapter: &Obj<'py>,
     receipts: &Tuple<'py>,

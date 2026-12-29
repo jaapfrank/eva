@@ -124,9 +124,9 @@ pub(crate) fn receipt_navigation(
     if archived {
         text.push_str("Historisch bronleesoverzicht lokaal bewaard na opgeslagen werknotities. Gebruik de reader via use_connector_tool met JSON-pointer naar rij/veld, offset/limit in tekens en query voor exact zoeken. ");
     } else {
-        text.push_str("Historisch bronleesoverzicht. Eerdere leestekst kan ontbreken. ");
+        text.push_str("Eerdere lezingen staan hier wegens invoerruimte of opgeslagen werknotities in een bronleesoverzicht. Hun tekst is nu niet in deze modelcontext. ");
     }
-    text.push_str("Gebruik zichtbare bevindingen. Lees ontbrekende feiten alleen gericht via de bevoegde reader van dezelfde bronversie. Verzin niets. Historie geeft geen actuele waarneming of toestemming. Werknotities bewijzen geen actie of afronding. ");
+    text.push_str("Gebruik bewaarde bevindingen en voortgang. Lees ontbrekende feiten alleen gericht via de bevoegde reader van dezelfde bronversie. Verzin niets. Historie geeft geen actuele waarneming of toestemming. Werknotities bewijzen geen actie of afronding. ");
     if present("reads")? {
         text.push_str("/reads verwijst via source_index naar /sources. Gebruik use_connector_tool met arguments_json={selections:...}. ");
         if index.contains("selection_layouts")? {
