@@ -70,12 +70,14 @@ def require_runtime() -> None:
     text = import_module("eva_text_rs")
     versions = getattr(dialogue, "DIRECT_CYCLE_VERSION", None), getattr(text, "RENDER_PARTS_VERSION", None)
     if versions != (1, 1) or getattr(text, "SELECTION_VERSION", None) != 2 or any(
-        getattr(text, key, None) != 1 for key in ("WYOMING_VERSION", "SPEECH_PCM_VERSION", "BIOMETRICS_VERSION", "MODEL_ADAPTER_VERSION")
+        getattr(text, key, None) != 1 for key in ("WYOMING_VERSION", "SPEECH_PCM_VERSION", "BIOMETRICS_VERSION", "FACE_VERSION", "MODEL_ADAPTER_VERSION")
     ) or any(
         not callable(getattr(text, name, None)) for name in (
             "collect_conversation_events", "collect_research_events", "inventory_projection", "presence_lookup", "presence_store", "presence_forget",
             "memory_run", "memory_recover", "memory_reflection_candidates",
             "voiceprint", "speaker_spaces", "speaker_score", "enroll_vectors",
+            "valid_json_tree", "microphone_offer", "clean_voice_fact", "speaker_display_name",
+            "face_vector", "face_candidate", "face_quality", "face_plausible", "face_clear_match", "face_confirmed",
             "pcm_peak", "pcm_wake", "pcm_edges", "pcm_level", "pcm_floats", "pcm_cadence",
             "WyomingDecoder", "pcm_normalize", "clean_spoken_dutch", "split_spoken_dutch_chunks", "direct_tools", "compact_catalog",
             "PcmPacketizer", "DisplaySpeechWindow", "clean_text_for_tts",

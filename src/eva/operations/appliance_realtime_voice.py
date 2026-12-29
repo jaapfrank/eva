@@ -111,23 +111,9 @@ _MAX_TTS_CACHE_ITEMS = 72
 _read_voice_json_mtime_cached = profile_reader(24)
 
 
-_HINDSIGHT_META_SUFFIX_RE = re.compile(
-    r"\s*\|\s*(?:Involving|Where|When|Who|What|Why|Context|Source)\b.*$",
-    re.IGNORECASE,
-)
-
-
 def _clean_dutch_voice_fact(raw: str, *, max_chars: int = 160) -> str:
     """Strip English Hindsight metadata suffixes (`| Involving:`, `| Where:`, `| When:`) and clip cleanly."""
-    cleaned = _HINDSIGHT_META_SUFFIX_RE.sub("", str(raw or "")).strip()
-    cleaned = re.sub(r"\s+", " ", cleaned)
-    if not cleaned:
-        return ""
-    if len(cleaned) <= max_chars:
-        return cleaned
-    clipped = cleaned[:max_chars]
-    last_space = clipped.rfind(" ")
-    return (clipped[:last_space] if last_space >= max_chars // 2 else clipped).rstrip(" ,;:-|")
+    return voice_codec.require_native().clean_voice_fact(str(raw or ""), max_chars)
 
 
 def _clean_voice_memory_lines(values: Iterable[object]) -> list[str]:

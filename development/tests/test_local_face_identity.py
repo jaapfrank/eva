@@ -61,6 +61,26 @@ def test_unknown_low_similarity_small_face_and_empty_profiles_disclose_no_candid
     assert match_face(vector(), (), area=1600) == {"status": "unknown"}
 
 
+@pytest.mark.parametrize("bad", [True, "1", float("inf"), float("nan")])
+def test_face_vector_does_not_coerce_non_numbers_or_accept_nonfinite_values(bad):
+    with pytest.raises(ValueError, match="512 finite values"):
+        match_face(vector(bad), (), area=700)
+
+
+def test_matching_preserves_vector_encoding_ties_and_quality_priority():
+    a = EnrolledFaceProfile("A", vector(), 0.9)
+    b = EnrolledFaceProfile("B", vector(), 0.9)
+    assert a.vector == vector() and type(a.vector) is tuple
+    assert match_face(vector(), (a, b), area=700) == {
+        "status": "known_candidate", "person_label": "A", "similarity_ppm": 1_000_000, "margin_ppm": 0}
+    promoted = EnrolledFaceProfile("B", vector(0.9, math.sqrt(0.19)), 1.0)
+    weak = EnrolledFaceProfile("A", vector(), 0.25)
+    assert match_face(vector(), (weak, b, promoted), area=700)["person_label"] == "B"
+    assert match_face(vector(), (weak, promoted), area=700)["margin_ppm"] == -100_000
+    with pytest.raises(ValueError, match="face area"):
+        match_face(vector(), (a,), area=True)
+
+
 def test_legacy_margin_uses_different_person_not_same_person_profile():
     profiles = (
         EnrolledFaceProfile("Fixture A", vector(0.4, math.sqrt(0.84)), 0.9),
@@ -89,8 +109,17 @@ def test_read_only_reader_ignores_inactive_and_other_backends_and_preserves_db(t
     assert len(revision) == 64
     assert before == hashlib.sha256(path.read_bytes()).hexdigest()
     with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("UPDATE faces SET person='Corrected fixture' WHERE id=1")
-    assert read_enrolled_profiles(path)[1] != revision
+        conn.commit()
+        assert path.with_name(path.name + "-wal").is_file()
+        assert read_enrolled_profiles(path)[1] != revision
+        # The reader must reject oversized sets instead of returning the first 4096.
+        conn.executemany("INSERT INTO faces VALUES (?, 'Extra', ?, NULL, 'arcface', NULL)",
+                         ((n, b"") for n in range(10, 4106)))
+        conn.commit()
+        with pytest.raises(ValueError, match="reader bound"):
+            read_enrolled_profiles(path)
 
 
 def test_reader_fails_closed_on_incompatible_profile_without_creating_or_migrating_db(tmp_path):

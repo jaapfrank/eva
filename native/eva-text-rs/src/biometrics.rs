@@ -113,7 +113,260 @@ fn enroll_vectors(
     })
 }
 
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyTuple};
+
+// Mirror the compensated float summation in Python 3.12. Single ulps at
+// the similarity and separation boundaries must not change a decision.
+fn dot(left: &[f64], right: &[f64]) -> f64 {
+    let (mut sum, mut error) = (0.0_f64, 0.0);
+    for (a, b) in left.iter().zip(right) {
+        let term = a * b;
+        let next = sum + term;
+        error += if sum.abs() >= term.abs() {
+            (sum - next) + term
+        } else {
+            (term - next) + sum
+        };
+        sum = next;
+    }
+    sum + error
+}
+
+fn normalize(value: &Bound<'_, PyAny>) -> PyResult<[f64; 512]> {
+    let bad = || PyValueError::new_err("face vector must contain 512 finite values");
+    if !(value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>())
+        || value.len()? != 512
+    {
+        return Err(bad());
+    }
+    let mut out = [0.0_f64; 512];
+    let mut iter = value.try_iter()?;
+    for x in &mut out {
+        let part = iter.next().ok_or_else(bad)??;
+        if !(part.is_exact_instance_of::<PyFloat>() || part.is_exact_instance_of::<PyInt>()) {
+            return Err(bad());
+        }
+        *x = part.extract()?;
+        if !x.is_finite() {
+            return Err(bad());
+        }
+    }
+    if iter.next().is_some() {
+        return Err(bad());
+    }
+    let norm = dot(&out, &out).sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        return Err(PyValueError::new_err("invalid face vector norm"));
+    }
+    for x in &mut out {
+        *x /= norm;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+fn face_vector<'p>(value: &Bound<'p, PyAny>) -> PyResult<Bound<'p, PyTuple>> {
+    PyTuple::new(value.py(), normalize(value)?)
+}
+
+struct Candidate {
+    label: String,
+    score: f64,
+    cosine: f64,
+    quality: Option<f64>,
+}
+
+// Retain the best two distinct people in arrival order for ties. Never
+// return the name of an unknown or rejected person to the caller.
+#[pyfunction(signature=(vector,profiles,*,area))]
+fn face_candidate(
+    vector: &Bound<'_, PyAny>,
+    profiles: &Bound<'_, PyAny>,
+    area: &Bound<'_, PyAny>,
+) -> PyResult<Option<(String, i64, i64)>> {
+    let query = normalize(vector)?;
+    if !area.is_exact_instance_of::<PyInt>() || area.lt(0)? {
+        return Err(PyValueError::new_err("invalid detected face area"));
+    }
+    if area.lt(700)? {
+        return Ok(None);
+    }
+    let mut best: Option<Candidate> = None;
+    let mut second: Option<Candidate> = None;
+    for profile in profiles.try_iter()? {
+        let p = profile?;
+        let values = p.getattr("vector")?.extract::<Vec<f64>>()?;
+        let quality = p.getattr("quality")?.extract::<Option<f64>>()?;
+        if values.len() != 512 || quality.is_some_and(|q| !q.is_finite()) {
+            return Err(PyValueError::new_err("invalid enrolled face profile"));
+        }
+        let cosine = dot(&query, &values);
+        if !cosine.is_finite() {
+            return Err(PyValueError::new_err("invalid enrolled face vector"));
+        }
+        let cosine = cosine.clamp(-1., 1.);
+        let score = cosine * (0.85 + 0.3 * quality.unwrap_or(0.45).clamp(0.25, 1.));
+        let next = Candidate {
+            label: p.getattr("person_label")?.extract()?,
+            score,
+            cosine,
+            quality,
+        };
+        let same = best.as_ref().is_some_and(|b| b.label == next.label);
+        if best.as_ref().is_none_or(|b| score > b.score) {
+            if !same {
+                second = best.take();
+            }
+            best = Some(next);
+        } else if !same && second.as_ref().is_none_or(|s| score > s.score) {
+            second = Some(next);
+        }
+    }
+    let Some(b) = best else { return Ok(None) };
+    let margin = second.map_or(1.0, |s| b.cosine - s.cosine);
+    let threshold = match b.quality {
+        None => 0.38,
+        Some(q) if q >= 0.5 => 0.30,
+        _ => 0.33,
+    };
+    if b.cosine < threshold || (b.cosine < 0.45 && margin < 0.065) {
+        return Ok(None);
+    }
+    let ppm = |x: f64| (x * 1_000_000.).round_ties_even() as i64;
+    Ok(Some((b.label, ppm(b.cosine), ppm(margin))))
+}
+
+fn integer(v: &Bound<'_, PyAny>, lo: i64, hi: i64) -> Option<i64> {
+    let n = v.cast_exact::<PyInt>().ok()?.extract::<i64>().ok()?;
+    (lo..=hi).contains(&n).then_some(n)
+}
+
+fn measured(face: &Bound<'_, PyDict>) -> Option<f64> {
+    let bbox = face.get_item("bbox").ok()??;
+    if !(bbox.is_instance_of::<PyList>() || bbox.is_instance_of::<PyTuple>())
+        || bbox.len().ok()? != 4
+    {
+        return None;
+    }
+    let coord = |i: usize| integer(&bbox.get_item(i).ok()?, 0, 100_000);
+    let (w, h) = (coord(2)? - coord(0)?, coord(3)? - coord(1)?);
+    if w.min(h) <= 0 || w.max(h) > 2 * w.min(h) || w * h < 1400 {
+        return None;
+    }
+    let score = |key: &str, min: f64| {
+        let value = face.get_item(key).ok()??;
+        if !(value.is_exact_instance_of::<PyFloat>() || value.is_exact_instance_of::<PyInt>()) {
+            return None;
+        }
+        let n = value.extract::<f64>().ok()?;
+        (min..=1.0).contains(&n).then_some(n)
+    };
+    let detail = (((w * h) as f64).sqrt() / 112.).min(1.).sqrt();
+    Some(
+        (0.35 * score("det_score", 0.60)?
+            + 0.35 * score("sharpness", 0.42)?
+            + 0.30 * score("frontal_pose", 0.45)?)
+            * detail,
+    )
+}
+
+#[pyfunction]
+fn face_quality(face: &Bound<'_, PyAny>) -> f64 {
+    face.cast::<PyDict>()
+        .ok()
+        .and_then(measured)
+        .unwrap_or_default()
+}
+
+fn text(face: &Bound<'_, PyDict>, key: &str) -> Option<String> {
+    let value = face.get_item(key).ok()??.extract::<String>().ok()?;
+    (!value.trim_matches(super::space).is_empty()).then_some(value)
+}
+
+// 0 = insufficient, 1 = plausible, 2 = clear, 3 = clear even for a
+// visitor seen only once. This is observation evidence, not authentication.
+fn evidence(face: &Bound<'_, PyAny>) -> Option<u8> {
+    let d = face.cast::<PyDict>().ok()?;
+    if text(d, "status")? != "known_candidate" {
+        return None;
+    }
+    text(d, "person_label")?;
+    let score = integer(&d.get_item("similarity_ppm").ok()??, 340_000, 1_000_000)?;
+    let margin = integer(&d.get_item("margin_ppm").ok()??, 65_000, 2_000_000)?;
+    measured(d)?;
+    Some(if score < 460_000 || margin < 90_000 {
+        1
+    } else if score < 600_000 {
+        2
+    } else {
+        3
+    })
+}
+#[pyfunction]
+fn face_plausible(face: &Bound<'_, PyAny>) -> bool {
+    evidence(face).is_some()
+}
+#[pyfunction]
+fn face_clear_match(face: &Bound<'_, PyAny>) -> bool {
+    evidence(face).unwrap_or_default() >= 2
+}
+
+#[pyfunction]
+fn face_confirmed<'p>(
+    faces: &Bound<'p, PyAny>,
+    previous: &Bound<'p, PyAny>,
+) -> PyResult<Option<Bound<'p, PyAny>>> {
+    if faces.len()? != 1 {
+        return Ok(None);
+    }
+    let current = faces.get_item(0)?;
+    let Some(level) = evidence(&current) else {
+        return Ok(None);
+    };
+    let d = current.cast::<PyDict>()?;
+    if text(d, "member_id").is_none() {
+        return Ok(None);
+    }
+    let visitor = match text(d, "role").as_deref() {
+        Some("gezin" | "gezinshoofd") => false,
+        Some("familie_extern" | "bekende") => true,
+        _ => return Ok(None),
+    };
+    let allow = if previous.is_truthy()? {
+        if previous.len()? != 1 {
+            return Ok(None);
+        }
+        let prior = previous.get_item(0)?;
+        let Some(other) = evidence(&prior) else {
+            return Ok(None);
+        };
+        for key in ["member_id", "person_label", "role"] {
+            let Some(value) = prior.cast::<PyDict>()?.get_item(key)? else {
+                return Ok(None);
+            };
+            if !current.get_item(key)?.eq(value)? {
+                return Ok(None);
+            }
+        }
+        if visitor {
+            level.min(other) >= 2
+        } else {
+            level.max(other) >= 2
+        }
+    } else {
+        level >= if visitor { 3 } else { 2 }
+    };
+    Ok(allow.then_some(current))
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("FACE_VERSION", 1)?;
+    m.add_function(wrap_pyfunction!(face_vector, m)?)?;
+    m.add_function(wrap_pyfunction!(face_candidate, m)?)?;
+    m.add_function(wrap_pyfunction!(face_quality, m)?)?;
+    m.add_function(wrap_pyfunction!(face_plausible, m)?)?;
+    m.add_function(wrap_pyfunction!(face_clear_match, m)?)?;
+    m.add_function(wrap_pyfunction!(face_confirmed, m)?)?;
     m.add("BIOMETRICS_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(features, m)?)?;
     m.add_function(wrap_pyfunction!(speaker_spaces, m)?)?;

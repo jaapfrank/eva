@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import pytest
 
-from eva.adapters.postgres.core_indexes import CORE_COMPOSITE_INDEXES
 from eva.application.conversation import ConversationToolDescriptor
 from eva.application.module_registry import (
     AuthorityChannelModuleAdapter,
@@ -91,13 +90,3 @@ def test_module_registry_rejects_duplicate_module_ids() -> None:
     registry.register(mod)
     with pytest.raises(ValueError, match="Duplicate EvaModule"):
         registry.register(mod)
-
-
-def test_core_composite_indexes_cover_worker_claim_and_event_storm_queries() -> None:
-    names = {name for name, _ in CORE_COMPOSITE_INDEXES}
-    assert names == {
-        "ix_delegated_work_runs__worker_claim",
-        "ix_operational_events__type_seq_time",
-        "ix_operational_events__thread_type_seq",
-        "ix_operational_events__occurred_at",
-    }

@@ -19,8 +19,8 @@ import stat
 import subprocess
 import threading
 import time
-import uuid
 
+from eva.operations.private_file_owner import write_private_receipt
 from eva.operations.programming_transport import Checkpoint, open_workspace
 
 
@@ -220,24 +220,7 @@ def _read_receipt(path, checksum, limit):
 
 
 def _save_receipt(path, receipt, *, initial=False):
-    raw = _canonical(receipt)
-    target = path if initial else path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(raw)
-            output.flush()
-            os.fsync(output.fileno())
-        if not initial:
-            os.replace(target, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if not initial and target.exists():
-            target.unlink()
+    write_private_receipt(path, _canonical(receipt), initial=initial)
 
 
 class _Session:

@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import hashlib
+from importlib import import_module
 import ipaddress
 import json
 import math
@@ -51,18 +52,6 @@ def _label(value: object) -> str:
     return value
 
 
-def _vector(value: object) -> tuple[float, ...]:
-    if not isinstance(value, (list, tuple)) or len(value) != 512:
-        raise ValueError("face vector must contain 512 finite values")
-    if any(type(part) not in (int, float) or not math.isfinite(part) for part in value):
-        raise ValueError("face vector must contain 512 finite values")
-    result = tuple(float(part) for part in value)
-    norm = math.sqrt(sum(part * part for part in result))
-    if not math.isfinite(norm) or norm <= 0:
-        raise ValueError("invalid face vector norm")
-    return tuple(part / norm for part in result)
-
-
 @dataclass(frozen=True, slots=True)
 class EnrolledFaceProfile:
     person_label: str = field(repr=False)
@@ -71,7 +60,7 @@ class EnrolledFaceProfile:
 
     def __post_init__(self) -> None:
         _label(self.person_label)
-        object.__setattr__(self, "vector", _vector(self.vector))
+        object.__setattr__(self, "vector", import_module("eva_text_rs").face_vector(self.vector))
         if self.quality is not None and (type(self.quality) not in (int, float)
                                         or not math.isfinite(self.quality)):
             raise ValueError("invalid enrolled face quality")
@@ -108,29 +97,12 @@ def read_enrolled_profiles(path: str | Path) -> tuple[tuple[EnrolledFaceProfile,
 
 
 def match_face(vector: object, profiles: tuple[EnrolledFaceProfile, ...], *, area: int) -> dict:
-    normalized = _vector(vector)
-    if type(area) is not int or area < 0:
-        raise ValueError("invalid detected face area")
-    if area < 700 or not profiles:
+    result = import_module("eva_text_rs").face_candidate(vector, profiles, area=area)
+    if result is None:
         return {"status": "unknown"}
-    ranked = []
-    for profile in profiles:
-        cosine = max(-1.0, min(1.0, sum(a*b for a, b in zip(normalized, profile.vector))))
-        quality = 0.45 if profile.quality is None else max(0.25, min(1.0, profile.quality))
-        ranked.append((cosine * (0.85 + 0.3 * quality), cosine, profile))
-    ranked.sort(key=lambda row: row[0], reverse=True)
-    _, cosine, candidate = ranked[0]
-    runner = next((row for row in ranked[1:]
-                   if row[2].person_label != candidate.person_label), None)
-    margin = 1.0 if runner is None else cosine - runner[1]
-    threshold = 0.38 if candidate.quality is None else (0.30 if candidate.quality >= 0.5 else 0.33)
-    if cosine < threshold or (cosine < 0.45 and margin < 0.065):
-        return {"status": "unknown"}
-    # Integers preserve the sensory canonical-JSON contract. These are scaled
-    # cosine scores, never probabilities or authority to access private data.
-    return {"status": "known_candidate", "person_label": candidate.person_label,
-            "similarity_ppm": round(cosine * 1_000_000),
-            "margin_ppm": round(margin * 1_000_000)}
+    label, similarity, margin = result
+    return {"status": "known_candidate", "person_label": label,
+            "similarity_ppm": similarity, "margin_ppm": margin}
 
 
 def face_observation(snapshot: CameraSnapshot, result: dict,
