@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -19,6 +18,7 @@ import threading
 import time
 import uuid
 
+from eva.contracts.canonical_json import execution_json_bytes
 from eva.operations.component_evaluation import EvaluationConfig, _capture
 
 
@@ -39,26 +39,7 @@ class ProcedureExecutionConfig:
 
 
 def _json_bytes(value):
-    def validate(item, depth=0):
-        if depth > 64:
-            raise ValueError("procedure JSON nesting exceeds bound")
-        if item is None or type(item) in (bool, int, float, str):
-            return
-        if type(item) is list:
-            for child in item:
-                validate(child, depth + 1)
-            return
-        if type(item) is dict and all(type(key) is str for key in item):
-            for child in item.values():
-                validate(child, depth + 1)
-            return
-        raise ValueError("procedure input must contain JSON values only")
-    validate(value)
-    try:
-        payload = json.dumps(value, sort_keys=True, separators=(",", ":"),
-                             ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except (ValueError, UnicodeError, OverflowError) as error:
-        raise ValueError("procedure input is not valid bounded JSON") from error
+    payload = execution_json_bytes(value, context="procedure")
     if len(payload) > 32768:
         raise ValueError("procedure JSON input exceeds 32768 bytes")
     return payload

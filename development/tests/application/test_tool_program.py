@@ -272,3 +272,28 @@ def test_v2_opaque_reader_replays_only_the_exact_connector_receipt(tmp_path):
     changed, args = run(tmp_path, program, history, {**inputs, "args": {"offset": 5, "query": "café"}})
     with pytest.raises(ToolProgramRejected):
         parse_program_report(changed, **args)
+
+
+def test_host_inputs_share_encoding_and_keep_independent_bounds(monkeypatch):
+    from eva.application.tool_program import _encoded
+    from eva.contracts import canonical_json
+    from eva.operations.procedure_execution import _json_bytes
+
+    for native in (canonical_json._CHECKED_JSON, None):
+        monkeypatch.setattr(canonical_json, "_CHECKED_JSON", native)
+        for value in ({"z": [True, None], "a": "café"}, [0.25, 2**65, "e\u0301"]):
+            expected = json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=False).encode()
+            assert _encoded(value) == _json_bytes(value) == expected
+        assert len(_encoded("x" * 32767)) == 32769
+        with pytest.raises(ValueError, match="exceeds 32768 bytes"):
+            _json_bytes("x" * 32767)
+        assert len(_json_bytes("x" * 32766)) == 32768
+        deep: object = None
+        for _ in range(65):
+            deep = [deep]
+        for invalid in (deep, {1: "bad"}, float("nan"), ("tuple",)):
+            with pytest.raises(ToolProgramRejected, match="program data is not bounded valid JSON"):
+                _encoded(invalid)
+            with pytest.raises(ValueError, match="procedure"):
+                _json_bytes(invalid)

@@ -17,6 +17,7 @@ import json
 import re
 
 from eva.application.restricted_steps import runner_source, validate_steps
+from eva.contracts.canonical_json import execution_json_bytes
 
 
 MAX_SOURCE_BYTES = 16384
@@ -54,24 +55,8 @@ class ToolProgramRejected(ValueError):
 
 
 def _encoded(value) -> bytes:
-    def validate(item, depth=0):
-        if depth > 64:
-            raise ToolProgramRejected("program JSON nesting exceeds bound")
-        if item is None or type(item) in (bool, int, float, str):
-            return
-        if type(item) is list:
-            for child in item:
-                validate(child, depth + 1)
-            return
-        if type(item) is dict and all(type(key) is str for key in item):
-            for child in item.values():
-                validate(child, depth + 1)
-            return
-        raise ToolProgramRejected("program data must be JSON values with string keys")
     try:
-        validate(value)
-        return json.dumps(value, sort_keys=True, separators=(",", ":"),
-                          ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return execution_json_bytes(value, context="program")
     except (ValueError, UnicodeError, OverflowError, RecursionError) as error:
         raise ToolProgramRejected("program data is not bounded valid JSON") from error
 
