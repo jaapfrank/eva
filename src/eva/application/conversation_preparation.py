@@ -36,10 +36,6 @@ def _load():
         "prepare_conversation",
         "run_model_cycle",
         "recall_conversation",
-        "conversation_continuations",
-        "conversation_requires_read",
-        "conversation_commentary",
-        "conversation_generate",
     )
     if getattr(native, "DIRECT_CYCLE_VERSION", None) != 1 or any(
         not callable(getattr(native, name, None)) for name in required
@@ -76,6 +72,7 @@ class TurnPorts:
         "bridge",
         "context",
         "usages",
+        "_phase_usage",
         "timings",
         "hints",
     )
@@ -85,6 +82,7 @@ class TurnPorts:
         self.runtime, self.turn, self.recent = runtime, turn, recent
         self.before_step, self.model_journal = before_step, model_journal
         self.usages: list[ConversationModelUsage] = []
+        self._phase_usage = None
         self.timings: list[ConversationModelTiming] = []
         self.receipts: list[core.ConversationActionReceipt] = []
         self.actions: Any = None
@@ -96,24 +94,20 @@ class TurnPorts:
     def run(self) -> GroundedReply:
         return self.backend.prepare_conversation(self)
 
-    def needs_read_grant(self, receipt):
-        return self.backend.conversation_requires_read(self, receipt)
-
-    def continuation(self, receipt):
-        return self.backend.conversation_continuations(self, receipt)
-
-    def commentary(self, result, names, offered):
-        return self.backend.conversation_commentary(self, result, names, offered)
-
     def total_usage(self) -> ConversationModelUsage:
-        return (
-            self.model_journal.model_usage(self.turn)
-            if self.model_journal is not None
-            else ConversationModelUsage.aggregate(tuple(self.usages))
-        )
+        # Reuse a checkpoint only until the next generation or action. Final
+        # replies and recovery always request the current durable measurement.
+        if self.model_journal is None:
+            return ConversationModelUsage.aggregate(tuple(self.usages))
+        return self.model_journal.model_usage(self.turn)
 
     def checkpoint(self) -> None:
-        usage = self.total_usage()
+        if self.runtime._before_step is None and self.before_step is None:
+            return
+        phase = len(self.usages), len(self.receipts)
+        if self._phase_usage is None or self._phase_usage[0] != phase:
+            self._phase_usage = phase, self.total_usage()
+        usage = self._phase_usage[1]
         if self.runtime._before_step is not None:
             self.runtime._before_step(self.turn, usage)
         if self.before_step is not None:
@@ -199,31 +193,6 @@ class TurnPorts:
                 ),
             )
         return memory
-
-    def generate(
-        self,
-        model,
-        memory,
-        available_names,
-        completed,
-        advice,
-        prior_actions,
-        measurement,
-        changed,
-        repairing_input,
-    ):
-        return self.backend.conversation_generate(
-            self,
-            model,
-            memory,
-            available_names,
-            completed,
-            advice,
-            prior_actions,
-            measurement,
-            changed,
-            repairing_input,
-        )
 
     def invoke(
         self,

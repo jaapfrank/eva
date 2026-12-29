@@ -225,3 +225,22 @@ def test_previous_library_requiring_the_retired_cycle_is_rejected(monkeypatch):
     with pytest.raises(ImportError, match="Incomplete"):
         preparation._load()
     legacy.prepare_conversation.assert_not_called()
+
+
+def test_checkpoint_reuses_measurement_but_never_skips_authority_or_final_read():
+    runtime, journal, check = Mock(), Mock(), Mock()
+    first = ConversationModelUsage.unmeasured()
+    second = ConversationModelUsage.measured(tool_calls=0, input_tokens=20, output_tokens=3)
+    journal.model_usage.side_effect = [first, second, second, second]
+    ports = preparation.TurnPorts(runtime, turn(), (), check, journal)
+    ports.checkpoint()
+    ports.checkpoint()
+    assert journal.model_usage.call_count == 1
+    ports.usages.append(second)
+    ports.checkpoint()
+    ports.receipts.append(Mock())
+    ports.checkpoint()
+    assert check.call_count == runtime._before_step.call_count == 4
+    assert [call.args[1] for call in check.call_args_list] == [first, first, second, second]
+    assert ports.total_usage() == second
+    assert journal.model_usage.call_count == 4

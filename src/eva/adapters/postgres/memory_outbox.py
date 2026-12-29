@@ -244,39 +244,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         """
         if not isinstance(query, str) or not query.strip():
             return ()
-        statement = sa.text("""
-            WITH scoped AS (
-                SELECT e.payload->'data' AS data
-                FROM eva_core.operational_events e
-                WHERE e.tenant_id=:tenant AND e.installation_id=:installation
-                  AND e.sequence=1 AND e.thread_id LIKE 'memory-source:%'
-                  AND e.payload->'data'->>'principal_id'=:principal
-                  AND (e.payload->'data'->>'project_id') IS NOT DISTINCT FROM :project
-                  AND NOT (e.payload->'data' ? 'content_erasure')
-                  AND (e.payload->'data'->>'retention_until')::timestamptz > CAST(:now AS timestamptz)
-            ), candidates AS (
-                SELECT data,
-                    tsvector_to_array(to_tsvector('dutch',
-                        (data->>'content')::jsonb->>'use_when')) AS words,
-                    tsvector_to_array(to_tsvector('dutch', :query)) AS question
-                FROM scoped
-            )
-            SELECT data->>'document_id' AS document_id,
-                (SELECT count(*) FROM unnest(words) AS word WHERE word=ANY(question)) AS matches
-            FROM candidates WHERE words && question
-            ORDER BY matches DESC, data->>'document_id' LIMIT 8
-        """)
-        with self._engine.connect() as connection:
-            self._scope(connection)
-            rows = connection.execute(statement, {"tenant": self._scope_value.tenant_id,
-                "installation": self._scope_value.installation_id, "principal": principal_id,
-                "project": project_id, "query": query[:4096], "now": now}).all()
-        documents = []
-        for row in rows:
-            doc = self.resolve_source(row.document_id, principal_id=principal_id, project_id=project_id)
-            if doc is not None:
-                documents.append(doc)
-        return tuple(documents)
+        return self._source_page(principal_id, project_id, query=query[:4096], now=now)[0]
 
     def list_sources(self, *, principal_id: str, project_id: str | None,
                      cursor: str = "") -> tuple[tuple[ConversationMemoryDocument, ...], str | None]:
@@ -284,19 +252,55 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         if cursor and (not cursor.startswith("memory-source:") or len(cursor) != 78
                        or any(c not in "0123456789abcdef" for c in cursor[14:])):
             raise ValueError("invalid source cursor")
-        e = operational_events
-        data = e.c.payload["data"]
+        return self._source_page(principal_id, project_id, cursor=cursor)
+
+    def _source_page(self, principal_id, project_id, *, cursor="", query=None, now=None):
+        # Start at the phase/thread index. The lateral point lookup keeps unrelated
+        # conversation events out of JSON parsing even under row-level security.
+        scoped = """
+            WITH scoped AS (
+                SELECT c.thread_id, source.data
+                FROM eva_core.operational_checkpoints c
+                CROSS JOIN LATERAL (
+                    SELECT e.payload->'data' AS data
+                    FROM eva_core.operational_events e
+                    WHERE e.tenant_id=c.tenant_id AND e.installation_id=c.installation_id
+                      AND e.thread_id=c.thread_id AND e.sequence=1
+                    LIMIT 1
+                ) source
+                WHERE c.tenant_id=:tenant AND c.installation_id=:installation
+                  AND c.phase='memory_source_recorded' AND c.status='completed'
+                  AND c.thread_id LIKE 'memory-source:%' AND c.thread_id > :cursor
+                  AND source.data->>'principal_id'=:principal
+                  AND (source.data->>'project_id') IS NOT DISTINCT FROM :project
+                  AND NOT (source.data ? 'content_erasure')
+            )
+        """
+        page = """
+            SELECT thread_id, data->>'document_id' AS document_id
+            FROM scoped ORDER BY thread_id LIMIT 9
+        """
+        if query is not None:
+            page = """
+                , candidates AS MATERIALIZED (
+                    SELECT data->>'document_id' AS document_id,
+                        tsvector_to_array(to_tsvector('dutch', (data->>'content')::jsonb->>'use_when')) AS words
+                    FROM scoped WHERE (data->>'retention_until')::timestamptz > CAST(:now AS timestamptz)
+                ), question AS MATERIALIZED (
+                    SELECT tsvector_to_array(to_tsvector('dutch', :query)) AS terms
+                )
+                SELECT document_id FROM candidates CROSS JOIN question
+                WHERE words && terms
+                ORDER BY (SELECT count(*) FROM unnest(words) AS word WHERE word=ANY(terms)) DESC,
+                         document_id LIMIT 8
+            """
         with self._engine.connect() as connection:
             self._scope(connection)
-            rows = connection.execute(sa.select(e.c.thread_id, data["document_id"].astext.label("document_id")).where(
-                e.c.tenant_id == self._scope_value.tenant_id,
-                e.c.installation_id == self._scope_value.installation_id,
-                e.c.thread_id.startswith("memory-source:"), e.c.sequence == 1,
-                data["principal_id"].astext == principal_id,
-                data["project_id"].astext == project_id,
-                sa.not_(data.has_key("content_erasure")),
-                e.c.thread_id > cursor,
-            ).order_by(e.c.thread_id).limit(9)).all()
+            rows = connection.execute(sa.text(scoped + page), {
+                "tenant": self._scope_value.tenant_id, "installation": self._scope_value.installation_id,
+                "principal": principal_id, "project": project_id, "cursor": cursor, "query": query, "now": now,
+            }).all()
+        # Revalidate each selected document against the current timeline before use.
         documents = []
         for row in rows[:8]:
             document = self.resolve_source(row.document_id, principal_id=principal_id, project_id=project_id)

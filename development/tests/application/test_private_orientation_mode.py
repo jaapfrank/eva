@@ -51,6 +51,22 @@ def test_other_audiences_get_no_private_orientation(source, event_type):
     assert private_orientation_context(replace(EVENT, source=source, event_type=event_type), ()) is None
 
 
+def test_private_draft_priority_and_history_projection():
+    event = replace(EVENT, payload={"review_cause": "private_draft_opportunity",
+        "attention_origin": {}, "pending_attention": {}, "native_completion_source": {}})
+    history = (None, {}, {"intent_id": 1, "phase": "active"}, {"intent_id": "x", "phase": None},
+               {"intent_id": "a", "phase": "active", "private_detail": "excluded"},
+               {"intent_id": "b", "phase": "active"}, {"intent_id": "c", "phase": "completed"})
+    view = private_orientation_context(event, history)
+    assert view["mode"] == "chosen_attention"
+    assert view["visible_project_phase_counts"] == {"active": 2, "completed": 1}
+    assert view["visible_pending_projects"] == [
+        {"intent_id": key, "phase": "active", "title": None} for key in ("a", "b")]
+    assert "zonder externe acties" in view["private_draft_scope"]
+    assert view["is_execution_permission"] is False
+    assert "private_draft_scope" not in private_orientation_context(EVENT, ())
+
+
 def test_private_model_input_retains_full_history_and_keeps_silence_valid(monkeypatch, tmp_path):
     model = PydanticConversationModel(auth_file=tmp_path / "not-used")
     history = ({"intent_id": "original", "title": "Completed", "phase": "initiative_completed",

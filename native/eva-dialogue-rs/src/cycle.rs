@@ -1,6 +1,7 @@
 //! The foreground model/tool state machine. Mutable state has a lifetime of
 //! one turn. Neither an exception nor a cancellation can switch engines.
 use super::{Obj, CANCEL, CONVERSATION};
+use super::preparation::{actions::*, guidance::conversation_commentary, provider::conversation_generate};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
@@ -136,10 +137,9 @@ impl<'py> Cycle<'py> {
             .extract()
     }
     fn commentary(&mut self, generated: &Obj<'py>) -> PyResult<()> {
-        (self.names, self.bridge) = self
-            .ports
-            .call_method1("commentary", (generated, &self.names, self.bridge))?
-            .extract()?;
+        (self.names, self.bridge) = conversation_commentary(
+            &self.ports, generated, self.names.clone(), self.bridge,
+        )?;
         Ok(())
     }
     fn silent(&self) -> Step<'py> {
@@ -257,8 +257,7 @@ impl<'py> Cycle<'py> {
                     && self.review.getattr("promise_source")?.is(&self.completed))
             {
                 let current = if !self.completed.is_none() && !self.receipts.is_empty() {
-                    self.ports
-                        .call_method1("continuation", (&self.completed,))?
+                    conversation_continuations(&self.ports, &self.completed)?
                 } else {
                     self.none()
                 };
@@ -273,9 +272,7 @@ impl<'py> Cycle<'py> {
                     return self.finish(&generated, &attempt.guard).map(Some);
                 }
             } else {
-                self.names = self
-                    .ports
-                    .call_method1("continuation", (&self.completed,))?;
+                self.names = conversation_continuations(&self.ports, &self.completed)?;
             }
             return Ok(None);
         }

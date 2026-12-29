@@ -162,22 +162,10 @@ impl<'py> Cycle<'py> {
             )
         } else {
             let changed = !guidance.is_truthy()? && eligible && !model.is(&contact);
-            self.ports
-                .call_method1(
-                    "generate",
-                    (
-                        model,
-                        &self.memory,
-                        &self.names,
-                        &self.completed,
-                        advice,
-                        prior,
-                        &measurement,
-                        changed,
-                        repairing,
-                    ),
-                )?
-                .extract()?
+            conversation_generate(
+                &self.ports, &model, &self.memory, &self.names, &self.completed,
+                &advice, &prior, &measurement, changed, repairing,
+            )?
         };
         Ok(Attempt {
             generated,

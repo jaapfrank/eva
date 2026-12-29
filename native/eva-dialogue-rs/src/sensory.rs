@@ -60,6 +60,62 @@ pub(super) fn fit_private_recall<'py>(
 fn item<'py>(d: &Obj<'py>, key: &str) -> PyResult<Obj<'py>> {
     d.call_method1("get", (key,))
 }
+
+/// Project only the supplied history. Seeing earlier work never grants authority.
+#[pyfunction]
+pub(super) fn private_orientation_context<'py>(
+    py: Python<'py>, event: &Obj<'py>, history: &Obj<'py>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    if !event.getattr("source")?.eq("initiative-review")?
+        || !event.getattr("event_type")?.eq("private_opportunity_review")?
+    {
+        return Ok(None);
+    }
+    let payload = event.getattr("payload")?;
+    let mut mode = "open_orientation";
+    for (key, value) in [
+        ("attention_origin", "chosen_attention"),
+        ("native_completion_source", "source_followup"),
+        ("pending_attention", "pending_attention"),
+    ] {
+        if item(&payload, key)?.is_instance_of::<PyDict>() {
+            mode = value;
+            break;
+        }
+    }
+    let counts = PyDict::new(py);
+    let pending = PyList::empty(py);
+    for row in history.try_iter()? {
+        let row = row?;
+        if !row.is_instance_of::<PyDict>() { continue; }
+        let id = item(&row, "intent_id")?;
+        let phase = item(&row, "phase")?;
+        if !id.is_instance_of::<PyString>() || !phase.is_instance_of::<PyString>() { continue; }
+        let count = counts.get_item(&phase)?.map(|v| v.extract::<usize>()).transpose()?.unwrap_or(0);
+        counts.set_item(&phase, count + 1)?;
+        if !matches!(phase.extract::<String>()?.as_str(), "completed" | "initiative_completed"
+            | "personal_stopped" | "release_ready" | "initiative_blocked") {
+            pending.append(kw!(py, "intent_id"=>id, "title"=>item(&row, "title")?, "phase"=>phase))?;
+        }
+    }
+    let view = kw!(py, "mode"=>mode, "visible_project_phase_counts"=>counts);
+    if item(&payload, "review_cause")?.eq("private_draft_opportunity")? {
+        view.set_item("private_draft_scope", concat!(
+            "Kies zelf een bruikbare voorbereiding die je nu in één privéconcept kunt afmaken. ",
+            "Geef bij initiative de concrete context mee in next_exploration. Laat een ander geen ",
+            "werk opnieuw uitleggen. Herhaal geen eerder werk en hervat geen geblokkeerde ",
+            "opdracht. Bewaar alleen een eigen voorstel zonder externe acties. Kies stilte zonder ",
+            "nieuw initiatief als er niets zinvols ligt.",
+        ))?;
+    }
+    view.set_item("visible_pending_projects", pending)?;
+    view.set_item("phase_counts_do_not_prove_goal_completion", true)?;
+    view.set_item("coverage", "supplied_bounded_history_not_all_goals_or_family_knowledge")?;
+    view.set_item("history_selects_no_current_goal", true)?;
+    view.set_item("is_execution_permission", false)?;
+    Ok(Some(view))
+}
+
 fn protected(name: &str) -> bool {
     [
         "smoke", "rook", "gas", "co_", "water", "leak", "lek", "alarm", "doorbell", "bel",
