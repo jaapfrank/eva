@@ -37,17 +37,28 @@ def test_native_plan_has_identical_wire_and_source_boundaries(native):
         (old, first, _working_note("lost-id", 3, "Changed.", ids=("another",)), _latest()),
     )
 
-    # Selected positions, retained artifacts and exact overview bytes from
-    # the previous source planner, first under pressure and then unrestricted.
+    # Selected positions, retained artifacts and exact scoped overview bytes,
+    # with the original source boundaries, first under pressure and then unrestricted.
     cases = (
-        ((4,), "28aa9bda857763b25131e23f33f34623d815e3599d7a03e4f36d2731b3952e65"),
+        ((4,), "805d18ddd1422f67cb26206a3fe03b4e1207ef442346464b035e06ab00e535fa"),
         ((0, 1, 3, 4), "e175b1a9c34033d62fe8119bd730667656ab857cf6f0deb443a20e92fc5138e8"),
-        ((3, 6), "3df218bd72133cc34fde0fbee0086e7f8183ad6ff7121d9b4e07d8dd89e284e6"),
-        ((3, 4, 5, 6), "7d04e9960dbd49fbfa290f572488bbe4cfd42fc4f1e16f450fc9435e04888219"),
-        ((0, 1, 4, 5), "77921436402864f68b03e44aded363c6c037deaafc3aa1e8d4994501168fcf54"),
-        ((0, 1, 3, 4, 5), "c66c2472e63d78a0c28c24da9a81b9dff5f6109062dcf1073f41d2a67b0d3c55"),
-        ((0, 2, 3), "7a07fabd918f71e7c3ee38f23b0b5a14d643432853a3ae266eb198d5ec3d5b07"),
+        ((3, 6), "2ec5f84a7a754e539d91785746bb51f3071970274e7b5e9b71e02056be0f9c09"),
+        ((3, 4, 5, 6), "554049d22e2fa11dcf216b3d82cea734ece74322179dd0991898587ccf3fea23"),
+        ((0, 1, 4, 5), "edcf87687267b0ec9d7e924d172442695345a5f9731fbf1cbf6056af5aac9431"),
+        ((0, 1, 3, 4, 5), "4d31c42065329bac85be69ffa12699988425158b215fdb5c3c04b7b5921a6ed1"),
+        ((0, 2, 3), "6d499026fc5a31de9733aa5946621edcd08de1a5eec0cb03f6f80c744e030d4f"),
         ((0, 1, 2, 3), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+    )
+    # Hash the original serialized index separately from the shorter navigation text.
+    indexes = (
+        "7f587eddcec44a603c66e29a5b7d4dbc18ad1bbdda3005c88f963da9926a713c",
+        "7f8daebb2188b55fdf8623e2c868ed2936bd3023001a128bfb25951bd73e13ce",
+        "69dc35619ec59c0ecd8a0b44aeb57558f77c0efceb4137b68bb5bf0b40f24cf8",
+        "828b84740afeb7428c9d7d95405c5ef6b54b7bf8faff1f119d9d0e0f74455b9c",
+        "922cf4e9b520e5030d9a3c5a1f297833b7e6c8f9d020066d2a1be087b823e479",
+        "450a7a73fcbb1f88a7e979fa7dbe9dd8cb6d423d062f50fffcd4fbca4f0d28c9",
+        "39ce5e12740a5ecbade7bb819a9ee64765977437127eb8314768b2f58c6d37e4",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     )
     for i, rows in enumerate(histories):
         raw = _raw(rows)
@@ -59,6 +70,8 @@ def test_native_plan_has_identical_wire_and_source_boundaries(native):
             )
             assert _raw(selected) == _raw(tuple(rows[j] for j in positions))
             assert sha256(note.encode()).hexdigest() == digest
+            index = note.partition("\n")[2]
+            assert sha256(index.encode()).hexdigest() == indexes[2*i + int(not pressure)]
         assert _raw(rows) == raw
 
 
@@ -137,7 +150,7 @@ def test_long_archived_job_can_reach_its_first_checkpoint():
     native = task_runtime.engine()
     actions = ("save_work_progress", "use_connector_tool")
     source = _version("Synthetic")
-    reads = tuple(source.page(f"page-{n}", offset=200*n, limit=100) for n in range(6))
+    reads = tuple(source.page(f"page-{n}", offset=200 * n, limit=100) for n in range(4))
     assert native.research_checkpoint_due(reads, actions, archived_job=True)
     assert not native.research_checkpoint_due(reads[:-1], actions, archived_job=True)
     assert not native.research_checkpoint_due(reads, actions)

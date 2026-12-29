@@ -97,7 +97,7 @@ fn research_checkpoint_due(
     }
     // A long unplanned investigation otherwise never gets its first reminder.
     // Only the host-bound worker can archive and retrieve the earlier sources.
-    Ok(archived_job && reads >= 6)
+    Ok(archived_job && reads >= 4)
 }
 
 type Progress<'py> = (Obj<'py>, HashSet<String>);
