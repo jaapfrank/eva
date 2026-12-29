@@ -100,7 +100,7 @@ def test_mixed_voice_runtime_cannot_admit_background_work(monkeypatch):
     task_runtime.require_runtime()
     text = task_runtime.import_module("eva_text_rs")
     for member in ("RENDER_PARTS_VERSION", "render_parts", "literal_parts", "WYOMING_VERSION",
-                   "BIOMETRICS_VERSION", "SPEECH_PCM_VERSION", "speaker_score", "pcm_peak",
+                   "BIOMETRICS_VERSION", "SPEECH_PCM_VERSION", "speaker_score", "speaker_embedding", "pcm_peak",
                    "WyomingDecoder", "clean_spoken_dutch", "direct_tools"):
         with monkeypatch.context() as patch:
             patch.delattr(text, member)

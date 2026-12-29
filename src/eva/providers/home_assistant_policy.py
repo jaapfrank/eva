@@ -45,6 +45,13 @@ def conversation_instructions(turn, available_names):
     return instructions
 
 
+def visible_guidance(context: tuple[str, ...], available_names: tuple[str, ...]) -> tuple[str, ...]:
+    active = conversation_instructions(None, available_names)
+    omitted = tuple(rule for rule in (LOCAL_SOURCE_GUIDANCE, DIRECT_EFFECT_GUIDANCE, API_SOURCE_GUIDANCE)
+                    if rule not in active)
+    return tuple(line for line in context if line not in omitted)
+
+
 def contact_reply_allowed(turn, receipt):
     # Dispatch/observation authority remains with the registered tool port.
     return receipt.call.name in READ_ACTIONS

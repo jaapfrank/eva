@@ -1,4 +1,4 @@
-"""Test-only access to the independent edge C ABI for numerical comparisons."""
+"""Speaker fixtures and the independent edge C ABI for numerical comparisons."""
 from __future__ import annotations
 
 import ctypes
@@ -229,3 +229,12 @@ def native_cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float | 
     arr_a = (ctypes.c_double * n)(*a)
     arr_b = (ctypes.c_double * n)(*b)
     return float(lib.eva_cosine_similarity_f64(arr_a, arr_b, n))
+
+
+def enroll_reference(store, member_id, space, vector, pitch):
+    """Use production membership checks and atomic publication for test references."""
+    from eva.application.biometric_presence import _utc_now
+
+    now = _utc_now(None)
+    member = store._active_household_map(now)[member_id]
+    store._enroll(member_id, [(space, vector, {"f0_median_hz": pitch})], now, now, member)

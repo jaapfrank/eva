@@ -1695,6 +1695,12 @@ class PydanticConversationModel:
         available_actions, discovery_guidance = native_text().compact_catalog(
             available_actions, self._discoverable_action_names, receipts, preferred,
             background=background)
+        if discovery_guidance and not receipts and preferred is not None and not background:
+            # Providers prepare their instructions before native tool selection.
+            # Preserve live state and user context, removing only the exact static
+            # instructions of deferred actions. Discovery restores both together.
+            from eva.providers.home_assistant_policy import visible_guidance
+            self_context = visible_guidance(self_context, available_actions)
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
         offer_memory = not guest and not social and (not receipts or all(
             receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts))

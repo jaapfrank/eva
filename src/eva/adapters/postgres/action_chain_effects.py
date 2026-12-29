@@ -31,6 +31,8 @@ from eva.adapters.postgres.operational_timeline import (
     transition_timeline_thread,
 )
 from eva.adapters.postgres.action_chain_validation_common import (
+    binding_differs,
+    select_scoped,
     latest_prepared_child_data,
 )
 from eva.application.action_chain import (
@@ -93,10 +95,7 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                 connection, self._scope_value, claim.attention_id
             )
             step_row = connection.execute(
-                sa.select(plan_steps)
-                .where(
-                    plan_steps.c.tenant_id == self._scope_value.tenant_id,
-                    plan_steps.c.installation_id == self._scope_value.installation_id,
+                select_scoped(plan_steps, self._scope_value).where(
                     plan_steps.c.plan_step_id == claim.plan_step_id,
                     plan_steps.c.plan_id == claim.plan_id,
                 )
@@ -176,10 +175,7 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                         "prepared effect belongs to another lease"
                     )
                 intent_row = connection.execute(
-                    sa.select(effect_intents).where(
-                        effect_intents.c.tenant_id == self._scope_value.tenant_id,
-                        effect_intents.c.installation_id
-                        == self._scope_value.installation_id,
+                    select_scoped(effect_intents, self._scope_value).where(
                         effect_intents.c.effect_intent_id == expected_intent_id,
                     )
                 ).one()
@@ -306,11 +302,7 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                 chain.plan, claim.logical_step_key
             )
             child_checkpoint = connection.execute(
-                sa.select(operational_checkpoints)
-                .where(
-                    operational_checkpoints.c.tenant_id == self._scope_value.tenant_id,
-                    operational_checkpoints.c.installation_id
-                    == self._scope_value.installation_id,
+                select_scoped(operational_checkpoints, self._scope_value).where(
                     operational_checkpoints.c.thread_id == child_operation_id,
                 )
                 .with_for_update()
@@ -372,11 +364,7 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
         ):
             raise ActionChainEffectConflict("host resource scope differs from the plan")
         activation = connection.execute(
-            sa.select(capability_activations)
-            .where(
-                capability_activations.c.tenant_id == self._scope_value.tenant_id,
-                capability_activations.c.installation_id
-                == self._scope_value.installation_id,
+            select_scoped(capability_activations, self._scope_value).where(
                 capability_activations.c.activation_id
                 == authority.capability_activation_id,
             )
@@ -385,30 +373,19 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
         if activation is None:
             raise ActionChainEffectConflict("effect capability activation is absent")
         manifest_row = connection.execute(
-            sa.select(capability_manifests).where(
-                capability_manifests.c.tenant_id == self._scope_value.tenant_id,
-                capability_manifests.c.installation_id
-                == self._scope_value.installation_id,
+            select_scoped(capability_manifests, self._scope_value).where(
                 capability_manifests.c.capability_manifest_id
                 == activation.capability_manifest_id,
             )
         ).one_or_none()
         binding_row = connection.execute(
-            sa.select(connector_bindings)
-            .where(
-                connector_bindings.c.tenant_id == self._scope_value.tenant_id,
-                connector_bindings.c.installation_id
-                == self._scope_value.installation_id,
+            select_scoped(connector_bindings, self._scope_value).where(
                 connector_bindings.c.binding_id == authority.connector_binding_id,
             )
             .with_for_update(read=True)
         ).one_or_none()
         policy_row = connection.execute(
-            sa.select(policy_pack_versions)
-            .where(
-                policy_pack_versions.c.tenant_id == self._scope_value.tenant_id,
-                policy_pack_versions.c.installation_id
-                == self._scope_value.installation_id,
+            select_scoped(policy_pack_versions, self._scope_value).where(
                 policy_pack_versions.c.policy_id == activation.policy_id,
                 policy_pack_versions.c.policy_version == activation.policy_pack_version,
             )
@@ -475,16 +452,7 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
             or canonical_sha256(manifest) != bytes(manifest_row.payload_sha256).hex()
             or canonical_sha256(binding) != bytes(binding_row.payload_sha256).hex()
             or binding.status != "verified"
-            or binding.binding_id != str(binding_row.binding_id)
-            or binding.installation_id != str(binding_row.installation_id)
-            or binding.tenant_id != str(binding_row.tenant_id)
-            or binding.owner_principal_id != str(binding_row.owner_principal_id)
-            or binding.provider_id != binding_row.provider_id
-            or binding.provider_account_id != binding_row.provider_account_id
-            or binding.provider_resource_id != binding_row.provider_resource_id
-            or binding.confirmed_operations != list(binding_row.confirmed_operations)
-            or binding.confirmed_scopes != list(binding_row.confirmed_scopes)
-            or binding.credential_reference != binding_row.credential_reference
+            or binding_differs(binding, binding_row)
             or canonical_sha256(policy_row.payload)
             != bytes(policy_row.payload_sha256).hex()
             or bytes(policy_row.canonical_sha256) != bytes(policy_row.payload_sha256)

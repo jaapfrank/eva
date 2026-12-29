@@ -19,6 +19,9 @@ from typing import Literal
 from uuid import UUID
 
 import sqlalchemy as sa
+from eva.adapters.postgres.scope import _ScopedIds
+
+from eva.adapters.postgres.action_chain_validation_common import select_scoped
 
 from eva.adapters.postgres.action_chain_effects import ActionChainEffectConflict
 from eva.adapters.postgres.action_chain_ledger import (
@@ -67,6 +70,31 @@ class ActionChainEffectOwner:
     binding_verified_at: datetime
 
 
+def lock_effect_step(
+    connection: sa.Connection, scope: TimelineScope | _ScopedIds, effect_intent_id: UUID,
+    conflict: type[ActionChainEffectConflict],
+) -> tuple[sa.Row, sa.Row]:
+    """Lock the intent before the step, for both cancellation and post-call stop."""
+    intent_row = connection.execute(
+        select_scoped(effect_intents, scope).where(
+            effect_intents.c.effect_intent_id == effect_intent_id,
+        )
+        .with_for_update()
+    ).one_or_none()
+    if intent_row is None:
+        raise conflict("effect intent is absent")
+    step_row = connection.execute(
+        select_scoped(plan_steps, scope).where(
+            plan_steps.c.plan_step_id == intent_row.plan_step_id,
+            plan_steps.c.effect_intent_id == effect_intent_id,
+        )
+        .with_for_update()
+    ).one_or_none()
+    if step_row is None:
+        raise conflict("effect step is absent")
+    return intent_row, step_row
+
+
 class PostgresActionChainEffectCanceller(PostgresActionChainStore):
     _postgres_error = "action-chain effect cancellation requires PostgreSQL"
     """Cancel a prepared or authorized-but-not-started effect under dispatch locks."""
@@ -84,30 +112,9 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
         _require_utc_second(now, "now")
         with self._engine.begin() as connection:
             self._scope(connection)
-            intent_row = connection.execute(
-                sa.select(effect_intents)
-                .where(
-                    effect_intents.c.tenant_id == self._scope_value.tenant_id,
-                    effect_intents.c.installation_id
-                    == self._scope_value.installation_id,
-                    effect_intents.c.effect_intent_id == effect_intent_id,
-                )
-                .with_for_update()
-            ).one_or_none()
-            if intent_row is None:
-                raise ActionChainEffectCancellationConflict("effect intent is absent")
-            step_row = connection.execute(
-                sa.select(plan_steps)
-                .where(
-                    plan_steps.c.tenant_id == self._scope_value.tenant_id,
-                    plan_steps.c.installation_id == self._scope_value.installation_id,
-                    plan_steps.c.plan_step_id == intent_row.plan_step_id,
-                    plan_steps.c.effect_intent_id == effect_intent_id,
-                )
-                .with_for_update()
-            ).one_or_none()
-            if step_row is None:
-                raise ActionChainEffectCancellationConflict("effect step is absent")
+            intent_row, step_row = lock_effect_step(
+                connection, self._scope_value, effect_intent_id, ActionChainEffectCancellationConflict
+            )
             chain = self._ledger.load_in_transaction(connection, step_row.plan_id)
             intent = _intent(intent_row)
             cancellation_owner = self._validate_owner(
@@ -128,11 +135,7 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
             if intent.state == "cancelled":
                 return CancelledActionChainEffect("already_cancelled", intent)
             attempts = connection.execute(
-                sa.select(effect_attempts)
-                .where(
-                    effect_attempts.c.tenant_id == self._scope_value.tenant_id,
-                    effect_attempts.c.installation_id
-                    == self._scope_value.installation_id,
+                select_scoped(effect_attempts, self._scope_value).where(
                     effect_attempts.c.effect_intent_id == effect_intent_id,
                 )
                 .order_by(effect_attempts.c.ordinal)
@@ -150,11 +153,7 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
                 chain.plan, step_row.logical_step_key
             )
             latest = connection.execute(
-                sa.select(operational_events)
-                .where(
-                    operational_events.c.tenant_id == self._scope_value.tenant_id,
-                    operational_events.c.installation_id
-                    == self._scope_value.installation_id,
+                select_scoped(operational_events, self._scope_value).where(
                     operational_events.c.thread_id == operation_id,
                 )
                 .order_by(operational_events.c.sequence.desc())
@@ -208,11 +207,7 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
                 raise ActionChainEffectCancellationConflict("effect cancellation raced")
 
             checkpoint = connection.execute(
-                sa.select(operational_checkpoints)
-                .where(
-                    operational_checkpoints.c.tenant_id == self._scope_value.tenant_id,
-                    operational_checkpoints.c.installation_id
-                    == self._scope_value.installation_id,
+                select_scoped(operational_checkpoints, self._scope_value).where(
                     operational_checkpoints.c.thread_id == operation_id,
                 )
                 .with_for_update()
@@ -256,11 +251,7 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
                 last_error_fingerprint=None,
             )
             attention_row = connection.execute(
-                sa.select(attention_items)
-                .where(
-                    attention_items.c.tenant_id == self._scope_value.tenant_id,
-                    attention_items.c.installation_id
-                    == self._scope_value.installation_id,
+                select_scoped(attention_items, self._scope_value).where(
                     attention_items.c.attention_id
                     == UUID(chain.attention.attention_id),
                 )

@@ -14,13 +14,18 @@ from eva.adapters.postgres.action_chain_read_result_validation import (
     validate_action_chain_read_terminal,
 )
 from eva.adapters.postgres.action_chain_validation_common import (
+    connector_envelope,
+    latest_event,
+    select_scoped,
+    prepared_authority,
+    authority_rows,
+    worker_process_sha256,
     validate_prepared_claim,
 )
 from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
     operational_checkpoints,
-    operational_events,
 )
 from eva.application.action_chain import (
     action_chain_step_operation_id,
@@ -29,7 +34,6 @@ from eva.contracts.canonical_json import (
     canonical_sha256,
     is_lowercase_sha256 as _is_sha256,
 )
-from eva.contracts.connector import ConnectorEnvelope
 from eva.contracts.connector_rpc import (
     ConnectorInitializeRequest,
     ConnectorInvokeRequest,
@@ -45,10 +49,6 @@ from eva.contracts.execution import (
 from eva.contracts.planning import ModelDecision, ValidatedPlan
 
 
-capability_activations = metadata.tables["eva_core.capability_activations"]
-capability_manifests = metadata.tables["eva_core.capability_manifests"]
-connector_bindings = metadata.tables["eva_core.connector_bindings"]
-policy_pack_versions = metadata.tables["eva_core.policy_pack_versions"]
 read_attempts = metadata.tables["eva_effects.read_attempts"]
 read_intents = metadata.tables["eva_effects.read_intents"]
 read_observations = metadata.tables["eva_effects.read_observations"]
@@ -71,9 +71,7 @@ def validate_action_chain_read(
     """Validate the prepared intent and its optional authorization fence."""
 
     intent_row = connection.execute(
-        sa.select(read_intents).where(
-            read_intents.c.tenant_id == scope.tenant_id,
-            read_intents.c.installation_id == scope.installation_id,
+        select_scoped(read_intents, scope).where(
             read_intents.c.read_intent_id == stored.read_intent_id,
         )
     ).one_or_none()
@@ -83,19 +81,7 @@ def validate_action_chain_read(
         intent = ReadIntent.model_validate(intent_row.payload)
     except ValueError as error:
         raise corrupt("prepared read intent is invalid") from error
-    action = next(
-        (item for item in decision.actions if item.action_id == step.step_id), None
-    )
-    descriptor = next(
-        (
-            item
-            for item in authority_snapshot.get("descriptors", [])
-            if isinstance(item, dict) and item.get("operation") == step.operation
-        ),
-        None,
-    )
-    if action is None or descriptor is None:
-        raise corrupt("prepared read authority is absent")
+    action, descriptor = prepared_authority(decision, authority_snapshot, step, "read", corrupt)
     expected_intent_id = uuid5(stored.plan_step_id, "read-intent:v1")
     expected_query_sha256 = canonical_sha256(action.arguments)
     expected_scope_payload = {
@@ -149,49 +135,7 @@ def validate_action_chain_read(
     ):
         raise corrupt("prepared read intent binding differs")
 
-    activation = connection.execute(
-        sa.select(capability_activations).where(
-            capability_activations.c.tenant_id == scope.tenant_id,
-            capability_activations.c.installation_id == scope.installation_id,
-            capability_activations.c.activation_id
-            == intent_row.capability_activation_id,
-        )
-    ).one_or_none()
-    manifest = (
-        None
-        if activation is None
-        else connection.execute(
-            sa.select(capability_manifests).where(
-                capability_manifests.c.tenant_id == scope.tenant_id,
-                capability_manifests.c.installation_id == scope.installation_id,
-                capability_manifests.c.capability_manifest_id
-                == activation.capability_manifest_id,
-            )
-        ).one_or_none()
-    )
-    binding = (
-        None
-        if activation is None
-        else connection.execute(
-            sa.select(connector_bindings).where(
-                connector_bindings.c.tenant_id == scope.tenant_id,
-                connector_bindings.c.installation_id == scope.installation_id,
-                connector_bindings.c.binding_id == activation.connector_binding_id,
-            )
-        ).one_or_none()
-    )
-    policy = (
-        None
-        if activation is None
-        else connection.execute(
-            sa.select(policy_pack_versions).where(
-                policy_pack_versions.c.tenant_id == scope.tenant_id,
-                policy_pack_versions.c.installation_id == scope.installation_id,
-                policy_pack_versions.c.policy_id == activation.policy_id,
-                policy_pack_versions.c.policy_version == activation.policy_pack_version,
-            )
-        ).one_or_none()
-    )
+    activation, manifest, binding, policy = authority_rows(connection, scope, intent_row)
     try:
         manifest_payload = CapabilityManifest.model_validate(
             None if manifest is None else manifest.payload
@@ -250,10 +194,7 @@ def validate_action_chain_read(
         "read_intent_payload_sha256": canonical_sha256(intent),
     }
     attempt_rows = connection.execute(
-        sa.select(read_attempts)
-        .where(
-            read_attempts.c.tenant_id == scope.tenant_id,
-            read_attempts.c.installation_id == scope.installation_id,
+        select_scoped(read_attempts, scope).where(
             read_attempts.c.read_intent_id == expected_intent_id,
         )
         .order_by(read_attempts.c.ordinal)
@@ -319,31 +260,14 @@ def validate_authorized_action_chain_read(
     authorized_attempt = attempt.model_copy(
         update={"state": "dispatch_authorized", "response_sha256": None}
     )
-    process_spec_sha256 = _worker_process_sha256(
-        credential_grant.worker_id, corrupt=corrupt
+    process_spec_sha256 = worker_process_sha256(
+        credential_grant.worker_id, "read", corrupt=corrupt
     )
-    envelope = ConnectorEnvelope.model_validate(
-        {
-            "schema_version": 1,
-            "contract": "ConnectorEnvelope/v1",
-            "installation_id": str(scope.installation_id),
-            "tenant_id": str(scope.tenant_id),
-            "request_id": str(uuid5(expected_attempt_id, "connector-invoke:v1")),
-            "correlation_id": str(uuid5(expected_attempt_id, "correlation:v1")),
-            "episode_id": plan.episode_id,
-            "generation": plan.generation,
-            "connector_id": binding.provider_id,
-            "connector_binding_id": binding.binding_id,
-            "capability_id": intent.capability_id,
-            "operation": intent.operation,
-            "resource_scope": intent.resource_scope.model_dump(mode="json"),
-            "deadline": intent.deadline,
-            "request_payload_sha256": intent.query_sha256,
-            "connector_manifest_sha256": attempt.connector_manifest_sha256,
-            "capability_grant_id": capability_grant.grant_id,
-            "credential_grant_id": credential_grant.credential_grant_id,
-            "request_payload": action_arguments,
-        }
+    envelope = connector_envelope(
+        scope, plan, intent, binding, capability_grant, credential_grant, action_arguments,
+        request_id=str(uuid5(expected_attempt_id, "connector-invoke:v1")),
+        correlation_id=str(uuid5(expected_attempt_id, "correlation:v1")),
+        manifest_sha256=attempt.connector_manifest_sha256,
     )
     initialize = ConnectorInitializeRequest.model_validate(
         {
@@ -510,19 +434,10 @@ def validate_authorized_action_chain_read(
         "request_sha256": attempt.request_sha256,
     }
     latest = connection.execute(
-        sa.select(operational_events)
-        .where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
-            operational_events.c.thread_id == operation_id,
-        )
-        .order_by(operational_events.c.sequence.desc())
-        .limit(1)
+        latest_event(scope, operation_id)
     ).one()
     checkpoint = connection.execute(
-        sa.select(operational_checkpoints).where(
-            operational_checkpoints.c.tenant_id == scope.tenant_id,
-            operational_checkpoints.c.installation_id == scope.installation_id,
+        select_scoped(operational_checkpoints, scope).where(
             operational_checkpoints.c.thread_id == operation_id,
         )
     ).one()
@@ -594,14 +509,6 @@ def validate_authorized_action_chain_read(
     return attempt
 
 
-
-
-def _worker_process_sha256(worker_id: str, *, corrupt: type[RuntimeError]) -> str:
-    prefix = "connector-worker:"
-    value = worker_id[len(prefix) :] if worker_id.startswith(prefix) else ""
-    if not _is_sha256(value):
-        raise corrupt("authorized read worker pin is invalid")
-    return value
 
 
 def _read_invoke_method(intent: ReadIntent) -> str:

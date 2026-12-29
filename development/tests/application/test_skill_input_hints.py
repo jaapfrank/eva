@@ -356,3 +356,15 @@ def test_missing_compound_identifier_cannot_suggest_unrelated_label(camera, targ
     context = camera.active_context(replace(SOURCE, text=f"Gebruik {target} als dozenteller."))
     assert not any(isinstance(line, SkillInputHint) for line in context)
     assert CID not in str(context)
+
+
+def test_repeated_worker_context_keeps_one_skill_policy_for_verified_hint():
+    from eva.application.skill_guidance import background_guidance
+
+    tools = (BUILD, "use_connector_tool")
+    context = skill_instructions((SkillInputHint("match"),), tools, voice=False)
+    assert skill_instructions(context, tools, voice=False) == context
+    more = background_guidance(tools, context, draft_only=False)
+    assert context.count(REUSE_GUIDANCE) == 1
+    assert DEVELOPMENT_GUIDANCE not in more
+    assert any("discover_connector_tools" in line for line in more)

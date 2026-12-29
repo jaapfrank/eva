@@ -335,17 +335,20 @@ def test_completed_idle_reflection_survives_restart_and_binds_later_model_contex
     from types import SimpleNamespace
     from tests.model.test_pydantic_conversation_model import _turn
     from eva.application.conversation import begin_current_model_request, observe_model_requests, ConversationModelUsage
+    # This module shares a database. Isolate the daily allowance from the exhaustion test.
+    now = NOW + timedelta(days=2)
     governor = _governor(resource_engine)
     turn = replace(_turn(), tenant_id=TENANT, installation_id=INSTALLATION)
     admission = governor.admit_background_reflection(tenant_id=TENANT,
-        installation_id=INSTALLATION, principal_id=turn.principal_id, now=NOW)
+        installation_id=INSTALLATION, principal_id=turn.principal_id, now=now)
     digest = hashlib.sha256('Een compacte onderbouwde stijlspiegel.'.encode()).hexdigest()
+    assert admission.admitted
     receipt = SimpleNamespace(bank_id='bank:private-test', mental_model_id='mirror:test',
         operation_id='operation:settled', disposition='refreshed',
         before_content_sha256='a'*64, after_content_sha256=digest,
         source_evidence_sha256='b'*64, source_fact_count=2)
     kwargs = dict(tenant_id=TENANT, installation_id=INSTALLATION,
-        principal_id=turn.principal_id, admission=admission, receipt=receipt, now=NOW)
+        principal_id=turn.principal_id, admission=admission, receipt=receipt, now=now)
     governor.record_reflection_completed(**kwargs)
     restarted = _governor(resource_engine)
     restarted.record_reflection_completed(**kwargs)
@@ -376,16 +379,19 @@ def test_completed_idle_reflection_survives_restart_and_binds_later_model_contex
 
 def test_completed_reflection_readback_loss_does_not_claim_changed_understanding(resource_engine):
     from types import SimpleNamespace
+    # This module shares a database. Isolate the daily allowance from the exhaustion test.
+    now = NOW + timedelta(days=3)
     governor = _governor(resource_engine)
     principal = 'person:readback-loss'
     admission = governor.admit_background_reflection(tenant_id=TENANT,
-        installation_id=INSTALLATION, principal_id=principal, now=NOW)
+        installation_id=INSTALLATION, principal_id=principal, now=now)
+    assert admission.admitted
     receipt = SimpleNamespace(bank_id='bank:test', mental_model_id='mirror:test',
         operation_id='operation:readback-loss', disposition='refreshed',
         before_content_sha256='c'*64, after_content_sha256=None,
         source_evidence_sha256=None, source_fact_count=0, observation_error_type='d'*64)
     governor.record_reflection_completed(tenant_id=TENANT, installation_id=INSTALLATION,
-        principal_id=principal, admission=admission, receipt=receipt, now=NOW)
+        principal_id=principal, admission=admission, receipt=receipt, now=now)
     thread = 'memory-reflection:' + hashlib.sha256(principal.encode()).hexdigest() + ':' + hashlib.sha256(receipt.operation_id.encode()).hexdigest()
     data = governor._timeline.events(thread)[0].payload['data']
     assert data['after_content_sha256'] is None and data['source_fact_count'] == 0

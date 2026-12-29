@@ -246,3 +246,28 @@ def test_one_example_cannot_cancel_a_stronger_competing_centroid(store, monkeypa
     with patch.object(bridge, "get_native_rust_lib", return_value=None):
         assert actual == store.match_pcm(bytes(32000))
     assert actual["reason"] == "ambiguous_household" and "member_id" not in actual
+
+
+@pytest.mark.parametrize("dim,space", [(64, "dsp64"), (192, "ecapa192"), (256, "sherpa256"), (512, "sherpa512")])
+def test_direct_speaker_vector_preserves_space_and_normalization(store, dim, space):
+    # The persisted centroid is rounded, but the live query must keep full precision.
+    values = [1, -3.0, 7] + [0.0] * (dim - 3)
+    expected = tuple(v / (59 ** 0.5) for v in values)
+    assert bio._biometrics().speaker_embedding(tuple(values)) == (space, expected)
+    assert store.enroll_embedding(member_id="first", embedding=values)["space"] == space
+    with patch.object(store, "_match_vector", return_value={}) as score:
+        now = bio._utc_now(None)
+        store.match_embedding(values, now=now)
+        score.assert_called_once_with(expected, space=space, now=now)
+
+
+@pytest.mark.parametrize("bad", [True, "1", None, float("inf"), float("nan"), 1e-9, 1e300, 0])
+def test_bad_speaker_input_cannot_replace_reference(store, bad):
+    enroll(store)
+    before = store.state_file.read_bytes()
+    values = [bad] + [0.0] * 63
+    with pytest.raises(ValueError):
+        store.enroll_embedding(member_id="first", embedding=values)
+    with pytest.raises(ValueError):
+        store.match_embedding(values)
+    assert store.state_file.read_bytes() == before

@@ -16,6 +16,11 @@ from eva.adapters.postgres.action_chain_effect_state_validation import (
     reconstruct_action_chain_effect_state,
 )
 from eva.adapters.postgres.action_chain_validation_common import (
+    connector_envelope,
+    select_scoped,
+    prepared_authority,
+    authority_rows,
+    worker_process_sha256,
     validate_prepared_claim,
 )
 from eva.adapters.postgres.catalog import metadata
@@ -34,7 +39,6 @@ from eva.contracts.canonical_json import (
     canonical_sha256,
     is_lowercase_sha256 as _is_sha256,
 )
-from eva.contracts.connector import ConnectorEnvelope
 from eva.contracts.execution import (
     CapabilityGrant,
     CapabilityManifest,
@@ -46,10 +50,6 @@ from eva.contracts.execution import (
 from eva.contracts.planning import ModelDecision, ValidatedPlan
 
 
-capability_activations = metadata.tables["eva_core.capability_activations"]
-capability_manifests = metadata.tables["eva_core.capability_manifests"]
-connector_bindings = metadata.tables["eva_core.connector_bindings"]
-policy_pack_versions = metadata.tables["eva_core.policy_pack_versions"]
 effect_intents = metadata.tables["eva_effects.effect_intents"]
 effect_attempts = metadata.tables["eva_effects.effect_attempts"]
 effect_receipts = metadata.tables["eva_effects.effect_receipts"]
@@ -72,9 +72,7 @@ def validate_action_chain_effect(
     """Require one prepared effect to remain exactly bound and undispatched."""
 
     intent_row = connection.execute(
-        sa.select(effect_intents).where(
-            effect_intents.c.tenant_id == scope.tenant_id,
-            effect_intents.c.installation_id == scope.installation_id,
+        select_scoped(effect_intents, scope).where(
             effect_intents.c.effect_intent_id == stored.effect_intent_id,
         )
     ).one_or_none()
@@ -84,19 +82,7 @@ def validate_action_chain_effect(
         intent = EffectIntent.model_validate(intent_row.payload)
     except ValueError as error:
         raise corrupt("prepared effect intent is invalid") from error
-    action = next(
-        (item for item in decision.actions if item.action_id == step.step_id), None
-    )
-    descriptor = next(
-        (
-            item
-            for item in authority_snapshot.get("descriptors", [])
-            if isinstance(item, dict) and item.get("operation") == step.operation
-        ),
-        None,
-    )
-    if action is None or descriptor is None:
-        raise corrupt("prepared effect authority is absent")
+    action, descriptor = prepared_authority(decision, authority_snapshot, step, "effect", corrupt)
     try:
         verification = EffectVerificationProjection.from_authority_payload(
             descriptor.get("effect_verification")
@@ -177,39 +163,8 @@ def validate_action_chain_effect(
     ):
         raise corrupt("prepared effect intent binding differs")
 
-    activation = connection.execute(
-        sa.select(capability_activations).where(
-            capability_activations.c.tenant_id == scope.tenant_id,
-            capability_activations.c.installation_id == scope.installation_id,
-            capability_activations.c.activation_id
-            == intent_row.capability_activation_id,
-        )
-    ).one_or_none()
-    manifest_row = _authority_row(
-        connection,
-        capability_manifests,
-        scope,
-        "capability_manifest_id",
-        None if activation is None else activation.capability_manifest_id,
-    )
-    binding_row = _authority_row(
-        connection,
-        connector_bindings,
-        scope,
-        "binding_id",
-        None if activation is None else activation.connector_binding_id,
-    )
-    policy_row = (
-        None
-        if activation is None
-        else connection.execute(
-            sa.select(policy_pack_versions).where(
-                policy_pack_versions.c.tenant_id == scope.tenant_id,
-                policy_pack_versions.c.installation_id == scope.installation_id,
-                policy_pack_versions.c.policy_id == activation.policy_id,
-                policy_pack_versions.c.policy_version == activation.policy_pack_version,
-            )
-        ).one_or_none()
+    activation, manifest_row, binding_row, policy_row = authority_rows(
+        connection, scope, intent_row
     )
     try:
         manifest = CapabilityManifest.model_validate(
@@ -280,10 +235,7 @@ def validate_action_chain_effect(
         "plan_step_id": str(stored.plan_step_id),
     }
     attempts = connection.execute(
-        sa.select(effect_attempts)
-        .where(
-            effect_attempts.c.tenant_id == scope.tenant_id,
-            effect_attempts.c.installation_id == scope.installation_id,
+        select_scoped(effect_attempts, scope).where(
             effect_attempts.c.effect_intent_id == expected_intent_id,
         )
         .order_by(effect_attempts.c.ordinal)
@@ -389,32 +341,15 @@ def _validate_authorized_effect(
     expected_attempt_id = uuid5(UUID(intent.effect_intent_id), "effect-attempt:1")
     capability_grant_id = uuid5(expected_attempt_id, "capability-grant:v1")
     credential_grant_id = uuid5(expected_attempt_id, "credential-grant:v1")
-    process_spec_sha256 = _worker_process_sha256(
-        credential_grant.worker_id, corrupt=corrupt
+    process_spec_sha256 = worker_process_sha256(
+        credential_grant.worker_id, "effect", corrupt=corrupt
     )
     try:
-        envelope = ConnectorEnvelope.model_validate(
-            {
-                "schema_version": 1,
-                "contract": "ConnectorEnvelope/v1",
-                "installation_id": str(scope.installation_id),
-                "tenant_id": str(scope.tenant_id),
-                "request_id": intent.idempotency_key,
-                "correlation_id": str(uuid5(expected_attempt_id, "correlation:v1")),
-                "episode_id": plan.episode_id,
-                "generation": plan.generation,
-                "connector_id": binding.provider_id,
-                "connector_binding_id": binding.binding_id,
-                "capability_id": intent.capability_id,
-                "operation": intent.operation,
-                "resource_scope": intent.resource_scope.model_dump(mode="json"),
-                "deadline": intent.deadline,
-                "request_payload_sha256": intent.frozen_payload_sha256,
-                "connector_manifest_sha256": (stored_attempt.connector_manifest_sha256),
-                "capability_grant_id": capability_grant.grant_id,
-                "credential_grant_id": credential_grant.credential_grant_id,
-                "request_payload": action_arguments,
-            }
+        envelope = connector_envelope(
+            scope, plan, intent, binding, capability_grant, credential_grant, action_arguments,
+            request_id=intent.idempotency_key,
+            correlation_id=str(uuid5(expected_attempt_id, "correlation:v1")),
+            manifest_sha256=stored_attempt.connector_manifest_sha256,
         )
     except ValueError as error:
         raise corrupt("authorized effect envelope is invalid") from error
@@ -601,10 +536,7 @@ def _effect_history_event_data(
         return current_event_data
     operation_id = action_chain_step_operation_id(plan, logical_step_key)
     rows = connection.execute(
-        sa.select(operational_events)
-        .where(
-            operational_events.c.tenant_id == scope.tenant_id,
-            operational_events.c.installation_id == scope.installation_id,
+        select_scoped(operational_events, scope).where(
             operational_events.c.thread_id == operation_id,
         )
         .order_by(operational_events.c.sequence.desc())
@@ -677,34 +609,6 @@ def is_completed_action_chain_effect(
         and stored.revision == succeeded_revision
         and stored.updated_at >= stored.created_at
     )
-
-
-def _authority_row(
-    connection: sa.Connection,
-    table: sa.Table,
-    scope: TimelineScope,
-    key_name: str,
-    key_value: UUID | None,
-) -> sa.Row | None:
-    if key_value is None:
-        return None
-    return connection.execute(
-        sa.select(table).where(
-            table.c.tenant_id == scope.tenant_id,
-            table.c.installation_id == scope.installation_id,
-            table.c[key_name] == key_value,
-        )
-    ).one_or_none()
-
-
-
-
-def _worker_process_sha256(worker_id: str, *, corrupt: type[RuntimeError]) -> str:
-    prefix = "connector-worker:"
-    value = worker_id[len(prefix) :] if worker_id.startswith(prefix) else ""
-    if not _is_sha256(value):
-        raise corrupt("authorized effect worker pin is invalid")
-    return value
 
 
 __all__ = [

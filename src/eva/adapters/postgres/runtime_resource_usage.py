@@ -12,6 +12,11 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.operational_timeline import (
+    CHECKPOINT_EVENT_JOIN,
+    _state_from_row,
+    locked_checkpoint,
+    lock_timeline_key,
+    thread_filter,
     CheckpointConflict,
     CheckpointState,
     OperationalTimelineError,
@@ -516,6 +521,28 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
             raise OperationalTimelineError("memory storage event is malformed")
         return data
 
+    def _admission_data(self, connection: sa.Connection, thread_id: str) -> dict[str, object]:
+        row = connection.execute(
+            sa.select(operational_events.c.payload).where(
+                thread_filter(operational_events, self._scope_value, thread_id),
+                operational_events.c.sequence == 1,
+            )
+        ).one_or_none()
+        return self._first_data(None if row is None else row.payload)
+
+    def _active_reservations(self, *columns):
+        return (
+            sa.select(*columns)
+            .select_from(operational_events.join(operational_checkpoints, CHECKPOINT_EVENT_JOIN))
+            .where(
+                operational_events.c.tenant_id == self._scope_value.tenant_id,
+                operational_events.c.installation_id == self._scope_value.installation_id,
+                operational_events.c.sequence == 1,
+                operational_events.c.event_type == "MEMORY_STORAGE_RESERVED",
+                operational_checkpoints.c.phase.notin_(("memory_storage_blocked", "memory_storage_removed")),
+            )
+        )
+
     def _usage_pair(
         self,
         connection: sa.Connection,
@@ -524,37 +551,9 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
         scope_sha256: str | None = None,
     ) -> tuple[int, int]:
         data = operational_events.c.payload["data"]
-        statement = (
-            sa.select(
-                sa.func.count(),
-                sa.func.coalesce(
-                    sa.func.sum(sa.cast(data["content_bytes"].astext, sa.BigInteger)),
-                    0,
-                ),
-            )
-            .select_from(
-                operational_events.join(
-                    operational_checkpoints,
-                    sa.and_(
-                        operational_events.c.tenant_id
-                        == operational_checkpoints.c.tenant_id,
-                        operational_events.c.installation_id
-                        == operational_checkpoints.c.installation_id,
-                        operational_events.c.thread_id
-                        == operational_checkpoints.c.thread_id,
-                    ),
-                )
-            )
-            .where(
-                operational_events.c.tenant_id == self._scope_value.tenant_id,
-                operational_events.c.installation_id
-                == self._scope_value.installation_id,
-                operational_events.c.sequence == 1,
-                operational_events.c.event_type == "MEMORY_STORAGE_RESERVED",
-                operational_checkpoints.c.phase.notin_(
-                    ("memory_storage_blocked", "memory_storage_removed")
-                ),
-            )
+        statement = self._active_reservations(
+            sa.func.count(),
+            sa.func.coalesce(sa.func.sum(sa.cast(data["content_bytes"].astext, sa.BigInteger)), 0),
         )
         if scope_field is not None:
             if scope_sha256 is None:
@@ -606,36 +605,10 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
 
     def _active_legacy_reservations(self, connection: sa.Connection) -> int:
         data = operational_events.c.payload["data"]
-        return int(
-            connection.scalar(
-                sa.select(sa.func.count())
-                .select_from(
-                    operational_events.join(
-                        operational_checkpoints,
-                        sa.and_(
-                            operational_events.c.tenant_id
-                            == operational_checkpoints.c.tenant_id,
-                            operational_events.c.installation_id
-                            == operational_checkpoints.c.installation_id,
-                            operational_events.c.thread_id
-                            == operational_checkpoints.c.thread_id,
-                        ),
-                    )
-                )
-                .where(
-                    operational_events.c.tenant_id == self._scope_value.tenant_id,
-                    operational_events.c.installation_id
-                    == self._scope_value.installation_id,
-                    operational_events.c.sequence == 1,
-                    operational_events.c.event_type == "MEMORY_STORAGE_RESERVED",
-                    data["contract"].astext == "EvaMemoryStorageAdmission/v1",
-                    operational_checkpoints.c.phase.notin_(
-                        ("memory_storage_blocked", "memory_storage_removed")
-                    ),
-                )
-            )
-            or 0
+        statement = self._active_reservations(sa.func.count()).where(
+            data["contract"].astext == "EvaMemoryStorageAdmission/v1"
         )
+        return int(connection.scalar(statement) or 0)
 
     def _admission(
         self,
@@ -694,39 +667,15 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
 
         with self._engine.begin() as connection:
             self._scope(connection)
-            connection.execute(
-                sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                {
-                    "key": (
-                        f"{self._scope_value.tenant_id}:"
-                        f"{self._scope_value.installation_id}:"
-                        "memory-storage:installation"
-                    )
-                },
-            )
+            lock_timeline_key(connection, self._scope_value, "memory-storage:installation")
             existing = connection.execute(
                 sa.select(
                     operational_checkpoints.c.phase,
                     operational_events.c.payload,
                 )
-                .select_from(
-                    operational_checkpoints.join(
-                        operational_events,
-                        sa.and_(
-                            operational_checkpoints.c.tenant_id
-                            == operational_events.c.tenant_id,
-                            operational_checkpoints.c.installation_id
-                            == operational_events.c.installation_id,
-                            operational_checkpoints.c.thread_id
-                            == operational_events.c.thread_id,
-                        ),
-                    )
-                )
+                .select_from(operational_checkpoints.join(operational_events, CHECKPOINT_EVENT_JOIN))
                 .where(
-                    operational_checkpoints.c.tenant_id == self._scope_value.tenant_id,
-                    operational_checkpoints.c.installation_id
-                    == self._scope_value.installation_id,
-                    operational_checkpoints.c.thread_id == thread_id,
+                    thread_filter(operational_checkpoints, self._scope_value, thread_id),
                     operational_events.c.sequence == 1,
                 )
             ).one_or_none()
@@ -1064,19 +1013,9 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
         retained = False
         with self._engine.begin() as connection:
             self._scope(connection)
-            connection.execute(sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                {"key": f"{self._scope_value.tenant_id}:{self._scope_value.installation_id}:memory-storage:installation"})
-            row = connection.execute(sa.select(operational_checkpoints).where(
-                operational_checkpoints.c.tenant_id == self._scope_value.tenant_id,
-                operational_checkpoints.c.installation_id == self._scope_value.installation_id,
-                operational_checkpoints.c.thread_id == thread_id,
-            ).with_for_update()).one_or_none()
-            initial = connection.execute(sa.select(operational_events.c.payload).where(
-                operational_events.c.tenant_id == self._scope_value.tenant_id,
-                operational_events.c.installation_id == self._scope_value.installation_id,
-                operational_events.c.thread_id == thread_id, operational_events.c.sequence == 1,
-            )).one_or_none()
-            data = self._first_data(None if initial is None else initial.payload)
+            lock_timeline_key(connection, self._scope_value, "memory-storage:installation")
+            row = locked_checkpoint(connection, self._scope_value, thread_id)
+            data = self._admission_data(connection, thread_id)
             if (row is None or data.get("contract") != "EvaMemoryStorageAdmission/v2"
                     or data.get("admitted") is not True
                     or data.get("document_sha256") != document_sha256
@@ -1110,9 +1049,7 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
             else:
                 from eva.adapters.postgres.memory_outbox import conversation_memory_document_from_outbox_data
                 source = connection.execute(sa.select(operational_events.c.payload).where(
-                    operational_events.c.tenant_id == self._scope_value.tenant_id,
-                    operational_events.c.installation_id == self._scope_value.installation_id,
-                    operational_events.c.thread_id == f"memory-retain:{document_sha256}",
+                    thread_filter(operational_events, self._scope_value, f"memory-retain:{document_sha256}"),
                     operational_events.c.sequence == 1,
                     operational_events.c.event_type == "MEMORY_RETAIN_QUEUED",
                 )).one_or_none()
@@ -1160,58 +1097,12 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
         thread_id = f"memory-storage:{document_sha256}"
         with self._engine.begin() as connection:
             self._scope(connection)
-            connection.execute(
-                sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                {
-                    "key": (
-                        f"{self._scope_value.tenant_id}:"
-                        f"{self._scope_value.installation_id}:"
-                        "memory-storage:installation"
-                    )
-                },
-            )
-            row = connection.execute(
-                sa.select(operational_checkpoints)
-                .where(
-                    operational_checkpoints.c.tenant_id == self._scope_value.tenant_id,
-                    operational_checkpoints.c.installation_id
-                    == self._scope_value.installation_id,
-                    operational_checkpoints.c.thread_id == thread_id,
-                )
-                .with_for_update()
-            ).one_or_none()
+            lock_timeline_key(connection, self._scope_value, "memory-storage:installation")
+            row = locked_checkpoint(connection, self._scope_value, thread_id)
             if row is None:
                 raise OperationalTimelineError("memory erasure target does not exist")
-            state = CheckpointState(
-                thread_id=str(row.thread_id),
-                checkpoint_id=str(row.checkpoint_id),
-                operation_id=(
-                    None if row.operation_id is None else str(row.operation_id)
-                ),
-                phase=str(row.phase),  # type: ignore[arg-type]
-                status=str(row.status),  # type: ignore[arg-type]
-                retry_count=int(row.retry_count),
-                last_error_fingerprint=(
-                    None
-                    if row.last_error_fingerprint is None
-                    else bytes(row.last_error_fingerprint).hex()
-                ),
-                deadline=row.deadline,
-                revision=int(row.revision),
-                updated_at=row.updated_at,
-            )
-            initial = connection.execute(
-                sa.select(operational_events.c.payload).where(
-                    operational_events.c.tenant_id == self._scope_value.tenant_id,
-                    operational_events.c.installation_id
-                    == self._scope_value.installation_id,
-                    operational_events.c.thread_id == thread_id,
-                    operational_events.c.sequence == 1,
-                )
-            ).one_or_none()
-            initial_data = self._first_data(
-                None if initial is None else initial.payload
-            )
+            state = _state_from_row(row)
+            initial_data = self._admission_data(connection, thread_id)
             if (
                 initial_data.get("contract") != "EvaMemoryStorageAdmission/v2"
                 or initial_data.get("document_sha256") != document_sha256
@@ -1348,31 +1239,11 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
                 .with_for_update(skip_locked=True)
             ).all()
             for row in rows:
-                state = CheckpointState(
-                    thread_id=str(row.thread_id),
-                    checkpoint_id=str(row.checkpoint_id),
-                    operation_id=(
-                        None if row.operation_id is None else str(row.operation_id)
-                    ),
-                    phase=str(row.phase),  # type: ignore[arg-type]
-                    status=str(row.status),  # type: ignore[arg-type]
-                    retry_count=int(row.retry_count),
-                    last_error_fingerprint=(
-                        None
-                        if row.last_error_fingerprint is None
-                        else bytes(row.last_error_fingerprint).hex()
-                    ),
-                    deadline=row.deadline,
-                    revision=int(row.revision),
-                    updated_at=row.updated_at,
-                )
+                state = _state_from_row(row)
                 retained_row = connection.execute(
                     sa.select(operational_events.c.payload)
                     .where(
-                        operational_events.c.tenant_id == self._scope_value.tenant_id,
-                        operational_events.c.installation_id
-                        == self._scope_value.installation_id,
-                        operational_events.c.thread_id == state.thread_id,
+                        thread_filter(operational_events, self._scope_value, state.thread_id),
                         operational_events.c.event_type.in_(("MEMORY_STORAGE_RETAINED", "MEMORY_STORAGE_PENDING_ERASURE_CLAIMED")),
                     )
                     .order_by(operational_events.c.sequence.desc())
@@ -1387,18 +1258,7 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
                 explicit_principal_sha256, source_message_id = (
                     self._explicit_erasure_bindings(state.thread_id)
                 )
-                admission_row = connection.execute(
-                    sa.select(operational_events.c.payload).where(
-                        operational_events.c.tenant_id == self._scope_value.tenant_id,
-                        operational_events.c.installation_id
-                        == self._scope_value.installation_id,
-                        operational_events.c.thread_id == state.thread_id,
-                        operational_events.c.sequence == 1,
-                    )
-                ).one_or_none()
-                admission_data = self._first_data(
-                    None if admission_row is None else admission_row.payload
-                )
+                admission_data = self._admission_data(connection, state.thread_id)
                 principal_sha256 = admission_data.get("principal_sha256")
                 if data.get("contract") == "EvaMemoryStoragePendingErasure/v1" and any(
                     admission_data.get(key) != data.get(key)

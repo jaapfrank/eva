@@ -63,19 +63,13 @@ impl Reference<'_> {
 // matches json.loads; the ordinary serde_json f64 fast path may differ by 1 ulp.
 fn normalize(raw: &RawValue, buf: &mut [f64]) -> Option<()> {
     let mut parts = raw.get().strip_prefix('[')?.strip_suffix(']')?.split(',');
-    let mut sq = 0.;
     for x in buf.iter_mut() {
         *x = parts.next()?.trim().parse::<f64>().ok()?;
-        sq += *x * *x;
     }
-    let norm: f64 = sq.sqrt();
-    if parts.next().is_some() || !norm.is_finite() || norm <= 1e-9 {
+    if parts.next().is_some() {
         return None;
     }
-    for x in buf {
-        *x /= norm;
-    }
-    Some(())
+    super::enroll::normalize(buf)
 }
 
 pub(super) fn dot(x: &[f64], y: &[f64]) -> f64 {

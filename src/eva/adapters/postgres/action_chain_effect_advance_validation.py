@@ -7,6 +7,8 @@ from uuid import UUID
 
 import sqlalchemy as sa
 
+from eva.adapters.postgres.action_chain_validation_common import select_scoped
+
 from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import TimelineScope
 from eva.application.action_chain_effect_advances import (
@@ -39,9 +41,7 @@ def project_stored_action_chain_effect_proof(
     """Require one immutable readback and independently recompare its state."""
 
     rows = connection.execute(
-        sa.select(effect_readbacks).where(
-            effect_readbacks.c.tenant_id == scope.tenant_id,
-            effect_readbacks.c.installation_id == scope.installation_id,
+        select_scoped(effect_readbacks, scope).where(
             effect_readbacks.c.effect_intent_id == effect_intent_id,
         )
     ).all()
@@ -49,9 +49,7 @@ def project_stored_action_chain_effect_proof(
         raise corrupt("effect completion readback cardinality differs")
     row = rows[0]
     observation_row = connection.execute(
-        sa.select(read_observations).where(
-            read_observations.c.tenant_id == scope.tenant_id,
-            read_observations.c.installation_id == scope.installation_id,
+        select_scoped(read_observations, scope).where(
             read_observations.c.read_attempt_id == row.read_attempt_id,
         )
     ).one_or_none()

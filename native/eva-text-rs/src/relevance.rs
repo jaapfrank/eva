@@ -496,6 +496,25 @@ pub fn direct_tools(
 // receipt reopens the authorized catalog, including after an empty search.
 // Never defer cancellation, voice controls or unrecognized extensions here.
 const SECONDARY_TOOLS: &[&str] = &[
+    "schedule_digital_work",
+    "cronjob_manage",
+    "prepare_eva_email",
+    "list_email_messages",
+    "read_email_message",
+    "create_home_assistant_advanced_state_automation",
+    "beheer_dagelijkse_automatiseringen",
+    "beheer_gezins_kennisbank",
+    "beheer_gezinsbord",
+    "maak_en_publiceer_creatie",
+    "register_own_contribution",
+    "manage_holostage",
+    "send_camera_photo",
+    "improve_isolated_repository",
+    "read_recent_activity",
+    "search_delegated_work",
+    "list_delegated_work",
+    "get_delegated_work",
+    "resume_delegated_work",
     "save_workspace_document",
     "read_workspace_document",
     "list_workspace_directory",
@@ -590,7 +609,7 @@ pub fn compact_catalog<'p>(
     }
     // Only the first phase of a private turn can omit extra schemas. A
     // connector-only lookup cannot stand in for general tool discovery.
-    let first = search && preferred.is_some() && !receipts.is_truthy()?;
+    let first = !background && search && preferred.is_some() && !receipts.is_truthy()?;
     let mut local = Vec::new();
     let mut kept = Vec::with_capacity(names.len());
     for name in names.iter().map(String::as_str) {

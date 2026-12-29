@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 from typing import Any, Iterator, Literal
+from eva.adapters.postgres.scope import _ScopedIds
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import sqlalchemy as sa
@@ -175,6 +176,36 @@ class TimelineNotFound(OperationalTimelineError):
 class TimelineScope:
     tenant_id: UUID
     installation_id: UUID
+
+
+def thread_filter(table: sa.Table, scope: TimelineScope | _ScopedIds, thread_id: str):
+    return sa.and_(
+        table.c.tenant_id == scope.tenant_id,
+        table.c.installation_id == scope.installation_id,
+        table.c.thread_id == thread_id,
+    )
+
+
+CHECKPOINT_EVENT_JOIN = sa.and_(
+    operational_checkpoints.c.tenant_id == operational_events.c.tenant_id,
+    operational_checkpoints.c.installation_id == operational_events.c.installation_id,
+    operational_checkpoints.c.thread_id == operational_events.c.thread_id,
+)
+
+
+def lock_timeline_key(connection: sa.Connection, scope: TimelineScope | _ScopedIds, key: str) -> None:
+    connection.execute(
+        sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"{scope.tenant_id}:{scope.installation_id}:{key}"},
+    )
+
+
+def locked_checkpoint(connection: sa.Connection, scope: TimelineScope | _ScopedIds, thread_id: str):
+    return connection.execute(
+        sa.select(operational_checkpoints)
+        .where(thread_filter(operational_checkpoints, scope, thread_id))
+        .with_for_update()
+    ).one_or_none()
 
 
 def external_timeline_scope(
@@ -385,9 +416,7 @@ class PostgresOperationalTimeline:
                 last_payload = (
                     sa.select(operational_events.c.payload)
                     .where(
-                        operational_events.c.tenant_id == self._scope_value.tenant_id,
-                        operational_events.c.installation_id == self._scope_value.installation_id,
-                        operational_events.c.thread_id == thread_id,
+                        thread_filter(operational_events, self._scope_value, thread_id),
                     )
                     .order_by(operational_events.c.sequence.desc())
                     .limit(1)
@@ -398,11 +427,7 @@ class PostgresOperationalTimeline:
                     # snapshot. Two READ COMMITTED reads can straddle a valid
                     # concurrent transition and falsely report corruption.
                     sa.select(operational_checkpoints, last_payload.label("timeline_payload")).where(
-                        operational_checkpoints.c.tenant_id
-                        == self._scope_value.tenant_id,
-                        operational_checkpoints.c.installation_id
-                        == self._scope_value.installation_id,
-                        operational_checkpoints.c.thread_id == thread_id,
+                        thread_filter(operational_checkpoints, self._scope_value, thread_id),
                     )
                 ).one_or_none()
                 if row is None:
@@ -420,7 +445,6 @@ class PostgresOperationalTimeline:
         scoped transaction and cannot straddle a concurrent append or erasure.
         This is a fresh read, not a cache or execution authorization.
         """
-        checkpoint = operational_checkpoints.c
         history = operational_events.c
         with self._engine.connect() as connection:
             transaction = connection.begin()
@@ -431,13 +455,9 @@ class PostgresOperationalTimeline:
                     *(column.label("history_" + column.name) for column in history),
                 ).select_from(operational_checkpoints.outerjoin(
                     operational_events,
-                    sa.and_(checkpoint.tenant_id == history.tenant_id,
-                            checkpoint.installation_id == history.installation_id,
-                            checkpoint.thread_id == history.thread_id),
+                    CHECKPOINT_EVENT_JOIN,
                 )).where(
-                    checkpoint.tenant_id == self._scope_value.tenant_id,
-                    checkpoint.installation_id == self._scope_value.installation_id,
-                    checkpoint.thread_id == thread_id,
+                    thread_filter(operational_checkpoints, self._scope_value, thread_id),
                 ).order_by(history.sequence)).all()
                 if not rows:
                     raise TimelineNotFound("thread does not exist")
@@ -457,10 +477,7 @@ class PostgresOperationalTimeline:
                 rows = connection.execute(
                     sa.select(operational_events)
                     .where(
-                        operational_events.c.tenant_id == self._scope_value.tenant_id,
-                        operational_events.c.installation_id
-                        == self._scope_value.installation_id,
-                        operational_events.c.thread_id == thread_id,
+                        thread_filter(operational_events, self._scope_value, thread_id),
                     )
                     .order_by(operational_events.c.sequence)
                 ).all()
@@ -598,22 +615,11 @@ class PostgresOperationalTimeline:
         _require_identifier(thread_id, "thread_id")
         with self._engine.begin() as connection:
             self._scope(connection)
-            connection.execute(
-                sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                {
-                    "key": (
-                        f"{self._scope_value.tenant_id}:"
-                        f"{self._scope_value.installation_id}:{thread_id}"
-                    )
-                },
-            )
+            lock_timeline_key(connection, self._scope_value, thread_id)
             event_row = connection.execute(
                 sa.select(operational_events)
                 .where(
-                    operational_events.c.tenant_id == self._scope_value.tenant_id,
-                    operational_events.c.installation_id
-                    == self._scope_value.installation_id,
-                    operational_events.c.thread_id == thread_id,
+                    thread_filter(operational_events, self._scope_value, thread_id),
                 )
                 .order_by(operational_events.c.sequence.desc())
                 .limit(1)
@@ -624,10 +630,7 @@ class PostgresOperationalTimeline:
             existing = connection.execute(
                 sa.select(operational_checkpoints.c.thread_id)
                 .where(
-                    operational_checkpoints.c.tenant_id == self._scope_value.tenant_id,
-                    operational_checkpoints.c.installation_id
-                    == self._scope_value.installation_id,
-                    operational_checkpoints.c.thread_id == thread_id,
+                    thread_filter(operational_checkpoints, self._scope_value, thread_id),
                 )
                 .with_for_update()
             ).one_or_none()
@@ -644,11 +647,7 @@ class PostgresOperationalTimeline:
                 connection.execute(
                     sa.update(operational_checkpoints)
                     .where(
-                        operational_checkpoints.c.tenant_id
-                        == self._scope_value.tenant_id,
-                        operational_checkpoints.c.installation_id
-                        == self._scope_value.installation_id,
-                        operational_checkpoints.c.thread_id == thread_id,
+                        thread_filter(operational_checkpoints, self._scope_value, thread_id),
                     )
                     .values(**values)
                 )
@@ -754,15 +753,7 @@ def transition_timeline_thread(
     if last_error_fingerprint is not None:
         _require_sha256(last_error_fingerprint)
 
-    row = connection.execute(
-        sa.select(operational_checkpoints)
-        .where(
-            operational_checkpoints.c.tenant_id == scope.tenant_id,
-            operational_checkpoints.c.installation_id == scope.installation_id,
-            operational_checkpoints.c.thread_id == thread_id,
-        )
-        .with_for_update()
-    ).one_or_none()
+    row = locked_checkpoint(connection, scope, thread_id)
     if row is None:
         raise TimelineNotFound("thread does not exist")
     if int(row.revision) != expected_revision:
@@ -799,9 +790,7 @@ def transition_timeline_thread(
         int(
             connection.scalar(
                 sa.select(sa.func.max(operational_events.c.sequence)).where(
-                    operational_events.c.tenant_id == scope.tenant_id,
-                    operational_events.c.installation_id == scope.installation_id,
-                    operational_events.c.thread_id == thread_id,
+                    thread_filter(operational_events, scope, thread_id),
                 )
             )
         )
@@ -819,9 +808,7 @@ def transition_timeline_thread(
     result = connection.execute(
         sa.update(operational_checkpoints)
         .where(
-            operational_checkpoints.c.tenant_id == scope.tenant_id,
-            operational_checkpoints.c.installation_id == scope.installation_id,
-            operational_checkpoints.c.thread_id == thread_id,
+            thread_filter(operational_checkpoints, scope, thread_id),
             operational_checkpoints.c.revision == expected_revision,
         )
         .values(**_timeline().timeline_values(state))

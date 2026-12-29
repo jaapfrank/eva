@@ -228,7 +228,10 @@ fn background_guidance<'p>(
             relevante documentatie en pas die binnen het mandaat toe.",
     ];
     let connector = has("use_connector_tool");
-    if (connector || has("build_and_run_capability")) && !context.contains(development)? {
+    if (connector || has("build_and_run_capability"))
+        && !context.contains(development)?
+        && !context.contains(py.import("eva.application.skill_guidance")?.getattr("REUSE_GUIDANCE")?)?
+    {
         lines.push(development);
     }
     if connector && !has("use_vault_service") {

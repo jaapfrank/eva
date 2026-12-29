@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import os
 from pathlib import Path
-import stat
 from typing import Callable, Literal
 
 from eva.application.installer import InstallerUseCaseError, InstallerUserInputError
@@ -21,8 +20,10 @@ from eva.contracts.canonical_json import canonical_json_bytes, require_canonical
 from eva.operations.identity_pack_lifecycle import IdentityPackLifecycleError
 from eva.operations.installer_identity_storage import (
     atomic_write_private,
+    private_file_metadata,
     read_private_artifact,
 )
+from eva.operations.private_file_owner import create_private_fd, sync_directory, write_and_close
 from eva.operations.installer_safety import (
     owner_only_lock,
     require_owner_only_directory,
@@ -108,44 +109,10 @@ def _private_directory(path: Path, *, label: str) -> None:
     )
 
 
-def _secret_metadata(path: Path) -> os.stat_result:
-    try:
-        metadata = path.lstat()
-    except OSError as exc:
-        raise InstallerSecretStoreError("installer secret file is unavailable") from exc
-    if (
-        stat.S_ISLNK(metadata.st_mode)
-        or not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_uid != os.geteuid()
-        or metadata.st_mode & 0o077
-        or metadata.st_nlink != 1
-        or not _MIN_SECRET_BYTES <= metadata.st_size <= _MAX_SECRET_BYTES
-    ):
-        raise InstallerSecretStoreError(
-            "installer secret file is not a private regular file"
-        )
-    return metadata
-
-
 def _write_private(path: Path, raw: bytes) -> None:
-    descriptor: int | None = None
     try:
-        descriptor = os.open(
-            path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-        )
-        with os.fdopen(descriptor, "wb", closefd=True) as handle:
-            descriptor = None
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
+        write_and_close(create_private_fd(path), raw)
     except OSError as exc:
-        if descriptor is not None:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
         raise InstallerSecretStoreError("installer secret write failed") from exc
 
 
@@ -249,7 +216,10 @@ class InstallerSecretStore:
             raise InstallerSecretStoreError(
                 "installer secret completion marker is invalid"
             )
-        _secret_metadata(bundle / "secret.bin")
+        private_file_metadata(
+            bundle / "secret.bin", label="installer secret file", error=InstallerSecretStoreError,
+            minimum=_MIN_SECRET_BYTES, limit=_MAX_SECRET_BYTES,
+        )
         try:
             metadata = require_canonical_bytes(metadata_raw)
         except ValueError as exc:
@@ -325,11 +295,7 @@ class InstallerSecretStore:
 
     def _sync_workspace(self) -> None:
         try:
-            descriptor = os.open(self.workspace, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+            sync_directory(self.workspace)
         except OSError as exc:
             raise InstallerSecretStoreError(
                 "installer secret workspace sync failed"
@@ -354,17 +320,9 @@ class InstallerSecretStore:
             )
             _write_private(bundle / "secret.bin", raw)
             _write_private(bundle / "metadata.json", metadata)
-            directory = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            sync_directory(bundle)
             _write_private(bundle / "complete", b"complete\n")
-            directory = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            sync_directory(bundle)
             self._sync_workspace()
         except (OSError, InstallerSecretStoreError) as exc:
             if created:

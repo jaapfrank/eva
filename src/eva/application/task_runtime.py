@@ -39,7 +39,7 @@ def engine():
             "observation_key", "observation_members", "observation_history", "wall_entities",
             "action_names", "action_available", "action_providers", "action_continuations",
             "action_step", "action_interests", "action_pending", "action_execute", "action_explicit", "action_reuse",
-            "worker_release_orders", "worker_idle_delays",
+            "worker_release_orders", "worker_idle_delays", "related_work", "stop_related_work",
             "delivery_outcome", "checked_explanation", "step_limit_notice", "work_strategy_context",
             "completed_tool_evidence", "human_rejection", "skill_followup_allowed", "invalid_build_checks",
             "skill_instructions", "recovery_guidance",
@@ -81,7 +81,7 @@ def require_runtime() -> None:
         not callable(getattr(text, name, None)) for name in (
             "collect_conversation_events", "collect_research_events", "inventory_projection", "presence_lookup", "presence_store", "presence_forget",
             "memory_run", "memory_recover", "memory_reflection_candidates",
-            "voiceprint", "speaker_spaces", "speaker_score", "enroll_vectors",
+            "voiceprint", "speaker_spaces", "speaker_score", "speaker_embedding", "enroll_vectors",
             "valid_json_tree", "microphone_offer", "clean_voice_fact", "speaker_display_name",
             "snapshot_window", "face_unit", "face_packed", "face_cosine", "face_cluster", "face_correction_quality",
             "face_vector", "face_candidate", "face_quality", "face_plausible", "face_clear_match", "face_confirmed",
