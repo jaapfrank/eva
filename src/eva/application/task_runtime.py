@@ -50,6 +50,7 @@ def engine():
             "automation_times", "automation_rows", "automation_due", "automation_update", "automation_claim", "automation_finish",
             "timeline_payload", "timeline_state", "timeline_event", "timeline_restore", "timeline_load",
             "timeline_history", "timeline_group", "timeline_verify", "timeline_rebuild", "timeline_values", "timeline_recovery", "timeline_isolation",
+            "private_orientation_context",
             "routine_decision", "fit_private_recall",
             "heartbeat_tick", "execute_trigger", "ingest_event", "room_decay", "room_ingest",
             "mail", "calendar", "state_key", "stale_batch",

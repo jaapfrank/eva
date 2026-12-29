@@ -42,6 +42,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(initiatives::initiative_once, m)?)?;
     m.add_function(wrap_pyfunction!(heartbeat::sources::mail, m)?)?;
     m.add_function(wrap_pyfunction!(heartbeat::sources::calendar, m)?)?;
+    m.add_function(wrap_pyfunction!(sensory::private_orientation_context, m)?)?;
     m.add_function(wrap_pyfunction!(sensory::routine_decision, m)?)?;
     m.add_function(wrap_pyfunction!(sensory::fit_private_recall, m)?)?;
     m.add_function(wrap_pyfunction!(heartbeat::execute_trigger, m)?)?;
