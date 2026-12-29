@@ -323,7 +323,7 @@ fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reflection::memory_reflect, m)?)?;
     m.add_function(wrap_pyfunction!(dream::memory_dream, m)?)?;
     m.add_function(wrap_pyfunction!(projection::project_request, m)?)?;
-    m.add("SELECTION_VERSION", 2)?;
+    m.add("SELECTION_VERSION", 3)?;
     m.add_function(wrap_pyfunction!(relevance::compact_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(relevance::direct_tools, m)?)?;
     m.add_function(wrap_pyfunction!(canonical::valid_json_tree, m)?)?;

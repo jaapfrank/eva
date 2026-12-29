@@ -131,3 +131,15 @@ def test_adapter_failure_is_not_replayed(native, monkeypatch):
     with pytest.raises(RuntimeError, match="interrupted presentation"):
         native.context_selection_rows(Model, rows, set(), True, False)
     assert calls == [("one", True)]
+
+
+def test_long_archived_job_can_reach_its_first_checkpoint():
+    native = task_runtime.engine()
+    actions = ("save_work_progress", "use_connector_tool")
+    source = _version("Synthetic")
+    reads = tuple(source.page(f"page-{n}", offset=200*n, limit=100) for n in range(6))
+    assert native.research_checkpoint_due(reads, actions, archived_job=True)
+    assert not native.research_checkpoint_due(reads[:-1], actions, archived_job=True)
+    assert not native.research_checkpoint_due(reads, actions)
+    assert not native.research_checkpoint_due(reads, ("use_connector_tool",), archived_job=True)
+    assert not native.research_checkpoint_due((*reads, _latest()), actions, archived_job=True)

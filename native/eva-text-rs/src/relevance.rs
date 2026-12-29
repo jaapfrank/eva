@@ -523,12 +523,13 @@ const SECONDARY_TOOLS: &[&str] = &[
 ];
 
 /// The authorized set is the upper bound. Only presentation changes here.
-#[pyfunction]
+#[pyfunction(signature = (available, discoverable, receipts, preferred, *, background=false))]
 pub fn compact_catalog<'p>(
     available: &Any<'p>,
     discoverable: HashSet<String>,
     receipts: &Any<'p>,
     preferred: Option<std::collections::BTreeSet<String>>,
+    background: bool,
 ) -> PyResult<(Any<'p>, String)> {
     let names = available.extract::<Vec<String>>()?;
     let has = |key: &str| names.iter().any(|n| n == key);
@@ -546,11 +547,34 @@ pub fn compact_catalog<'p>(
     if hidden.is_empty() {
         return unchanged();
     }
+    // A discovery unlocks the whole authorized catalog for selection. Once a
+    // worker switches back to execution, retain used tools, not every schema
+    // for the rest of the job. A new search always reopens the full list.
+    let mut expanded = false;
+    let mut used = HashSet::new();
     for receipt in receipts.try_iter()? {
-        let name = receipt?.getattr("call")?.getattr("name")?;
-        if SEARCH.contains(&name.extract::<&str>()?) {
-            return unchanged();
+        let receipt = receipt?;
+        let name = receipt.getattr("call")?.getattr("name")?.extract::<String>()?;
+        if SEARCH.contains(&name.as_str()) {
+            if !background || !search {
+                return unchanged();
+            }
+            expanded = name != "use_connector_tool";
+        } else if name != "save_work_progress" {
+            expanded = false;
+            if background && search && hidden.contains(name.as_str()) {
+                let module = available.py().import("eva.application.outcome_learning")?;
+                if verified(&module, &receipt)? {
+                    used.insert(name);
+                } else {
+                    used.remove(&name);
+                    expanded = true;
+                }
+            }
         }
+    }
+    if expanded || hidden.len() == used.len() {
+        return unchanged();
     }
     // Only the first phase of a private turn can omit extra schemas. A
     // connector-only lookup cannot stand in for general tool discovery.
@@ -559,7 +583,7 @@ pub fn compact_catalog<'p>(
     let mut kept = Vec::with_capacity(names.len());
     for name in names.iter().map(String::as_str) {
         if !preferred.as_ref().is_some_and(|p| p.contains(name)) {
-            if hidden.contains(name) {
+            if hidden.contains(name) && !used.contains(name) {
                 continue;
             }
             if first && SECONDARY_TOOLS.contains(&name) {
@@ -579,7 +603,7 @@ pub fn compact_catalog<'p>(
         if preferred.is_none() {
             guidance += &format!(
                 "Deferred names include {}. ",
-                hidden.into_iter().take(24).collect::<Vec<_>>().join(", ")
+                hidden.into_iter().filter(|n| !used.contains(*n)).take(24).collect::<Vec<_>>().join(", ")
             );
         }
     }

@@ -33,7 +33,7 @@ assert eva_text_rs.RENDER_PARTS_VERSION == 1
 assert eva_text_rs.render_parts("a b", 2, 25) == ["a ", "b"] and eva_text_rs.literal_parts("abc") == ["abc"]
 assert backend.prepare_conversation and backend.run_model_cycle and backend.spoken_numbers("2+2") == "Dat is 4." and eva_text_rs.decode_contract
 assert eva_text_rs.encode_validated and eva_text_rs.model_fits and eva_text_rs.permitted_scalars
-assert eva_text_rs.ProviderStream and eva_text_rs.SELECTION_VERSION == 2 and eva_text_rs.direct_tools
+assert eva_text_rs.ProviderStream and eva_text_rs.SELECTION_VERSION == 3 and eva_text_rs.direct_tools
 assert hasattr(eva_text_rs.Vocabulary, "bound_recall")
 assert Path(backend.__file__).samefile(Path(sys.argv[1]) / "eva_dialogue_rs.so")
 assert backend.INTERFACE_VERSION == 2

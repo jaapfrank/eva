@@ -156,3 +156,22 @@ def test_connector_only_catalog_keeps_local_specialists_direct():
              "use_connector_tool", "get_document_project", "gateway_tool")
     offered, _ = compact_catalog(names, frozenset({"gateway_tool"}), (), frozenset())
     assert offered == names[:-1]
+
+
+def test_background_catalog_follows_selection_and_reopens_without_restoring_revoked_tools():
+    names = ("discover_tools", "use_connector_tool", "save_work_progress", "a", "b", "c")
+    deferred = frozenset({"a", "b", "c"})
+
+    def menu(*actions, allowed=names, background=True):
+        history = tuple(SimpleNamespace(call=SimpleNamespace(name=name), output={"status": "verified"})
+                        for name in actions)
+        return compact_catalog(allowed, deferred, history, None, background=background)[0]
+
+    search = "discover_tools"
+    assert menu(search, "save_work_progress") == names
+    assert menu(search, "a") == names[:4]
+    assert menu(search, "a", search) == names
+    assert menu(search, "a", search, "b") == names[:5]
+    assert menu(search, "a", "use_connector_tool", "save_work_progress") == names[:4]
+    assert menu(search, "a", allowed=names[:3] + ("b",)) == names[:3]
+    assert menu(search, "a", background=False) == names

@@ -1688,9 +1688,13 @@ class PydanticConversationModel:
             read_overview = self._archive_read_overview(turn, read_overview, archive)
             prior_actions = selected_receipts[:-1]
             self_context = (*self_context, read_overview)
-        checkpoint_due = engine().research_checkpoint_due(receipts, available_actions)
+        from eva.application.background_execution import background_execution_namespace
+        background = bool(receipts) and background_execution_namespace(turn) is not None
+        checkpoint_due = engine().research_checkpoint_due(
+            receipts, available_actions, archived_job=background and archive is not None)
         available_actions, discovery_guidance = native_text().compact_catalog(
-            available_actions, self._discoverable_action_names, receipts, preferred)
+            available_actions, self._discoverable_action_names, receipts, preferred,
+            background=background)
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
         offer_memory = not guest and not social and (not receipts or all(
             receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts))
@@ -1736,7 +1740,7 @@ class PydanticConversationModel:
             instructions += discovery_guidance + (reference_focus(turn, selected_recent, available_actions) if not guest and not social else "")
             if checkpoint_due:
                 instructions += (
-                    "\nJe hebt meerdere lokale bronselecties gelezen sinds je laatste "
+                    "\nJe hebt meerdere lokale bronselecties gelezen. Maak of actualiseer je "
                     "werknotities. Leg nu met save_work_progress de werkelijk gelezen "
                     "bevindingen, hun bronverwijzingen, concrete resterende vragen en "
                     "eerstvolgende opleveractie vast voordat je verder onderzoekt. "

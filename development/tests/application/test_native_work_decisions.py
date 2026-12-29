@@ -44,3 +44,23 @@ def test_inspection_is_not_execution():
     assert discovery("build_and_run_capability", action="inspect")
     assert not discovery("build_and_run_capability", action="run")
     assert not discovery("use_vault_service", operation="execute")
+
+
+def test_task_guidance_tracks_current_grant_and_preserves_installation_boundary():
+    from eva.application.skill_guidance import background_guidance
+
+    def guidance(*names, draft=False):
+        return " ".join(background_guidance(names, (), draft_only=draft))
+
+    review = "apply_reviewed_component_improvement"
+    evaluate = "evaluate_own_component_improvement"
+    tools = ("use_connector_tool", "list_programming_tools", "save_work_progress")
+    full = guidance(*tools, review, evaluate)
+    assert review in full and evaluate in full and "baseline_retained" in full
+    scoped = guidance(*tools)
+    assert review not in scoped and evaluate not in scoped
+    assert "Wijzig of installeer geen draaiende component" in scoped
+    assert "list_programming_tools" in scoped and "discover_connector_tools" in scoped
+    assert "list_programming_tools" not in guidance("save_work_progress")
+    private = guidance(*tools, review, draft=True)
+    assert "save_private_draft" in private and review not in private and "use_connector_tool" not in private
