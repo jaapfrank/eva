@@ -313,3 +313,26 @@ def test_local_dashboard_final_commit_cannot_be_retried_as_stop_or_limit(case, e
     case.journal.commit_reply.assert_called_once()
     assert case.journal.commit_reply.call_args.args[1].provider == "core:public-computation"
     case.journal.model_usage.assert_not_called()
+
+
+@pytest.mark.parametrize("text,local", [
+    ("Wat is 21 plus 9?", True),
+    ("Wat is 21 plus 9? En hoe warm is het in huis?", False),
+    ("Hoe warm is het in de woonkamer?", False),
+])
+def test_admitted_household_device_can_only_compute_numbers(case, text, local):
+    from eva.application.memory_audience import HouseholdConsentReference, MemoryAudience
+    actor = "household-device:fixture"
+    audience = MemoryAudience.household(
+        principal_id=actor, household_id="house",
+        consent_ref=HouseholdConsentReference(actor, "house", "household-consent:test"),
+    )
+    turn = replace(TURN, conversation_id="household:house:conversation:sample",
+                   message_id="household:house:conversation:sample:request",
+                   audience=audience, principal_id=actor, text=text)
+    reply = case.run(turn)
+    assert case.model.called is not local
+    if local:
+        assert reply.text == "Dat is 30."
+        case.journal.ensure_running.assert_called_once_with(turn)
+    case.journal.commit_reply.assert_called_once_with(turn, reply)

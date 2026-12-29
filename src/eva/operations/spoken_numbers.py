@@ -43,7 +43,11 @@ def _answer(value, unit=""):
 
 def spoken_numbers(text: str) -> str | None:
     words = " ".join(text.casefold().rstrip("?! .").split())
-    if match := _ARITHMETIC.fullmatch(words):
+    # Only an explicit answer format can follow a single calculation.
+    expression, numeric_only = re.subn(
+        r"[?.,!]? (?:antwoord (?:met )?|geef )?alleen (?:het )?(?:getal|antwoord)$", "", words
+    )
+    if match := _ARITHMETIC.fullmatch(expression):
         a, op, b = match.groups()
         if op in ("-", "/") and words.startswith(a):
             return None  # Bare dates and scores aren't calculation requests.
@@ -60,7 +64,10 @@ def spoken_numbers(text: str) -> str | None:
             value = left / right
         else:
             value = left * right / 100
-        return _answer(value)
+        answer = _answer(value)
+        if numeric_only and answer and "ongeveer" not in answer:
+            return answer.removeprefix("Dat is ").removesuffix(".")
+        return answer
     if match := _CONVERT.fullmatch(words):
         target, number, source = match.groups()
     elif match := _IN.fullmatch(words):

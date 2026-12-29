@@ -123,3 +123,18 @@ def test_second_recognizer_is_lazy_and_loaded_at_most_once(tmp_path, monkeypatch
     for _ in range(2):
         assert scope["acoustic_pair"](bytes(1600)) is available
     load.assert_called_once_with(str(tmp_path))
+
+
+def test_opt_in_warm_cpu_speech_shares_one_worker_with_wake(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    monkeypatch.setenv("EVA_WARM_LOCAL_STT", "1")
+    proc = Mock()
+    proc.poll.return_value = None
+    with patch("threading.Thread.start"), patch("time.sleep"):
+        daemon = LocalDutchWakeWordDaemon(tmp_path, auto_warm=True)
+        with patch.object(daemon, "_spawn_python_worker_locked", return_value=(proc, "cpu")) as spawn:
+            daemon._warm_background()
+            assert daemon._ensure_worker_locked() is daemon._ensure_stt_worker_locked() is proc
+            spawn.assert_called_once()
+        with patch.object(daemon, "_terminate_proc"):
+            daemon.close()

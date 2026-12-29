@@ -402,7 +402,9 @@ class LocalDutchWakeWordDaemon:
         self._last_used_mono = 0.0
         self._stt_last_used_mono = 0.0
         self._stt_engine = ""
-        self._keep_stt_ready = auto_warm and bool(os.environ.get("EVA_WALL_WHISPER_MODEL"))
+        self._keep_stt_ready = auto_warm and bool(
+            os.environ.get("EVA_WALL_WHISPER_MODEL") or os.environ.get("EVA_WARM_LOCAL_STT") == "1"
+        )
         self._reaper_running = False
         atexit.register(self.close)
         if auto_warm and os.name != "nt":
@@ -426,7 +428,8 @@ class LocalDutchWakeWordDaemon:
     def _warm_background(self) -> None:
         time.sleep(1.5)
         with self._lock:
-            self._ensure_worker_locked()
+            if not self._keep_stt_ready or self._rust_assets_ready():
+                self._ensure_worker_locked()
             if self._keep_stt_ready:
                 self._ensure_stt_worker_locked()
 
@@ -614,6 +617,10 @@ class LocalDutchWakeWordDaemon:
             except Exception:
                 pass
 
+        # Both requests use the same locked PCM protocol on CPU-only machines.
+        if self._stt_proc is not None and self._stt_proc.poll() is None:
+            self._stt_last_used_mono = time.monotonic()
+            return self._stt_proc
         proc, engine = self._spawn_python_worker_locked()
         if proc is None:
             self._available = False
@@ -1299,6 +1306,19 @@ class ApplianceFastPathEngine:
         if not text or len(text) > 280:
             return None
         low = text.lower()
+
+        # Reuse the public, side-effect-free calculator before loading tools.
+        if any(c.isdigit() for c in text):
+            from eva.operations.spoken_numbers import spoken_numbers
+            started = time.monotonic()
+            # These restrictions are satisfied by a local calculation without a tool or history.
+            question = re.sub(
+                r"[.?!,] (?:gebruik geen (?:hulpmiddelen|tools)(?: en sla niets op)?|sla niets op)[.!]?$",
+                "", low,
+            )
+            if answer := spoken_numbers(question):
+                return {"reply_text": answer, "fastpath_kind": "local_number",
+                        "latency_ms": round((time.monotonic() - started) * 1000)}
 
         if re.search(r"\b(?:geen|niet|nooit|zonder|behalve|waarom|stel dat|wat als|hoe werkt|bedoelde)\b", low):
             return None

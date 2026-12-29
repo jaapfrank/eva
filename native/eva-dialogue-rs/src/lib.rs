@@ -269,12 +269,18 @@ fn run_turn<'py>(
 ) -> PyResult<Obj<'py>> {
     let py = turn.py();
     if voice.is_none() && permits_computation(turn)? {
-        let utterance = py
-            .import("eva.application.direct_contact")?
-            .call_method1("current_utterance", (turn.getattr("text")?,))?;
-        let answer = py
-            .import("eva.bootstrap.room_facts")?
-            .call_method1("room_answer", (runtime, turn, utterance))?;
+        let text = turn.getattr("text")?;
+        let answer = if turn.getattr("audience")?.getattr("kind")?.eq("household")? {
+            // An admitted shared speaker can calculate, never read private room data here.
+            py.import("eva.operations.spoken_numbers")?
+                .call_method1("spoken_numbers", (text,))?
+        } else {
+            let utterance = py
+                .import("eva.application.direct_contact")?
+                .call_method1("current_utterance", (text,))?;
+            py.import("eva.bootstrap.room_facts")?
+                .call_method1("room_answer", (runtime, turn, utterance))?
+        };
         if answer.is_truthy()? {
             check.call1((turn, initial))?;
             let reply = py.import(CONVERSATION)?.getattr("GroundedReply")?.call1((
@@ -347,20 +353,18 @@ fn ask<'py>(
 
 fn permits_computation(turn: &Obj<'_>) -> PyResult<bool> {
     let channel: String = turn.getattr("conversation_id")?.extract()?;
-    if ![
-        "dashboard:",
-        "voice:room:",
-        "household:member:",
-        "household:guest:",
-    ]
-    .iter()
-    .any(|prefix| channel.starts_with(prefix))
-        || !turn
-            .getattr("audience")?
-            .getattr("kind")?
-            .eq("private_person")?
-        || turn.getattr("text")?.contains("\n")?
-    {
+    let kind = turn.getattr("audience")?.getattr("kind")?;
+    let allowed = if kind.eq("household")? {
+        channel.starts_with("household:")
+            && turn.getattr("principal_id")?.extract::<String>()?.starts_with("household-device:")
+            && turn.getattr("text")?.len()? <= 240
+    } else {
+        kind.eq("private_person")?
+            && ["dashboard:", "voice:room:", "household:member:", "household:guest:"]
+                .iter()
+                .any(|prefix| channel.starts_with(prefix))
+    };
+    if !allowed || turn.getattr("text")?.contains("\n")? {
         return Ok(false);
     }
     for field in [
