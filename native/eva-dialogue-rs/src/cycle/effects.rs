@@ -192,9 +192,7 @@ impl<'py> Cycle<'py> {
                 .call_method1("result", (call, &self.completed))?;
         }
         if self.rejected_timer()? {
-            self.names = self
-                .ports
-                .call_method1("continuation", (&self.completed,))?;
+            self.names = conversation_continuations(&self.ports, &self.completed)?;
             return Ok(None);
         }
         self.receipts.append(&self.completed)?;
@@ -215,9 +213,7 @@ impl<'py> Cycle<'py> {
         if let Some(result) = self.guarded_result(&attempt)? {
             return Ok(Some(result));
         }
-        self.names = self
-            .ports
-            .call_method1("continuation", (&self.completed,))?;
+        self.names = conversation_continuations(&self.ports, &self.completed)?;
         if !self.voice.is_none() && self.voice.getattr("active_work")?.is_truthy()? {
             let stop = self.voice_api.getattr("STOP_VOICE_WORK")?;
             self.names = self.names.call_method1("__add__", ((stop,),))?;
@@ -245,10 +241,7 @@ impl<'py> Cycle<'py> {
             && self.ports.getattr("initiative")?.is_none()
             && reader.is_callable()
             && attempt.factory.is_callable()
-            && !self
-                .ports
-                .call_method1("needs_read_grant", (&self.completed,))?
-                .is_truthy()?
+            && !conversation_requires_read(&self.ports, &self.completed)?
             && !self
                 .py
                 .import("eva.application.outcome_learning")?

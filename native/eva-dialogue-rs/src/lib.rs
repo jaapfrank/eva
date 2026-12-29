@@ -90,25 +90,9 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(working_reads::rank_working_reads, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        preparation::provider::conversation_generate,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(preparation::prepare_conversation, module)?)?;
     module.add_function(wrap_pyfunction!(
-        preparation::actions::conversation_requires_read,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        preparation::actions::conversation_continuations,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
         preparation::memory::recall_conversation,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        preparation::guidance::conversation_commentary,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(cycle::run_model_cycle, module)?)?;

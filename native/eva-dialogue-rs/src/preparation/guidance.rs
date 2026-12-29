@@ -130,7 +130,6 @@ impl<'py> Preparation<'py> {
     }
 }
 
-#[pyfunction]
 pub(crate) fn conversation_commentary<'py>(
     ports: &Obj<'py>,
     result: &Obj<'py>,

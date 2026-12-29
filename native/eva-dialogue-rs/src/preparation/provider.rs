@@ -2,7 +2,6 @@
 //! is recorded before in-memory counters advance. Never retry a failed write.
 use super::*;
 
-#[pyfunction]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn conversation_generate<'py>(
     ports: &Obj<'py>,

@@ -2,7 +2,6 @@
 //! authorize another effect unless the connector explicitly permits it.
 use super::*;
 
-#[pyfunction]
 pub(crate) fn conversation_requires_read(ports: &Obj<'_>, receipt: &Obj<'_>) -> PyResult<bool> {
     if !granted(&optional(
         &ports.getattr("actions")?,
@@ -22,7 +21,6 @@ fn permitted(actions: &Obj<'_>, turn: &Obj<'_>, receipt: &Obj<'_>) -> PyResult<b
     Ok(permits.is_callable() && granted(&permits.call1((turn, receipt))?)?)
 }
 
-#[pyfunction]
 pub(crate) fn conversation_continuations<'py>(
     ports: &Obj<'py>,
     receipt: &Obj<'py>,
