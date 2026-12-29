@@ -368,3 +368,33 @@ def test_reconciliation_can_leave_repair_mode_without_being_asked_for_a_joke(tmp
     prompt = requests[-1]["instructions"]
     assert "Herhaal de excuses niet" in prompt and "kies zelfspot" in prompt
     assert "Herstel je eigen misser" not in prompt
+
+
+def test_contact_greeting_projects_only_one_current_style_without_private_values():
+    from eva.adapters.model.private_contact import social_reply
+
+    active = dict(kind="personality_delta", text="Hoi 👋", recorded_at=NOW, review_at=None,
+                  epistemic_status="model_inference_unconfirmed", outcome="open",
+                  uncertainty_reason="provisional", fact_id="a", unrelated="not-for-this-turn")
+
+    def greeting(*entries, omitted=False):
+        return social_reply(_identity(), identity_rules="", live_style="", style_mirror="old-style",
+                            recent="now", remembered=["unrelated-history"], self_context=(), greeting=True,
+                            person_context={"entries": entries, "as_of": NOW, "omitted_by_limit": omitted})
+
+    current = greeting(active)
+    assert current.count("Hoi 👋") == 1 and '"is_execution_permission":false' in current
+    assert all(value not in current for value in ("old-style", "unrelated-history", "not-for-this-turn"))
+    for prompt in (greeting(active, dict(active, fact_id="b")), greeting(active, omitted=True),
+                   greeting(dict(active, review_at=NOW))):
+        assert "Hoi 👋" not in prompt and "old-style" not in prompt
+
+
+def test_contact_examples_count_characters_and_never_repeat_during_delivery():
+    from eva.adapters.model.private_contact import tone_examples
+
+    example = {"scene": "Eigen mening geven", "user": "🍋" * 130, "eva": "è" * 220}
+    examples = [None, {"eva": " "}, example, {"eva": "not-in-the-first-three"}]
+    assert tone_examples(examples, "opinion") == [
+        "  * Eigen mening geven · ‘" + "🍋" * 120 + "’ → ‘" + "è" * 200 + "’"]
+    assert tone_examples(examples, "listen") == tone_examples(examples, "result") == []

@@ -297,3 +297,24 @@ def test_host_inputs_share_encoding_and_keep_independent_bounds(monkeypatch):
                 _encoded(invalid)
             with pytest.raises(ValueError, match="procedure"):
                 _json_bytes(invalid)
+
+
+def test_receipt_tool_names_keep_the_ascii_boundary():
+    row = {"name": "a" + "_5"*59 + "z", "arguments": {}, "output": None}
+    assert build_program_input(None, [row], program="pass")["history"] == [row]
+    for name in ("_a", "Ä", "xé", "a" * 121, "read\n"):
+        with pytest.raises(ToolProgramRejected):
+            build_program_input(None, [{**row, "name": name}], program="pass")
+
+
+def test_error_frame_limits_measure_utf8_bytes_and_reject_boolean_position(tmp_path):
+    report, args = run(tmp_path, "print('x')")
+    frame = json.loads(report["result"]["stdout"])
+    del frame["output"]
+    frame.update(kind="error", code="user_exception", hint="é" * 2048)
+    report["result"]["stdout"] = json.dumps(frame, ensure_ascii=False)
+    assert parse_program_report(report, **args)["hint"] == frame["hint"]
+    for change in ({"hint": frame["hint"] + "x"}, {"history_length": False}):
+        report["result"]["stdout"] = json.dumps({**frame, **change}, ensure_ascii=False)
+        with pytest.raises(ToolProgramRejected):
+            parse_program_report(report, **args)

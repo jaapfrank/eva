@@ -22,6 +22,7 @@ pyo3 = { version = "=0.30.1", features = ["extension-module", "abi3-py312"] }
 unicode-normalization = "=0.1.22"
 unicode-properties = { version = "=0.1.0", default-features = false, features = ["general-category"] }
 regex = "1.13.2"
+qrcodegen = "=1.8.0"
 
 [profile.release]
 lto = "thin"

@@ -8,8 +8,6 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 import hashlib
 import json
-import re
-import unicodedata
 from typing import TYPE_CHECKING, Any
 from urllib import error, parse, request as urllib_request
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -18,6 +16,7 @@ from eva.adapters.connectors.home_assistant_mcp import (
     HomeAssistantMcpError,
     call_assist_effect,
 )
+from eva.adapters.local_tokenizer import native_text
 from eva.application import task_runtime
 from eva.application.conversation import (
     ConversationActionCall,
@@ -39,24 +38,6 @@ if TYPE_CHECKING:
     from eva.adapters.connectors.home_assistant_automations import HomeAssistantAutomationConfig
 
 
-_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
-_ENTITY = re.compile(r"^[a-z][a-z0-9_]*\.[a-z0-9_]+$")
-_TARGET_FILLER = frozenset({"aan", "de", "een", "het", "in", "op", "uit", "van"})
-_TARGET_EQUIVALENTS = {
-    "heater": "heater",
-    "kachel": "heater",
-    "radiator": "heater",
-    "terrasverwarmer": "heater",
-    "verwarming": "heater",
-    "socket": "socket",
-    "stekker": "socket",
-    "stopcontact": "socket",
-}
-_GENERIC_ENTITY_WORDS = frozenset(
-    {"apparaat", "apparaten", "lamp", "lampen", "licht", "lichten", "verlichting", "schakelaar"}
-)
-
-
 class _LightTargetError(ValueError):
     """Distinguish resolution failures without exposing names or raw provider errors."""
 
@@ -67,7 +48,7 @@ class _LightTargetError(ValueError):
             return "Ik vind meer dan één lamp of groep met die naam. In welke ruimte moet ik zijn?"
         if self.args[0] == "too_many":
             return "Dat zijn meer dan 32 lampen tegelijk. Ik heb niets geschakeld. Met welke ruimte zal ik beginnen?"
-        if _target_tokens(target) - _GENERIC_ENTITY_WORDS in ({"alle"}, {"allemaal"}, {"overal"}, {"alles"}):
+        if native_text().ha_all_lights(target):
             return "Ik vind geen groep voor alle lampen tegelijk. Ik heb niets geschakeld. Welke ruimtes zal ik apart doen?"
         return "Ik kan die verlichting niet vinden. Hoe heet de lamp of de ruimte?"
 
@@ -249,7 +230,7 @@ class HomeAssistantConversationEffectPlanner:
         if not isinstance(proof, dict):
             return False
         evidence, observed, expected = (proof.get(key) for key in ("evidence", "observed", "expected"))
-        if not all(isinstance(item, dict) for item in (evidence, observed, expected)):
+        if not isinstance(evidence, dict) or not isinstance(observed, dict) or not isinstance(expected, dict):
             return False
         states = evidence.get("member_states")
         unverified = evidence.get("unverified_member_ids")
@@ -349,14 +330,9 @@ class HomeAssistantConversationEffectPlanner:
         if not isinstance(target, str) or not target.strip() or len(target) > 160:
             raise ConversationConflict("provider effect target is invalid")
         domain = "switch" if call.name == "set_home_assistant_switch" else "light"
-        resolver = (
-            self._provider.resolve_switch
-            if domain == "switch"
-            else self._provider.resolve_light_targets
-        )
         try:
-            selected = await resolver(target.strip())
-            targets = (selected,) if domain == "switch" else selected
+            targets = ((await self._provider.resolve_switch(target.strip()),) if domain == "switch"
+                       else await self._provider.resolve_light_targets(target.strip()))
             resolved = targets[0]
         except _LightTargetError as error:
             raise ConversationClarificationRequired(error.clarification(target)) from error
@@ -370,7 +346,7 @@ class HomeAssistantConversationEffectPlanner:
         friendly_name = resolved["friendly_name"]
         denied = next((item for item in targets if self._allowlist is not None
                        and (item["entity_id"], service) not in self._allowlist), None)
-        if denied is not None:
+        if denied is not None and self._allowlist is not None:
             entity_id, friendly_name = denied["entity_id"], denied["friendly_name"]
             allowed_services = {
                 admitted_service
@@ -389,7 +365,7 @@ class HomeAssistantConversationEffectPlanner:
             raise ConversationClarificationRequired(message)
         expected_state = "on" if service == "turn_on" else "off"
         if len(targets) > 1:
-            identifiers = [item["entity_id"] for item in targets]
+            identifiers: list[JsonValue] = [item["entity_id"] for item in targets]
             return ConversationToolPreparation(
                 tool_name=f"home_assistant.light_group.{service}",
                 arguments={"domain": "light", "entity_ids": identifiers, "service": service},
@@ -437,7 +413,7 @@ class HomeAssistantConversationReadPlanner:
         self, turn: ConversationTurn, call: ConversationActionCall
     ) -> ConversationToolPreparation:
         if call.name == "read_home_assistant_history":
-            arguments = _validated_history_arguments(call.arguments)
+            arguments = _read_args(call.arguments, history=True)
             try:
                 native = self._native_target(turn, arguments)
                 resolved = ([native] if native is not None else
@@ -471,7 +447,7 @@ class HomeAssistantConversationReadPlanner:
                 observation_output_key="history",
             )
         if call.name == "read_home_assistant_state":
-            arguments = _validated_state_arguments(call.arguments)
+            arguments = _read_args(call.arguments, history=False)
             resolver = (
                 self._provider.resolve_light
                 if arguments["entity_kind"] == "light"
@@ -481,7 +457,7 @@ class HomeAssistantConversationReadPlanner:
                 resolved = self._native_target(turn, arguments)
                 if resolved is None:
                     resolved = await resolver(arguments["target"])
-                    if _ENTITY.fullmatch(arguments["target"]) and resolved["entity_id"] != arguments["target"]:
+                    if native_text().ha_entity(arguments["target"]) and resolved["entity_id"] != arguments["target"]:
                         raise ValueError("the exact requested device is unavailable")
             except ValueError as error:
                 subject = (
@@ -507,8 +483,7 @@ class HomeAssistantConversationReadPlanner:
         # Native planning must perform no network work before dispatch admission.
         # The existing inventory tool supplies actual IDs through its sealed read.
         target = arguments["target"]
-        if (_ENTITY.fullmatch(target) is None
-                or target.split(".", 1)[0] != arguments["entity_kind"]):
+        if not native_text().ha_entity(target, arguments["entity_kind"]):
             raise ConversationConflict(
                 "Native HA reads require an exact entity ID from an observation or inventory")
         return {"entity_id": target, "friendly_name": target}
@@ -585,8 +560,8 @@ class _HomeAssistantJSON:
                 raise _HomeAssistantResponseTooLarge("Home Assistant response is too large")
         if self._automation_response and not raw:
             return None
-        decoded = json.loads(raw)
-        safe = _json_safe(decoded)
+        # Convert numbers during decoding, without copying every dict/list in the response.
+        safe = json.loads(raw, parse_float=_safe_number, parse_constant=_safe_number)
         validate_json_value(safe)
         return safe
 
@@ -643,84 +618,22 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
         """Resolve one available light by exact entity ID, slug, or friendly name."""
 
         payload = await asyncio.to_thread(self._light_catalog_sync)
-        return _resolve_binary_target(target, "light", payload)
+        return native_text().ha_binary(target, "light", payload, False)[0]
 
     async def resolve_light_targets(self, target: str) -> tuple[dict[str, str], ...]:
         """Prefer an existing light/group, otherwise resolve an actual room snapshot."""
         payload = await asyncio.to_thread(self._light_catalog_sync)
-        wanted = _target_tokens(target) - _GENERIC_ENTITY_WORDS
         inventory = None if self._household_inventory is None else await self._household_inventory()
-        if inventory is not None:
-            eligible = {row["entity_id"] for row in inventory["entities"]
-                        if row.get("domain") == "light" and not row.get("disabled")
-                        and row.get("entity_category") not in {"config", "diagnostic"}}
-        # An actual named HA group takes precedence over its room members.
-        def named_rows(names):
-            return [row for row in payload if row.get("entity_id", "").startswith("light.")
-                    and names & {_normalized_target(row["entity_id"]),
-                        _normalized_target(row["entity_id"].removeprefix("light.")),
-                        _normalized_target(row.get("attributes", {}).get("friendly_name", ""))}]
-        # A literal real name wins before removing generic words. Otherwise a
-        # fixture called "Atelier verlichting" could collide with "Atelier".
-        exact = named_rows({_normalized_target(target)})
-        if not exact:
-            if not wanted:
-                raise _LightTargetError("missing")
-            exact = named_rows({_normalized_target(" ".join(sorted(wanted)))})
-        if len(exact) > 1:
-            raise _LightTargetError("ambiguous")
-        if exact:
-            direct = _resolve_binary_target_or_none(exact[0]["entity_id"], "light", exact)
-            if direct is None:
-                raise _LightTargetError("unavailable")
-            return (direct,)
-        # Only after literal names fail, remove a Dutch light noun from a
-        # compound. Match the remaining name exactly; never broaden to a room
-        # or several similarly named fixtures through this fallback.
-        compound_names = _light_compound_names(target)
-        if compound_names:
-            compound = [row for row in payload
-                if row.get("entity_id", "").startswith("light.")
-                and compound_names & {_normalized_target(row["entity_id"].removeprefix("light.")),
-                    _normalized_target(row.get("attributes", {}).get("friendly_name", ""))}]
-            if len(compound) > 1:
-                raise _LightTargetError("ambiguous")
-            if compound:
-                direct = _resolve_binary_target_or_none(compound[0]["entity_id"], "light", compound)
-                if direct is None:
-                    raise _LightTargetError("unavailable")
-                return (direct,)
-        matches = []
-        if inventory is not None:
-            payload = [row for row in payload if row.get("entity_id") in eligible]
-            areas = [row["area_id"] for row in inventory["areas"]
-                     if wanted == _target_tokens(row.get("name", ""))
-                     or wanted == _target_tokens(row["area_id"])]
-            if len(areas) > 1:
-                raise _LightTargetError("ambiguous")
-            if areas:
-                members = {row["entity_id"] for row in inventory["entities"]
-                           if row.get("area_id") == areas[0] and row["entity_id"] in eligible}
-                matches = [_resolve_binary_target_or_none(row["entity_id"], "light", payload)
-                           for row in payload if row.get("entity_id") in members]
-                if len(matches) != len(members) or any(item is None for item in matches):
-                    raise _LightTargetError("unavailable")
-        if not matches:
-            candidates = [row for row in payload if row.get("entity_id", "").startswith("light.")
-                and wanted <= (_target_tokens(row["entity_id"] + " " +
-                    row.get("attributes", {}).get("friendly_name", "")) - _GENERIC_ENTITY_WORDS)]
-            if any(row.get("state") not in {"on", "off"} for row in candidates):
-                raise _LightTargetError("unavailable")
-            matches = _binary_semantic_candidates(wanted, "light", candidates)
-        if not 1 <= len(matches) <= 32:
-            raise _LightTargetError("too_many" if matches else "missing")
-        return tuple(sorted(matches, key=lambda item: item["entity_id"]))
+        try:
+            return native_text().ha_light_targets(target, payload, inventory)
+        except ValueError as exc:
+            raise _LightTargetError(str(exc)) from exc
 
     async def resolve_switch(self, target: str) -> dict[str, str]:
         """Resolve one available on/off switch from the user's natural name."""
 
         payload = await asyncio.to_thread(self._switch_catalog_sync)
-        return _resolve_binary_target(target, "switch", payload)
+        return native_text().ha_binary(target, "switch", payload, False)[0]
 
     async def resolve_entities(
         self,
@@ -731,10 +644,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
         if not 1 <= len(requests) <= 8:
             raise ValueError("Home Assistant entity resolution batch is invalid")
         payload = await asyncio.to_thread(self._state_catalog_sync)
-        return tuple(
-            _resolve_entity_target(target, admitted_domains, payload)
-            for target, admitted_domains in requests
-        )
+        return native_text().ha_automation_targets(requests, payload)
 
     async def resolve_history_targets(
         self, target: str, entity_kind: str
@@ -744,21 +654,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
         if entity_kind not in {"light", "switch"}:
             raise ValueError("Home Assistant history entity kind is invalid")
         payload = await asyncio.to_thread(self._state_catalog_sync)
-        single = _resolve_binary_target_or_none(target, entity_kind, payload)
-        if single is not None:
-            return (single,)
-        wanted = _target_tokens(target) - _GENERIC_ENTITY_WORDS
-        generic = _target_tokens(target) & _GENERIC_ENTITY_WORDS
-        if entity_kind != "light" or not generic or len(wanted) != 1:
-            raise ValueError(
-                f"Home Assistant {entity_kind} target is unknown or ambiguous"
-            )
-        matches = _binary_semantic_candidates(wanted, entity_kind, payload)
-        if not 2 <= len(matches) <= 8:
-            raise ValueError(
-                f"Home Assistant {entity_kind} target is unknown or ambiguous"
-            )
-        return tuple(matches)
+        return native_text().ha_binary(target, entity_kind, payload, True)
 
     async def history(
         self,
@@ -770,15 +666,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
     ) -> dict[str, JsonValue]:
         """Read bounded recorder history and return proven state transitions."""
 
-        if _ENTITY.fullmatch(entity_id) is None or entity_id.split(".", 1)[0] not in {
-            "light",
-            "switch",
-        }:
-            raise ValueError("Home Assistant history entity is invalid")
-        if period not in {"yesterday", "today", "last_24_hours"}:
-            raise ValueError("Home Assistant history period is invalid")
-        if transition_to not in {"on", "off", "any"}:
-            raise ValueError("Home Assistant history transition is invalid")
+        native_text().ha_history_entities((entity_id,), False, period, transition_to)
         if observed_at.tzinfo is None or observed_at.utcoffset() is None:
             raise ValueError("Home Assistant history observation time must be aware")
 
@@ -804,20 +692,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
     ) -> dict[str, JsonValue]:
         """Read and aggregate a bounded set of lights as any-on/all-off."""
 
-        if (
-            not 2 <= len(entity_ids) <= 8
-            or len(set(entity_ids)) != len(entity_ids)
-            or any(
-                _ENTITY.fullmatch(entity_id) is None
-                or not entity_id.startswith("light.")
-                for entity_id in entity_ids
-            )
-        ):
-            raise ValueError("Home Assistant history group is invalid")
-        if period not in {"yesterday", "today", "last_24_hours"}:
-            raise ValueError("Home Assistant history period is invalid")
-        if transition_to not in {"on", "off", "any"}:
-            raise ValueError("Home Assistant history transition is invalid")
+        native_text().ha_history_entities(entity_ids, True, period, transition_to)
         if observed_at.tzinfo is None or observed_at.utcoffset() is None:
             raise ValueError("Home Assistant history observation time must be aware")
         time_zone, start, end = await self._history_window(period, observed_at)
@@ -829,7 +704,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
                 *(self._history_payload(entity_id, start, end) for entity_id in entity_ids)
             )
         else:
-            payloads = _partition_group_history(combined, entity_ids)
+            payloads = native_text().ha_partition_history(combined, entity_ids)
         return _select_group_history(
             payloads,
             entity_ids=entity_ids,
@@ -879,10 +754,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
     async def state(self, *, entity_id: str) -> dict[str, JsonValue]:
         """Read one current binary entity state directly from Home Assistant."""
 
-        if _ENTITY.fullmatch(entity_id) is None or entity_id.split(".", 1)[0] not in {
-            "light",
-            "switch",
-        }:
+        if not native_text().ha_entity(entity_id) or entity_id.partition(".")[0] not in {"light", "switch"}:
             raise ValueError("Home Assistant state entity is invalid")
         payload = await self._request_json(
             "GET", f"/api/states/{parse.quote(entity_id, safe='.')}"
@@ -905,7 +777,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
 
     def read_entity_state(self, *, entity_id: str) -> dict[str, JsonValue]:
         """Read one entity; the caller owns which domains it admits."""
-        if _ENTITY.fullmatch(entity_id) is None:
+        if not native_text().ha_entity(entity_id):
             raise ValueError("Home Assistant state entity is invalid")
         payload = self._request_json_sync(
             "GET", f"/api/states/{parse.quote(entity_id, safe='.')}", None,
@@ -915,17 +787,15 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
         return payload
 
     def _light_catalog_sync(self) -> list[dict[str, Any]]:
-        if self._device_context is not None:
-            try:
-                return self._device_context.catalog("light")
-            except (OSError, RuntimeError, ValueError):
-                pass
-        return self._state_catalog_sync()
+        return self._binary_catalog_sync("light")
 
     def _switch_catalog_sync(self) -> list[dict[str, Any]]:
+        return self._binary_catalog_sync("switch")
+
+    def _binary_catalog_sync(self, domain: str) -> list[dict[str, Any]]:
         if self._device_context is not None:
             try:
-                return self._device_context.catalog("switch")
+                return self._device_context.catalog(domain)
             except (OSError, RuntimeError, ValueError):
                 pass
         return self._state_catalog_sync()
@@ -952,7 +822,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
 
     async def execute(self, command: ToolRequest) -> ToolDispatchResult:
         if command.tool_name == "home_assistant.read_state":
-            entity_id = _read_state_command(command)
+            entity_id = native_text().ha_read_state(command)
             observation = await self.state(entity_id=entity_id)
             return ToolDispatchResult(
                 accepted=True,
@@ -960,9 +830,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
                 details={"observation": observation},
             )
         if command.tool_name == "home_assistant.read_history":
-            entity_ids, period, transition_to, observed_at = _read_history_command(
-                command
-            )
+            entity_ids, period, transition_to, observed_at = native_text().ha_read_history(command)
             if len(entity_ids) == 1:
                 observation = await self.history(
                     entity_id=entity_ids[0],
@@ -983,7 +851,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
                 details={"observation": observation},
             )
         if command.tool_name.startswith("home_assistant.light_group."):
-            service, identifiers = _light_group_fields(command)
+            service, identifiers = native_text().ha_light_group(command)
             semaphore = asyncio.Semaphore(8)
             async def dispatch_one(identifier):
                 try:
@@ -998,7 +866,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
             return ToolDispatchResult(accepted=True, provider_ref=None,
                 details={"completed_entity_ids": [item for item in completed if item is not None],
                          "dispatch_complete": all(item is not None for item in completed)})
-        domain, service, entity_id, _service_data = _command_fields(command)
+        domain, service, entity_id, _service_data = native_text().ha_command_fields(command.arguments)
         try:
             details = await asyncio.to_thread(
                 self._call_assist_effect,
@@ -1056,7 +924,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
                 {"observation": observation, "source": "home_assistant_read"},
             )
         if command.tool_name.startswith("home_assistant.light_group."):
-            _, identifiers = _light_group_fields(command)
+            _, identifiers = native_text().ha_light_group(command)
             states = await asyncio.gather(*(self.state(entity_id=identifier) for identifier in identifiers))
             complete = (dispatch is not None and dispatch.accepted
                 and dispatch.details.get("dispatch_complete") is True
@@ -1065,9 +933,9 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
             matched = all(item["state"] == expected["state"] for item in states)
             return ToolProofObservation("verified" if complete and matched else "conflict",
                 expected if complete and matched else {"entity_ids": identifiers,
-                    "states": {item["entity_id"]: item["state"] for item in states}},
-                {"source": "home_assistant", "dispatch_complete": complete, "states": states})
-        _, _, entity_id, _ = _command_fields(command)
+                    "states": {str(item["entity_id"]): item["state"] for item in states}},
+                {"source": "home_assistant", "dispatch_complete": complete, "states": [*states]})
+        _, _, entity_id, _ = native_text().ha_command_fields(command.arguments)
         expected = command.expected_proof
         if expected.get("entity_id") != entity_id:
             raise ValueError("expected proof is not bound to the command entity")
@@ -1085,7 +953,8 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
             raise
         if not isinstance(state, dict) or state.get("entity_id") != entity_id:
             raise RuntimeError("Home Assistant returned an invalid state object")
-        observed = _select_observed(expected, state)
+        observed = native_text().ha_observed(expected, state)
+        validate_json_value(observed)
         evidence: dict[str, JsonValue] = {
             "entity_id": entity_id,
             "last_changed": _text_or_none(state.get("last_changed")),
@@ -1131,7 +1000,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
         # A group's aggregate state is not proof that unavailable members obeyed.
         # Read only bounded light IDs supplied by HA, never expand the write.
         valid = (isinstance(members, list) and 1 <= len(members) <= 32
-            and all(isinstance(member, str) and _ENTITY.fullmatch(member)
+            and all(isinstance(member, str) and native_text().ha_entity(member)
                     and member.startswith("light.") and member != entity_id for member in members)
             and len(set(members)) == len(members))
         if not valid:
@@ -1152,11 +1021,12 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
                 value = raw.get("state")
                 if not isinstance(value, str):
                     raise RuntimeError("Home Assistant returned an invalid member state")
-                if isinstance(raw.get("attributes"), dict) and "entity_id" in raw["attributes"]:
+                attrs = raw.get("attributes")
+                if isinstance(attrs, dict) and "entity_id" in attrs:
                     return member, "nested_group_unverified"
                 return member, value
-        states = dict(await asyncio.gather(*(read_member(member) for member in members)))
-        unverified = [member for member in members if states[member] != expected.get("state")]
+        states: dict[str, JsonValue] = dict(await asyncio.gather(*(read_member(member) for member in members)))
+        unverified: list[JsonValue] = [member for member in members if states[member] != expected.get("state")]
         complete = observed == expected and not unverified
         settling = (not complete and observed.get("state") in {"on", "off"}
             and all(value in {"on", "off"} for value in states.values()))
@@ -1168,347 +1038,20 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
              "member_states": states, "unverified_member_ids": unverified,
              "guidance": "Report member uncertainty explicitly; do not repeat this group write automatically."})
 
-def _light_group_fields(command):
-    arguments = command.arguments
-    if set(arguments) != {"domain", "entity_ids", "service"}:
-        raise ValueError("light group command fields differ")
-    service, identifiers = arguments["service"], arguments["entity_ids"]
-    if (arguments["domain"] != "light" or service not in {"turn_on", "turn_off"}
-            or command.tool_name != "home_assistant.light_group." + service
-            or not isinstance(identifiers, list) or not 2 <= len(identifiers) <= 32
-            or any(not isinstance(item, str) or not item.startswith("light.")
-                   or _ENTITY.fullmatch(item) is None for item in identifiers)
-            or len(set(identifiers)) != len(identifiers)
-            or command.expected_proof != {"entity_ids": identifiers, "state": "on" if service == "turn_on" else "off"}):
-        raise ValueError("light group command target binding differs")
-    return service, identifiers
-
-
-def _command_fields(
-    command: ToolRequest,
-) -> tuple[str, str, str, dict[str, JsonValue]]:
-    arguments = command.arguments
-    if set(arguments) != {"domain", "entity_id", "service", "service_data"}:
-        raise ValueError("Home Assistant command has wrong fields")
-    domain = arguments["domain"]
-    service = arguments["service"]
-    entity_id = arguments["entity_id"]
-    service_data = arguments["service_data"]
-    if not isinstance(domain, str) or _NAME.fullmatch(domain) is None:
-        raise ValueError("Home Assistant domain is invalid")
-    if not isinstance(service, str) or _NAME.fullmatch(service) is None:
-        raise ValueError("Home Assistant service is invalid")
-    if not isinstance(entity_id, str) or _ENTITY.fullmatch(entity_id) is None:
-        raise ValueError("Home Assistant entity ID is invalid")
-    if not isinstance(service_data, dict):
-        raise ValueError("Home Assistant service_data must be an object")
-    return domain, service, entity_id, service_data
-
-
-def _validated_state_arguments(raw: dict[str, JsonValue]) -> dict[str, str]:
-    if set(raw) != {"entity_kind", "target"}:
-        raise ConversationConflict("provider state read has wrong fields")
-    return _validated_read_target(raw)
-
-
-def _validated_history_arguments(raw: dict[str, JsonValue]) -> dict[str, str]:
-    if set(raw) != {"entity_kind", "period", "target", "transition_to"}:
-        raise ConversationConflict("provider history read has wrong fields")
-    result = _validated_read_target(raw)
-    period = raw.get("period")
-    transition_to = raw.get("transition_to")
-    if period not in {"yesterday", "today", "last_24_hours"}:
-        raise ConversationConflict("provider history period is invalid")
-    if transition_to not in {"on", "off", "any"}:
-        raise ConversationConflict("provider history transition is invalid")
-    result.update({"period": str(period), "transition_to": str(transition_to)})
-    return result
-
-
-def _validated_read_target(raw: dict[str, JsonValue]) -> dict[str, str]:
-    target = raw.get("target")
-    entity_kind = raw.get("entity_kind")
-    if entity_kind not in {"light", "switch"}:
-        raise ConversationConflict("provider read entity kind is invalid")
-    if not isinstance(target, str) or not target.strip() or len(target) > 160:
-        raise ConversationConflict("provider read target is invalid")
-    return {"entity_kind": str(entity_kind), "target": target.strip()}
-
-
-def _read_state_command(command: ToolRequest) -> str:
-    if set(command.arguments) != {"entity_id"}:
-        raise ValueError("Home Assistant state read command has wrong fields")
-    entity_id = command.arguments.get("entity_id")
-    if not isinstance(entity_id, str) or _ENTITY.fullmatch(entity_id) is None:
-        raise ValueError("Home Assistant state read entity is invalid")
-    if command.expected_proof != {"entity_id": entity_id}:
-        raise ValueError("Home Assistant state read proof is invalid")
-    return entity_id
-
-
-def _read_history_command(
-    command: ToolRequest,
-) -> tuple[tuple[str, ...], str, str, datetime]:
-    if set(command.arguments) != {
-        "entity_ids",
-        "observed_at",
-        "period",
-        "transition_to",
-    }:
-        raise ValueError("Home Assistant history read command has wrong fields")
-    raw_entity_ids = command.arguments.get("entity_ids")
-    period = command.arguments.get("period")
-    transition_to = command.arguments.get("transition_to")
-    raw_observed_at = command.arguments.get("observed_at")
-    if (
-        not isinstance(raw_entity_ids, list)
-        or not 1 <= len(raw_entity_ids) <= 8
-        or len(set(str(value) for value in raw_entity_ids)) != len(raw_entity_ids)
-        or any(
-            not isinstance(value, str)
-            or _ENTITY.fullmatch(value) is None
-            or value.split(".", 1)[0] not in {"light", "switch"}
-            for value in raw_entity_ids
-        )
-    ):
-        raise ValueError("Home Assistant history read entities are invalid")
-    if period not in {"yesterday", "today", "last_24_hours"}:
-        raise ValueError("Home Assistant history read period is invalid")
-    if transition_to not in {"on", "off", "any"}:
-        raise ValueError("Home Assistant history read transition is invalid")
-    if not isinstance(raw_observed_at, str):
-        raise ValueError("Home Assistant history read time is invalid")
+def _read_args(raw: dict[str, JsonValue], *, history: bool) -> dict[str, str]:
     try:
-        observed_at = datetime.fromisoformat(raw_observed_at.replace("Z", "+00:00"))
-    except ValueError as error:
-        raise ValueError("Home Assistant history read time is invalid") from error
-    if observed_at.tzinfo is None or observed_at.utcoffset() is None:
-        raise ValueError("Home Assistant history read time has no zone")
-    entity_ids = tuple(raw_entity_ids)
-    if command.expected_proof != {"entity_ids": list(entity_ids)}:
-        raise ValueError("Home Assistant history read proof is invalid")
-    return entity_ids, str(period), str(transition_to), observed_at
-
-
-def _select_observed(
-    expected: dict[str, JsonValue], state: dict[str, Any]
-) -> dict[str, JsonValue]:
-    allowed = {"attributes", "entity_id", "state"}
-    if not set(expected) <= allowed or "entity_id" not in expected:
-        raise ValueError("Home Assistant expected proof has wrong fields")
-    observed: dict[str, JsonValue] = {"entity_id": str(state["entity_id"])}
-    if "state" in expected:
-        observed["state"] = str(state.get("state", ""))
-    if "attributes" in expected:
-        expected_attributes = expected["attributes"]
-        actual_attributes = state.get("attributes")
-        if not isinstance(expected_attributes, dict) or not isinstance(
-            actual_attributes, dict
-        ):
-            raise RuntimeError("Home Assistant attributes are invalid")
-        observed["attributes"] = {
-            key: _json_safe(actual_attributes.get(key)) for key in expected_attributes
-        }
-    validate_json_value(observed)
-    return observed
+        return native_text().ha_read_args(raw, history)
+    except ValueError as exc:
+        raise ConversationConflict(str(exc)) from exc
 
 
 def _text_or_none(value: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _normalized_target(value: str) -> str:
-    normalized = unicodedata.normalize("NFKD", value.strip().casefold())
-    return "".join(character for character in normalized if character.isalnum())
-
-
-def _target_tokens(value: str) -> set[str]:
-    normalized = unicodedata.normalize("NFKD", value.casefold())
-    plain = "".join(
-        character for character in normalized if not unicodedata.combining(character)
-    )
-    tokens = set(re.findall(r"[a-z0-9]+", plain)) - _TARGET_FILLER
-    return {_TARGET_EQUIVALENTS.get(token, token) for token in tokens}
-
-
-def _light_compound_names(target: str) -> set[str]:
-    words = _normalized_target(target).split()
-    if not words:
-        return set()
-    result = set()
-    for suffix in ("verlichting", "lichten", "lampen", "licht", "lamp"):
-        if words[-1].endswith(suffix) and len(words[-1]) > len(suffix):
-            name = " ".join([*words[:-1], words[-1][:-len(suffix)]])
-            if len(name) >= 2:
-                result.add(name)
-    return result
-
-
-def _resolve_binary_target(
-    target: str, domain: str, payload: list[dict[str, Any]]
-) -> dict[str, str]:
-    result = _resolve_binary_target_or_none(target, domain, payload)
-    if result is None:
-        raise ValueError(f"Home Assistant {domain} target is unknown or ambiguous")
-    return result
-
-
-def _resolve_binary_target_or_none(
-    target: str, domain: str, payload: list[dict[str, Any]]
-) -> dict[str, str] | None:
-    wanted = _normalized_target(target)
-    wanted_tokens = _target_tokens(target)
-    if not wanted or not wanted_tokens:
-        raise ValueError(f"Home Assistant {domain} target is empty")
-    prefix = f"{domain}."
-    exact: list[dict[str, str]] = []
-    semantic: list[dict[str, str]] = []
-    for raw in payload:
-        entity_id = raw.get("entity_id")
-        state = raw.get("state")
-        attributes = raw.get("attributes")
-        if (
-            not isinstance(entity_id, str)
-            or not entity_id.startswith(prefix)
-            or state not in {"on", "off"}
-            or not isinstance(attributes, dict)
-        ):
-            continue
-        friendly_name = attributes.get("friendly_name")
-        display_name = (
-            friendly_name
-            if isinstance(friendly_name, str) and friendly_name
-            else entity_id
-        )
-        result = {
-            "entity_id": entity_id,
-            "friendly_name": display_name,
-            "state": state,
-        }
-        names = {
-            _normalized_target(entity_id),
-            _normalized_target(entity_id.removeprefix(prefix)),
-            _normalized_target(display_name),
-        }
-        if wanted in names:
-            exact.append(result)
-        if wanted_tokens <= _target_tokens(f"{entity_id} {display_name}"):
-            semantic.append(result)
-    if len(exact) == 1:
-        return exact[0]
-    if exact or len(semantic) != 1:
-        return None
-    return semantic[0]
-
-
-def _binary_semantic_candidates(
-    wanted_tokens: set[str], domain: str, payload: list[dict[str, Any]]
-) -> list[dict[str, str]]:
-    prefix = f"{domain}."
-    matches: list[dict[str, str]] = []
-    for raw in payload:
-        entity_id = raw.get("entity_id")
-        state = raw.get("state")
-        attributes = raw.get("attributes")
-        if (
-            not isinstance(entity_id, str)
-            or not entity_id.startswith(prefix)
-            or state not in {"on", "off"}
-            or not isinstance(attributes, dict)
-        ):
-            continue
-        friendly_name = attributes.get("friendly_name")
-        display_name = (
-            friendly_name
-            if isinstance(friendly_name, str) and friendly_name
-            else entity_id
-        )
-        if wanted_tokens <= (
-            _target_tokens(f"{entity_id} {display_name}") - _GENERIC_ENTITY_WORDS
-        ):
-            matches.append(
-                {
-                    "entity_id": entity_id,
-                    "friendly_name": display_name,
-                    "state": state,
-                }
-            )
-    return sorted(matches, key=lambda item: item["entity_id"])
-
-
-def _resolve_entity_target(
-    target: str,
-    admitted_domains: tuple[str, ...],
-    payload: list[dict[str, Any]],
-) -> dict[str, str]:
-    wanted = _normalized_target(target)
-    wanted_tokens = _target_tokens(target)
-    domains = frozenset(admitted_domains)
-    if (
-        not wanted
-        or not wanted_tokens
-        or not domains
-        or any(_NAME.fullmatch(domain) is None for domain in domains)
-    ):
-        raise ValueError("Home Assistant automation target is invalid")
-    exact: list[dict[str, str]] = []
-    semantic: list[dict[str, str]] = []
-    for raw in payload:
-        entity_id = raw.get("entity_id")
-        state = raw.get("state")
-        attributes = raw.get("attributes")
-        if (
-            not isinstance(entity_id, str)
-            or entity_id.split(".", 1)[0] not in domains
-            or not isinstance(state, str)
-            or not isinstance(attributes, dict)
-        ):
-            continue
-        friendly_name = attributes.get("friendly_name")
-        display_name = (
-            friendly_name
-            if isinstance(friendly_name, str) and friendly_name
-            else entity_id
-        )
-        result = {
-            "entity_id": entity_id,
-            "friendly_name": display_name,
-            "state": state,
-        }
-        slug = entity_id.split(".", 1)[1]
-        names = {
-            _normalized_target(entity_id),
-            _normalized_target(slug),
-            _normalized_target(display_name),
-        }
-        if wanted in names:
-            exact.append(result)
-        candidate_tokens = _target_tokens(f"{entity_id} {display_name}")
-        if wanted_tokens <= candidate_tokens:
-            semantic.append((len(candidate_tokens - wanted_tokens), result))
-    if len(exact) == 1:
-        return exact[0]
-    if exact or not semantic:
-        raise ValueError("Home Assistant automation target is unknown or ambiguous")
-    best_score = min(score for score, _result in semantic)
-    best = [result for score, result in semantic if score == best_score]
-    if len(best) != 1:
-        raise ValueError("Home Assistant automation target is unknown or ambiguous")
-    return best[0]
-
-
-def _json_safe(value: Any) -> JsonValue:
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        if value.is_integer():
-            return int(value)
-        return format(Decimal(str(value)), "f")
-    if isinstance(value, list):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    return str(value)
+def _safe_number(raw: str) -> int | str:
+    value = float(raw)
+    return int(value) if value.is_integer() else format(Decimal(str(value)), "f")
 
 
 def _select_history(
@@ -1521,36 +1064,7 @@ def _select_history(
     end: datetime,
     time_zone: str,
 ) -> dict[str, JsonValue]:
-    matches = task_runtime.engine().recorder_matches(
-        [payload], (entity_id,), transition_to, start, end, ZoneInfo(time_zone), False)
-    result: dict[str, JsonValue] = {
-        "contract": "EvaHomeAssistantHistory/v1",
-        "entity_id": entity_id,
-        "matches": matches[-32:],
-        "period": period,
-        "source": "home_assistant_recorder",
-        "time_zone": time_zone,
-        "transition_to": transition_to,
-        "window_end": end.isoformat(timespec="seconds"),
-        "window_start": start.isoformat(timespec="seconds"),
-    }
-    validate_json_value(result)
-    return result
-
-
-def _partition_group_history(payload: JsonValue, entity_ids: tuple[str, ...]) -> list[JsonValue]:
-    if not isinstance(payload, list) or len(payload) != len(entity_ids):
-        raise RuntimeError("Home Assistant group history response is incomplete")
-    expected = set(entity_ids)
-    groups: dict[str, JsonValue] = {}
-    for series in payload:
-        first = series[0] if isinstance(series, list) and series else None
-        entity_id = first.get("entity_id") if isinstance(first, dict) else None
-        if not isinstance(entity_id, str) or entity_id not in expected or entity_id in groups:
-            raise RuntimeError("Home Assistant group history item has no unique admitted entity")
-        groups[entity_id] = [series]
-    # Do not rely on the order of outer groups; the normal reader validates every row.
-    return [groups[entity_id] for entity_id in entity_ids]
+    return _history_observation([payload], (entity_id,), period, transition_to, start, end, time_zone, False)
 
 
 def _select_group_history(
@@ -1565,21 +1079,29 @@ def _select_group_history(
 ) -> dict[str, JsonValue]:
     if len(payloads) != len(entity_ids):
         raise RuntimeError("Home Assistant group history response is incomplete")
+    return _history_observation(payloads, entity_ids, period, transition_to, start, end, time_zone, True)
+
+
+def _history_observation(payloads, entity_ids, period, transition_to, start, end, time_zone, group):
     matches = task_runtime.engine().recorder_matches(
-        payloads, entity_ids, transition_to, start, end, ZoneInfo(time_zone), True)
-    result: dict[str, JsonValue] = {
-        "aggregation": "any_member_on_all_members_off",
-        "contract": "EvaHomeAssistantGroupHistory/v1",
-        "entity_ids": list(entity_ids),
-        "matches": matches[-32:],
-        "minimum_stable_seconds": 30,
+        payloads, entity_ids, transition_to, start, end, ZoneInfo(time_zone), group)
+    result: dict[str, JsonValue] = (
+        {"aggregation": "any_member_on_all_members_off", "contract": "EvaHomeAssistantGroupHistory/v1",
+         "entity_ids": list(entity_ids)}
+        if group else {"contract": "EvaHomeAssistantHistory/v1", "entity_id": entity_ids[0]}
+    )
+    # Recorder evidence is hashed in insertion order, including group-only fields.
+    result["matches"] = matches[-32:]
+    if group:
+        result["minimum_stable_seconds"] = 30
+    result.update({
         "period": period,
         "source": "home_assistant_recorder",
         "time_zone": time_zone,
         "transition_to": transition_to,
         "window_end": end.isoformat(timespec="seconds"),
         "window_start": start.isoformat(timespec="seconds"),
-    }
+    })
     validate_json_value(result)
     return result
 

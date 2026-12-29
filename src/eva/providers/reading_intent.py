@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from eva.adapters.local_tokenizer import native_text
 from eva.application.direct_contact import current_utterance
 
 
@@ -72,51 +73,8 @@ def reading_intent(text: str) -> str | None:
 
 
 def mentions_source(intent: str, label: str) -> bool:
-    """All significant label words must occur as whole tokens, in any order."""
-    def words(value: str) -> set[str]:
-        return set(re.findall(r"[^\W_]+", unicodedata.normalize("NFC", value).lower()))
-
-    required = words(label) - {"de", "het", "een", "in", "van", "op", "bij"}
-    return bool(required) and required <= words(intent)
-
-
-def localized_label(row: dict[str, object], label: str, words: set[str]) -> str | None:
-    """Only substitute a declared quantity suffix. Keep the complete device name."""
-    attrs = row.get("attributes")
-    kind = attrs.get("device_class") if isinstance(attrs, dict) else None
-    local = row.get("measurement_name")
-    if not isinstance(kind, str) or not isinstance(local, str) or not local.strip():
-        return None
-    for suffix in (kind.replace("_", " "), local):
-        if not label.lower().endswith(" " + suffix.lower()):
-            continue
-        device = label[:-len(suffix)].strip()
-        if "sensor" not in words:
-            device = re.sub(r"(?i)\s+sensor$", "", device)
-        projected = f"{device} {local}"
-        if device and set(re.findall(r"[^\W_]+", projected.lower())) == words:
-            return projected
-    return None
-
-
-def reading_subject(intent: str) -> set[str]:
-    # Preserve the measured quantity, source and polarity. Question framing
-    # and word order are immaterial only for these read-only bindings.
-    return set(intent.split()) - {"wat", "hoe", "welke", "hoeveel", "hoog", "bedraagt", "meet",
-                                  "is", "staat", "geeft", "meldt", "toont", "registreert", "leest",
-                                  "bij", "van", "in", "op", "actuele", "huidige"}
+    return native_text().learned_mentions(intent, label)
 
 
 def measurement_label(label: str, kind: object, unit: object) -> str:
-    # HA often supplies an English class suffix on an otherwise local label.
-    # Require the declared quantity AND unit; never infer a quantity from a name.
-    if kind == "temperature" and str(unit).lower() == "°c":
-        return re.sub(r"(?i)\btemperature\b", "temperatuur", label)
-    return label
-
-
-def sensor_terms(words: set[str]) -> set[str]:
-    # The device type can be absent in speech. Keep all discriminating words.
-    if "temperatuur" in words and words - {"temperatuur", "sensor"}:
-        return words - {"sensor"}
-    return words
+    return native_text().learned_label(label, kind, unit)

@@ -15,6 +15,13 @@ mod frame;
 mod events;
 mod reader;
 mod relevance;
+mod pairing;
+mod contact;
+mod forms;
+mod ha_state;
+mod ha_completion;
+mod ha_admin;
+mod learned;
 mod title_rank;
 mod speaker_data;
 mod vision;
@@ -301,6 +308,13 @@ impl Vocabulary {
 fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INTERFACE_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(frame::camera_frame, m)?)?;
+    pairing::register(m)?;
+    contact::register(m)?;
+    forms::register(m)?;
+    ha_state::register(m)?;
+    ha_completion::register(m)?;
+    ha_admin::register(m)?;
+    learned::register(m)?;
     title_rank::register(m)?;
     speaker_data::register(m)?;
     vision::register(m)?;

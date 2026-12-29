@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
+from functools import cache
 import html
 import json
 import re
 import secrets
 import time
-from urllib.parse import unquote_plus, urlsplit
+from urllib.parse import urlsplit
 
 _UNAVAILABLE = "De formulierwijziging is niet bevestigd."
 _SAVE = re.compile(r"(?:opslaan|bewaren|wijzigingen (?:opslaan|bewaren)|save(?: changes)?)", re.IGNORECASE)
@@ -81,55 +81,39 @@ _VALUES = """el => Array.from(el.form.elements).filter(e=> e.type!=='hidden' && 
 })"""
 
 
+@cache
+def _native():
+    if __package__:
+        from eva.adapters.local_tokenizer import native_text
+        return native_text()
+
+    # The isolated driver receives only the extension path, never Eva's sys.path.
+    from importlib import util
+    from importlib.machinery import ExtensionFileLoader
+    import os
+    import sys
+
+    _require(sys.flags.isolated and sys.implementation.name == "cpython" and sys.version_info >= (3, 12))
+    _require(len(sys.argv) == 2 and os.path.isabs(sys.argv[1]))
+    spec = util.spec_from_file_location("eva_text_rs", sys.argv[1])
+    _require(spec is not None and isinstance(spec.loader, ExtensionFileLoader))
+    module = util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _require(getattr(module, "INTERFACE_VERSION", None) == 1 and callable(getattr(module, "form_submission", None)))
+    return module
+
+
 def _plain(value, *, optional=False, limit=400):
-    _require(isinstance(value, str) and len(value) <= limit and (optional or value.strip()))
-    _require(all(c.isprintable() or c == '\n' for c in value))
-    value.encode("utf-8")
+    _native().form_plain(value, optional=optional, limit=limit)
 
 
 def _safe_info(doc, rules):
-    for key in ("id", "name", "title", "label", "placeholder"):
-        value = doc.get(key, "")
-        _plain(value, optional=True, limit=160)
-        _require(not value or not rules.risky_target(value))
+    _native().form_info(doc, rules)
 
 
 def _validate_shape(shape, url, field, rules, validate_url):
-    _require(isinstance(shape, dict))
-    action = shape["action"]
-    validate_url(action)
-    _require(urlsplit(action).hostname == urlsplit(url).hostname and not rules.risky_target(urlsplit(action).path))
-    _safe_info(shape, rules)
-    _require(len(shape["headings"]) <= 64 and not any(rules.risky_target(h) for h in shape["headings"]))
     labels = [field] if isinstance(field, str) else field
-    requested = {label.casefold() for label in labels}
-    _require(len(requested) == len(labels) and 1 <= len(labels) <= 8)
-    submit = 0
-    names, targets = set(), set()
-    for control in shape["fields"]:
-        _require(isinstance(control, dict))
-        kind, name = control["type"], control["name"]
-        if kind != "submit" or name:
-            _require(_NAME.fullmatch(name) and name.casefold() not in names)
-            names.add(name.casefold())
-        if kind == "hidden":
-            _require(_HIDDEN.fullmatch(name))
-            continue
-        _safe_info(control, rules)
-        if kind == "submit":
-            _require(_SAVE.fullmatch(control["label"]))
-            if name:
-                _require(name.lower() in {"save", "action", "commit", "submit"} and _SAVE.fullmatch(control["value"]))
-            submit += 1
-            continue
-        _require(kind in {"text", "textarea", "checkbox", "select-one"})
-        _require(control["autocomplete"] in {"", "off"})
-        label = control["label"].casefold()
-        _require(control["target"] == (label in requested))
-        if control["target"]:
-            _require(label not in targets)
-            targets.add(label)
-    _require(targets == requested and submit == 1)
+    _native().form_shape(shape, url, labels, rules, validate_url, (_NAME, _HIDDEN, _SAVE))
 
 
 def _steps(action):
@@ -151,56 +135,12 @@ def _inspect(page, url, action, rules, validate_url):
     _require(all(c.count() == 1 and c.is_visible() and c.is_enabled() for c in controls))
     shape = controls[0].evaluate(_SHAPE, [c.element_handle() for c in controls])
     _validate_shape(shape, url, [s["field"] for s in steps], rules, validate_url)
-    # Bind every label to its actual control in this one form. Preserve the
-    # owner's order for the preview without making it part of the grant.
-    order = shape.pop("targetNames")
-    edits = dict(zip(order, steps, strict=True))
-    values = iter(controls[0].evaluate(_VALUES))
-    before, names, expected = {}, [], {}
-    for field in shape["fields"]:
-        name = field["name"]
-        if field["type"] == "hidden":
-            names.append(name)
-            continue
-        if field["type"] == "submit":
-            if name:
-                expected[name] = field["value"]
-            continue
-        current = next(values)
-        _require(current is not None)
-        _plain(current["display"], optional=True)
-        requested = current["display"]
-        if field["target"]:
-            _require(name in edits and field["label"].casefold() == edits[name]["field"].casefold())
-            before[name] = requested
-            requested = edits[name]["value"]
-        if field["type"] == "select-one":
-            field["options"] = current["choices"]
-            matches = [o for o in current["choices"] if o["label"] == requested]
-            _require(len(matches) == 1 and not matches[0]["blocked"])
-            _require(not rules.risky_target(current["display"]) and not rules.risky_target(current["value"]))
-            selected = matches[0]["value"]
-            _require(sum(o["value"] == selected for o in current["choices"]) == 1)
-            _plain(selected, optional=True)
-            _require(not rules.risky_target(selected) and not rules.risky_target(requested))
-            expected[name] = selected
-        elif field["type"] == "checkbox":
-            field["checkedValue"] = current["checkedValue"]
-            _require(requested in {"true", "false"})
-            if requested == "true":
-                _plain(current["checkedValue"])
-                _require(not rules.risky_target(current["checkedValue"]))
-                expected[name] = current["checkedValue"]
-        else:
-            _require(field["type"] == "textarea" or "\n" not in requested)
-            expected[name] = requested
-    _require(len(before) == len(steps))
-    old = [before[name] for name in order] if "steps" in action else before[order[0]]
-    return {"shape": shape, "old": old, "hidden": names, "expected": expected}
+    # Never read values before validating the form and all its controls.
+    return _native().form_plan(shape, steps, "steps" in action, controls[0].evaluate(_VALUES), rules)
 
 
 def _targets(plan):
-    return {f["label"].casefold(): f for f in plan["shape"]["fields"] if f.get("target")}
+    return _native().form_targets(plan)
 
 
 def _approve(context, url, action, plan, deadline, click):
@@ -271,24 +211,7 @@ def _approve(context, url, action, plan, deadline, click):
 
 
 def _matches(body, plan):
-    # Compare every successful control with the approved edit. CSRF values
-    # are handled only by Chromium and are never decoded or exported.
-    if body is None or body == b"":
-        _require(not plan["expected"] and not plan["hidden"])
-        return
-    if not isinstance(body, bytes) or len(body) > 32768:
-        raise ValueError(_UNAVAILABLE)
-    seen = set()
-    expected = plan["expected"]
-    for pair in body.decode("ascii").split("&"):
-        key, sep, value = pair.partition("=")
-        name = unquote_plus(key, errors="strict")
-        _require(sep and name not in seen)
-        seen.add(name)
-        if name not in plan["hidden"]:
-            _require(name in expected and unquote_plus(value, errors="strict").replace("\r\n", "\n") == expected[name])
-    _require(seen == set(expected).union(plan["hidden"]))
-
+    _native().form_matches(body, plan)
 
 
 def _change(page, url, action, plan, rules, validate_url):
@@ -318,10 +241,7 @@ def _submit(page, url, action, plan, deadline, authorize, remaining):
             request = route.request
             _require(not attempted and page.url == url and request.url == plan["shape"]["action"])
             attempted = True
-            _require(request.is_navigation_request() and request.method == "POST")
-            _require(request.frame == page.main_frame and not request.redirected_from)
-            _require(request.headers.get("content-type", "").split(";")[0] == "application/x-www-form-urlencoded")
-            _matches(request.post_data_buffer, plan)
+            _native().form_submission(request, page.main_frame, plan)
             _require(remaining(deadline) > 3000 and authorize() is True)
             # Do not let Chromium follow a 307/308 and replay the edit, even
             # to the same origin. The next navigation is an independent GET.
@@ -356,14 +276,7 @@ def _submit(page, url, action, plan, deadline, authorize, remaining):
 
 
 def _fingerprint(url, plan):
-    # The current value, future value and any changing login tokens must never be the grant.
-    shape = plan["shape"]
-    if "wizard" in shape:
-        # Keep the actual screen sequence intact. Only the list for display
-        # follows the owner's wording and may change order between messages.
-        shape = dict(shape, fields=sorted(shape["fields"], key=lambda f: f["label"]))
-    payload = json.dumps([url, shape], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(payload.encode()).hexdigest()
+    return _native().form_fingerprint(url, plan)
 
 
 def _scripted(page, action):
@@ -395,14 +308,10 @@ def apply(context, url, action, deadline, *, rules, validate_url, click, remaini
         if route:
             plan = {**plan, "shape": {**plan["shape"], "route": route}}
         signature = _fingerprint(url, plan)
-        # A spoken "ja" may become "true" for a checkbox. Never apply
-        # that translation to free text without showing the literal result.
-        fields = _targets(plan)
-        ambiguous = any(step["value"] in ("true", "false")
-                        and fields[step["field"].casefold()]["type"] != "checkbox" for step in _steps(action))
-        if signature in known and not ambiguous:
+        choice = _native().form_consent(plan, _steps(action), signature, known)
+        if choice == "reuse":
             decided = ("reuse", signature)
-        elif known:
+        elif choice == "preview":
             # Unseen form or changed operation. No write yet. Reopen visibly
             # and compare the entire form again before the first local click.
             raise preview()

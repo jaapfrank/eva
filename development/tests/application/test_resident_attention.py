@@ -180,3 +180,46 @@ def test_daily_budget_silences_nonurgent_candidate() -> None:
     )
     assert decision is not None and decision.disposition == "silence"
     assert decision.policy_rule == "daily_notification_budget"
+
+
+def test_suppressed_camera_updates_cluster_but_duplicate_does_not_extend_it():
+    from datetime import timedelta
+
+    at = datetime(2026, 8, 24, 22, 30, tzinfo=UTC)
+    first = evaluate_resident_attention(
+        _event(POLICY.camera_incident_entities[0], "on", at), POLICY,
+        ResidentAttentionState(), notifications_delivered_today=3,
+    )
+    assert first and first.policy_rule == "daily_notification_budget"
+    assert first.next_state.camera_cluster_started_at == at
+    second = evaluate_resident_attention(
+        _event(POLICY.camera_incident_entities[1], "on", at + timedelta(seconds=120)),
+        POLICY, first.next_state, notifications_delivered_today=3,
+    )
+    assert second and second.policy_rule == "camera_duplicate_coalesced"
+    assert second.next_state == first.next_state
+    generic = evaluate_resident_attention(
+        _event("sensor.other", "on", at), POLICY, first.next_state, notifications_delivered_today=3,
+    )
+    assert generic and generic.policy_rule == "quiet_hours"
+
+
+def test_invalid_temperature_preserves_state_and_valid_unicode_updates_it():
+    at = datetime(2026, 8, 24, 10, tzinfo=UTC)
+    state = ResidentAttentionState()
+    for value, unit, expected in (
+        ("0", "F", "temperature_unit_rejected"),
+        ("nan", "C", "temperature_value_rejected"),
+        ("81", "C", "temperature_value_rejected"),
+        ("unknown", "C", "temperature_value_rejected"),
+        (" ２_１.０ ", "°C", "temperature_pair_incomplete"),
+    ):
+        result = evaluate_resident_attention(
+            _event("sensor.binnentemperatuur", value, at, unit=unit),
+            POLICY, state, notifications_delivered_today=0,
+        )
+        assert result and result.policy_rule == expected
+        if expected == "temperature_pair_incomplete":
+            assert result.next_state.temperature_values == (("sensor.binnentemperatuur", 21.0),)
+        else:
+            assert result.next_state == state

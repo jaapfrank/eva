@@ -27,6 +27,7 @@ import time
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+from eva.application.task_runtime import engine
 from eva.contracts.canonical_json import canonical_sha256
 
 _ACTIVE = contextvars.ContextVar("eva_registered_component_work", default=None)
@@ -77,58 +78,26 @@ def directory(path,uid=None):
 def env_map(values):
     pairs=[v.split("=",1) for v in values];require(all(len(p)==2 for p in pairs) and len({p[0] for p in pairs})==len(pairs),"duplicate/invalid environment keys");return dict(pairs)
 
-def verify_launch(actual,plan):
-    require(actual["Image"]==plan["image"] and set(actual["NetworkSettings"]["Networks"])==set(plan["network_attachments"]),"image/network changed")
-    c=actual["Config"];require(env_map(c["Env"])==env_map(plan["environment"]),"environment changed")
-    for k,v in (("User",plan["user"]),("WorkingDir",plan["working_dir"]),("Cmd",plan["command"]),("Entrypoint",plan["entrypoint"])):require(c[k]==v,"runner config changed")
-    require(c.get("Healthcheck",{}).get("Test")==["NONE"],"unexpected healthcheck")
-    got={m["Destination"]:(m["Type"],m["Name"] if m["Type"]=="volume" else m["Source"],not m["RW"]) for m in actual["Mounts"]}
-    want={m["target"]:(m["type"],m["source"],m["read_only"]) for m in plan["mounts"]}
-    require(len(got)==len(actual["Mounts"]) and len(want)==len(plan["mounts"]) and got==want,"exact mount binding differs")
-    h=actual["HostConfig"];require(h["ReadonlyRootfs"] and h["CapDrop"]==["ALL"] and h["SecurityOpt"]==["no-new-privileges:true"] and not h["Privileged"] and not h["PortBindings"],"container privilege changed")
+def verify_launch(actual, plan):
+    expected = dict(plan, networks=sorted(set(plan["network_attachments"])),
+        environment=env_map(plan["environment"]), mounts=sorted(plan["mounts"], key=lambda m: m["target"]))
+    engine().component_launch(_configuration(actual), expected, ComponentWorkProductionError)
 
-def check_record(report,check_id):
-    result=report["result"]
-    report_sha256=sha(canonical(report))
-    if result.get("stdout_truncated") or result.get("stderr_truncated") or result.get("cancelled"):
-        # Limited original output remains in the raw report; it is not a complete
-        # check outcome and must not accidentally pass the fixed scorer.
-        return {"check_id":check_id,"status":"incomplete","program_sha256":report["source_sha256"],"stdin_sha256":report["input_sha256"],"actual_report_sha256":report_sha256,"receipt_sha256":report_sha256,"actual":{k:result[k] for k in ("status","stdout_truncated","stderr_truncated","cancelled","timed_out") if k in result}}
-    return {"check_id":check_id,"program_sha256":report["source_sha256"],"stdin_sha256":report["input_sha256"],"stdout":result["stdout"],"stderr":result["stderr"],"exit_code":result["exit_code"],"timed_out":result["timed_out"],"receipt_sha256":report_sha256}
+
+def check_record(report, check_id):
+    return engine().component_check(report, check_id, sha(canonical(report)))
+
 
 def usage_export(raw):
-    rows=raw["physical_requests"]
-    require(isinstance(rows,list) and all(r["usage"] is not None for r in rows),"physical usage incomplete")
-    if not rows:
-        journal=raw["journal_usage"]
-        require(raw.get("complete_physical_usage") is True and raw.get("original_journal_zero_requests_verified") is True and journal["measurement"]=="unmeasured" and all(journal[k] is None for k in ("model_attempts","input_tokens","output_tokens","tool_calls")),"empty physical export lacks original zero-request attestation")
-        return {"measurement":"measured","provider_attempts":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"unknown_attempts":0,"request_ids":[],"roles":[]}
-    ids=[r["request_id"] for r in rows];require(len(ids)==len(set(ids)),"physical request replay")
-    roles={}
-    for row in rows:
-        key=(row["role"],row["model"],row["reasoning_effort"]);roles[key]=roles.get(key,0)+1
-    usage={"measurement":"measured","provider_attempts":len(rows),"input_tokens":sum(r["usage"]["input_tokens"] for r in rows),"output_tokens":sum(r["usage"]["output_tokens"] for r in rows),"unknown_attempts":0,"request_ids":ids,"roles":[{"role":k[0],"model":k[1],"reasoning_effort":k[2],"attempts":v} for k,v in sorted(roles.items())]}
-    usage["total_tokens"]=usage["input_tokens"]+usage["output_tokens"]
-    journal=raw["journal_usage"]
-    require(journal["measurement"]=="measured" and journal["model_attempts"]==usage["provider_attempts"] and journal["input_tokens"]==usage["input_tokens"] and journal["output_tokens"]==usage["output_tokens"],"original model journal and physical transport usage differ")
-    return usage
+    return engine().component_usage(raw, ComponentWorkProductionError)
+
 
 def original_cleanup_verified(raw):
-    session_key=raw.get("programming_session_key")
-    if not isinstance(session_key,str) or not session_key:return False
-    for receipt in raw.get("control_receipts",[]):
-        if receipt.get("identity")!=raw["identity"] or receipt.get("session_key")!=session_key:continue
-        result=receipt.get("result",{})
-        if receipt.get("kind")=="idle" and result.get("idle") is True:return True
-        if receipt.get("kind")=="close" and (result=={"closed":True} and result.get("closed") is True or result.get("status")=="closed" and result.get("workspace_preserved") is True):return True
-    return False
+    return engine().component_cleanup(raw, False, ComponentWorkProductionError)
 
 
 def require_original_cleanup(raw):
-    finalizers = [r for r in raw["control_receipts"] if r["kind"] == "programming_finally"
-        and r["identity"] == raw["identity"] and r["session_key"] == raw["programming_session_key"]]
-    require(len(finalizers) == 1 and type(finalizers[0]["started"]) is bool, "original programming finally state unknown")
-    require(not finalizers[0]["started"] or original_cleanup_verified(raw), "started programming lacks original idle or close proof")
+    engine().component_cleanup(raw, True, ComponentWorkProductionError)
 
 
 def _direct_program_command(command):
@@ -142,155 +111,15 @@ def _direct_program_command(command):
         tokens = list(lexer)
     except ValueError:
         return False
-    if tokens[:3] == ["cd", "/workspace", "&&"]:
-        tokens = tokens[3:]
-    if len(tokens) < 2 or tokens[0] not in {"python", "python3", "/usr/local/bin/python", "/usr/local/bin/python3"} or tokens[1] not in {"main.py", "./main.py", "/workspace/main.py"}:
-        return False
-    tail, seen = tokens[2:], set()
-    while tail:
-        if len(tail) < 2 or tail[0] not in {"<", ">"} or tail[0] in seen:
-            return False
-        seen.add(tail[0])
-        path = tail[1]
-        if not re.fullmatch(r"(?:/workspace/)?[A-Za-z0-9][A-Za-z0-9_.-]*", path) or path.rsplit("/", 1)[-1] == "main.py":
-            return False
-        tail = tail[2:]
-    return True
+    return engine().component_command(tokens)
 
 
-def _program_result_text(receipt):
-    output = receipt.get("output", {})
-    if not isinstance(output, dict):
-        return None
-    result = output.get("programming_result", {})
-    if output.get("status") != "verified" or output.get("workspace") != "/workspace" or not isinstance(result, dict) or result.get("isError") is not False:
-        return None
-    content = result.get("content")
-    if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict) or content[0].get("type") != "text" or not isinstance(content[0].get("text"), str):
-        return None
-    return content[0]["text"]
-
-
-class _NativeProgramObserver:
-    """Source evidence from successful original write/start/exit receipts only."""
-    _READ_ONLY = {"read_file", "read_multiple_files", "list_directory", "read_process_output",
-        "get_file_info", "list_processes", "list_sessions"}
-
-    def __init__(self):
-        self.rows = []
-        self.scope = None
-        self.content = None
-        self.write_steps = []
-        self.pending = {}
-        self.unknown_start = False
-
-    def _invalidate(self):
-        self.content, self.write_steps = None, []
-        for pending in self.pending.values():
-            pending["source_sha256"] = None
-
-    def observe(self, receipt, identity, step_index, session_key, workspace_key):
-        row = {"identity": deepcopy(identity), "step_index": step_index,
-            "native_program_source_sha256": None, "receipt": deepcopy(receipt)}
-        self.rows.append(row)
-        if not session_key or not workspace_key:
-            return row
-        row.update(programming_session_key=session_key, workspace_key=workspace_key)
-        scope = (canonical_sha256(identity), session_key, workspace_key)
-        if scope != self.scope:
-            self.scope, self.content, self.write_steps = scope, None, []
-            self.pending, self.unknown_start = {}, False
-        call = receipt.get("call", {})
-        args = call.get("arguments", {})
-        tool = args.get("tool_name") if call.get("name") == "use_programming_tool" else None
-        try:
-            native_args = json.loads(args["arguments_json"]) if tool else args
-        except (KeyError, TypeError, ValueError):
-            self._invalidate()
-            self.unknown_start = True
-            return row
-        if not isinstance(native_args, dict):
-            self._invalidate()
-            return row
-        text = _program_result_text(receipt)
-        lines = text.splitlines() if text is not None else []
-        if call.get("name") == "write_programming_file" or tool == "write_file":
-            self._invalidate_pending_writes(native_args, text, lines, step_index)
-        elif call.get("name") == "start_programming_process" or tool == "start_process":
-            match = re.fullmatch(r"Process started with PID ([1-9]\d*) \(shell: /bin/(?:bash|sh)\)", lines[0].strip()) if lines else None
-            source = sha(self.content.encode()) if self.content is not None and not self.pending and not self.unknown_start and _direct_program_command(native_args.get("command")) else None
-            writes = list(self.write_steps)
-            if self.pending:
-                self._invalidate()
-            # The invoked program may itself change files; never infer another start.
-            self.content, self.write_steps = None, []
-            if match and int(match[1]) not in self.pending:
-                self.pending[int(match[1])] = {"row": row, "source_sha256": source, "write_steps": writes}
-            else:
-                self._invalidate()
-                self.unknown_start = True
-        elif tool == "read_process_output":
-            pid = native_args.get("pid")
-            header = re.fullmatch(r"\[Reading \d+ new lines \(total: \d+ lines\)\]", lines[0].strip()) if lines else None
-            footer = re.fullmatch(r"\u2705 Process completed with exit code (-?\d+) \(runtime: \d+(?:\.\d+)?s\)", lines[-1].strip()) if lines else None
-            markers = sum("Process completed with exit code " in line for line in lines)
-            if type(pid) is int and pid in self.pending and header and footer and markers == 1:
-                pending = self.pending.pop(pid)
-                if pending["source_sha256"] is not None:
-                    pending["row"].update(native_program_source_sha256=pending["source_sha256"],
-                        native_program_write_steps=pending["write_steps"], native_program_pid=pid,
-                        native_program_exit_step_index=step_index, native_program_exit_code=int(footer[1]))
-        elif tool and tool not in self._READ_ONLY:
-            self._invalidate()
-            self.unknown_start = True
-        return row
-
-    def _invalidate_pending_writes(self, args, text, lines, step):
-        before, writes = self.content, list(self.write_steps)
-        self._invalidate()
-        if self.pending or self.unknown_start or args.get("path") != "/workspace/main.py" or not isinstance(args.get("content"), str):
-            return
-        mode = args.get("mode", "rewrite")
-        verb = "wrote" if mode == "rewrite" else "appended" if mode == "append" else None
-        if not verb or text is None or not lines or not re.fullmatch(r"Successfully " + verb + r" to /workspace/main[.]py \(\d+ lines\)", lines[0].strip()):
-            return
-        if mode == "rewrite":
-            self.content, self.write_steps = args["content"], [step]
-        elif before is not None:
-            self.content, self.write_steps = before + args["content"], writes + [step]
+def _NativeProgramObserver():
+    return engine().component_observe(canonical_sha256, _direct_program_command)
 
 
 def _native_program_executions(raw, program_sha256):
-    if program_sha256 is None:
-        return []
-    rows = raw["action_receipts"]
-    steps = [row["step_index"] for row in rows]
-    if any(type(step) is not int for step in steps) or steps != sorted(set(steps)):
-        return []
-    observer = _NativeProgramObserver()
-    for row in rows:
-        if row.get("identity") != raw["identity"]:
-            return []
-        session, workspace = row.get("programming_session_key"), row.get("workspace_key")
-        if session and (session != raw["programming_session_key"] or workspace != raw["workspace_key"]):
-            return []
-        observer.observe(row["receipt"], row["identity"], row["step_index"], session, workspace)
-    actual = {row["step_index"]: row for row in rows}
-    executions = []
-    fields = ("native_program_source_sha256", "native_program_write_steps", "native_program_pid",
-        "native_program_exit_step_index", "native_program_exit_code")
-    for row in observer.rows:
-        if row.get("native_program_source_sha256") != program_sha256 or any(row.get(key) != actual[row["step_index"]].get(key) for key in fields):
-            continue
-        receipt = row["receipt"]
-        exit_row = actual[row["native_program_exit_step_index"]]
-        executions.append({"step_index": row["step_index"], "source_sha256": program_sha256,
-            "action_name": receipt["call"]["name"], "receipt_sha256": canonical_sha256(receipt), "receipt": receipt,
-            "pid": row["native_program_pid"], "exit_code": row["native_program_exit_code"],
-            "exit_step_index": exit_row["step_index"], "exit_receipt_sha256": canonical_sha256(exit_row["receipt"]),
-            "exit_receipt": exit_row["receipt"], "write_receipt_sha256s":
-                [canonical_sha256(actual[step]["receipt"]) for step in row["native_program_write_steps"]]})
-    return executions
+    return engine().component_executions(raw, program_sha256, canonical_sha256, _direct_program_command)
 
 
 class PhysicalAccounting:
@@ -310,8 +139,7 @@ class PhysicalAccounting:
                 raise ComponentWorkProductionError("invalid registered work resource binding")
         if self.policy.get("retry_attempts") != 0:
             raise ComponentWorkProductionError("retry is not admitted")
-        self.policy_sha256 = hashlib.sha256(json.dumps(self.policy,ensure_ascii=False,
-            sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+        self.policy_sha256 = sha(canonical(self.policy))
         self.native_projection_check = None
         self.receipts = self.program_observer.rows
         self.journals = {}
@@ -419,64 +247,15 @@ class PhysicalAccounting:
         context = _ACTIVE.get()
         require(context is not None, "physical budget context has no registered case")
         with self._ledger() as state:
-            key = ":".join((context["leg"], context["stage"], context["case_id"]))
-            require(key in state["started_cases"], "physical budget context precedes case admission")
-            rows = state["requests"]
-            case_rows = self._case_requests(rows, context)
-            unknown = sum(row["usage"] is None for row in rows)
-            for row in rows:
-                value = row["usage"]
-                if value is not None:
-                    require(isinstance(value, dict) and set(value) == {"input_tokens", "output_tokens", "total_tokens"}
-                        and all(type(v) is int and v >= 0 for v in value.values())
-                        and value["total_tokens"] == value["input_tokens"] + value["output_tokens"],
-                        "physical budget usage is incoherent")
-            measured = not unknown
-            case_input = sum(row["usage"]["input_tokens"] for row in case_rows if row["usage"] is not None)
-            case_output = sum(row["usage"]["output_tokens"] for row in case_rows if row["usage"] is not None)
-            total_input = sum(row["usage"]["input_tokens"] for row in rows if row["usage"] is not None)
-            total_output = sum(row["usage"]["output_tokens"] for row in rows if row["usage"] is not None)
-            remaining_tokens = max(0, self.policy["total_tokens"] - total_input - total_output)
-            case_limit = self.policy["case_provider_limits"][context["case_id"]]
-            shared_remaining = max(0, self.policy["total_provider_attempts"] - len(rows))
-            model_ceiling = min(grant.maximum_model_runs, case_limit, len(case_rows) + shared_remaining)
-            if measured and not remaining_tokens:
-                model_ceiling = min(model_ceiling, len(case_rows))
-            case_tools = sum(row["identity"] == context for row in state["tools"])
-            pending_cleanup = sum(row["remaining"] for row in state["cleanup_reservations"])
-            existing_cleanup = any(row["identity"] == context for row in state["cleanup_reservations"])
-            # Reserve the ordinary programming cleanup before displaying generic
-            # next-tool capacity, just as the physical programming fence does.
-            tool_room = max(0, self.policy["total_tool_calls"] - len(state["tools"])
-                - pending_cleanup - (0 if existing_cleanup else 2))
-            if not measured or not remaining_tokens:
-                tool_room = 0
-            projected_grant = SimpleNamespace(maximum_model_runs=model_ceiling,
-                maximum_completed_model_responses=min(grant.maximum_completed_model_responses, model_ceiling),
-                maximum_input_tokens=min(grant.maximum_input_tokens, case_input + remaining_tokens),
-                maximum_output_tokens=min(grant.maximum_output_tokens, case_output + remaining_tokens),
-                maximum_tool_calls=min(grant.maximum_tool_calls, case_tools + tool_room))
-            projected_usage = SimpleNamespace(measurement="measured" if measured else "unmeasured",
-                model_attempts=len(case_rows), input_tokens=case_input if measured else None,
-                output_tokens=case_output if measured else None)
-            # This policy binds combined shared tokens, not a separate remaining
-            # output quota after construction. Do not invent that split.
-            options["response_output_tokens"] = None
-            if not measured:
-                options["response_input_tokens"] = None
-            elif options.get("response_input_tokens") is not None:
-                options["response_input_tokens"] = min(options["response_input_tokens"],
-                    max(0, projected_grant.maximum_input_tokens - case_input))
-            physical = {"measurement": projected_usage.measurement,
-                "case_provider_attempts": len(case_rows), "case_provider_limit": case_limit,
-                "shared_provider_attempts": len(rows), "shared_provider_limit": self.policy["total_provider_attempts"],
-                "remaining_provider_attempts": max(0, model_ceiling - len(case_rows)) if measured else None,
-                "shared_input_tokens": total_input if measured else None,
-                "shared_output_tokens": total_output if measured else None,
-                "shared_remaining_combined_tokens": remaining_tokens if measured else None,
-                "shared_token_limit_kind": "combined_only", "shared_remaining_output_tokens": None,
-                "physical_tools": len(state["tools"]), "cleanup_reserved": pending_cleanup,
-                "unknown_attempts": unknown}
+            projected_grant, projected_usage, case_tools, physical = engine().component_budget(
+                state, self.policy, context, grant, ComponentWorkProductionError)
+        # Shared input and output consume a single combined allowance.
+        options["response_output_tokens"] = None
+        if projected_usage.measurement != "measured":
+            options["response_input_tokens"] = None
+        elif options.get("response_input_tokens") is not None:
+            options["response_input_tokens"] = min(options["response_input_tokens"],
+                max(0, projected_grant.maximum_input_tokens - projected_usage.input_tokens))
         text = original(projected_grant, projected_usage, calls=case_tools,
             dispatches=case_tools, **options)
         return text + " Host-registered physical budget (helpers share these limits): " + json.dumps(
@@ -522,7 +301,7 @@ class PhysicalAccounting:
             if consumed >= self.policy["total_tokens"]:
                 raise ComponentWorkProductionError("shared token allowance exhausted")
             rows.append({"request_id":request_id,"identity":dict(context),"role":role,"model":model,
-                "reasoning_effort":effort,"request_body_sha256":hashlib.sha256(json.dumps(body,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest(),
+                "reasoning_effort":effort,"request_body_sha256":sha(canonical(body)),
                 "request_body":body,"runtime_projection":projection,"usage":None})
         return request_id
 
@@ -604,6 +383,7 @@ class PhysicalAccounting:
         """Only call in the producer process, never in the installed core/worker."""
         if self.native_projection_check is None:
             raise ComponentWorkProductionError("native source/literal projection check must be host-bound before transport installation")
+        from weakref import WeakKeyDictionary
         import httpx2
         import eva.adapters.model.openai_codex_provider as codex
         import eva.adapters.model.pydantic_conversation as models
@@ -629,14 +409,7 @@ class PhysicalAccounting:
                 self.finished = False
             def feed(self, chunk):
                 self.attestor.feed(chunk)
-                self.pending += chunk
-                while b"\n" in self.pending:
-                    line,self.pending = self.pending.split(b"\n",1)
-                    if line.startswith(b"data: "):
-                        try: event = json.loads(line[6:])
-                        except ValueError: continue
-                        item = event.get("item",{}) if isinstance(event,dict) else {}
-                        if isinstance(item,dict) and item.get("type") == "web_search_call" and isinstance(item.get("id"),str): self.hosted.add(item["id"])
+                self.pending = engine().component_sse(self.pending + chunk, self.hosted)
                 if self.attestor.terminal is not None and not self.finished:
                     self.finished = True
                     guard.complete_model(self.request_id,self.attestor.terminal,hosted_tool_ids=self.hosted)
@@ -646,15 +419,23 @@ class PhysicalAccounting:
                     yield chunk
             async def aclose(self): await self.body.aclose()
 
+        def reserve_request(request_id, body):
+            # Hosted search lacks a per-tool admission hook.
+            if any(isinstance(t, dict) and t.get("type") == "web_search" for t in (body.get("tools") or ())):
+                raise ComponentWorkProductionError("provider-hosted search multiplicity lacks pre-dispatch tool fence")
+            return guard.reserve_model(request_id, body)
+
         class ObservedNetwork(httpx2.AsyncBaseTransport):
-            def __init__(self, delegate): self.delegate = delegate
+            def __init__(self, delegate):
+                self.delegate = delegate
+                # A session/cache key spans multiple physical model calls.
+                self.request_id = str(uuid4())
+
             async def handle_async_request(self, request):
                 if not request.url.path.endswith("/responses"):
                     raise ComponentWorkProductionError("unexpected native provider path")
                 body = json.loads(await request.aread())
-                if body.get("tools") and any(isinstance(t,dict) and t.get("type") == "web_search" for t in body["tools"]):
-                    raise ComponentWorkProductionError("provider-hosted search multiplicity lacks pre-dispatch tool fence")
-                identifier = guard.reserve_model(request.headers.get("session_id"),body)
+                identifier = reserve_request(self.request_id, body)
                 response = await self.delegate.handle_async_request(request)
                 return httpx2.Response(response.status_code,headers=response.headers,
                     stream=ObservedBody(response.stream,identifier),request=request,extensions=response.extensions)
@@ -663,12 +444,11 @@ class PhysicalAccounting:
         def init(transport,*args,**kwargs):
             original_init(transport,*args,**kwargs)
             transport._network = ObservedNetwork(transport._network)
+        research_ids = WeakKeyDictionary()
+
         def research(request,**kwargs):
-            # Native hosted search has no before-each-physical-tool hook. Keep
-            # the hard 70-tool admission truthful; no alternative search route.
-            if any(isinstance(t,dict) and t.get("type") == "web_search" for t in json.loads(request.data).get("tools", [])):
-                raise ComponentWorkProductionError("provider-hosted search multiplicity lacks pre-dispatch tool fence")
-            identifier = guard.reserve_model(request.get_header("Session_id"),json.loads(request.data))
+            request_id = research_ids.setdefault(request, str(uuid4()))
+            identifier = reserve_request(request_id, json.loads(request.data))
             response = original_research(request,**kwargs)
             body = response.getvalue()
             parser = ObservedBody(None,identifier)
@@ -685,15 +465,16 @@ class PhysicalAccounting:
             guard.program_observer.observe(asdict(receipt), dict(_ACTIVE.get()), step_index,
                 target.session_key if programming else None, target.workspace_key if programming else None)
             return receipt
-        def catalog(port, tools, allowed_names, authorize, maximum_calls):
+        def catalog(port, tools, allowed_names, authorize, maximum_calls, *, recorded_action_slots=None,
+                    activity_observer=None, skill_hints=None):
             # Narrow the evaluation action/context view, outside the unchanged
             # profile/grant. Other services never contribute active context.
             allowed = set(allowed_names) & _ALLOWED_ACTIONS
             tools = tuple(t for t in tools if allowed.intersection(t.action_names))
-            original_catalog(port, tools, allowed, authorize, maximum_calls)
+            original_catalog(port, tools, allowed, authorize, maximum_calls,
+                recorded_action_slots=recorded_action_slots, activity_observer=activity_observer)
         def programming(client,session_key,workspace_key,action,**arguments):
             if action!="status":return original_programming(client,session_key,workspace_key,action,**arguments)
-            from types import SimpleNamespace
             identifier="native-idle:"+session_key
             guard.reserve_tool(SimpleNamespace(call_id=identifier,name="native_programming_idle_check"),kind="native_internal_tool")
             result=original_programming(client,session_key,workspace_key,action,**arguments)
@@ -767,21 +548,7 @@ def validate_settings(settings, assessment):
         require(isinstance(value, str) and 1 <= len(value) <= 200, "fixed scoped evaluation actor required")
         if key in {"principal_id", "principal_binding_id"}:
             require(str(UUID(value)) == value, "canonical private actor required")
-    require(isinstance(runtime["core_container"], str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", runtime["core_container"]), "fixed core container required")
-    require(isinstance(runtime["image_id"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", runtime["image_id"]), "fixed runtime image required")
-    for value in (settings["inputs_sha256"], runtime["configuration_sha256"], runtime["client_sha256"]):
-        require(_sha(value), "fixed host source hash required")
-    require(isinstance(runtime["source_hashes"], dict) and runtime["source_hashes"], "fixed runtime sources required")
-    for name, digest in runtime["source_hashes"].items():
-        require(isinstance(name, str) and name.endswith(".py") and not Path(name).is_absolute()
-            and ".." not in Path(name).parts and "\\" not in name and _sha(digest), "unsafe runtime source manifest")
-    _fields(runtime["release"], {"worker_profile_release_sha256", "model_profile_release_sha256",
-        "worker_program_sha256", "engine_release_sha256", "output_schema_sha256"})
-    require(all(_sha(v) for v in runtime["release"].values()), "fixed factory release required")
-    require(isinstance(runtime["capability_ids"], list) and runtime["capability_ids"]
-        and all(isinstance(v, str) for v in runtime["capability_ids"])
-        and len(set(runtime["capability_ids"])) == len(runtime["capability_ids"]), "fixed factory capabilities required")
-    require(isinstance(runtime["model_profile_id"], str) and runtime["model_profile_id"], "fixed factory model required")
+    engine().component_settings(runtime, settings["inputs_sha256"], ComponentWorkProductionError)
     config = assessment["work_evidence"]
     require(config["scope_sha256"] == canonical_sha256({k: runtime["actor"][k]
         for k in ("tenant_id", "installation_id", "principal_id")}), "evaluation scope differs from host assessment")
@@ -912,12 +679,7 @@ def _selected_runtime(settings, source):
     runtime["source_hashes"]["bootstrap/delegated_digital_runner.py"] = sha(source)
     runtime["release"]["worker_program_sha256"] = sha(canonical({
         "contract": "EvaDigitalWorkProgram/v4", "sources": runtime["source_hashes"]}))
-    tree = ast.parse(source.decode("utf-8"))
-    methods = [n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == "_TaskModel"
-        for n in c.body if isinstance(n, ast.FunctionDef) and n.name == "_work_strategy"]
-    require(len(methods) == 1 and len(methods[0].body) == 1 and isinstance(methods[0].body[0], ast.Return)
-        and isinstance(methods[0].body[0].value, ast.Constant) and isinstance(methods[0].body[0].value.value, str), "literal strategy hook required")
-    runtime["strategy_sha256"] = sha(methods[0].body[0].value.value.encode("utf-8"))
+    runtime["strategy_sha256"] = sha(_strategy_literal(source, "literal strategy hook required").encode())
     return runtime
 
 
@@ -1015,10 +777,7 @@ def plain(value):
         return str(value)
     return value
 
-def strategy_projection(raw, imported_method, *, source_sha256, literal_sha256):
-    import ast
-    if hashlib.sha256(raw).hexdigest() != source_sha256:
-        raise ComponentWorkProductionError("selected runner whole-source hash differs")
+def _strategy_literal(raw, error):
     tree = ast.parse(raw.decode("utf-8"))
     targets = [method for node in tree.body if isinstance(node, ast.ClassDef)
         and node.name == "_TaskModel" for method in node.body
@@ -1027,8 +786,14 @@ def strategy_projection(raw, imported_method, *, source_sha256, literal_sha256):
             or not isinstance(targets[0].body[0], ast.Return)
             or not isinstance(targets[0].body[0].value, ast.Constant)
             or not isinstance(targets[0].body[0].value.value, str)):
-        raise ComponentWorkProductionError("selected strategy is not the host-bound literal hook")
-    literal = targets[0].body[0].value.value
+        raise ComponentWorkProductionError(error)
+    return targets[0].body[0].value.value
+
+
+def strategy_projection(raw, imported_method, *, source_sha256, literal_sha256):
+    if sha(raw) != source_sha256:
+        raise ComponentWorkProductionError("selected runner whole-source hash differs")
+    literal = _strategy_literal(raw, "selected strategy is not the host-bound literal hook")
     if (not literal.strip() or len(literal.encode()) > 4096
             or hashlib.sha256(literal.encode()).hexdigest() != literal_sha256
             or imported_method(None) != literal):

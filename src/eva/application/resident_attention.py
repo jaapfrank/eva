@@ -7,13 +7,14 @@ her expression remains contextual and human.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from datetime import datetime, time, timedelta
+from dataclasses import dataclass
+from datetime import datetime, time
 import math
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from eva.application.sensory import SensoryEvent
+from eva.application.task_runtime import engine
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,33 +55,7 @@ class NextAttention:
 
 def validate_attention_source_watch(value, *, decided_at: datetime, observed_at: datetime):
     """Validate retained selection metadata, never current source authority."""
-    import re
-    from dataclasses import fields
-    from eva.application.sensory import SensoryAttentionSource
-    from eva.contracts.timestamps import parse_utc_timestamp, require_utc_second
-
-    if not isinstance(value, dict) or set(value) != {
-            "source_event_id", "source_sha256", "selected_at", "binding"}:
-        raise ValueError("attention source watch fields differ")
-    source_id, digest = value["source_event_id"], value["source_sha256"]
-    if (not isinstance(source_id, str) or not source_id.strip() or len(source_id) > 240
-            or source_id != source_id.strip() or any(ord(c) < 32 or ord(c) == 127 for c in source_id)
-            or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
-        raise ValueError("attention source watch identity differs")
-    if not isinstance(value["selected_at"], str):
-        raise ValueError("attention source watch time differs")
-    selected_at = parse_utc_timestamp(value["selected_at"])
-    for clock in (decided_at, observed_at):
-        if not isinstance(clock, datetime):
-            raise ValueError("attention source watch clock differs")
-        require_utc_second(clock, "attention source watch")
-    if selected_at != decided_at or observed_at > selected_at:
-        raise ValueError("attention source watch chronology differs")
-    binding = value["binding"]
-    if not isinstance(binding, dict) or set(binding) != {field.name for field in fields(SensoryAttentionSource)}:
-        raise ValueError("attention source watch binding fields differ")
-    SensoryAttentionSource(**binding)
-    return value
+    return engine().attention_source_watch(value, decided_at, observed_at)
 
 
 AttentionDisposition = Literal["silence", "model"]
@@ -197,208 +172,11 @@ def evaluate_resident_attention(
 ) -> ResidentAttentionDecision | None:
     """Return a host boundary or ``None`` when Eva may judge the event freely."""
 
-    if notifications_delivered_today < 0:
-        raise ValueError("resident delivered-notification count is invalid")
-    entity_id = event.payload.get("entity_id")
-    new_state = event.payload.get("new_state")
-    device_class = event.payload.get("device_class")
-    if not isinstance(entity_id, str) or not isinstance(new_state, str):
-        return None
-
-    if (
-        isinstance(device_class, str)
-        and device_class in policy.urgent_device_classes
-        and new_state == "on"
-    ):
-        return ResidentAttentionDecision(
-            "model",
-            "Een vooraf toegestane urgente melder werd actief.",
-            3,
-            state,
-            "urgent_exception",
-        )
-
-    temperature = _temperature_decision(event, policy, state)
-    if temperature is not None:
-        return _apply_delivery_boundaries(
-            temperature,
-            event=event,
-            policy=policy,
-            notifications_delivered_today=notifications_delivered_today,
-        )
-
-    if entity_id in policy.camera_incident_entities and new_state == "on":
-        if (
-            state.camera_cluster_started_at is not None
-            and event.occurred_at - state.camera_cluster_started_at
-            <= timedelta(seconds=policy.camera_coalesce_seconds)
-        ):
-            return ResidentAttentionDecision(
-                "silence",
-                "Deze cameratrigger valt binnen hetzelfde incidentcluster.",
-                0,
-                state,
-                "camera_duplicate_coalesced",
-            )
-        camera = ResidentAttentionDecision(
-            "model",
-            "Een nieuwe trigger van een expliciet toegestane camera verdient beoordeling.",
-            1,
-            replace(state, camera_cluster_started_at=event.occurred_at),
-            "camera_distinct_incident",
-        )
-        return _apply_delivery_boundaries(
-            camera,
-            event=event,
-            policy=policy,
-            notifications_delivered_today=notifications_delivered_today,
-        )
-    if _event_inside_quiet_hours(event, policy):
-        return ResidentAttentionDecision(
-            "silence",
-            "Deze niet-urgente gebeurtenis valt binnen de afgesproken stille uren.",
-            0,
-            state,
-            "quiet_hours",
-        )
-    if notifications_delivered_today >= policy.notification_budget_per_day:
-        return ResidentAttentionDecision(
-            "silence",
-            "Het vooraf ingestelde dagelijkse aandachtbudget is bereikt.",
-            0,
-            state,
-            "daily_notification_budget",
-        )
-    return None
-
-
-def _temperature_decision(
-    event: SensoryEvent,
-    policy: ResidentAttentionPolicy,
-    state: ResidentAttentionState,
-) -> ResidentAttentionDecision | None:
-    rule = policy.temperature_rule
-    entity_id = event.payload.get("entity_id")
-    if rule is None or entity_id not in {
-        rule.outside_entity_id,
-        rule.inside_entity_id,
-    }:
-        return None
-    unit = event.payload.get("unit_of_measurement")
-    if unit not in {"°C", "C", "celsius"}:
-        return ResidentAttentionDecision(
-            "silence",
-            "Een temperatuurwaarde zonder toegestane Celsius-eenheid is onbruikbaar.",
-            0,
-            state,
-            "temperature_unit_rejected",
-        )
-    raw_value = event.payload.get("new_state")
-    try:
-        value = float(str(raw_value))
-    except (TypeError, ValueError):
-        return ResidentAttentionDecision(
-            "silence",
-            "De temperatuurwaarde is niet numeriek en wordt niet geïnterpreteerd.",
-            0,
-            state,
-            "temperature_value_rejected",
-        )
-    if not math.isfinite(value) or not -80 <= value <= 80:
-        return ResidentAttentionDecision(
-            "silence",
-            "De temperatuurwaarde ligt buiten de toegestane meetgrens.",
-            0,
-            state,
-            "temperature_value_rejected",
-        )
-    values = dict(state.temperature_values)
-    values[str(entity_id)] = value
-    next_state = replace(state, temperature_values=tuple(sorted(values.items())))
-    if rule.outside_entity_id not in values or rule.inside_entity_id not in values:
-        return ResidentAttentionDecision(
-            "silence",
-            "Beide actuele temperatuurbronnen zijn nodig vóór een beslissing.",
-            0,
-            next_state,
-            "temperature_pair_incomplete",
-        )
-    delta = values[rule.inside_entity_id] - values[rule.outside_entity_id]
-    if state.temperature_latched:
-        reset_below = rule.colder_by_celsius - rule.reset_margin_celsius
-        if delta <= reset_below:
-            return ResidentAttentionDecision(
-                "silence",
-                "De temperatuurconditie is aantoonbaar gereset.",
-                0,
-                replace(next_state, temperature_latched=False),
-                "temperature_hysteresis_reset",
-            )
-        return ResidentAttentionDecision(
-            "silence",
-            "De gemelde temperatuurconditie blijft binnen haar hysteresisvenster.",
-            0,
-            next_state,
-            "temperature_hysteresis_hold",
-        )
-    if delta >= rule.colder_by_celsius:
-        return ResidentAttentionDecision(
-            "model",
-            "Buiten werd voor het eerst aantoonbaar voldoende kouder dan binnen.",
-            1,
-            replace(next_state, temperature_latched=True),
-            "temperature_threshold_crossed",
-        )
-    return ResidentAttentionDecision(
-        "silence",
-        "De bewonersdrempel voor het temperatuurverschil is niet bereikt.",
-        0,
-        next_state,
-        "temperature_below_threshold",
-    )
-
-
-def _apply_delivery_boundaries(
-    decision: ResidentAttentionDecision,
-    *,
-    event: SensoryEvent,
-    policy: ResidentAttentionPolicy,
-    notifications_delivered_today: int,
-) -> ResidentAttentionDecision:
-    if decision.urgency_floor >= 3:
-        return decision
-    if notifications_delivered_today >= policy.notification_budget_per_day:
-        return ResidentAttentionDecision(
-            "silence",
-            "Het vooraf ingestelde dagelijkse aandachtbudget is bereikt.",
-            0,
-            decision.next_state,
-            "daily_notification_budget",
-        )
-    if _event_inside_quiet_hours(event, policy):
-        return ResidentAttentionDecision(
-            "silence",
-            "Deze niet-urgente gebeurtenis valt binnen de afgesproken stille uren.",
-            0,
-            decision.next_state,
-            "quiet_hours",
-        )
-    return decision
-
-
-def _event_inside_quiet_hours(
-    event: SensoryEvent, policy: ResidentAttentionPolicy
-) -> bool:
-    local_time = event.occurred_at.astimezone(ZoneInfo(policy.timezone_name)).time()
-    return _inside_quiet_hours(local_time, policy.quiet_start, policy.quiet_end)
+    return engine().resident_attention(event, policy, state, notifications_delivered_today)
 
 
 def _inside_quiet_hours(value: time, start: time, end: time) -> bool:
-    if start == end:
-        return True
-    if start < end:
-        return start <= value < end
-    return value >= start or value < end
+    return engine().attention_quiet_hours(value, start, end)
 
 
 __all__ = [
@@ -412,23 +190,4 @@ __all__ = [
 
 def validate_attention_reference(value, *, prefix):
     """Validate bounded host provenance without treating an old signal as current."""
-    import re
-    from eva.contracts.timestamps import parse_utc_timestamp
-    keys = {"source_thread_id", "source_event_id", "source_decision_sequence",
-            "source_decision_sha256", "source_occurred_at", "origin_thread_id",
-            "origin_occurred_at", "requested_at", "effective_at", "reason"}
-    if not isinstance(value, dict) or set(value) != keys:
-        raise ValueError("attention provenance fields differ")
-    if (any(not isinstance(value[k], str) or not value[k].startswith(prefix)
-            or len(value[k]) > 256 for k in ("source_thread_id", "origin_thread_id"))
-            or value["source_event_id"] != value["source_thread_id"].removeprefix("sensory:")
-            or type(value["source_decision_sequence"]) is not int
-            or value["source_decision_sequence"] < 2
-            or re.fullmatch(r"[0-9a-f]{64}", str(value["source_decision_sha256"])) is None):
-        raise ValueError("attention provenance identity differs")
-    choice = NextAttention.from_payload({"at": value["requested_at"], "reason": value["reason"]})
-    times = {k: parse_utc_timestamp(value[k]) for k in
-             ("source_occurred_at", "origin_occurred_at", "effective_at")}
-    if times["effective_at"] < choice.at or times["effective_at"] <= times["source_occurred_at"]:
-        raise ValueError("attention provenance time differs")
-    return value
+    return engine().attention_reference(value, prefix)
