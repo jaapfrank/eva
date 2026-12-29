@@ -74,3 +74,22 @@ def test_store_records_one_result_per_recipient_and_exact_summary() -> None:
         "FANOUT_RECIPIENT_RECORDED",
         "FANOUT_DELIVERY_COMPLETED",
     ]
+
+
+def test_readback_rejects_receipt_from_another_delivery():
+    import pytest
+    from eva.application.delivery import FanoutDeliveryError
+
+    store = object.__new__(PostgresFanoutDeliveryStore)
+    store._timeline = timeline = Timeline()
+    request = FanoutDeliveryRequest("fanout:one", "owner", "Check", ("sink",), NOW)
+    store.admit(request)
+    store.prepare(request, "sink")
+    receipt = FanoutRecipientReceipt("sink", request.idempotency_key("sink"), request.message_sha256,
+                                     "accepted", "provider:1", None, NOW)
+    store.record(request, receipt)
+    timeline.rows[-1].payload["data"]["idempotency_key"] = "fanout:other"
+    with pytest.raises(FanoutDeliveryError):
+        store.result_for(request, "sink")
+    with pytest.raises(FanoutDeliveryError):
+        store.complete(request)

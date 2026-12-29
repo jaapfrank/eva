@@ -18,7 +18,7 @@ from eva.application.memory import PresenceMemory
 from eva.application.sensory import SensoryEvent
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.memory import MemoryRecall
-from tests.support.native_initiative import costless_native, NOW
+from tests.support.native_initiative import NOW, costless_native as costless_native
 
 
 def _binding(tenant, device="a" * 32):
@@ -640,3 +640,68 @@ def test_inbox_compacts_ties_and_private_selection_is_transactional(postgres_eng
         assert bool(timeline.existing_threads([key])) is commit
     assert original.retain(newer) == "already_retained"
     assert len(timeline.events(key)) == 1
+
+
+def test_inbox_and_journal_choose_same_subsecond_change_after_restart(postgres_engine):
+    from datetime import UTC, datetime
+
+    at = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=1)
+    events = []
+    for index in range(6):
+        event = _signal(f"rapid-{index}", at=at)
+        event.payload.update(time_fired=at.replace(microsecond=10 + index).isoformat(),
+                             old_state="off" if index % 2 else "on", new_state="on" if index % 2 else "off")
+        events.append(event)
+    for buffered in (False, True):
+        tenant = f"subseconds-{buffered}"
+        store = PostgresSensoryEventStore(postgres_engine, tenant_id=tenant, installation_id="home",
+                                         buffer_home_assistant=buffered)
+        for event in reversed(events):
+            assert store.retain(event) == "retained"
+        selected = _shared(postgres_engine, tenant).next_household_observation(now=at)
+        assert selected.event_type == "household_observation_batch"
+        assert [item["source_event_id"] for item in selected.payload["observations"]] == [events[-1].source_event_id]
+        assert store.retain(events[-1]) == "already_retained"
+        assert _shared(postgres_engine, tenant).next_household_observation(now=at) == selected
+        assert len(store._timeline.events("sensory:" + selected.source_event_id)) == 1
+
+
+def test_sensor_retention_report_is_scoped_read_only_and_excludes_references(postgres_engine):
+    from datetime import UTC, datetime
+    from pathlib import Path
+    from base64 import b64encode
+
+    query = (Path(__file__).resolve().parents[2] / "tools/sensor_retention.sql").read_text()
+    store = PostgresSensoryEventStore(postgres_engine, tenant_id="sensor-report", installation_id="home")
+    timeline = store._timeline
+    at = datetime.now(UTC).replace(microsecond=0) - timedelta(days=2)
+    unused, referenced, captured = [_signal(name, at=at) for name in ("unused", "referenced", "capture")]
+    for item in (unused, referenced, captured):
+        store.retain(item)
+    timeline.create_thread(thread_id="fixture:proof", checkpoint_id="fixture:proof:start",
+        operation_id="fixture:proof", occurred_at=at, data={"source": referenced.source_event_id},
+        event_type="STATE_VERIFIED", phase="verified", status="completed")
+    stream = "connector-result:" + "a" * 64
+    raw = captured.source_event_id.encode()
+    timeline.create_thread(thread_id=stream, checkpoint_id=stream + ":1", operation_id=stream,
+        occurred_at=at, data={}, event_type="CONNECTOR_CAPTURE_STARTED", phase="started", status="active")
+
+    def report():
+        with postgres_engine.begin() as conn:
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+            timeline.apply_scope(conn)
+            return conn.exec_driver_sql(query).one()
+
+    pending = report()
+    assert pending.unreferenced_for_review == 0 and pending.referenced_candidates == 1
+    for sequence, part in enumerate((raw[:25], raw[25:]), 2):
+        timeline.transition(thread_id=stream, checkpoint_id=stream + ":" + str(sequence), operation_id=stream,
+            expected_revision=sequence - 1, occurred_at=at, event_type="CONNECTOR_CAPTURE_CHUNK",
+            phase="capturing", status="active", data={"index": sequence - 2, "bytes": b64encode(part).decode()})
+    timeline.transition(thread_id=stream, checkpoint_id=stream + ":4", operation_id=stream, expected_revision=3,
+        occurred_at=at, event_type="CONNECTOR_CAPTURE_SEALED", phase="sealed", status="completed",
+        data={"sha256": hashlib.sha256(raw).hexdigest(), "length": len(raw)})
+    row = report()
+    assert row.unprocessed_older_than_day == 3 and row.unreferenced_for_review == 1
+    assert row.incomplete_connector_captures == 0 and row.referenced_candidates == 2
+    assert timeline.load("sensory:" + unused.source_event_id).revision == 1

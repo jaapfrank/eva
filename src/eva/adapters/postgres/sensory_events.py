@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -32,7 +31,7 @@ from eva.application.free_will import (
     passive_sensory_state_key,
 )
 from eva.contracts.base import JsonValue
-from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+from eva.contracts.canonical_json import canonical_sha256
 
 
 # Historical admission failures, not a general provider-error retry policy.
@@ -739,34 +738,9 @@ class PostgresSensoryEventStore:
 
     def _capture_private_capabilities(self, policy, mandate_sha, now):
         """Verify the exact bounded descriptor snapshot; never grant an action."""
-        import re
         value = deepcopy(self._private_capability_context_reader(deepcopy(policy), mandate_sha, now))
-        required = {"contract", "source_mandate_sha256", "observed_at", "configuration_sha256",
-            "classification", "is_execution_permission", "capabilities", "omitted_schema_count",
-            "omitted_description_count"}
-        if (not isinstance(value, dict) or set(value) != required
-                or value["contract"] != "PrivateCapabilityContext/v1"
-                or value["source_mandate_sha256"] != mandate_sha
-                or not isinstance(mandate_sha, str) or re.fullmatch(r"[0-9a-f]{64}", mandate_sha) is None
-                or value["observed_at"] != now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                or value["classification"] != "declared_permitted_not_live_health_or_execution_permission"
-                or value["is_execution_permission"] is not False
-                or not isinstance(value["capabilities"], list)
-                or any(type(value[k]) is not int or value[k] < 0
-                       for k in ("omitted_schema_count", "omitted_description_count"))):
-            raise ValueError("private capability context binding differs")
-        names = [item.get("name") if isinstance(item, dict) else None for item in value["capabilities"]]
-        permitted = ({cap["action_name"] for cap in policy["capabilities"]}
-                     if policy.get("enabled") is True else set())
-        digital = policy.get("digital_work") if policy.get("enabled") is True else None
-        if isinstance(digital, dict) and digital.get("enabled") is not False:
-            permitted.update(digital.get("capability_ids", ()))
-        if (any(not isinstance(name, str) or not name for name in names)
-                or len(names) != len(set(names)) or set(names) != permitted
-                or len(canonical_json_bytes(value)) > 8192
-                or value["configuration_sha256"] != canonical_sha256({
-                    key: item for key, item in value.items() if key not in {"observed_at", "configuration_sha256"}})):
-            raise ValueError("private capability context content differs")
+        task_runtime.engine().sensor_capabilities(value, policy, mandate_sha,
+            now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
         return value
 
     def _matches_household_event(self, event: SensoryEvent) -> bool:
@@ -821,6 +795,11 @@ class PostgresSensoryEventStore:
                 decision = _bounded_routine_decision(event)
                 if decision is None:
                     pending.append((row, event))
+                    continue
+                if "revision" not in row:
+                    # An upgrade can classify an older staged input as routine.
+                    # It has no journal checkpoint and remains available to attention.
+                    sensor_inbox.supersede(connection, scope, [row["thread_id"]])
                     continue
                 transition_timeline_thread(connection, scope, thread_id=row["thread_id"],
                     expected_revision=row["revision"],
@@ -896,10 +875,7 @@ class PostgresSensoryEventStore:
 
     @staticmethod
     def _household_original_ids(event):
-        observation = event.payload["observation"]
-        members = (observation["payload"]["observations"]
-                   if observation["event_type"] == "household_observation_batch" else [observation])
-        return {(item["source"], item["source_event_id"]) for item in members}
+        return task_runtime.engine().sensor_original_ids(event)
 
     def _household_recovery_state(self, connection, *, excluding_thread=None):
         """Return a single unspent failure anchor; unknown history stays closed.
@@ -926,18 +902,7 @@ class PostgresSensoryEventStore:
             events = connection.execute(sa.select(operational_events).where(
                 e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
                 e.thread_id == thread).order_by(e.sequence)).all()
-            if (not events or events[0].event_type != "SENSORY_EVENT_OBSERVED"
-                    or any(event.sequence != index or canonical_sha256(event.payload)
-                           != bytes(event.payload_sha256).hex()
-                           for index, event in enumerate(events, 1))):
-                raise ValueError("household recovery history differs")
-            source_data = events[0].payload["data"]
-            original = SensoryEvent(source_data["source"], source_data["source_event_id"],
-                source_data["event_type"], events[0].occurred_at, source_data["payload"])
-            if (not self._matches_household_event(original)
-                    or original.event_type != "household_observation_review"):
-                raise ValueError("household recovery source differs")
-            return events, original
+            return events, task_runtime.engine().sensor_recovery_history(self, events, SensoryEvent)
 
         candidates = []
         try:
@@ -945,29 +910,10 @@ class PostgresSensoryEventStore:
                 if row["phase"] != "will_usage_uncertain" or row["status"] != "needs_help":
                     return True, None
                 events, original = history(row["thread_id"])
-                failed, started = events[-1], events[-2]
-                data = failed.payload["data"]
-                proof = data.get("local_model_end")
-                expected = {"contract": "SensoryLocalModelReturn/v1",
-                    "source_event_id": original.source_event_id, "operation_id": row["operation_id"],
-                    "claim_revision": started.sequence, "error_fingerprint": data.get("failure_fingerprint")}
-                start_data = started.payload["data"]
-                if (failed.event_type != "WILL_USAGE_UNCERTAIN" or failed.sequence != row["revision"]
-                        or failed.checkpoint_id != row["checkpoint_id"]
-                        or started.event_type != "WILL_MODEL_STARTED" or proof != expected
-                        or data.get("usage") is not None
-                        or start_data.get("household_recovery_contract") != "HouseholdProspectiveRecovery/v1"
-                        or start_data.get("owner_mandate_sha256") != authority
-                        or "recovery_predecessor" in start_data):
+                predecessor = task_runtime.engine().sensor_failure_anchor(
+                    row, events, original, authority, self._household_binding.policy_sha256)
+                if predecessor is None:
                     return True, None
-                predecessor = {"contract": "HouseholdProspectiveRecovery/v1",
-                    "thread_id": row["thread_id"], "revision": failed.sequence,
-                    "failure_sha256": bytes(failed.payload_sha256).hex(),
-                    "source_sha256": bytes(events[0].payload_sha256).hex(),
-                    "source_event_id": original.source_event_id,
-                    "owner_mandate_sha256": authority,
-                    "household_policy_sha256": self._household_binding.policy_sha256,
-                    "failed_at": failed.occurred_at.isoformat()}
                 links = connection.execute(sa.select(operational_events).where(
                     e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
                     e.event_type == "WILL_MODEL_STARTED",
@@ -979,19 +925,7 @@ class PostgresSensoryEventStore:
                     return True, None
                 link = links[0]
                 successor, source = history(link.thread_id)
-                if (link.payload["data"].get("recovery_predecessor") != predecessor
-                        or canonical_sha256(link.payload) != bytes(link.payload_sha256).hex()
-                        or not self._household_original_ids(source).isdisjoint(
-                            self._household_original_ids(original))):
-                    return True, None
-                from eva.application.conversation import ConversationModelUsage
-                completed = [event for event in successor
-                             if event.event_type == "WILL_DECIDED" and event.sequence > link.sequence]
-                if len(completed) != 1:
-                    return True, None
-                usage = ConversationModelUsage.from_wire(completed[0].payload["data"]["usage"])
-                if (usage.measurement != "measured" or usage.model_attempts < 1
-                        or completed[0].payload["data"].get("source_event_id") != source.source_event_id):
+                if not task_runtime.engine().sensor_successor(link, predecessor, original, successor, source):
                     return True, None
         except (KeyError, TypeError, ValueError, IndexError, AttributeError):
             return True, None
@@ -1032,19 +966,7 @@ class PostgresSensoryEventStore:
 
     @staticmethod
     def _retained_household_observation(row) -> SensoryEvent:
-        payload = row["source_payload"]
-        if canonical_sha256(payload) != bytes(row["source_sha256"]).hex():
-            raise RuntimeError("household observation source hash differs")
-        data = payload.get("data")
-        if (not isinstance(data, dict)
-                or data.get("source") not in {"home_assistant", "home-assistant"}
-                or not isinstance(data.get("source_event_id"), str)
-                or row["thread_id"] != "sensory:" + data["source_event_id"]
-                or not isinstance(data.get("event_type"), str)
-                or not isinstance(data.get("payload"), dict)):
-            raise ValueError("household observation source differs")
-        return SensoryEvent(data["source"], data["source_event_id"], data["event_type"],
-                            row["source_at"], data["payload"])
+        return task_runtime.engine().sensor_household_event(row, SensoryEvent)
 
     def schedule_household_observation(self, event: SensoryEvent, *, now: datetime) -> str:
         """Route one exact original and its household decision in one transaction."""
@@ -1252,54 +1174,11 @@ class PostgresSensoryEventStore:
                 or row.updated_at >= claim.event.occurred_at
                 or now - row.updated_at > timedelta(minutes=90)):
             return None
-        digest = bytes(row.payload_sha256).hex()
-        if canonical_sha256(row.payload) != digest:
-            return None
-        data = row.payload["data"]
-        usage = data.get("usage") or {}
-        provenance = data.get("memory_search_context") or {}
-        input_digest = provenance.get("private_review_input_sha256")
-        if (not isinstance(input_digest, str) or len(input_digest) != 64
-                or data.get("disposition") != "silence" or data.get("urgency") != 0
-                or any(key in data for key in ("initiative", "next_attention", "feedback_application"))
-                or usage.get("measurement") != "measured"
-                or usage.get("model_attempts") != 1 or usage.get("tool_calls") != 1
-                or not usage.get("input_tokens") or "reused_decision_sha256" in provenance):
-            return None
-        return {"input_sha256": input_digest, "decision_sha256": digest}
+        return task_runtime.engine().sensor_reusable_silence(row.payload, row.payload_sha256)
 
     def stale_historical_observation(self, claim: SensoryDecisionClaim, *, now: datetime) -> bool:
         """Deterministically retire aged historical batches or repeated pre-model reclaim loops."""
-        if self._context_reviews_only or self._household_binding is not None:
-            return False
-        event = claim.event
-        if event.source not in {"home-assistant", "home_assistant"}:
-            return False
-        history_events = self._timeline.events(claim.thread_id)
-        reclaim_count = sum(1 for item in history_events if item.event_type == "WILL_EVALUATION_RECLAIMED")
-        if reclaim_count >= 2:
-            return True
-        if self._max_historical_batch_age is None:
-            return False
-        cutoff = now - self._max_historical_batch_age
-        from eva.contracts.timestamps import parse_utc_timestamp
-
-        members = None
-        if event.event_type == "historical_observation_batch":
-            members = event.payload.get("historical_observations")
-        elif event.event_type == "observation_revalidated":
-            hist = event.payload.get("historical_observation")
-            hist_payload = hist.get("payload") if isinstance(hist, dict) else None
-            if isinstance(hist_payload, dict):
-                members = hist_payload.get("historical_observations")
-            if members is None and history_events:
-                if history_events[0].occurred_at < cutoff:
-                    return True
-        if isinstance(members, list) and members:
-            return task_runtime.engine().stale_batch(members, cutoff, parse_utc_timestamp)
-        elif event.event_type != "observation_revalidated" and event.occurred_at < cutoff:
-            return True
-        return False
+        return task_runtime.engine().sensor_stale(self, claim, now)
 
     def previous_sensory_silence(self, claim: SensoryDecisionClaim, *, now: datetime) -> dict[str, str] | None:
         """Deduplicate passive `(entity_id, state_digest)` states that recently settled as silence."""
@@ -1363,7 +1242,7 @@ class PostgresSensoryEventStore:
                 prior_digest = None
         if prior_digest != state_digest:
             return None
-        self._recent_sensory_silences[entity_id] = (state_digest, row.updated_at)
+        self._remember_silence((entity_id, state_digest), row.updated_at)
         return {"entity_id": entity_id, "state_digest": state_digest}
 
     def _maintenance_review_source_current(self, connection, source, *, now):
@@ -1401,9 +1280,7 @@ class PostgresSensoryEventStore:
                 self._timeline._scope(connection)
                 if self._latest_owner_feedback(connection, now=now) != source:
                     return False
-        return (state.phase == "will_model_started" and state.status == "active"
-                and state.revision == claim.revision and state.deadline is not None
-                and state.deadline > now)
+        return task_runtime.engine().sensor_claim_current(state, claim, "will_model_started", now)
 
     def _contact_revision(self, digest):
         state, history = self._timeline.load_with_events(
@@ -1420,17 +1297,7 @@ class PostgresSensoryEventStore:
             raise ValueError("private contact requires a fresh review after a mandate change")
 
     def _private_contact_authority(self):
-        if (not self._context_reviews_only or self._household_binding is not None
-                or self._initiative_authorizer is None):
-            raise ValueError("private contact requires its owner review source")
-        policy, digest = self._initiative_authorizer()
-        contact = policy.get("private_contact")
-        if (policy.get("enabled") is not True or not isinstance(contact, dict)
-                or set(contact) != {"enabled", "channel", "owner_principal_id"}
-                or contact["enabled"] is not True or contact["channel"] != "telegram"
-                or contact["owner_principal_id"] != self._initiative_principal_id):
-            raise ValueError("private contact is not currently authorized")
-        return policy, digest
+        return task_runtime.engine().sensor_contact_authority(self)
 
     def private_contact_allowed(self) -> bool:
         """Current owner opt-in only; never expose a household review privately."""
@@ -1544,7 +1411,7 @@ class PostgresSensoryEventStore:
             "source": event.source,
             "source_event_id": event.source_event_id,
         }
-        if (self._buffer_home_assistant and event.source == "home_assistant"
+        if (self._buffer_home_assistant and event.source in ("home_assistant", "home-assistant")
                 and event.event_type == "state_changed"):
             return sensor_inbox.stage(self._timeline, event, data)
         try:
@@ -1668,9 +1535,7 @@ class PostgresSensoryEventStore:
         self, claim: SensoryDecisionClaim, *, now: datetime,
     ) -> SensoryDecisionClaim | None:
         state = self._timeline.load(claim.thread_id)
-        if (state.phase != "will_claimed" or state.status != "active"
-                or state.revision != claim.revision
-                or state.deadline is None or state.deadline <= now):
+        if not task_runtime.engine().sensor_claim_current(state, claim, "will_claimed", now):
             return None
         try:
             transition = dict(
@@ -1746,19 +1611,7 @@ class PostgresSensoryEventStore:
             return None
 
     def _requires_revalidation(self, event: SensoryEvent, *, now: datetime) -> bool:
-        if self._household_binding is not None:
-            if not self._matches_household_event(event):
-                raise ValueError("household review source differs")
-            return False
-        if self._context_reviews_only:
-            if event.source != "initiative-review" or event.event_type != "private_opportunity_review":
-                raise ValueError("private review source differs")
-            return False  # It claims no external state; memory is recalled at evaluation time.
-        return (
-            now - event.occurred_at > self._observation_freshness
-            or (self._recovery_started_at is not None
-                and event.occurred_at < self._recovery_started_at)
-        )
+        return task_runtime.engine().sensor_needs_read(self, event, now)
 
     def claim_next_revalidation(self, *, now: datetime) -> SensoryDecisionClaim | None:
         grouped = self._group_waiting_history(now=now)
@@ -1878,14 +1731,10 @@ class PostgresSensoryEventStore:
     def complete_revalidation(
         self, claim: SensoryDecisionClaim, event: SensoryEvent, *, now: datetime
     ) -> None:
-        if (event.source != claim.event.source
-                or event.source_event_id != claim.event.source_event_id
-                or event.event_type != "observation_revalidated" or event.occurred_at > now):
-            raise ValueError("revalidated observation identity or timestamp differs")
+        native = task_runtime.engine()
+        native.sensor_revalidated(claim, event, now)
         state = self._timeline.load(claim.thread_id)
-        if (state.phase != "will_revalidation_claimed" or state.status != "active"
-                or state.revision != claim.revision
-                or state.deadline is None or state.deadline <= now):
+        if not native.sensor_claim_current(state, claim, "will_revalidation_claimed", now):
             raise CheckpointConflict("sensory revalidation claim is stale")
         if event.occurred_at < state.updated_at:
             raise ValueError("revalidated observation predates its source claim")
@@ -1920,19 +1769,7 @@ class PostgresSensoryEventStore:
             if state != candidate:
                 continue
             events = self._timeline.events(state.thread_id)
-            if not events or events[0].event_type != "SENSORY_EVENT_OBSERVED":
-                continue
-            safe_history = True
-            for event in events[1:]:
-                if event.event_type in {"WILL_EVALUATION_CLAIMED", "WILL_EVALUATION_RECLAIMED"}:
-                    continue
-                data = event.payload.get("data")
-                if (event.event_type not in {"RECOVERY_FAILED", "RECOVERY_NEEDS_HELP"}
-                        or not isinstance(data, dict)
-                        or data.get("error_fingerprint") != _LEGACY_COST_BLOCK_FINGERPRINT):
-                    safe_history = False
-                    break
-            if not safe_history:
+            if not task_runtime.engine().sensor_retryable(events, _LEGACY_COST_BLOCK_FINGERPRINT):
                 continue
             original = self._event_from_thread(state.thread_id)
             claim = SensoryDecisionClaim(
@@ -2041,106 +1878,9 @@ class PostgresSensoryEventStore:
         *,
         now: datetime,
     ) -> None:
-        if decision.feedback_application is not None or claim.event.payload.get("feedback_source") is not None:
-            if not self._context_reviews_only or self._household_binding is not None:
-                raise ValueError("private feedback cannot enter a shared decision")
-            self._initiative_authorizer()
-        if decision.memory_search_context is not None and (not self._context_reviews_only
-                or self._household_binding is not None or claim.event.source != "initiative-review"):
-            raise ValueError("private memory search context cannot enter a shared decision")
-        if self._household_binding is not None:
-            if not self._matches_household_event(claim.event):
-                raise ValueError("household initiative decision audience differs")
-            self._initiative_authorizer()
-        private_contact = None
-        if (self._context_reviews_only and self._household_binding is None
-                and claim.event.payload.get("review_cause") != "private_draft_opportunity"
-                and decision.disposition == "respond" and self.private_contact_allowed()):
-            _, digest = self._private_contact_authority()
-            original = self._event_from_thread(claim.thread_id)
-            if (claim.event != original or original.source != "initiative-review"
-                    or original.event_type != "private_opportunity_review"
-                    or claim.thread_id != "sensory:" + original.source_event_id):
-                raise ValueError("private expression decision source differs")
-            private_contact = {"owner_principal_id": self._initiative_principal_id,
-                "mandate_sha256": digest,
-                "source_sha256": self._private_expression_source_sha256(original)}
         requested = decision.disposition
-        if (self._context_reviews_only and self._household_binding is None
-                and decision.disposition == "respond" and private_contact is None):
-            decision = FreeWillDecision("silence", decision.reason, 0, decision.provider,
-                usage=decision.usage, initiative=decision.initiative,
-                source_context_sha256=decision.source_context_sha256,
-                next_attention=decision.next_attention,
-                memory_search_context=decision.memory_search_context,
-                feedback_application=decision.feedback_application)
-        if decision.disposition == "respond" and self._cooldown_applies(
-            claim, decision, now=now
-        ):
-            decision = FreeWillDecision(
-                "silence",
-                "Een recente proactieve melding dekt deze gebeurtenis; cooldown actief.",
-                0,
-                "eva:proactive-cooldown",
-                usage=decision.usage,
-                initiative=decision.initiative,
-                source_context_sha256=decision.source_context_sha256,
-                next_attention=decision.next_attention,
-                memory_search_context=decision.memory_search_context,
-                feedback_application=decision.feedback_application,
-            )
-        from eva.adapters.postgres.initiative_attention import attention_fields
-        # A silent draft can prompt contact through its checked result only.
-        # A second timer here could outlive both the plan and an owner stop.
-        silent_draft = claim.event.payload.get("review_cause") == "private_draft_opportunity"
-        attention = (attention_fields(decision.next_attention, now=now)
-                     if self._context_reviews_only and not silent_draft else {})
-        if claim.event.payload.get("review_cause") in ("recent_private_exchange", "private_family_moment"):
-            # Never grant an exchange the broader attention/work route. Keep only
-            # the timestamp, not model prose, and never schedule from a delivery.
-            choice = decision.next_attention
-            attention = {}
-            if (choice is not None and choice.at > now and choice.source_event_id is None
-                    and decision.disposition == "silence" and not claim.event.payload.get("exchange_revisit")):
-                family = claim.event.payload.get("private_family_source")
-                if family is None:
-                    attention = {"exchange_revisit_at": choice.to_payload()["at"]}
-                elif isinstance(family, dict) and (until := family.get("until")) and isinstance(until, str) and choice.to_payload()["at"] < until:
-                    attention = {"exchange_revisit_at": choice.to_payload()["at"], "family_revisit_sha256": self._family_timing_key(family)}
-        lineage = decision.household_procedure_lineage
-        if lineage is not None:
-            retained = lineage.payload()
-            context, configuration = retained['context'], retained['configuration']
-            if (self._household_binding is None or not self._matches_household_event(claim.event)
-                    or configuration['config'].get('household_binding') != self._household_binding.to_payload()
-                    or configuration['config'].get('source_principal_id') != self._initiative_principal_id
-                    or canonical_sha256(context) != decision.source_context_sha256
-                    or context['binding_sha256'] != decision.expression_guard_sha256
-                    or context['expires_at_epoch'] != decision.expression_expires_at_epoch):
-                raise ValueError('retained household procedure decision binding differs')
-            parent = claim.event.payload['observation']
-            observation = context['observation']
-            if parent['event_type'] == 'household_observation_batch':
-                if (context.get('parent_observation_sha256') != canonical_sha256(parent)
-                        or context.get('selected_observation_sha256') != canonical_sha256(observation)
-                        or observation not in parent['payload']['observations']):
-                    raise ValueError('retained household batch origin differs')
-            elif observation != parent:
-                raise ValueError('retained household origin differs')
+        decision, data, sensory_key = task_runtime.engine().sensor_decision(self, claim, decision, now)
         expression_pending = decision.disposition == "respond"
-        sensory_key = (
-            None
-            if self._context_reviews_only or self._household_binding is not None
-            else passive_sensory_state_key(claim.event)
-        )
-        if (
-            sensory_key is not None
-            and decision.disposition == "silence"
-            and decision.provider != "eva:proactive-cooldown"
-        ):
-            self._recent_sensory_silences[sensory_key[0]] = (sensory_key[1], now)
-            while len(self._recent_sensory_silences) > 256:
-                self._recent_sensory_silences.pop(next(iter(self._recent_sensory_silences)))
         transition = dict(
             thread_id=claim.thread_id,
             expected_revision=claim.revision,
@@ -2154,38 +1894,10 @@ class PostgresSensoryEventStore:
                 else "WILL_DECIDED"
             ),
             occurred_at=now,
-            data={
-                "disposition": decision.disposition,
-                "entity_id": _observation_entity_id(claim.event),
-                "entity_ids": sorted(_observation_entity_ids(claim.event)),
-                **({"state_digest": sensory_key[1]} if sensory_key is not None else {}),
-                "expression": decision.expression,
-                "provider": decision.provider,
-                "reason": decision.reason,
-                "shadow_mode": True,
-                **({"household_procedure_lineage": lineage.payload()}
-                   if lineage is not None and expression_pending else {}),
-                **({"feedback_application": decision.feedback_application}
-                   if decision.feedback_application is not None else {}),
-                **({"private_contact": private_contact} if private_contact is not None else {}),
-                **attention,
-                **({"source_context_sha256": decision.source_context_sha256}
-                   if decision.source_context_sha256 is not None else {}),
-                **({"memory_search_context": decision.memory_search_context}
-                   if decision.memory_search_context is not None else {}),
-                **({"expression_guard_sha256": decision.expression_guard_sha256}
-                   if decision.expression_guard_sha256 is not None else {}),
-                **({"expression_expires_at_epoch": decision.expression_expires_at_epoch}
-                   if decision.expression_expires_at_epoch is not None else {}),
-                "source_event_id": claim.event.source_event_id,
-                "urgency": decision.urgency,
-                "usage": None if decision.usage is None else asdict(decision.usage),
-            },
+            data=data,
             retry_count=0,
             last_error_fingerprint=None,
         )
-        if self._household_binding is not None:
-            transition["data"]["household_binding"] = self._household_binding.to_payload()
         # Only the single private consumer reads this after successful completion.
         # Its worker returns the original model disposition, before policy checks.
         if self.private_followups_only:
@@ -2199,9 +1911,10 @@ class PostgresSensoryEventStore:
                 self.private_check_outcome = "silence"
         original = self._event_from_thread(claim.thread_id)
         if (original.event_type != "historical_observation_batch" and decision.initiative is None
-                and "next_attention" not in attention and decision.feedback_application is None
+                and "next_attention" not in data and decision.feedback_application is None
                 and original.payload.get("feedback_source") is None):
             self._timeline.transition(**transition)
+            self._remember_silence(sensory_key, now)
             return
         # Decision and member coverage commit together. Only the group can
         # prepare an expression or account usage; members never send separately.
@@ -2220,7 +1933,7 @@ class PostgresSensoryEventStore:
                     error.validation_failure_stage = "sensory_decision"
                     error.validation_failure_code = "owner_feedback_changed_before_commit"
                 raise
-            if "next_attention" in attention:
+            if "next_attention" in data:
                 from eva.adapters.postgres.initiative_attention import assign_attention_sequence
                 from eva.adapters.postgres.initiative_attention import bind_attention_source
                 watch = bind_attention_source(connection, self, decision.next_attention, original, now=now)
@@ -2235,54 +1948,25 @@ class PostgresSensoryEventStore:
                 self._complete_group_members(connection, original, group_thread_id=claim.thread_id,
                     decision_revision=claim.revision + 1, disposition=decision.disposition, now=now)
 
+        self._remember_silence(sensory_key, now)
+
+    def _remember_silence(self, key, now):
+        # A failed or conflicting decision must never suppress a later observation.
+        if key is not None:
+            self._recent_sensory_silences[key[0]] = (key[1], now)
+            while len(self._recent_sensory_silences) > 256:
+                self._recent_sensory_silences.pop(next(iter(self._recent_sensory_silences)))
+
     def recent_private_contacts(self, *, now: datetime, limit: int = 3) -> tuple[dict[str, str], ...]:
         """Private prior contact is continuity, never a resident answer or assent."""
         if type(limit) is not int or not 1 <= limit <= 3:
             raise ValueError("private contact history limit is outside 1..3")
         if not self.private_contact_allowed():
             return ()
-        result = []
         states = self._timeline.list_checkpoints(thread_prefix=self._decision_prefix,
             phases=("expression_pending", "expression_claimed", "expression_delivered"),
             statuses=("completed", "active"), updated_before=now, limit=64)
-        for state in states:
-            if now - state.updated_at > timedelta(days=7):
-                continue
-            prepared = self._prepared_expression(state.thread_id)
-            event = self._event_from_thread(state.thread_id)
-            binding = prepared.get("private_contact")
-            if (state.thread_id != "sensory:" + event.source_event_id
-                    or event.source != "initiative-review"
-                    or event.event_type != "private_opportunity_review"
-                    or not timedelta(0) <= now - event.occurred_at <= timedelta(days=7)
-                    or prepared["source_event_id"] != event.source_event_id
-                    or not isinstance(binding, dict)
-                    or set(binding) != {"owner_principal_id", "mandate_sha256", "source_sha256"}
-                    or binding["owner_principal_id"] != self._initiative_principal_id
-                    or binding["source_sha256"] != self._private_expression_source_sha256(event)):
-                raise ValueError("private contact history source differs")
-            status = "prepared_not_confirmed_delivered"
-            occurred_at = state.updated_at
-            if state.phase == "expression_delivered":
-                delivered = next((item for item in reversed(self._timeline.events(state.thread_id))
-                    if item.event_type == "PROACTIVE_EXPRESSION_DELIVERED"), None)
-                data = {} if delivered is None else delivered.payload.get("data", {})
-                if (data.get("channel") != "telegram"
-                        or data.get("source_event_id") != event.source_event_id
-                        or not isinstance(data.get("provider_message_id"), str)
-                        or not data["provider_message_id"].startswith("telegram:")
-                        or len(data["provider_message_id"]) > 240):
-                    continue
-                status = "delivery_confirmed_no_answer_implied"
-                occurred_at = delivered.occurred_at
-            result.append({"kind": "private_contact", "title": "Earlier private contact",
-                "question": str(prepared["expression"]), "expression": str(prepared["expression"]),
-                "phase": state.phase, "status": status,
-                "occurred_at": occurred_at.isoformat(),
-                "age_seconds": str(int((now - occurred_at).total_seconds()))})
-            if len(result) == limit:
-                break
-        return tuple(result)
+        return task_runtime.engine().sensor_private_contacts(self, states, limit, now)
 
     def _latest_owner_feedback(self, connection, *, now):
         """Latest recent owner response, not a backlog or an inferred satisfaction signal."""
@@ -2956,65 +2640,14 @@ class PostgresSensoryEventStore:
     def _observed_event(
         events: tuple[TimelineEvent, ...], *, latest: bool = False,
     ) -> SensoryEvent:
-        if not events or events[0].event_type != "SENSORY_EVENT_OBSERVED":
-            raise RuntimeError("sensory event admission is missing")
-        observation = events[0]
-        if latest:
-            observation = next(
-                (event for event in reversed(events) if event.event_type == "SENSORY_EVENT_REVALIDATED"),
-                observation,
-            )
-        data = observation.payload.get("data")
-        if not isinstance(data, dict):
-            raise RuntimeError("sensory event admission is malformed")
-        payload = data.get("payload")
-        source = data.get("source")
-        source_event_id = data.get("source_event_id")
-        event_type = data.get("event_type")
-        if (
-            not isinstance(payload, dict)
-            or not isinstance(source, str)
-            or not isinstance(source_event_id, str)
-            or not isinstance(event_type, str)
-        ):
-            raise RuntimeError("sensory event fields are malformed")
-        return SensoryEvent(
-            source,
-            source_event_id,
-            event_type,
-            observation.occurred_at,
-            payload,
-        )
+        return task_runtime.engine().sensor_observed(events, latest, SensoryEvent)
 
     def _prepared_expression(self, thread_id: str) -> dict[str, object]:
-        data = self._prepared_expression_data(self._timeline.events(thread_id))
-        return {
-            key: data[key] for key in (
-                "expression", "source_event_id", "urgency",
-                "expression_expires_at_epoch", "expression_guard_sha256", "private_contact",
-            ) if key in data
-        }
+        return task_runtime.engine().sensor_prepared(self._timeline.events(thread_id), True)
 
     @staticmethod
     def _prepared_expression_data(events: tuple[TimelineEvent, ...]) -> dict[str, JsonValue]:
-        for event in reversed(events):
-            if event.event_type != "PROACTIVE_EXPRESSION_PREPARED":
-                continue
-            data = event.payload.get("data")
-            if not isinstance(data, dict):
-                break
-            expression = data.get("expression")
-            source_event_id = data.get("source_event_id")
-            urgency = data.get("urgency")
-            if (
-                isinstance(expression, str)
-                and expression.strip()
-                and isinstance(source_event_id, str)
-                and type(urgency) is int
-            ):
-                return data
-            break
-        raise RuntimeError("proactive expression preparation is missing")
+        return task_runtime.engine().sensor_prepared(events, False)
 
     def _cooldown_applies(
         self,
@@ -3030,50 +2663,7 @@ class PostgresSensoryEventStore:
             updated_before=now,
             limit=64,
         )
-        entity_ids = _observation_entity_ids(claim.event)
-        for state in states:
-            age = now - state.updated_at
-            if age > timedelta(minutes=30):
-                continue
-            try:
-                events = self._timeline.events(state.thread_id)
-                prepared_data = self._prepared_expression_data(events)
-            except RuntimeError:
-                continue
-            prior_entity = prepared_data.get("entity_id")
-            prior_entities = {prior_entity} if isinstance(prior_entity, str) else set()
-            retained_entities = prepared_data.get("entity_ids")
-            if isinstance(retained_entities, list):
-                prior_entities.update(value for value in retained_entities if isinstance(value, str))
-            if not prior_entities:
-                prior_entities = _observation_entity_ids(self._observed_event(events))
-            if entity_ids & prior_entities:
-                return True
-            if decision.urgency < 3 and age <= timedelta(minutes=5):
-                return True
-        return False
-
-
-def _observation_entity_id(event: SensoryEvent) -> str | None:
-    """Read the normalized source entity for ordinary and bound shared events."""
-    payload = event.payload
-    if event.source == "household-initiative" and event.event_type == "household_observation_review":
-        observation = payload.get("observation")
-        payload = observation.get("payload", {}) if isinstance(observation, dict) else {}
-    value = payload.get("entity_id") if isinstance(payload, dict) else None
-    return value if isinstance(value, str) and value else None
-
-
-def _observation_entity_ids(event: SensoryEvent) -> set[str]:
-    value = _observation_entity_id(event)
-    if value is not None:
-        return {value}
-    observation = event.payload.get("observation")
-    payload = observation.get("payload", {}) if isinstance(observation, dict) else {}
-    members = payload.get("observations", ()) if isinstance(payload, dict) else ()
-    return {item["payload"]["entity_id"] for item in members
-            if isinstance(item, dict) and isinstance(item.get("payload"), dict)
-            and isinstance(item["payload"].get("entity_id"), str)}
+        return task_runtime.engine().sensor_cooldown(self, claim.event, decision.urgency, states, now)
 
 
 __all__ = ["PostgresSensoryEventStore"]

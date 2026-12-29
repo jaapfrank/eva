@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
-from eva.data_paths import core_model_provider_dir
+from eva.adapters.local_tokenizer import native_text
 from eva.adapters.api.dashboard_access import DashboardAccess
 from eva.adapters.api.dashboard_conversation import grounded_reply_wire, record_conversation_failure
 from eva.adapters.api.dashboard_voice import DashboardVoice
@@ -50,6 +50,7 @@ from eva.application.holostage import (
     STAGE_TOKEN_PATTERN,
     VALID_STAGE_CARD_KINDS,
     HoloStageManager,
+    resolve_stage_manager as _resolve_holostage_manager,
     SentenceBoundaryChunker,
 )
 from eva.contracts.holostage import StageFormFactor
@@ -77,21 +78,6 @@ class _StageViewer:
     grant_id: str | None = None
     room_id: str = "woonkamer"
     allow_owner_voice: bool = False
-
-
-def _resolve_holostage_manager(runtime: Any) -> HoloStageManager:
-    existing = getattr(runtime, "_holostage_manager", None)
-    if isinstance(existing, HoloStageManager):
-        return existing
-    ctrl = getattr(runtime, "_model_provider_control", None) or getattr(runtime, "_optional_model_providers", None)
-    settings = getattr(ctrl, "settings", None)
-    directory = getattr(settings, "directory", None) or core_model_provider_dir()
-    mgr = HoloStageManager(directory)
-    try:
-        setattr(runtime, "_holostage_manager", mgr)
-    except Exception:
-        pass
-    return mgr
 
 
 def _has_explicit_owner_authority(access: DashboardAccess, runtime: Any) -> bool:
@@ -3440,290 +3426,19 @@ def install_dashboard_holostage(
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Ongeldig verzoek")
 
-        action = str(payload.get("action") or "").strip()
-        owner_only_actions = {
-            "issue_device_token",
-            "revoke_device_grant",
-            "set_device_owner_voice",
-            "enroll_voice_pcm",
-            "enroll_voice_embedding",
-            "delete_voiceprint",
-            "classify_visitor",
-            "set_privacy_shield",
-            "set_lan_stage_origin",
-            "set_public_stage_origin",
-            "cast_query",
-            "cast_launch",
-        }
-        if action in owner_only_actions and (
-            viewer.kind != "owner" or not _has_explicit_owner_authority(access, runtime)
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail="Alleen het gezinshoofd kan biometrie, schermkoppelingen en Cast-acties beheren",
-            )
+        authority = viewer.kind == "owner" and _has_explicit_owner_authority(access, runtime)
 
         def _execute_sync() -> tuple[str, dict[str, Any], dict[str, Any]]:
-            def _done(msg: str, extra: dict[str, Any] | None = None) -> tuple[str, dict[str, Any], dict[str, Any]]:
-                stage_state = mgr.build_stage_state(
-                    viewer_kind=viewer.kind,
-                    viewer_label=viewer.label,
-                    form_factor=viewer.form_factor,
-                    allow_owner_voice=viewer.allow_owner_voice,
-                )
-                return msg, (extra or {}), stage_state
-
-            allow_priv_viewer = (
-                viewer.kind in ("owner", "private_stage")
-                and not mgr.biometrics.is_privacy_shield_active()[0]
+            message, extra = native_text().stage_dashboard(
+                mgr, viewer, payload, runtime, authority, VALID_STAGE_CARD_KINDS, _VALID_MODES,
+                MAX_PCM_BYTES, query_or_launch_approved_cast_device, DASHCAST_WEB_RECEIVER_APP_ID,
+                DEFAULT_MEDIA_RECEIVER_APP_ID,
             )
-
-            if action == "conjure_card":
-                ck = str(payload.get("card_kind") or "").strip()
-                if ck not in VALID_STAGE_CARD_KINDS:
-                    raise ValueError("Onbekend kaarttype")
-                mgr.conjure_card(ck, allow_private=allow_priv_viewer)  # type: ignore[arg-type]
-                return _done("✨ Kaart op het scherm getoverd.")
-
-            if action == "dismiss_cards":
-                ck = str(payload.get("card_kind") or "all").strip()
-                mgr.dismiss_conjured_card(ck, allow_private=allow_priv_viewer)
-                return _done("✓ Kaart verborgen.")
-
-            if action == "spoken_side_effects":
-                spoken_txt = str(payload.get("text") or "").strip()
-                t_fx = time.monotonic()
-                effects = mgr.apply_spoken_stage_side_effects(
-                    spoken_txt,
-                    speaker_name=viewer.label,
-                    allow_private=allow_priv_viewer,
-                )
-                if effects:
-                    obs_ledger = getattr(runtime, "_household_observation", None)
-                    if obs_ledger is not None:
-                        try:
-                            obs_ledger.record_reflex_hit(latency_ms=(time.monotonic() - t_fx) * 1000.0)
-                        except Exception:
-                            pass
-                return _done("✓ Spraakactie verwerkt.", {"effects": effects})
-
-            if action == "set_lan_stage_origin":
-                saved_origin = mgr.set_lan_stage_origin(str(payload.get("origin") or ""))
-                return _done("✓ LAN HoloStage-adres opgeslagen.", {"lan_stage_origin": saved_origin})
-
-            if action == "set_public_stage_origin":
-                saved_pub = mgr.set_public_stage_origin(str(payload.get("origin") or ""))
-                return _done("✓ Publiek HTTPS HoloStage-adres opgeslagen.", {"public_stage_origin": saved_pub})
-
-            if action == "shopping_add":
-                item = mgr.add_shopping_item(
-                    label=str(payload.get("label") or ""),
-                    quantity=str(payload.get("quantity") or ""),
-                    added_by=viewer.label,
-                )
-                return _done(f"✓ '{item.label}' op de boodschappenlijst gezet.", {"item": item.model_dump(mode="json")})
-
-            if action in ("shopping_toggle", "shopping_remove", "shopping_clear_checked"):
-                op_map: dict[str, Literal["toggle", "remove", "clear_checked"]] = {
-                    "shopping_toggle": "toggle",
-                    "shopping_remove": "remove",
-                    "shopping_clear_checked": "clear_checked",
-                }
-                mgr.toggle_or_remove_shopping_item(
-                    target=str(payload.get("target") or ""),
-                    action=op_map[action],
-                )
-                return _done("✓ Boodschappenlijst bijgewerkt.")
-
-            if action == "summon_spotlight":
-                priv: Literal["shared", "private_household"] = (
-                    "private_household"
-                    if (viewer.kind == "owner" and payload.get("privacy_level") == "private_household")
-                    else "shared"
-                )
-                ttl_raw = payload.get("ttl_minutes", 60)
-                ttl_val = ttl_raw if isinstance(ttl_raw, int) and not isinstance(ttl_raw, bool) else 60
-                items_raw = payload.get("items")
-                items_list = [str(x) for x in items_raw[:16]] if isinstance(items_raw, list) else []
-                card = mgr.summon_spotlight_card(
-                    title=str(payload.get("title") or ""),
-                    body_nl=str(payload.get("body_nl") or ""),
-                    items=items_list,
-                    theme=str(payload.get("theme") or "spotlight"),
-                    privacy_level=priv,
-                    ttl_minutes=ttl_val,
-                )
-                return _done(f"✨ Kaart '{card.title}' op het podium getoverd.", {"card": card.model_dump(mode="json")})
-
-            if action == "dismiss_spotlight":
-                mgr.dismiss_spotlight_card(str(payload.get("card_id") or ""), allow_private=allow_priv_viewer)
-                return _done("✓ Podiumkaart gesloten.")
-
-            if action == "observe_camera_frame":
-                if viewer.kind == "ambient_stage":
-                    raise PermissionError("Gedeelde tv-/cast-schermen mogen geen cameratracklets insturen")
-                raw_faces = payload.get("faces")
-                if not isinstance(raw_faces, list):
-                    raise ValueError("faces moet een lijst zijn")
-                if viewer.kind == "private_stage":
-                    eff_source_id = f"stage.{viewer.grant_id or viewer.form_factor}"
-                    eff_room_id = viewer.room_id
-                    sanitized_faces: list[dict[str, Any]] = []
-                    for rf in raw_faces[:8]:
-                        if not isinstance(rf, dict):
-                            continue
-                        clean_rf = dict(rf)
-                        clean_rf["status"] = "unknown"
-                        clean_rf["person_label"] = None
-                        clean_rf["similarity_ppm"] = 0
-                        clean_rf["margin_ppm"] = 0
-                        sanitized_faces.append(clean_rf)
-                    faces_in: list[Any] = sanitized_faces
-                else:
-                    eff_source_id = str(payload.get("source_id") or f"stage.{viewer.form_factor}")
-                    eff_room_id = str(payload.get("room_id") or "woonkamer")
-                    faces_in = raw_faces[:8]
-
-                snap = mgr.biometrics.observe_camera_frame(
-                    source_id=eff_source_id,
-                    room_id=eff_room_id,
-                    faces=faces_in,
-                )
-                extra_bio = {"biometrics": snap} if viewer.kind == "owner" else {}
-                return _done("✓ Cameratracklet verwerkt.", extra_bio)
-
-            if action == "issue_device_token":
-                ff = _parse_mode(str(payload.get("form_factor") or "unifi_screen"), "unifi_screen")
-                ttl_h = payload.get("ttl_hours", 720)
-                issued = mgr.issue_device_token(
-                    label=str(payload.get("label") or ""),
-                    form_factor=ff,
-                    room_id=str(payload.get("room_id") or "woonkamer"),
-                    allow_private_cards_when_alone=(payload.get("allow_private_cards_when_alone") is True),
-                    allow_owner_voice=(payload.get("allow_owner_voice") is True),
-                    ttl_hours=ttl_h if isinstance(ttl_h, int) and not isinstance(ttl_h, bool) else 720,
-                )
-                lan_orig = mgr.get_lan_stage_origin() or None
-                pub_orig = mgr.get_public_stage_origin() or None
-                rec_orig = (lan_orig or pub_orig) if ff == "tv_cast" else (pub_orig or lan_orig)
-                return _done(
-                    "🔗 Eenmalige schermkoppeling aangemaakt.",
-                    {
-                        "issued": issued,
-                        "lan_stage_origin": lan_orig,
-                        "public_stage_origin": pub_orig,
-                        "recommended_origin": rec_orig,
-                    },
-                )
-
-            if action == "revoke_device_grant":
-                mgr.revoke_device_grant(str(payload.get("grant_id") or ""))
-                return _done("✓ Schermkoppeling ingetrokken.")
-
-            if action == "set_device_owner_voice":
-                updated_grant = mgr.set_device_owner_voice(
-                    str(payload.get("grant_id") or ""),
-                    allow_owner_voice=(payload.get("allow_owner_voice") is True),
-                )
-                state_lbl = "ingeschakeld" if updated_grant["allow_owner_voice"] else "uitgeschakeld"
-                return _done(
-                    f"🎙️ Live spraak {state_lbl} voor '{updated_grant['label']}'.",
-                    {"grant": updated_grant},
-                )
-
-            if action == "enroll_voice_pcm":
-                b64 = str(payload.get("audio_pcm_b64") or "")
-                try:
-                    pcm_bytes = base64.b64decode(b64, validate=True)
-                except Exception as exc:
-                    raise ValueError("Ongeldige base64 PCM-audio") from exc
-                if len(pcm_bytes) > MAX_PCM_BYTES:
-                    raise ValueError("Audiofragment overschrijdt 10s limiet")
-                res = mgr.biometrics.speaker.enroll_pcm(
-                    member_id=str(payload.get("member_id") or ""),
-                    pcm_bytes=pcm_bytes,
-                )
-                return _done(f"🎙️ Lokale stemafdruk bijgewerkt voor {res['display_name']}.", {"enrollment": res})
-
-            if action == "enroll_voice_embedding":
-                emb = payload.get("embedding")
-                if not isinstance(emb, list):
-                    raise ValueError("embedding moet een lijst van getallen zijn")
-                res = mgr.biometrics.speaker.enroll_embedding(
-                    member_id=str(payload.get("member_id") or ""),
-                    embedding=emb,
-                )
-                return _done(f"🎙️ Lokale stem-embedding opgeslagen voor {res['display_name']}.", {"enrollment": res})
-
-            if action == "delete_voiceprint":
-                deleted = mgr.biometrics.speaker.delete_voiceprint(str(payload.get("member_id") or ""))
-                return _done("🗑️ Stemprofiel gewist." if deleted else "Geen stemprofiel aanwezig.")
-
-            if action == "classify_visitor":
-                cls_val = str(payload.get("classification") or "bekende_buur")
-                if cls_val not in ("unreviewed", "bekende_buur", "bezorger", "genegeerd"):
-                    raise ValueError("Ongeldige bezoekersclassificatie")
-                mgr.biometrics.classify_visitor(
-                    visitor_id=str(payload.get("visitor_id") or ""),
-                    classification=cls_val,  # type: ignore[arg-type]
-                    note_nl=str(payload.get("note_nl") or ""),
-                )
-                return _done("✓ Bezoekerskaartje bijgewerkt.")
-
-            if action == "clear_visual_context":
-                if not (viewer.kind == "owner" or viewer.allow_owner_voice):
-                    raise PermissionError("Alleen het persoonlijke apparaat van het gezinshoofd beheert cameracontext")
-                mgr.clear_ephemeral_visual_context()
-                return _done("👁️ Tijdelijke cameracontext gewist.")
-
-            if action == "set_privacy_shield":
-                locked_flag = bool(payload.get("locked", False))
-                mgr.biometrics.set_manual_privacy_shield(locked_flag)
-                if locked_flag:
-                    mgr.clear_ephemeral_visual_context()
-                return _done("🛡️ Privéschild bijgewerkt.")
-
-            if action in ("cast_query", "cast_launch"):
-                dev_id = str(payload.get("device_id") or "")
-                stage_url: str | None = None
-                minted_grant_id: str | None = None
-                if action == "cast_launch":
-                    explicit_url = str(payload.get("stage_url") or "").strip()
-                    if explicit_url:
-                        stage_url = explicit_url
-                    else:
-                        lan_origin = mgr.get_lan_stage_origin()
-                        if not lan_origin:
-                            raise ValueError("Geen LAN HoloStage-adres ingesteld voor Chromecast-weergave")
-                        tv_grant = mgr.issue_device_token(
-                            label=f"Cast {dev_id}"[:78],
-                            form_factor="tv_cast",
-                            room_id="woonkamer",
-                            allow_private_cards_when_alone=False,
-                            ttl_hours=720,
-                        )
-                        minted_grant_id = str(tv_grant["grant"]["grant_id"])
-                        stage_url = f"{lan_origin}{tv_grant['pair_path']}"
-
-                default_app = DASHCAST_WEB_RECEIVER_APP_ID if stage_url else DEFAULT_MEDIA_RECEIVER_APP_ID
-                app_id = str(payload.get("app_id") or default_app)
-                try:
-                    cast_res = query_or_launch_approved_cast_device(
-                        mgr.proprioception,
-                        device_id=dev_id,
-                        stage_url=stage_url,
-                        app_id=app_id,
-                    )
-                except Exception:
-                    if minted_grant_id:
-                        try:
-                            mgr.revoke_device_grant(minted_grant_id)
-                        except Exception:
-                            pass
-                    raise
-                return _done(f"📺 3D Eva staat nu op '{cast_res['label']}'.", {"cast": cast_res})
-
-            raise ValueError("Onbekende HoloStage-actie")
+            state = mgr.build_stage_state(
+                viewer_kind=viewer.kind, viewer_label=viewer.label, form_factor=viewer.form_factor,
+                allow_owner_voice=viewer.allow_owner_voice,
+            )
+            return message, extra, state
 
         try:
             message_nl, extra_out, stage_payload = await asyncio.to_thread(_execute_sync)

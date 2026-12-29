@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
-from datetime import datetime
 from typing import Any
 
 from eva.application.memory import ConversationMemoryDocument
+from eva.application.task_runtime import engine
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
 CONTENT_PREFIX = "Eva human understanding v1\n"
@@ -17,90 +16,22 @@ _ARGUMENT_FIELDS = frozenset({
     "kind", "interpretation", "uncertainty_reason", "review_at", "outcome",
     "previous_source_ref", "previous_evidence_ref",
 })
-_RECORD_FIELDS = _ARGUMENT_FIELDS | {"version", "source_text_sha256", "recorded_at"}
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def validate_feedback_application(value, *, source=None):
-    """One provisional, source-bound explanation of a changed initiative choice."""
-    dimensions = ("usefulness", "timing", "nuisance")
-    fields = {"intent_id", "feedback_sha256", "adjustment"} | set(dimensions) | {
-        key + "_quote" for key in dimensions}
-    if not isinstance(value, dict) or set(value) != fields:
-        raise ValueError("feedback application fields differ")
-    if (not isinstance(value["intent_id"], str) or not 1 <= len(value["intent_id"]) <= 200
-            or not isinstance(value["feedback_sha256"], str)
-            or not _SHA256.fullmatch(value["feedback_sha256"])
-            or not isinstance(value["adjustment"], str)
-            or not 1 <= len(value["adjustment"].strip()) <= 400):
-        raise ValueError("feedback application reference differs")
-    for key in dimensions:
-        rating, quote = value[key], value[key + "_quote"]
-        if (not isinstance(rating, str) or rating not in {"unknown", "positive", "negative", "mixed"}
-                or not isinstance(quote, str) or len(quote) > 240
-                or (rating == "unknown") != (not quote.strip())):
-            raise ValueError("feedback assessment requires actual evidence or unknown")
-    if source is not None:
-        if (source.get("intent_id") != value["intent_id"]
-                or source.get("owner_feedback_sha256") != value["feedback_sha256"]
-                or not isinstance(source.get("owner_feedback"), str)
-                or any(value[key + "_quote"] and value[key + "_quote"] not in source["owner_feedback"]
-                       for key in dimensions)):
-            raise ValueError("feedback assessment source differs")
-    return dict(value)
+    return engine().learning_feedback(value, source)
 
 
 def is_human_understanding_reference(value: object) -> bool:
-    return (isinstance(value, str) and value.startswith(EVIDENCE_PREFIX)
-            and _SHA256.fullmatch(value[len(EVIDENCE_PREFIX):]) is not None)
+    return engine().learning_reference(value)
 
 
 def _timestamp(value: object) -> str:
-    if not isinstance(value, str):
-        raise ValueError("learning timestamp must be canonical UTC")
-    try:
-        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
-    except ValueError:
-        raise ValueError("learning timestamp must be canonical UTC") from None
-    if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
-        raise ValueError("learning timestamp must be canonical UTC")
-    return value
+    return engine().learning_timestamp(value)
 
 
 def _record(payload: object) -> dict[str, Any]:
-    if not isinstance(payload, dict) or payload.keys() != _RECORD_FIELDS:
-        raise ValueError("learning record fields differ")
-    if type(payload["version"]) is not int or payload["version"] not in (1, 2):
-        raise ValueError("learning record version differs")
-    if payload["kind"] not in ("person_hypothesis", "expectation", "personality_delta"):
-        raise ValueError("learning kind differs")
-    for key, maximum in (("interpretation", 1600), ("uncertainty_reason", 600)):
-        value = payload[key]
-        if not isinstance(value, str) or not value.strip() or len(value) > maximum:
-            raise ValueError("learning text is empty or too large")
-    if payload["kind"] == "personality_delta" and len(payload["interpretation"]) > 400:
-        raise ValueError("personality adjustment must remain compact")
-    if payload["outcome"] not in ("open", "confirmed", "refuted", "unknown"):
-        raise ValueError("learning outcome differs")
-    _timestamp(payload["recorded_at"])
-    if payload["review_at"] is not None:
-        _timestamp(payload["review_at"])
-    elif payload["kind"] == "expectation" and payload["outcome"] not in ("confirmed", "refuted"):
-        raise ValueError("unresolved expectation review time is required")
-    source, evidence = payload["previous_source_ref"], payload["previous_evidence_ref"]
-    if (source is None) != (evidence is None):
-        raise ValueError("learning predecessor references must be paired")
-    if source is not None:
-        if (not isinstance(source, str) or not source.strip() or len(source) > 1024
-                or not is_human_understanding_reference(evidence)):
-            raise ValueError("learning predecessor reference differs")
-    elif (payload["outcome"] in ("confirmed", "refuted")
-          or (payload["kind"] == "expectation" and payload["outcome"] != "open")):
-        raise ValueError("learning outcome requires a predecessor")
-    if (not isinstance(payload["source_text_sha256"], str)
-            or _SHA256.fullmatch(payload["source_text_sha256"]) is None):
-        raise ValueError("learning source hash differs")
-    return dict(payload)
+    return engine().learning_record(payload)
 
 
 def parse_human_understanding_record(content: str, *, evidence_ref: str) -> dict[str, Any]:
@@ -162,59 +93,15 @@ def build_human_understanding_document(turn, arguments: dict[str, Any], *,
 def validate_human_understanding_context(context: object, *, source_ref: str,
                                          evidence_ref: str) -> dict[str, Any]:
     """Validate a host-resolved chain before it enters model context."""
-    if (not isinstance(context, dict) or context.keys() != {"contract", "records"}
-            or context["contract"] != "EvaHumanUnderstandingContext/v1"
-            or not isinstance(context["records"], list)
-            or not 1 <= len(context["records"]) <= MAX_LEARNING_RECORDS):
-        raise ValueError("learning context differs")
-    selected = (source_ref, evidence_ref)
-    first = context["records"][0]
-    if not isinstance(first, dict):
-        raise ValueError("learning context reference differs")
-    source_ref, evidence_ref = first.get("source_ref"), first.get("evidence_ref")
-    seen, child = set(), None
-    for item in context["records"]:
-        if not isinstance(item, dict) or item.keys() != {"source_ref", "evidence_ref", "record"}:
-            raise ValueError("learning context reference differs")
-        record = _record(item["record"])
-        ref = (item["source_ref"], item["evidence_ref"])
-        if (ref != (source_ref, evidence_ref) or ref in seen
-                or evidence_ref != EVIDENCE_PREFIX + canonical_sha256(record)
-                or (child is not None and (record["kind"] != child["kind"]
-                    or record["recorded_at"] >= child["recorded_at"]))):
-            raise ValueError("learning context chain differs")
-        seen.add(ref)
-        child = record
-        source_ref, evidence_ref = record["previous_source_ref"], record["previous_evidence_ref"]
-    if source_ref is not None or evidence_ref is not None or selected not in seen:
-        raise ValueError("learning context dependency is absent")
-    return context
+    return engine().learning_context(context, source_ref, evidence_ref, MAX_LEARNING_RECORDS)
 
 
 def _learning_entry(fact, head, now):
-    """Render a validated head in the public person-context schema."""
-    record = head["record"]
-    return {
-        "fact_id": fact.fact_id, "kind": record["kind"],
-        "text": record["interpretation"], "recorded_at": record["recorded_at"],
-        "epistemic_status": "model_inference_unconfirmed",
-        "outcome": record["outcome"], "uncertainty_reason": record["uncertainty_reason"],
-        "source_refs": [{"principal_id": fact.subject,
-            "source_ref": head["source_ref"], "evidence_ref": head["evidence_ref"],
-            "source_text_sha256": record["source_text_sha256"]}],
-        "supersedes": None if record["previous_source_ref"] is None else {
-            "source_ref": record["previous_source_ref"],
-            "evidence_ref": record["previous_evidence_ref"]},
-        "review_at": record["review_at"],
-        "review_due": bool(record["review_at"] is not None
-            and record["outcome"] in ("open", "unknown")
-            and record["review_at"] <= now),
-    }
+    return engine().learning_entry(fact, head, now)
 
 
 def person_projection(memory, *, maximum_bytes: int = 8192) -> tuple[dict[str, Any], set[str]]:
     """Project current heads and their fallback exclusions from one validated snapshot."""
-    from eva.application.task_runtime import engine
     return engine().person_projection(memory, maximum_bytes)
 
 
@@ -224,35 +111,14 @@ def current_person_context(memory, *, maximum_bytes: int = 8192) -> dict[str, An
 
 def person_context_fact_ids(memory, context: dict[str, Any]) -> set[str]:
     """Support callers with a previously projected context, including custom limits."""
-    from eva.application.task_runtime import engine
     return engine().person_context_fact_ids(memory, context)
 
 
 def current_learning_chain(reference, source):
     """Match the selected source to a current revision before projecting its head."""
-    from eva.application.preference_feedback import unavailable_preference
-    if source is None:
-        raise ValueError("learning source missing")
-    context = validate_human_understanding_context(
-        source.get("learning_context"),
-        source_ref=reference[1], evidence_ref=reference[2])
-    selected = next(item["record"] for item in context["records"]
-                    if (item["source_ref"], item["evidence_ref"]) == reference[1:])
-    if selected["recorded_at"] != source["occurred_at"]:
-        raise ValueError("learning source time differs")
-    if (source.get("raw_state") == "compacted"
-            and selected["source_text_sha256"] != source["content_sha256"]):
-        raise ValueError("learning compacted source hash differs")
-    # Old entries can predate the storage guard. A refutation can itself
-    # contain an important revised interpretation, so inspect the head only.
-    text = source.get("text")
-    head = context["records"][0]
-    if head["source_ref"] == reference[1] and unavailable_preference(text, selected):
-        raise ValueError("local adjustment cannot become a persistent preference")
-    return context
+    return engine().current_learning_chain(reference, source, MAX_LEARNING_RECORDS)
 
 
 def owner_card_evidence(memory, installation_id: str) -> dict[str, Any]:
     """Keep provenance on disk. Private content requires fresh authority on each turn."""
-    from eva.application.task_runtime import engine
     return engine().owner_card_evidence(memory, installation_id)

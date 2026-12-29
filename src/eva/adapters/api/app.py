@@ -40,6 +40,7 @@ from eva.adapters.api.runtime_source import install_runtime_source_route
 from eva.adapters.api.native_voice import NativeVoiceService, install_native_voice
 from eva.adapters.api.dashboard_voice import DashboardVoice, install_dashboard_voice
 
+from eva.application.task_runtime import engine
 from eva.application.conversation import (
     ConversationConflict,
     ConversationObservationBinding,
@@ -76,110 +77,8 @@ from eva.application.durable_goals import (
 )
 
 
-_RECALL_KEYS = {
-    "allowed_privacy_classes",
-    "audience",
-    "conversation_id",
-    "installation_id",
-    "maximum_facts",
-    "principal_id",
-    "project_id",
-    "query_purpose",
-    "query_text",
-    "recall_id",
-    "requested_valid_at",
-    "scope",
-    "subject_ids",
-    "tenant_id",
-}
-
-_RETAIN_KEYS = {
-    "audience",
-    "content",
-    "conversation_id",
-    "document_id",
-    "evidence_ref",
-    "installation_id",
-    "occurred_at",
-    "principal_id",
-    "privacy_class",
-    "source_ref",
-    "tenant_id",
-    "trust",
-}
-
-_RETAIN_OPTIONAL_KEYS = {"project_id"}
-
-_TURN_REQUIRED_KEYS = {
-    "audience",
-    "conversation_id",
-    "installation_id",
-    "message_id",
-    "occurred_at",
-    "principal_id",
-    "tenant_id",
-    "text",
-}
-_TURN_OPTIONAL_KEYS = {
-    "reply_context",
-    "observation_binding",
-    "project_id",
-    "recent_messages",
-}
-_RECENT_MESSAGE_KEYS = {"occurred_at", "role", "text"}
-_OBSERVATION_BINDING_KEYS = {
-    "media_sha256",
-    "media_type",
-    "observation_id",
-    "source_ref",
-    "subject_region_sha256",
-}
-_NDJSON_MEDIA_TYPE = "application/x-ndjson"
-
-
 def _accepts_ndjson(request: Request) -> bool:
-    for item in request.headers.get("accept", "").split(","):
-        media_type, *parameters = (part.strip() for part in item.split(";"))
-        if media_type.lower() != _NDJSON_MEDIA_TYPE:
-            continue
-        quality = 1.0
-        for parameter in parameters:
-            name, separator, value = parameter.partition("=")
-            if separator and name.strip().lower() == "q":
-                try:
-                    quality = float(value.strip())
-                except ValueError:
-                    quality = 0.0
-        if 0 < quality <= 1:
-            return True
-    return False
-_DURABLE_GOAL_KEYS = {
-    "created_at",
-    "delivery_recipient",
-    "description",
-    "goal_id",
-    "owner_id",
-    "pivot_instruction",
-    "primary_instruction",
-    "suitability_field",
-    "unsuitable_value",
-    "wake",
-}
-_DURABLE_GOAL_WAKE_KEYS = {
-    "deadline",
-    "expected_value",
-    "field",
-    "provider",
-    "resource",
-}
-_DASHBOARD_EFFECT_STOP_KEYS = {"effect_intent_id"}
-_DASHBOARD_CONVERSATION_ERASE_KEYS = {"message_id"}
-_PROACTIVE_ACK_KEYS = {
-    "channel",
-    "provider_message_id",
-    "revision",
-    "thread_id",
-}
+    return engine().dashboard_ndjson(request.headers.get("accept", ""))
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,222 +143,34 @@ class MemoryRecallRuntime(Protocol):
 
 
 def _query_from_wire(payload: dict[str, Any]) -> RecallCurrentFacts:
-    if set(payload) != _RECALL_KEYS:
-        raise ValueError("memory recall request has unknown or missing fields")
-    subject_ids = payload["subject_ids"]
-    privacy = payload["allowed_privacy_classes"]
-    if not isinstance(subject_ids, list) or not all(
-        isinstance(value, str) for value in subject_ids
-    ):
-        raise ValueError("memory recall subject IDs are invalid")
-    if not isinstance(privacy, list) or not all(
-        isinstance(value, str) for value in privacy
-    ):
-        raise ValueError("memory recall privacy classes are invalid")
-    try:
-        return RecallCurrentFacts(
-            recall_id=payload["recall_id"],
-            installation_id=payload["installation_id"],
-            tenant_id=payload["tenant_id"],
-            principal_id=payload["principal_id"],
-            audience=memory_audience_from_wire(payload["audience"]),
-            conversation_id=payload["conversation_id"],
-            project_id=payload["project_id"],
-            query_purpose=payload["query_purpose"],
-            requested_valid_at=payload["requested_valid_at"],
-            scope=payload["scope"],
-            subject_ids=tuple(subject_ids),
-            query_text=payload["query_text"],
-            maximum_facts=payload["maximum_facts"],
-            allowed_privacy_classes=tuple(privacy),
-        )
-    except (KeyError, TypeError, ValueError) as error:
-        raise ValueError("memory recall request is invalid") from error
+    return engine().dashboard_memory_input(payload, True, RecallCurrentFacts, memory_audience_from_wire)
 
 
 def _document_from_wire(payload: dict[str, Any]) -> ConversationMemoryDocument:
-    if (
-        not _RETAIN_KEYS <= set(payload)
-        or set(payload) - _RETAIN_KEYS - _RETAIN_OPTIONAL_KEYS
-    ):
-        raise ValueError("memory retain request has unknown or missing fields")
-    try:
-        return ConversationMemoryDocument(
-            tenant_id=payload["tenant_id"],
-            installation_id=payload["installation_id"],
-            principal_id=payload["principal_id"],
-            conversation_id=payload["conversation_id"],
-            document_id=payload["document_id"],
-            content=payload["content"],
-            occurred_at=payload["occurred_at"],
-            source_ref=payload["source_ref"],
-            evidence_ref=payload["evidence_ref"],
-            privacy_class=payload["privacy_class"],
-            trust=payload["trust"],
-            audience=memory_audience_from_wire(payload["audience"]),
-            project_id=payload.get("project_id"),
-        )
-    except (KeyError, TypeError, ValueError) as error:
-        raise ValueError("memory retain request is invalid") from error
+    return engine().dashboard_memory_input(payload, False, ConversationMemoryDocument, memory_audience_from_wire)
 
 
 def _turn_from_wire(
     payload: dict[str, Any],
 ) -> tuple[ConversationTurn, tuple[RecentConversationMessage, ...]]:
-    keys = set(payload)
-    if (
-        not _TURN_REQUIRED_KEYS <= keys
-        or keys - _TURN_REQUIRED_KEYS - _TURN_OPTIONAL_KEYS
-    ):
-        raise ValueError("conversation turn has unknown or missing fields")
-    try:
-        raw_binding = payload.get("observation_binding")
-        if raw_binding is not None and (
-            not isinstance(raw_binding, dict)
-            or set(raw_binding) != _OBSERVATION_BINDING_KEYS
-        ):
-            raise ValueError("conversation observation binding is invalid")
-        observation_binding = (
-            None
-            if raw_binding is None
-            else ConversationObservationBinding(
-                observation_id=raw_binding["observation_id"],
-                media_sha256=raw_binding["media_sha256"],
-                subject_region_sha256=raw_binding["subject_region_sha256"],
-                media_type=raw_binding["media_type"],
-                source_ref=raw_binding["source_ref"],
-            )
-        )
-        audience = memory_audience_from_wire(payload["audience"])
-        from eva.application.conversation_reply import ConversationReplyContext
-        raw_reply = payload.get("reply_context")
-        reply_context = None if raw_reply is None else ConversationReplyContext.from_wire(raw_reply)
-        turn = ConversationTurn(
-            tenant_id=payload["tenant_id"],
-            installation_id=payload["installation_id"],
-            principal_id=payload["principal_id"],
-            conversation_id=payload["conversation_id"],
-            message_id=payload["message_id"],
-            text=payload["text"],
-            occurred_at=payload["occurred_at"],
-            audience=audience,
-            project_id=payload.get("project_id"),
-            observation_binding=observation_binding,
-            reply_context=reply_context,
-        )
-        raw_recent = payload.get("recent_messages", [])
-        if not isinstance(raw_recent, list) or len(raw_recent) > 12:
-            raise ValueError("recent conversation context is invalid")
-        recent: list[RecentConversationMessage] = []
-        for raw in raw_recent:
-            if not isinstance(raw, dict) or set(raw) != _RECENT_MESSAGE_KEYS:
-                raise ValueError("recent conversation message is invalid")
-            recent.append(
-                RecentConversationMessage(
-                    role=raw["role"],
-                    text=raw["text"],
-                    occurred_at=raw["occurred_at"],
-                )
-            )
-        return turn, tuple(recent)
-    except (KeyError, TypeError, ValueError) as error:
-        raise ValueError("conversation turn is invalid") from error
+    from eva.application.conversation_reply import ConversationReplyContext
+
+    return engine().dashboard_wire_turn(
+        payload, memory_audience_from_wire, ConversationTurn, ConversationObservationBinding,
+        RecentConversationMessage, ConversationReplyContext,
+    )
 
 
 def _memory_payload(memory: PresenceMemory) -> dict[str, Any]:
-    return {
-        "confirmed_facts": [
-            fact.model_dump(mode="json") for fact in memory.confirmed_facts
-        ],
-        "contract": "EvaInternalMemoryRecallResult/v1",
-        "recall": memory.recall.model_dump(mode="json"),
-    }
+    return engine().dashboard_result(memory, True)
 
 
 def _durable_goal_from_wire(raw: object) -> DurableGoalSpec:
-    if not isinstance(raw, dict) or set(raw) not in (
-        _DURABLE_GOAL_KEYS, _DURABLE_GOAL_KEYS | {"followup_instruction"}
-    ):
-        raise ValueError("durable goal request is invalid")
-    if "followup_instruction" in raw and (
-        not isinstance(raw["followup_instruction"], str)
-        or not raw["followup_instruction"].strip()
-    ):
-        raise ValueError("durable goal followup instruction is invalid")
-    wake = raw.get("wake")
-    if not isinstance(wake, dict) or set(wake) != _DURABLE_GOAL_WAKE_KEYS:
-        raise ValueError("durable goal wake request is invalid")
-    try:
-        return DurableGoalSpec(
-            followup_instruction=raw.get("followup_instruction"),
-            goal_id=raw["goal_id"],
-            owner_id=raw["owner_id"],
-            description=raw["description"],
-            primary_instruction=raw["primary_instruction"],
-            pivot_instruction=raw["pivot_instruction"],
-            suitability_field=raw["suitability_field"],
-            unsuitable_value=raw["unsuitable_value"],
-            delivery_recipient=raw["delivery_recipient"],
-            wake=GoalWakeCondition(
-                provider=wake["provider"],
-                resource=wake["resource"],
-                field=wake["field"],
-                expected_value=wake["expected_value"],
-                deadline=datetime.fromisoformat(
-                    wake["deadline"].replace("Z", "+00:00")
-                ),
-            ),
-            created_at=datetime.fromisoformat(raw["created_at"].replace("Z", "+00:00")),
-        )
-    except (KeyError, AttributeError, TypeError, ValueError) as error:
-        raise ValueError("durable goal request is invalid") from error
+    return engine().dashboard_goal(raw, DurableGoalSpec, GoalWakeCondition)
 
 
 def _durable_goal_payload(state: DurableGoalState) -> dict[str, Any]:
-    payload = {
-        "artifact": None if state.artifact is None else state.artifact.to_payload(),
-        "cancellation_reason": state.cancellation_reason,
-        "contract": "EvaDurableGoalState/v1",
-        "delivery_reason": state.delivery_reason,
-        "delivery_status": state.delivery_status,
-        "evidence": None if state.evidence is None else state.evidence.to_payload(),
-        "goal": state.spec.to_payload(),
-        "selected_instruction": state.selected_instruction,
-        "status": state.status,
-    }
-
-    if state.spec.followup_instruction is not None:
-        payload.update({
-            "contract": "EvaDurableGoalState/v2",
-            "first_artifact": (None if state.first_artifact is None
-                               else state.first_artifact.to_payload()),
-            "completed_steps": state.completed_steps,
-            "total_steps": 2,
-            "usage": {
-                "effect_dispatch_reservations": state.effect_dispatch_reservations,
-                "model_tokens": None,
-                "cost": None,
-            },
-        })
-    return payload
-
-
-def _bounded_string_fields(
-    payload: dict[str, Any],
-    fields: set[str] | tuple[str, ...],
-    *,
-    prefix: str,
-    maximum_by_field: dict[str, int] | None = None,
-) -> dict[str, str]:
-    values: dict[str, str] = {}
-    for key in fields:
-        value = payload.get(key)
-        maximum = 240 if maximum_by_field is None else maximum_by_field.get(key, 240)
-        if not isinstance(value, str) or not value.strip() or len(value) > maximum:
-            raise HTTPException(status_code=422, detail=f"{prefix} {key} is invalid")
-        values[key] = value.strip()
-    return values
-
+    return engine().dashboard_goal_payload(state)
 
 
 def create_app(
@@ -601,6 +312,12 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    def preview_changes(draft: IdentityPackDraft, identity: IdentityPack) -> list[dict[str, Any]]:
+        return [
+            {"field": item.field, "before": item.before, "after": item.after}
+            for item in identity_presentation_diff(draft, identity)
+        ]
+
     @app.post("/internal/v1/dashboard/identity/diff")
     def dashboard_identity_diff(
         request: Request, payload: dict[str, Any]
@@ -611,7 +328,7 @@ def create_app(
         identity = current_dashboard_identity()
         try:
             draft = IdentityPackDraft.model_validate(payload)
-            differences = identity_presentation_diff(draft, identity)
+            differences = preview_changes(draft, identity)
         except ValueError:
             raise HTTPException(status_code=422, detail="identity draft is invalid")
         return JSONResponse(
@@ -620,10 +337,7 @@ def create_app(
                 "draft_id": draft.draft_id,
                 "read_only": True,
                 "base_pack_sha256": canonical_sha256(identity),
-                "changes": [
-                    {"field": item.field, "before": item.before, "after": item.after}
-                    for item in differences
-                ],
+                "changes": differences,
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -644,7 +358,7 @@ def create_app(
         identity = current_dashboard_identity()
         try:
             draft = soul_markdown_to_draft(markdown, draft_id=draft_id, base=identity)
-            differences = identity_presentation_diff(draft, identity)
+            differences = preview_changes(draft, identity)
         except SoulMarkdownError:
             raise HTTPException(status_code=422, detail="SOUL.md import is invalid")
         return JSONResponse(
@@ -654,10 +368,7 @@ def create_app(
                 "read_only": True,
                 "source_sha256": soul_markdown_sha256(markdown),
                 "base_pack_sha256": canonical_sha256(identity),
-                "changes": [
-                    {"field": item.field, "before": item.before, "after": item.after}
-                    for item in differences
-                ],
+                "changes": differences,
                 "non_claims": [
                     "SOUL.md is not opgeslagen of geactiveerd.",
                     "SOUL.md kan geen prompt, tool, policy, geheugen of permissie wijzigen.",
@@ -771,42 +482,25 @@ def create_app(
             now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             msg_id = f"vault-local:{secrets.token_hex(8)}"
             text_sha = hashlib.sha256(vault_reply_text.encode("utf-8")).hexdigest()
-            if "application/x-ndjson" in request.headers.get("accept", ""):
-                ndjson_line = (
-                    json.dumps(
-                        {
-                            "contract": "EvaInternalGroundedReply/v1",
-                            "conversation_id": "dashboard:owner",
-                            "evidence_memory_ids": [],
-                            "generated_at": now_iso,
-                            "message_id": msg_id,
-                            "provider": "vault-pre-llm",
-                            "text": vault_reply_text,
-                            "text_sha256": text_sha,
-                        },
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    ).encode("utf-8")
-                    + b"\n"
-                )
+            streaming = "application/x-ndjson" in request.headers.get("accept", "")
+            message = {
+                "contract": "EvaInternalGroundedReply/v1" if streaming else "EvaDashboardGroundedReply/v1",
+                "conversation_id": "dashboard:owner",
+                "evidence_memory_ids": [],
+                "generated_at": now_iso,
+                "message_id": msg_id,
+                "provider": "vault-pre-llm",
+                "text": vault_reply_text,
+                "text_sha256": text_sha,
+            }
+            if streaming:
+                line = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
                 return StreamingResponse(
-                    iter((ndjson_line,)),
+                    iter((line,)),
                     media_type="application/x-ndjson",
                     headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
                 )
-            return JSONResponse(
-                {
-                    "contract": "EvaDashboardGroundedReply/v1",
-                    "conversation_id": "dashboard:owner",
-                    "evidence_memory_ids": [],
-                    "generated_at": now_iso,
-                    "message_id": msg_id,
-                    "provider": "vault-pre-llm",
-                    "text": vault_reply_text,
-                    "text_sha256": text_sha,
-                },
-                headers={"Cache-Control": "no-store"},
-            )
+            return JSONResponse(message, headers={"Cache-Control": "no-store"})
         respond_as_owner = getattr(runtime, "dashboard_turn", None)
         if not callable(respond_as_owner):
             raise HTTPException(
@@ -931,7 +625,7 @@ def create_app(
         """Erase one dashboard exchange under the server-bound owner scope."""
 
         dashboard_access.require(request)
-        if set(payload) != _DASHBOARD_CONVERSATION_ERASE_KEYS:
+        if set(payload) != {"message_id"}:
             raise HTTPException(
                 status_code=422, detail="conversation erasure is invalid"
             )
@@ -984,26 +678,25 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    def dashboard_overview(request: Request, name: str, expected: type, detail: str) -> Any:
+        dashboard_access.require(request)
+        projection = getattr(runtime, name, None)
+        if callable(projection):
+            try:
+                result = projection()
+            except Exception as error:
+                raise HTTPException(503, detail) from error
+            if isinstance(result, expected):
+                return result
+        raise HTTPException(503, detail)
+
     @app.get("/internal/v1/dashboard/people-memory")
     def dashboard_people_memory(request: Request) -> JSONResponse:
         """Expose coarse family/memory states without content or identifiers."""
 
-        dashboard_access.require(request)
-        projection = getattr(runtime, "dashboard_people_memory", None)
-        if not callable(projection):
-            raise HTTPException(
-                status_code=503, detail="people and memory overview unavailable"
-            )
-        try:
-            overview = projection()
-        except Exception as error:
-            raise HTTPException(
-                status_code=503, detail="people and memory overview unavailable"
-            ) from error
-        if not isinstance(overview, PeopleMemoryOverview):
-            raise HTTPException(
-                status_code=503, detail="people and memory overview unavailable"
-            )
+        overview = dashboard_overview(
+            request, "dashboard_people_memory", PeopleMemoryOverview, "people and memory overview unavailable"
+        )
         return JSONResponse(
             overview.to_payload(),
             headers={"Cache-Control": "no-store"},
@@ -1013,18 +706,9 @@ def create_app(
     def dashboard_workboard(request: Request) -> JSONResponse:
         """Expose a fixed local operator's field-minimized work cards."""
 
-        dashboard_access.require(request)
-        projection = getattr(runtime, "dashboard_workboard", None)
-        if not callable(projection):
-            raise HTTPException(status_code=503, detail="workboard unavailable")
-        try:
-            workboard = projection()
-        except Exception as error:
-            raise HTTPException(
-                status_code=503, detail="workboard unavailable"
-            ) from error
-        if not isinstance(workboard, WorkBoard):
-            raise HTTPException(status_code=503, detail="workboard unavailable")
+        workboard = dashboard_overview(
+            request, "dashboard_workboard", WorkBoard, "workboard unavailable"
+        )
         return JSONResponse(
             workboard.model_dump(mode="json"),
             headers={"Cache-Control": "no-store"},
@@ -1037,7 +721,7 @@ def create_app(
         """Persist one owner stop request; never claim an external undo."""
 
         dashboard_access.require(request)
-        if set(payload) != _DASHBOARD_EFFECT_STOP_KEYS:
+        if set(payload) != {"effect_intent_id"}:
             raise HTTPException(
                 status_code=422, detail="effect stop request is invalid"
             )
@@ -1325,74 +1009,33 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
-    @app.post("/internal/v1/goals/admit")
-    def admit_durable_goal(payload: dict[str, Any]) -> dict[str, Any]:
-        if set(payload) != {"goal", "installation_id", "tenant_id"}:
-            raise HTTPException(status_code=422, detail="durable goal request differs")
+    def goal_request(operation: str, payload: dict[str, Any], method: str) -> dict[str, Any]:
         try:
-            state = runtime.admit_durable_goal(
-                tenant_id=payload["tenant_id"],
-                installation_id=payload["installation_id"],
-                goal=_durable_goal_from_wire(payload["goal"]),
-            )
-        except (KeyError, TypeError, ValueError) as error:
+            arguments = engine().dashboard_goal_arguments(operation, payload, _durable_goal_from_wire)
+            state = getattr(runtime, method)(**arguments)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            if isinstance(error, AttributeError) and operation != "cancel":
+                raise
             raise HTTPException(status_code=422, detail=str(error)) from error
         except DurableGoalError as error:
+            if operation == "state":
+                raise
             raise HTTPException(status_code=409, detail=str(error)) from error
+        if operation == "state" and state is None:
+            raise HTTPException(status_code=404, detail="durable goal not found")
         return _durable_goal_payload(state)
+
+    @app.post("/internal/v1/goals/admit")
+    def admit_durable_goal(payload: dict[str, Any]) -> dict[str, Any]:
+        return goal_request("admit", payload, "admit_durable_goal")
 
     @app.post("/internal/v1/goals/cancel")
     def cancel_durable_goal(payload: dict[str, Any]) -> dict[str, Any]:
-        if set(payload) != {
-            "goal_id",
-            "installation_id",
-            "occurred_at",
-            "owner_id",
-            "reason",
-            "tenant_id",
-        }:
-            raise HTTPException(
-                status_code=422, detail="goal cancellation request differs"
-            )
-        try:
-            occurred_at = datetime.fromisoformat(
-                payload["occurred_at"].replace("Z", "+00:00")
-            )
-            state = runtime.cancel_durable_goal(
-                tenant_id=payload["tenant_id"],
-                installation_id=payload["installation_id"],
-                goal_id=payload["goal_id"],
-                owner_id=payload["owner_id"],
-                reason=payload["reason"],
-                occurred_at=occurred_at,
-            )
-        except (AttributeError, KeyError, TypeError, ValueError) as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        except DurableGoalError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        return _durable_goal_payload(state)
+        return goal_request("cancel", payload, "cancel_durable_goal")
 
     @app.post("/internal/v1/goals/state")
     def durable_goal_state(payload: dict[str, Any]) -> dict[str, Any]:
-        if set(payload) != {
-            "goal_id",
-            "installation_id",
-            "owner_id",
-            "tenant_id",
-        }:
-            raise HTTPException(status_code=422, detail="goal state request differs")
-        try:
-            state = runtime.durable_goal_state(
-                tenant_id=payload["tenant_id"],
-                installation_id=payload["installation_id"],
-                goal_id=payload["goal_id"],
-                owner_id=payload["owner_id"],
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        if state is None:
-            raise HTTPException(status_code=404, detail="durable goal not found")
-        return _durable_goal_payload(state)
+        return goal_request("state", payload, "durable_goal_state")
 
     @app.post("/internal/v1/proactive/outbox/claim")
     def claim_proactive_expression(response: Response) -> dict[str, Any] | None:
@@ -1405,31 +1048,17 @@ def create_app(
             return None
         if not isinstance(result, ProactiveExpressionClaim):
             raise HTTPException(status_code=503, detail="Proactive outbox is invalid")
-        return {
-            "contract": "EvaProactiveExpressionClaim/v1",
-            "operation_id": result.operation_id,
-            "retry_count": result.retry_count,
-            "revision": result.revision,
-            "source_event_id": result.source_event_id,
-            "text": result.text,
-            "thread_id": result.thread_id,
-            "urgency": result.urgency,
-        }
+        return engine().dashboard_result(result, False)
 
     @app.post("/internal/v1/proactive/outbox/ack")
     def acknowledge_proactive_expression(payload: dict[str, Any]) -> dict[str, str]:
         acknowledge = getattr(runtime, "acknowledge_proactive_expression", None)
         if not callable(acknowledge):
             raise HTTPException(status_code=501, detail="Proactive outbox unavailable")
-        if set(payload) != _PROACTIVE_ACK_KEYS:
+        if set(payload) != {"channel", "provider_message_id", "revision", "thread_id"}:
             raise HTTPException(status_code=422, detail="Proactive receipt is invalid")
         try:
-            acknowledge(
-                thread_id=payload["thread_id"],
-                revision=payload["revision"],
-                channel=payload["channel"],
-                provider_message_id=payload["provider_message_id"],
-            )
+            acknowledge(**payload)
         except (KeyError, TypeError, ValueError) as error:
             raise HTTPException(
                 status_code=422, detail="Proactive receipt is invalid"

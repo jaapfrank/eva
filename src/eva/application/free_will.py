@@ -858,17 +858,7 @@ def private_orientation_context(event: SensoryEvent, history: tuple[dict, ...]) 
 
 
 def _ordinary_private_review(event: SensoryEvent) -> bool:
-    return (
-        event.source == "initiative-review" and event.event_type == "private_opportunity_review"
-        and type(event.payload.get("review_window")) is int
-        and event.source_event_id.rsplit(":", 1)[-1] == str(event.payload["review_window"])
-        and isinstance(event.payload.get("review_profile"), str)
-        and isinstance(event.payload.get("private_capability_context"), dict)
-        and set(event.payload) <= {
-            "review_window", "review_profile", "review_profile_base",
-            "private_capability_context", "life_context", "maintenance_source",
-        }
-    )
+    return task_runtime.engine().initiative_review(event)
 
 
 def _private_day_sources(context):
@@ -896,28 +886,9 @@ def _private_review_input_sha256(event, identity, memory, history, capabilities,
 
     # A new clock stamp or another silent orientation is not source evidence.
     # Preserve the local date/offset and all retained observations and work.
-    sources = deepcopy(event.payload)
-    sources.pop("review_window", None)
-    sources["private_capability_context"].pop("observed_at", None)
-    current = sources["life_context"]
-    current.pop("observed_at_utc", None)
-    local_time = current.pop("local_time", None)
-    if not isinstance(local_time, str):
+    sources = task_runtime.engine().initiative_review_sources(event.payload)
+    if sources is None:
         return None
-    try:
-        local = datetime.fromisoformat(local_time)
-    except ValueError:
-        return None
-    if local.utcoffset() is None:
-        return None
-    current["local_date"] = local.date().isoformat()
-    current["utc_offset_seconds"] = int(local.utcoffset().total_seconds())
-    current["ordinary_work"].pop("as_of", None)
-    current["own_orientation_history"] = [
-        item for item in current.get("own_orientation_history", ())
-        if item["disposition"] != "silence" or item["initiative_status"] is not None
-        or item["next_attention"] is not None
-    ]
     identity_data = asdict(identity)
     if identity.identity_pack is not None:
         identity_data["identity_pack"] = identity.identity_pack.model_dump(mode="json")
@@ -953,22 +924,7 @@ def _private_review_recall_context(event: SensoryEvent) -> str:
     The full stamped household snapshot still reaches the decision. Only a
     pending attention reason or live commitment belongs in this search hint.
     """
-    if event.source != "initiative-review":
-        return ""
-    import json
-    attention = event.payload.get("attention_origin")
-    if isinstance(attention, dict) and isinstance(attention.get("reason"), str):
-        return "Eerder zelfgekozen aandacht (historische bedoeling, geen nieuwe opdracht): " + attention["reason"][:400]
-    context = event.payload.get("life_context")
-    if not isinstance(context, dict):
-        return ""
-    commitments = [{key: item.get(key) for key in ("title", "phase", "deadline")}
-                   for item in context.get("own_work", ()) if isinstance(item, dict)
-                   and item.get("status") in {"active", "waiting_for_proof"}]
-    if not commitments:
-        return ""
-    return " Lopende eigen bedoelingen (bronhistorie, geen actuele bevestiging): " + json.dumps(
-        commitments, ensure_ascii=False, separators=(",", ":"))[:1600]
+    return task_runtime.engine().initiative_review_hint(event)
 
 
 def _bounded_private_memory_search_context(memory: PresenceMemory, query_text: str) -> dict:

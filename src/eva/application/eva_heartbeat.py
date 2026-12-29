@@ -114,28 +114,6 @@ class EvaHeartbeatEngine:
     ) -> TriggerFireResult:
         return task_runtime.engine().execute_trigger(self, trigger, now, event_context)
 
-    @staticmethod
-    def _render_deterministic(template: str, ctx: dict[str, Any]) -> str:
-        text = template
-        for key in ("subject", "sender", "summary", "entity_id", "new_state", "topic", "person_name"):
-            val = ctx.get(key)
-            if val is not None:
-                text = text.replace("{" + key + "}", str(val))
-        return text
-
-    def _reserve_mail_poll(self, ts: datetime) -> bool:
-        with self._state_lock:
-            if self._last_mail_poll is not None and (ts - self._last_mail_poll).total_seconds() < self._mail_poll_interval:
-                return False
-            self._last_mail_poll = ts
-            return True
-
-    def _tick_agentmail(self, ts: datetime, results: list[TriggerFireResult]) -> None:
-        task_runtime.engine().mail(self, ts, results)
-
-    def _tick_calendar(self, ts: datetime, results: list[TriggerFireResult]) -> None:
-        task_runtime.engine().calendar(self, ts, results)
-
     def _condition(self, trig, ts, status, *, since=None, **evidence):
         return self.store.update_pending_since(trig.trigger_id, expected=trig, now=ts,
             pending_since=since,
@@ -144,15 +122,6 @@ class EvaHeartbeatEngine:
     def _count_agent_call(self) -> None:
         with self._state_lock:
             self.total_llm_calls += 1
-
-    def _reserve_house_hook(self, ts: datetime) -> bool:
-        if self._house_hooks is None:
-            return False
-        with self._state_lock:
-            if self._last_house_hook is None or (ts - self._last_house_hook).total_seconds() >= self._house_hook_interval:
-                self._last_house_hook = ts
-                return True
-        return False
 
     def tick(self, now: datetime | None = None) -> HeartbeatTickReport:
         """Run one deterministic heartbeat cycle (0 LLM calls unless an agent trigger fires)."""

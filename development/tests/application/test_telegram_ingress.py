@@ -1322,3 +1322,42 @@ def test_group_reply_requires_original_consent_after_delivery_claim(change):
         store.finish_unsent.assert_called_once()
         assert store.finish_unsent.call_args.args == (claimed,)
         assert store.finish_unsent.call_args.kwargs["retry"] is (change == "unreadable")
+
+
+def test_recovered_reply_must_match_admission_and_content():
+    from types import SimpleNamespace
+    from datetime import UTC, datetime
+    import hashlib
+    import pytest
+    from eva.application.telegram_ingress import TelegramInboundMessage, TelegramIngressJob, TelegramCoreReply
+    from eva.adapters.postgres.telegram_ingress import PostgresTelegramIngressStore
+
+    msg = TelegramInboundMessage(91, "101", 41, 101, datetime(2026, 12, 1, tzinfo=UTC), "Vraag")
+    job = TelegramIngressJob(msg, "owner", "ingress_admitted", 1)
+    reply = TelegramCoreReply("telegram:101", "telegram:101:41", "Klaar", hashlib.sha256(b"Klaar").hexdigest())
+    store = object.__new__(PostgresTelegramIngressStore)
+    events = [SimpleNamespace(event_type="TELEGRAM_INGRESS_ADMITTED",
+                              payload={"data": store._message_data(msg, principal_id="owner")})]
+
+    def transition(**record):
+        events.append(SimpleNamespace(event_type=record["event_type"], payload={"data": record["data"]}))
+        return SimpleNamespace(phase=record["phase"], revision=len(events))
+
+    store._timeline = SimpleNamespace(transition=transition, events=lambda _: tuple(events))
+    store.prepare_reply(job, reply, now=msg.occurred_at)
+    assert store._prepared_reply("telegram-inbound:91") == reply
+    original = events[-1].payload["data"]
+    for field, altered in (("reply_text", "Gewijzigd"), ("principal_id", "namesake"),
+                           ("message_id", "telegram:101:42"), ("conversation_id", "telegram:102"),
+                           ("update_id", 92)):
+        events[-1].payload["data"] = dict(original, **{field: altered})
+        with pytest.raises(RuntimeError):
+            store._prepared_reply("telegram-inbound:91")
+    events[-1].payload["data"] = original
+    events.append(events[-1])
+    with pytest.raises(RuntimeError):
+        store._prepared_reply("telegram-inbound:91")
+    claimed = TelegramIngressJob(msg, "owner", "delivery_claimed", 3, reply)
+    for receipt in ("telegram:101:0", "telegram:102:1", "telegram:101:01", "telegram:101:1:extra"):
+        with pytest.raises(ValueError):
+            store.acknowledge_delivery(claimed, receipt, now=msg.occurred_at)

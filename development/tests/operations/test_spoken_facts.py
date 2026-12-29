@@ -161,3 +161,10 @@ def test_stop_during_lookup_revokes_delivery(setup):
     setup.service._fastpath._fetch_ha_states = states
     with pytest.raises(RuntimeError, match="no live microphone"):
         live_codex_reply(setup.service, setup.call, "Hoe is het weer?", pytest.fail, timeout=1)
+
+
+def test_daily_rain_reply_requires_some_precipitation_evidence():
+    request = facts.FactRequest("weather", _NOW.date(), "rain")
+    assert facts._weather_line(request, _NOW, {"condition": "sunny"}, {}) is None
+    assert facts._weather_line(request, _NOW, {"condition": "cloudy", "precipitation_probability": False}, {}) is None
+    assert "droog" in facts._weather_line(request, _NOW, {"condition": "sunny", "precipitation": 0}, {})

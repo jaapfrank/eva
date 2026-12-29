@@ -11,6 +11,7 @@ import re
 from eva.application.background_execution import background_execution_namespace
 from eva.application.conversation import ConversationConflict
 from eva.contracts.canonical_json import canonical_sha256
+from eva.application.task_runtime import engine
 
 # Existing readers import these schema names here, including legacy archives.
 from eva.application.connector_receipts import (
@@ -390,101 +391,11 @@ class ConnectorResults:
         match = re.fullmatch(re.escape(READER_PREFIX)+r"([0-9a-f]{64}):([0-9a-f]{64})", reader)
         if not match:
             raise ConnectorSelectionError("stored connector result reference is malformed; copy the exact tool_id from the offered reader without shortening or rewriting it")
-        batched = isinstance(arguments, dict) and set(arguments) == {"selections"}
-        selections = arguments["selections"] if batched else [arguments]
-        if not isinstance(selections, list) or not 1 <= len(selections) <= 8:
-            raise ConnectorSelectionError("stored connector batch requires 1..8 selections")
-        for selection in selections:
-            self._validate_selection(selection)
-        if sum(selection["limit"] for selection in selections) > 8192:
-            raise ConnectorSelectionError("stored connector combined selection limits exceed 8192 characters")
+        batched, selections = engine().stored_selections(arguments)
         raw, digest = self._bytes(match[1])
         if digest != match[2]:
             raise ConversationConflict("stored connector result reference hash differs")
-        document = json.loads(raw)
-        pages = [self._select(document, selection, digest, len(raw)) for selection in selections]
-        result = ({"contract": "EvaStoredConnectorPages/v1", "sha256": digest,
-                   "byte_length": len(raw), "pages": pages,
-                   "selected_characters": sum(len(page["text"]) for page in pages),
-                   "external_state_verified": False} if batched else pages[0])
+        result = engine().stored_pages(json.loads(raw), selections, batched, digest, len(raw), _encoded)
         if len(_encoded(result)) > _BOUND:
             raise ConnectorSelectionError("stored connector page output exceeds bound; reduce limits")
-        return result
-
-    @staticmethod
-    def _validate_selection(arguments):
-        if (not isinstance(arguments, dict)
-                or set(arguments) not in ({"pointer", "offset", "limit", "query"},
-                    {"pointer", "offset", "limit", "query", "json_filter"})):
-            raise ConnectorSelectionError("stored connector selection is invalid")
-        pointer, offset, limit, query = (arguments[k] for k in ("pointer", "offset", "limit", "query"))
-        if (not isinstance(pointer, str) or len(pointer) > 2048 or (pointer and not pointer.startswith("/"))
-                or type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 8192
-                or (query is not None and (not isinstance(query, str) or not 1 <= len(query) <= 256))):
-            raise ConnectorSelectionError("stored connector selection bounds are invalid")
-        if "json_filter" in arguments:
-            selection = arguments["json_filter"]
-            if (not isinstance(selection, dict) or set(selection) != {"field", "equals"}
-                    or not isinstance(selection["field"], str) or len(selection["field"]) > 2048
-                    or (selection["field"] and not selection["field"].startswith("/"))
-                    or type(selection["equals"]) not in (str, int, bool, type(None))
-                    or (isinstance(selection["equals"], str) and len(selection["equals"]) > 256)):
-                raise ConnectorSelectionError("stored connector JSON filter is invalid")
-
-    @staticmethod
-    def _select(document, arguments, digest, byte_length):
-        pointer, offset, limit, query = (arguments[k] for k in ("pointer", "offset", "limit", "query"))
-        value = document
-        try:
-            for part in ([] if not pointer else pointer[1:].split("/")):
-                key = part.replace("~1", "/").replace("~0", "~")
-                value = value[int(key)] if isinstance(value, list) and key.isdecimal() else value[key]
-        except (KeyError, IndexError, TypeError, ValueError):
-            raise ConnectorSelectionError("stored connector JSON pointer is absent") from None
-        filter_metadata = {}
-        if "json_filter" in arguments:
-            selection = arguments["json_filter"]
-            decoded = isinstance(value, str)
-            if decoded:
-                try:
-                    value = json.loads(value)
-                except ValueError:
-                    raise ConnectorSelectionError("stored connector filter requires valid JSON text") from None
-            if not isinstance(value, list):
-                raise ConnectorSelectionError("stored connector filter requires a JSON array")
-            source_items = len(value)
-            matches = []
-            for item in value:
-                field = item
-                try:
-                    for part in ([] if not selection["field"] else selection["field"][1:].split("/")):
-                        key = part.replace("~1", "/").replace("~0", "~")
-                        field = field[int(key)] if isinstance(field, list) and key.isdecimal() else field[key]
-                except (KeyError, IndexError, TypeError, ValueError):
-                    continue
-                # JSON booleans and numbers are distinct, unlike Python equality.
-                if type(field) is type(selection["equals"]) and field == selection["equals"]:
-                    matches.append(item)
-            value = matches
-            filter_metadata = {"json_filter": dict(selection), "decoded_json": decoded,
-                               "source_items": source_items, "matched_items": len(matches)}
-        if filter_metadata:
-            try:
-                # Decoded source floats stay JSON text, outside durable typed fields.
-                text = json.dumps(value, ensure_ascii=False, sort_keys=True,
-                                  separators=(",", ":"), allow_nan=False)
-            except ValueError:
-                raise ConnectorSelectionError("stored connector filter contains invalid JSON numbers") from None
-        else:
-            text = value if isinstance(value, str) else _encoded(value).decode()
-        selected = text.find(query, offset) if query is not None else min(offset, len(text))
-        found = selected >= 0
-        start = selected if found else len(text)
-        page = text[start:start+limit]
-        next_offset = start + len(page)
-        result = {"contract": "EvaStoredConnectorPage/v1", "sha256": digest, "byte_length": byte_length,
-            "pointer": pointer, "offset": start, "next_offset": next_offset,
-            "selection_length": len(text), "found": found, "text": page,
-            "has_more": found and next_offset < len(text), "external_state_verified": False}
-        result.update(filter_metadata)
         return result

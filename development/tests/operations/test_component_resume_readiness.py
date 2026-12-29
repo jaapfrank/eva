@@ -159,3 +159,18 @@ def test_strict_execution_chain_refuses_duplicate_or_unaccounted_branch():
     with pytest.raises(ValueError, match="one validated chain"):
         _execution_chain([original, alien], "work:original", SCOPE,
                          canonical_sha256, strict=True)
+
+
+def test_long_reverse_chain_visits_each_row_once_and_keeps_stop_precedence():
+    from eva.operations.component_application_runtime import _execution_chain
+    rows = [row("work:original", "failed")]
+    for generation in range(2, 257):
+        rows.append(row(f"work:{generation}", "failed", parent=rows[-1]["work_id"], generation=generation))
+    rows[-1]["state"] = "verified"
+    reverse = rows[::-1]
+    result = _execution_chain(reverse, rows[-1]["work_id"], SCOPE, canonical_sha256, strict=True)
+    assert all(a is b for a, b in zip(rows, result, strict=True))
+    assert state(reverse) == "ready"
+    rows[123]["stop_requested_at"] = "stop"
+    assert state(reverse) == "cancelled"
+    assert _execution_chain(reverse, rows[-1]["work_id"], SCOPE, canonical_sha256, strict=True) == rows[:124]

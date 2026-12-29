@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
@@ -23,24 +25,7 @@ class FanoutDeliveryRequest:
     created_at: datetime
 
     def __post_init__(self) -> None:
-        if not self.operation_id.strip() or len(self.operation_id) > 240:
-            raise ValueError("fan-out operation identity is invalid")
-        if not self.requested_by.strip() or len(self.requested_by) > 240:
-            raise ValueError("fan-out requester is invalid")
-        if not self.message.strip() or len(self.message) > 4096:
-            raise ValueError("fan-out message is invalid")
-        if not 1 <= len(self.recipients) <= 8:
-            raise ValueError("fan-out recipient count is outside 1..8")
-        if len(set(self.recipients)) != len(self.recipients) or any(
-            not value.strip() or len(value) > 160 for value in self.recipients
-        ):
-            raise ValueError("fan-out recipients are invalid or duplicated")
-        if self.created_at.tzinfo is None or self.created_at.utcoffset() != UTC.utcoffset(
-            self.created_at
-        ):
-            raise ValueError("fan-out creation time must be UTC")
-        if self.created_at.microsecond:
-            raise ValueError("fan-out creation time must use whole seconds")
+        engine().fanout_validate(self, False, UTC)
 
     @property
     def message_sha256(self) -> str:
@@ -62,40 +47,11 @@ class FanoutDeliveryRequest:
         )
 
     def to_payload(self) -> dict[str, object]:
-        return {
-            "contract": "EvaFanoutDeliveryRequest/v1",
-            "created_at": self.created_at.isoformat().replace("+00:00", "Z"),
-            "message": self.message,
-            "message_sha256": self.message_sha256,
-            "operation_id": self.operation_id,
-            "recipients": list(self.recipients),
-            "requested_by": self.requested_by,
-        }
+        return engine().fanout_payload(self, False)
 
     @classmethod
     def from_payload(cls, raw: object) -> FanoutDeliveryRequest:
-        if not isinstance(raw, dict) or raw.get("contract") != (
-            "EvaFanoutDeliveryRequest/v1"
-        ):
-            raise FanoutDeliveryError("fan-out request is malformed")
-        try:
-            recipients = raw["recipients"]
-            if not isinstance(recipients, list):
-                raise TypeError
-            value = cls(
-                operation_id=str(raw["operation_id"]),
-                requested_by=str(raw["requested_by"]),
-                message=str(raw["message"]),
-                recipients=tuple(str(item) for item in recipients),
-                created_at=datetime.fromisoformat(
-                    str(raw["created_at"]).replace("Z", "+00:00")
-                ),
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise FanoutDeliveryError("fan-out request is malformed") from error
-        if value.to_payload() != raw:
-            raise FanoutDeliveryError("fan-out request shape or hash differs")
-        return value
+        return engine().fanout_parse(cls, raw, False, datetime, FanoutDeliveryError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,69 +65,18 @@ class FanoutRecipientReceipt:
     observed_at: datetime
 
     def __post_init__(self) -> None:
-        if not self.recipient.strip() or len(self.recipient) > 160:
-            raise ValueError("fan-out receipt recipient is invalid")
-        if not self.idempotency_key.startswith("fanout:"):
-            raise ValueError("fan-out receipt idempotency key is invalid")
-        if len(self.message_sha256) != 64:
-            raise ValueError("fan-out receipt content hash is invalid")
-        if self.status == "accepted":
-            if not self.provider_receipt_id or self.reason_code is not None:
-                raise ValueError("accepted fan-out receipt is incomplete")
-        elif self.provider_receipt_id is not None or not self.reason_code:
-            raise ValueError("rejected fan-out receipt is incomplete")
-        if self.observed_at.tzinfo is None or self.observed_at.utcoffset() != (
-            UTC.utcoffset(self.observed_at)
-        ):
-            raise ValueError("fan-out receipt time must be UTC")
-        if self.observed_at.microsecond:
-            raise ValueError("fan-out receipt time must use whole seconds")
+        engine().fanout_validate(self, True, UTC)
 
     @property
     def sha256(self) -> str:
         return canonical_sha256(self.to_payload())
 
     def to_payload(self) -> dict[str, object]:
-        return {
-            "contract": "EvaFanoutRecipientReceipt/v1",
-            "idempotency_key": self.idempotency_key,
-            "message_sha256": self.message_sha256,
-            "observed_at": self.observed_at.isoformat().replace("+00:00", "Z"),
-            "provider_receipt_id": self.provider_receipt_id,
-            "reason_code": self.reason_code,
-            "recipient": self.recipient,
-            "status": self.status,
-        }
+        return engine().fanout_payload(self, True)
 
     @classmethod
     def from_payload(cls, raw: object) -> FanoutRecipientReceipt:
-        if not isinstance(raw, dict) or raw.get("contract") != (
-            "EvaFanoutRecipientReceipt/v1"
-        ):
-            raise FanoutDeliveryError("fan-out receipt is malformed")
-        try:
-            value = cls(
-                recipient=str(raw["recipient"]),
-                idempotency_key=str(raw["idempotency_key"]),
-                message_sha256=str(raw["message_sha256"]),
-                status=str(raw["status"]),  # type: ignore[arg-type]
-                provider_receipt_id=(
-                    None
-                    if raw["provider_receipt_id"] is None
-                    else str(raw["provider_receipt_id"])
-                ),
-                reason_code=(
-                    None if raw["reason_code"] is None else str(raw["reason_code"])
-                ),
-                observed_at=datetime.fromisoformat(
-                    str(raw["observed_at"]).replace("Z", "+00:00")
-                ),
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise FanoutDeliveryError("fan-out receipt is malformed") from error
-        if value.to_payload() != raw:
-            raise FanoutDeliveryError("fan-out receipt shape differs")
-        return value
+        return engine().fanout_parse(cls, raw, True, datetime, FanoutDeliveryError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +85,10 @@ class FanoutDeliveryResult:
     receipts: tuple[FanoutRecipientReceipt, ...]
 
     def __post_init__(self) -> None:
-        if tuple(item.recipient for item in self.receipts) != self.request.recipients:
+        if len(self.receipts) != len(self.request.recipients) or not all(
+            engine().fanout_matches(self.request, receipt, recipient)
+            for receipt, recipient in zip(self.receipts, self.request.recipients)
+        ):
             raise ValueError("fan-out result order or coverage differs")
 
     @property
@@ -192,16 +100,7 @@ class FanoutDeliveryResult:
         return sum(item.status == "rejected" for item in self.receipts)
 
     def to_payload(self) -> dict[str, object]:
-        return {
-            "accepted_count": self.accepted_count,
-            "contract": "EvaFanoutDeliveryResult/v1",
-            "receipts": [item.to_payload() for item in self.receipts],
-            "rejected_count": self.rejected_count,
-            "request_sha256": self.request.request_sha256,
-            "status": "completed_with_rejections"
-            if self.rejected_count
-            else "completed",
-        }
+        return engine().fanout_result(self.request, self.receipts)
 
 
 class FanoutDeliverySinkPort(Protocol):
@@ -261,11 +160,7 @@ class FanoutDeliveryWorker:
                     message_sha256=request.message_sha256,
                     idempotency_key=key,
                 )
-            if (
-                receipt.recipient != recipient
-                or receipt.idempotency_key != key
-                or receipt.message_sha256 != request.message_sha256
-            ):
+            if not engine().fanout_matches(request, receipt, recipient):
                 raise FanoutDeliveryError("fan-out provider receipt differs")
             self._store.record(request, receipt)
         return self._store.complete(request)

@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hashlib
 import re
-from typing import Any, Literal, TypeGuard
+from typing import Any, TypeGuard
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
@@ -30,13 +30,12 @@ from eva.application.conversation import (
     ConversationConflict,
     ConversationExecutionLimitReached,
     ConversationStopped,
-    ConversationModelTiming,
     ConversationModelUsage,
     ConversationTurn,
     GroundedReply,
     RecentConversationMessage,
 )
-from eva.application.memory_source_lifecycle import compaction_proof_from_data
+from eva.application.task_runtime import engine as _actions
 from eva.contracts.canonical_json import JsonValue, canonical_sha256
 
 
@@ -77,18 +76,7 @@ class PostgresConversationJournal(PostgresScopedRole):
     @staticmethod
     def _require_compacted_content(data: dict[str, Any]):
         """Validate metadata-only journal content without reconstructing raw text."""
-        try:
-            proof = compaction_proof_from_data(data.get("content_compaction"))
-        except ValueError as error:
-            raise ConversationConflict("conversation content compaction proof is invalid") from error
-        if "text" in data:
-            raise ConversationConflict("conversation text and compaction proof coexist")
-        if data.get("kind") == "conversation_reply":
-            if data.get("text_sha256") != proof.reply_text_sha256:
-                raise ConversationConflict("compacted conversation reply hash differs")
-        elif data.get("kind") != "conversation_ingress" or "text_sha256" in data:
-            raise ConversationConflict("compacted conversation ingress fields differ")
-        return proof
+        return _actions().conversation_compaction(data)
 
     @staticmethod
     def _timestamp(value: str) -> datetime:
@@ -392,31 +380,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                 )),
                 *(data[key].astext == value for key, value in identity.items()),
             )).all()
-        requests: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            request_id = row.data.get("request_id")
-            if not isinstance(request_id, str) or not request_id:
-                raise ConversationConflict("model usage request identity is invalid")
-            request = requests.setdefault(request_id, {})
-            if row.event_type in request:
-                raise ConversationConflict("model usage has duplicate events")
-            request[row.event_type] = row.data
-        usages = []
-        for request in requests.values():
-            if "CONVERSATION_MODEL_ADMITTED" not in request:
-                raise ConversationConflict("model usage has no admission")
-            recorded = request.get("CONVERSATION_MODEL_RECORDED")
-            try:
-                usage = (ConversationModelUsage.unmeasured() if recorded is None
-                         else ConversationModelUsage.from_wire(recorded.get("usage")))
-            except ValueError as error:
-                raise ConversationConflict("model request usage is invalid") from error
-            if usage.measurement == "unmeasured":
-                usage = ConversationModelUsage.partial(
-                    model_attempts=1, tool_calls=0, input_tokens=0, output_tokens=0,
-                )
-            usages.append(usage)
-        return ConversationModelUsage.aggregate(tuple(usages))
+        return _actions().conversation_usage(rows)
 
     def request_conversation_stop(
         self, *, principal_id: str, conversation_id: str, request_message_id: str | None = None,
@@ -585,70 +549,7 @@ class PostgresConversationJournal(PostgresScopedRole):
             return existing
 
     def committed_reply(self, turn: ConversationTurn) -> GroundedReply | None:
-        for event in reversed(self._timeline.events(self._thread_id(turn))):
-            if event.event_type != "REPLY_COMMITTED":
-                continue
-            payload = event.payload
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if not isinstance(data, dict) or data.get("kind") != "conversation_reply":
-                raise ConversationConflict("durable conversation reply is malformed")
-            if (
-                data.get("conversation_id") != turn.conversation_id
-                or data.get("message_id") != turn.message_id
-                or data.get("principal_id") != turn.principal_id
-                or data.get("project_id") != turn.project_id
-            ):
-                raise ConversationConflict("durable conversation reply scope differs")
-            evidence = data.get("evidence_memory_ids")
-            text = data.get("text")
-            provider = data.get("provider")
-            if text is None and isinstance(data.get("content_erasure"), dict):
-                raise ConversationConflict("conversation reply content was erased")
-            if "content_compaction" in data:
-                self._require_compacted_content(data)
-                raise ConversationConflict("conversation reply day text has expired; replay is unavailable")
-            mode = data.get("response_mode", "reply")
-            if (
-                not _string_list(evidence)
-                or not isinstance(text, str)
-                or not text
-                or not isinstance(provider, str)
-                or not provider
-                or mode not in ("reply", "silent")
-            ):
-                raise ConversationConflict(
-                    "durable conversation reply fields are invalid"
-                )
-            try:
-                usage = (
-                    ConversationModelUsage.unmeasured()
-                    if "model_usage" not in data
-                    else ConversationModelUsage.from_wire(data["model_usage"])
-                )
-                timing = (
-                    ConversationModelTiming.unmeasured()
-                    if "model_timing" not in data
-                    else ConversationModelTiming.from_wire(data["model_timing"])
-                )
-            except ValueError as error:
-                raise ConversationConflict(
-                    "durable conversation reply usage is invalid"
-                ) from error
-            reply = GroundedReply(
-                conversation_id=turn.conversation_id,
-                message_id=turn.message_id,
-                text=text,
-                evidence_memory_ids=tuple(evidence),
-                generated_at=event.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                provider=provider,
-                model_usage=usage,
-                model_timing=timing,
-                response_mode=mode,
-            )
-            if data.get("text_sha256") != reply.text_sha256:
-                raise ConversationConflict("durable conversation reply hash differs")
-            return reply
-        return None
+        return _actions().conversation_committed(turn, self._timeline.events(self._thread_id(turn)))
 
     def load(self, turn: ConversationTurn) -> CheckpointState:
         return self._timeline.load(f"conversation:{turn.message_id}")
@@ -764,58 +665,11 @@ class PostgresConversationJournal(PostgresScopedRole):
 
     @staticmethod
     def _ingress_data(turn: ConversationTurn) -> dict[str, Any]:
-        data: dict[str, JsonValue] = {
-            "conversation_id": turn.conversation_id,
-            "kind": "conversation_ingress",
-            "message_id": turn.message_id,
-            "principal_id": turn.principal_id,
-            "text": turn.text,
-        }
-        media_digest = (turn.media_context.context_sha256
-                        if turn.media_context is not None else turn.media_context_sha256)
-        if media_digest is not None:
-            # Bind replay without storing derived analysis as user testimony.
-            data["media_context_sha256"] = media_digest
-        reply_digest = (turn.reply_context.context_sha256 if turn.reply_context is not None
-                        else turn.reply_context_sha256)
-        if reply_digest is not None:
-            # Bind the quoted reference without copying it into user testimony.
-            data["reply_context_sha256"] = reply_digest
-        if turn.conversation_id.startswith("initiative-task:"):
-            data["origin"] = "eva_initiative"
-        if turn.project_id is not None:
-            data["project_id"] = turn.project_id
-        if turn.observation_binding is not None:
-            binding = turn.observation_binding
-            data["observation_binding"] = {
-                "binding_sha256": binding.binding_sha256,
-                "media_sha256": binding.media_sha256,
-                "media_type": binding.media_type,
-                "observation_id": binding.observation_id,
-                "source_ref": binding.source_ref,
-                "subject_region_sha256": binding.subject_region_sha256,
-            }
-        return data
+        return _actions().conversation_journal_data(turn, None)
 
     @staticmethod
     def _reply_data(turn: ConversationTurn, reply: GroundedReply) -> dict[str, Any]:
-        data = {
-            "conversation_id": turn.conversation_id,
-            "evidence_memory_ids": list(reply.evidence_memory_ids),
-            "kind": "conversation_reply",
-            "message_id": turn.message_id,
-            "model_usage": reply.model_usage.to_wire(),
-            "model_timing": reply.model_timing.to_wire(),
-            "principal_id": turn.principal_id,
-            "provider": reply.provider,
-            "text": reply.text,
-            "text_sha256": reply.text_sha256,
-        }
-        if reply.response_mode != "reply":
-            data["response_mode"] = reply.response_mode
-        if turn.project_id is not None:
-            data["project_id"] = turn.project_id
-        return data
+        return _actions().conversation_journal_data(turn, reply)
 
     @staticmethod
     def _require_same_reply(durable: GroundedReply, candidate: GroundedReply) -> None:
@@ -872,57 +726,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                 rows = connection.execute(statement).all()
             finally:
                 transaction.rollback()
-        messages: list[RecentConversationMessage] = []
-        household = turn.audience is not None and turn.audience.kind == "household"
-        voice_requests = None
-        device_id = turn.principal_id.removeprefix("household-device:")
-        if (household and turn.principal_id.startswith("household-device:")
-                and re.fullmatch(r"[0-9a-f]{32}", device_id)):
-            from eva.adapters.postgres.voice_requests import PostgresVoiceRequests
-            voice_requests = PostgresVoiceRequests(self._engine, tenant_id=turn.tenant_id,
-                                                   installation_id=turn.installation_id)
-        for row in reversed(rows):
-            payload = row.payload
-            value: Any = payload.get("data") if isinstance(payload, dict) else None
-            if (not isinstance(value, dict) or "content_compaction" in value
-                    or "content_erasure" in value):
-                continue
-            if exclude_message_id and value.get("message_id") == exclude_message_id:
-                continue
-            if row.event_type == "REPLY_COMMITTED" and value.get("response_mode") == "silent":
-                continue  # A completion status was never an assistant utterance.
-            text = value.get("text")
-            if not isinstance(text, str) or not text:
-                continue
-            playback_status: Literal["completed", "interrupted", "unconfirmed"] | None = None
-            if household and row.event_type == "REPLY_COMMITTED":
-                playback_status = "unconfirmed"
-                message_id = value.get("message_id")
-                prefix = turn.conversation_id + ":request:"
-                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                if (voice_requests is not None and isinstance(message_id, str)
-                        and message_id.startswith(prefix)
-                        and re.fullmatch(r"[0-9a-f]{32}", message_id[len(prefix):])
-                        and value.get("text_sha256") == digest):
-                    status = voice_requests.playback_status(device_id=device_id,
-                        request_id=message_id[len(prefix):], reply_sha256=digest)
-                    if status not in ("completed", "interrupted", "unconfirmed"):
-                        raise ValueError("recent conversation playback status is invalid")
-                    playback_status = status
-            messages.append(
-                RecentConversationMessage(
-                    role=("Onbekende spreker" if household else "Gebruiker")
-                         if row.event_type == "INGRESS_COMMITTED" else "Eva",
-                    text=text,
-                    occurred_at=row.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    playback_status=playback_status,
-                    source_turn_sha256=(canonical_sha256({
-                        "conversation_id": turn.conversation_id,
-                        "message_id": value["message_id"],
-                    }) if isinstance(value.get("message_id"), str) and value["message_id"] else None),
-                )
-            )
-        return tuple(messages[-limit:])
+        return _actions().conversation_recent(self._engine, turn, rows, limit, exclude_message_id)
 
     def erase_message_content(
         self,

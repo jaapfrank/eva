@@ -23,6 +23,10 @@ def test_buffered_sources_avoid_content_reads_and_include_new_revisions(postgres
         assert set(job.state.thread_id for job in outbox.pending()) == {job.state.thread_id for job in buffered}
         full = len(counts)
         counts.clear()
+        # A partial page and a single source require the same scoped reads.
+        assert len(outbox.pending(limit=1)) == 1
+        assert len(counts) == full
+        counts.clear()
         assert worker._recover_jobs() == ()
         assert len(counts) < full
     finally:

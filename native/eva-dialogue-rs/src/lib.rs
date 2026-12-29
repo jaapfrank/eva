@@ -17,6 +17,15 @@ mod restricted;
 mod component_work;
 mod attention;
 mod chain_checks;
+mod stored_pages;
+mod improvement;
+mod conversation_rules;
+mod dashboard_rules;
+mod memory_rules;
+mod sensor_rules;
+mod dispatch_rules;
+mod continuity_rules;
+mod initiative_rules;
 mod person;
 mod actions;
 mod action_jobs;
@@ -74,6 +83,15 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     component_work::register(module)?;
     attention::register(module)?;
     chain_checks::register(module)?;
+    stored_pages::register(module)?;
+    improvement::register(module)?;
+    conversation_rules::register(module)?;
+    dashboard_rules::register(module)?;
+    memory_rules::register(module)?;
+    sensor_rules::register(module)?;
+    dispatch_rules::register(module)?;
+    continuity_rules::register(module)?;
+    initiative_rules::register(module)?;
     person::register(module)?;
     actions::register(module)?;
     appliance::register(module)?;
@@ -447,4 +465,8 @@ fn merge_history<'py>(
         .get_slice(count.saturating_sub(12), count)
         .to_tuple()
         .into_any())
+}
+
+fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }

@@ -1,6 +1,7 @@
 //! One claim, one execution, one delivery. The database transition must succeed
 //! before each effect. Uncertain acknowledgements are never retried here.
 use super::{Obj, PyDict, PyException};
+use crate::initiative_rules::periodic::{initiative_render, Poll};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
@@ -87,7 +88,7 @@ pub(super) fn execute_trigger<'py>(
                     let template = first(&payload, &["message"], &t.getattr("name")?)?
                         .str()?
                         .call_method0("strip")?;
-                    return w.call_method1("_render_deterministic", (template, ctx));
+                    return initiative_render(&template, ctx);
                 }
                 Ok("".into_pyobject(py)?.into_any())
             })(),
@@ -197,11 +198,11 @@ pub(super) fn heartbeat_tick<'py>(
             Ok(())
         })(),
     )?;
-    for method in ["_tick_agentmail", "_tick_calendar"] {
-        ordinary(py, w.call_method1(method, (ts, &results)))?;
-    }
+    ordinary(py, sources::mail(py, w, ts, &results))?;
+    ordinary(py, sources::calendar(py, w, ts, &results))?;
     ordinary(py, conditions::tick(w, ts, &results))?;
-    let house = w.call_method1("_reserve_house_hook", (ts,))?.is_truthy()?
+    let house = !w.getattr("_house_hooks")?.is_none()
+        && Poll::House.reserve(w, ts)?
         && ordinary(py, w.getattr("_house_hooks")?.call1((ts,)))?.is_some();
     let (mut llm, mut deterministic, mut agent) = (0usize, 0usize, 0usize);
     for result in results.iter() {

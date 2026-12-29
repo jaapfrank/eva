@@ -8,7 +8,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
 import secrets
 from typing import Any
 from uuid import UUID, uuid5
@@ -18,7 +17,8 @@ import sqlalchemy as sa
 from eva.adapters.credentials.telegram_bindings import load_principal_bindings
 from eva.adapters.postgres.current_catalog import metadata
 from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, TimelineScope
-from eva.application.household_head_settings import HouseholdHeadSettings, INVITE_TOKEN_PATTERN
+from eva.application.household_head_settings import HouseholdHeadSettings
+from eva.application.task_runtime import engine as native_engine
 from eva.application.telegram_ingress import TelegramInboundMessage, TelegramPrincipalBinding, TelegramPrincipalBindings
 from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
@@ -26,21 +26,16 @@ from eva.contracts.evidence import EvidenceEnvelopeV2
 from eva.data_paths import core_model_provider_dir
 
 _LOG = logging.getLogger(__name__)
-_START_INVITE_RE = re.compile(r"^(?:/start(?:@[A-Za-z0-9_]+)?\s+)?(inv_[A-Za-z0-9_-]{42,46})$")
-_SECRET_CMD_RE = re.compile(r"^/(?:kluis|wachtwoord)(?:@[A-Za-z0-9_]+)?(?:\s+|$)", re.I)
 _MUTATING_OWNER_CMDS = frozenset({"/uitnodigen", "/intrekken", "/heractiveren", "/rol", "/woonplaats", "/eva"})
 _RETENTION_POLICY = "retention:dashboard-owner:10y"
 
 
 def extract_invite_token(text: str | None) -> str | None:
-    if not text:
-        return None
-    m = _START_INVITE_RE.fullmatch(text.strip())
-    return m.group(1) if m is not None and INVITE_TOKEN_PATTERN.fullmatch(m.group(1)) else None
+    return native_engine().directory_invite(text)
 
 
 def is_secret_slash_command(text: str | None) -> bool:
-    return bool(text and _SECRET_CMD_RE.match(text.strip()))
+    return native_engine().directory_secret(text)
 
 
 def _atomic_write_json_if_changed(path: Path, payload: dict[str, Any]) -> bool:
@@ -138,12 +133,8 @@ class PersonDirectoryTelegramBridge:
             rows = load_principal_bindings(str(self._bindings_path)).bindings
         except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
             return None
-        owners = [r for r in rows if r.principal_id == self._owner_pid
-                  and type(r.telegram_user_id) is int and str(r.telegram_user_id) in r.allowed_chat_ids
-                  and (not self._owner_bid or r.principal_binding_id in (None, self._owner_bid))]
-        if len(owners) != 1:
-            return None
-        return HouseholdHeadSettings(self._mp_dir, owner_telegram_id=owners[0].telegram_user_id)
+        owner = native_engine().directory_owner(rows, self._owner_pid, self._owner_bid)
+        return None if owner is None else HouseholdHeadSettings(self._mp_dir, owner_telegram_id=owner)
 
     def bootstrap(self, *, now: datetime | None = None) -> TelegramPrincipalBindings | None:
         if not self._bootstrapped:
@@ -306,7 +297,7 @@ class PersonDirectoryTelegramBridge:
                     dirty = False
                     for m_row in raw_hh.get("members") or []:
                         tg_v = m_row.get("telegram_user_id") if isinstance(m_row, dict) else None
-                        if isinstance(tg_v, int) and tg_v in rebound_ids:
+                        if type(tg_v) is int and tg_v in rebound_ids:
                             m_row["principal_id"], m_row["principal_binding_id"] = rebound_ids[tg_v]
                             dirty = True
                     if dirty:
@@ -316,37 +307,14 @@ class PersonDirectoryTelegramBridge:
 
         if self._bindings_path is None:
             return None
-        existing_by_tg: dict[int, dict[str, Any]] = {}
+        existing = []
         if self._bindings_path.is_file():
             try:
-                for item in json.loads(self._bindings_path.read_text(encoding="utf-8")).get("bindings") or []:
-                    if isinstance(item, dict) and isinstance(item.get("telegram_user_id"), int):
-                        existing_by_tg[int(item["telegram_user_id"])] = dict(item)
-            except Exception:
+                existing = json.loads(self._bindings_path.read_text(encoding="utf-8")).get("bindings") or []
+            except (OSError, ValueError, AttributeError):
                 pass
-
-        strict_rows: list[dict[str, Any]] = []
-        seen_tg: set[int] = set()
-        for m in members:
-            tg_id = m.get("telegram_user_id")
-            if m.get("status") != "active" or not isinstance(tg_id, int) or isinstance(tg_id, bool) or tg_id < 1 or tg_id in seen_tg:
-                continue
-            seen_tg.add(tg_id)
-            prior = existing_by_tg.get(tg_id)
-            is_owner = m.get("role") == "gezinshoofd"
-            if is_owner and prior is not None:
-                pid = str(prior.get("principal_id") or self._owner_pid or m.get("principal_id"))
-                bid = str(prior.get("principal_binding_id") or self._owner_bid or m.get("principal_binding_id"))
-                chats = sorted(set([str(tg_id), *[str(c) for c in (prior.get("allowed_chat_ids") or [])]]))
-            elif is_owner:
-                pid, bid, chats = str(self._owner_pid or m.get("principal_id")), str(self._owner_bid or m.get("principal_binding_id")), [str(tg_id)]
-            else:
-                pid, bid = str(m.get("principal_id")), str(m.get("principal_binding_id"))
-                chats = sorted(set([str(tg_id), *[str(c) for c in (prior.get("allowed_chat_ids") or [])]])) if prior is not None else [str(tg_id)]
-            strict_rows.append({"telegram_user_id": tg_id, "principal_id": pid, "principal_binding_id": bid, "allowed_chat_ids": chats})
-
-        if not strict_rows and existing_by_tg:
-            strict_rows = list(existing_by_tg.values())
+        strict_rows = native_engine().directory_bindings(
+            members, existing if isinstance(existing, list) else [], self._owner_pid, self._owner_bid)
         if not strict_rows:
             return None
 

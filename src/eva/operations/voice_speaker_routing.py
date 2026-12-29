@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
 from datetime import datetime
 from http.client import HTTPException
 import math
@@ -13,6 +12,7 @@ import threading
 import time
 from typing import Any
 
+from eva.adapters.local_tokenizer import native_text
 from eva.application import task_runtime
 from eva.operations.realtime_voice_codec import require_native
 from eva.operations.hermes_working_memory import is_guest_mode_active_in_mp_dir
@@ -24,32 +24,13 @@ _FIRST_PROBE_WAIT_S = 1.15
 _SPEAKER_PROBE_SEM = threading.BoundedSemaphore(2)
 _MAX_CALL_BINDINGS = 64
 _DEFAULT_SHARED_VOICE_TTL_S = 35.0
-_WAKE_HANDOFF_TTL_S = 8.0
 _VOICE_DEDUP_LOCK = threading.Lock()
 _VOICE_DEDUP_WINDOW_S = 6.0
 _VOICE_DEDUP_MAX_ENTRIES = 32
 
 
-@dataclass(slots=True)
-class _SampleGate:
-    # Only a transient synchronization token and monotonic clock. No identity,
-    # audio or conversation content survives in the per-call admission gate.
-    observed: threading.Event | None = None
-    required_since: float = -1.0
-    confirmed_at: float = -1.0
-    claimed_at: float = -1.0
-    untagged_since: float = -1.0
-    inconclusive: set[str] = field(default_factory=set)
-    retired: set[str] = field(default_factory=set)
-    saturated: bool = False
-
-    def reject_input(self, turn: str) -> None:
-        # Match the call's 512-input limit. If a broken client publishes
-        # more probes than turns, require a new lease rather than evicting.
-        if len(self.inconclusive) >= 512 and turn not in self.inconclusive:
-            self.saturated = True
-        else:
-            self.inconclusive.add(turn)
+class InconclusiveVoice(str):
+    """Retry without consuming the call's last public topic or renewing its lifetime."""
 
 
 class _SpeakerProbe(threading.Event):
@@ -102,7 +83,7 @@ def sanitize_speaker_display_name(raw: Any) -> str:
 
 
 def _clean_client_id(raw: Any) -> str:
-    return raw if isinstance(raw, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", raw) else ""
+    return native_text().voice_client_id(raw)
 
 
 def _safe_similarity_pct(speaker_match: Mapping[str, Any]) -> int:
@@ -163,8 +144,7 @@ def record_live_speaker_match(
         prior_turn = getattr(service, "_latest_live_speaker_turn", None) or ""
         gate = getattr(service, "_voice_sample_gates", {}).get(sid)
         bound = (
-            cid and sid and turn and len(speaker_turn) <= 256
-            and gate is not None and speaker_turn not in gate.retired
+            cid and sid and turn and gate is not None and gate.accepts(speaker_turn)
             and getattr(service, "_voice_call_client_bindings", {}).get(sid) == cid
         )
 
@@ -175,14 +155,8 @@ def record_live_speaker_match(
         # Only the time of a positive observation survives uncertainty.
         # Silence and household ties never renew the window or carry a name.
         now = time.monotonic()
-        kind = 0
-        if silent:
-            kind = 3
-        elif match.get("status") == "unknown_voice":
-            if match.get("reason") == "ambiguous_household":
-                kind = 2
-        elif match.get("matched") is not False and match.get("member_id"):
-            kind = 1
+        kind = native_text().voice_kind(match["status"], match.get("reason") == "ambiguous_household",
+                                        match.get("matched") is not False and bool(match.get("member_id")))
         decision = task_runtime.engine().publication(
             started_at, prev_started, getattr(service, "_voice_latest_probe_start", 0.0), now,
             gate.confirmed_at if gate else -1., _DEFAULT_SHARED_VOICE_TTL_S, kind, bool(bound),
@@ -196,12 +170,7 @@ def record_live_speaker_match(
             return False
         ambiguous = decision in ("hold", "quiet")
         if bound and gate is not None:
-            if decision != "hold":
-                gate.confirmed_at = now if decision == "confirm" else -1.
-            if ambiguous:
-                gate.reject_input(speaker_turn)
-            else:
-                gate.inconclusive.discard(speaker_turn)
+            gate.publish(speaker_turn, decision, now)
         service._latest_live_speaker_started_at = started_at
         try:
             commit = getattr(match, "commit_presence", None)
@@ -315,30 +284,25 @@ def bind_live_call_client(service: Any, *, session_id: str | None, client_id: An
             gates = getattr(service, "_voice_sample_gates", None)
             if not isinstance(gates, dict):
                 gates = service._voice_sample_gates = {}
-            replacing = session_id in bindings
+            # Reconnecting the same device under a new ID must not reissue
+            # its earlier wake sample to the second lease.
+            replacing = session_id in bindings or cid in bindings.values()
             if not replacing and len(bindings) >= _MAX_CALL_BINDINGS:
                 oldest = next(iter(bindings))
                 bindings.pop(oldest)
                 gates.pop(oldest, None)
             bindings[session_id] = cid
-            gates[session_id] = _SampleGate(required_since=now_m if replacing else -1.)
+            gates[session_id] = native_text().VoiceSampleGate(now_m if replacing else -1.)
             _SPEAKER_CHANGED.notify_all()
         rec = getattr(service, "_latest_live_speaker_match", None)
         last_cid = str(getattr(service, "_latest_live_speaker_client_id", "") or "")
-        keep_wake_handoff = (
-            isinstance(rec, tuple)
-            and len(rec) == 2
-            and bool(cid)
-            and last_cid == cid
-            and not replacing and not getattr(service, "_latest_live_speaker_turn", None)
-            and 0 <= now_m - float(rec[0]) <= _WAKE_HANDOFF_TTL_S
-        )
-        if not keep_wake_handoff:
-            # A same-device probe may already be running. Preserve the last
-            # result/stop barrier; never reinstate a pre-stop or stale check.
-            service._latest_live_speaker_started_at = max(
-                getattr(service, "_latest_live_speaker_started_at", 0.0),
-                now_m - _WAKE_HANDOFF_TTL_S if cid and not replacing else now_m)
+        barrier = native_text().voice_binding_barrier(
+            now_m, getattr(service, "_latest_live_speaker_started_at", 0.0),
+            replacing or not cid, bool(cid and last_cid == cid),
+            bool(getattr(service, "_latest_live_speaker_turn", None)),
+            float(rec[0]) if isinstance(rec, tuple) and len(rec) == 2 else -1e20)
+        if barrier is not None:
+            service._latest_live_speaker_started_at = barrier
             service._latest_live_speaker_match = None
             service._latest_live_speaker_client_id = ""
             service._latest_live_speaker_turn = None
@@ -351,16 +315,7 @@ def finish_speaker_turn(service: Any, session_id: str | None, *, input_id: str |
     with _SPEAKER_CHANGED:
         gate = getattr(service, "_voice_sample_gates", {}).get(session_id)
         if gate is not None:
-            # A late end for A must never retire B's fresh measurement.
-            # Only exact-bound requests consult this set. Untagged callers
-            # still have to clear the original time barrier.
-            if input_id:
-                gate.inconclusive.discard(f"{session_id}:{input_id}")
-            if input_id and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", input_id) and len(gate.retired) < 512:
-                gate.retired.add(f"{session_id}:{input_id}")
-                gate.untagged_since = time.monotonic()
-            else:
-                gate.required_since = time.monotonic()
+            gate.retire(session_id, input_id or "", time.monotonic())
             _SPEAKER_CHANGED.notify_all()
 
 
@@ -376,22 +331,13 @@ def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = F
         deadline = time.monotonic() + _FIRST_SAMPLE_GRACE_S
         waiting = False
         while cid and bindings.get(session_id) == cid and gates.get(session_id) is gate:
-            if speaker_turn is not None and speaker_turn in gate.retired:
-                return "turn_retired"
-            if speaker_turn is None:
-                gate.required_since = max(gate.required_since, gate.untagged_since)
             probe = _pending_probe(service)
-            if gate.saturated or (probe is None and speaker_turn in gate.inconclusive):
-                return "inconclusive"
+            if reason := gate.before_wait(probe is not None, speaker_turn):
+                return reason
             latest = getattr(service, "_latest_live_speaker_started_at", 0.0)
             source = getattr(service, "_latest_live_speaker_client_id", "")
             if probe is not None:
-                if gate.observed is not probe:
-                    # An inconclusive or timed-out check must not reinstate the
-                    # previous speaker. Legacy callers lack a probe timestamp.
-                    stamp = getattr(probe, "probe_started_at", math.nextafter(latest, math.inf))
-                    gate.required_since = max(gate.required_since, stamp)
-                    gate.observed = probe
+                gate.observe(probe, getattr(probe, "probe_started_at", math.nextafter(latest, math.inf)))
                 if not waiting:
                     deadline = time.monotonic() + _FIRST_PROBE_WAIT_S
                     waiting = True
@@ -530,8 +476,7 @@ def prepare_shared_voice_core_turn(
     with _SPEAKER_STATE_LOCK:
         gate = getattr(service, "_voice_sample_gates", {}).get(session_id)
         changed = sample is not None and (
-            gate is None or sample < gate.required_since or sample != service._latest_live_speaker_started_at
-            or (speaker_turn in gate.retired if speaker_turn is not None else sample < gate.untagged_since)
+            gate is None or not gate.current(sample, speaker_turn) or sample != service._latest_live_speaker_started_at
         )
     if changed or _unresolved_probe(service) or recorded is not getattr(service, "_latest_live_speaker_match", None):
         return guest("changed_during_lookup")
@@ -581,7 +526,9 @@ def run_deduped_voice_core_turn(
 
     # The server's speaker confidence can fluctuate between parallel deliveries.
     norm = re.sub(r"\s+", " ", (utterance or prompt or "").strip()).casefold()
-    key = (id(service), sid, audience_mode, str(member_id or ""), norm)
+    # Never return a cached private answer after the same ID is rebound.
+    gate = getattr(service, "_voice_sample_gates", {}).get(sid)
+    key = (gate, sid, audience_mode, str(member_id or ""), norm)
     now_m = time.monotonic()
 
     with _VOICE_DEDUP_LOCK:
@@ -725,15 +672,18 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
             # Only negotiated shared calls have a server-side sample gate.
             gated = sid in getattr(service, "_voice_sample_gates", {})
             prompt, audience, member = prepare(service, clean, session_id=sid, **({"claim": True} if gated else {}))
+            # A closed SSE request cannot start an action after a slow speaker probe.
+            if time.monotonic() >= deadline or (closed is not None and closed.is_set()):
+                return
             if audience == "guest":
                 note_guest_turn(call)
                 with _SPEAKER_STATE_LOCK:
                     gate = getattr(service, "_voice_sample_gates", {}).get(sid)
-                    if gated and gate and (gate.saturated or speaker_turn in gate.inconclusive):
+                    if gated and gate and gate.rejected(speaker_turn):
                         # Neither submit a second guest conversation nor replay a
                         # previous command. Wait for a freshly recognized reply.
                         result = ("Open een nieuw spraakgesprek." if gate.saturated
-                                  else "Ik twijfel even wie er spreekt. Zeg je dat nog eens?")
+                                  else InconclusiveVoice("Ik twijfel even wie er spreekt. Zeg je dat nog eens?"))
                         return
             if not prompt or len(prompt.encode("utf-8")) > 4096:
                 result = too_long if prompt else "Ik verstond je vraag niet. Kun je die herhalen?"

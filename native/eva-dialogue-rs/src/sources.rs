@@ -1,6 +1,7 @@
 //! Input polling for the heartbeat. No response data survives this tick.
 //! Mail is owner-only. Calendar sources are fetched independently per principal.
 use super::{execute, first, ordinary, Obj, HEART};
+use crate::initiative_rules::periodic::Poll;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySlice};
@@ -52,14 +53,16 @@ pub(crate) fn mail<'py>(
 ) -> PyResult<()> {
     let reader = w.getattr("_agentmail_reader")?;
     let owner = w.getattr("_agentmail_owner_principal_id")?;
-    if reader.is_none() || owner.is_none() {
+    // Avoid a database roundtrip during the cooldown. Reserve under the
+    // worker lock only after finding a trigger, then recheck for races.
+    if reader.is_none() || owner.is_none() || !Poll::Mail.due(w, ts)? {
         return Ok(());
     }
     let filter = kw!(py,"principal_id"=>owner,"status"=>"active","trigger_kind"=>"agentmail");
     let triggers = w
         .getattr("store")?
         .call_method("list_triggers", (), Some(&filter))?;
-    if !triggers.is_truthy()? || !w.call_method1("_reserve_mail_poll", (ts,))?.is_truthy()? {
+    if !triggers.is_truthy()? || !Poll::Mail.reserve(w, ts)? {
         return Ok(());
     }
     let Some(messages) = ordinary(py, reader.call1((5,)))? else {

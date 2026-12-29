@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -235,15 +237,7 @@ class TelegramProactiveDelivery:
 
     @staticmethod
     def _validate_private_chat(chat_id: str | None) -> None:
-        if (
-            not isinstance(chat_id, str)
-            or not chat_id.isascii()
-            or not chat_id.isdigit()
-            or len(chat_id) > 16
-            or int(chat_id) < 1
-            or str(int(chat_id)) != chat_id
-        ):
-            raise ValueError("Telegram proactive recipient must be a private user")
+        engine().dispatch_private(chat_id)
 
     def deliver(self, claim: ProactiveExpressionClaim) -> str:
         return self._deliver_text(claim.text, silent=claim.urgency < 3)
@@ -297,29 +291,9 @@ class TelegramProactiveDelivery:
             timeout_seconds=self._timeout,
             maximum_response_bytes=65_536,
         )
-        if not isinstance(result, dict):
-            raise RuntimeError("Telegram proactive receipt does not prove the intended private delivery")
-        message_id = result.get("message_id")
-        chat = result.get("chat")
-        if (
-            type(message_id) is not int
-            or message_id < 1
-            or not isinstance(chat, dict)
-            or type(chat.get("id")) is not int
-            or str(chat["id"]) != chat_id
-            or chat.get("type") != "private"
-            or result.get("text") != text
-        ):
-            raise RuntimeError("Telegram proactive receipt does not prove the intended private delivery")
-        if reply_to_message_id is not None:
-            replied = result.get("reply_to_message")
-            if (
-                not isinstance(replied, dict)
-                or type(replied.get("message_id")) is not int
-                or replied["message_id"] != reply_to_message_id
-            ):
-                raise RuntimeError("Telegram receipt does not prove the original question binding")
-        return f"telegram:{chat_id}:{message_id}"
+        receipt, _ = engine().dispatch_receipt(
+            "proactive", result, chat_id, text, reply_to_message_id, None, 0)
+        return receipt
 
     def deliver_document(
         self,
@@ -355,33 +329,12 @@ class TelegramProactiveDelivery:
             maximum_response_bytes=65_536,
             document=(filename, raw),
         )
-        if not isinstance(result, dict):
-            raise RuntimeError("Telegram document receipt is invalid")
-        chat, document, replied = (result.get(key) for key in ("chat", "document", "reply_to_message"))
-        message_id = result.get("message_id")
-        if (
-            type(message_id) is not int
-            or message_id < 1
-            or not isinstance(chat, dict)
-            or type(chat.get("id")) is not int
-            or str(chat["id"]) != chat_id
-            or chat.get("type") != "private"
-            or result.get("caption") != caption
-            or not isinstance(replied, dict)
-            or type(replied.get("message_id")) is not int
-            or replied["message_id"] != reply_to_message_id
-            or not isinstance(document, dict)
-            or document.get("file_name") != filename
-            or type(document.get("file_size")) is not int
-            or document["file_size"] != len(raw)
-            or not isinstance(document.get("file_id"), str)
-            or not document["file_id"]
-        ):
-            raise RuntimeError("Telegram document receipt does not prove the original delivery")
-        stored = self._api.download_document(document["file_id"], maximum_bytes=len(raw))
+        receipt, file_id = engine().dispatch_receipt(
+            "document", result, chat_id, caption, reply_to_message_id, filename, len(raw))
+        stored = self._api.download_document(file_id, maximum_bytes=len(raw))
         if stored != raw:
             raise RuntimeError("Telegram document content differs from the saved result")
-        return f"telegram:{chat_id}:{message_id}:sha256:{hashlib.sha256(stored).hexdigest()}"
+        return f"{receipt}:sha256:{hashlib.sha256(stored).hexdigest()}"
 
 
 def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyContext | None:
@@ -773,17 +726,9 @@ class TelegramBotApiAdapter:
         result = self._call("sendMessage", payload, maximum_response_bytes=65_536)
         if not isinstance(result, dict):
             return None
-        msg_id = result.get("message_id")
-        chat = result.get("chat")
-        if (
-            type(msg_id) is not int
-            or msg_id < 1
-            or not isinstance(chat, dict)
-            or str(chat.get("id")) != clean_chat
-            or chat.get("type") != "private"
-        ):
-            raise RuntimeError("Telegram sendMessage receipt does not match private recipient")
-        return f"telegram:{clean_chat}:{msg_id}"
+        receipt, _ = engine().dispatch_receipt(
+            "inline", result, clean_chat, payload["text"], None, None, 0)
+        return receipt
 
     def answer_callback_query(self, callback_query_id: str, text: str = "") -> bool:
         clean_id = str(callback_query_id or "").strip()
@@ -840,26 +785,9 @@ class TelegramBotApiAdapter:
                 **({"link_preview_options": {"is_disabled": True}} if message.print_photo else {}),
             },
         )
-        if not isinstance(result, dict):
-            raise RuntimeError("Telegram sendMessage receipt does not prove the exact reply")
-        message_id = result.get("message_id")
-        chat = result.get("chat")
-        original = result.get("reply_to_message")
-        if (
-            type(message_id) is not int
-            or message_id < 1
-            or not isinstance(chat, dict)
-            or type(chat.get("id")) is not int
-            or str(chat["id"]) != message.chat_id
-            or chat.get("type")
-            not in ({"group", "supergroup"} if message.chat_id.startswith("-") else {"private"})
-            or not isinstance(original, dict)
-            or type(original.get("message_id")) is not int
-            or original["message_id"] != message.message_id
-            or result.get("text") != text
-        ):
-            raise RuntimeError("Telegram sendMessage receipt does not prove the exact reply")
-        return f"telegram:{message.chat_id}:{message_id}"
+        receipt, _ = engine().dispatch_receipt(
+            "reply", result, message.chat_id, text, message.message_id, None, 0)
+        return receipt
 
     def send_reply_draft(self, message: TelegramInboundMessage, text: str) -> None:
         if message.chat_id.startswith("-") or message.chat_id != str(message.sender_id):
@@ -1068,26 +996,10 @@ class LivingCoreTurnHttpAdapter:
         principal_id: str,
         audience: MemoryAudience,
     ) -> tuple[bytes, str, str]:
-        if audience.principal_id != principal_id:
-            raise ValueError("Telegram turn audience principal differs")
-        if message.chat_id.startswith("-") != (audience.kind == "telegram_group"):
-            raise ValueError("Telegram turn audience differs from chat")
-        if audience.kind == "telegram_group" and audience.group_chat_id != message.chat_id:
-            raise ValueError("Telegram group audience differs from chat")
-        conversation_id = f"telegram:{message.chat_id}"
-        message_id = f"telegram:{message.chat_id}:{message.message_id}"
+        body, conversation_id, message_id = engine().dispatch_payload(
+            self, message, principal_id, audience, memory_audience_to_wire)
         payload = json.dumps(
-            {
-                "audience": memory_audience_to_wire(audience),
-                "conversation_id": conversation_id,
-                "installation_id": self._installation_id,
-                "message_id": message_id,
-                "occurred_at": message.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "principal_id": principal_id,
-                "tenant_id": self._tenant_id,
-                "text": message.text,
-                **({"reply_context": message.reply_context.to_wire()} if message.reply_context else {}),
-            },
+            body,
             ensure_ascii=False,
             allow_nan=False,
             sort_keys=True,
@@ -1099,24 +1011,7 @@ class LivingCoreTurnHttpAdapter:
     def _decode_reply(
         decoded: object, conversation_id: str, message_id: str
     ) -> TelegramCoreReply:
-        if (
-            not isinstance(decoded, dict)
-            or decoded.get("contract") != "EvaInternalGroundedReply/v1"
-            or decoded.get("conversation_id") != conversation_id
-            or decoded.get("message_id") != message_id
-            or not isinstance(decoded.get("text"), str)
-            or not isinstance(decoded.get("text_sha256"), str)
-        ):
-            raise RuntimeError("Living Core conversation reply contract differs")
-        text = decoded["text"]
-        text_sha256 = decoded["text_sha256"]
-        if (
-            not text.strip()
-            or text != text.strip()
-            or hashlib.sha256(text.encode()).hexdigest() != text_sha256
-        ):
-            raise RuntimeError("Living Core conversation reply content differs")
-        return TelegramCoreReply(conversation_id, message_id, text, text_sha256)
+        return engine().dispatch_reply(decoded, conversation_id, message_id, TelegramCoreReply)
 
     @staticmethod
     def _telegram_reply(reply: TelegramCoreReply) -> TelegramCoreReply:

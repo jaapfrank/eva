@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from threading import Event, Lock
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-import hashlib
 import re
 import logging
 from time import monotonic
@@ -81,41 +82,7 @@ class TelegramInboundMessage:
     unresolved_stop_target: bool = False
 
     def __post_init__(self) -> None:
-        if self.update_id < 0 or self.message_id < 1 or self.sender_id < 1:
-            raise ValueError("Telegram ingress identity is invalid")
-        if (
-            not self.chat_id
-            or len(self.chat_id) > 32
-            or not self.chat_id.lstrip("-").isdigit()
-        ):
-            raise ValueError("Telegram ingress chat is invalid")
-        if (
-            self.occurred_at.tzinfo is None
-            or self.occurred_at.utcoffset() != UTC.utcoffset(self.occurred_at)
-        ):
-            raise ValueError("Telegram ingress timestamp must be UTC")
-        if self.occurred_at.microsecond:
-            raise ValueError("Telegram ingress timestamp must use whole seconds")
-        if self.text is not None and (not self.text.strip() or len(self.text) > 4096):
-            raise ValueError("Telegram ingress text is invalid")
-        if self.callback_data is not None and len(self.callback_data) > 256:
-            raise ValueError("Telegram callback data is invalid")
-        if self.print_photo is not None and (
-            self.chat_id != str(self.sender_id) or self.callback_query_id is not None
-            or self.reply_context is not None or not self.text or self.text.startswith("/")
-        ):
-            raise ValueError("Photo reading requires an independent private request")
-        quote = self.reply_context
-        if quote is not None and (
-            self.chat_id != str(self.sender_id) or self.callback_query_id is not None
-            or self.callback_data is not None or not self.text
-            or not isinstance(quote, ConversationReplyContext)
-            or not re.fullmatch(rf"telegram:{self.chat_id}:[1-9][0-9]*", quote.source_ref)
-            or int(quote.source_ref.rsplit(":", 1)[1]) >= self.message_id
-            or quote.occurred_at > self.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ")
-            or not safe_quotation(quote.text)
-        ):
-            raise ValueError("Telegram reply context is invalid")
+        engine().dispatch_inbound(globals(), self)
 
 
 _SENSITIVE_QUOTE = re.compile(
@@ -135,17 +102,7 @@ def safe_quotation(text: str) -> bool:
 
 def private_response_kind(text: str) -> str | None:
     """Only unambiguous standalone responses. Never interpret new work or a bare yes."""
-    words = " ".join(text.casefold().split()).strip(" .!,…")
-    if words in {"begin hier niet meer over", "kom hier niet meer op terug", "dit wil ik niet meer horen"}:
-        return "mute"
-    if words in {"je mag hier weer over beginnen", "je mag hier weer op terugkomen"}:
-        return "resume"
-    if words in {"hoeft niet meer", "dat hoeft niet meer", "is al geregeld", "al geregeld", "is al klaar",
-                 "is al gelukt", "al gedaan", "laat maar", "laat maar zitten"}:
-        return "dismiss"
-    if words in {"nu niet", "later", "liever later", "vraag het later nog eens", "straks", "nu even niet"}:
-        return "later"
-    return None
+    return engine().dispatch_feedback(text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,21 +113,7 @@ class TelegramPrincipalBinding:
     principal_binding_id: str | None = None
 
     def __post_init__(self) -> None:
-        if self.telegram_user_id < 1 or not _PRINCIPAL.fullmatch(self.principal_id):
-            raise ValueError("Telegram principal binding is invalid")
-        if self.principal_binding_id is not None:
-            try:
-                UUID(self.principal_binding_id)
-            except ValueError as error:
-                raise ValueError("Telegram principal binding ID is invalid") from error
-        if not self.allowed_chat_ids:
-            raise ValueError("Telegram principal binding has no allowed chat")
-        normalized = tuple(sorted(set(self.allowed_chat_ids)))
-        if normalized != self.allowed_chat_ids or any(
-            not value or len(value) > 32 or not value.lstrip("-").isdigit()
-            for value in normalized
-        ):
-            raise ValueError("Telegram principal chat binding is invalid")
+        engine().dispatch_binding(self, _PRINCIPAL, UUID)
 
 
 class TelegramPrincipalBindings:
@@ -468,12 +411,7 @@ class TelegramIngressWorker:
             else provider.poll(offset=offset)
         )
         for message in sorted(updates, key=lambda item: item.update_id):
-            if (message.update_id <= current.update_id
-                    or message.sender_id != current.sender_id or message.chat_id != current.chat_id
-                    or (message.reply_context is not None and message.reply_context.source_ref
-                        != f"telegram:{current.chat_id}:{current.message_id}")
-                    or message.unresolved_stop_target
-                    or message.text is None or message.text.strip().casefold() not in STOP_COMMANDS):
+            if not engine().dispatch_stop(current, message, STOP_COMMANDS):
                 continue
             if audience.kind == "telegram_group":
                 live = self._bindings_reader() if self._bindings_reader is not None else self._bindings
@@ -569,39 +507,13 @@ class TelegramIngressWorker:
                 self._store.reject(message, reason="unsupported_non_text_message")
                 continue
             raw_message = message
-            confirmation = message if is_pocket_confirmation(message.text) else None
-            is_invite_text = (
-                confirmation is None
-                and _INVITE_START.fullmatch(message.text.strip()) is not None
-            )
-            is_secret_slash = (
-                confirmation is None
-                and not is_invite_text
-                and _KLUIS_SECRET.match(message.text.strip()) is not None
-            )
-            invite_attempt = (
-                raw_message
-                if (
-                    is_invite_text
-                    and self._person_directory is not None
-                    and message.chat_id == str(message.sender_id)
-                )
-                else None
-            )
-            if confirmation is not None:
-                # Store and deliver only the redacted update; never send raw codes to Core.
-                message = replace(message, text=_POCKET_CONFIRM_REDACTED)
-            elif is_invite_text:
-                message = replace(message, text=_INVITE_START_REDACTED)
-            elif is_secret_slash:
-                message = replace(message, text=_KLUIS_SECRET_REDACTED)
-            elif message.text is not None:
-                scrubbed_in = _VAULT_FILL_TOKEN_INLINE.sub(
-                    "vlt_[REDACTED]",
-                    _INVITE_TOKEN_INLINE.sub("inv_[REDACTED]", message.text),
-                )
-                if scrubbed_in != message.text:
-                    message = replace(message, text=scrubbed_in)
+            kind, scrubbed = engine().dispatch_redact(globals(), message.text)
+            confirmation = message if kind == "pocket" else None
+            is_invite_text = kind == "invite"
+            invite_attempt = (message if is_invite_text and self._person_directory is not None
+                              and message.chat_id == str(message.sender_id) else None)
+            if scrubbed != message.text:
+                message = replace(message, text=scrubbed)
 
             command = (message.text or "").strip()
             principal_id, identity_conflict = self._resolve_principal(message)
@@ -764,31 +676,8 @@ class TelegramIngressWorker:
                                 outgoing_text = outgoing_text + suffix
                     except Exception:
                         pass
-                stored_text = _VAULT_FILL_TOKEN_INLINE.sub(
-                    "vlt_[REDACTED]",
-                    _INVITE_TOKEN_INLINE.sub("inv_[REDACTED]", reply.text),
-                )
-                if message.print_photo is not None:
-                    # Only the current live delivery gets the unconfirmed text.
-                    stored_text = "De tekst van je foto is na de herstart weg. Stuur de uitsnede nog eens."
-                elif reply.ephemeral:
-                    on_delivered = reply.on_delivered
-                    stored_text = "Vraag je privéoverzicht na de herstart nog eens op."
-                stored_reply = (
-                    reply
-                    if stored_text == reply.text and reply.on_delivered is None
-                    else TelegramCoreReply(
-                        reply.conversation_id,
-                        reply.message_id,
-                        stored_text,
-                        hashlib.sha256(stored_text.encode("utf-8")).hexdigest(),
-                    )
-                )
-                if audience.kind == "telegram_group" and audience.consent_ref is not None:
-                    stored_reply = replace(stored_reply, group_consent_operation=audience.consent_ref.operation_id)
-                elif message.chat_id == str(message.sender_id):
-                    binding_id = admitted_bindings.resolve_binding_id(message.sender_id, message.chat_id)
-                    stored_reply = replace(stored_reply, private_binding_id=str(binding_id) if binding_id else None)
+                stored_reply, on_delivered = engine().dispatch_saved(
+                    globals(), message, reply, audience, admitted_bindings)
                 job = self._store.prepare_reply(job, stored_reply, now=self._now())
             try:
                 claimed = self._claim_current_reply(job, message, admitted_bindings, pairing_started)
@@ -1103,26 +992,13 @@ class TelegramIngressWorker:
     ) -> bool:
         # A failed read must leave the prepared reply unclaimed for a later poll.
         live = self._bindings_reader() if self._bindings_reader is not None else self._bindings
-        sender, chat = message.sender_id, message.chat_id
-        current, conflict = self._resolve_principal(message, bindings=live)
-        if conflict or current != principal_id:
-            return False
-        # A dynamic pairing must not silently replace a revoked static grant.
-        if admitted.resolve(sender, chat) != live.resolve(sender, chat):
-            return False
-        binding_id = live.resolve_binding_id(sender, chat)
-        if binding_id != admitted.resolve_binding_id(sender, chat):
-            return False
-        return prepared is None or prepared.private_binding_id == (str(binding_id) if binding_id else None)
+        resolved = self._resolve_principal(message, bindings=live)
+        return engine().dispatch_current(message, principal_id, admitted, live, resolved, prepared)
 
     def _resolve_principal(
         self, message: TelegramInboundMessage, *, bindings: TelegramPrincipalBindings | None = None,
     ) -> tuple[str | None, bool]:
         bindings = bindings if bindings is not None else self._bindings
-        static_sender_principal = bindings.resolve_sender(message.sender_id)
-        static_authorized_principal = bindings.resolve(
-            message.sender_id, message.chat_id
-        )
         dynamic_principal = (
             None
             if self._dynamic_bindings is None
@@ -1131,17 +1007,7 @@ class TelegramIngressWorker:
                 chat_id=str(message.sender_id),
             )
         )
-        if (
-            static_sender_principal is not None
-            and dynamic_principal is not None
-            and static_sender_principal != dynamic_principal
-        ):
-            return None, True
-        if static_authorized_principal is not None:
-            return static_authorized_principal, False
-        if message.chat_id == str(message.sender_id):
-            return dynamic_principal, False
-        return None, False
+        return engine().dispatch_recipient(message, bindings, dynamic_principal)
 
     @staticmethod
     def _local_reply(message: TelegramInboundMessage, text: str) -> TelegramCoreReply:

@@ -8,6 +8,7 @@ import re
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
+from eva.adapters.local_tokenizer import native_text
 from eva.application.conversation import ConversationConflict, ConversationToolPreparation, ConversationActionInputRejected
 from eva.application.cancellation import run_cancellable, run_in_cancellation_thread
 from eva.application.initiative_execution import require_initiative_context
@@ -161,62 +162,21 @@ class NativeResearchTool:
         if not isinstance(binding, dict):
             return None
         try:
-            if ([event.event_type for event in events] != [
-                    "TOOL_REQUEST_ADMITTED", "TOOL_PREPARED", "RECOVERY_FAILED"]
-                    or any(canonical_sha256(event.payload) != event.payload_sha256 for event in events)):
-                return None
             from eva.contracts.timestamps import parse_utc_timestamp
-            created = parse_utc_timestamp(guard.work_spec.created_at)
-            operation = events[0].payload["checkpoint"]["operation_id"]
-            for index, event in enumerate(events, 1):
-                checkpoint = event.payload["checkpoint"]
-                if (event.sequence != index or checkpoint["revision"] != index
-                        or checkpoint["operation_id"] != operation
-                        or event.thread_id != events[0].thread_id
-                        or event.occurred_at > created
-                        or (index > 1 and event.occurred_at < events[index - 2].occurred_at)):
-                    return None
-            admission, prepared, failed = (event.payload["data"] for event in events)
-            if (admission.get("action_name") != "research_current_options"
-                    or admission.get("principal_id") != turn.principal_id
-                    or admission.get("conversation_id") != turn.conversation_id
-                    or admission.get("source_message_id") != turn.message_id
-                    or admission.get("execution_namespace") != binding.get("execution_namespace")
-                    or admission.get("request_tool_name") != self.tool_name
-                    or admission.get("request_observation_tool_name") != self.tool_name
-                    or prepared.get("tool_name") != self.tool_name
-                    or prepared.get("observation_tool_name") != self.tool_name
-                    or events[-1].payload["checkpoint"].get("status") != "failed"
-                    or re.fullmatch(r"[0-9a-f]{64}", str(failed.get("error_fingerprint"))) is None):
+            read = native_text().model_failed_read(
+                self, turn, events, binding.get("execution_namespace"),
+                parse_utc_timestamp(guard.work_spec.created_at), None)
+            if read is None:
                 return None
-            arguments = self.validate_arguments(admission["action_arguments"])
-            if ("options" not in arguments or arguments != admission["action_arguments"]
-                    or any(value != arguments for value in (
-                        admission.get("request_arguments"), admission.get("request_observation_arguments"),
-                        prepared.get("arguments"), prepared.get("observation_arguments")))):
+            raw, body, checks, _ = read
+            arguments = self.validate_arguments(raw)
+            if arguments != raw or "options" not in arguments:
                 return None
-            if "public_review" in arguments:
-                validate_public_projection(arguments)
-            output = admission["receipt_output"]
-            body = output["provider_request_body"]
-            body_hash = canonical_sha256(body)
-            expected = {"provider_envelope_sha256": body_hash}
-            if (output.get("verification_scope") != "research_artifact_only"
-                    or output.get("external_state_verified") is not False
-                    or body_hash != output.get("provider_request_body_sha256")
-                    or admission.get("request_expected_proof") != expected
-                    or prepared.get("expected_proof") != expected
-                    or body.get("tools") != [{"search_context_size": "low", "type": "web_search"}]
-                    or body.get("store") is not False
-                    or body.get("input") != [{"content":
-                        f"Te onderzoeken onderwerpen: {', '.join(arguments['options'])}\n\n{arguments['question']}",
-                        "role": "user", "type": "message"}]
-                    or any(key in output for key in ("result", "research_artifact"))
-                    or any(key in failed for key in ("proof", "dispatch", "result", "research_artifact"))
-                    or prepared.get("tool_configuration_sha256") != admission.get("request_tool_configuration_sha256")
-                    or re.fullmatch(r"[0-9a-f]{64}", str(admission.get("request_tool_configuration_sha256"))) is None):
+            self._validate_execution_input(arguments)
+            if body.get("input") != [{"content":
+                    f"Te onderzoeken onderwerpen: {', '.join(arguments['options'])}\n\n{arguments['question']}",
+                    "role": "user", "type": "message"}]:
                 return None
-            checks = output.get("public_input_checks", {})
             if checks.get("policy") not in {"host_constant_public_sources", "abstract-projection-host-checks-v1"}:
                 return None
         except (ConversationConflict, ConversationActionInputRejected, KeyError, TypeError, ValueError, AttributeError):
@@ -386,67 +346,24 @@ class OwnerResearchContinuationTool(NativeResearchTool):
         check_cancellation()
         authorize(turn)
         try:
-            if ([event.event_type for event in events] != [
-                    "TOOL_REQUEST_ADMITTED", "TOOL_PREPARED", "RECOVERY_FAILED"]
-                    or any(canonical_sha256(event.payload) != event.payload_sha256 for event in events)):
-                return None
-            operation = events[0].payload["checkpoint"]["operation_id"]
-            if events[0].thread_id != "tool:" + operation:
-                return None
-            for index, event in enumerate(events, 1):
-                checkpoint = event.payload["checkpoint"]
-                if (event.sequence != index or checkpoint["revision"] != index
-                        or checkpoint["operation_id"] != operation
-                        or event.thread_id != events[0].thread_id
-                        or (index > 1 and event.occurred_at < events[index - 2].occurred_at)):
-                    return None
-            admission, prepared, failed = (event.payload["data"] for event in events)
             output_error = hashlib.sha256(
                 b"ConversationModelError: conversation provider exceeded the runtime output budget"
             ).hexdigest()
-            if (admission.get("action_name") != "research_current_options"
-                    or admission.get("principal_id") != turn.principal_id
-                    or admission.get("conversation_id") != turn.conversation_id
-                    or admission.get("source_message_id") != turn.message_id
-                    or admission.get("execution_namespace") != namespace
-                    or admission.get("request_tool_name") != self.tool_name
-                    or admission.get("request_observation_tool_name") != self.tool_name
-                    or prepared.get("tool_name") != self.tool_name
-                    or prepared.get("observation_tool_name") != self.tool_name
-                    or events[-1].payload["checkpoint"].get("status") != "failed"
-                    or failed.get("error_fingerprint") != output_error):
+            read = native_text().model_failed_read(self, turn, events, namespace, None, output_error)
+            if read is None:
                 return None
+            raw, body, checks, failed = read
             usage = ConversationModelUsage.from_wire(failed["model_usage"])
             if (usage.measurement != "measured" or usage.model_attempts != 1
                     or usage.input_tokens <= 0 or usage.output_tokens <= 0):
                 return None
-            arguments = self.validate_arguments(admission["action_arguments"])
+            arguments = self.validate_arguments(raw)
             self._validate_execution_input(arguments)
-            if ("options" not in arguments or arguments != admission["action_arguments"]
-                    or any(value != arguments for value in (
-                        admission.get("request_arguments"), admission.get("request_observation_arguments"),
-                        prepared.get("arguments"), prepared.get("observation_arguments")))):
-                return None
-            output = admission["receipt_output"]
-            body = output["provider_request_body"]
-            body_hash = canonical_sha256(body)
-            expected = {"provider_envelope_sha256": body_hash}
-            configuration = self._configuration_sha256()
-            if (output.get("verification_scope") != "research_artifact_only"
-                    or output.get("external_state_verified") is not False
-                    or output.get("public_input_checks") != {"policy": "ordinary_requested_research"}
-                    or body_hash != output.get("provider_request_body_sha256")
-                    or admission.get("request_expected_proof") != expected
-                    or prepared.get("expected_proof") != expected
+            if (arguments != raw or "options" not in arguments
+                    or checks != {"policy": "ordinary_requested_research"}
                     or body != self.research.research_request_payload(
                         question=arguments["question"], options=tuple(arguments["options"]),
-                        **self._mode(arguments))
-                    or body.get("tools") != [{"search_context_size": "low", "type": "web_search"}]
-                    or body.get("store") is not False
-                    or any(key in output for key in ("result", "research_artifact"))
-                    or any(key in failed for key in ("proof", "dispatch", "result", "research_artifact"))
-                    or prepared.get("tool_configuration_sha256") != configuration
-                    or admission.get("request_tool_configuration_sha256") != configuration):
+                        **self._mode(arguments))):
                 return None
         except (ConversationConflict, ConversationActionInputRejected, KeyError, TypeError, ValueError, AttributeError):
             return None

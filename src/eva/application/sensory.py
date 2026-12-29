@@ -3,26 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
-import re
+from datetime import datetime
 import threading
 from typing import Callable, Protocol, runtime_checkable
 
+from eva.application.task_runtime import engine
 from eva.contracts.base import JsonValue, validate_json_value
 
 
 def source_event_time(value: object) -> datetime | None:
     """Preserve subsecond ordering without interpreting a missing zone as local time."""
-    if not isinstance(value, str) or not re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,6})?"
-        r"(?:Z|[+-][0-9]{2}:[0-5][0-9])", value,
-    ):
-        return None
-    try:
-        stamp = datetime.fromisoformat(value)
-        return stamp.astimezone(UTC) if stamp.tzinfo is not None else None
-    except (ValueError, OverflowError):
-        return None
+    return engine().sensor_time(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,13 +43,7 @@ class SensoryAttentionSource:
     coverage: str
 
     def __post_init__(self):
-        import re
-        if (any(not isinstance(v, str) or not v or len(v) > 255 for v in
-                (self.source, self.event_type, self.selector_key, self.selector_value, self.coverage))
-                or not self.selector_key.isidentifier() or len(self.selector_key) > 80
-                or not isinstance(self.configuration_sha256, str)
-                or re.fullmatch(r"[0-9a-f]{64}", self.configuration_sha256) is None):
-            raise ValueError("source attention coverage is invalid")
+        engine().sensor_validate_source(self)
 
     def to_payload(self):
         from dataclasses import asdict

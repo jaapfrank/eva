@@ -6,69 +6,17 @@ import inspect
 import re
 import subprocess
 
+
 def _execution_chain(rows, task_id, scope_sha256, identity_sha256, *, strict=False):
     """Select the unique retained root-to-leaf chain, including ancestors."""
-    by_id = {row["work_id"]: row for row in rows}
-    if len(by_id) != len(rows):
-        raise ValueError("application continuation has duplicate work")
-    original = by_id.get(task_id)
-    if original is None:
-        raise ValueError("application task is unavailable")
-    spec = original["spec_payload"]
-    source = spec["source"]
-    identity = {key: source[key] for key in ("tenant_id", "installation_id", "principal_id")}
-    if identity_sha256(identity) != scope_sha256:
-        raise ValueError("application source differs")
-    current, ancestors = original, set()
-    fields = ("execution_id", "source", "source_ingress_sha256", "grant",
-              "owner_principal_id", "principal_binding_id", "audience", "episode_id", "contract", "task")
-    def follows(child, parent):
-        return (type(child.get("generation")) is int
-                and type(parent.get("generation")) is int
-                and child["generation"] == parent["generation"] + 1
-                and all(child.get(key) == parent.get(key) == spec.get(key) for key in fields))
-    while current["spec_payload"].get("parent_task_id") in by_id:
-        if current["work_id"] in ancestors:
-            raise ValueError("application continuation cycle")
-        ancestors.add(current["work_id"])
-        parent = by_id[current["spec_payload"]["parent_task_id"]]
-        if not follows(current["spec_payload"], parent["spec_payload"]):
-            raise ValueError("application continuation authority differs")
-        current = parent
-    if type(current["spec_payload"].get("generation")) is not int or current["spec_payload"]["generation"] != 1:
-        raise ValueError("application continuation root is missing")
-    chain, visited = [], set()
-    while True:
-        if current["work_id"] in visited:
-            raise ValueError("application continuation cycle")
-        visited.add(current["work_id"])
-        chain.append(current)
-        if current["stop_requested_at"] is not None or current["state"] == "stopped":
-            return chain
-        children = []
-        for row in rows:
-            child = row["spec_payload"]
-            if child.get("parent_task_id") != current["work_id"]:
-                continue
-            if not follows(child, current["spec_payload"]):
-                continue
-            children.append(row)
-        if len(children) > 1:
-            raise ValueError("application continuation is ambiguous")
-        if not children:
-            if task_id not in visited or (strict and len(visited) != len(rows)):
-                raise ValueError("application continuation is not one validated chain")
-            return chain
-        current = children[0]
+    from eva.application.task_runtime import engine
+    return engine().component_execution(rows, task_id, scope_sha256, identity_sha256, strict)[0]
 
 
 def _execution_completion_state(rows, task_id, scope_sha256, identity_sha256):
     """A typed same-execution resume may finish retained work; a stop still wins."""
-    chain = _execution_chain(rows, task_id, scope_sha256, identity_sha256)
-    if any(row["stop_requested_at"] is not None or row["state"] == "stopped" for row in chain):
-        return "cancelled"
-    return "ready" if chain[-1]["state"] in {"succeeded", "verified"} else "waiting"
-
+    from eva.application.task_runtime import engine
+    return engine().component_execution(rows, task_id, scope_sha256, identity_sha256, False)[1]
 
 
 def _physical_usage_events(journal, accounting_turn):
@@ -93,103 +41,8 @@ def _physical_usage_events(journal, accounting_turn):
 
 def _physical_ancestor_usage(row, usage, events, supplement):
     """Supplement failed accounting only; never change a journal or outcome."""
-    from eva.application.conversation import ConversationModelUsage
-    from eva.contracts.canonical_json import canonical_sha256
-    from eva.contracts.delegated_work import DelegatedWorkUsage
-    spec = row["spec_payload"]
-    snapshot = {key: row[key] for key in ("work_id", "state", "call_id", "usage_payload")}
-    snapshot.update(spec_sha256=canonical_sha256(spec),
-                    usage_sha256=bytes(row["usage_sha256"]).hex())
-    if (row["state"] not in {"failed", "ambiguous"} or not row["call_id"]
-            or row["stop_requested_at"] is not None or usage.measurement != "partial"
-            or supplement["work_id"] != row["work_id"]
-            or supplement["snapshot_sha256"] != canonical_sha256(snapshot)
-            or supplement["journal_sha256"] != canonical_sha256(events)
-            or bytes(row["usage_sha256"]).hex() != canonical_sha256(row["usage_payload"])):
-        raise ValueError("physical usage ancestor snapshot differs")
-    requests = {}
-    for event in events:
-        request_id = event["data"].get("request_id")
-        if not isinstance(request_id, str) or not request_id:
-            raise ValueError("physical usage journal identity invalid")
-        values = requests.setdefault(request_id, {})
-        if event["event_type"] in values:
-            raise ValueError("physical usage journal duplicate")
-        values[event["event_type"]] = event["data"]
-    physical = supplement["requests"]
-    bindings = supplement["request_bindings"]
-    if (not isinstance(bindings, list) or any(not isinstance(item, dict)
-            or set(item) != {"journal_request_id", "physical_request_id", "response_tool_calls"}
-            or any(not isinstance(item[key], str) or not item[key]
-                   for key in ("journal_request_id", "physical_request_id"))
-            or type(item["response_tool_calls"]) is not int or item["response_tool_calls"] < 0
-            for item in bindings)):
-        raise ValueError("physical usage request mapping invalid")
-    mapping = {item["physical_request_id"]: item["journal_request_id"] for item in bindings}
-    if (len(mapping) != len(bindings) or len(set(mapping.values())) != len(bindings)
-            or len({item["request_id"] for item in physical}) != len(physical)
-            or {item["request_id"] for item in physical} != set(mapping)
-            or set(mapping.values()) != set(requests)):
-        raise ValueError("physical usage request set differs")
-    tool_counts = {item["physical_request_id"]: item["response_tool_calls"] for item in bindings}
-    source = spec["source"]
-    scope = canonical_sha256({key: source[key] for key in
-                             ("tenant_id", "installation_id", "principal_id")})
-    measured, known, missing = [], [], 0
-    for item in physical:
-        identity, raw = item["identity"], item["usage"]
-        pair = requests[mapping[item["request_id"]]]
-        recorded = pair.get("CONVERSATION_MODEL_RECORDED")
-        if ("CONVERSATION_MODEL_ADMITTED" not in pair or recorded is None
-                or identity.get("task_id") != row["work_id"]
-                or identity.get("scope_sha256") != scope
-                or identity.get("source_ingress_sha256") != spec["source_ingress_sha256"]
-                or any(identity.get(key) != source[key] for key in ("conversation_id", "message_id"))
-                or item["runtime_projection"]["release"]["model_profile_release_sha256"]
-                    != spec["model_profile_release_sha256"]
-                or item["model"] != supplement["model"]
-                or item["role"] != supplement["role"]
-                or item["reasoning_effort"] != supplement["reasoning_effort"]
-                or item["role"] != "work"):
-            raise ValueError("physical usage request binding differs")
-        native = ConversationModelUsage.from_wire(recorded["usage"])
-        if (set(raw) != {"input_tokens", "output_tokens", "total_tokens"}
-                or any(type(value) is not int or value < 0 for value in raw.values())
-                or raw["total_tokens"] != raw["input_tokens"] + raw["output_tokens"]):
-            raise ValueError("physical usage counters invalid")
-        if native.measurement == "measured":
-            if (native.model_attempts != 1 or native.tool_calls != tool_counts[item["request_id"]]
-                    or native.input_tokens != raw["input_tokens"]
-                    or native.output_tokens != raw["output_tokens"]):
-                raise ValueError("physical usage known request differs")
-            known.append(native)
-        elif (native.measurement == "unmeasured" and recorded.get("outcome") == "failed"
-                and recorded.get("local_stream_closed") is True
-                and tool_counts[item["request_id"]] == 0):
-            missing += 1
-        else:
-            raise ValueError("physical usage is not a closed failed request")
-        measured.append(ConversationModelUsage.measured(
-            tool_calls=native.tool_calls if native.measurement == "measured" else 0,
-            input_tokens=raw["input_tokens"], output_tokens=raw["output_tokens"]))
-    original = DelegatedWorkUsage.model_validate(row["usage_payload"])
-    known_usage = ConversationModelUsage.aggregate(tuple(known))
-    if (not missing or original.measurement == "unmeasured"
-            or original.input_tokens != known_usage.input_tokens
-            or original.output_tokens != known_usage.output_tokens
-            or original.completed_model_responses != len(physical)
-            or original.tool_calls is None
-            or usage.model_attempts != len(physical)
-            or usage.input_tokens != known_usage.input_tokens
-            or usage.output_tokens != known_usage.output_tokens):
-        raise ValueError("physical usage retained known totals differ")
-    model = ConversationModelUsage.aggregate(tuple(measured))
-    # Physical response usage does not prove unjournaled tool execution or cost.
-    terminal = original.model_copy(update={
-        "measurement": "partial", "completed_model_responses": len(physical),
-        "input_tokens": model.input_tokens, "output_tokens": model.output_tokens,
-        "total_tokens": model.input_tokens + model.output_tokens, "cost_usd_micros": None})
-    return model, terminal
+    from eva.application.task_runtime import engine
+    return engine().component_ancestor_usage(row, usage, events, supplement)
 
 
 def _load_physical_usage_attestation(reference):
@@ -238,94 +91,26 @@ def _load_physical_usage_attestation(reference):
 def _execution_usage(chain, journal, source_turn, *, active=False, physical_usage=()):
     """Read each real work journal once; retain unknown and old terminal payloads."""
     from eva.adapters.postgres.background_model_journal import BackgroundModelJournal
-    from eva.application.conversation import ConversationModelUsage
-    from eva.contracts.canonical_json import canonical_sha256
-    from eva.contracts.delegated_work import DelegatedWorkUsage
-    supplied = {item["work_id"]: item for item in physical_usage}
-    if len(supplied) != len(physical_usage):
-        raise ValueError("duplicate physical usage ancestor")
-    chain_ids = {row["work_id"] for row in chain}
-    supplements = {key: value for key, value in supplied.items() if key in chain_ids}
-    if (supplements and (active or chain[-1]["state"] not in {"succeeded", "verified"}
-                or not set(supplements) <= {row["work_id"] for row in chain[:-1]})):
-        raise ValueError("physical usage requires a genuinely completed successor")
-    usages, terminal = [], []
-    for index, row in enumerate(chain):
-        usage = BackgroundModelJournal(journal, source_turn, work_id=row["work_id"]).model_usage(source_turn)
-        if row["work_id"] in supplements:
-            accounting = BackgroundModelJournal(journal, source_turn, work_id=row["work_id"])
-            events = _physical_usage_events(journal, accounting._accounting)
-            usage, retained = _physical_ancestor_usage(
-                row, usage, events, supplements[row["work_id"]])
-            usages.append(usage)
-            terminal.append(retained)
-            continue
-        if usage.measurement != "measured":
-            raise ValueError("execution journal usage is incomplete")
-        usages.append(usage)
-        if active and index == len(chain) - 1:
-            continue
-        payload, digest = row["usage_payload"], row["usage_sha256"]
-        if payload is None or digest is None or bytes(digest).hex() != canonical_sha256(payload):
-            raise ValueError("execution terminal usage is not retained")
-        retained = DelegatedWorkUsage.model_validate(payload)
-        if (retained.measurement == "unmeasured"
-                or any(getattr(retained, k) is None for k in
-                       ("completed_model_responses", "tool_calls", "input_tokens", "output_tokens", "total_tokens"))
-                or retained.input_tokens != usage.input_tokens or retained.output_tokens != usage.output_tokens):
-            raise ValueError("execution terminal usage is incomplete or differs")
-        terminal.append(retained)
-    model = ConversationModelUsage.aggregate(tuple(usages))
-    if active:
-        return model, None
-    fields = ("completed_model_responses", "tool_calls", "input_tokens", "output_tokens", "total_tokens", "cost_usd_micros")
-    totals = {key: (sum(getattr(value, key) for value in terminal)
-                    if all(getattr(value, key) is not None for value in terminal) else None)
-              for key in fields}
-    retained = DelegatedWorkUsage(contract="DelegatedWorkUsage/v1", schema_version=1,
-        measurement="measured" if all(value.measurement == "measured" for value in terminal) else "partial", **totals)
-    return model, retained.model_dump(mode="json")
+    from eva.application.task_runtime import engine
+
+    def read(work_id, include_events):
+        accounting = BackgroundModelJournal(journal, source_turn, work_id=work_id)
+        usage = accounting.model_usage(source_turn)
+        events = _physical_usage_events(journal, accounting._accounting) if include_events else None
+        return usage, events
+
+    return engine().component_usage_summary(chain, read, active, physical_usage)
 
 
 def _registered_lifecycle_origin(origin, spec, turn, scope_sha256):
     """Recognize a pre-admission technical record, never a fictitious initiative."""
-    import hashlib
-    from eva.contracts.canonical_json import canonical_sha256
-    if not isinstance(origin, dict):
-        return False
-    if (origin.get('kind') != 'registered_lifecycle_technical_probe'
-            or origin.get('stage') != 'construction'
-            or any(origin.get(k) is not False for k in (
-                'ownerAuthoredText', 'selfChosenInitiative', 'foreground_contact_used'))):
-        return False
-    for key in ('registration_sha256', 'resources_sha256', 'runtime_admission_sha256',
-                'input_sha256', 'scope_sha256'):
-        value = origin.get(key)
-        if not isinstance(value, str) or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
-            return False
-    source = spec['source']
-    actor = origin.get('actor', {})
-    identity = origin.get('identity', {})
-    return (origin['scope_sha256'] == scope_sha256
-        and canonical_sha256({k: source[k] for k in ('tenant_id', 'installation_id', 'principal_id')}) == scope_sha256
-        and all(actor.get(k) == source[k] for k in ('tenant_id', 'installation_id', 'principal_id'))
-        and actor.get('principal_id') == spec['owner_principal_id']
-        and actor.get('principal_binding_id') == spec['principal_binding_id']
-        and identity.get('task_id') == spec['work_id']
-        and all(identity.get(k) == source[k] for k in ('conversation_id', 'message_id'))
-        and identity.get('source_ingress_sha256') == spec['source_ingress_sha256']
-        and origin.get('spec_sha256') == canonical_sha256(spec)
-        and origin.get('task_sha256') == hashlib.sha256(spec['task'].encode()).hexdigest()
-        and origin.get('project_id') == turn.project_id
-        and turn.project_id in (
-            'component-work-evaluation:' + origin['registration_sha256'] + ':construction',
-            'component-work-strategy:' + origin['registration_sha256']))
+    from eva.application.task_runtime import engine
+    return engine().component_lifecycle_origin(origin, spec, turn, scope_sha256)
 
 
 # Executed inside the existing core so database credentials stay there. Only
 # status, stop and lock metadata are read; no conversation content is returned.
-_READINESS = (inspect.getsource(_execution_chain) + inspect.getsource(_execution_completion_state)
-              + inspect.getsource(_physical_usage_events) + inspect.getsource(_physical_ancestor_usage)
+_READINESS = (inspect.getsource(_physical_usage_events)
               + inspect.getsource(_execution_usage) + inspect.getsource(_registered_lifecycle_origin)) + r'''
 import json,sys,sqlalchemy as sa
 from uuid import UUID
@@ -343,8 +128,8 @@ try:
   original=c.execute(sa.select(work.c.spec_payload).where(work.c.work_id==request['task_id'])).scalar_one_or_none()
   if original is None:raise ValueError('application task is unavailable')
   rows=c.execute(sa.select(work.c.work_id,work.c.call_id,work.c.state,work.c.stop_requested_at,work.c.spec_payload,work.c.retention_until,work.c.usage_payload,work.c.usage_sha256).where(work.c.spec_payload['execution_id'].astext==original['execution_id'])).mappings().all()
-  state=_execution_completion_state(rows,request['task_id'],request['scope_sha256'],canonical_sha256)
-  chain=_execution_chain(rows,request['task_id'],request['scope_sha256'],canonical_sha256,
+  from eva.application.task_runtime import engine
+  chain,state=engine().component_execution(rows,request['task_id'],request['scope_sha256'],canonical_sha256,
    strict=bool(request.get('include_binding') or request.get('include_usage') or request.get('include_active_usage')))
   root,leaf=chain[0]['spec_payload'],chain[-1]
   if request.get('include_binding') or request.get('include_usage') or request.get('include_active_usage'):

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 from uuid import UUID
@@ -17,6 +16,7 @@ if TYPE_CHECKING:
 
 from pydantic import Field, StringConstraints, model_validator
 
+from eva.adapters.local_tokenizer import native_text
 from eva.adapters.credentials.runtime_files import read_private_runtime_file_bytes
 from eva.application.memory_audience import HouseholdConsentReference
 from eva.contracts.base import Identifier, Sha256, Timestamp, Version1Contract
@@ -45,10 +45,7 @@ class HouseholdVoicePolicy(Version1Contract):
 
     @model_validator(mode="after")
     def validate_bindings(self):
-        if len(set(self.devices.values())) != len(self.devices):
-            raise ValueError("Household voice devices must be unique")
-        if self.effective_at >= self.expires_at:
-            raise ValueError("Household voice authority has no valid lifetime")
+        native_text().voice_policy_devices(self.devices, self.effective_at, self.expires_at)
         return self
 
 
@@ -82,9 +79,9 @@ class HouseholdVoiceAuthority:
         if (canonical_sha256(actual.model_dump(mode="json")) != self._hash
                 or identity.state != "current"
                 or canonical_sha256(identity.model_dump(mode="json")) != actual.identity_sha256
-                or hashlib.sha256(token.encode()).hexdigest() != actual.token_sha256):
+                or not native_text().voice_authority_token(token, actual.token_sha256)):
             raise ValueError("Household voice authority is no longer current")
-        if actual.state != "enabled" or not actual.effective_at <= stamp < actual.expires_at:
+        if not native_text().voice_policy_active(actual, stamp):
             if allow_inactive:
                 return False
             raise ValueError("Household voice authority is no longer current")
@@ -96,12 +93,10 @@ class HouseholdVoiceAuthority:
             self.validate_current()
         except (RuntimeError, ValueError, OSError):
             return None
-        if (now.tzinfo is None or household_id != self.policy.household_id
-                or principal_id not in {"household-device:" + value
-                                        for value in self.policy.devices.values()}):
+        if now.tzinfo is None or not isinstance(principal_id, str) or not isinstance(household_id, str):
             return None
         stamp = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if not self.policy.effective_at <= stamp < self.policy.expires_at:
+        if not native_text().voice_policy_member(self.policy, stamp, principal_id, household_id):
             return None
         return HouseholdConsentReference(principal_id=principal_id, household_id=household_id,
                                          operation_id=self.policy.consent_operation_id)
@@ -146,15 +141,14 @@ def load_household_voice_authority(settings, *, runtime_identity, identity_loade
     if now.tzinfo is None:
         raise ValueError("Household voice clock must be timezone aware")
     stamp = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if policy.state != "enabled" or not policy.effective_at <= stamp < policy.expires_at:
+    if not native_text().voice_policy_active(policy, stamp):
         return None
     token_path = settings.household_voice_token_file
     if token_path is None:
         raise ValueError("Household voice requires a private integration token file")
     token = read_private_runtime_file_bytes(
         token_path, setting_name="EVA_HOUSEHOLD_VOICE_TOKEN_FILE").decode().strip()
-    if (not token or len(token) > 4096 or any(ord(c) < 33 or ord(c) > 126 for c in token)
-            or hashlib.sha256(token.encode()).hexdigest() != policy.token_sha256):
+    if not native_text().voice_authority_token(token, policy.token_sha256):
         raise ValueError("Household voice integration token is invalid")
     authority = HouseholdVoiceAuthority(path=path, token_path=token_path, policy=policy,
                                         token=token, identity_loader=identity_loader, clock=clock)

@@ -880,3 +880,34 @@ def test_nested_source_navigation_is_bounded_and_does_not_create_authority(field
         'tool_id': forged['result']['reader']['tool_id']}, 'pointer': '/response_json', 'guidance': 'invented'}
     with pytest.raises(ConversationModelError):
         PydanticConversationModel._receipt_presentation(replace(receipt, model_output=forged))
+
+
+def test_repeated_pages_share_encoding_only_inside_one_verified_read(monkeypatch):
+    from eva.adapters.postgres import connector_results as results
+
+    words = ["één", "📅", "pagina"]
+    original = results._encoded
+    encoded = []
+
+    def counted(value):
+        if value == words:
+            encoded.append(value)
+        return original(value)
+
+    raw = original({"a/b~": words})
+    digest = hashlib.sha256(raw).hexdigest()
+    reader = results.READER_PREFIX + "c"*64 + ":" + digest
+    port = object.__new__(ConnectorResults)
+    fetched = []
+    monkeypatch.setattr(results, "_encoded", counted)
+    monkeypatch.setattr(port, "_bytes", lambda key: (fetched.append(key) or raw, digest))
+    args = {"pointer": "/a~1b~0", "limit": 4, "offset": 0, "query": None}
+    batch = {"selections": [dict(args, offset=i*4) for i in range(8)]}
+    for _ in range(2):
+        result = port.read(reader, batch)
+        assert "".join(page["text"] for page in result["pages"]) == original(words).decode()
+    assert len(encoded) == len(fetched) == 2
+    assert port.read(reader, {**args, "pointer": "/a~1b~0/١"})["text"] == "📅"
+    with pytest.raises(ConversationConflict, match="selection bounds"):
+        port.read(reader, {"selections": [args, dict(args, limit=True)]})
+    assert len(fetched) == 3

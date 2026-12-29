@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, ordinary_length
+from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, native_text, ordinary_length
 from eva.adapters.model.tool_namespaces import direct_tool_hints, phase_catalog, preference_for_turn, presentation_rules
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
 from eva.application.character_style import PRIVATE_FILE, profile_reader, dialogue_direction, has_selected_style, personal_style, resolve_character
@@ -1695,34 +1695,14 @@ class PydanticConversationModel:
         available_actions, discovery_guidance, self_context = phase_catalog(
             available_actions, self._discoverable_action_names, receipts, preferred, background, self_context, turn)
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
-        offer_memory = not guest and not social and (not receipts or all(
-            receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts))
-        offer_tools = offer_memory or bool(available_actions)
-        pydantic_catalog = (
-            tuple(
-                [action_tools[name] for name in available_actions]
-                + ([_MEMORY_SEARCH_TOOL] if offer_memory else [])
-            )
-            if offer_tools
-            else ()
-        )
+        pydantic_catalog, offer_memory = native_text().model_tools(
+            available_actions, action_tools, receipts, not guest and not social,
+            SPEAK_DESCRIPTOR.name, _MEMORY_SEARCH_TOOL)
         if current_voice_context() is not None and SPEAK_DESCRIPTOR.name in available_actions:
             pydantic_catalog = tuple(_voice_preamble_tool(tool) for tool in pydantic_catalog)
         prompt = conversation_prompt(turn)
-        selected_recent = recent_messages[-12:]
-        # Unanswered retries can follow the latest assistant proposal. Keep that
-        # proposal, its preceding user message and every subsequent message.
-        # Runtime history uses display labels (Eva/Jaap/unknown speaker); API
-        # histories may use assistant/user. Preserve both representations.
-        last_assistant = next((i for i in range(len(selected_recent) - 1, -1, -1)
-                               if selected_recent[i].role.casefold() in {"assistant", "eva"}), None)
-        protected_start = last_assistant
-        if protected_start is not None:
-            while (protected_start > 0
-                   and selected_recent[protected_start].role.casefold() in {"assistant", "eva"}):
-                protected_start -= 1
-        minimum_recent = (2 if protected_start is None else
-                          max(2, len(selected_recent) - protected_start))
+        selected_recent = window = recent_messages[-12:]
+        shorter_windows = iter(native_text().model_history(window))
         omitted = False
         local_reads_deferred = False
         scene = conversation_scene(turn, guest=guest, social=social, after_action=bool(receipts))
@@ -1777,12 +1757,10 @@ class PydanticConversationModel:
                 # Keep the latest exchange intact: a short confirmation must not
                 # lose the proposal it refers to. Never trim identity, current
                 # input, recalled facts, active work or the latest tool receipt.
-                if len(selected_recent) <= minimum_recent:
+                start = next(shorter_windows, None)
+                if start is None:
                     raise
-                selected_recent = selected_recent[1:]
-                while (len(selected_recent) > minimum_recent
-                       and selected_recent[0].role.casefold() in {"assistant", "eva"}):
-                    selected_recent = selected_recent[1:]
+                selected_recent = window[start:]
                 omitted = True
         if read_overview and archive is not None and completed_action is not None:
             prior_actions = self._retain_working_reads(receipts, prior_actions, completed_action,

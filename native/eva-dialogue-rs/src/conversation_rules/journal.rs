@@ -1,0 +1,333 @@
+//! Durable conversation identity, replay and accounting. A missing terminal
+//! measurement is an unknown attempt, never a measured zero-token response.
+use super::*;
+const CONV: &str = "eva.application.conversation";
+const ID: &[&str] = &["conversation_id", "message_id", "principal_id"];
+
+pub(super) fn wire<'p>(d: &Obj<'p>, key: &str, class: &str) -> PyResult<Obj<'p>> {
+    let ty = d.py().import(CONV)?.getattr(class)?;
+    if d.contains(key)? {
+        ty.call_method1("from_wire", (d.get_item(key)?,))
+    } else {
+        ty.call_method0("unmeasured")
+    }
+}
+
+#[pyfunction]
+pub(super) fn conversation_compaction<'p>(data: &Obj<'p>) -> PyResult<Obj<'p>> {
+    let py = data.py();
+    let proof = checked(
+        py,
+        py.import("eva.application.memory_source_lifecycle")?
+            .call_method1("compaction_proof_from_data", (get(data, "content_compaction")?,)),
+        "conversation content compaction proof is invalid",
+    )?;
+    require(!data.contains("text")?, py, "conversation text and compaction proof coexist")?;
+    let kind = get(data, "kind")?;
+    if kind.eq("conversation_reply")? {
+        require(
+            get(data, "text_sha256")?.eq(proof.getattr("reply_text_sha256")?)?,
+            py,
+            "compacted conversation reply hash differs",
+        )?;
+    } else {
+        require(
+            kind.eq("conversation_ingress")? && !data.contains("text_sha256")?,
+            py,
+            "compacted conversation ingress fields differ",
+        )?;
+    }
+    Ok(proof)
+}
+
+#[pyfunction]
+pub(super) fn conversation_usage<'p>(rows: &Obj<'p>) -> PyResult<Obj<'p>> {
+    use std::collections::HashMap;
+    let py = rows.py();
+    let mut requests = HashMap::<String, (bool, Option<Obj<'p>>)>::new();
+    for row in rows.try_iter()? {
+        let row = row?;
+        let data = row.getattr("data")?;
+        let id = get(&data, "request_id")?;
+        require(string(&id)?, py, "model usage request identity is invalid")?;
+        let (admitted, recorded) = requests.entry(id.extract()?).or_default();
+        let kind = row.getattr("event_type")?;
+        if kind.eq("CONVERSATION_MODEL_ADMITTED")? {
+            require(!*admitted, py, "model usage has duplicate events")?;
+            *admitted = true;
+        } else if kind.eq("CONVERSATION_MODEL_RECORDED")? {
+            require(recorded.is_none(), py, "model usage has duplicate events")?;
+            *recorded = Some(data);
+        } else {
+            return fail(py, "model usage has unknown event");
+        }
+    }
+    let ty = py.import(CONV)?.getattr("ConversationModelUsage")?;
+    if requests.is_empty() {
+        return ty.call_method0("unmeasured");
+    }
+    let mut partial = false;
+    let mut totals = [0u128; 4];
+    for (admitted, recorded) in requests.into_values() {
+        require(admitted, py, "model usage has no admission")?;
+        if let Some(record) = recorded {
+            let usage = checked(
+                py,
+                ty.call_method1("from_wire", (get(&record, "usage")?,)),
+                "model request usage is invalid",
+            )?;
+            let measurement = usage.getattr("measurement")?;
+            if !measurement.eq("unmeasured")? {
+                partial |= measurement.eq("partial")?;
+                for (n, key) in
+                    totals.iter_mut().zip(["model_attempts", "tool_calls", "input_tokens", "output_tokens"])
+                {
+                    *n = n
+                        .checked_add(usage.getattr(key)?.extract::<u128>()?)
+                        .ok_or_else(|| PyValueError::new_err("model usage overflow"))?;
+                }
+                continue;
+            }
+        }
+        partial = true;
+        totals[0] += 1;
+    }
+    let [attempts, tools, input, output] = totals;
+    ty.call1((if partial { "partial" } else { "measured" }, attempts, tools, input, output))
+}
+
+#[pyfunction]
+pub(super) fn conversation_journal_data<'p>(turn: &Obj<'p>, reply: &Obj<'p>) -> PyResult<Dict<'p>> {
+    let py = turn.py();
+    let out = PyDict::new(py);
+    attrs(&out, turn, ID)?;
+    let project = turn.getattr("project_id")?;
+    if !project.is_none() {
+        out.set_item("project_id", project)?;
+    }
+    if !reply.is_none() {
+        out.set_item("kind", "conversation_reply")?;
+        attrs(&out, reply, &["provider", "text", "text_sha256"])?;
+        out.set_item(
+            "evidence_memory_ids",
+            py.import("builtins")?.call_method1("list", (reply.getattr("evidence_memory_ids")?,))?,
+        )?;
+        for key in ["model_usage", "model_timing"] {
+            out.set_item(key, reply.getattr(key)?.call_method0("to_wire")?)?;
+        }
+        let mode = reply.getattr("response_mode")?;
+        if mode.ne("reply")? {
+            out.set_item("response_mode", mode)?;
+        }
+    } else {
+        out.set_item("kind", "conversation_ingress")?;
+        out.set_item("text", turn.getattr("text")?)?;
+        for (attr, key) in [("media_context", "media_context_sha256"), ("reply_context", "reply_context_sha256")] {
+            let context = turn.getattr(attr)?;
+            let digest = if context.is_none() { turn.getattr(key)? } else { context.getattr("context_sha256")? };
+            if !digest.is_none() {
+                out.set_item(key, digest)?;
+            }
+        }
+        if turn.getattr("conversation_id")?.extract::<&str>()?.starts_with("initiative-task:") {
+            out.set_item("origin", "eva_initiative")?;
+        }
+        let binding = turn.getattr("observation_binding")?;
+        if !binding.is_none() {
+            let b = PyDict::new(py);
+            attrs(
+                &b,
+                &binding,
+                &[
+                    "binding_sha256",
+                    "media_sha256",
+                    "media_type",
+                    "observation_id",
+                    "source_ref",
+                    "subject_region_sha256",
+                ],
+            )?;
+            out.set_item("observation_binding", b)?;
+        }
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+pub(super) fn conversation_committed<'p>(turn: &Obj<'p>, events: &Obj<'p>) -> PyResult<Obj<'p>> {
+    let py = turn.py();
+    for i in (0..events.len()?).rev() {
+        let event = events.get_item(i)?;
+        if event.getattr("event_type")?.ne("REPLY_COMMITTED")? {
+            continue;
+        }
+        let payload = event.getattr("payload")?;
+        let bad = "durable conversation reply is malformed";
+        require(payload.is_instance_of::<PyDict>(), py, bad)?;
+        let d = get(&payload, "data")?;
+        require(d.is_instance_of::<PyDict>() && get(&d, "kind")?.eq("conversation_reply")?, py, bad)?;
+        require(
+            same(&d, turn, ID)? && same(&d, turn, &["project_id"])?,
+            py,
+            "durable conversation reply scope differs",
+        )?;
+        let text = get(&d, "text")?;
+        if text.is_none() && get(&d, "content_erasure")?.is_instance_of::<PyDict>() {
+            return fail(py, "conversation reply content was erased");
+        }
+        if d.contains("content_compaction")? {
+            conversation_compaction(&d)?;
+            return fail(py, "conversation reply day text has expired; replay is unavailable");
+        }
+        let evidence = get(&d, "evidence_memory_ids")?;
+        let mode = d.call_method1("get", ("response_mode", "reply"))?;
+        let msg = "durable conversation reply fields are invalid";
+        require(
+            evidence.is_instance_of::<PyList>()
+                && string(&text)?
+                && string(&get(&d, "provider")?)?
+                && (mode.eq("reply")? || mode.eq("silent")?),
+            py,
+            msg,
+        )?;
+        let ids = evidence.cast::<PyList>()?;
+        require(ids.iter().all(|v| v.is_instance_of::<PyString>()), py, msg)?;
+        let args = PyDict::new(py);
+        copy(&args, &d, &["conversation_id", "message_id", "text", "provider"])?;
+        let bad = "durable conversation reply usage is invalid";
+        for (key, class) in
+            [("model_usage", "ConversationModelUsage"), ("model_timing", "ConversationModelTiming")]
+        {
+            args.set_item(key, checked(py, wire(&d, key, class), bad)?)?;
+        }
+        args.set_item("response_mode", mode)?;
+        args.set_item("evidence_memory_ids", ids.to_tuple())?;
+        args.set_item(
+            "generated_at",
+            event.getattr("occurred_at")?.call_method1("strftime", ("%Y-%m-%dT%H:%M:%SZ",))?,
+        )?;
+        let reply = py.import(CONV)?.getattr("GroundedReply")?.call((), Some(&args))?;
+        require(
+            get(&d, "text_sha256")?.eq(reply.getattr("text_sha256")?)?,
+            py,
+            "durable conversation reply hash differs",
+        )?;
+        return Ok(reply);
+    }
+    Ok(py.None().into_bound(py))
+}
+
+fn digest_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+// Caller provides rows in reverse chronological order. Excluding a silent
+// completion must not turn it into apparent speech in later context.
+#[pyfunction]
+pub(super) fn conversation_recent<'p>(
+    engine: &Obj<'p>,
+    turn: &Obj<'p>,
+    rows: &Obj<'p>,
+    limit: usize,
+    exclude: &Obj<'p>,
+) -> PyResult<Bound<'p, PyTuple>> {
+    let py = turn.py();
+    let audience = turn.getattr("audience")?;
+    let household = !audience.is_none() && audience.getattr("kind")?.eq("household")?;
+    let principal = turn.getattr("principal_id")?;
+    let device =
+        principal.extract::<&str>()?.strip_prefix("household-device:").filter(|s| household && digest_id(s));
+    let voice = if let Some(id) = device {
+        let kw = PyDict::new(py);
+        attrs(&kw, turn, &["tenant_id", "installation_id"])?;
+        let ty = py.import("eva.adapters.postgres.voice_requests")?.getattr("PostgresVoiceRequests")?;
+        Some((ty.call((engine,), Some(&kw))?, id))
+    } else {
+        None
+    };
+    let conv = turn.getattr("conversation_id")?;
+    let prefix = format!("{}:request:", conv.extract::<&str>()?);
+    let canonical = py.import("eva.contracts.canonical_json")?.getattr("canonical_sha256")?;
+    let ty = py.import(CONV)?.getattr("RecentConversationMessage")?;
+    let out = PyList::empty(py);
+    for i in (0..rows.len()?).rev() {
+        let row = rows.get_item(i)?;
+        let payload = row.getattr("payload")?;
+        if !payload.is_instance_of::<PyDict>() {
+            continue;
+        }
+        let d = get(&payload, "data")?;
+        if !d.is_instance_of::<PyDict>() || d.contains("content_compaction")? || d.contains("content_erasure")? {
+            continue;
+        }
+        let message = get(&d, "message_id")?;
+        if exclude.is_truthy()? && message.eq(exclude)? {
+            continue;
+        }
+        let kind = row.getattr("event_type")?;
+        let reply = kind.eq("REPLY_COMMITTED")?;
+        if reply && get(&d, "response_mode")?.eq("silent")? {
+            continue;
+        }
+        let text = get(&d, "text")?;
+        if !string(&text)? {
+            continue;
+        }
+        let kw = PyDict::new(py);
+        kw.set_item(
+            "role",
+            if kind.eq("INGRESS_COMMITTED")? {
+                if household {
+                    "Onbekende spreker"
+                } else {
+                    "Gebruiker"
+                }
+            } else {
+                "Eva"
+            },
+        )?;
+        kw.set_item("text", &text)?;
+        kw.set_item(
+            "occurred_at",
+            row.getattr("occurred_at")?.call_method1("strftime", ("%Y-%m-%dT%H:%M:%SZ",))?,
+        )?;
+        kw.set_item("playback_status", py.None())?;
+        if household && reply {
+            kw.set_item("playback_status", "unconfirmed")?;
+            if let Some((store, device_id)) = &voice {
+                if let Some(id) = message
+                    .extract::<&str>()
+                    .ok()
+                    .and_then(|s| s.strip_prefix(prefix.as_str()))
+                    .filter(|s| digest_id(s))
+                {
+                    let digest = py
+                        .import("hashlib")?
+                        .call_method1("sha256", (text.call_method0("encode")?,))?
+                        .call_method0("hexdigest")?;
+                    if get(&d, "text_sha256")?.eq(&digest)? {
+                        let ids = PyDict::new(py);
+                        ids.set_item("device_id", *device_id)?;
+                        ids.set_item("request_id", id)?;
+                        ids.set_item("reply_sha256", digest)?;
+                        let status = store.call_method("playback_status", (), Some(&ids))?;
+                        if !matches!(status.extract::<&str>(), Ok("completed" | "interrupted" | "unconfirmed")) {
+                            return Err(PyValueError::new_err("recent conversation playback status is invalid"));
+                        }
+                        kw.set_item("playback_status", status)?;
+                    }
+                }
+            }
+        }
+        if string(&message)? {
+            let source = PyDict::new(py);
+            source.set_item("conversation_id", &conv)?;
+            source.set_item("message_id", message)?;
+            kw.set_item("source_turn_sha256", canonical.call1((source,))?)?;
+        } else {
+            kw.set_item("source_turn_sha256", py.None())?;
+        }
+        out.append(ty.call((), Some(&kw))?)?;
+    }
+    Ok(out.get_slice(out.len().saturating_sub(limit), out.len()).to_tuple())
+}

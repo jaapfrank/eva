@@ -416,7 +416,7 @@
         },
         {
           "path": "src/eva/operations/identity_pack_lifecycle.py",
-          "sha256": "b9dd8f04e5b3a698910dae73ebc3631725771c5bcc3697e37d2f8b4ee8ec8285"
+          "sha256": "47180823efbbdcdc78b4ec177b09972d7640ffd98b33fe280835bd60cc205f31"
         },
         {
           "path": "src/eva/operations/installer_identity_lifecycle.py",
@@ -424,7 +424,11 @@
         },
         {
           "path": "src/eva/operations/installer_secret_store.py",
-          "sha256": "21411dc898199398e8529ff536d188d3474573ba652c25d1fc32b440ab8db9f3"
+          "sha256": "c5c815c23ac274fe06c0bb269be92553f211c72fb2ea1b63bae511a9135bbc29"
+        },
+        {
+          "path": "src/eva/operations/private_file_owner.py",
+          "sha256": "0faf006780eef06fb79091dabb5a3b559a8e798800215b7814643fed61879001"
         }
       ],
       "historicalSources": [

@@ -710,3 +710,46 @@ def test_speaker_match_uses_same_inclusive_deadline(service, monkeypatch, stamp,
     monkeypatch.setattr(routing, "time", Mock(monotonic=Mock(return_value=111.11 + age)))
     service._latest_live_speaker_match = (stamp, {"status": "household_voice_candidate"})
     assert (service._recent_live_speaker_match(max_age_s=35.) is not None) is allowed
+
+
+def test_reconnecting_with_a_new_session_cannot_claim_the_same_wake(service, monkeypatch):
+    monkeypatch.setattr(routing, "_FIRST_SAMPLE_GRACE_S", 0)
+    assert speaker(service)
+    first = start(service)
+    assert delegate(service, first, "Wat is mijn planning?") == "Bevestigd."
+    routing.bind_live_call_client(service, session_id="wall-reconnected", client_id="wall")
+    second = CodexVoiceCall("wall-reconnected", lambda: None)
+    assert delegate(service, second, "Wat is mijn planning?") == "Bevestigd."
+    assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "guest"}
+    assert speaker(service)
+    assert delegate(service, second, "En mijn agenda?") == "Bevestigd."
+    assert service._try_core_conversation_turn.call_args.kwargs == {"audience_mode": "owner"}
+
+
+def test_rebinding_session_id_does_not_replay_an_earlier_private_answer(service):
+    service._try_core_conversation_turn.side_effect = [("Vorige afspraak", None), ("Andere afspraak", None)]
+    first = start(service)
+    assert speaker(service)
+    assert delegate(service, first) == "Vorige afspraak"
+    second = start(service)
+    assert second.session_id == first.session_id and speaker(service)
+    assert delegate(service, second) == "Andere afspraak"
+    assert service._try_core_conversation_turn.call_count == 2
+
+
+def test_disconnection_during_speaker_lookup_blocks_submission(service):
+    from eva.operations.spoken_continuation import DISCONNECTED
+
+    call = start(service)
+    closed = Event()
+
+    def prepare(*args, **kwargs):
+        closed.set()
+        return "Zet de verwarming lager", "owner", None
+
+    token = DISCONNECTED.set(closed)
+    try:
+        assert routing.live_codex_reply(service, call, "Zet de verwarming lager", prepare, timeout=1) != "Bevestigd."
+    finally:
+        DISCONNECTED.reset(token)
+    service._try_core_conversation_turn.assert_not_called()

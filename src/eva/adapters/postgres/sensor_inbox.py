@@ -53,7 +53,7 @@ def maintenance(store):
                 # timestamp. Keep replay keys inside the decision window too.
                 entity = _i.payload["data"]["payload"]["entity_id"].astext
                 rows = sa.select(_i.thread_id, _i.occurred_at,
-                    sa.func.max(_i.occurred_at).over(partition_by=entity).label("newest")
+                    sa.func.max(_i.occurred_at).over(partition_by=(_i.payload["data"]["source"].astext, entity)).label("newest")
                 ).where(_scope(scope), _i.occurred_at <= now).subquery().c
                 obsolete = sa.select(rows.thread_id).where(sa.or_(
                     rows.occurred_at < now - timedelta(hours=24),
@@ -119,7 +119,7 @@ def promote(conn, scope, thread, digest):
         return
     data = row.payload["data"]
     key = data["source_event_id"]
-    if ("sensory:" + key != thread or data["source"] != "home_assistant"
+    if ("sensory:" + key != thread or data["source"] not in ("home_assistant", "home-assistant")
             or data["event_type"] != "state_changed"
             or canonical_sha256(row.payload) != digest or bytes(row.payload_sha256).hex() != digest):
         raise ValueError("sensor inbox source differs")
@@ -130,12 +130,10 @@ def promote(conn, scope, thread, digest):
 
 def promote_review(conn, scope, payload):
     """Only keep final references, after admission and context truncation."""
-    sources = payload.get("life_context", {}).get("observations", ())
-    selected = {v["source_event_id"]: v["source_sha256"]
-                for v in (*sources, payload.get("attention_source_change", {}))
-                if v.get("source") == "home_assistant"}
-    for key in sorted(selected):
-        promote(conn, scope, "sensory:" + key, selected[key])
+    from eva.application.task_runtime import engine
+    # Native BTreeMap iteration locks the same source keys in a stable order.
+    for key, digest in engine().sensor_review_sources(payload).items():
+        promote(conn, scope, "sensory:" + key, digest)
 
 
 def supersede(conn, scope, threads):

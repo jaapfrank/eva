@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-from typing import Any, cast
 
 from eva.adapters.postgres.programming_actions import CALL, WRITE, programming_tool_name
 from eva.application.connector_receipts import (
@@ -66,19 +65,11 @@ def _local_read(call):
         return None
     if not _READER.fullmatch(token):
         return None
-    selections = args.get("selections") if set(args) == {"selections"} else [args]
-    if not isinstance(selections, list) or not 1 <= len(selections) <= 8:
-        return None
-    from eva.adapters.postgres.connector_results import ConnectorResults, ConnectorSelectionError
     try:
-        for item in selections:
-            ConnectorResults._validate_selection(item)
-    except ConnectorSelectionError:
+        _, selections = engine().stored_selections(args)
+    except ConversationConflict:
         return None
-    checked = cast(list[dict[str, Any]], selections)
-    if sum(s["limit"] for s in checked) > 8192:
-        return None
-    return token, checked
+    return token, selections
 
 
 def _page(page, digest, selection):

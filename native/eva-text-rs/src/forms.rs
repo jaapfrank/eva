@@ -5,6 +5,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use std::collections::HashSet;
 
+mod action;
+mod browser;
+mod dynamic;
+mod visual;
+mod wizard;
+mod preview;
 type Obj<'p> = Bound<'p, PyAny>;
 type Map<'p> = Bound<'p, PyDict>;
 
@@ -191,12 +197,21 @@ fn form_fingerprint(url: &Obj<'_>, plan: &Obj<'_>) -> PyResult<String> {
         kwargs.set_item("key", py.import("operator")?.call_method1("itemgetter", ("label",))?)?;
         let fields = py.import("builtins")?.getattr("sorted")?.call((shape.get_item("fields")?,), Some(&kwargs))?;
         shape.set_item("fields", fields)?;
-        kwargs.clear();
     }
+    digest(&((url,shape).into_pyobject(py)?.into_any()),true)
+}
+
+#[pyfunction]
+fn site_digest(obj:&Obj<'_>)->PyResult<String> { digest(obj,false) }
+
+fn digest(obj:&Obj<'_>,allow_nan:bool)->PyResult<String>{
+    let py=obj.py();
+    let kwargs=PyDict::new(py);
+    kwargs.set_item("allow_nan",allow_nan)?;
     kwargs.set_item("sort_keys", true)?;
     kwargs.set_item("ensure_ascii", false)?;
     kwargs.set_item("separators", (",", ":"))?;
-    let payload = py.import("json")?.getattr("dumps")?.call(((url, shape),), Some(&kwargs))?;
+    let payload = py.import("json")?.getattr("dumps")?.call((obj,), Some(&kwargs))?;
     py.import("hashlib")?.call_method1("sha256", (payload.call_method0("encode")?,))?.call_method0("hexdigest")?.extract()
 }
 
@@ -257,6 +272,13 @@ fn form_submission(request: &Obj<'_>, frame: &Obj<'_>, plan: &Obj<'_>) -> PyResu
 }
 
 pub(super) fn register(m: &Bound<'_,PyModule>) -> PyResult<()> {
+    action::register(m)?;
+    browser::register(m)?;
+    dynamic::register(m)?;
+    visual::register(m)?;
+    wizard::register(m)?;
+    preview::register(m)?;
+    m.add_function(wrap_pyfunction!(site_digest,m)?)?;
     m.add_function(wrap_pyfunction!(form_plain,m)?)?;
     m.add_function(wrap_pyfunction!(form_info,m)?)?;
     m.add_function(wrap_pyfunction!(form_shape,m)?)?;

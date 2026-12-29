@@ -137,6 +137,51 @@ def test_after_discovery_both_verified_tools_and_native_fallback_remain(tmp_path
     assert OTHER[0].name in repr(tools)
 
 
+def test_selected_search_result_stops_resending_unused_schemas_and_can_search_again(tmp_path, monkeypatch):
+    prior = (discovery("filtratiepomp", [{"name": METER.name}]),)
+    selected = measured()
+    tools = phase(tmp_path, monkeypatch, "Ga door.", prior=prior, completed=selected, retained=(METER.name,))
+    assert OTHER[0].name not in repr(tools)
+    assert [t["name"] for t in tools] == [DISCOVERY.name, METER.name]
+
+    # Reopen even on a miss, but never restore a grant that has since been revoked.
+    search = replace(discovery("extra", []), call=ConversationActionCall("again", DISCOVERY.name, {"query": "extra"}))
+    restored = phase(tmp_path, monkeypatch, "Ga door.", prior=(*prior, selected), completed=search,
+                     allowed=tuple(n for n in ALLOWED if n != METER.name))
+    assert {"type": "tool_search"} in restored and OTHER[0].name in repr(restored)
+    assert METER.name not in repr(restored)
+    assert len(json.dumps(tools)) < len(json.dumps(restored)) / 2
+
+
+def test_failed_selection_keeps_search_and_does_not_repeat_the_action(tmp_path, monkeypatch):
+    prior = (discovery("filtratiepomp", [{"name": METER.name}]),)
+    failure = replace(measured(), output={"status": "verified", "result": {"ok": False}})
+    tools = phase(tmp_path, monkeypatch, "Ga door.", prior=prior, completed=failure)
+    assert {"type": "tool_search"} in tools and OTHER[0].name in repr(tools)
+
+
+def test_selected_schema_retains_other_proven_actions_and_controls_without_affecting_voice_or_projects():
+    from types import SimpleNamespace
+    from eva.adapters.model.tool_namespaces import phase_catalog
+    from eva.application.voice_context import VoiceContext, voice_context
+
+    names = (*ALLOWED, "stop_related_work", "custom")
+    deferred = frozenset(ALLOWED[1:])
+    receipts = (measured(GITHUB.name), discovery("filtratiepomp", [{"name": METER.name}]), measured())
+    turn = SimpleNamespace(text="Ga door.", reply_context=None, media_context=None, project_id=None)
+
+    def offered():
+        return phase_catalog(names, deferred, receipts, frozenset({METER.name}), False, (), turn)[0]
+
+    assert offered() == (DISCOVERY.name, GITHUB.name, METER.name, "stop_related_work", "custom")
+    with voice_context(VoiceContext((), (), lambda _: None, lambda _: None)):
+        assert offered() == names
+    for field in ("reply_context", "media_context", "project_id"):
+        setattr(turn, field, "context")
+        assert offered() == names
+        setattr(turn, field, None)
+
+
 @pytest.mark.parametrize("output", (
     {"status": "failed"},
     {"status": "verified", "result": {"ok": False}},

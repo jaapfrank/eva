@@ -558,3 +558,15 @@ def test_missing_directory_requires_unique_private_owner_binding(tmp_path, monke
         assert bridge.bootstrap() is None
         assert not (tmp_path / "household-head-state.json").exists()
         assert path.read_text(encoding="utf-8") == original
+
+
+def test_reassigned_telegram_address_cannot_carry_over_an_old_group_grant():
+    from eva.application.task_runtime import engine
+    prior = dict(telegram_user_id=222, principal_id="first", principal_binding_id="bound",
+                 allowed_chat_ids=["222", "-1001"])
+    member = dict(prior, status="active", role="gezin")
+    for changed in ({"principal_id": "other"}, {"principal_binding_id": "new"}):
+        row, = engine().directory_bindings([dict(member, **changed)], [prior], "", "")
+        assert row["allowed_chat_ids"] == ["222"]
+    row, = engine().directory_bindings([member], [prior], "", "")
+    assert row["allowed_chat_ids"] == ["-1001", "222"]

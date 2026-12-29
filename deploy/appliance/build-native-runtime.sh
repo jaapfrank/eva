@@ -69,8 +69,13 @@ test "$("$2" --version)" = "eva-worker-rs dispatch/2"
 
 # Only reuse builds for the identical native source tree. Cargo's mtime
 # checks alone cannot distinguish multiple worktrees of the same version.
-source_key=$(sha256sum native/eva-native-rs/src/{inventory,schedule,wyoming,voiceprint,speaker,enroll,neural,speech_pcm}.rs native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
-    native/eva-dialogue-rs/src/{cycle,preparation}/*.rs | sha256sum | cut -d' ' -f1)
+shopt -s globstar
+native_sources=(
+    native/eva-native-rs/src/{inventory,schedule,wyoming,voiceprint,speaker,enroll,neural,speech_pcm}.rs
+    native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/**/*.rs}
+)
+shopt -u globstar
+source_key=$(sha256sum "${native_sources[@]}" | sha256sum | cut -d' ' -f1)
 case "${1:?Geef een uitvoermap of controleoptie op}" in
   --key) echo "$source_key"; exit ;;
   --verify) verify "$2" "$3"; exit ;;
@@ -86,8 +91,7 @@ install -m 755 "$CARGO_TARGET_DIR/release/eva-worker-rs" "$dest/eva-worker-rs"
 install -m 644 "$CARGO_TARGET_DIR/release/libeva_dialogue_rs.so" "$dest/eva_dialogue_rs.so"
 install -m 644 "$CARGO_TARGET_DIR/release/libeva_text_rs.so" "$dest/eva_text_rs.so"
 verify "$dest" "$dest/eva-worker-rs"
-sha256sum native/eva-native-rs/src/{inventory,schedule,wyoming,voiceprint,speaker,enroll,neural,speech_pcm}.rs native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/*.rs} \
-    native/eva-dialogue-rs/src/{cycle,preparation}/*.rs \
+sha256sum "${native_sources[@]}" \
     src/eva/application/{task_runtime,personal_interests,cron_schedule,free_will,eva_heartbeat,holostage,memory_background}.py \
     src/eva/adapters/postgres/{memory_outbox,sensory_events,conversation_actions,scheduled_catchup,scheduled_work,scheduled_work_watch,delegated_work_actions}.py \
     src/eva/voice_service/{media,codex_media,display_reader,pcm,realtime_tts,codex_speaker_audio}.py \

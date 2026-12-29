@@ -124,10 +124,9 @@ def launch(profile: Path, url: str, *, interactive: bool, timeout: int, action=N
     env = {"HOME": str(home), "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
            "PLAYWRIGHT_BROWSERS_PATH": os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
            or str(Path.home() / ".cache/ms-playwright")}
-    driver = [str(_interpreter()), "-I", "-B", website_browser.__file__]
-    if action is not None:
-        from eva.adapters.local_tokenizer import native_text
-        driver.append(str(Path(native_text().__file__).resolve(strict=True)))
+    from eva.adapters.local_tokenizer import native_text
+    extension = str(Path(native_text().__file__).resolve(strict=True))
+    driver = [str(_interpreter()), "-I", "-B", website_browser.__file__, extension]
     if interactive or action is not None:
         env["DISPLAY"] = _display()
         if os.environ.get("XAUTHORITY"):

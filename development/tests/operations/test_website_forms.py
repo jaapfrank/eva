@@ -370,7 +370,15 @@ def test_isolated_worker_uses_host_extension_without_importing_eva(tmp_path):
     script = """
 import runpy, sys
 worker = runpy.run_path(sys.argv.pop(2))
+url = "https://account.example.com/project"
+worker["validate_url"](url)
 forms = worker['_sibling']('website_forms')
+rules = worker['_sibling']('website_action')
+assert rules.direct_edit("Zet op " + url + " de kleur op blauw.", url, {"field": "kleur", "value": "blauw"})
+dynamic = worker["_sibling"]("website_dynamic")
+assert dynamic._body(b'{"kleur":"blauw"}', "application/json") == ("kleur", "blauw")
+for name in ("website_visual", "website_wizard"):
+    assert worker["_sibling"](name)._native() is forms._native()
 forms._matches(b'name=ok', {'expected': {'name': 'ok'}, 'hidden': []})
 assert 'eva' not in sys.modules
 """
@@ -378,3 +386,32 @@ assert 'eva' not in sys.modules
     assert path and site.__file__
     subprocess.run([sys.executable, "-I", "-B", "-c", script, path, site.__file__],
                    check=True, cwd=tmp_path, timeout=15)
+
+
+def test_preview_preserves_route_label_as_text_only():
+    shape = _shape()
+    label = '<b title="abc">Naar & verder</b>'
+    shape["route"] = [("", URL), (label, URL + "/edit")]
+    plan = {"shape": shape, "old": "Oud <1>"}
+    details, changes, rows = forms._native().form_preview(URL, plan, [ACTION], False)
+    assert label not in details and "Via " + html.escape(label) in details
+    assert "Oud &lt;1&gt;" in changes and not rows
+
+
+def test_schedule_skips_unchanged_groups_and_preserves_prior_evidence():
+    steps = [{"value": "a"}, {"value": "b"}, {"value": "c"}]
+    candidate = {"old": ["x", "b", "y"], "groups": [[0], [1], [2]]}
+    visits = forms._native().site_schedule(candidate, steps)
+    assert visits == [(0, None, ["x", "b", "y"]), (2, 0, ["a", "b", "y"]), (None, 2, ["a", "b", "c"])]
+    assert candidate["old"] == ["x", "b", "y"]
+
+
+def test_group_clauses_bind_unicode_names_and_do_not_spend_waypoints_twice():
+    action = {"via": ["Studio"], "steps": [{"field": "Kleur", "value": "Blauw"},
+                                            {"field": "Kleur foto", "value": "Crème"}]}
+    text = f"Zet op {URL} via Studio de kleur foto op Crème en de kleur op Blauw."
+    assert rules.direct_edit(text, URL, action)
+    with pytest.raises(ValueError):
+        rules.validate_action(URL, action, text.replace("Crème", "Blauw").replace("Blauw.", "Crème."))
+    with pytest.raises(ValueError):
+        rules.validate_action(URL, {**ACTION, "via": ["Zomertuin"]}, f"Zet op {URL} Projectnaam op Zomertuin.")

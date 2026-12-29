@@ -157,7 +157,7 @@ fn chain_admitted<'p>(py: Python<'p>, decision: &Obj<'p>, plan: &Obj<'p>, snapsh
 }
 
 fn sha(value: &Obj<'_>) -> bool {
-    value.extract::<&str>().is_ok_and(|s| s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+    value.extract::<&str>().is_ok_and(crate::valid_sha256)
 }
 
 fn identifier(value: &Obj<'_>) -> bool {

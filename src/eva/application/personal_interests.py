@@ -9,7 +9,7 @@ from typing import Generic, Protocol, TypeVar
 
 from eva.application import task_runtime
 from eva.application.memory import ConversationMemoryDocument
-from eva.application.memory_audience import MemoryAudience
+from eva.application.memory_audience import MemoryAudience as MemoryAudience
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,37 +108,6 @@ class PersonalInterestWorker(_PersonalWorkerBase[PersonalInterestStore]):
 
     def run_once(self, *, tenant_id: str, installation_id: str, now: datetime) -> str:
         return task_runtime.engine().initiative_once(self, tenant_id, installation_id, now)
-
-    def _project(
-        self, completed: CompletedPersonalExploration, *, now: datetime
-    ) -> None:
-        claim = completed.claim
-        exploration = completed.exploration
-        timestamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-        self._memory.retain_bounded(
-            ConversationMemoryDocument(
-                tenant_id=claim.tenant_id,
-                installation_id=claim.installation_id,
-                principal_id=claim.principal_id,
-                conversation_id=claim.conversation_id,
-                document_id=f"{claim.intent_id}:exploration:v1",
-                content=(
-                    f"Eva's eigen ontwikkeldoel: {claim.title}\n"
-                    f"Waarom dit bij haar past: {claim.motivation}\n"
-                    f"Onderzoeksvraag: {claim.question}\n"
-                    "Eva's eerste verkenning (modelinzicht, geen extern geverifieerd "
-                    f"feit): {exploration.text}"
-                ),
-                occurred_at=timestamp,
-                source_ref=claim.intent_id,
-                evidence_ref=f"personal-exploration:{exploration.text_sha256}",
-                privacy_class="internal",
-                trust="model_inference_unconfirmed",
-                audience=MemoryAudience.private_person(principal_id=claim.principal_id),
-            ),
-            now=now,
-        )
-        self._store.mark_projected(completed, now=now)
 
 
 __all__ = [

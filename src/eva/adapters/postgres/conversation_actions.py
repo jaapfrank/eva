@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 import hashlib
-import re
 import time
 
 import sqlalchemy as sa
@@ -42,28 +41,16 @@ from eva.application.personal_interests import (
 from eva.application.research import (
     CurrentResearchPort,
     ResearchArtifact,
-    ResearchSource,
 )
 from eva.application.file_batches import (
-    BatchFilePlan,
-    TextBatchPlan,
     TextBatchPort,
 )
 from eva.application.validated_edits import (
-    FocusedAssertionResult,
-    FocusedValidationResult,
-    ValidatedTextEditPlan,
     ValidatedTextEditPort,
-    ValidatedTextEditResult,
 )
 from eva.application.repository_improvements import (
-    RepositoryCheck,
-    RepositoryFile,
     RepositoryImprovementModelPort,
     RepositoryImprovementPort,
-    RepositoryImprovementProposal,
-    RepositoryImprovementResult,
-    RepositorySnapshot,
 )
 
 
@@ -82,32 +69,14 @@ def isolated_conversation_tools(*names: str):
 
 
 _ACTION = "adopt_personal_interest"
-_ARGUMENT_KEYS = {"motivation", "next_exploration", "title"}
 _FANOUT_DELIVERY_ACTION = "deliver_test_message_fanout"
 _DURABLE_GOAL_ACTION = "create_bounded_durable_goal"
 _DURABLE_GOAL_CANCEL_ACTION = "cancel_active_durable_goal"
 _CURRENT_RESEARCH_ACTION = "research_current_options"
-_CURRENT_RESEARCH_ARGUMENT_KEYS = {"options", "question", "title"}
-_CURRENT_RESEARCH_LEGACY_ARGUMENT_KEYS = {"question", "title"}
 _DOCUMENT_TASK_ACTION = "checkpoint_document_task"
-_DOCUMENT_TASK_ARGUMENT_KEYS = {"content", "filename", "mode", "status", "title"}
-_DOCUMENT_TASK_EVENTS = {
-    "DOCUMENT_TASK_STARTED",
-    "DOCUMENT_TASK_CHECKPOINTED",
-    "DOCUMENT_TASK_COMPLETED",
-    "DOCUMENT_TASK_RESCOPED",
-}
 _FILE_BATCH_ACTION = "convert_text_batch_to_markdown"
-_FILE_BATCH_ARGUMENT_KEYS = {"destination_directory", "source_directory"}
 _VALIDATED_FILE_EDIT_ACTION = "edit_text_file_with_focused_validation"
-_VALIDATED_FILE_EDIT_ARGUMENT_KEYS = {
-    "new_text",
-    "old_text",
-    "target_path",
-    "test_manifest_path",
-}
 _OBSERVATION_IDENTITY_CORRECTION_ACTION = "record_observation_identity_correction"
-_OBSERVATION_IDENTITY_CORRECTION_ARGUMENT_KEYS = {"corrected_name"}
 _FILE_BATCH_TERMINAL_EVENTS = {
     "FILE_BATCH_COMPLETED",
     "FILE_BATCH_FAILED",
@@ -120,7 +89,6 @@ _VALIDATED_FILE_EDIT_TERMINAL_EVENTS = {
     "VALIDATED_FILE_EDIT_ROLLED_BACK",
 }
 _REPOSITORY_IMPROVEMENT_ACTION = "improve_isolated_repository"
-_REPOSITORY_IMPROVEMENT_ARGUMENT_KEYS = {"project_directory"}
 _REPOSITORY_IMPROVEMENT_TERMINAL_EVENTS = {
     "REPOSITORY_IMPROVEMENT_COMMITTED",
     "REPOSITORY_IMPROVEMENT_ROLLED_BACK",
@@ -503,7 +471,6 @@ class PostgresConversationActions:
                     "personal intent collision has no durable event"
                 ) from None
             event = events[0]
-            self._require_same_intent_scope(turn, event)
             disposition = "already_adopted"
         receipt = self._receipt_from_event(turn, event, disposition=disposition)
         self._link_to_conversation(turn, receipt)
@@ -548,73 +515,32 @@ class PostgresConversationActions:
             "subject_region_sha256": binding.subject_region_sha256,
         }
         timeline = self._timeline(turn)
+        events = self._admit_action(timeline, turn, thread_id, data, checkpoint="recorded",
+            event_type="OBSERVATION_IDENTITY_CORRECTED", phase="identity_correction_recorded",
+            operation_id=correction_id, status="completed", conflict="observation identity correction replay differs")
+        return self._observation_identity_correction_receipt(turn, events)
+
+    def _admit_action(self, timeline: PostgresOperationalTimeline, turn: ConversationTurn,
+                      thread_id: str, data: dict[str, JsonValue], *, checkpoint: str, event_type: str,
+                      phase: str, operation_id: str, conflict: str, status: str = "active") -> tuple[TimelineEvent, ...]:
+        """Resume a competing admission only when its complete durable payload matches."""
         try:
             timeline.create_thread(
-                thread_id=thread_id,
-                checkpoint_id=f"{thread_id}:recorded",
-                occurred_at=self._timestamp(turn),
-                data=data,
-                event_type="OBSERVATION_IDENTITY_CORRECTED",
-                phase="identity_correction_recorded",
-                status="completed",
-                operation_id=correction_id,
+                thread_id=thread_id, checkpoint_id=f"{thread_id}:{checkpoint}",
+                occurred_at=self._timestamp(turn), data=data, event_type=event_type,
+                phase=phase, status=status, operation_id=operation_id,
             )
         except CheckpointConflict:
             events = timeline.events(thread_id)
-            if not events or self._event_data(events[0]) != data:
-                raise ConversationConflict(
-                    "observation identity correction replay differs"
-                ) from None
-        return self._observation_identity_correction_receipt(
-            turn, timeline.events(thread_id)
-        )
+            if not events or events[0].event_type != event_type or self._event_data(events[0]) != data:
+                raise ConversationConflict(conflict) from None
+            return events
+        return timeline.events(thread_id)
 
     def _observation_identity_correction_receipt(
         self, turn: ConversationTurn, events: tuple[TimelineEvent, ...]
     ) -> ConversationActionReceipt:
-        if len(events) != 1 or events[0].event_type != "OBSERVATION_IDENTITY_CORRECTED":
-            raise ConversationConflict("observation identity correction is malformed")
-        data = self._event_data(events[0])
-        binding = turn.observation_binding
-        expected = {
-            "action_name": _OBSERVATION_IDENTITY_CORRECTION_ACTION,
-            "conversation_id": turn.conversation_id,
-            "principal_id": turn.principal_id,
-            "project_id": turn.project_id,
-            "source_message_id": turn.message_id,
-        }
-        if binding is None or any(
-            data.get(key) != value for key, value in expected.items()
-        ):
-            raise ConversationConflict("observation identity correction scope differs")
-        if data.get("binding_sha256") != binding.binding_sha256:
-            raise ConversationConflict("observation identity binding differs")
-        call_id = data.get("action_call_id")
-        correction_id = data.get("correction_id")
-        corrected_name = data.get("corrected_name")
-        if not all(
-            isinstance(value, str) and value
-            for value in (call_id, correction_id, corrected_name)
-        ):
-            raise ConversationConflict("observation identity correction fields differ")
-        arguments = self._validated_observation_identity_correction_arguments(
-            {"corrected_name": corrected_name}
-        )
-        return ConversationActionReceipt(
-            ConversationActionCall(
-                str(call_id), _OBSERVATION_IDENTITY_CORRECTION_ACTION, arguments
-            ),
-            {
-                "binding_sha256": binding.binding_sha256,
-                "contract": "EvaConversationActionReceipt/v1",
-                "corrected_name": arguments["corrected_name"],
-                "correction_id": str(correction_id),
-                "durable": True,
-                "observation_id": binding.observation_id,
-                "status": "recorded",
-                "subject_region_sha256": binding.subject_region_sha256,
-            },
-        )
+        return _actions().conversation_receipt("correction", turn, events)
 
     def _execute_validated_file_edit(
         self, turn: ConversationTurn, call: ConversationActionCall
@@ -637,44 +563,19 @@ class PostgresConversationActions:
             "action_call_id": call.call_id,
             "action_name": call.name,
             "arguments": arguments,
-            "baseline_validation": self._focused_validation_data(
-                plan.baseline_validation
-            ),
+            **_actions().conversation_record("edit_plan", plan, False),
             "conversation_id": turn.conversation_id,
-            "manifest_sha256": plan.manifest_sha256,
-            "original_content": plan.original_content,
-            "original_sha256": plan.original_sha256,
             "principal_id": turn.principal_id,
             "project_id": turn.project_id,
-            "proposed_content": plan.proposed_content,
-            "proposed_sha256": plan.proposed_sha256,
             "source_message_id": turn.message_id,
-            "target_path": plan.target_path,
-            "test_manifest_path": plan.test_manifest_path,
-            "unrelated_before_sha256": plan.unrelated_before_sha256,
-            "worktree_before_sha256": plan.worktree_before_sha256,
         }
-        try:
-            timeline.create_thread(
-                thread_id=thread_id,
-                checkpoint_id=f"{thread_id}:prepared",
-                occurred_at=self._timestamp(turn),
-                data=data,
-                event_type="VALIDATED_FILE_EDIT_PREPARED",
-                phase="validated_file_edit_prepared",
-                status="active",
-                operation_id=self._validated_file_edit_operation_id(turn),
-            )
-        except CheckpointConflict:
-            events = timeline.events(thread_id)
-            if not events or self._event_data(events[0]) != data:
-                raise ConversationConflict(
-                    "validated file edit replay differs"
-                ) from None
-        events = timeline.events(thread_id)
+        events = self._admit_action(timeline, turn, thread_id, data, checkpoint="prepared",
+            event_type="VALIDATED_FILE_EDIT_PREPARED", phase="validated_file_edit_prepared",
+            operation_id=self._validated_file_edit_operation_id(turn), conflict="validated file edit replay differs")
         if len(events) == 1:
             self._resume_validated_file_edit(turn, events)
-        return self._validated_file_edit_receipt(turn, timeline.events(thread_id))
+            events = timeline.events(thread_id)
+        return self._validated_file_edit_receipt(turn, events)
 
     def _execute_repository_improvement(
         self, turn: ConversationTurn, call: ConversationActionCall
@@ -684,15 +585,7 @@ class PostgresConversationActions:
             or self._repository_improvement_model is None
         ):
             raise ConversationConflict("repository improvement is unavailable")
-        if set(call.arguments) != _REPOSITORY_IMPROVEMENT_ARGUMENT_KEYS:
-            raise ConversationConflict("repository improvement fields differ")
-        project_directory = call.arguments.get("project_directory")
-        if (
-            not isinstance(project_directory, str)
-            or not project_directory
-            or len(project_directory) > 240
-        ):
-            raise ConversationConflict("repository improvement project is invalid")
+        project_directory = _actions().conversation_arguments("repository", call.arguments)["project_directory"]
         try:
             snapshot = self._repository_improvement.inspect(
                 project_directory=project_directory,
@@ -709,31 +602,17 @@ class PostgresConversationActions:
             "conversation_id": turn.conversation_id,
             "principal_id": turn.principal_id,
             "project_id": turn.project_id,
-            "snapshot": self._repository_snapshot_data(snapshot),
+            "snapshot": _actions().conversation_record("snapshot", snapshot, False),
             "source_message_id": turn.message_id,
         }
         timeline = self._timeline(turn)
-        try:
-            timeline.create_thread(
-                thread_id=thread_id,
-                checkpoint_id=f"{thread_id}:snapshot",
-                occurred_at=self._timestamp(turn),
-                data=data,
-                event_type="REPOSITORY_SNAPSHOT_RECORDED",
-                phase="repository_snapshot_recorded",
-                status="active",
-                operation_id=self._repository_improvement_operation_id(turn),
-            )
-        except CheckpointConflict:
-            events = timeline.events(thread_id)
-            if not events or self._event_data(events[0]) != data:
-                raise ConversationConflict(
-                    "repository improvement replay differs"
-                ) from None
-        events = timeline.events(thread_id)
+        events = self._admit_action(timeline, turn, thread_id, data, checkpoint="snapshot",
+            event_type="REPOSITORY_SNAPSHOT_RECORDED", phase="repository_snapshot_recorded",
+            operation_id=self._repository_improvement_operation_id(turn), conflict="repository improvement replay differs")
         if events[-1].event_type not in _REPOSITORY_IMPROVEMENT_TERMINAL_EVENTS:
             self._resume_repository_improvement(turn, events)
-        return self._repository_improvement_receipt(turn, timeline.events(thread_id))
+            events = timeline.events(thread_id)
+        return self._repository_improvement_receipt(turn, events)
 
     def _resume_repository_improvement(
         self, turn: ConversationTurn, events: tuple[TimelineEvent, ...]
@@ -745,36 +624,14 @@ class PostgresConversationActions:
             or events[0].event_type != "REPOSITORY_SNAPSHOT_RECORDED"
         ):
             raise ConversationConflict("repository improvement cannot resume")
-        admission = self._event_data(events[0])
-        if any(
-            admission.get(key) != value
-            for key, value in {
-                "conversation_id": turn.conversation_id,
-                "principal_id": turn.principal_id,
-                "project_id": turn.project_id,
-                "source_message_id": turn.message_id,
-            }.items()
-        ):
-            raise ConversationConflict("repository improvement scope differs")
-        snapshot = self._repository_snapshot_from_data(admission.get("snapshot"))
+        snapshot = _actions().conversation_plan("repository", turn, events[0])
         timeline = self._timeline(turn)
         thread_id = self._repository_improvement_thread_id(turn)
         if len(events) == 1:
             proposal = self._repository_improvement_model.choose_repository_improvement(
                 snapshot
             )
-            selected = next(
-                (
-                    item
-                    for item in snapshot.failed_checks
-                    if item.check_id == proposal.check_id
-                ),
-                None,
-            )
-            if selected is None or selected.target_path != proposal.target_path:
-                raise ConversationConflict(
-                    "repository improvement choice is ungrounded"
-                )
+            selected = _actions().conversation_choice(snapshot, proposal, None, turn)
             state = timeline.load(thread_id)
             timeline.transition(
                 thread_id=thread_id,
@@ -787,19 +644,18 @@ class PostgresConversationActions:
                 occurred_at=datetime.now(tz=UTC).replace(microsecond=0),
                 data={
                     "problem_evidence_sha256": selected.evidence_sha256,
-                    "proposal": self._repository_proposal_data(proposal),
+                    "proposal": _actions().conversation_record("proposal", proposal, False),
                     "repository_sha256": snapshot.repository_sha256,
                     "source_message_id": turn.message_id,
                 },
             )
             events = timeline.events(thread_id)
         if len(events) == 2:
+            if events[1].event_type != "REPOSITORY_IMPROVEMENT_PATCH_PREPARED":
+                raise ConversationConflict("repository improvement events differ")
             prepared = self._event_data(events[1])
-            proposal = self._repository_proposal_from_data(prepared.get("proposal"))
-            if prepared.get("repository_sha256") != snapshot.repository_sha256:
-                raise ConversationConflict(
-                    "repository improvement snapshot binding differs"
-                )
+            proposal = _actions().conversation_record("proposal", prepared.get("proposal"), True)
+            _actions().conversation_choice(snapshot, proposal, prepared, turn)
             try:
                 result = self._repository_improvement.apply(snapshot, proposal)
             except (RuntimeError, ValueError) as error:
@@ -821,7 +677,7 @@ class PostgresConversationActions:
                 data={
                     "problem": proposal.problem,
                     "problem_evidence": proposal.evidence,
-                    "result": self._repository_result_data(result),
+                    "result": _actions().conversation_record("result", result, False),
                     "source_message_id": turn.message_id,
                 },
             )
@@ -829,261 +685,14 @@ class PostgresConversationActions:
     def _repository_improvement_receipt(
         self, turn: ConversationTurn, events: tuple[TimelineEvent, ...]
     ) -> ConversationActionReceipt:
-        if (
-            len(events) != 3
-            or events[0].event_type != "REPOSITORY_SNAPSHOT_RECORDED"
-            or events[1].event_type != "REPOSITORY_IMPROVEMENT_PATCH_PREPARED"
-            or events[2].event_type not in _REPOSITORY_IMPROVEMENT_TERMINAL_EVENTS
-        ):
-            raise ConversationConflict("repository improvement events differ")
-        admission = self._event_data(events[0])
-        prepared = self._event_data(events[1])
-        completed = self._event_data(events[2])
-        snapshot = self._repository_snapshot_from_data(admission.get("snapshot"))
-        self._repository_proposal_from_data(prepared.get("proposal"))
-        result = self._repository_result_from_data(completed.get("result"))
-        call_id = admission.get("action_call_id")
-        if (
-            not isinstance(call_id, str)
-            or completed.get("source_message_id") != turn.message_id
-        ):
-            raise ConversationConflict("repository improvement receipt scope differs")
-        return ConversationActionReceipt(
-            ConversationActionCall(
-                call_id,
-                _REPOSITORY_IMPROVEMENT_ACTION,
-                {"project_directory": snapshot.project_directory},
-            ),
-            {
-                "checks_after": [
-                    {"check_id": item.check_id, "passed": item.passed}
-                    for item in result.checks_after
-                ],
-                "contract": "EvaConversationActionReceipt/v1",
-                "durable": True,
-                "patch_sha256": result.patch_sha256,
-                "problem": completed.get("problem"),
-                "problem_evidence": completed.get("problem_evidence"),
-                "project_directory": snapshot.project_directory,
-                "repository_after_sha256": result.repository_after_sha256,
-                "repository_before_sha256": result.repository_before_sha256,
-                "selected_check_id": result.selected_check_id,
-                "status": result.status,
-                "target_path": result.target_path,
-                "unrelated_work_preserved": (
-                    result.unrelated_before_sha256 == result.unrelated_after_sha256
-                ),
-            },
-        )
-
-    @staticmethod
-    def _repository_check_data(item: RepositoryCheck) -> dict[str, JsonValue]:
-        return {
-            "check_id": item.check_id,
-            "evidence_sha256": item.evidence_sha256,
-            "kind": item.kind,
-            "passed": item.passed,
-            "target_path": item.target_path,
-            "value": item.value,
-        }
-
-    @classmethod
-    def _repository_snapshot_data(
-        cls, snapshot: RepositorySnapshot
-    ) -> dict[str, JsonValue]:
-        return {
-            "captured_at": snapshot.captured_at.isoformat(),
-            "checks": [cls._repository_check_data(item) for item in snapshot.checks],
-            "checks_manifest_sha256": snapshot.checks_manifest_sha256,
-            "files": [
-                {"content": item.content, "path": item.path, "sha256": item.sha256}
-                for item in snapshot.files
-            ],
-            "project_directory": snapshot.project_directory,
-            "repository_sha256": snapshot.repository_sha256,
-        }
-
-    @staticmethod
-    def _repository_check_from_data(raw: JsonValue) -> RepositoryCheck:
-        if not isinstance(raw, dict):
-            raise ConversationConflict("repository check data is malformed")
-        try:
-            return RepositoryCheck(
-                check_id=str(raw["check_id"]),
-                evidence_sha256=str(raw["evidence_sha256"]),
-                kind=str(raw["kind"]),
-                passed=raw["passed"] if isinstance(raw.get("passed"), bool) else False,
-                target_path=str(raw["target_path"]),
-                value=str(raw["value"]),
-            )
-        except (KeyError, ValueError) as error:
-            raise ConversationConflict("repository check data is malformed") from error
-
-    @classmethod
-    def _repository_snapshot_from_data(
-        cls, raw: JsonValue | None
-    ) -> RepositorySnapshot:
-        if (
-            not isinstance(raw, dict)
-            or not isinstance(raw.get("files"), list)
-            or not isinstance(raw.get("checks"), list)
-        ):
-            raise ConversationConflict("repository snapshot data is malformed")
-        try:
-            return RepositorySnapshot(
-                project_directory=str(raw["project_directory"]),
-                repository_sha256=str(raw["repository_sha256"]),
-                checks_manifest_sha256=str(raw["checks_manifest_sha256"]),
-                files=tuple(
-                    RepositoryFile(
-                        path=str(item["path"]),
-                        content=str(item["content"]),
-                        sha256=str(item["sha256"]),
-                    )
-                    for item in raw["files"]
-                    if isinstance(item, dict)
-                ),
-                checks=tuple(
-                    cls._repository_check_from_data(item) for item in raw["checks"]
-                ),
-                captured_at=datetime.fromisoformat(str(raw["captured_at"])),
-            )
-        except (KeyError, ValueError) as error:
-            raise ConversationConflict(
-                "repository snapshot data is malformed"
-            ) from error
-
-    @staticmethod
-    def _repository_proposal_data(
-        proposal: RepositoryImprovementProposal,
-    ) -> dict[str, JsonValue]:
-        return {
-            "check_id": proposal.check_id,
-            "evidence": proposal.evidence,
-            "new_text": proposal.new_text,
-            "old_text": proposal.old_text,
-            "problem": proposal.problem,
-            "target_path": proposal.target_path,
-        }
-
-    @staticmethod
-    def _repository_proposal_from_data(
-        raw: JsonValue | None,
-    ) -> RepositoryImprovementProposal:
-        if not isinstance(raw, dict):
-            raise ConversationConflict("repository proposal data is malformed")
-        try:
-            return RepositoryImprovementProposal(
-                check_id=str(raw["check_id"]),
-                evidence=str(raw["evidence"]),
-                new_text=str(raw["new_text"]),
-                old_text=str(raw["old_text"]),
-                problem=str(raw["problem"]),
-                target_path=str(raw["target_path"]),
-            )
-        except (KeyError, ValueError) as error:
-            raise ConversationConflict(
-                "repository proposal data is malformed"
-            ) from error
-
-    @classmethod
-    def _repository_result_data(
-        cls, result: RepositoryImprovementResult
-    ) -> dict[str, JsonValue]:
-        return {
-            "checks_after": [
-                cls._repository_check_data(item) for item in result.checks_after
-            ],
-            "checks_before": [
-                cls._repository_check_data(item) for item in result.checks_before
-            ],
-            "final_sha256": result.final_sha256,
-            "original_sha256": result.original_sha256,
-            "patch_sha256": result.patch_sha256,
-            "proposed_sha256": result.proposed_sha256,
-            "repository_after_sha256": result.repository_after_sha256,
-            "repository_before_sha256": result.repository_before_sha256,
-            "selected_check_id": result.selected_check_id,
-            "status": result.status,
-            "target_path": result.target_path,
-            "unrelated_after_sha256": result.unrelated_after_sha256,
-            "unrelated_before_sha256": result.unrelated_before_sha256,
-        }
-
-    @classmethod
-    def _repository_result_from_data(
-        cls, raw: JsonValue | None
-    ) -> RepositoryImprovementResult:
-        if (
-            not isinstance(raw, dict)
-            or not isinstance(raw.get("checks_before"), list)
-            or not isinstance(raw.get("checks_after"), list)
-        ):
-            raise ConversationConflict("repository result data is malformed")
-        try:
-            return RepositoryImprovementResult(
-                status=str(raw["status"]),
-                selected_check_id=str(raw["selected_check_id"]),
-                target_path=str(raw["target_path"]),
-                repository_before_sha256=str(raw["repository_before_sha256"]),
-                repository_after_sha256=str(raw["repository_after_sha256"]),
-                unrelated_before_sha256=str(raw["unrelated_before_sha256"]),
-                unrelated_after_sha256=str(raw["unrelated_after_sha256"]),
-                original_sha256=str(raw["original_sha256"]),
-                proposed_sha256=str(raw["proposed_sha256"]),
-                final_sha256=str(raw["final_sha256"]),
-                patch_sha256=str(raw["patch_sha256"]),
-                checks_before=tuple(
-                    cls._repository_check_from_data(item)
-                    for item in raw["checks_before"]
-                ),
-                checks_after=tuple(
-                    cls._repository_check_from_data(item)
-                    for item in raw["checks_after"]
-                ),
-            )
-        except (KeyError, ValueError) as error:
-            raise ConversationConflict("repository result data is malformed") from error
+        return _actions().conversation_receipt("repository", turn, events)
 
     def _resume_validated_file_edit(
         self, turn: ConversationTurn, events: tuple[TimelineEvent, ...]
     ) -> None:
         if self._validated_file_edit is None or not events:
             raise ConversationConflict("validated file edit cannot resume")
-        admission = self._event_data(events[0])
-        if events[0].event_type != "VALIDATED_FILE_EDIT_PREPARED" or any(
-            admission.get(key) != value
-            for key, value in {
-                "conversation_id": turn.conversation_id,
-                "principal_id": turn.principal_id,
-                "project_id": turn.project_id,
-                "source_message_id": turn.message_id,
-            }.items()
-        ):
-            raise ConversationConflict("validated file edit scope differs")
-        baseline = self._focused_validation_from_data(
-            admission.get("baseline_validation")
-        )
-        try:
-            plan = ValidatedTextEditPlan(
-                target_path=str(admission["target_path"]),
-                test_manifest_path=str(admission["test_manifest_path"]),
-                original_content=str(admission["original_content"]),
-                proposed_content=str(admission["proposed_content"]),
-                manifest_sha256=str(admission["manifest_sha256"]),
-                worktree_before_sha256=str(admission["worktree_before_sha256"]),
-                unrelated_before_sha256=str(admission["unrelated_before_sha256"]),
-                baseline_validation=baseline,
-            )
-        except (KeyError, ValueError) as error:
-            raise ConversationConflict(
-                "validated file edit plan is malformed"
-            ) from error
-        if (
-            admission.get("original_sha256") != plan.original_sha256
-            or admission.get("proposed_sha256") != plan.proposed_sha256
-        ):
-            raise ConversationConflict("validated file edit plan hashes differ")
+        plan = _actions().conversation_plan("edit", turn, events[0])
         try:
             result = self._validated_file_edit.execute(plan)
         except (RuntimeError, ValueError) as error:
@@ -1102,143 +711,19 @@ class PostgresConversationActions:
                 else "VALIDATED_FILE_EDIT_ROLLED_BACK"
             ),
             occurred_at=datetime.now(tz=UTC).replace(microsecond=0),
-            data=self._validated_file_edit_result_data(turn, result),
+            data={**_actions().conversation_record("edit_result", result, False), "source_message_id": turn.message_id},
         )
 
     @staticmethod
     def _validated_file_edit_arguments(
         raw: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
-        if set(raw) != _VALIDATED_FILE_EDIT_ARGUMENT_KEYS:
-            raise ConversationConflict("validated file edit fields differ")
-        values: dict[str, JsonValue] = {}
-        for key in sorted(_VALIDATED_FILE_EDIT_ARGUMENT_KEYS):
-            value = raw.get(key)
-            maximum = 8_192 if key in {"new_text", "old_text"} else 240
-            if (
-                not isinstance(value, str)
-                or not value
-                or len(value.encode("utf-8")) > maximum
-            ):
-                raise ConversationConflict("validated file edit value is invalid")
-            values[key] = value
-        return values
-
-    @staticmethod
-    def _focused_validation_data(
-        validation: FocusedValidationResult,
-    ) -> dict[str, JsonValue]:
-        return {
-            "assertions": [
-                {
-                    "kind": item.kind,
-                    "passed": item.passed,
-                    "value_sha256": item.value_sha256,
-                }
-                for item in validation.assertions
-            ],
-            "manifest_path": validation.manifest_path,
-            "manifest_sha256": validation.manifest_sha256,
-            "passed": validation.passed,
-        }
-
-    @staticmethod
-    def _focused_validation_from_data(raw: JsonValue | None) -> FocusedValidationResult:
-        if not isinstance(raw, dict) or not isinstance(raw.get("assertions"), list):
-            raise ConversationConflict("focused validation data is malformed")
-        try:
-            return FocusedValidationResult(
-                manifest_path=str(raw["manifest_path"]),
-                manifest_sha256=str(raw["manifest_sha256"]),
-                passed=raw["passed"] if isinstance(raw["passed"], bool) else False,
-                assertions=tuple(
-                    FocusedAssertionResult(
-                        kind=str(item["kind"]),
-                        passed=(
-                            item["passed"]
-                            if isinstance(item.get("passed"), bool)
-                            else False
-                        ),
-                        value_sha256=str(item["value_sha256"]),
-                    )
-                    for item in raw["assertions"]
-                    if isinstance(item, dict)
-                ),
-            )
-        except (KeyError, ValueError) as error:
-            raise ConversationConflict(
-                "focused validation data is malformed"
-            ) from error
-
-    def _validated_file_edit_result_data(
-        self, turn: ConversationTurn, result: ValidatedTextEditResult
-    ) -> dict[str, JsonValue]:
-        return {
-            "final_sha256": result.final_sha256,
-            "original_sha256": result.original_sha256,
-            "patch_sha256": result.patch_sha256,
-            "proposed_sha256": result.proposed_sha256,
-            "source_message_id": turn.message_id,
-            "status": result.status,
-            "target_path": result.target_path,
-            "unrelated_after_sha256": result.unrelated_after_sha256,
-            "unrelated_before_sha256": result.unrelated_before_sha256,
-            "validation_after_edit": self._focused_validation_data(
-                result.validation_after_edit
-            ),
-            "validation_after_repair": (
-                None
-                if result.validation_after_repair is None
-                else self._focused_validation_data(result.validation_after_repair)
-            ),
-            "worktree_after_sha256": result.worktree_after_sha256,
-            "worktree_before_sha256": result.worktree_before_sha256,
-        }
+        return _actions().conversation_arguments("edit", raw)
 
     def _validated_file_edit_receipt(
         self, turn: ConversationTurn, events: tuple[TimelineEvent, ...]
     ) -> ConversationActionReceipt:
-        if (
-            len(events) != 2
-            or events[0].event_type != "VALIDATED_FILE_EDIT_PREPARED"
-            or events[-1].event_type not in _VALIDATED_FILE_EDIT_TERMINAL_EVENTS
-        ):
-            raise ConversationConflict("validated file edit events differ")
-        admission = self._event_data(events[0])
-        final = self._event_data(events[-1])
-        raw_arguments = admission.get("arguments")
-        if not isinstance(raw_arguments, dict):
-            raise ConversationConflict("validated file edit arguments are missing")
-        arguments = self._validated_file_edit_arguments(raw_arguments)
-        call_id = admission.get("action_call_id")
-        if (
-            not isinstance(call_id, str)
-            or final.get("source_message_id") != turn.message_id
-            or final.get("target_path") != arguments["target_path"]
-        ):
-            raise ConversationConflict("validated file edit receipt scope differs")
-        return ConversationActionReceipt(
-            ConversationActionCall(call_id, _VALIDATED_FILE_EDIT_ACTION, arguments),
-            {
-                "contract": "EvaConversationActionReceipt/v1",
-                "durable": True,
-                "final_sha256": final.get("final_sha256"),
-                "focused_test_after_edit": final.get("validation_after_edit"),
-                "focused_test_after_repair": final.get("validation_after_repair"),
-                "original_sha256": final.get("original_sha256"),
-                "patch_sha256": final.get("patch_sha256"),
-                "proposed_sha256": final.get("proposed_sha256"),
-                "status": final.get("status"),
-                "target_path": final.get("target_path"),
-                "test_manifest_path": arguments["test_manifest_path"],
-                "unrelated_work_preserved": (
-                    final.get("unrelated_before_sha256")
-                    == final.get("unrelated_after_sha256")
-                ),
-                "worktree_after_sha256": final.get("worktree_after_sha256"),
-                "worktree_before_sha256": final.get("worktree_before_sha256"),
-            },
-        )
+        return _actions().conversation_receipt("edit", turn, events)
 
     def _execute_file_batch(
         self, turn: ConversationTurn, call: ConversationActionCall
@@ -1256,80 +741,28 @@ class PostgresConversationActions:
             "action_call_id": call.call_id,
             "action_name": call.name,
             "conversation_id": turn.conversation_id,
-            "destination_directory": plan.destination_directory,
-            "files": [
-                {
-                    "destination_path": item.destination_path,
-                    "output": item.output,
-                    "output_sha256": item.output_sha256,
-                    "source_path": item.source_path,
-                    "source_sha256": item.source_sha256,
-                }
-                for item in plan.files
-            ],
+            **_actions().conversation_record("batch", plan, False),
             "principal_id": turn.principal_id,
             "project_id": turn.project_id,
-            "source_directory": plan.source_directory,
             "source_message_id": turn.message_id,
         }
-        try:
-            timeline.create_thread(
-                thread_id=thread_id,
-                checkpoint_id=f"{thread_id}:admitted",
-                occurred_at=self._timestamp(turn),
-                data=data,
-                event_type="FILE_BATCH_ADMITTED",
-                phase="file_batch_admitted",
-                status="active",
-                operation_id=self._file_batch_operation_id(turn),
-            )
-        except CheckpointConflict:
-            events = timeline.events(thread_id)
-            if not events or self._event_data(events[0]) != data:
-                raise ConversationConflict("bestandsbatchreplay verschilt") from None
-        events = timeline.events(thread_id)
+        events = self._admit_action(timeline, turn, thread_id, data, checkpoint="admitted",
+            event_type="FILE_BATCH_ADMITTED", phase="file_batch_admitted",
+            operation_id=self._file_batch_operation_id(turn), conflict="bestandsbatchreplay verschilt")
         if len(events) == 1:
             self._resume_file_batch(turn, events)
-        return self._file_batch_receipt(turn, timeline.events(thread_id))
+            events = timeline.events(thread_id)
+        return self._file_batch_receipt(turn, events)
 
     def _resume_file_batch(
         self, turn: ConversationTurn, events: tuple[TimelineEvent, ...]
     ) -> None:
         if self._file_batch is None or not events:
             raise ConversationConflict("bestandsbatch kan niet hervatten")
-        admission = self._event_data(events[0])
-        if any(
-            admission.get(key) != value
-            for key, value in {
-                "conversation_id": turn.conversation_id,
-                "principal_id": turn.principal_id,
-                "project_id": turn.project_id,
-                "source_message_id": turn.message_id,
-            }.items()
-        ):
-            raise ConversationConflict("bestandsbatchscope verschilt")
-        raw_files = admission.get("files")
-        if not isinstance(raw_files, list):
-            raise ConversationConflict("bestandsbatchplan is ongeldig")
-        try:
-            plan = TextBatchPlan(
-                str(admission["source_directory"]),
-                str(admission["destination_directory"]),
-                tuple(
-                    BatchFilePlan(
-                        str(item["source_path"]),
-                        str(item["source_sha256"]),
-                        str(item["destination_path"]),
-                        str(item["output"]),
-                    )
-                    for item in raw_files
-                    if isinstance(item, dict)
-                ),
-            )
-        except (KeyError, ValueError) as error:
-            raise ConversationConflict("bestandsbatchplan is ongeldig") from error
-        if len(plan.files) != len(raw_files):
-            raise ConversationConflict("bestandsbatchplan bevat ongeldige files")
+        native = _actions()
+        plan = native.conversation_plan("batch", turn, events[0])
+        timeline = self._timeline(turn)
+        thread_id = self._file_batch_thread_id(turn)
         attempt_events = [
             event
             for event in events
@@ -1340,91 +773,43 @@ class PostgresConversationActions:
         )
         while len(attempt_events) < _FILE_BATCH_MAX_ATTEMPTS:
             if last_attempt_data is not None:
-                failures = last_attempt_data.get("failures")
-                if not isinstance(failures, list):
-                    raise ConversationConflict("bestandsbatchpoging is ongeldig")
-                if not failures or any(
-                    not isinstance(item, dict) or item.get("retryable") is not True
-                    for item in failures
-                ):
+                if not native.conversation_batch("retry", last_attempt_data):
                     break
                 time.sleep(_FILE_BATCH_RETRY_SECONDS)
-            result = self._file_batch.execute(plan)
-            successes = [
-                {
-                    "destination_path": item.destination_path,
-                    "output_sha256": item.output_sha256,
-                    "source_path": item.source_path,
-                    "status": item.status,
-                }
-                for item in result.successful
-            ]
-            retryable_ids = {
-                (item.source_path, item.destination_path)
-                for item in result.retryable_failed
-            }
-            failures = [
-                {
-                    "destination_path": item.destination_path,
-                    "error_code": item.error_code,
-                    "retryable": (item.source_path, item.destination_path)
-                    in retryable_ids,
-                    "source_path": item.source_path,
-                }
-                for item in result.failed
-            ]
-            state = self._timeline(turn).load(self._file_batch_thread_id(turn))
+            result = native.conversation_batch("attempt", self._file_batch.execute(plan))
+            state = timeline.load(thread_id)
             attempt = len(attempt_events) + 1
-            self._timeline(turn).transition(
-                thread_id=self._file_batch_thread_id(turn),
+            timeline.transition(
+                thread_id=thread_id,
                 expected_revision=state.revision,
-                checkpoint_id=(f"{self._file_batch_thread_id(turn)}:attempt:{attempt}"),
+                checkpoint_id=f"{thread_id}:attempt:{attempt}",
                 operation_id=self._file_batch_operation_id(turn),
                 phase="file_batch_attempted",
                 status="active",
                 event_type="FILE_BATCH_ATTEMPT_RECORDED",
                 occurred_at=datetime.now(tz=UTC).replace(microsecond=0),
-                data={
-                    "attempt": attempt,
-                    "failures": failures,
-                    "source_message_id": turn.message_id,
-                    "successes": successes,
-                },
+                data={**result, "attempt": attempt, "source_message_id": turn.message_id},
             )
-            attempt_events = [
-                *attempt_events,
-                self._timeline(turn).events(self._file_batch_thread_id(turn))[-1],
-            ]
+            attempt_events.append(timeline.events(thread_id)[-1])
             last_attempt_data = self._event_data(attempt_events[-1])
-            if not failures or any(item["retryable"] is not True for item in failures):
-                break
         if last_attempt_data is None:
             raise ConversationConflict("bestandsbatch heeft geen uitvoeringspoging")
-        successes = last_attempt_data.get("successes")
-        failures = last_attempt_data.get("failures")
-        if not isinstance(successes, list) or not isinstance(failures, list):
-            raise ConversationConflict("bestandsbatchpoging is ongeldig")
-        state = self._timeline(turn).load(self._file_batch_thread_id(turn))
-        self._timeline(turn).transition(
-            thread_id=self._file_batch_thread_id(turn),
+        event_type = native.conversation_batch("finish", last_attempt_data)
+        state = timeline.load(thread_id)
+        timeline.transition(
+            thread_id=thread_id,
             expected_revision=state.revision,
-            checkpoint_id=f"{self._file_batch_thread_id(turn)}:completed",
+            checkpoint_id=f"{thread_id}:completed",
             operation_id=self._file_batch_operation_id(turn),
             phase="file_batch_completed",
             status="completed",
-            event_type=(
-                "FILE_BATCH_PARTIALLY_COMPLETED"
-                if successes and failures
-                else "FILE_BATCH_COMPLETED"
-                if successes
-                else "FILE_BATCH_FAILED"
-            ),
+            event_type=event_type,
             occurred_at=datetime.now(tz=UTC).replace(microsecond=0),
             data={
                 "attempt_count": len(attempt_events),
-                "failures": failures,
+                "failures": last_attempt_data["failures"],
                 "source_message_id": turn.message_id,
-                "successes": successes,
+                "successes": last_attempt_data["successes"],
             },
         )
 
@@ -1432,61 +817,12 @@ class PostgresConversationActions:
     def _validated_file_batch_arguments(
         raw: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
-        if set(raw) != _FILE_BATCH_ARGUMENT_KEYS:
-            raise ConversationConflict("bestandsbatchvelden verschillen")
-        values: dict[str, JsonValue] = {}
-        for key in sorted(_FILE_BATCH_ARGUMENT_KEYS):
-            value = raw.get(key)
-            if not isinstance(value, str) or not value or len(value) > 200:
-                raise ConversationConflict("bestandsbatchdirectory is ongeldig")
-            values[key] = value
-        return values
+        return _actions().conversation_arguments("batch", raw)
 
     def _file_batch_receipt(
         self, turn: ConversationTurn, events: tuple[TimelineEvent, ...]
     ) -> ConversationActionReceipt:
-        if (
-            len(events) < 3
-            or events[0].event_type != "FILE_BATCH_ADMITTED"
-            or events[-1].event_type not in _FILE_BATCH_TERMINAL_EVENTS
-        ):
-            raise ConversationConflict("bestandsbatchevents verschillen")
-        admission = self._event_data(events[0])
-        completed = self._event_data(events[-1])
-        arguments = self._validated_file_batch_arguments(
-            {
-                "destination_directory": admission.get("destination_directory"),
-                "source_directory": admission.get("source_directory"),
-            }
-        )
-        call_id = admission.get("action_call_id")
-        successes = completed.get("successes")
-        failures = completed.get("failures")
-        if (
-            not isinstance(call_id, str)
-            or not isinstance(successes, list)
-            or not isinstance(failures, list)
-        ):
-            raise ConversationConflict("bestandsbatchresultaat is ongeldig")
-        return ConversationActionReceipt(
-            ConversationActionCall(call_id, _FILE_BATCH_ACTION, arguments),
-            {
-                "contract": "EvaConversationActionReceipt/v1",
-                "durable": True,
-                "attempt_count": completed.get("attempt_count"),
-                "failed": failures,
-                "failed_count": len(failures),
-                "status": (
-                    "partial"
-                    if successes and failures
-                    else "completed"
-                    if successes
-                    else "failed"
-                ),
-                "successful": successes,
-                "successful_count": len(successes),
-            },
-        )
+        return _actions().conversation_receipt("batch", turn, events)
 
     def _execute_document_task(
         self, turn: ConversationTurn, call: ConversationActionCall
@@ -1498,73 +834,9 @@ class PostgresConversationActions:
         existing = self._document_receipt_for_turn(turn, events)
         if existing is not None:
             return existing
-        current = self._current_document_task(events)
-        mode = str(arguments["mode"])
-        if mode in {"continue_current", "replace_current"} and current is None:
-            raise ConversationConflict(
-                "dit gesprek heeft geen direct actieve documenttaak"
-            )
-        if (
-            mode == "continue_current"
-            and current is not None
-            and (
-                arguments["title"] != current["title"]
-                or arguments["filename"] != current["filename"]
-            )
-        ):
-            raise ConversationConflict(
-                "documentvervolg wijkt af van de direct actieve taak"
-            )
-        if mode == "continue_current" and current is not None:
-            next_sha256 = hashlib.sha256(
-                str(arguments["content"]).encode("utf-8")
-            ).hexdigest()
-            if next_sha256 == current["content_sha256"]:
-                raise ConversationConflict(
-                    "documentvervolg bevat geen aantoonbare voortgang"
-                )
-        task_id = (
-            str(current["task_id"])
-            if mode == "continue_current" and current is not None
-            else self._document_task_id(turn)
-        )
-        content = str(arguments["content"])
-        task_status = str(arguments["status"])
-        if task_status == "completed":
-            self._validate_completed_document(content)
-        data: dict[str, JsonValue] = {
-            "action_call_id": call.call_id,
-            "action_name": call.name,
-            "content": content,
-            "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
-            "conversation_id": turn.conversation_id,
-            "filename": arguments["filename"],
-            "mode": mode,
-            "principal_id": turn.principal_id,
-            "project_id": turn.project_id,
-            "source_message_id": turn.message_id,
-            "status": task_status,
-            "task_id": task_id,
-            "title": arguments["title"],
-            "utf8_byte_length": len(content.encode("utf-8")),
-        }
-        if mode == "replace_current" and current is not None:
-            data["replaces_task_id"] = str(current["task_id"])
-            event_type = "DOCUMENT_TASK_RESCOPED"
-        elif mode == "continue_current":
-            event_type = (
-                "DOCUMENT_TASK_COMPLETED"
-                if task_status == "completed"
-                else "DOCUMENT_TASK_CHECKPOINTED"
-            )
-        else:
-            event_type = (
-                "DOCUMENT_TASK_COMPLETED"
-                if task_status == "completed"
-                else "DOCUMENT_TASK_STARTED"
-            )
+        data, event_type = _actions().conversation_checkpoint(self, turn, call, arguments, events)
         if not events:
-            if mode != "start_new":
+            if arguments["mode"] != "start_new":
                 raise ConversationConflict(
                     "documenttaak kan niet zonder begin hervatten"
                 )
@@ -1600,154 +872,23 @@ class PostgresConversationActions:
     def _validated_document_task_arguments(
         raw: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
-        if set(raw) != _DOCUMENT_TASK_ARGUMENT_KEYS:
-            raise ConversationConflict("documenttaakvelden verschillen")
-        mode = raw.get("mode")
-        status = raw.get("status")
-        title = raw.get("title")
-        filename = raw.get("filename")
-        content = raw.get("content")
-        if mode not in {"start_new", "continue_current", "replace_current"}:
-            raise ConversationConflict("documenttaakmodus is ongeldig")
-        if status not in {"active", "completed"}:
-            raise ConversationConflict("documenttaakstatus is ongeldig")
-        if not isinstance(title, str) or not title.strip() or len(title) > 200:
-            raise ConversationConflict("documenttaaktitel is ongeldig")
-        if (
-            not isinstance(filename, str)
-            or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,115}\.md", filename) is None
-        ):
-            raise ConversationConflict("documenttaakbestandsnaam is ongeldig")
-        if (
-            not isinstance(content, str)
-            or not content.strip()
-            or len(content.encode("utf-8")) > 131_072
-        ):
-            raise ConversationConflict("documenttaakinhoud is ongeldig")
-        return {
-            "content": content,
-            "filename": filename,
-            "mode": mode,
-            "status": status,
-            "title": title.strip(),
-        }
+        return _actions().conversation_arguments("document", raw)
 
     @staticmethod
     def _validate_completed_document(content: str) -> None:
-        lines = content.splitlines()
-        section_indexes = [
-            index for index, line in enumerate(lines) if line.startswith("## ")
-        ]
-        if not section_indexes:
-            raise ConversationConflict(
-                "afgerond document heeft geen inhoudelijke secties"
-            )
-        for position, start in enumerate(section_indexes):
-            stop = (
-                section_indexes[position + 1]
-                if position + 1 < len(section_indexes)
-                else len(lines)
-            )
-            body = [
-                line.strip()
-                for line in lines[start + 1 : stop]
-                if line.strip() and not line.lstrip().startswith("#")
-            ]
-            if not body:
-                raise ConversationConflict("afgerond document bevat een lege sectie")
-        meaningful = " ".join(
-            line.strip()
-            for line in lines
-            if line.strip() and not line.lstrip().startswith("#")
-        )
-        if len(meaningful) < 80:
-            raise ConversationConflict(
-                "afgerond document bevat te weinig bruikbare inhoud"
-            )
+        return _actions().conversation_document(content)
 
-    @classmethod
+    @staticmethod
     def _document_receipt_for_turn(
-        cls, turn: ConversationTurn, events: tuple[TimelineEvent, ...]
+        turn: ConversationTurn, events: tuple[TimelineEvent, ...]
     ) -> ConversationActionReceipt | None:
-        event = next(
-            (
-                item
-                for item in reversed(events)
-                if item.event_type in _DOCUMENT_TASK_EVENTS
-                and cls._event_data(item).get("source_message_id") == turn.message_id
-            ),
-            None,
-        )
-        if event is None:
-            return None
-        data = cls._event_data(event)
-        if (
-            data.get("conversation_id") != turn.conversation_id
-            or data.get("principal_id") != turn.principal_id
-            or data.get("project_id") != turn.project_id
-        ):
-            raise ConversationConflict("documenttaakscope verschilt")
-        call_id = data.get("action_call_id")
-        if not isinstance(call_id, str):
-            raise ConversationConflict("documenttaakcall ontbreekt")
-        arguments = cls._validated_document_task_arguments(
-            {key: data[key] for key in _DOCUMENT_TASK_ARGUMENT_KEYS if key in data}
-        )
-        content = str(arguments["content"])
-        content_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        if data.get("content_sha256") != content_sha256 or data.get(
-            "utf8_byte_length"
-        ) != len(content.encode("utf-8")):
-            raise ConversationConflict("documenttaakbytes verschillen")
-        return ConversationActionReceipt(
-            ConversationActionCall(call_id, _DOCUMENT_TASK_ACTION, arguments),
-            {
-                "artifact": {
-                    "content": content,
-                    "content_sha256": content_sha256,
-                    "filename": arguments["filename"],
-                    "media_type": "text/markdown",
-                    "title": arguments["title"],
-                    "utf8_byte_length": len(content.encode("utf-8")),
-                },
-                "contract": "EvaConversationActionReceipt/v1",
-                "disposition": {
-                    "DOCUMENT_TASK_STARTED": "started",
-                    "DOCUMENT_TASK_CHECKPOINTED": "continued",
-                    "DOCUMENT_TASK_COMPLETED": "completed",
-                    "DOCUMENT_TASK_RESCOPED": "rescoped",
-                }[event.event_type],
-                "durable": True,
-                "status": arguments["status"],
-                "task_id": str(data["task_id"]),
-            },
-        )
+        return _actions().conversation_receipt("document", turn, events)
 
-    @classmethod
+    @staticmethod
     def _current_document_task(
-        cls, events: tuple[TimelineEvent, ...]
+        events: tuple[TimelineEvent, ...]
     ) -> dict[str, JsonValue] | None:
-        focus: dict[str, JsonValue] | None = None
-        for event in events:
-            if event.event_type not in _DOCUMENT_TASK_EVENTS:
-                continue
-            data = cls._event_data(event)
-            if event.event_type == "DOCUMENT_TASK_RESCOPED" and focus is not None:
-                focus = None
-            focus = data
-        if focus is None or focus.get("status") != "active":
-            return None
-        required = {
-            "content",
-            "content_sha256",
-            "filename",
-            "status",
-            "task_id",
-            "title",
-        }
-        if not required.issubset(focus):
-            raise ConversationConflict("actieve documenttaak is onvolledig")
-        return focus
+        return _actions().conversation_current_document(events)
 
     def _execute_research(
         self, turn: ConversationTurn, call: ConversationActionCall
@@ -1766,22 +907,9 @@ class PostgresConversationActions:
             "principal_id": turn.principal_id,
             "source_message_id": turn.message_id,
         }
-        try:
-            timeline.create_thread(
-                thread_id=thread_id,
-                checkpoint_id=f"{thread_id}:admitted",
-                occurred_at=self._timestamp(turn),
-                data=admission,
-                event_type="CURRENT_RESEARCH_ADMITTED",
-                phase="research_admitted",
-                status="active",
-                operation_id=operation_id,
-            )
-        except CheckpointConflict:
-            events = timeline.events(thread_id)
-            if not events or self._event_data(events[0]) != admission:
-                raise ConversationConflict("current research replay differs") from None
-        events = timeline.events(thread_id)
+        events = self._admit_action(timeline, turn, thread_id, admission, checkpoint="admitted",
+            event_type="CURRENT_RESEARCH_ADMITTED", phase="research_admitted",
+            operation_id=operation_id, conflict="current research replay differs")
         self._resume_research(turn, events)
         return self._research_receipt(turn, timeline.events(thread_id))
 
@@ -1860,49 +988,7 @@ class PostgresConversationActions:
     def _research_receipt(
         self, turn: ConversationTurn, events: tuple[TimelineEvent, ...]
     ) -> ConversationActionReceipt:
-        if not events or events[0].event_type != "CURRENT_RESEARCH_ADMITTED":
-            raise ConversationConflict("current research event sequence differs")
-        admission = self._event_data(events[0])
-        raw_arguments = admission.get("arguments")
-        call_id = admission.get("action_call_id")
-        if not isinstance(raw_arguments, dict) or not isinstance(call_id, str):
-            raise ConversationConflict("current research admission is malformed")
-        arguments = self._validated_research_arguments(raw_arguments)
-        if events[-1].event_type == "RECOVERY_NEEDS_HELP":
-            return ConversationActionReceipt(
-                ConversationActionCall(call_id, _CURRENT_RESEARCH_ACTION, arguments),
-                {
-                    "contract": "EvaConversationActionReceipt/v1",
-                    "durable": True,
-                    "status": "needs_help",
-                },
-            )
-        if events[-1].event_type != "CURRENT_RESEARCH_COMPLETED":
-            raise ConversationConflict("current research is not complete")
-        artifact = self._research_artifact_from_event(events[-1])
-        return ConversationActionReceipt(
-            ConversationActionCall(call_id, _CURRENT_RESEARCH_ACTION, arguments),
-            {
-                "artifact": {
-                    "content": artifact.content,
-                    "content_sha256": artifact.content_sha256,
-                    "media_type": "text/markdown",
-                    "provider": artifact.provider,
-                    "question": artifact.question,
-                    "researched_at": artifact.researched_at,
-                    "sources": [
-                        {"title": source.title, "url": source.url}
-                        for source in artifact.sources
-                    ],
-                    "title": artifact.title,
-                    "model_usage": artifact.usage.to_wire(),
-                },
-                "contract": "EvaConversationActionReceipt/v1",
-                "durable": True,
-                "status": "verified",
-                "verification_scope": "research_artifact_only",
-            },
-        )
+        return _actions().conversation_receipt("research", turn, events)
 
     @staticmethod
     def _durable_goal_id(turn: ConversationTurn) -> str:
@@ -1970,185 +1056,33 @@ class PostgresConversationActions:
         *,
         disposition: str,
     ) -> ConversationActionReceipt:
-        if event.event_type != "PERSONAL_INTENT_ADOPTED":
-            raise ConversationConflict("personal intent event type differs")
-        self._require_same_intent_scope(turn, event)
-        data = self._event_data(event)
-        if data.get("adoption_source") == "ordinary_conversation":
-            if self._initiative_adopter is None:
-                raise ConversationConflict("initiative replay authority unavailable")
-            self._initiative_adopter.validate(turn)
-        arguments = self._validated_arguments(
-            {
-                "motivation": data.get("motivation"),
-                "next_exploration": data.get("next_exploration"),
-                "title": data.get("title"),
-            }
-        )
-        call_id = data.get("action_call_id")
-        if not isinstance(call_id, str) or not call_id:
-            raise ConversationConflict("personal intent action call is invalid")
-        call = ConversationActionCall(call_id, _ACTION, arguments)
-        return ConversationActionReceipt(
-            call,
-            {
-                "contract": "EvaConversationActionReceipt/v1",
-                "disposition": disposition,
-                "durable": True,
-                "intent_id": str(data["intent_id"]),
-                "motivation": arguments["motivation"],
-                "next_exploration": arguments["next_exploration"],
-                "state": "active",
-                "title": arguments["title"],
-            },
-        )
-
-    def _require_same_intent_scope(
-        self, turn: ConversationTurn, event: TimelineEvent
-    ) -> None:
-        data = self._event_data(event)
-        expected = {
-            "action_name": _ACTION,
-            "conversation_id": turn.conversation_id,
-            "intent_id": (self._native_intent_id(turn)
-                if data.get("adoption_source") == "ordinary_conversation" else self._intent_id(turn)),
-            "kind": "personal_interest",
-            "principal_id": turn.principal_id,
-            "source_message_id": turn.message_id,
-        }
-        for key, value in expected.items():
-            actual = (data.get("source_principal_id")
-                if key == "principal_id" and data.get("adoption_source") == "ordinary_conversation"
-                else data.get(key))
-            if actual != value:
-                raise ConversationConflict("personal intent replay scope differs")
+        return _actions().conversation_intent(self, turn, event, disposition)
 
     @staticmethod
     def _event_data(event: TimelineEvent) -> dict[str, JsonValue]:
-        payload = event.payload
-        data = payload.get("data") if isinstance(payload, dict) else None
-        if not isinstance(data, dict):
-            raise ConversationConflict("personal intent event data is malformed")
-        return data
+        return _actions().conversation_event(event)
 
     @staticmethod
     def _validated_arguments(
         raw: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
-        if set(raw) != _ARGUMENT_KEYS:
-            raise ConversationConflict("personal interest has wrong fields")
-        limits = {"title": 160, "motivation": 800, "next_exploration": 800}
-        result: dict[str, JsonValue] = {}
-        for key, maximum in limits.items():
-            value = raw.get(key)
-            if not isinstance(value, str) or not value.strip() or len(value) > maximum:
-                raise ConversationConflict(f"personal interest {key} is invalid")
-            result[key] = value.strip()
-        return result
+        return _actions().conversation_arguments("personal", raw)
 
     @staticmethod
     def _validated_observation_identity_correction_arguments(
         raw: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
-        if set(raw) != _OBSERVATION_IDENTITY_CORRECTION_ARGUMENT_KEYS:
-            raise ConversationConflict(
-                "observation identity correction has wrong fields"
-            )
-        corrected_name = raw.get("corrected_name")
-        if (
-            not isinstance(corrected_name, str)
-            or not corrected_name.strip()
-            or len(corrected_name) > 120
-            or any(ord(character) < 32 for character in corrected_name)
-        ):
-            raise ConversationConflict("observation identity name is invalid")
-        return {"corrected_name": corrected_name.strip()}
+        return _actions().conversation_arguments("correction", raw)
 
     @staticmethod
     def _validated_research_arguments(
         raw: dict[str, JsonValue],
     ) -> dict[str, JsonValue]:
-        research_mode = raw.get("research_mode")
-        if "research_mode" in raw and research_mode not in ("topic", "comparison"):
-            raise ConversationConflict("current research mode is invalid")
-        public_review = raw.get("public_review")
-        if "public_review" in raw and (not isinstance(public_review, str)
-                or public_review not in {"public_unlinked", "uncertain", "not_applicable"}):
-            raise ConversationConflict("current research public input review is invalid")
-        keys = set(raw) - {"public_review", "research_mode"}
-        if keys not in {
-            frozenset(_CURRENT_RESEARCH_ARGUMENT_KEYS),
-            frozenset(_CURRENT_RESEARCH_LEGACY_ARGUMENT_KEYS),
-        }:
-            raise ConversationConflict("current research has wrong fields")
-        question = raw.get("question")
-        title = raw.get("title")
-        if (
-            not isinstance(question, str)
-            or not question.strip()
-            or len(question) > 2_000
-            or not isinstance(title, str)
-            or not title.strip()
-            or len(title) > 200
-        ):
-            raise ConversationConflict("current research arguments are invalid")
-        result: dict[str, JsonValue] = {
-            "question": question.strip(),
-            "title": title.strip(),
-        }
-        if "research_mode" in raw:
-            result["research_mode"] = research_mode
-        if "public_review" in raw:
-            result["public_review"] = public_review
-        if keys == _CURRENT_RESEARCH_ARGUMENT_KEYS:
-            options = raw.get("options")
-            if (
-                not isinstance(options, list)
-                or not 1 <= len(options) <= 5
-                or any(
-                    not isinstance(option, str)
-                    or not option.strip()
-                    or len(option) > 120
-                    for option in options
-                )
-            ):
-                raise ConversationConflict("current research options are invalid")
-            result["options"] = [str(option).strip() for option in options]
-        return result
+        return _actions().conversation_arguments("research", raw)
 
     @staticmethod
     def _research_artifact_from_event(event: TimelineEvent) -> ResearchArtifact:
-        data = PostgresConversationActions._event_data(event)
-        sources = data.get("sources")
-        if not isinstance(sources, list):
-            raise ConversationConflict("current research sources are malformed")
-        try:
-            artifact = ResearchArtifact(
-                title=str(data["title"]),
-                question=str(data["question"]),
-                content=str(data["content"]),
-                sources=tuple(
-                    ResearchSource(str(item["title"]), str(item["url"]))
-                    for item in sources
-                    if isinstance(item, dict)
-                ),
-                researched_at=str(data["researched_at"]),
-                provider=str(data["provider"]),
-                usage=ConversationModelUsage.from_wire(data["model_usage"])
-                if "model_usage" in data else ConversationModelUsage.unmeasured(),
-            )
-        except (KeyError, ValueError) as error:
-            raise ConversationConflict(
-                "current research artifact is malformed"
-            ) from error
-        if (
-            artifact.content_sha256 != data.get("content_sha256")
-            or len(artifact.content.encode("utf-8")) != data.get("utf8_byte_length")
-            or data.get("media_type") != "text/markdown"
-            or len(artifact.sources) != len(sources)
-        ):
-            raise ConversationConflict("current research artifact binding differs")
-        return artifact
+        return _actions().conversation_artifact(event)
 
     @staticmethod
     def _timestamp(turn: ConversationTurn) -> datetime:
@@ -2490,47 +1424,7 @@ class PostgresPersonalInterestStore:
         events: tuple[TimelineEvent, ...],
         revision: int,
     ) -> PersonalInterestClaim:
-        adopted = next(
-            (
-                event
-                for event in events
-                if event.event_type == "PERSONAL_INTENT_ADOPTED"
-            ),
-            None,
-        )
-        if adopted is None:
-            raise ConversationConflict("personal exploration lacks adopted intent")
-        data = PostgresConversationActions._event_data(adopted)
-        required = {
-            key: data.get(key)
-            for key in (
-                "conversation_id",
-                "intent_id",
-                "motivation",
-                "next_exploration",
-                "principal_id",
-                "source_message_id",
-                "title",
-            )
-        }
-        if any(not isinstance(value, str) or not value for value in required.values()):
-            raise ConversationConflict("personal exploration intent is malformed")
-        return PersonalInterestClaim(
-            tenant_id=tenant_id,
-            installation_id=installation_id,
-            principal_id=str(required["principal_id"]),
-            conversation_id=str(required["conversation_id"]),
-            source_message_id=str(required["source_message_id"]),
-            intent_id=str(required["intent_id"]),
-            thread_id=adopted.thread_id,
-            title=str(required["title"]),
-            motivation=str(required["motivation"]),
-            question=str(required["next_exploration"]),
-            occurred_at=adopted.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            revision=revision,
-            execution_mode=str(data.get("execution_mode", "private_prototype")),
-            followup_source=data.get("followup_source"),
-        )
+        return _actions().conversation_claim(tenant_id, installation_id, events, revision)
 
 
 __all__ = [
