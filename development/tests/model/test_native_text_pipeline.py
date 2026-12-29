@@ -140,6 +140,7 @@ def test_private_catalog_defers_only_unmatched_specialists_until_discovery():
     offered, guidance = compact_catalog(names, deferred, (), preferred)
     assert offered == (names[0], names[1], *names[3:6])
     assert "get_document_project" in guidance
+    assert "read_workspace_document" in guidance
     assert "not_authorized" not in guidance
     # A local schema must return even if the gateway reports zero hits.
     receipt = SimpleNamespace(call=SimpleNamespace(name="discover_tools"), result=[])

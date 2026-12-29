@@ -600,7 +600,14 @@ pub fn compact_catalog<'p>(
         if !local.is_empty() {
             guidance += &format!("Also revealed on discovery: {}. ", local.join(", "));
         }
-        if preferred.is_none() {
+        if let Some(items) = preferred {
+            // Ranking is a hint, never a grant. A stale preference can outlive
+            // authorization and must not expose a tool name in the prompt.
+            let direct: Vec<_> = items.into_iter().filter(|name| has(name)).collect();
+            if !direct.is_empty() {
+                guidance += &format!("Relevant offered tools include {}. ", direct.join(", "));
+            }
+        } else {
             guidance += &format!(
                 "Deferred names include {}. ",
                 hidden.into_iter().filter(|n| !used.contains(*n)).take(24).collect::<Vec<_>>().join(", ")
