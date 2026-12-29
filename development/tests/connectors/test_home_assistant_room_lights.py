@@ -130,5 +130,8 @@ def test_short_room_codes_require_boundaries_or_dutch_compounds():
     for room in ("gang", "slaapkamer"):
         assert not rank_ha_entities(rows, "light.", room)
     assert rank_ha_entities(rows, "light.", "light.halogeen", unique=True) == rows[:1]
+    assert not rank_ha_entities(rows, "light.", "light.missing")
+    rows[0]["state"] = "unavailable"
+    assert not rank_ha_entities(rows, "light.", "light.halogeen", exclude_unavailable=True)
     with pytest.raises(AmbiguousHomeTarget):
         rank_ha_entities(rows, "light.", "alle", unique=True)

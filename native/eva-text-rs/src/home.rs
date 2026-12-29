@@ -93,12 +93,18 @@ fn score(row: &Bound<'_,PyAny>, id: &str, raw: &str, room: &str, tokens: &[Strin
 fn ha_matches<'p>(rows: &Bound<'p,PyAny>,raw:&str,tokens:Vec<String>,room:&str,prefix:&str,
     blocked:Vec<String>,domains:Option<HashSet<String>>,rank:bool,home_last:bool,lights:bool,weather:bool,unique:bool)
     -> PyResult<Option<Vec<(usize,Bound<'p,PyAny>)>>> {
+    // A qualified entity ID must never fall back to another device in its domain.
+    let exact = raw.split_once('.').is_some_and(|(domain, object)| {
+        !domain.is_empty() && !object.is_empty()
+            && domain.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+            && object.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    });
     let mut hits = Vec::new();
     for row in rows.try_iter()? {
         let row=row?;
         let id=field(&row,"entity_id")?;
         let domain = id.split('.').next().unwrap_or_default();
-        if !id.starts_with(prefix) || domains.as_ref().is_some_and(|s| !s.contains(domain))
+        if (exact && id != raw) || !id.starts_with(prefix) || domains.as_ref().is_some_and(|s| !s.contains(domain))
             || (lights && id.contains("led_ring") && !raw.contains("ring"))
             || (!blocked.is_empty() && blocked.contains(&field(&row,"state")?)) {continue;}
         let n=score(&row,&id,raw,room,&tokens)?;
@@ -108,6 +114,7 @@ fn ha_matches<'p>(rows: &Bound<'p,PyAny>,raw:&str,tokens:Vec<String>,room:&str,p
     if unique && hits.len()>1 && hits[0].0==hits[1].0 {
         return Ok(None);
     }
+    if unique {hits.truncate(1);}
     Ok(Some(hits.into_iter().map(|(n,_,row)|(n,row)).collect()))
 }
 
