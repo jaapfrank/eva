@@ -23,6 +23,7 @@ type Group = (
 pub(crate) struct Plan<'py> {
     pub selected: HashSet<PyBackedStr>,
     pub ordered: Vec<usize>,
+    pub historical: HashSet<usize>,
     pub pairs: HashMap<usize, (Obj<'py>, Obj<'py>)>,
 }
 
@@ -239,6 +240,7 @@ pub(crate) fn plan<'py>(
     let mut plan = Plan {
         selected: selected().map(|r| call_id(&r)).collect::<PyResult<_>>()?,
         ordered: Vec::new(),
+        historical: HashSet::new(),
         pairs: HashMap::new(),
     };
     let current = newest(receipts)?;
@@ -323,6 +325,14 @@ pub(crate) fn plan<'py>(
             }
         }
         plan.ordered = py.detach(|| ranked(&reads, &roots, boundary, &authored));
+        if let Some(at) = boundary {
+            plan.historical.extend(
+                plan.ordered
+                    .iter()
+                    .copied()
+                    .filter(|pos| *pos < at && !authored.contains(pos)),
+            );
+        }
     }
     Ok(plan)
 }

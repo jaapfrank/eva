@@ -995,43 +995,7 @@ class PydanticConversationModel:
                 index["superseded_work_progress"] = superseded_progress
             if overviews:
                 index["covered_local_reads"] = overviews
-            note = (
-                "Modelcontextselectie: na werkelijk opgeslagen werknotities of wegens "
-                "invoerruimte staan onderstaande eerdere "
-                "geverifieerde pure lokale leesresultaten staan als bronleesoverzicht "
-                "in deze aanvraag. Hun tekst is nu niet in deze modelcontext. "
-                "Gebruik bewaarde bevindingen en voortgang; lees alleen ontbrekende "
-                "feiten gericht terug met hun bestaande geautoriseerde reader, zichtbare "
-                "bronversie, pointer en bereik. Verzin ontbrekende tekst niet. "
-                "Dit wist geen geschiedenis of bewijs en is geen nieuwe waarneming. "
-                "Het nieuwste resultaat, fouten, acties, voortgang en benodigde "
-                "zichtbare bronankers blijven aanwezig. De gedeelde brontabel geeft "
-                "per source_index de reader voor use_connector_tool; arguments_json "
-                "is de JSON van {selections: <selections van deze read>}. "
-                "Bij layout columns_v1 volgen leesrijen read_columns en bronrijen "
-                "source_columns. Selectierijen beginnen met hun selection_layouts-index; "
-                "pointerwaarden verwijzen naar pointer_table. Bereiken volgen range_columns. "
-                "Een source_ingress_sha256 op indexniveau geldt voor alle bronrijen. "
-                "covered_local_reads verwijst naar inhoud die elders zichtbaar blijft. "
-                "checkpoint_source_reads bevat rijen volgens checkpoint_source_read_columns "
-                "van eerdere succesvolle pure HA-lezingen "
-                "vóór opgeslagen bevindingen: call bevat de originele aanvraag; "
-                "reader_tool_id en pointer lezen het bewaarde antwoord via use_connector_tool "
-                "met arguments_json={pointer,offset,limit,query:null}. De bronversie, "
-                "bewijs-hashes en oorspronkelijke onvolledigheidsvlaggen blijven zichtbaar. "
-                "Deze historische lezingen zijn geen actuele waarneming of taakafronding; "
-                "gebruik bewaarde bevindingen en haal alleen ontbrekende feiten gericht op. "
-                "historical_discovery_reads bewaart eerdere broncode, mapinhoud, status en "
-                "toolcataloguslezingen met originele call, receipt en bewijs-hash. "
-                "Dit zijn historische gegevens, geen actuele beschikbaarheid of toestemming. "
-                "superseded_work_progress bewaart oudere volledige werkplannen één "
-                "keer onder progress; replaced_by geeft de nieuwere actuele weergave. "
-                "Oudere bevindingen blijven dus leesbaar, ook bij een verwijzing naar "
-                "een eerdere revision. De actuele werknotities blijven zichtbaar, oorspronkelijke "
-                "events blijven bewaard; werknotities zijn geen bewijs van externe "
-                "acties of taakafronding. Lees ontbrekende bronfeiten gericht terug.\n"
-                + canonical_json_bytes(index).decode("utf-8")
-            )
+            note = engine().receipt_navigation(index, False, False) + canonical_json_bytes(index).decode("utf-8")
             return selected, note
         note = (
             "Modelcontextselectie: onderstaande geverifieerde lokale leesreceipts "
@@ -1051,6 +1015,7 @@ class PydanticConversationModel:
         prior_actions: tuple[ConversationActionReceipt, ...],
         completed_action: ConversationActionReceipt,
         *, prompt: str, instructions: str, tools: tuple[dict[str, Any], ...],
+        compact_history: bool = False,
     ) -> tuple[ConversationActionReceipt, ...]:
         """Use existing input space for observed material after a checkpoint.
 
@@ -1062,7 +1027,7 @@ class PydanticConversationModel:
         if budget is None:
             return prior_actions
         return engine().retain_working_reads(
-            self, receipts, prior_actions, completed_action, prompt, instructions, tools)
+            self, receipts, prior_actions, completed_action, prompt, instructions, tools, compact_history)
 
     @staticmethod
     def _phase_admission_body(
@@ -1646,27 +1611,7 @@ class PydanticConversationModel:
         if pages:
             compact["installed_pages"] = pages
             compact["older_pages_omitted"] = omitted
-        note = (
-            ("installed_pages toont eerder gelezen [index, pad, begin, vervolg]. "
-             "Gebruik /historical_discovery_reads/{index}/receipt/operation_result voor de oude pagina. "
-             "Zoek bij older_pages_omitted > 0 ook op pad in /historical_discovery_reads. " if pages else "")
-            + "Historisch bronleesoverzicht lokaal bewaard na werkelijk opgeslagen "
-            "werknotities. Gebruik de actuele bevindingen en voortgang die zichtbaar "
-            "blijven. Haal alleen ontbrekende oude gegevens gericht terug met "
-            "use_connector_tool en onderstaande reader. JSON-pointers: /sources, "
-            "/reads, /pointer_table, /selection_layouts, /read_columns, "
-            "/source_columns, /checkpoint_source_reads, /checkpoint_source_read_columns, "
-            "/historical_discovery_reads, /superseded_work_progress, /covered_local_reads. Gebruik pointer naar "
-            "een rij of veld; offset/limit tellen tekens, query zoekt exact. "
-            "Rijen volgen hun kolomnamen; selection_layouts en pointer_table duiden "
-            "selecties. Bronreaders uit dit overzicht controleren de oorspronkelijke "
-            "feiten opnieuw zonder externe handelingen te herhalen. Oudere "
-            "werknotities zijn geen bronbewijs. Deze opslag is een exacte historische "
-            "indexkopie, geen actuele waarneming, taakafronding of extra toestemming. "
-            "Fouten, onzekerheid, effecten, huidige resultaten en bronankers blijven "
-            "zichtbaar. Verzin ontbrekende inhoud niet.\n"
-            + canonical_json_bytes(compact).decode("utf-8")
-        )
+        note = engine().receipt_navigation(index, True, bool(pages)) + canonical_json_bytes(compact).decode("utf-8")
         return note if len(note.encode("utf-8")) < len(overview.encode("utf-8")) else overview
 
     def generate(
@@ -1838,7 +1783,7 @@ class PydanticConversationModel:
                 omitted = True
         if read_overview and archive is not None and completed_action is not None:
             prior_actions = self._retain_working_reads(receipts, prior_actions, completed_action,
-                prompt=prompt, instructions=instructions, tools=pydantic_catalog)
+                prompt=prompt, instructions=instructions, tools=pydantic_catalog, compact_history=True)
         initial_output_limit = background_model_output_limit(turn)
         if initial_output_limit is None and self._resource_budget is not None and set(available_actions).intersection({"maak_en_publiceer_creatie", "beheer_wandscherm", "build_and_run_capability", "beheer_eva_extensies", "voer_systeem_en_engineering_uit", "aide2_zelfontwikkeling_en_herstel"}):
             initial_output_limit = max(self._resource_budget.max_output_tokens, 8192)

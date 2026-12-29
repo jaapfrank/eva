@@ -44,6 +44,8 @@ def test_old_discovery_is_exactly_scoped_readable_and_never_current_authority(na
     route = _context_archive_route(timeline, authorize)
     note = PydanticConversationModel._archive_read_overview(TURN, overview, route.archive_model_context)
     manifest = json.loads(note.split("\n", 1)[1])
+    assert "/historical_discovery_reads" in note
+    assert "/checkpoint_source_reads" not in note and "/selection_layouts" not in note
     assert "Original schema." not in note and len(note) < len(overview) / 3
     capture = ConnectorResults(timeline, TURN, authorize)
     page = capture.read(manifest["reader"]["tool_id"], {
