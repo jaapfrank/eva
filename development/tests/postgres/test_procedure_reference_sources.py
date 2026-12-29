@@ -30,10 +30,19 @@ def test_source_only_restart_erasure_and_no_semantic_queue(people_memory_engine)
     engine.dispose() # new database connection and new source/port instances
     reopened=store();service=ProcedureReferences(reopened,host)
     assert service.resolve_candidates(SCOPE,(reference.document_id,),now=NOW)[0].reference==reference
+    def search(principal=SCOPE.principal_id, project=None, now=NOW, query="draft"):
+        return reopened.matching_sources(principal_id=principal, project_id=project, query=query, now=now)
+    matched = search()
+    assert [doc.document_id for doc in matched] == [reference.document_id]
+    assert reopened.list_sources(principal_id=SCOPE.principal_id, project_id=None) == (matched, None)
+    assert not search(principal="other") and not search(project="other")
+    assert not search(query="onverwant") and not search(now=matched[0].retention_until)
     assert reopened.resolve_source(reference.document_id,principal_id='other',project_id=None) is None
     assert reopened.resolve_source(reference.document_id,principal_id=SCOPE.principal_id,project_id='other') is None
     reopened.erase_content(principal_sha256=hashlib.sha256(SCOPE.principal_id.encode()).hexdigest(),
         document_id=reference.document_id,operation_sha256='e'*64,erased_at=datetime.fromisoformat(NOW.replace('Z','+00:00')))
+    assert not search()
+    assert reopened.list_sources(principal_id=SCOPE.principal_id, project_id=None) == ((), None)
     assert service.resolve_candidates(SCOPE,(reference.document_id,),now=NOW)==()
     assert tuple(job.document.document_id for job in reopened.pending()) == ('ordinary-source',)
     with pytest.raises(RuntimeError):designate(ProcedureReferences(reopened,host)) # cannot resurrect erased source by replay
