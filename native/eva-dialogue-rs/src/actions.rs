@@ -19,6 +19,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(action_continuations, m)?)?;
     m.add_function(wrap_pyfunction!(action_step, m)?)?;
     m.add_function(wrap_pyfunction!(action_pending, m)?)?;
+    m.add_function(wrap_pyfunction!(action_interests, m)?)?;
     m.add_function(wrap_pyfunction!(action_execute, m)?)?;
     Ok(())
 }
@@ -431,4 +432,77 @@ fn action_execute<'p>(host: &Obj<'p>, turn: &Obj<'p>, call: &Obj<'p>) -> PyResul
         }
     }
     unavailable(py, &format!("unsupported conversation action {}", name.repr()?))
+}
+
+/// Keep the first adoption and the last result of each kind. Only inspect
+/// result payloads after verifying the author and excluding owner-managed work.
+#[pyfunction]
+fn action_interests<'p>(
+    host: &Obj<'p>, turn: &Obj<'p>, timeline: &Obj<'p>, states: &Obj<'p>, limit: usize,
+) -> PyResult<Vec<String>> {
+    let py = host.py();
+    let principal = turn.getattr("principal_id")?;
+    let owner = host.call_method1("available_action_names", (turn,))?.contains("list_own_initiatives")?;
+    let data = |event: Obj<'p>| host.call_method1("_event_data", (event,));
+    let field = |row: &Obj<'p>, key: &str, error: &str| -> PyResult<String> {
+        match row.call_method1("get", (key,))?.extract::<String>() {
+            Ok(value) if !value.is_empty() => Ok(value),
+            _ => unavailable(py, error),
+        }
+    };
+    let histories = timeline.call_method1("interest_events", (states,))?;
+    let event_type = pyo3::intern!(py, "event_type");
+    let mut result = Vec::new();
+    for state in states.try_iter()? {
+        if result.len() >= limit { break; }
+        let state = state?;
+        let events = histories.get_item(state.getattr("thread_id")?)?;
+        let (mut first, mut explored, mut built, mut released) = (None, None, None, None);
+        for event in events.cast::<PyList>()?.iter() {
+            match event.getattr(event_type)?.extract::<&str>()? {
+                "PERSONAL_INTENT_ADOPTED" if first.is_none() => first = Some(event),
+                "PERSONAL_EXPLORATION_COMPLETED" => explored = Some(event),
+                "PERSONAL_PROTOTYPE_COMPLETED" => built = Some(event),
+                "PERSONAL_PRODUCT_RELEASE_COMPLETED" => released = Some(event),
+                _ => {}
+            }
+        }
+        let Some(event) = first else { continue };
+        let row = data(event)?;
+        if !row.call_method1("get", ("principal_id",))?.eq(&principal)?
+            || (owner && row.call_method1("get", ("origin",))?.eq("eva_initiative")?)
+        { continue; }
+        let label = match state.getattr("status")?.extract::<&str>()? {
+            "active" => "Actief eigen doel",
+            "waiting_for_proof" => "Eigen doel wacht op bewijs",
+            "completed" => "Eigen doel met afgeronde werkstap",
+            "failed" => "Eigen doel met vastgelopen werkstap",
+            _ => return unavailable(py, "unexpected personal intent status"),
+        };
+        let intent = |key| field(&row, key, "active personal intent is malformed");
+        let mut summary = format!("{label} ‘{}’. Waarom: {} Eerste onderzoeksvraag: {}",
+            intent("title")?, intent("motivation")?, intent("next_exploration")?);
+        if let Some(event) = explored {
+            let text = field(&data(event)?, "exploration_text", "active exploration result is malformed")?;
+            summary += &format!(" Uitgevoerde eerste verkenning: {text}");
+        }
+        if let Some(event) = built {
+            let row = data(event)?;
+            let artifact = |key| field(&row, key, "active prototype is malformed");
+            summary += &format!(" Werkelijk gemaakt prototype: {}, bestand {}, SHA-256 {}. Dit is nog niet gepubliceerd of verkocht.",
+                artifact("title")?, artifact("filename")?, artifact("content_sha256")?);
+        }
+        if let Some(event) = released {
+            let row = data(event)?;
+            let error = "active product release is malformed";
+            let file = field(&row, "filename", error)?;
+            let digest = field(&row, "content_sha256", error)?;
+            let cents = row.call_method1("get", ("price_eur_cents",))?;
+            if !cents.is_instance_of::<PyInt>() { return unavailable(py, error); }
+            let price = cents.extract::<f64>()? / 100.0;
+            summary += &format!(" Verkoopklare bundel: {file}, SHA-256 {digest}, voorlopige prijs €{price:.2}. Nog zonder publicatie, betaling of omzet.");
+        }
+        result.push(summary);
+    }
+    Ok(result)
 }

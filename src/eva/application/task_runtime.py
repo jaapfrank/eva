@@ -38,7 +38,7 @@ def engine():
             "stage_providers", "stage_tasks", "stage_welcomes",
             "observation_key", "observation_members", "observation_history", "wall_entities",
             "action_names", "action_available", "action_providers", "action_continuations",
-            "action_step", "action_pending", "action_execute", "action_explicit", "action_reuse",
+            "action_step", "action_interests", "action_pending", "action_execute", "action_explicit", "action_reuse",
             "worker_release_orders", "worker_idle_delays",
             "work_claim", "work_start", "work_terminal", "work_row", "work_result", "work_usage", "work_card", "work_effect",
             "spoken_numbers", "dashboard_number",

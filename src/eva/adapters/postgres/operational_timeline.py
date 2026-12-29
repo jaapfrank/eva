@@ -468,6 +468,27 @@ class PostgresOperationalTimeline:
             finally:
                 transaction.rollback()
 
+    def _event_groups(self, connection, states):
+        event_columns = operational_events.c
+        by_thread: dict[str, list[TimelineEvent]] = {
+            state.thread_id: [] for state in states
+        }
+        event_rows = connection.execute(
+            sa.select(operational_events).where(
+                event_columns.tenant_id == self._scope_value.tenant_id,
+                event_columns.installation_id == self._scope_value.installation_id,
+                event_columns.thread_id.in_(tuple(by_thread)),
+            ).order_by(event_columns.thread_id, event_columns.sequence)
+        )
+        _timeline().timeline_group(event_rows, by_thread)
+        return by_thread
+
+    def interest_events(self, states):
+        """One scoped read for the bounded personal-interest selection."""
+        with self._engine.connect() as connection:
+            self._scope(connection)
+            return self._event_groups(connection, states)
+
     def iter_threads(
         self, *, thread_prefix: str, page_size: int = 256,
     ) -> Iterator[tuple[CheckpointState, tuple[TimelineEvent, ...]]]:
@@ -480,7 +501,6 @@ class PostgresOperationalTimeline:
         if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 256:
             raise ValueError("timeline page size must contain 1..256 threads")
         checkpoints = operational_checkpoints.c
-        event_columns = operational_events.c
         with self._engine.connect() as connection:
             transaction = connection.begin()
             try:
@@ -503,18 +523,8 @@ class PostgresOperationalTimeline:
                     if not rows:
                         return
                     states = tuple(_state_from_row(row) for row in rows)
-                    by_thread: dict[str, list[TimelineEvent]] = {
-                        state.thread_id: [] for state in states
-                    }
-                    event_rows = connection.execute(
-                        sa.select(operational_events).where(
-                            event_columns.tenant_id == self._scope_value.tenant_id,
-                            event_columns.installation_id == self._scope_value.installation_id,
-                            event_columns.thread_id.in_(tuple(by_thread)),
-                        ).order_by(event_columns.thread_id, event_columns.sequence)
-                    )
+                    by_thread = self._event_groups(connection, states)
                     runtime = _timeline()
-                    runtime.timeline_group(event_rows, by_thread)
                     for state in states:
                         events = tuple(by_thread[state.thread_id])
                         runtime.timeline_verify(state, events)

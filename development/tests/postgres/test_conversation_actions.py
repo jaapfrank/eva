@@ -1205,3 +1205,34 @@ def test_native_command_and_reuse_require_one_registered_provider():
         assert actions.reuse_verified_action(turn) is None
     first.reuse_verified_action.assert_called_once_with(turn)
     second.reuse_verified_action.assert_called_once_with(turn)
+
+
+def test_interest_projection_checks_owner_before_results_and_uses_latest_proof():
+    from eva.application.task_runtime import engine
+
+    def event(kind, **fields):
+        return SimpleNamespace(event_type="PERSONAL_" + kind, data=fields)
+
+    def adopted(owner, **extra):
+        return event("INTENT_ADOPTED", principal_id=owner, title="Lamp",
+                     motivation="Licht", next_exploration="Ontwerp", **extra)
+
+    rows = {
+        "foreign": [adopted("other"), event("PRODUCT_RELEASE_COMPLETED")],
+        "managed": [adopted("me", origin="eva_initiative")],
+        "own": [adopted("me"), adopted("other"),
+                event("EXPLORATION_COMPLETED", exploration_text="verouderd"),
+                event("EXPLORATION_COMPLETED", exploration_text="nieuw"),
+                event("PROTOTYPE_COMPLETED", title="Test", filename="test.md", content_sha256="hash"),
+                event("PRODUCT_RELEASE_COMPLETED", filename="lamp.zip", content_sha256="sha", price_eur_cents=375)],
+    }
+    host = SimpleNamespace(available_action_names=lambda turn: ("list_own_initiatives",), _event_data=lambda row: row.data)
+    states = [SimpleNamespace(thread_id=key, status="completed") for key in (*rows, "outside-limit")]
+    args = host, SimpleNamespace(principal_id="me"), SimpleNamespace(interest_events=lambda states: rows), states, 1
+    summary, = engine().action_interests(*args)
+    assert "nieuw" in summary and "verouderd" not in summary
+    assert "test.md" in summary and "lamp.zip" in summary
+    assert "€3.75. Nog zonder publicatie, betaling of omzet." in summary
+    rows["own"][-1].data.pop("filename")
+    with pytest.raises(ConversationConflict, match="product release"):
+        engine().action_interests(*args)
