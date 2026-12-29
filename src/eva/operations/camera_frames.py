@@ -6,13 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from itertools import combinations
 
-from eva.operations.camera_identity import clear_match, confirmed, plausible, quality
-from eva.operations.unknown_face_ledger import (
-    SAME_PERSON_COSINE,
-    _cosine,
-    _unit,
-    split_unknown_embeddings,
-)
+from eva.operations.camera_identity import clear_match, confirmed, cosine, plausible, quality, unit
+from eva.operations.unknown_face_ledger import SAME_PERSON_COSINE, split_unknown_embeddings
 
 # Seconds from the first shutter. Recognition may still be starting at the second shutter.
 PERSON_OFFSETS = (0.7, 2.3)
@@ -47,7 +42,9 @@ class LocalObservation:
             return
         self.faces = faces
         self.unknown = candidates
-        self.vector = _unit(raw) if isinstance(raw, (tuple, list)) else None
+        self.vector = None
+        if isinstance(raw, (tuple, list)):
+            self.vector = candidates[0][0] if candidates else unit(raw)
         if raw is not None and self.vector is None:
             self.faces = []
 
@@ -69,7 +66,7 @@ def choose(frames, *, vectors=None, burst=False):
         return replace(best, unknown=[]), None
 
     measured = [vectors[f.data] for f in usable if f.data in vectors]
-    if any(_cosine(a, b) < SAME_PERSON_COSINE for a, b in combinations(measured, 2)):
+    if any(cosine(a, b) < SAME_PERSON_COSINE for a, b in combinations(measured, 2)):
         # Different people crossing the sensor can each have a close match to one profile.
         return replace(best, unknown=[]), None
     candidates = [f for f in usable if plausible(f.faces[0])]
@@ -83,7 +80,7 @@ def choose(frames, *, vectors=None, burst=False):
         if frame.data == other.data:
             continue
         a, b = vectors.get(frame.data), vectors.get(other.data)
-        if a is None or b is None or _cosine(a, b) >= _DUPLICATE_COSINE:
+        if a is None or b is None or cosine(a, b) >= _DUPLICATE_COSINE:
             continue
         if confirmed(frame.faces, other.faces):
             selected = frame if clear_match(frame.faces[0]) else other

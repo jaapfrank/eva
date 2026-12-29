@@ -86,16 +86,20 @@ def test_unregistered_static_client_keeps_original_payload_and_refuses_binding()
 
 
 def test_saved_artifact_cannot_acquire_work_authority_even_if_virtual_path_is_registered():
-    from tests.operations.test_saved_artifact_component_evaluation import saved_request, draft, report, suite_binding
-    request = saved_request()
-    value = report(request)
+    from tests.application.test_saved_component_improvements import proposal, saved_source
+    raw, target, path = saved_source()
+    draft = proposal(raw, target, path)
     calls = []
+
     class Client(ComponentEvaluationClient):
-        def _post(self, *args, **kwargs): calls.append(args); return value
-    client = Client("http://unused", "unused", (request.relative_path,), "0" * 64,
-        saved_artifact_suite_sha256=suite_binding(value), work_execution_paths=(request.relative_path,))
+        def _post(self, *args, **kwargs):
+            calls.append(args)
+            pytest.fail("a saved artifact cannot dispatch delegated work")
+
+    client = Client("http://unused", "unused", (path,), "0" * 64,
+        saved_artifact_suite_sha256="b" * 64, work_execution_paths=(path,))
     with pytest.raises(ValueError, match="path is not configured"):
-        client.evaluate(draft(request), execution_binding=setup_client()[2])
+        client.evaluate(draft, execution_binding=setup_client()[2])
     assert not calls
 
 

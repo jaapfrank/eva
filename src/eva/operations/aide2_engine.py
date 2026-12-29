@@ -27,11 +27,11 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping
 
+from eva.operations.private_file_owner import replace_private_bytes
 from eva.operations import aide2_source
 from eva.operations.aide2_source import source_index, source_path
 from eva.operations.aide2_validation import validate, validation_env
@@ -65,20 +65,7 @@ def _utc_now_iso() -> str:
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     raw = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "wb", closefd=True) as fh:
-            fh.write(raw)
-            fh.flush()
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    replace_private_bytes(path, raw)
 
 
 class Aide2SelfEvolutionEngine:

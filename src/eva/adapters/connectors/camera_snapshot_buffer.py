@@ -14,7 +14,8 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
+from importlib import import_module
+from itertools import islice
 import threading
 from typing import Any, Iterator
 
@@ -25,6 +26,7 @@ except ImportError:  # pragma: no cover - Windows local test fallback
 
 from eva.adapters.connectors.camera_observer import HomeAssistantCameraDiscovery
 from eva.adapters.connectors.home_assistant_camera import CameraSnapshot, HomeAssistantCameraSource
+from eva.operations.private_file_owner import replace_private_bytes
 from eva.data_paths import LEGACY_RUNTIME_ROOT, configured_data_dir, model_provider_dir
 
 
@@ -34,7 +36,6 @@ def _read_secret_file(path_value: str) -> str:
         return ""
     return path.read_text(encoding="utf-8").strip()
 
-_SNAPSHOT_ID_RE = re.compile(r"^snap_[0-9a-f]{24}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _EXT_BY_CONTENT_TYPE = {
     "image/jpeg": "jpg",
@@ -102,28 +103,9 @@ class CameraSnapshotRingBuffer:
                     os.close(fd)
 
     def _write_private_bytes(self, path: Path, payload: bytes) -> None:
-        self._ensure_dir()
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(tmp), flags, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, payload)
-            os.fsync(fd)
-        except BaseException:
-            os.close(fd)
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        else:
-            os.close(fd)
-        os.replace(tmp, path)
+        replace_private_bytes(path, payload, sync="required")
 
     def _load_entries_unlocked(self, *, now: datetime) -> list[dict[str, Any]]:
-        if not self._index_path.exists():
-            return []
         try:
             raw = json.loads(self._index_path.read_text(encoding="utf-8"))
         except Exception:
@@ -131,55 +113,29 @@ class CameraSnapshotRingBuffer:
         items = raw.get("items") if isinstance(raw, dict) else None
         if not isinstance(items, list):
             return []
-        kept: list[dict[str, Any]] = []
-        changed = False
-        for row in items:
-            if not isinstance(row, dict):
-                changed = True
-                continue
-            snap_id = row.get("snapshot_id")
-            filename = row.get("filename")
-            captured_raw = row.get("captured_at")
-            if (
-                not isinstance(snap_id, str)
-                or not _SNAPSHOT_ID_RE.match(snap_id)
-                or not isinstance(filename, str)
-                or "/" in filename
-                or "\\" in filename
-                or not isinstance(captured_raw, str)
-            ):
-                changed = True
-                continue
+
+        def fresh(stamp: str) -> bool | None:
             try:
-                captured_dt = datetime.fromisoformat(captured_raw.replace("Z", "+00:00"))
-                if captured_dt.tzinfo is None:
-                    captured_dt = captured_dt.replace(tzinfo=UTC)
+                captured = datetime.fromisoformat(stamp)
             except ValueError:
-                changed = True
-                continue
-            file_path = self.directory / filename
-            if (now - captured_dt).total_seconds() > self.ttl_seconds or not file_path.is_file():
-                try:
-                    file_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                changed = True
-                continue
-            kept.append(row)
-        if len(kept) > self.max_items:
-            evicted = kept[self.max_items :]
-            kept = kept[: self.max_items]
-            for old in evicted:
-                fname = old.get("filename")
-                if isinstance(fname, str):
-                    try:
-                        (self.directory / fname).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            changed = True
-        if changed:
+                return None
+            if captured.tzinfo is None:
+                captured = captured.replace(tzinfo=UTC)
+            return (now - captured).total_seconds() <= self.ttl_seconds
+
+        kept, expired = import_module("eva_text_rs").snapshot_window(
+            items, self.directory, self.max_items, fresh)
+        for name in expired:
+            self._evict(name)
+        if len(kept) != len(items):
             self._save_entries_unlocked(kept)
         return kept
+
+    def _evict(self, name: str) -> None:
+        try:
+            (self.directory / name).unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _save_entries_unlocked(self, items: list[dict[str, Any]]) -> None:
         doc = {"contract": "EvaCameraSnapshotBuffer/v1", "items": items}
@@ -223,19 +179,23 @@ class CameraSnapshotRingBuffer:
         with self._locked():
             existing = self._load_entries_unlocked(now=ts)
             self._write_private_bytes(self.directory / filename, snapshot.data)
-            filtered = [row for row in existing if row.get("snapshot_id") != snap_id]
-            updated = [entry, *filtered]
+            updated = [entry, *(row for row in existing if row["snapshot_id"] != snap_id)]
             if len(updated) > self.max_items:
-                for old in updated[self.max_items :]:
-                    fname = old.get("filename")
-                    if isinstance(fname, str) and fname != filename:
-                        try:
-                            (self.directory / fname).unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                updated = updated[: self.max_items]
+                self._evict(updated.pop()["filename"])
             self._save_entries_unlocked(updated)
         return dict(entry)
+
+    @staticmethod
+    def _matching(items, identifier, camera, area):
+        cam, zone = (camera or "").strip().casefold(), (area or "").strip().casefold()
+        for row in items:
+            if identifier:
+                if identifier in (row["snapshot_id"], row.get("image_sha256")):
+                    yield row
+                continue
+            entity = str(row.get("camera_entity_id", "")).casefold()
+            if cam in entity and (zone in entity or zone in str(row.get("area_id", "")).casefold()):
+                yield row
 
     def list_recent(
         self,
@@ -246,22 +206,11 @@ class CameraSnapshotRingBuffer:
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         ts = now or datetime.now(UTC)
-        cam_needle = (camera_entity_id or "").strip().casefold()
-        area_needle = (area_id or "").strip().casefold()
         with self._locked():
             items = self._load_entries_unlocked(now=ts)
-        matched: list[dict[str, Any]] = []
-        for row in items:
-            if cam_needle and cam_needle not in str(row.get("camera_entity_id", "")).casefold():
-                continue
-            if area_needle and area_needle not in str(row.get("area_id", "")).casefold() and area_needle not in str(
-                row.get("camera_entity_id", "")
-            ).casefold():
-                continue
-            matched.append({k: v for k, v in row.items() if k != "filename"})
-            if len(matched) >= max(1, min(limit, 48)):
-                break
-        return matched
+        matches = self._matching(items, "", camera_entity_id, area_id)
+        return [{k: v for k, v in row.items() if k != "filename"}
+                for row in islice(matches, max(1, min(limit, 48)))]
 
     def get_snapshot(
         self,
@@ -273,27 +222,9 @@ class CameraSnapshotRingBuffer:
     ) -> tuple[dict[str, Any], bytes] | None:
         ts = now or datetime.now(UTC)
         ident = (identifier or "").strip().lower()
-        cam_needle = (camera_entity_id or "").strip().casefold()
-        area_needle = (area_id or "").strip().casefold()
         with self._locked():
             items = self._load_entries_unlocked(now=ts)
-            selected: dict[str, Any] | None = None
-            for row in items:
-                if ident:
-                    if row.get("snapshot_id") == ident or row.get("image_sha256") == ident:
-                        selected = row
-                        break
-                    continue
-                if cam_needle and cam_needle not in str(row.get("camera_entity_id", "")).casefold():
-                    continue
-                if (
-                    area_needle
-                    and area_needle not in str(row.get("area_id", "")).casefold()
-                    and area_needle not in str(row.get("camera_entity_id", "")).casefold()
-                ):
-                    continue
-                selected = row
-                break
+            selected = next(self._matching(items, ident, camera_entity_id, area_id), None)
             if selected is None:
                 return None
             file_path = self.directory / str(selected["filename"])

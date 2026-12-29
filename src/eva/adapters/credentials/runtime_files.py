@@ -9,11 +9,33 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import os
+import re
 from pathlib import Path
 import stat
 
 
 MAX_RUNTIME_SECRET_BYTES = 64 * 1024
+
+
+def model_access_credentials(
+    value: object, *, error: type[RuntimeError], delegated: bool = False,
+) -> tuple[str, str]:
+    """Accept only the four fields of a shared access lease, never an owner token set."""
+    model = "delegated child model" if delegated else "conversation"
+    lease = "delegated child model access lease" if delegated else "conversation auth lease"
+    if not isinstance(value, dict) or set(value) != {"access_token", "account_id", "contract", "source_sha256"}:
+        raise error(f"{lease} shape differs" if delegated else "conversation auth file is not an access lease")
+    if value["contract"] != "EvaModelAccessLease/v1":
+        raise error(f"{lease} contract differs")
+    source = value["source_sha256"]
+    if not isinstance(source, str) or re.fullmatch(r"[0-9a-f]{64}", source) is None:
+        raise error(f"{lease} hash is invalid" if delegated else "conversation auth lease source hash is invalid")
+    token, account = value["access_token"], value["account_id"]
+    if not isinstance(token, str) or not token:
+        raise error(f"{model} access token is missing")
+    if not isinstance(account, str) or not account:
+        raise error(f"{model} account ID is missing")
+    return token, account
 
 
 def required_environment(name: str) -> str:

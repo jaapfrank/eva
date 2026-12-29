@@ -14,11 +14,12 @@ import os
 from pathlib import Path
 import re
 import secrets
-import tempfile
 import threading
 import time
 from typing import Any
 from urllib.parse import urlsplit
+
+from eva.operations.private_file_owner import replace_private_bytes
 
 _CAMERA_ENTITY_RE = re.compile(r"^camera\.[a-z0-9_]{1,120}$")
 _SAFE_OVERLAY_ID_RE = re.compile(r"^ovl_[a-z0-9]{6,24}$")
@@ -48,20 +49,7 @@ def _overlay_state_path(runtime_root: Path) -> Path:
 def _atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "wb", closefd=True) as fh:
-            fh.write(raw)
-            fh.flush()
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    replace_private_bytes(path, raw)
 
 
 def _read_overlay_doc(path: Path) -> dict[str, Any] | None:

@@ -473,6 +473,17 @@ EOF
     *) find "$EVA_REPO_DIR/src" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true ;;
   esac
 
+  # Apply pending migrations before restarting a configured appliance.
+  if [ -f /var/lib/eva2-local/runtime.env ]; then
+    dsn_file=$(sed -n 's/^EVA_DATABASE_DSN_FILE=//p' /var/lib/eva2-local/runtime.env)
+    if [ -n "$dsn_file" ]; then
+      runuser -u "$EVA_USER" -- env -u EVA_DATABASE_DSN EVA_DATABASE_DSN_FILE="$dsn_file" \
+        PYTHONPATH="$EVA_REPO_DIR/src" "$EVA_PY" -BsP -m eva.operations.install_schema \
+        --alembic-ini "$EVA_REPO_DIR/deploy/alembic.ini" >/dev/null 2>&1 ||
+        update_abort "de database kon niet worden bijgewerkt of gecontroleerd. De diensten zijn niet herstart."
+    fi
+  fi
+
   # Zorg dat eva2-local-worker.service aanwezig is op oudere installaties
   if [ ! -f /etc/systemd/system/eva2-local-worker.service ] && [ -x "$EVA_PY" ] && [ -d /var/lib/eva2-local ]; then
     cat > /etc/systemd/system/eva2-local-worker.service << EOFW

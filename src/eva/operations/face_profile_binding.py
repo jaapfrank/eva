@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from collections import defaultdict
 import sqlite3
-import struct
 from typing import Any
 
 from eva.adapters.connectors.local_face_identity import EnrolledFaceProfile, match_face
+from eva.operations.camera_identity import correction_quality
 
 
 def normalized(value: object) -> str:
@@ -74,9 +74,7 @@ class FaceDirectory:
             person = self.binding(member_id, label)
             if person is None:
                 continue
-            if not isinstance(blob, bytes) or len(blob) != 2048:
-                raise ValueError("enrolled profile encoding differs from ArcFace float32")
-            result.append(EnrolledFaceProfile(person["member_id"], struct.unpack("<512f", blob), quality))
+            result.append(EnrolledFaceProfile.from_blob(person["member_id"], blob, quality))
         return tuple(result)
 
     def observation(self, detection: dict[str, Any], profiles: tuple[EnrolledFaceProfile, ...],
@@ -102,25 +100,15 @@ class FaceDirectory:
     def match(self, detection: dict[str, Any], profiles: tuple[EnrolledFaceProfile, ...]) -> dict[str, Any]:
         if not profiles:
             return {"status": "unknown"}
-        match = match_face(detection["embedding"], profiles, area=int(detection.get("oppervlak") or 0))
+        match = match_face(detection["embedding"], profiles, area=int(detection.get("oppervlak") or 0),
+                           require_unique=True)
         if match["status"] != "known_candidate":
             return match
         member_id = match["person_label"]
         member = self.lookup(member_id, id_only=True)
         if member is None or not eligible(member):
             return {"status": "unknown"}
-        # The base matcher ranks by quality and normally checks the margin only for
-        # low scores. Even a high score isn't unique if another person's vector ties.
-        query = EnrolledFaceProfile("query", tuple(detection["embedding"]), None).vector
-        margin = match["margin_ppm"]
-        for profile in profiles:
-            if profile.person_label != member_id:
-                other = sum(a * b for a, b in zip(query, profile.vector))
-                margin = min(margin, match["similarity_ppm"] - round(other * 1_000_000))
-                if margin < 65_000:
-                    return {"status": "unknown"}
-        return dict(match, member_id=member_id, role=member["role"],
-                    person_label=member["display_name"], margin_ppm=margin)
+        return dict(match, member_id=member_id, role=member["role"], person_label=member["display_name"])
 
 
 def single_correction_face(faces: list[dict[str, Any]]) -> tuple[dict[str, Any], float]:
@@ -128,17 +116,7 @@ def single_correction_face(faces: list[dict[str, Any]]) -> tuple[dict[str, Any],
     if len(faces) > 1:
         raise ValueError("Meerdere gezichten zichtbaar. Kies een foto met één persoon.")
     face = faces[0] if faces else {}
-    box = face.get("bbox")
-    area = face.get("oppervlak")
-    score, sharp, frontal = (face.get(key, 0.0) for key in ("det_score", "sharpness", "frontal_pose"))
-    # Use the live sharp/frontal gate and the unknown-face ledger's detection floor.
-    if (not isinstance(box, (tuple, list)) or len(box) != 4
-            or not all(type(v) is int and 0 <= v <= 100_000 for v in box)
-            or box[2] <= box[0] or box[3] <= box[1]
-            or (box[2] - box[0]) * (box[3] - box[1]) < 1400 or type(area) is not int or area < 1400
-            or type(score) not in (int, float) or not 0.60 <= score <= 1
-            or type(sharp) not in (int, float) or not 0.42 <= sharp <= 1
-            or type(frontal) not in (int, float) or not 0.45 <= frontal <= 1
-            or not isinstance(face.get("embedding"), (tuple, list))):
+    quality = correction_quality(face)
+    if quality is None:
         raise ValueError("Kies een scherpe foto waarop één gezicht duidelijk van voren te zien is.")
-    return face, round(0.45 * score + 0.30 * sharp + 0.25 * frontal, 4)
+    return face, round(quality, 4)

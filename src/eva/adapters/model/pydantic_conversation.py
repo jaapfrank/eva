@@ -93,7 +93,7 @@ from eva.application.repository_improvements import (
     RepositoryImprovementProposal,
     RepositorySnapshot,
 )
-from eva.adapters.credentials.runtime_files import read_shared_runtime_file_bytes
+from eva.adapters.credentials.runtime_files import model_access_credentials, read_shared_runtime_file_bytes
 from eva.adapters.model.contracts import (
     ConversationCredentialStatus,
     ConversationModelDeadlineExceeded,
@@ -3209,35 +3209,7 @@ class PydanticConversationModel:
             raise ConversationModelError(
                 "conversation auth file is unavailable"
             ) from error
-        if not isinstance(value, dict) or set(value) != {
-            "access_token",
-            "account_id",
-            "contract",
-            "source_sha256",
-        }:
-            raise ConversationModelError(
-                "conversation auth file is not an access lease"
-            )
-        if value.get("contract") != "EvaModelAccessLease/v1":
-            raise ConversationModelError("conversation auth lease contract differs")
-        source_sha256 = value.get("source_sha256")
-        if (
-            not isinstance(source_sha256, str)
-            or re.fullmatch(r"[0-9a-f]{64}", source_sha256) is None
-        ):
-            raise ConversationModelError(
-                "conversation auth lease source hash is invalid"
-            )
-        tokens = value
-        if not isinstance(tokens, dict):
-            raise ConversationModelError("conversation auth file has no token set")
-        access_token = tokens.get("access_token")
-        account_id = tokens.get("account_id")
-        if not isinstance(access_token, str) or not access_token:
-            raise ConversationModelError("conversation access token is missing")
-        if not isinstance(account_id, str) or not account_id:
-            raise ConversationModelError("conversation account ID is missing")
-        return access_token, account_id
+        return model_access_credentials(value, error=ConversationModelError)
 
     @staticmethod
     def _jwt_expiry(access_token: str) -> datetime | None:

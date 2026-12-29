@@ -37,10 +37,10 @@ def test_fresh_create_upgrade_and_pretraffic_downgrade_are_proven(
         )
         if table.schema == "eva_core"
     }
-    assert len(current_metadata.tables) == 45
+    assert len(current_metadata.tables) == 50
     assert len(living_metadata.tables) == 2
     assert tables == expected_core_tables
-    assert revision == "4e_0007_delegated_private"
+    assert revision == "4e_0016_sensor_inbox"
 
 
 def test_catalog_has_exactly_the_current_metadata_and_owners(
@@ -85,7 +85,7 @@ def test_catalog_has_exactly_the_current_metadata_and_owners(
             *living_metadata.tables.values(),
         )
     }
-    assert len(expected) == 48
+    assert len(expected) == 53
     assert {
         (row["nspname"], row["relname"], row["owner"]) for row in relations
     } == expected

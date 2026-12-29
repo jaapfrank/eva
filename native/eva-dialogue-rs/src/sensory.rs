@@ -60,69 +60,112 @@ pub(super) fn fit_private_recall<'py>(
 fn item<'py>(d: &Obj<'py>, key: &str) -> PyResult<Obj<'py>> {
     d.call_method1("get", (key,))
 }
-fn switch(api: &Bound<'_, PyModule>, payload: &Obj<'_>) -> PyResult<bool> {
+fn protected(name: &str) -> bool {
+    [
+        "smoke", "rook", "gas", "co_", "water", "leak", "lek", "alarm", "doorbell", "bel",
+    ]
+    .iter()
+    .any(|token| name.contains(token))
+}
+
+fn switch(payload: &Obj<'_>) -> PyResult<bool> {
     let id = item(payload, "entity_id")?;
-    if !id.is_instance_of::<PyString>() {
+    let Ok(entity) = id.cast::<PyString>() else {
         return Ok(false);
-    }
-    let name = id.extract::<String>()?;
-    let domain = name.split('.').next().unwrap_or("");
-    if matches!(domain, "light" | "switch") {
+    };
+    let name = entity.to_str()?;
+    if matches!(name.split('.').next(), Some("light" | "switch")) {
         return Ok(true);
     }
     if !name.starts_with("binary_sensor.") || !item(payload, "camera_observation")?.is_none() {
         return Ok(false);
     }
-    let lower = id.call_method0("lower")?;
-    if api
-        .call_method1("protected_sensor", (&lower,))?
-        .is_truthy()?
+    let lower = name.to_lowercase();
+    if protected(&lower) {
+        return Ok(false);
+    }
+    const CLASSES: [&str; 7] = [
+        "motion",
+        "occupancy",
+        "presence",
+        "connectivity",
+        "update",
+        "battery",
+        "moving",
+    ];
+    if let Ok(class) = item(payload, "device_class")?.cast::<PyString>() {
+        let c = class
+            .to_str()?
+            .trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c));
+        if !c.is_empty() {
+            return Ok(CLASSES.contains(&c.to_lowercase().as_str()));
+        }
+    }
+    Ok(CLASSES.iter().any(|k| lower.contains(k))
+        || lower["binary_sensor.".len()..].split('_').any(|k| {
+            matches!(
+                k,
+                "beweging" | "bewegingsmelder" | "bezetting" | "aanwezigheid"
+            )
+        }))
+}
+
+// Motion events use zoned timestamps. Keep camera, visitor and hazard
+// notifications available even before their enrichment has arrived.
+fn motion(event: &Obj<'_>, data: &Obj<'_>, old: &Obj<'_>, new: &Obj<'_>) -> PyResult<bool> {
+    let entity = item(data, "entity_id")?;
+    let Ok(id) = entity.cast::<PyString>() else {
+        return Ok(false);
+    };
+    let name = id.to_str()?;
+    if !name.starts_with("event.")
+        || name.len() == 6
+        || !event.getattr("source")?.eq("home_assistant")?
+        || !item(data, "device_class")?.eq("motion")?
+        || !item(data, "camera_observation")?.is_none()
+        || protected(&name.to_lowercase())
     {
         return Ok(false);
     }
-    let class = item(payload, "device_class")?;
-    let classes = api.getattr("_ROUTINE_BINARY_SENSOR_CLASSES")?;
-    if class.is_instance_of::<PyString>() {
-        let c = class.call_method0("strip")?;
-        if c.is_truthy()? {
-            return classes.contains(c.call_method0("lower")?);
-        }
-    }
-    let name = lower.extract::<String>()?;
-    for token in classes.try_iter()? {
-        if name.contains(&token?.extract::<String>()?) {
-            return Ok(true);
-        }
-    }
-    let legacy = api.getattr("_LEGACY_NL_ROUTINE_BINARY_SENSOR_TOKENS")?;
-    for token in name
-        .split_once('.')
-        .map(|(_, tail)| tail)
-        .unwrap_or_default()
-        .split('_')
+    let folded = id.call_method0("casefold")?.extract::<String>()?;
+    if [
+        "camera", "_cam_", ".cam_", "voordeur", ".door_", "_door_", "ring", "_ding", "person",
+        "persoon", "visitor", "bezoek", "package", "pakket", "courier", "bezorger",
+    ]
+    .iter()
+    .any(|s| folded.contains(s))
     {
-        if legacy.contains(token)? {
-            return Ok(true);
-        }
+        return Ok(false);
     }
-    Ok(false)
+    if ![old, new]
+        .iter()
+        .all(|v| v.is_instance_of::<PyString>() && v.contains("T").unwrap_or(false))
+    {
+        return Ok(false);
+    }
+    let parse = event
+        .py()
+        .import("datetime")?
+        .getattr("datetime")?
+        .getattr("fromisoformat")?;
+    let (Ok(before), Ok(after)) = (parse.call1((old,)), parse.call1((new,))) else {
+        return Ok(false);
+    };
+    Ok(!before.getattr("tzinfo")?.is_none()
+        && !after.getattr("tzinfo")?.is_none()
+        && before.lt(after)?)
 }
 const UNCHANGED: &str = "Ongewijzigde sensortoestand vraagt niet om aandacht.";
 const ROUTINE: &str =
     "Gewone lamp-, schakelaar- of routinematige bewegingssensor vraagt niet om aandacht.";
-fn classify(
-    api: &Bound<'_, PyModule>,
-    event: &Obj<'_>,
-    kind: &Obj<'_>,
-    payload: &Obj<'_>,
-) -> PyResult<Option<&'static str>> {
+fn classify(event: &Obj<'_>, kind: &Obj<'_>, payload: &Obj<'_>) -> PyResult<Option<&'static str>> {
     let on_off = |v: &Obj<'_>| -> PyResult<bool> {
         v.hash()?;
         Ok(v.eq("on")? || v.eq("off")?)
     };
     if kind.eq("observation_revalidated")? {
         return Ok(
-            (switch(api, payload)? && on_off(&item(payload, "current_state")?)?).then_some(ROUTINE),
+            (switch(payload)? && on_off(&item(payload, "current_state")?)?).then_some(ROUTINE),
         );
     }
     let old = item(payload, "old_state")?;
@@ -134,11 +177,11 @@ fn classify(
     {
         return Ok(Some(UNCHANGED));
     }
-    // Motion timestamps must pass the shared visitor, camera and clock checks.
-    let motion = api.call_method1("routine_motion_event", (event,))?;
-    Ok((motion.is_truthy()?
-        || (switch(api, payload)? && (old.is_none() || on_off(&old)?) && on_off(&new)?))
-    .then_some(ROUTINE))
+    Ok(
+        ((kind.eq("state_changed")? && motion(event, payload, &old, &new)?)
+            || (switch(payload)? && (old.is_none() || on_off(&old)?) && on_off(&new)?))
+        .then_some(ROUTINE),
+    )
 }
 #[pyfunction]
 pub(super) fn routine_decision<'py>(
@@ -173,14 +216,14 @@ pub(super) fn routine_decision<'py>(
                     &payload,
                 ),
             )?;
-            last = classify(&api, &child, &typ, &payload)?;
+            last = classify(&child, &typ, &payload)?;
             if last.is_none() {
                 return Ok(None);
             }
         }
         last
     } else {
-        classify(&api, event, &kind, &data)?
+        classify(event, &kind, &data)?
     };
     reason
         .map(|r| {

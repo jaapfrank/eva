@@ -27,6 +27,7 @@ import tempfile
 import time
 from typing import Any, Mapping
 
+from eva.operations.private_file_owner import replace_private_bytes
 from eva.operations.aide2_pr_checks import Rejected, check_path, check_source, run_checks, source_manifest
 from eva.operations.aide2_engine import Aide2SelfEvolutionEngine
 
@@ -88,20 +89,7 @@ def normalize_repo_rel_path(raw_path: str) -> str:
 def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     raw = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "wb", closefd=True) as fh:
-            fh.write(raw)
-            fh.flush()
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    replace_private_bytes(path, raw)
 
 
 def scan_candidate_for_leaks(rel_path: str, content: str) -> list[str]:

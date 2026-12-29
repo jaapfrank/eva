@@ -79,15 +79,15 @@ from eva.adapters.credentials.runtime_files import read_runtime_secret_file
 from eva.operations.delegated_work_worker import ChildRunner, DelegatedWorkWorker
 from eva.bootstrap.worker_liveness import MAX_WORKER_LANES
 
-# These revisions preserve existing work contracts. The newest revision adds
-# proactive_feedback for Calm 5-Tier Escalation (#102); previous revisions remain compatible.
-_SCHEMA_HEAD = "4e_0015_proactive_feedback"
+# These revisions preserve existing delegated work contracts.
+_SCHEMA_HEAD = "4e_0016_sensor_inbox"
 _COMPATIBLE_SCHEMA_HEADS = frozenset({
     "4e_0010_memory_compaction",
     "4e_0011_timeline_type_time",
     "4e_0012_conversation_source_lock",
     "4e_0013_agentmail_drafts",
     "4e_0014_household_triggers",
+    "4e_0015_proactive_feedback",
     _SCHEMA_HEAD,
 })
 

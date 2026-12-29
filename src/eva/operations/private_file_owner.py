@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import os
 from pathlib import Path
 from tempfile import mkstemp
+from typing import Literal
 
 
 def inherit_existing_owner(tmp_path: Path, target: Path, parent: Path) -> None:
@@ -17,6 +19,50 @@ def inherit_existing_owner(tmp_path: Path, target: Path, parent: Path) -> None:
         os.chown(tmp_path, ref.st_uid, ref.st_gid)
     except OSError:
         pass
+
+
+def ensure_private_dir(path: Path) -> Path:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        if path.stat().st_mode & 0o077:
+            os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def replace_private_bytes(
+    path: Path, raw: bytes, *,
+    sync: Literal["required", "best_effort"] | None = None,
+    inherit_owner: bool = False,
+) -> None:
+    """Replace runtime state in the same directory. Durable receipts use write_private_receipt."""
+    fd, temp = mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp = Path(temp)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            with suppress(OSError):
+                os.chmod(tmp, 0o600)
+            if inherit_owner:
+                inherit_existing_owner(tmp, path, path.parent)
+            stream.write(raw)
+            stream.flush()
+            if sync == "required":
+                os.fsync(stream.fileno())
+            elif sync == "best_effort":
+                with suppress(OSError):
+                    os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def write_private_state(path: Path, data: bytes, *, inherit_owner: bool = False) -> None:
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to write symlink: {path}")
+    ensure_private_dir(path.parent)
+    replace_private_bytes(path, data, sync="best_effort", inherit_owner=inherit_owner)
 
 
 def write_private_receipt(path: Path, raw: bytes, *, initial: bool = False) -> None:

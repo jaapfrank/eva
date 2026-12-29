@@ -10,13 +10,13 @@ sightings resolve to that person instead of landing in this ledger.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-import math
 from pathlib import Path
 import re
 import secrets
 import threading
 from typing import Any
 
+from eva.operations.camera_identity import nearest_cluster, unit
 from eva.operations.mcp_plugins.common import private_file_lock, read_private_json, write_private_json
 
 UNKNOWN_FACES_FILE = "unknown-faces.json"
@@ -31,7 +31,6 @@ GLOBAL_ASK_COOLDOWN_S = 600.0
 MAX_ASKS_PER_DAY = 8
 REASK_AFTER_S = 86_400.0
 MAX_ASKS_PER_CLUSTER = 3
-EMBEDDING_DIM = 512
 
 _CAMERA_LABEL_SUFFIX_RE = re.compile(
     r"\s+(?:high|medium|low)\s+resolution\s+channel(?:\s+\d+)?$", re.IGNORECASE
@@ -43,23 +42,6 @@ def clean_camera_label(label: str) -> str:
     """`G5 tuin High resolution channel` -> `G5 tuin` for spoken and written messages."""
     cleaned = _CAMERA_LABEL_SUFFIX_RE.sub("", (label or "").strip()).strip()
     return cleaned or (label or "").strip() or "de camera"
-
-
-def _unit(vec: list[float] | tuple[float, ...]) -> tuple[float, ...] | None:
-    if len(vec) != EMBEDDING_DIM:
-        return None
-    try:
-        vals = [float(v) for v in vec]
-    except (TypeError, ValueError):
-        return None
-    norm = math.sqrt(sum(v * v for v in vals))
-    if not math.isfinite(norm) or norm <= 1e-9:
-        return None
-    return tuple(v / norm for v in vals)
-
-
-def _cosine(a: tuple[float, ...], b: tuple[float, ...]) -> float:
-    return sum(x * y for x, y in zip(a, b))
 
 
 def _bbox_area(face: dict[str, Any]) -> int:
@@ -86,7 +68,7 @@ def split_unknown_embeddings(faces: list[dict[str, Any]]) -> list[tuple[tuple[fl
             or float(face.get("frontal_pose") or 0.0) < MIN_FRONTAL_POSE
         ):
             continue
-        vec = _unit(raw)
+        vec = unit(raw)
         if vec is not None:
             out.append((vec, face))
     return out
@@ -178,17 +160,8 @@ class UnknownFaceLedger:
                     + 0.25 * float(face.get("frontal_pose") or 0.0),
                     3,
                 )
-                best: dict[str, Any] | None = None
-                best_cos = 0.0
-                for cluster in doc["clusters"]:
-                    ref = _unit(cluster.get("embedding") or [])
-                    if ref is None:
-                        continue
-                    cos = _cosine(vec, ref)
-                    if cos > best_cos:
-                        best, best_cos = cluster, cos
-                if best is not None and best_cos >= SAME_PERSON_COSINE:
-                    cluster = best
+                cluster = nearest_cluster(vec, doc["clusters"], SAME_PERSON_COSINE)
+                if cluster is not None:
                     cluster["sightings"] = int(cluster.get("sightings") or 0) + 1
                     cluster["last_seen_s"] = now_s
                     if quality > float(cluster.get("quality") or 0.0):

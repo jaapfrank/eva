@@ -22,11 +22,12 @@ import os
 from pathlib import Path
 import re
 import stat
-import tempfile
 import threading
 from typing import Any, Iterator, Mapping
 
 import yaml
+
+from eva.operations.private_file_owner import ensure_private_dir, write_private_state
 
 MAX_ENV_CARD_CHARS = 1200
 MAX_ENV_CARD_ITEMS = 12
@@ -226,40 +227,6 @@ def _skill_doc_contains_raw_secret(raw_text: str, fm: Mapping[str, Any] | None =
     return bool(parsed_fm and _mapping_contains_raw_secret(parsed_fm))
 
 
-def _ensure_private_dir(path: Path) -> Path:
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        if path.stat().st_mode & 0o077:
-            os.chmod(path, 0o700)
-    except OSError:
-        pass
-    return path
-
-
-def _atomic_write_private_bytes(path: Path, data: bytes) -> None:
-    if path.is_symlink():
-        raise PermissionError(f"Refusing to write symlink: {path}")
-    parent = _ensure_private_dir(path.parent)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(parent))
-    tmp_path = Path(tmp_name)
-    try:
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "wb", closefd=True) as fh:
-            fh.write(data)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
 def read_json_mtime_cached(path: Path) -> dict[str, Any] | None:
     try:
         if path.is_symlink():
@@ -411,9 +378,9 @@ class HermesWorkingMemoryStore:
     """Atomic, character-bounded two-card working memory + on-demand Markdown skills library."""
 
     def __init__(self, mp_dir: Path) -> None:
-        self.mp_dir = _ensure_private_dir(mp_dir)
+        self.mp_dir = ensure_private_dir(mp_dir)
         self.memory_file = self.mp_dir / "hermes-working-memory.json"
-        self.skills_dir = _ensure_private_dir(self.mp_dir / "learned-skills")
+        self.skills_dir = ensure_private_dir(self.mp_dir / "learned-skills")
         self.skills_index_file = self.mp_dir / "learned-skills-index.json"
         self._lock = threading.Lock()
 
@@ -464,7 +431,7 @@ class HermesWorkingMemoryStore:
         doc["contract"] = "EvaHermesWorkingMemory/v1"
         doc["updated_at"] = _utc_now_iso()
         encoded = (json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-        _atomic_write_private_bytes(self.memory_file, encoded)
+        write_private_state(self.memory_file, encoded)
 
     @staticmethod
     def _joined_chars(items: list[str]) -> int:
@@ -819,7 +786,7 @@ class HermesWorkingMemoryStore:
             "skills": skills_map,
         }
         encoded = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-        _atomic_write_private_bytes(self.skills_index_file, encoded)
+        write_private_state(self.skills_index_file, encoded)
 
     def list_skills(self) -> list[dict[str, Any]]:
         return self._listed_skills(self._load_skills_index())
@@ -930,7 +897,7 @@ class HermesWorkingMemoryStore:
                     "ok": False,
                     "message_nl": f"Skill-inhoud inclusief frontmatter is te groot ({len(full_doc)}/{MAX_SKILL_MARKDOWN_CHARS} tekens).",
                 }
-            _atomic_write_private_bytes(md_path, full_doc.encode("utf-8"))
+            write_private_state(md_path, full_doc.encode("utf-8"))
             legacy_flat = self.skills_dir / f"{sid}.md"
             if legacy_flat.is_file() and not legacy_flat.is_symlink():
                 legacy_flat.unlink(missing_ok=True)

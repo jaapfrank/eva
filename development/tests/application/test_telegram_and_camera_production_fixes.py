@@ -283,3 +283,27 @@ def test_holostage_public_stage_origin_and_voice_grant_check(tmp_path):
         headers={"X-HoloStage-Lan-Proxy": "1", "X-HoloStage-Token": pocket_tok},
     )
     assert chk_shielded.status_code == 403
+
+
+def test_snapshot_window_keeps_boundary_and_protects_unrelated_files(tmp_path):
+    import json
+    now = datetime.now(UTC)
+    ring = CameraSnapshotRingBuffer(tmp_path, max_items=2, ttl_seconds=60)
+    def add(data):
+        return ring.record_snapshot(CameraSnapshot("camera.hal", "image/jpeg", _valid_jpeg(data), now),
+                                    area_id="Beneden", now=now)
+    first, second, third = (add(data) for data in (b"one", b"two", b"three"))
+    assert not (tmp_path / first["filename"]).exists()
+    found = ring.get_snapshot(area_id="beneden", now=now)
+    assert found and found[0]["snapshot_id"] == third["snapshot_id"]
+    assert ring.get_snapshot(second["image_sha256"], camera_entity_id="other", now=now)
+    marker = tmp_path / "unrelated"
+    marker.write_bytes(b"keep")
+    index = tmp_path / "index.json"
+    raw = json.loads(index.read_bytes())
+    raw["items"].extend([None, dict(third, filename=marker.name), dict(second, captured_at="invalid")])
+    index.write_text(json.dumps(raw))
+    end = now + timedelta(seconds=60)
+    assert len(ring.list_recent(now=end)) == 2
+    assert ring.list_recent(now=end + timedelta(microseconds=1)) == []
+    assert marker.read_bytes() == b"keep"

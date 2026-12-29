@@ -12,7 +12,6 @@ import re
 import secrets
 import socket
 import ssl
-import tempfile
 import threading
 from typing import Any, Iterator
 
@@ -30,7 +29,7 @@ except ImportError:  # pragma: no cover - POSIX
 
 from eva.contracts.canonical_json import canonical_json_bytes
 from eva.operations.installer_identity_storage import atomic_write_private
-from eva.operations.private_file_owner import inherit_existing_owner
+from eva.operations.private_file_owner import ensure_private_dir, write_private_state
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
@@ -65,16 +64,6 @@ def slugify_id(raw: str, *, fallback: str = "service_custom") -> str:
     if len(cleaned) < 3:
         cleaned = f"{cleaned}_{fallback}" if cleaned else fallback
     return cleaned[:63]
-
-
-def ensure_private_dir(path: Path) -> Path:
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        if path.stat().st_mode & 0o077:
-            os.chmod(path, 0o700)
-    except OSError:
-        pass
-    return path
 
 
 def _thread_lock_for(path: Path) -> threading.RLock:
@@ -144,28 +133,7 @@ def read_private_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
 
 def atomic_write_private_blob(path: Path, raw: bytes) -> None:
     """Atomically write an owner-only (`0600`) file without the 64 KiB identity-pack cap."""
-    if path.is_symlink():
-        raise PermissionError(f"Refusing to write symlink: {path}")
-    parent = ensure_private_dir(path.parent)
-    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(parent))
-    tmp_path = Path(tmp_str)
-    try:
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        inherit_existing_owner(tmp_path, path, parent)
-        with os.fdopen(fd, "wb", closefd=True) as fh:
-            fh.write(raw)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    write_private_state(path, raw, inherit_owner=True)
 
 
 def write_private_json(path: Path, payload: dict[str, Any]) -> None:
