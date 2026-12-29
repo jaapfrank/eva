@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from eva.application.task_runtime import engine
 from eva.application.skill_sources import (
     PublicReads, SkillGap as SkillGap, _BUILD, _HEX, _REPAIR, _VAULT, _fingerprint, _json,
     _request, _sha, _specs as _specs, _trusted_result,
@@ -150,12 +151,16 @@ def _evaluate(name, args, result, cid, previous):
     return None
 
 
-def _pending(receipts):
+def _pending(receipts, attempts=None):
     sources = PublicReads()
     unresolved = {}
     seen = set()
     for receipt in receipts:
         request = _request(receipt.call)
+        # Even a repeated call ID can represent an already attempted build.
+        # Keep parsed requests only during recovery, never across turns.
+        if attempts is not None and request is not None:
+            attempts.append(request)
         if request is None or receipt.call.call_id in seen:
             continue
         seen.add(receipt.call.call_id)
@@ -275,64 +280,9 @@ def storage_confirmed(receipts) -> bool:
             and result.get("service_id") == "" and result.get("python_code") == args["python_code"])
 
 
-def _duplicate_attempt(receipts, request):
-    name, args, connector, _ = request
-    field = "params_json" if name == _BUILD else "test_cases_of_pytest"
-    source = "python_code" if name == _BUILD else "nieuwe_code_of_json"
-    for receipt in receipts:
-        prior = _request(receipt.call)
-        if not prior or prior[0] != name or prior[2] != connector:
-            continue
-        old = prior[1]
-        if (_identity(args, name) == _identity(old, name) and args.get(source) == old.get(source)
-                and _fingerprint(_json(args.get(field))) == _fingerprint(_json(old.get(field)))):
-            return True
-    return False
-
-
 def invalid_build_checks(call) -> bool:
-    request = _request(call)
-    return bool(request and request[0] == _BUILD and request[1].get("action") == "create_or_update"
-                and not _checks(_BUILD, request[1]))
+    return engine().invalid_build_checks(call)
 
 
 def skill_followup_allowed(receipts, call, *, recovering=False) -> bool:
-    """A bounded second decision can fix only the outstanding pure calculation."""
-    pending, sources = _pending(receipts)
-    if any(not entry.gap.retry_safe for entry in pending.values()):
-        return False
-    request = _request(call)
-    if request is not None and not sources.permits(request):
-        return False
-    if sources.gap() is not None:
-        return (call.name in ("discover_tools", "discover_connector_tools", "save_work_progress")
-                or (request is not None and request[0] == _VAULT))
-    if not pending:
-        return not recovering or call.name == "save_work_progress"
-    if request and request[0] == _VAULT:
-        return not recovering
-    if request is None:
-        return (not recovering or call.name in ("discover_tools", "discover_connector_tools", "save_work_progress")
-                or (call.name == "manage_connected_services" and call.arguments == {"action": "status"}))
-    name, args, connector, _ = request
-    if name == _BUILD and args.get("action") in ("list", "inspect"):
-        return True
-    previous = pending.get((connector, _identity(args, name)))
-    if (name == _REPAIR and args.get("actie") == _EVOLVE) or args.get("action") == "create_or_update":
-        # An empty set of required cases would allow another rejected suite.
-        # Check before looking past a renamed skill or different connector.
-        checks = _checks(name, args)
-        if not checks or (previous and not previous.required_checks <= checks):
-            return False
-    if not previous:
-        return not recovering
-    if name == _REPAIR:
-        return (args.get("actie") == _EVOLVE and not _duplicate_attempt(receipts, request)
-                and bool(_candidate_hashes(args.get("nieuwe_code_of_json"))))
-    inputs, _ = _inputs(args)
-    if args.get("service_id") or not inputs or (previous.inputs and inputs != previous.inputs):
-        return False
-    if args.get("action") == "run":
-        return previous.gap.reason == "run_required"
-    return (args.get("action") == "create_or_update" and _pure_code(args.get("python_code"))
-            and not _duplicate_attempt(receipts, request))
+    return engine().skill_followup_allowed(receipts, call, recovering)

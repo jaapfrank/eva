@@ -320,7 +320,7 @@ def test_new_code_cannot_repeat_rejected_fixtures_but_valid_repair_can_run(neste
         assert not skill_followup_allowed([rejected], changed.call)
     assert not review.allows([rejected], rewritten.call)
     assert review.retry_source()
-    assert "vóór uitvoering" in review.instructions(rejected, [rejected])[0]
+    assert "vÃ³Ã³r uitvoering" in review.instructions(rejected, [rejected])[0]
     assert not review.allows([rejected], rewritten.call)
     assert not review.retry_source()
     assert review.allows([rejected], fixed.call)
@@ -448,3 +448,19 @@ def test_proven_rejection_before_execution_is_not_an_uncertain_effect_message():
         review.instructions(first, [first])
         assert ("niet gestart" in review.storage_notice) is expected
         assert not review.allows([first], durable_build("read", INSPECT, STORED).call)
+
+def test_recovery_decodes_each_connector_call_once_including_colliding_ids(monkeypatch):
+    from eva.application import skill_evidence as evidence
+
+    reads = []
+    decode = evidence._request
+
+    def counted(call):
+        reads.append(call.call_id)
+        return decode(call)
+
+    monkeypatch.setattr(evidence, "_request", counted)
+    history = [invocation("first", request(), FAILED), invocation("first", create(), FAILED)]
+    candidate = invocation("again", create(), BUILT)
+    assert not skill_followup_allowed(history, candidate.call, recovering=True)
+    assert reads == ["first", "first", "again"]
