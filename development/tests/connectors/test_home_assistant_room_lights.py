@@ -135,3 +135,56 @@ def test_short_room_codes_require_boundaries_or_dutch_compounds():
     assert not rank_ha_entities(rows, "light.", "light.halogeen", exclude_unavailable=True)
     with pytest.raises(AmbiguousHomeTarget):
         rank_ha_entities(rows, "light.", "alle", unique=True)
+
+
+def test_native_target_precedence_uses_full_casefold_and_rejects_ties(monkeypatch):
+    adapter, rows, _ = fixture(monkeypatch)
+    rows[0]["attributes"]["friendly_name"] = "Straße"
+    rows[1]["attributes"]["friendly_name"] = "Straße lampje"
+    assert asyncio.run(adapter.resolve_light_targets("STRASSElamp"))[0]["entity_id"] == "light.a"
+    rows[1]["attributes"]["friendly_name"] = "StraßeLamp"
+    assert asyncio.run(adapter.resolve_light_targets("STRASSElamp"))[0]["entity_id"] == "light.b"
+    rows[0]["attributes"]["friendly_name"] = "Strásselamp"
+    with pytest.raises(ValueError, match="ambiguous"):
+        asyncio.run(adapter.resolve_light_targets("STRASSElamp"))
+
+
+def test_native_automation_batch_shares_snapshot_but_keeps_per_request_domains(monkeypatch):
+    adapter, rows, _ = fixture(monkeypatch)
+    rows.extend([
+        {"entity_id": "switch.terras", "attributes": {"friendly_name": "Terras kachel"}, "state": "on"},
+        {"entity_id": "sensor.terras", "attributes": {"friendly_name": "Terras heater"}, "state": "18"},
+        {"entity_id": "switch.terras2", "attributes": {"friendly_name": "Terras heater tweede"}, "state": "off"},
+    ])
+    monkeypatch.setattr(adapter, "_state_catalog_sync", lambda: rows)
+    first, second = asyncio.run(adapter.resolve_entities((
+        ("terras verwarming", ("sensor",)), ("terras verwarming", ("switch",)),
+    )))
+    assert first["entity_id"] == "sensor.terras" and first["state"] == "18"
+    assert second["entity_id"] == "switch.terras"
+    with pytest.raises(ValueError, match="ambiguous"):
+        asyncio.run(adapter.resolve_entities((("terras verwarming", ("switch", "sensor")),)))
+
+
+def test_native_group_proof_is_bound_to_order_and_service():
+    from eva.adapters.local_tokenizer import native_text
+
+    args = {"domain": "light", "service": "turn_on", "entity_ids": ["light.a", "light.b"]}
+    proof = {"entity_ids": ["light.a", "light.b"], "state": "on"}
+    command = SimpleNamespace(arguments=args, expected_proof=proof, tool_name="home_assistant.light_group.turn_on")
+    assert native_text().ha_light_group(command) == ("turn_on", args["entity_ids"])
+    for changed in ({"state": "off"}, {"entity_ids": ["light.b", "light.a"]}, {"extra": True}):
+        command.expected_proof = {**proof, **changed}
+        with pytest.raises(ValueError, match="binding differs"):
+            native_text().ha_light_group(command)
+
+
+def test_native_recorder_reorders_series_without_copying_rows():
+    from eva.adapters.local_tokenizer import native_text
+
+    a, b = [{"entity_id": "light.a"}], [{"entity_id": "light.b"}]
+    ids = ("light.a", "light.b")
+    ordered = native_text().ha_partition_history([b, a], ids)
+    assert ordered[0][0] is a and ordered[1][0] is b
+    with pytest.raises(RuntimeError, match="unique admitted entity"):
+        native_text().ha_partition_history([a, a], ids)

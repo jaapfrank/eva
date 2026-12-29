@@ -216,3 +216,44 @@ def test_identical_repeated_results_are_not_assigned_to_the_wrong_row(tmp_path):
     poll(tmp_path, grades(OLD))
     assert poll(tmp_path, grades(OLD, dict(OLD, result="5,4")))["new_grade_indices"] == []
     assert poll(tmp_path, grades(dict(OLD, result="5,4"), OLD))["new_grade_indices"] == []
+
+
+def test_isolated_browser_loads_installed_native_policy_without_project(tmp_path):
+    module_path = source.engine().__file__
+    assert module_path and source.__file__
+    subprocess.run([sys.executable, "-I", "-B", "-c", (
+        "import runpy,sys;"
+        "paths=list(sys.path);"
+        "m=runpy.run_path(sys.argv[2]);"
+        "assert m['portal']('https://leerling.somtoday.nl/');"
+        "assert m['table_records']('lessons',['Datum','Vak','Tijd'],[['1 mei','Engels','09:00']])"
+        "==[dict(when='1 mei 09:00',subject='Engels')];"
+        "assert 'eva' not in sys.modules and paths==sys.path"
+    ), str(Path(module_path).resolve()), str(Path(source.__file__).resolve())],
+        cwd=tmp_path, check=True, timeout=10)
+
+
+def test_parent_averages_require_a_unique_subject_even_including_placeholder(monkeypatch):
+    monkeypatch.setattr(source, "student_visible", lambda page, student: True)
+    fields = iter([
+        [["Frans", "6,8", None, None], ["Engels", "8", None, None], ["Engels", "7", None, None]],
+        [["FRANS", "6,9"], ["Frans", "–"], ["engels", "7,5"], ["Duits", "7"]],
+    ])
+    monkeypatch.setattr(source, "_visible_fields", lambda *_: next(fields))
+    assert source._results(Mock(), CFG["student"])["grades"] == [
+        {"subject": "Frans", "result": "6,8"},
+        {"subject": "Engels", "result": "8", "average": "7,5"},
+        {"subject": "Engels", "result": "7", "average": "7,5"},
+        {"subject": "Duits", "average": "7"},
+    ]
+
+
+def test_parent_switch_discards_all_previously_valid_sections(monkeypatch):
+    page = Mock(url="https://leerling.somtoday.nl/")
+    page.locator.return_value.count.return_value = 1
+    visible = iter([True, False, True])
+    monkeypatch.setattr(source, "student_visible", lambda *_: next(visible))
+    monkeypatch.setattr(source, "_open_parent_tab", lambda *_: True)
+    monkeypatch.setattr(source, "_calendar", lambda *_: {"lessons": [{"subject": "Engels", "when": "1 mei"}]})
+    monkeypatch.setattr(source, "_results", lambda *_: {"grades": [OLD]})
+    assert source.read_student(page, CFG) == {}

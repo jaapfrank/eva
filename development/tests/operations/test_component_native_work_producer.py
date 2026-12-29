@@ -548,7 +548,10 @@ def test_existing_finally_close_consumes_reserved_capacity_after_unknown_and_sto
         isolated = SimpleNamespace(action_names=("save_work_progress",), available_for=lambda t: True, active_context=lambda t: ("own-evaluation",))
         family = SimpleNamespace(action_names=("resolve_reusable_procedure",), available_for=lambda t: True,
             active_context=lambda t: pytest.fail("family/private service context must not be read"))
-        catalog = BackgroundConnectorActions((isolated, family), ("save_work_progress", "resolve_reusable_procedure"), lambda t: None, 10)
+        catalog = BackgroundConnectorActions((isolated, family), ("save_work_progress", "resolve_reusable_procedure"),
+            lambda t: None, 10, recorded_action_slots=(), activity_observer=None,
+            skill_hints=lambda *a: pytest.fail("private hints must not enter isolated evaluation"))
+        assert catalog.recorded_action_slots == ()
         assert catalog.available_action_names(None) == ("save_work_progress",)
         assert catalog.active_context(None) == ("own-evaluation",)
         with guard.case(s.identity):
@@ -877,3 +880,46 @@ def test_registered_physical_budget_context_replaces_grant_display_without_dispa
             guard.reserve_model("context-no-shared-send", {"model": "gpt-6-astra", "reasoning": {"effort": "medium"}})
         assert (guard.root / "accounting.json").read_bytes() == original_bytes
     assert vars(grant) == grant_before and journal.model_attempts == 5
+
+
+def test_cache_key_does_not_identify_physical_requests(setup, tmp_path, monkeypatch):
+    from io import BytesIO
+    from urllib.request import Request
+    from eva.adapters.model import openai_codex_provider as provider, pydantic_conversation as models
+
+    guard = accounting(setup, tmp_path)
+    monkeypatch.setattr(guard, "native_projection_check", lambda: ({"source_sha256": setup.identity["source_sha256"]}, "literal"))
+    sent = []
+
+    def respond(request, **kwargs):
+        sent.append(request)
+        return BytesIO(b'data: {"item":{"type":"web_search_call","id":"one"}}\n\n')
+
+    usage = SimpleNamespace(input_tokens=2, output_tokens=1, total_tokens=3)
+    monkeypatch.setattr(models, "open_research_response", respond)
+    monkeypatch.setattr(provider, "_RawSseUsageAttestor", lambda: SimpleNamespace(feed=lambda data: None, terminal=usage))
+
+    def request(**extra):
+        body = {"model": "gpt-6-astra", "reasoning": {"effort": "medium"}, "input": "literal", **extra}
+        return Request("https://example.invalid/responses", data=p.canonical(body), headers={"session-id": "shared"})
+
+    def send(req):
+        return models.open_research_response(req, deadline=time.monotonic() + 10, maximum_bytes=8192)
+
+    guard.install()
+    try:
+        with guard.case(setup.identity):
+            first = request()
+            send(first)
+            with pytest.raises(p.ComponentWorkProductionError, match="identity replay"):
+                send(first)
+            send(request())
+            with pytest.raises(p.ComponentWorkProductionError, match="pre-dispatch"):
+                send(request(tools=[{"type": "web_search"}]))
+        assert len(sent) == 2
+        with guard._ledger() as state:
+            assert len({r["request_id"] for r in state["requests"]}) == 2
+            assert sum(r["usage"]["total_tokens"] for r in state["requests"]) == 6
+            assert len(state["tools"]) == 2
+    finally:
+        guard.close()

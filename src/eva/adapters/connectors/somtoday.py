@@ -9,10 +9,12 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 if __package__:
+    from eva.application.task_runtime import engine
     from eva.adapters.connectors import somtoday_snapshot as _snapshot
 else:
     # The browser-only interpreter runs this file with -I and no Eva package.
     # Load the installed sibling directly, never search the profile directory.
+    from functools import cache
     from importlib.util import module_from_spec, spec_from_file_location
 
     spec = spec_from_file_location("somtoday_snapshot", Path(__file__).with_name("somtoday_snapshot.py"))
@@ -20,6 +22,32 @@ else:
         raise ImportError("Somtoday snapshot module unavailable")
     _snapshot = module_from_spec(spec)
     spec.loader.exec_module(_snapshot)
+
+    @cache
+    def engine():
+        import sys
+
+        if sys.implementation.name != "cpython" or sys.version_info < (3, 12):
+            raise ImportError("Somtoday requires CPython 3.12 or later")
+        if len(sys.argv) > 1:
+            path = Path(sys.argv[1])
+            if (not path.is_absolute() or path.name.split(".")[0] != "eva_dialogue_rs"
+                    or path.suffix not in (".so", ".pyd")):
+                raise ImportError("Invalid Somtoday extension path")
+            native = spec_from_file_location("eva_dialogue_rs", path)
+            if native is None or native.loader is None:
+                raise ImportError("Somtoday extension unavailable")
+            backend = module_from_spec(native)
+            native.loader.exec_module(backend)
+        else:
+            from importlib import import_module
+            backend = import_module("eva_dialogue_rs")
+        if getattr(backend, "INTERFACE_VERSION", None) != 2 or not all(
+            callable(getattr(backend, "somtoday_" + fn, None))
+            for fn in ("origin", "table", "read", "week", "lessons", "date", "task", "pending", "grades")
+        ):
+            raise ImportError("Incompatible Somtoday extension")
+        return backend
 
 # Keep the same entry points for the parent process and the isolated reader.
 FIELDS = _snapshot.FIELDS
@@ -37,10 +65,7 @@ class _ResultRow(dict):
 
 
 def portal(url):
-    address = urlsplit(url)
-    return (address.scheme == "https" and address.username is None and address.password is None
-            and address.port in (None, 443) and address.hostname in {
-                "somtoday.nl", "leerling.somtoday.nl", "elo.somtoday.nl", "ouder.somtoday.nl"})
+    return engine().somtoday_origin(urlsplit(url))
 
 
 def read_portal(context, cfg):
@@ -73,24 +98,7 @@ COLUMNS = {
 
 
 def table_records(section, headers, rows):
-    fields = [COLUMNS.get(h.strip().casefold()) for h in headers]
-    required, optional = FIELDS[section]
-    allowed = required | optional | ({"time"} if section != "grades" else set())
-    columns = [f for f in fields if f in allowed]
-    if (len(set(columns)) != len(columns) or not required <= set(columns)
-            or not rows or len(rows) > 80):
-        return None
-    records = []
-    for row in rows:
-        if len(row) != len(headers):
-            return None
-        values = {k: " ".join(v.split()) for k, v in zip(fields, row) if k in allowed and v.strip()}
-        if not required <= values.keys():
-            return None
-        if "time" in values:
-            values["when"] += " " + values.pop("time")
-        records.append(values)
-    return records if valid_snapshot({"sections": [section], section: records}) else None
+    return engine().somtoday_table(globals(), section, headers, rows)
 
 
 def student_visible(page, student):
@@ -145,36 +153,35 @@ def _open_parent_tab(page, student, label):
     return student_visible(page, student)
 
 
+def _open_detail(page, student, control):
+    if control.count() != 1 or not student_visible(page, student):
+        return False
+    control.click(timeout=2000)
+    return True
+
+
 def _open_tasks(page, student, day):
     card = day.locator("sl-rooster-huiswerk-stack .card.dagitems:visible")
-    if card.count() != 1 or not student_visible(page, student):
-        return False
-    card.click(timeout=2000)
-    return True
+    return _open_detail(page, student, card)
 
 
 def _open_description(page, student, item):
     title = item.locator(".info .titel:visible")
-    if title.count() != 1 or not student_visible(page, student):
-        return False
-    title.click(timeout=2000)
-    return True
+    return _open_detail(page, student, title)
 
 
 def _open_result_tab(page, student, label):
     tab = page.locator("sl-cijfers hmy-tab:visible, sl-cijfers hmy-switch:visible").get_by_text(
         label, exact=True)
-    if tab.count() != 1 or not student_visible(page, student):
-        return False
-    tab.click(timeout=2000)
-    return True
+    return _open_detail(page, student, tab)
 
 
 def _clean(text, limit=60):
     # Keep visible school text only. Never copy contact, media or document links.
     text = " ".join(text.replace("\u200b", "").replace("\xad", "").split())
     text = re.sub(r"(?i)\S*(?:https?[:/]|@|www\.|\d{9,}|[a-z0-9_-]{40})\S*", "…", text)
-    text = "".join(c for c in text if c.isprintable())
+    if not text.isprintable():
+        text = "".join(c for c in text if c.isprintable())
     return text if len(text) <= limit else text[:limit-1].rstrip() + "…"
 
 
@@ -184,7 +191,7 @@ def _week_columns(page, monday):
     week.get_by_text(re.compile(rf"^Week\s+0?{monday.isocalendar().week}$", re.I)).wait_for(timeout=3500)
     days = header.locator(".dagen .dag")
     numbers = days.locator("span.nummer").all_inner_texts()
-    if len(numbers) not in (5, 7) or numbers != [str((monday + timedelta(days=i)).day) for i in range(len(numbers))]:
+    if not engine().somtoday_week(numbers, monday, timedelta):
         return None
     # The portal keeps adjacent weeks mounted offscreen. Match every column
     # to its rendered header rather than relying on the DOM order.
@@ -206,35 +213,18 @@ def _week_columns(page, monday):
     }""")
 
 
+_CLOCK = re.compile(r"(?<![\d:])(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)")
+_COUNTER = re.compile(r"(\d+)/(\d+) (?:taak|taken)")
+_GRADE_DATE = re.compile(r"\d{1,2}\s+[a-zA-Z.]+(?:\s+\d{4})?")
+
+
 def _lessons(columns, monday):
-    rows = []
-    for index, column in enumerate(columns):
-        day = monday + timedelta(days=index)
-        for subject, badge, room, lesson in column:
-            time = re.search(r"(?<![\d:])(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)", (badge or "").strip())
-            if not time or not subject:
-                continue
-            row = {"subject": _clean(subject), "when": f"{day.isoformat()} {time[0].zfill(5)}"}
-            if room and lesson:
-                row["room"] = _clean(room)
-            rows.append(row)
-    return rows
+    return engine().somtoday_lessons(globals(), columns, monday)
 
 
 def _same_date(value, day):
-    weekdays = "maandag dinsdag woensdag donderdag vrijdag zaterdag zondag".split()
-    months = "januari februari maart april mei juni juli augustus september oktober november december".split()
-    label = value.casefold().replace(".", "").replace(",", "").split()
-    if len(label) == 4 and label[-1] == str(day.year):
-        label.pop()
-    wd = weekdays[day.weekday()]
-    month = months[day.month-1]
-    names = {wd, wd[:2]}
     delta = (day - datetime.now(ZoneInfo("Europe/Amsterdam")).date()).days
-    if delta in (-1, 0, 1):
-        names.add({-1: "gisteren", 0: "vandaag", 1: "morgen"}[delta])
-    return (len(label) == 3 and label[0] in names and label[1] in (str(day.day), f"{day.day:02d}")
-            and (label[2] in (month, month[:3]) or (day.month == 9 and label[2] == "sept")))
+    return engine().somtoday_date(value, day, delta)
 
 
 def _description(page, student, item, day):
@@ -252,10 +242,7 @@ def _description(page, student, item, day):
         kind = panel.locator(".informatie .type .omschrijving:visible").inner_text(timeout=1500)
         title = panel.locator(".onderwerp p:visible").all_inner_texts()
         details = panel.locator(".inhoud .omschrijving sl-html-content:visible").all_inner_texts()
-        text = _clean(" • ".join(dict.fromkeys(t.strip() for t in title + details if t.strip())), 1200)
-        if not text or not kind:
-            return None
-        return {"subject": _clean(subject), "when": day.isoformat(), "kind": _clean(kind), "detail": text}
+        return engine().somtoday_task(_clean, subject, day, kind, title + details)
     finally:
         if panel.count() == 1 and student_visible(page, student):
             panel.locator(".header i.sluiten").click(timeout=1500)
@@ -269,13 +256,8 @@ def _tasks(page, student, monday, count):
     for index in range(count):
         day = days.nth(index)
         labels = day.locator("sl-rooster-huiswerk-stack .card.dagitems p.text").all_inner_texts()
-        if not labels:
-            continue
-        counter = re.fullmatch(r"(\d+)/(\d+) (?:taak|taken)", labels[0].strip())
-        if not counter or len(labels) != 1:
-            return None
-        pending = int(counter[2]) - int(counter[1])
-        if not 0 <= pending <= 20 or len(rows) + pending > 24:
+        pending = engine().somtoday_pending(_COUNTER, labels, len(rows))
+        if pending is None:
             return None
         for position in range(pending):
             if not _open_tasks(page, student, day):
@@ -325,21 +307,9 @@ def _results(page, student):
         items.first.wait_for(timeout=3500)
         if not student_visible(page, student):
             return {}
-        for subject, result, weight, subtitle in _visible_fields(items, [
-                ".details .titel", ".wegingcijfer .cijfer", ".wegingcijfer .weging", ".details .subtitel"]):
-            if not subject or not result or result.strip() in ("-", "–"):
-                continue
-            row = _ResultRow(subject=_clean(subject), result=_clean(result))
-            if weight:
-                row["weight"] = _clean(weight)
-            if subtitle:
-                label, _, title = subtitle.partition("•")
-                date = label.strip()
-                if title.strip():
-                    row.title_digest = _snapshot.grade_digest(_clean(title, 180).casefold())
-                if re.fullmatch(r"\d{1,2}\s+[a-zA-Z.]+(?:\s+\d{4})?", date):
-                    row["when"] = date
-            rows.append(row)
+        recent = _visible_fields(items, [
+                ".details .titel", ".wegingcijfer .cijfer", ".wegingcijfer .weging", ".details .subtitel"])
+        engine().somtoday_grades(globals(), rows, recent, False)
     except Exception:
         pass
     if not student_visible(page, student):
@@ -352,61 +322,17 @@ def _results(page, student):
         if not student_visible(page, student):
             return {}
         averages = _visible_fields(items, [".vak > span", ".gemiddelde .cijfer"])
-        for name, value in averages:
-            if not name or not value or value.strip() in ("-", "–"):
-                continue
-            subject = _clean(name)
-            if sum(1 for n, _ in averages if n and _clean(n).casefold() == subject.casefold()) != 1:
-                continue
-            matching = [r for r in rows if r["subject"].casefold() == subject.casefold()]
-            for row in matching:
-                row["average"] = _clean(value)
-            if not matching:
-                rows.append({"subject": subject, "average": _clean(value)})
+        engine().somtoday_grades(globals(), rows, averages, True)
     except Exception:
         pass
     return {"grades": rows} if rows else {}
 
 
-def _parent_section(page, student, label):
-    return _calendar(page, student) if label == "Rooster" else _results(page, student)
-
-
-def _parent_view(page, student):
-    result = {"sections": []}
-    for label in ("Rooster", "Cijfers"):
-        try:
-            if not _open_parent_tab(page, student, label):
-                continue
-            sections = _parent_section(page, student, label)
-            if not student_visible(page, student):
-                return {}
-            for name, rows in sections.items():
-                if valid_snapshot({"sections": [name], name: rows}):
-                    result["sections"].append(name)
-                    result[name] = rows
-        except Exception:
-            continue
-    return result if student_visible(page, student) else {}
-
-
 def read_student(page, cfg):
     student = cfg.get("portal_name") or cfg["student"]
-    if (urlsplit(page.url).hostname == "leerling.somtoday.nl" and
-            page.locator("sl-header.verzorger:visible").count() == 1):
-        return _parent_view(page, student)
-    result = {"sections": []}
-    for section in LABELS:
-        if not student_visible(page, student):
-            return {}
-        try:
-            rows = read_section(page, section, student)
-        except Exception:
-            continue
-        if rows:
-            result["sections"].append(section)
-            result[section] = rows
-    return result if student_visible(page, student) else {}
+    parent = (urlsplit(page.url).hostname == "leerling.somtoday.nl" and
+              page.locator("sl-header.verzorger:visible").count() == 1)
+    return engine().somtoday_read(globals(), page, student, parent)
 
 
 def refresh(cfg):
@@ -440,4 +366,5 @@ def refresh(cfg):
 if __name__ == "__main__":
     import sys
 
+    engine()
     refresh(json.load(sys.stdin))

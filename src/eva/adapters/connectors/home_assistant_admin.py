@@ -10,8 +10,6 @@ from threading import Lock
 from datetime import UTC, datetime
 import json
 import hashlib
-import math
-import re
 import time
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -25,6 +23,7 @@ from eva.application.conversation import (
 )
 from eva.application.orchestration import ToolDispatchResult, ToolProofObservation
 from eva.contracts.canonical_json import canonical_sha256
+from eva.adapters.local_tokenizer import native_text
 from eva.adapters.connectors.home_assistant_automations import (
     HomeAssistantAutomationAdapter, HomeAssistantAutomationConfig,
 )
@@ -104,128 +103,16 @@ class HomeAssistantAdminAdapter:
     def _project_household(
         areas: object, devices: object, entities: object, states: object,
     ) -> dict[str, Any]:
-        if not all(isinstance(rows, list) for rows in (areas, devices, entities, states)):
-            raise RuntimeError("Home Assistant household inventory is invalid")
-        if any(not isinstance(row, dict) for rows in (areas, devices, entities, states) for row in rows):
-            raise RuntimeError("Home Assistant household inventory row is invalid")
-
-        def index(rows, key):
-            result = {}
-            for row in rows:
-                value = row.get(key)
-                if not isinstance(value, str) or not value or value in result:
-                    raise RuntimeError("Home Assistant inventory identity is invalid")
-                result[value] = row
-            return result
-
-        area_rows = index(areas, "area_id")
-        device_rows = index(devices, "id")
-        entity_rows = index(entities, "entity_id")
-        state_rows = index(states, "entity_id")
-        projected_entities = []
-        automations = []
-        domains: dict[str, int] = {}
-        for entity_id in sorted(set(entity_rows) | set(state_rows)):
-            registry = entity_rows.get(entity_id, {})
-            state = state_rows.get(entity_id, {})
-            attributes = state.get("attributes", {})
-            if not isinstance(attributes, dict):
-                raise RuntimeError("Home Assistant state attributes are invalid")
-            domain, separator, _ = entity_id.partition(".")
-            if not separator:
-                raise RuntimeError("Home Assistant entity identity is invalid")
-            device_id = registry.get("device_id")
-            device = device_rows.get(device_id, {})
-            area_id = registry.get("area_id") or device.get("area_id")
-            projected = {
-                "entity_id": entity_id,
-                "name": registry.get("name") or attributes.get("friendly_name") or registry.get("original_name") or entity_id,
-                "domain": domain,
-                "device_id": device_id,
-                "area_id": area_id,
-                "registered": entity_id in entity_rows,
-                "has_state": entity_id in state_rows,
-                "disabled": registry.get("disabled_by") is not None,
-                "entity_category": registry.get("entity_category"),
-                "device_class": attributes.get("device_class"),
-            }
-            # Share ordinary device and comfort state, never person/tracker state
-            # or arbitrary attributes from private integrations.
-            if domain in {"light", "switch", "climate"} or (
-                domain == "sensor" and attributes.get("device_class") in {"temperature", "humidity"}
-            ):
-                projected["state"] = state.get("state")
-                projected["attributes"] = {
-                    key: value for key, value in attributes.items()
-                    if key in {"current_temperature", "temperature", "target_temp_high",
-                               "target_temp_low", "current_humidity", "hvac_action",
-                               "unit_of_measurement"}
-                    and ((isinstance(value, str) and len(value) <= 80)
-                         or (type(value) in {int, float} and math.isfinite(value)))
-                }
-                # Only exact device identifiers from a device-group source are
-                # shared. Never truncate/filter a list into false membership.
-                members = attributes.get("entity_id")
-                if (domain in {"light", "switch"} and isinstance(members, list)
-                        and len(members) <= 50
-                        and all(isinstance(member, str) and len(member) <= 255
-                                and re.fullmatch(r"(?:light|switch)\.[a-z0-9_]+", member)
-                                for member in members)):
-                    projected["attributes"]["entity_id"] = list(members)
-            projected_entities.append(projected)
-            domains[domain] = domains.get(domain, 0) + 1
-            if domain == "automation":
-                automation_id = attributes.get("id")
-                automations.append({
-                    **projected,
-                    "automation_id": automation_id if isinstance(automation_id, str) and automation_id else None,
-                    "state": state.get("state") if state.get("state") in {"on", "off", "unavailable", "unknown"} else None,
-                    "configuration_read": False,
-                })
-        # Keep only explicit registry aliases for local selection. They are not
-        # added to public rows or field projections, and remain snapshot-bound.
-        search_aliases = {
-            section: {key: [alias for alias in row.get("aliases", []) if isinstance(alias, str) and alias]
-                      for key, row in rows.items()
-                      if isinstance(row.get("aliases"), list) and any(isinstance(alias, str) and alias for alias in row["aliases"])}
-            for section, rows in (("entities", entity_rows), ("areas", area_rows))
-        }
-        return {
-            **({"_search_aliases": search_aliases} if any(search_aliases.values()) else {}),
-            "captured_at": datetime.now(tz=UTC).isoformat(),
-            "areas": [{"area_id": key, "name": row.get("name", key)} for key, row in sorted(area_rows.items())],
-            "devices": [{"device_id": key, "name": row.get("name_by_user") or row.get("name") or key, "area_id": row.get("area_id")} for key, row in sorted(device_rows.items())],
-            "entities": projected_entities,
-            "automations": automations,
-            "domain_counts": dict(sorted(domains.items())),
-            "coverage": {
-                "registry_and_state_entities": True,
-                "automation_configurations": False,
-                "omitted": ["state values except automation status", "raw state attributes", "device connections and identifiers", "integration credentials and configuration"],
-            },
-        }
-
-    @staticmethod
-    def _validate_page_shape(section, fields, limit):
-        if (type(limit) is not int or not 1 <= limit <= 200
-                or (fields is not None and (not isinstance(fields, list) or len(fields) > 16
-                    or any(not isinstance(key, str) or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key) is None for key in fields)
-                    or len(set(fields)) != len(fields)))
-                or (section not in {"areas", "devices", "entities", "automations"} and (fields or limit != 50))):
-            raise ValueError("Home Assistant inventory fields or page size is invalid")
-
-    @staticmethod
-    def _validate_query(section, query):
-        if (not isinstance(query, str) or len(query) > 200
-                or (query.strip() and section != "entities")):
-            raise ValueError("Home Assistant inventory query is invalid")
+        # Keep the clock and transport here. Native projection never exposes
+        # arbitrary source attributes, tracker state or private aliases on pages.
+        return native_text().ha_inventory(areas, devices, entities, states, datetime.now(tz=UTC).isoformat())
 
     async def household_page(
         self, *, section: str, area_id: str = "", offset: int = 0,
         snapshot_sha256: str = "", domain: str = "", query: str = "",
         fields: list[str] | None = None, limit: int = 50,
     ) -> dict[str, Any]:
-        self._validate_query(section, query)
+        native_text().ha_inventory_query(section, query)
         inventory, digest = await self._inventory_for_snapshot(snapshot_sha256)
         return self._household_page(
             inventory, section=section, area_id=area_id, offset=offset, snapshot_sha256=snapshot_sha256,
@@ -266,81 +153,26 @@ class HomeAssistantAdminAdapter:
         offset: int = 0, snapshot_sha256: str = "", domain: str = "", query: str = "",
         fields: list[str] | None = None, limit: int = 50, verified_digest: str | None = None,
     ) -> dict[str, Any]:
-        HomeAssistantAdminAdapter._validate_page_shape(section, fields, limit)
-        HomeAssistantAdminAdapter._validate_query(section, query)
-        sections = {"overview", "areas", "devices", "entities", "automations"}
-        if section not in sections or type(offset) is not int or offset < 0:
-            raise ValueError("Home Assistant inventory selection is invalid")
-        if not isinstance(area_id, str) or not isinstance(snapshot_sha256, str):
-            raise ValueError("Home Assistant inventory scope is invalid")
-        if (not isinstance(domain, str) or (domain and
-                (section != "entities" or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", domain) is None))):
-            raise ValueError("Home Assistant entity domain filter is invalid")
-        if section == "overview" and (offset or area_id):
-            raise ValueError("Home Assistant overview cannot have a page or area filter")
-        # The provider snapshot can exceed contract array limits. Only the
-        # selected bounded page crosses the conversation boundary.
-        digest = verified_digest if verified_digest is not None else HomeAssistantAdminAdapter._snapshot_digest(inventory)
-        if snapshot_sha256 and snapshot_sha256 != digest:
-            raise HomeAssistantInventorySnapshotUnavailable("Home Assistant inventory changed; restart pagination from the overview")
-        if area_id and not any(row["area_id"] == area_id for row in inventory["areas"]):
-            raise ValueError("Home Assistant inventory area is unknown")
-        result = {
-            "section": section, "area_id": area_id, "offset": offset,
-            "snapshot_sha256": digest, "captured_at": inventory["captured_at"],
-            "coverage": inventory["coverage"],
-        }
-        if section == "overview":
-            result.update(
-                counts={key: len(inventory[key]) for key in ("areas", "devices", "entities", "automations")},
-                domain_counts=inventory["domain_counts"],
-                next_sections=["areas", "automations"],
-            )
-        else:
-            rows = inventory[section]
-            if area_id:
-                rows = [row for row in rows if row.get("area_id") == area_id]
-            if domain:
-                rows = [row for row in rows if row.get("domain") == domain]
-                result["domain"] = domain
-            if query.strip():
-                needle = query.strip().casefold()
-                area_names = {row["area_id"]: row.get("name", "") for row in inventory["areas"]}
-                aliases = inventory.get("_search_aliases", {})
-
-                def matches(row):
-                    if needle.startswith("entity_id="):
-                        return row.get("entity_id") == needle.removeprefix("entity_id=")
-                    area = row.get("area_id")
-                    values = [row.get("entity_id"), row.get("name"), area_names.get(area)]
-                    values.extend(aliases.get("entities", {}).get(row.get("entity_id"), []))
-                    values.extend(aliases.get("areas", {}).get(area, []))
-                    return any(isinstance(value, str) and needle in value.casefold() for value in values)
-
-                rows = [row for row in rows if matches(row)]
-                result["query"] = query.strip()
-            page = rows[offset:offset + limit]
-            if fields:
-                result["selected_fields"] = list(fields)
-                result["absent_fields"] = sorted(set(fields) - {key for row in rows for key in row})
-                page = [{key: row[key] for key in fields if key in row} for row in page]
-            if limit != 50:
-                result["page_size"] = limit
-            result.update(items=page, total=len(rows), has_more=offset + len(page) < len(rows), next_offset=offset + len(page) if offset + len(page) < len(rows) else None)
+        selection = dict(section=section, area_id=area_id, offset=offset, snapshot_sha256=snapshot_sha256,
+                         domain=domain, query=query, fields=fields, limit=limit)
+        result = native_text().ha_inventory_page(
+            inventory, selection, HomeAssistantAdminAdapter._snapshot_digest, verified_digest)
+        if result is None:
+            raise HomeAssistantInventorySnapshotUnavailable(
+                "Home Assistant inventory changed; restart pagination from the overview")
+        # Selected nested objects must not mutate the cached provider observation.
         return deepcopy(result)
 
     async def automation_details(self, automation_id: str) -> dict[str, Any]:
         return (await self.automation_details_many([automation_id]))["automations"][0]
 
     async def automation_details_many(self, automation_ids: list[str], *, area_id: str = "", snapshot_sha256: str = "", full: bool = False) -> dict[str, Any]:
-        if not 1 <= len(automation_ids) <= 8 or any(not isinstance(value, str) or not value for value in automation_ids) or len(set(automation_ids)) != len(automation_ids):
-            raise ValueError("Home Assistant automation selection is invalid")
+        native = native_text()
+        native.ha_automation_selection(automation_ids, None, "")
         inventory, digest = await self._inventory_for_snapshot(snapshot_sha256)
         self._household_page(inventory, section="automations", area_id=area_id,
                              snapshot_sha256=snapshot_sha256, verified_digest=digest)
-        admitted = {row["automation_id"] for row in inventory["automations"] if not area_id or row["area_id"] == area_id}
-        if not set(automation_ids).issubset(admitted):
-            raise ValueError("Home Assistant automation is not in the current inventory")
+        native.ha_automation_selection(automation_ids, inventory, area_id)
 
         async def read(automation_id):
             try:
@@ -356,63 +188,11 @@ class HomeAssistantAdminAdapter:
             return self._project_automation(config, automation_id=automation_id)
 
         rows = await asyncio.gather(*(read(value) for value in automation_ids))
-        if full:
-            remaining = 40_000
-            for row in rows:
-                encoded = row.get("configuration_json", "")
-                if len(encoded) > remaining:
-                    row.pop("configuration_json", None)
-                    row.update(coverage={"complete": False}, reason="configuration_output_limit",
-                               guidance="Read fewer selected configurations or use the general API with response_pointer; content was not returned.")
-                else:
-                    remaining -= len(encoded)
-        return {"automations": rows, "requested": len(rows), "configurations_read": sum(row["configuration_read"] for row in rows)}
+        return native.ha_automation_results(rows, full)
 
     @staticmethod
     def _project_automation(config: dict[str, Any], *, automation_id: str) -> dict[str, Any]:
-        allowed = {
-            "id", "alias", "mode", "max", "enabled", "initial_state",
-            "trigger", "triggers", "platform", "entity_id", "device_id", "area_id",
-            "from", "to", "above", "below", "for", "at", "weekday", "event",
-            "condition", "conditions", "state", "attribute", "action", "actions", "service", "target",
-            "if", "then", "else", "wait_for_trigger", "continue_on_timeout", "subtype",
-            "domain", "type", "delay", "timeout", "sequence", "choose", "default",
-            "repeat", "until", "while", "count", "hours", "minutes", "seconds",
-            "milliseconds", "before", "after", "sunrise", "sunset", "offset",
-        }
-        omitted: list[str] = []
-
-        def project(value, path, depth=0):
-            if depth > 32:
-                omitted.append(path + ":depth")
-                return None
-            if isinstance(value, dict):
-                result = {}
-                for key, child in value.items():
-                    if key not in allowed:
-                        omitted.append(path + "." + str(key)[:80])
-                        continue
-                    result[key] = project(child, path + "." + key, depth + 1)
-                return result
-            if isinstance(value, list):
-                if len(value) > 50:
-                    omitted.append(path + ":remaining_items")
-                return [project(child, path + "[]", depth + 1) for child in value[:50]]
-            if isinstance(value, str) and ("{{" in value or "{%" in value or len(value) > 2000):
-                omitted.append(path + ":template_or_long_text")
-                return None
-            if value is None or isinstance(value, (str, bool, int, float)):
-                return value
-            omitted.append(path + ":unsupported_value")
-            return None
-
-        projected = project(config, "configuration")
-        return {
-            "automation_id": automation_id, "configuration_read": True,
-            "configuration": projected,
-            "coverage": {"complete": not omitted, "omitted_count": len(omitted), "omitted_paths": omitted[:50]},
-            "guidance": "Weggelaten servicegegevens, templates en blueprints zijn niet beoordeeld. Trek daarover geen conclusies alsof de volledige automatisering gelezen is.",
-        }
+        return native_text().ha_automation_summary(config, automation_id)
 
     @classmethod
     def _command(
@@ -496,30 +276,10 @@ class HomeAssistantHouseholdTool:
 
     @staticmethod
     def _validate(arguments):
-        required = {"section", "area_id", "offset", "snapshot_sha256", "automation_ids"}
-        if not required <= set(arguments) <= required | {"domain", "fields", "limit", "query"}:
-            raise ConversationConflict("household inventory arguments differ")
-        if arguments["section"] not in {"overview", "areas", "devices", "entities", "automations", "automation_details", "automation_configurations"}:
-            raise ConversationConflict("household inventory section is invalid")
-        if type(arguments["offset"]) is not int or arguments["offset"] < 0:
-            raise ConversationConflict("household inventory offset is invalid")
-        if any(not isinstance(arguments[key], str) for key in ("area_id", "snapshot_sha256")):
-            raise ConversationConflict("household inventory scope is invalid")
-        if not isinstance(arguments["automation_ids"], list) or len(arguments["automation_ids"]) > 8 or any(not isinstance(value, str) or not value for value in arguments["automation_ids"]):
-            raise ConversationConflict("household automation identifiers are invalid")
-        domain = arguments.get("domain", "")
-        if (not isinstance(domain, str) or (domain and
-                (arguments["section"] != "entities" or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", domain) is None))):
-            raise ConversationConflict("household entity domain filter is invalid")
         try:
-            HomeAssistantAdminAdapter._validate_query(arguments["section"], arguments.get("query", ""))
-            HomeAssistantAdminAdapter._validate_page_shape(
-                arguments["section"], arguments.get("fields"), arguments.get("limit", 50))
+            native_text().ha_inventory_validate(dict(arguments))
         except ValueError as error:
             raise ConversationConflict(str(error)) from error
-        details = arguments["section"] in {"automation_details", "automation_configurations"}
-        if details != bool(arguments["automation_ids"]) or (details and arguments["offset"]):
-            raise ConversationConflict("household automation selection is invalid")
 
     async def prepare(self, turn, call):
         if call.arguments.get("section") == "automation_configurations":

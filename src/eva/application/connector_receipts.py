@@ -142,7 +142,7 @@ def retained_action_body(receipt):
                      "arguments": receipt.call.arguments}, "output": receipt.output}
 
 
-def ancestor_action_presentation(receipt, projection):
+def ancestor_action_presentation(receipt, projection, *, compact_reader=False):
     """Validate a host-produced rendering against the untouched receipt bytes."""
     body = retained_action_body(receipt)
     manifest = projection.get("manifest") if isinstance(projection, dict) else None
@@ -163,18 +163,17 @@ def ancestor_action_presentation(receipt, projection):
             or manifest.get("contract") != "EvaStoredConnectorResult/v1"
             or manifest.get("stored_complete") is not True
             or manifest.get("external_state_verified") is not False
-            or manifest.get("sha256") != hashlib.sha256(encode_connector_result(body)).hexdigest()
-            or manifest.get("byte_length") != len(encode_connector_result(body))
             or manifest.get("preview") != "" or manifest.get("preview_omitted") is not True
             or not isinstance(manifest.get("reader"), dict)
-            or not re.fullmatch(re.escape(READER_PREFIX)+r"[0-9a-f]{64}:"+manifest["sha256"],
+            or not re.fullmatch(re.escape(READER_PREFIX)+r"[0-9a-f]{64}:[0-9a-f]{64}",
                                 str(manifest["reader"].get("tool_id", "")))
             or manifest["reader"].get("action") != "use_connector_tool"
             or manifest["reader"].get("arguments_schema") not in (
                 _legacy_selection_schema(), selection_schema())):
         raise ConversationConflict("retained action body projection differs")
     identifier = manifest["reader"]["tool_id"][len(READER_PREFIX):].split(":", 1)[0]
-    expected = stored_result_manifest(identifier, body, encode_connector_result(body), manifest["sha256"])
+    raw = encode_connector_result(body)
+    expected = stored_result_manifest(identifier, body, raw, hashlib.sha256(raw).hexdigest())
     # Old immutable receipts retain the exact schema with which they were sealed.
     expected["reader"]["arguments_schema"] = manifest["reader"]["arguments_schema"]
     expected.update(preview="", preview_omitted=True)
@@ -244,6 +243,16 @@ def ancestor_action_presentation(receipt, projection):
     # The older model view need not repeat its audit fields or reader instructions.
     reader = {key: value for key, value in manifest["reader"].items()
               if key not in {"arguments_json", "instructions"}}
+    if compact_reader:
+        # Only the ephemeral model schema may refer back to its first branch.
+        # Both sealed schema versions define exactly the same item twice.
+        schema = reader["arguments_schema"]
+        single, batch = schema["oneOf"]
+        items = batch["properties"]["selections"]
+        if items["items"] == single:
+            selections = {**items, "items": {"$ref": "#/oneOf/0"}}
+            reader["arguments_schema"] = {**schema, "oneOf": [
+                single, {**batch, "properties": {"selections": selections}}]}
     model_manifest = {key: value for key, value in manifest.items()
                       if key not in {"has_more", "preview", "preview_omitted"}}
     output.update(retained_action_body={**model_manifest, "reader": reader},

@@ -501,7 +501,6 @@ def test_ancestor_local_selection_stays_readable_without_external_dispatch():
 
 
 def test_ancestor_presentation_reaches_sdk_wire_without_rewriting_newest_receipt(tmp_path, monkeypatch):
-    from eva.application.conversation import ConversationActionReceipt
     from eva.adapters.model.pydantic_conversation import _input_tokenizer
     from eva.contracts.canonical_json import canonical_json_bytes
     from tests.model.test_pydantic_conversation_model import _phase_transport_adapter, _generate, RECEIPT
@@ -518,6 +517,14 @@ def test_ancestor_presentation_reaches_sdk_wire_without_rewriting_newest_receipt
         payloads.append(requests[0])
     full, bounded = payloads
     assert bounded["input"][-2:] == full["input"][-2:]
+    earlier = next(json.loads(item["output"]) for item in bounded["input"]
+                   if item.get("call_id") == original.call.call_id and item["type"] == "function_call_output")
+    reader = earlier["retained_action_body"]["reader"]
+    single, batch = reader["arguments_schema"]["oneOf"]
+    assert batch["properties"]["selections"]["items"] == {"$ref": "#/oneOf/0"}
+    sealed = json.loads(_encoded(projected.model_output))["ancestor_model_projection"]["manifest"]["reader"]
+    assert sealed["arguments_schema"]["oneOf"][1]["properties"]["selections"]["items"] == single
+    assert reader["tool_id"] == sealed["tool_id"]
     call = next(part for part in bounded["input"] if part.get("call_id") == original.call.call_id and part["type"] == "function_call")
     assert call["name"] == original.call.name
     rendered_arguments = json.loads(call["arguments"])

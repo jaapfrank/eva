@@ -1,11 +1,9 @@
 """Corruption-sensitive reload validation for prepared action-chain effects."""
 
 from __future__ import annotations
-from eva.contracts.timestamps import format_utc_timestamp as _format_timestamp
-from eva.contracts.timestamps import parse_utc_timestamp as _parse_timestamp
 
 from typing import Any
-from uuid import UUID, uuid5
+from uuid import UUID
 
 import sqlalchemy as sa
 
@@ -16,12 +14,12 @@ from eva.adapters.postgres.action_chain_effect_state_validation import (
     reconstruct_action_chain_effect_state,
 )
 from eva.adapters.postgres.action_chain_validation_common import (
-    connector_envelope,
-    select_scoped,
+    chain_dispatch,
+    chain_provider_data,
+    load_chain_intent,
     prepared_authority,
-    authority_rows,
-    worker_process_sha256,
-    validate_prepared_claim,
+    select_scoped,
+    validate_chain_preparation,
 )
 from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import (
@@ -35,23 +33,16 @@ from eva.application.effect_verification import (
     EffectVerificationError,
     EffectVerificationProjection,
 )
-from eva.contracts.canonical_json import (
-    canonical_sha256,
-    is_lowercase_sha256 as _is_sha256,
-)
+from eva.application.task_runtime import engine
+from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.execution import (
-    CapabilityGrant,
     CapabilityManifest,
     ConnectorBinding,
-    CredentialGrant,
     EffectAttempt,
     EffectIntent,
 )
 from eva.contracts.planning import ModelDecision, ValidatedPlan
 
-
-effect_intents = metadata.tables["eva_effects.effect_intents"]
-effect_attempts = metadata.tables["eva_effects.effect_attempts"]
 effect_receipts = metadata.tables["eva_effects.effect_receipts"]
 effect_readbacks = metadata.tables["eva_effects.effect_readbacks"]
 
@@ -71,17 +62,7 @@ def validate_action_chain_effect(
 ) -> None:
     """Require one prepared effect to remain exactly bound and undispatched."""
 
-    intent_row = connection.execute(
-        select_scoped(effect_intents, scope).where(
-            effect_intents.c.effect_intent_id == stored.effect_intent_id,
-        )
-    ).one_or_none()
-    if intent_row is None:
-        raise corrupt("prepared effect intent is absent")
-    try:
-        intent = EffectIntent.model_validate(intent_row.payload)
-    except ValueError as error:
-        raise corrupt("prepared effect intent is invalid") from error
+    intent_row, intent = load_chain_intent(connection, scope, stored, EffectIntent, corrupt)
     action, descriptor = prepared_authority(decision, authority_snapshot, step, "effect", corrupt)
     try:
         verification = EffectVerificationProjection.from_authority_payload(
@@ -90,174 +71,27 @@ def validate_action_chain_effect(
     except EffectVerificationError as error:
         raise corrupt("prepared effect verification authority is invalid") from error
 
-    expected_intent_id = uuid5(stored.plan_step_id, "effect-intent:v1")
-    expected_idempotency_key = f"action-chain:{expected_intent_id}:effect:v1"
-    expected_payload_sha256 = canonical_sha256(action.arguments)
-    expected_scope_base = {
-        "resource_type": intent.resource_scope.resource_type,
-        "resource_id": intent.resource_scope.resource_id,
-    }
-    claim_sha256, prepared_at = validate_prepared_claim(
-        connection,
-        scope,
-        kind="effect",
-        plan=plan,
-        plan_id=plan_id,
-        plan_step_id=stored.plan_step_id,
-        logical_step_key=step.step_id,
-        corrupt=corrupt,
+    prepared = validate_chain_preparation(
+        connection, scope, plan_id, plan, plan_row, step, stored, action,
+        descriptor, authority_snapshot, intent, intent_row, corrupt,
     )
-    prepared_intent = EffectIntent.model_validate(
-        {**intent.model_dump(mode="json"), "state": "prepared"}
-    )
-    if (
-        stored.effect_intent_id != expected_intent_id
-        or intent.effect_intent_id != str(expected_intent_id)
-        or intent.episode_id != plan.episode_id
-        or intent.generation != plan.generation
-        or intent.plan_step_id != str(stored.plan_step_id)
-        or intent.connector_binding_id != str(intent_row.connector_binding_id)
-        or intent.operation != step.operation
-        or intent.resource_scope.resource_id != action.resource
-        or intent.resource_scope.scope_sha256 != canonical_sha256(expected_scope_base)
-        or intent.frozen_payload_sha256 != expected_payload_sha256
-        or intent.idempotency_key != expected_idempotency_key
-        or intent.proof_floor != step.proof_floor
-        or intent.state
-        not in {
-            "prepared",
-            "cancelled",
-            "dispatch_authorized",
-            "provider_accepted",
-            "provider_rejected",
-            "ambiguous",
-            "waiting_breaker",
-            "blocked",
-            "verified",
-        }
-        or intent.supersedes_effect_intent_id is not None
-        or intent.deadline != plan.deadline
-        or canonical_sha256(intent) != bytes(intent_row.payload_sha256).hex()
-        or intent_row.episode_id != plan_row.episode_id
-        or int(intent_row.generation) != plan.generation
-        or intent_row.logical_effect_key != f"action-chain:{stored.plan_step_id}:effect"
-        or intent_row.plan_step_id != stored.plan_step_id
-        or intent_row.connector_binding_id != UUID(intent.connector_binding_id)
-        or intent_row.capability_id != intent.capability_id
-        or intent_row.operation != intent.operation
-        or intent_row.resource_scope != intent.resource_scope.model_dump(mode="json")
-        or bytes(intent_row.resource_scope_sha256).hex()
-        != intent.resource_scope.scope_sha256
-        or bytes(intent_row.frozen_payload_sha256).hex() != expected_payload_sha256
-        or intent_row.idempotency_key != expected_idempotency_key
-        or intent_row.proof_floor != intent.proof_floor
-        or intent_row.state != intent.state
-        or intent_row.supersedes_effect_intent_id is not None
-        or intent_row.consent_grant_id is not None
-        or bytes(intent_row.policy_pack_sha256).hex() != plan.policy_sha256
-        or intent_row.deadline != _parse_timestamp(intent.deadline)
-        or intent_row.retention_policy_id != plan_row.retention_policy_id
-        or intent_row.retention_until != plan_row.retention_until
-        or intent_row.created_at != prepared_at
-        or intent_row.updated_at < prepared_at
-    ):
-        raise corrupt("prepared effect intent binding differs")
-
-    activation, manifest_row, binding_row, policy_row = authority_rows(
-        connection, scope, intent_row
-    )
-    try:
-        manifest = CapabilityManifest.model_validate(
-            None if manifest_row is None else manifest_row.payload
-        )
-        binding = ConnectorBinding.model_validate(
-            None if binding_row is None else binding_row.payload
-        )
-    except ValueError as error:
-        raise corrupt("prepared effect capability payload is invalid") from error
-    if (
-        activation is None
-        or manifest_row is None
-        or binding_row is None
-        or policy_row is None
-        or activation.state != "active"
-        or manifest_row.state != "active"
-        or binding_row.status != "verified"
-        or policy_row.state != "current"
-        or activation.connector_binding_id != binding_row.binding_id
-        or intent.connector_binding_id != str(binding_row.binding_id)
-        or activation.scope != intent.resource_scope.model_dump(mode="json")
-        or bytes(activation.scope_sha256).hex() != intent.resource_scope.scope_sha256
-        or activation.capability_id != manifest.capability_id
-        or intent.capability_id != activation.capability_id
-        or activation.operation != manifest.operation
-        or activation.operation != step.operation
-        or manifest_row.capability_id != manifest.capability_id
-        or manifest_row.connector_id != manifest.connector_id
-        or manifest_row.operation != manifest.operation
-        or manifest.connector_id != binding.provider_id
-        or manifest.effect_class != "effect"
-        or manifest.maximum_freshness_ms is not None
-        or manifest.input_schema_sha256 != step.input_schema_sha256
-        or manifest.output_schema_sha256 != step.output_schema_sha256
-        or manifest.proof_floor != step.proof_floor
-        or manifest.input_schema_sha256 != descriptor.get("input_schema_sha256")
-        or manifest.output_schema_sha256 != descriptor.get("output_schema_sha256")
-        or manifest.proof_floor != descriptor.get("proof_floor")
-        or step.operation not in binding.confirmed_operations
-        or intent.resource_scope.resource_type not in binding.confirmed_scopes
-        or not set(manifest.required_provider_scopes).issubset(binding.confirmed_scopes)
-        or bytes(activation.policy_pack_sha256).hex() != plan.policy_sha256
-        or bytes(policy_row.canonical_sha256).hex() != plan.policy_sha256
-        or bytes(activation.executable_sha256) != bytes(manifest_row.executable_sha256)
-        or bytes(activation.sandbox_profile_sha256)
-        != bytes(manifest_row.sandbox_profile_sha256)
-        or canonical_sha256(manifest) != bytes(manifest_row.payload_sha256).hex()
-        or canonical_sha256(binding) != bytes(binding_row.payload_sha256).hex()
-        or canonical_sha256(policy_row.payload)
-        != bytes(policy_row.payload_sha256).hex()
-        or bytes(policy_row.canonical_sha256) != bytes(policy_row.payload_sha256)
-    ):
-        raise corrupt("prepared effect capability binding differs")
-
-    expected_event_data = {
-        "capability_activation_id": str(activation.activation_id),
-        "capability_manifest_id": str(activation.capability_manifest_id),
-        "catalog_sha256": authority_snapshot["catalog_sha256"],
-        "claim_token_sha256": claim_sha256,
-        "connector_binding_id": str(binding_row.binding_id),
-        "effect_intent_id": str(expected_intent_id),
-        "effect_intent_payload_sha256": canonical_sha256(prepared_intent),
-        "frozen_payload_sha256": expected_payload_sha256,
-        "idempotency_key": expected_idempotency_key,
-        "logical_step_key": step.step_id,
-        "plan_id": str(plan_id),
-        "plan_step_id": str(stored.plan_step_id),
-    }
-    attempts = connection.execute(
-        select_scoped(effect_attempts, scope).where(
-            effect_attempts.c.effect_intent_id == expected_intent_id,
-        )
-        .order_by(effect_attempts.c.ordinal)
-    ).all()
-    external_counts = tuple(
-        connection.scalar(
-            sa.select(sa.func.count())
-            .select_from(table)
-            .where(
-                table.c.tenant_id == scope.tenant_id,
-                table.c.installation_id == scope.installation_id,
-                table.c.effect_intent_id == expected_intent_id,
-            )
-        )
+    # Both counts must describe the same PostgreSQL statement snapshot.
+    counts = (
+        sa.select(sa.func.count()).select_from(table).where(
+            table.c.tenant_id == scope.tenant_id,
+            table.c.installation_id == scope.installation_id,
+            table.c.effect_intent_id == prepared.intent_id,
+        ).scalar_subquery()
         for table in (effect_receipts, effect_readbacks)
     )
-    if not attempts:
+    result = connection.execute(sa.select(*counts)).one()
+    external_counts = (result[0], result[1])
+    if not prepared.attempts:
         if intent.state == "cancelled":
             if (
                 int(intent_row.revision) != 2
-                or intent_row.updated_at < prepared_at
-                or current_event_data.get("effect_intent_id") != str(expected_intent_id)
+                or intent_row.updated_at < prepared.prepared_at
+                or current_event_data.get("effect_intent_id") != str(prepared.intent_id)
                 or current_event_data.get("effect_intent_payload_sha256")
                 != canonical_sha256(intent)
                 or current_event_data.get("logical_step_key") != step.step_id
@@ -270,13 +104,13 @@ def validate_action_chain_effect(
         if (
             intent.state != "prepared"
             or int(intent_row.revision) != 1
-            or intent_row.updated_at != prepared_at
-            or current_event_data != expected_event_data
+            or intent_row.updated_at != prepared.prepared_at
+            or current_event_data != prepared.event
             or any(external_counts)
         ):
             raise corrupt("prepared effect timeline binding differs")
         return
-    if len(attempts) != 1:
+    if len(prepared.attempts) != 1:
         raise corrupt("authorized effect attempt cardinality differs")
     history_event_data = _effect_history_event_data(
         connection,
@@ -298,10 +132,10 @@ def validate_action_chain_effect(
         action_arguments=action.arguments,
         action_resource=action.resource,
         effect_verification=verification,
-        manifest=manifest,
-        binding=binding,
-        capability_manifest_id=activation.capability_manifest_id,
-        attempt_row=attempts[0],
+        manifest=prepared.manifest,
+        binding=prepared.binding,
+        capability_manifest_id=prepared.manifest_id,
+        attempt_row=prepared.attempts[0],
         external_counts=external_counts,
         current_event_data=history_event_data,
         corrupt=corrupt,
@@ -328,174 +162,50 @@ def _validate_authorized_effect(
     current_event_data: dict[str, Any],
     corrupt: type[RuntimeError],
 ) -> None:
-    try:
-        stored_attempt = EffectAttempt.model_validate(attempt_row.payload)
-        capability_grant = CapabilityGrant.model_validate(
-            attempt_row.capability_grant_payload
-        )
-        credential_grant = CredentialGrant.model_validate(
-            attempt_row.credential_grant_payload
-        )
-    except ValueError as error:
-        raise corrupt("authorized effect payload is invalid") from error
-    expected_attempt_id = uuid5(UUID(intent.effect_intent_id), "effect-attempt:1")
-    capability_grant_id = uuid5(expected_attempt_id, "capability-grant:v1")
-    credential_grant_id = uuid5(expected_attempt_id, "credential-grant:v1")
-    process_spec_sha256 = worker_process_sha256(
-        credential_grant.worker_id, "effect", corrupt=corrupt
+    stored_attempt, dispatch = chain_dispatch(
+        EffectAttempt, attempt_row, scope, plan, intent, binding, action_arguments, corrupt,
     )
-    try:
-        envelope = connector_envelope(
-            scope, plan, intent, binding, capability_grant, credential_grant, action_arguments,
-            request_id=intent.idempotency_key,
-            correlation_id=str(uuid5(expected_attempt_id, "correlation:v1")),
-            manifest_sha256=stored_attempt.connector_manifest_sha256,
-        )
-    except ValueError as error:
-        raise corrupt("authorized effect envelope is invalid") from error
-    profile_revision = current_event_data.get("provider_profile_revision")
-    registry_sha256 = current_event_data.get("provider_registry_sha256")
-    release_manifest_sha256 = current_event_data.get("release_manifest_sha256")
-    provenance_sha256 = current_event_data.get("release_provenance_sha256")
-    verification_sha256 = current_event_data.get("release_verification_receipt_sha256")
-    if (
-        not isinstance(profile_revision, int)
-        or profile_revision < 1
-        or any(
-            not _is_sha256(value)
-            for value in (
-                registry_sha256,
-                release_manifest_sha256,
-                provenance_sha256,
-                verification_sha256,
-            )
-        )
-    ):
-        raise corrupt("authorized effect provider authority is invalid")
-    profile_sha256 = canonical_sha256(
-        {
-            "contract": "ReadProviderProfile/v1",
-            "capability_manifest_id": str(capability_manifest_id),
-            "revision": profile_revision,
-            "connector_manifest_sha256": stored_attempt.connector_manifest_sha256,
-            "process_spec_sha256": process_spec_sha256,
-        }
+    provider = chain_provider_data(
+        current_event_data, capability_manifest_id, stored_attempt, dispatch, corrupt,
     )
     permit = {
         "schema_version": 1,
         "contract": "EffectDispatchPermit/v1",
-        "effect_attempt_id": str(expected_attempt_id),
+        "effect_attempt_id": str(dispatch.attempt_id),
         "effect_intent_id": intent.effect_intent_id,
         "idempotency_key": intent.idempotency_key,
-        "request_sha256": canonical_sha256(envelope),
-        "capability_grant_sha256": canonical_sha256(capability_grant),
-        "credential_grant_sha256": canonical_sha256(credential_grant),
-        "connector_manifest_sha256": stored_attempt.connector_manifest_sha256,
-        "process_spec_sha256": process_spec_sha256,
-        "provider_profile_sha256": profile_sha256,
-        "provider_registry_sha256": registry_sha256,
-        "release_manifest_sha256": release_manifest_sha256,
-        "release_provenance_sha256": provenance_sha256,
-        "release_verification_receipt_sha256": verification_sha256,
+        "request_sha256": dispatch.request_sha256,
+        **provider,
         "issued_at": stored_attempt.created_at,
         "deadline": intent.deadline,
     }
+    permit_sha = canonical_sha256(permit)
     state = reconstruct_action_chain_effect_state(
         intent=intent,
         intent_row=intent_row,
         stored_attempt=stored_attempt,
         attempt_row=attempt_row,
-        dispatch_permit_sha256=canonical_sha256(permit),
+        dispatch_permit_sha256=permit_sha,
         external_counts=external_counts,
         corrupt=corrupt,
     )
     authorized_intent = state.intent
     attempt = state.attempt
-    if (
-        attempt.effect_attempt_id != str(expected_attempt_id)
-        or attempt.effect_intent_id != intent.effect_intent_id
-        or attempt.ordinal != 1
-        or attempt.state != "dispatch_authorized"
-        or attempt.dispatch_permit_sha256 != canonical_sha256(permit)
-        or attempt.capability_grant_id != str(capability_grant_id)
-        or attempt.credential_grant_id != str(credential_grant_id)
-        or attempt.request_sha256 != canonical_sha256(envelope)
-        or attempt.response_sha256 is not None
-        or attempt.error_class != "none"
-        or attempt.deadline != intent.deadline
-        or attempt.created_at != _format_timestamp(attempt_row.created_at)
-        or capability_grant.grant_id != str(capability_grant_id)
-        or capability_grant.tenant_id != str(scope.tenant_id)
-        or capability_grant.episode_id != plan.episode_id
-        or capability_grant.generation != plan.generation
-        or capability_grant.capability_id != intent.capability_id
-        or capability_grant.connector_binding_id != binding.binding_id
-        or capability_grant.operation != step.operation
-        or capability_grant.resource_scope != intent.resource_scope
-        or capability_grant.authorized_payload_sha256 != intent.frozen_payload_sha256
-        or capability_grant.policy_sha256 != plan.policy_sha256
-        or capability_grant.nonce
-        != str(uuid5(expected_attempt_id, "capability-nonce:v1"))
-        or capability_grant.issued_at != attempt.created_at
-        or capability_grant.deadline != intent.deadline
-        or credential_grant.credential_grant_id != str(credential_grant_id)
-        or credential_grant.connector_binding_id != binding.binding_id
-        or credential_grant.model_provider_profile_id is not None
-        or credential_grant.executable_sha256 != manifest.executable_sha256
-        or credential_grant.provider_scopes != manifest.required_provider_scopes
-        or credential_grant.secret_descriptor_id != binding.credential_reference
-        or credential_grant.nonce
-        != str(uuid5(expected_attempt_id, "credential-nonce:v1"))
-        or credential_grant.issued_at != attempt.created_at
-        or credential_grant.deadline != intent.deadline
-        or attempt_row.effect_attempt_id != expected_attempt_id
-        or attempt_row.effect_intent_id != intent_row.effect_intent_id
-        or int(attempt_row.ordinal) != 1
-        or attempt_row.capability_grant_id != capability_grant_id
-        or attempt_row.credential_grant_id != credential_grant_id
-        or bytes(attempt_row.capability_grant_sha256).hex()
-        != canonical_sha256(capability_grant)
-        or bytes(attempt_row.credential_grant_sha256).hex()
-        != canonical_sha256(credential_grant)
-        or attempt_row.capability_grant_nonce != capability_grant.nonce
-        or attempt_row.credential_grant_nonce != credential_grant.nonce
-        or attempt_row.capability_grant_deadline != _parse_timestamp(intent.deadline)
-        or attempt_row.credential_grant_deadline != _parse_timestamp(intent.deadline)
-        or attempt_row.capability_grant_payload
-        != capability_grant.model_dump(mode="json")
-        or attempt_row.credential_grant_payload
-        != credential_grant.model_dump(mode="json")
-        or bytes(attempt_row.connector_manifest_sha256).hex()
-        != attempt.connector_manifest_sha256
-        or bytes(attempt_row.request_sha256).hex() != attempt.request_sha256
-        or attempt_row.object_store_id is not None
-        or attempt_row.object_candidate_id is not None
-        or attempt_row.object_candidate_ciphertext_sha256 is not None
-        or attempt_row.object_candidate_envelope_byte_length is not None
-        or attempt_row.object_candidate_temp_name_sha256 is not None
-        or attempt_row.object_candidate_state is not None
-        or attempt_row.deadline != _parse_timestamp(intent.deadline)
-        or attempt_row.retention_policy_id != plan_row.retention_policy_id
-        or attempt_row.retention_until != plan_row.retention_until
+    if not engine().chain_attempt_matches(
+        True, scope, plan, intent, intent_row, manifest, binding, attempt, attempt_row,
+        dispatch,
+        plan_row.retention_policy_id, plan_row.retention_until, permit_sha,
     ):
         raise corrupt("authorized effect binding differs")
     expected_event_data = {
-        "capability_grant_sha256": canonical_sha256(capability_grant),
-        "connector_manifest_sha256": attempt.connector_manifest_sha256,
-        "credential_grant_sha256": canonical_sha256(credential_grant),
-        "dispatch_permit_sha256": canonical_sha256(permit),
+        **provider,
+        "dispatch_permit_sha256": permit_sha,
         "effect_attempt_id": attempt.effect_attempt_id,
         "effect_attempt_payload_sha256": canonical_sha256(attempt),
         "effect_intent_id": attempt.effect_intent_id,
         "effect_intent_payload_sha256": canonical_sha256(authorized_intent),
         "idempotency_key": authorized_intent.idempotency_key,
-        "process_spec_sha256": process_spec_sha256,
-        "provider_profile_revision": profile_revision,
-        "provider_profile_sha256": profile_sha256,
-        "provider_registry_sha256": registry_sha256,
-        "release_manifest_sha256": release_manifest_sha256,
-        "release_provenance_sha256": provenance_sha256,
-        "release_verification_receipt_sha256": verification_sha256,
+        "provider_profile_revision": current_event_data["provider_profile_revision"],
         "request_sha256": attempt.request_sha256,
     }
     validate_action_chain_effect_history(
@@ -511,8 +221,8 @@ def _validate_authorized_effect(
         effect_verification=effect_verification,
         capability_manifest=manifest,
         binding=binding,
-        capability_grant=capability_grant,
-        credential_grant=credential_grant,
+        capability_grant=dispatch.capability,
+        credential_grant=dispatch.credential,
         intent_row=intent_row,
         attempt_row=attempt_row,
         expected_authorization_data=expected_event_data,
@@ -567,15 +277,7 @@ def is_prepared_action_chain_effect(
 ) -> bool:
     """Recognize the sole effect state this validator currently owns."""
 
-    return (
-        step.kind == "effect"
-        and stored.state == "running"
-        and stored.read_intent_id is None
-        and stored.effect_intent_id is not None
-        and stored.outcome_ref is None
-        and stored.revision == running_revision
-        and stored.updated_at >= stored.created_at
-    )
+    return engine().chain_effect_matches(step, stored, "running", running_revision)
 
 
 def is_cancelled_action_chain_effect(
@@ -583,15 +285,7 @@ def is_cancelled_action_chain_effect(
 ) -> bool:
     """Recognize a pre-dispatch cancellation without inventing a receipt."""
 
-    return (
-        step.kind == "effect"
-        and stored.state == "cancelled"
-        and stored.effect_intent_id is not None
-        and stored.read_intent_id is None
-        and stored.outcome_ref is None
-        and stored.revision == cancelled_revision
-        and stored.updated_at >= stored.created_at
-    )
+    return engine().chain_effect_matches(step, stored, "cancelled", cancelled_revision)
 
 
 def is_completed_action_chain_effect(
@@ -599,16 +293,7 @@ def is_completed_action_chain_effect(
 ) -> bool:
     """Recognize an effect that earned success from physical readback."""
 
-    return (
-        step.kind == "effect"
-        and stored.state == "succeeded"
-        and stored.read_intent_id is None
-        and stored.effect_intent_id is not None
-        and isinstance(stored.outcome_ref, str)
-        and stored.outcome_ref.startswith("effect-readback:")
-        and stored.revision == succeeded_revision
-        and stored.updated_at >= stored.created_at
-    )
+    return engine().chain_effect_matches(step, stored, "succeeded", succeeded_revision)
 
 
 __all__ = [

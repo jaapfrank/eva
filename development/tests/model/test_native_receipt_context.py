@@ -126,7 +126,18 @@ def test_full_rendered_request_and_budget_selection_are_identical(monkeypatch):
         history, chosen[:-1], chosen[-1], prompt="", instructions="", tools=()
     )
     assert len(retained) > len(chosen) - 1
-    rendered = canonical_json_bytes(phase_input(Model, (*retained, chosen[-1])))
+    request = phase_input(Model, (*retained, chosen[-1]))
+    compact = canonical_json_bytes(request)
+    # Expand only the shared batch schema before checking the captured bytes.
+    first = request["input"][2]
+    output = json.loads(first["output"])
+    single, batch = output["retained_action_body"]["reader"]["arguments_schema"]["oneOf"]
+    selection = batch["properties"]["selections"]
+    assert selection["items"] == {"$ref": "#/oneOf/0"}
+    selection["items"] = single
+    first["output"] = canonical_json_bytes(output).decode()
+    rendered = canonical_json_bytes(request)
+    assert len(compact) < len(rendered)
     assert sha256(rendered).hexdigest() == "7f83b1927219bf29a43a80acc327d0c1c0d75afb9a65d417bb63ce60dcf7d3aa"
     assert original == _raw(history)
 

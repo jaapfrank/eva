@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-import pytest
 
 from eva.adapters.connectors.telegram import TelegramBotApiAdapter
 from eva.adapters.postgres.proactive_feedback import InMemoryProactiveFeedbackStore
@@ -483,3 +482,25 @@ def test_multi_person_telegram_inline_callbacks_and_wall_cards(tmp_path: Path):
         assert safe_res["ok"] is True
     finally:
         register_active_escalation_dispatcher(None)
+
+
+def test_only_requested_private_timer_can_use_telegram_after_daily_budget():
+    from dataclasses import replace
+
+    router = CalmEscalationRouter(InMemoryProactiveFeedbackStore())
+    day = datetime(2026, 5, 10, 9, tzinfo=UTC)
+    env = _env(day, notifications_delivered_today=12)
+    timer = EscalationRequest(str(uuid4()), "timer", "Timer", "Klaar", requested_by_recipient=True,
+                              action_payload={"personal_timer": True, "private_reminder": True})
+    decision = router.route(timer, env)
+    assert decision.channels == ("telegram",) and not decision.suppressed
+    for request in (
+        replace(timer, requested_by_recipient=False),
+        replace(timer, action_payload={"personal_timer": True, "private_reminder": 1}),
+        replace(timer, requested_tier=1),
+    ):
+        assert router.route(request, env).reason == "daily_notification_budget"
+    quiet = replace(env, now=day.replace(hour=22))
+    assert router.route(timer, quiet).reason == "quiet_hours"
+    alert = router.route(replace(timer, device_class=" SMOKE "), quiet)
+    assert alert.effective_tier == 4 and alert.channels == ("voice", "wall_card", "telegram", "pocket_push", "agentmail")

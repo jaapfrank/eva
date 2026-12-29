@@ -3,32 +3,43 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, NamedTuple, Sequence, TypeVar
 from uuid import UUID, uuid5
 
 import sqlalchemy as sa
-from eva.adapters.postgres.scope import _ScopedIds
 
+from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
     operational_events,
 )
+from eva.adapters.postgres.scope import _ScopedIds
 from eva.application.action_chain import (
     action_chain_step_operation_id,
     action_chain_thread_id,
 )
-from eva.contracts.canonical_json import canonical_sha256, is_lowercase_sha256 as _is_sha256
+from eva.application.task_runtime import engine
+from eva.contracts.canonical_json import canonical_sha256
+from eva.contracts.canonical_json import is_lowercase_sha256 as _is_sha256
 from eva.contracts.connector import ConnectorEnvelope
-from eva.contracts.execution import CapabilityGrant, ConnectorBinding, CredentialGrant, EffectIntent, ReadIntent
 from eva.contracts.connector_rpc import (
     ConnectorErrorResponse,
     ConnectorInvokeSuccess,
     ConnectorProtocolFailure,
 )
+from eva.contracts.execution import (
+    CapabilityGrant,
+    CapabilityManifest,
+    ConnectorBinding,
+    CredentialGrant,
+    EffectAttempt,
+    EffectIntent,
+    ReadAttempt,
+    ReadIntent,
+)
 from eva.contracts.lifecycle import AttentionWake
 from eva.contracts.planning import ModelDecision, ProposedAction, ValidatedPlan
 from eva.contracts.timestamps import format_utc_timestamp as _format_timestamp
-from eva.adapters.postgres.catalog import metadata
 
 
 def parse_provider_result(
@@ -41,7 +52,7 @@ def parse_provider_result(
         "ConnectorInvokeSuccess/v1": ConnectorInvokeSuccess,
         "ConnectorErrorResponse/v1": ConnectorErrorResponse,
         "ConnectorProtocolFailure/v1": ConnectorProtocolFailure,
-    }.get(value.get("contract"))
+    }.get(value.get("contract", ""))
     if result_type is None:
         detail = "not allowed" if kind == "read" else "unsupported"
         raise ValueError(f"provider result contract is {detail}")
@@ -412,3 +423,175 @@ def connector_envelope(
             "request_payload": action_arguments,
         }
     )
+
+
+_Intent = TypeVar("_Intent", ReadIntent, EffectIntent)
+_Attempt = TypeVar("_Attempt", ReadAttempt, EffectAttempt)
+
+
+def load_chain_intent(
+    connection: sa.Connection, scope: TimelineScope, stored: sa.Row,
+    model: type[_Intent], corrupt: type[RuntimeError],
+) -> tuple[sa.Row, _Intent]:
+    kind = "read" if model is ReadIntent else "effect"
+    table = metadata.tables[f"eva_effects.{kind}_intents"]
+    key = f"{kind}_intent_id"
+    row = connection.execute(
+        select_scoped(table, scope).where(table.c[key] == getattr(stored, key))
+    ).one_or_none()
+    if row is None:
+        raise corrupt(f"prepared {kind} intent is absent")
+    try:
+        return row, model.model_validate(row.payload)
+    except ValueError as error:
+        raise corrupt(f"prepared {kind} intent is invalid") from error
+
+
+class PreparedChain(NamedTuple):
+    intent_id: UUID
+    prepared_at: datetime
+    event: dict[str, Any]
+    manifest_id: UUID
+    manifest: CapabilityManifest
+    binding: ConnectorBinding
+    attempts: Sequence[sa.Row]
+
+
+def validate_chain_preparation(
+    connection: sa.Connection, scope: TimelineScope, plan_id: UUID,
+    plan: ValidatedPlan, plan_row: sa.Row, step: Any, stored: sa.Row,
+    action: ProposedAction, descriptor: dict[str, Any], authority_snapshot: dict[str, Any],
+    intent: ReadIntent | EffectIntent, intent_row: sa.Row, corrupt: type[RuntimeError],
+) -> PreparedChain:
+    kind: Literal["read", "effect"] = "effect" if isinstance(intent, EffectIntent) else "read"
+    intent_id = uuid5(stored.plan_step_id, f"{kind}-intent:v1")
+    payload_sha = canonical_sha256(action.arguments)
+    claim, prepared_at = validate_prepared_claim(
+        connection, scope, kind=kind, plan=plan, plan_id=plan_id,
+        plan_step_id=stored.plan_step_id, logical_step_key=step.step_id, corrupt=corrupt,
+    )
+    prepared = (
+        EffectIntent.model_validate({**intent.model_dump(mode="json"), "state": "prepared"})
+        if isinstance(intent, EffectIntent) else intent
+    )
+    if not engine().chain_intent_matches(
+        kind == "effect", plan, plan_row, step, stored, action, intent, intent_row,
+        intent_id, payload_sha, prepared_at,
+    ):
+        raise corrupt(f"prepared {kind} intent binding differs")
+    activation, manifest_row, binding_row, policy = authority_rows(connection, scope, intent_row)
+    try:
+        manifest = CapabilityManifest.model_validate(
+            None if manifest_row is None else manifest_row.payload
+        )
+        binding = ConnectorBinding.model_validate(
+            None if binding_row is None else binding_row.payload
+        )
+    except ValueError as error:
+        raise corrupt(f"prepared {kind} capability payload is invalid") from error
+    if activation is None or binding_row is None or not engine().chain_capability_matches(
+        kind == "effect", plan, step, intent, descriptor, activation, manifest,
+        manifest_row, binding, binding_row, policy,
+    ):
+        raise corrupt(f"prepared {kind} capability binding differs")
+    event = {
+        "capability_activation_id": str(intent_row.capability_activation_id),
+        "capability_manifest_id": str(activation.capability_manifest_id),
+        "catalog_sha256": authority_snapshot["catalog_sha256"],
+        "claim_token_sha256": claim,
+        "connector_binding_id": str(activation.connector_binding_id),
+        "logical_step_key": step.step_id,
+        "plan_id": str(plan_id),
+        "plan_step_id": str(stored.plan_step_id),
+        f"{kind}_intent_id": str(intent_id),
+        f"{kind}_intent_payload_sha256": canonical_sha256(prepared),
+    }
+    if isinstance(intent, EffectIntent):
+        event.update(
+            capability_activation_id=str(activation.activation_id),
+            connector_binding_id=str(binding_row.binding_id),
+            frozen_payload_sha256=payload_sha,
+            idempotency_key=intent.idempotency_key,
+        )
+    else:
+        event["query_sha256"] = payload_sha
+    attempts = metadata.tables[f"eva_effects.{kind}_attempts"]
+    rows = connection.execute(
+        select_scoped(attempts, scope)
+        .where(attempts.c[f"{kind}_intent_id"] == intent_id)
+        .order_by(attempts.c.ordinal).limit(2)
+    ).all()
+    return PreparedChain(intent_id, prepared_at, event, activation.capability_manifest_id, manifest, binding, rows)
+
+
+class ChainDispatch(NamedTuple):
+    attempt_id: UUID
+    capability: CapabilityGrant
+    credential: CredentialGrant
+    process_sha256: str
+    envelope: ConnectorEnvelope
+    capability_grant_sha256: str
+    credential_grant_sha256: str
+    request_sha256: str
+
+
+def chain_dispatch(
+    model: type[_Attempt], row: sa.Row, scope: TimelineScope, plan: ValidatedPlan,
+    intent: ReadIntent | EffectIntent, binding: ConnectorBinding,
+    arguments: dict[str, Any], corrupt: type[RuntimeError],
+) -> tuple[_Attempt, ChainDispatch]:
+    kind: Literal["read", "effect"] = "effect" if isinstance(intent, EffectIntent) else "read"
+    try:
+        attempt = model.model_validate(row.payload)
+        capability = CapabilityGrant.model_validate(row.capability_grant_payload)
+        credential = CredentialGrant.model_validate(row.credential_grant_payload)
+    except ValueError as error:
+        raise corrupt(f"authorized {kind} payload is invalid") from error
+    intent_id = intent.effect_intent_id if isinstance(intent, EffectIntent) else intent.read_intent_id
+    attempt_id = uuid5(UUID(intent_id), f"{kind}-attempt:1")
+    process = worker_process_sha256(credential.worker_id, kind, corrupt=corrupt)
+    request_id = (
+        intent.idempotency_key if isinstance(intent, EffectIntent)
+        else str(uuid5(attempt_id, "connector-invoke:v1"))
+    )
+    try:
+        envelope = connector_envelope(
+            scope, plan, intent, binding, capability, credential, arguments,
+            request_id=request_id, correlation_id=str(uuid5(attempt_id, "correlation:v1")),
+            manifest_sha256=attempt.connector_manifest_sha256,
+        )
+    except ValueError as error:
+        if kind == "read":
+            raise
+        raise corrupt("authorized effect envelope is invalid") from error
+    return attempt, ChainDispatch(
+        attempt_id, capability, credential, process, envelope,
+        canonical_sha256(capability), canonical_sha256(credential), canonical_sha256(envelope),
+    )
+
+
+def chain_provider_data(
+    data: dict[str, Any], manifest_id: UUID, attempt: ReadAttempt | EffectAttempt,
+    dispatch: ChainDispatch,
+    corrupt: type[RuntimeError],
+) -> dict[str, Any]:
+    if not engine().chain_provider_valid(data):
+        kind = "effect" if isinstance(attempt, EffectAttempt) else "read"
+        raise corrupt(f"authorized {kind} provider authority is invalid")
+    return {
+        "capability_grant_sha256": dispatch.capability_grant_sha256,
+        "credential_grant_sha256": dispatch.credential_grant_sha256,
+        "connector_manifest_sha256": attempt.connector_manifest_sha256,
+        "process_spec_sha256": dispatch.process_sha256,
+        "provider_profile_sha256": canonical_sha256({
+            "contract": "ReadProviderProfile/v1",
+            "capability_manifest_id": str(manifest_id),
+            "revision": data["provider_profile_revision"],
+            "connector_manifest_sha256": attempt.connector_manifest_sha256,
+            "process_spec_sha256": dispatch.process_sha256,
+        }),
+        "provider_registry_sha256": data["provider_registry_sha256"],
+        "release_manifest_sha256": data["release_manifest_sha256"],
+        "release_provenance_sha256": data["release_provenance_sha256"],
+        "release_verification_receipt_sha256": data["release_verification_receipt_sha256"],
+    }

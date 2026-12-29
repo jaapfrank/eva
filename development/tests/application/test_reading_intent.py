@@ -66,3 +66,30 @@ def test_new_source_vocabulary(text, label):
 ])
 def test_ambiguous_or_non_current_requests_stay_with_model(text):
     assert reading_intent(text) is None
+
+
+def test_quantity_label_requires_a_declared_class_unit_and_word_boundary():
+    from eva.providers.reading_intent import measurement_label
+
+    label = "Kas Temperature / temperature_bias / temperatuur"
+    assert measurement_label(label, "temperature", "°C") == "Kas temperatuur / temperature_bias / temperatuur"
+    assert measurement_label(label, "temperature", "°F") == label
+    assert measurement_label(label, None, "°C") == label
+    assert mentions_source("temperatuur cafe\u0301", "Café temperatuur")
+
+
+def test_namesake_read_requires_an_account_of_every_source():
+    from eva.application.conversation import ConversationActionCall, ConversationActionReceipt
+    from eva.providers.learned_controls import first_read_result
+
+    call = ConversationActionCall("eva_source_live_multi_1", "home", {"operation": "read_status", "target": "Kas"})
+    from eva.contracts.base import JsonValue
+    data: dict[str, JsonValue] = {"status": "partial", "operation": "read_status", "matched_count": 2, "unknown_count": 1,
+            "entities": [{"name": "Kas", "state": "on"}], "sources_unavailable": ["kas"]}
+    assert first_read_result(None, ConversationActionReceipt(call, data), "home") == (
+        "Ik zie Kas dubbel. Eén bron meldt aan, de andere is onbereikbaar."
+    )
+    changes: list[dict[str, JsonValue]] = [{"matched_count": 3}, {"unknown_count": 0}, {"sources_unavailable": ["kas noord"]}]
+    for change in changes:
+        changed: dict[str, JsonValue] = {**data, **change}
+        assert first_read_result(None, ConversationActionReceipt(call, changed), "home") is None

@@ -816,7 +816,7 @@ class PydanticConversationModel:
     def _ancestor_pair(receipt: ConversationActionReceipt, projection):
         from eva.application.connector_receipts import ancestor_action_presentation
         try:
-            return ancestor_action_presentation(receipt, projection)
+            return ancestor_action_presentation(receipt, projection, compact_reader=True)
         except (ConversationConflict, TypeError, ValueError) as error:
             raise ConversationModelError("retained action body projection differs") from error
 

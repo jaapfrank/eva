@@ -6,6 +6,8 @@ import html
 import os
 import socket
 import ssl
+import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -352,3 +354,27 @@ def test_empty_native_post_only_for_the_sole_unchecked_box(body):
         forms._matches(body, {"expected": {"name": "new"}, "hidden": []})
     with pytest.raises(ValueError):
         forms._matches(body, {"expected": {}, "hidden": ["csrf"]})
+
+
+def test_form_decoding_preserves_hidden_tokens_and_rejects_encoded_duplicates():
+    plan = {"expected": {"project": "Hé +\n=1"}, "hidden": ["csrf"]}
+    valid = b"project=H%C3%A9+%2B%0D%0A=1&csrf=%FF"
+    forms._matches(valid, plan)
+    with pytest.raises(ValueError):
+        forms._matches(valid + b"&%63srf=other", plan)
+    with pytest.raises(UnicodeDecodeError):
+        forms._matches(b"project=%FF&csrf=ok", plan)
+
+
+def test_isolated_worker_uses_host_extension_without_importing_eva(tmp_path):
+    script = """
+import runpy, sys
+worker = runpy.run_path(sys.argv.pop(2))
+forms = worker['_sibling']('website_forms')
+forms._matches(b'name=ok', {'expected': {'name': 'ok'}, 'hidden': []})
+assert 'eva' not in sys.modules
+"""
+    path = forms._native().__file__
+    assert path and site.__file__
+    subprocess.run([sys.executable, "-I", "-B", "-c", script, path, site.__file__],
+                   check=True, cwd=tmp_path, timeout=15)
