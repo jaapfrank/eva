@@ -4,8 +4,8 @@ import json
 from pathlib import Path
 import re
 import subprocess
-from eva.operations.reviewed_component_application import _artifact, _path, _save, _verify_release
-from eva.operations.component_release_import import prepare, canonical, digest
+from eva.operations.reviewed_component_application import _artifact, _save, _verify_release
+from eva.operations.component_release_import import prepare, digest
 from eva.operations.image_update import image_update_services
 
 class ComponentReleasePublisher:

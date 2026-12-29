@@ -26,7 +26,7 @@ import os
 from pathlib import Path
 
 from eva.application import restricted_steps
-from eva.application.household_head_settings import _iso, _parse_iso, _utc_now
+from eva.application.household_head_settings import _iso, _utc_now
 from eva.data_paths import core_model_provider_dir
 import re
 import secrets

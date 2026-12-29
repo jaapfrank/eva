@@ -6,9 +6,7 @@ import json
 import logging
 import threading
 from datetime import datetime
-from pathlib import Path
 
-from eva.application.cancellation import WorkInterrupted
 from eva.operations.mcp_plugins.common import (
     CAPABILITY_ID_RE, private_file_lock, read_private_json, utc_now_iso, write_private_json,
 )

@@ -3,7 +3,7 @@
 No background process, new feedback store or external message transport. A prior
 HTTP success or absence of complaints is never an owner evaluation/adoption.
 """
-from copy import copy, deepcopy
+from copy import copy
 from datetime import datetime
 import re
 

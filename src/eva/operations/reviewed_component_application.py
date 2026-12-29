@@ -9,14 +9,12 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-from pathlib import Path
 import stat
 import threading
 
 from eva.operations.component_release_import import canonical, checked_evidence, digest, load_object
 from eva.operations.private_file_owner import write_private_receipt
 from eva.operations.reviewed_release_validation import (
-    ARTIFACTS as _ARTIFACTS,
     behavior_proof_confirms as _behavior_confirms,
     evaluate_updater_receipt,
     load_verified_artifact as _artifact,

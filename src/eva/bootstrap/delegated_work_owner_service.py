@@ -140,14 +140,12 @@ class DelegatedWorkOwnerService:
             operation = "digital"
         if not self.available_for(turn):
             raise DelegatedWorkConflict("delegated work requires its private owner scope")
-        prior_research = None
         if prior_work_id is not None:
             if operation not in {"research", "digital"} or not isinstance(prior_work_id, str) or not 1 <= len(prior_work_id) <= 240:
                 raise ValueError("invalid prior work")
             self.validate_authority(turn)
             predecessor = self.store.load(prior_work_id, **self._owner)
             if operation == "research":
-                prior_research = predecessor
                 if (not isinstance(predecessor.spec, DelegatedResearchSpec)
                         or (predecessor.state in {"admitted", "call_started"}
                             and predecessor.stop_requested_at is None)

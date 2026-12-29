@@ -17,6 +17,7 @@ from eva.application.objects import (
     CasReadback,
     DurableCandidateBindingCommit,
     EncryptedObjectCandidate,
+    envelope_comparisons,
     PreparedCandidateBinding,
 )
 from eva.adapters.objects.envelope import ObjectEnvelopeError, envelope_metadata
@@ -227,31 +228,7 @@ class FileSystemCAS:
             raise CasRecoveryError(
                 "expected candidate envelope is structurally invalid"
             ) from exc
-        comparisons = (
-            (candidate.binding, inspected.binding, "binding"),
-            (candidate.canonical_aad, inspected.canonical_aad, "canonical AAD"),
-            (
-                candidate.ciphertext_sha256,
-                inspected.ciphertext_sha256,
-                "ciphertext SHA-256",
-            ),
-            (
-                candidate.plaintext_sha256,
-                inspected.plaintext_sha256,
-                "plaintext SHA-256",
-            ),
-            (
-                candidate.plaintext_byte_length,
-                inspected.plaintext_byte_length,
-                "plaintext length",
-            ),
-            (
-                candidate.stored_envelope_byte_length,
-                inspected.stored_envelope_byte_length,
-                "stored envelope length",
-            ),
-        )
-        for actual, expected, label in comparisons:
+        for actual, expected, label in envelope_comparisons(candidate, inspected):
             if actual != expected:
                 raise CasRecoveryError(
                     f"expected candidate {label} differs from envelope"

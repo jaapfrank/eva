@@ -11,7 +11,6 @@ from time import monotonic
 import asyncio
 import importlib.util
 import json
-import os
 import threading
 
 from eva.operations.model_provider_settings import LOCAL_MODEL_HOSTS, MODEL_PROVIDER_PRESETS, ModelProviderSettings

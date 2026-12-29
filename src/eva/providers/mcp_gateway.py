@@ -30,7 +30,6 @@ from eva.application.conversation import (
 )
 from eva.adapters.credentials.runtime_files import read_runtime_secret_file
 from eva.contracts.base import validate_json_value
-from eva.contracts.canonical_json import canonical_sha256
 from eva.adapters.connectors.browser_autostart import BrowserAutostartConfig, ManagedBrowserAutostart, managed_browser_session_id
 from eva.adapters.connectors.browser_session import BrowserSessionClient
 from eva.adapters.connectors.mcp_registration import canonical_mcp_endpoint

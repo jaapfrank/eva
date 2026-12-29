@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 from eva.data_paths import configured_data_dir
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from eva.providers.runtime import ExternalProviderSettings, load_external_provider_settings
 from eva.contracts.runtime_budget import RuntimeResourceBudget, RuntimeResourceBudgetError

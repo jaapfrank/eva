@@ -7,7 +7,6 @@ only selected images, without database snapshots or original action replay.
 """
 from __future__ import annotations
 
-import argparse
 from copy import deepcopy
 from contextlib import contextmanager
 import fcntl

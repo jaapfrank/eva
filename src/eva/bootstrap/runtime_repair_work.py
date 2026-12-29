@@ -1,5 +1,4 @@
 """Host-only assessment admission through Eva's existing native initiative lane."""
-from datetime import UTC, datetime
 import hashlib
 from pathlib import Path
 import re

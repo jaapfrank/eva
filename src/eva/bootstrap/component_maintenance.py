@@ -238,7 +238,6 @@ def current_maintenance_origin(authority,origin,*,service=None,store=None,_conne
         if mandate_row.phase=='initiative_mandate_revoked' or authority._admitted_digest(connection)!=mandate:
             raise ValueError('maintenance mandate superseded')
         original=connection.execute(owner._query().where(c.thread_id=='intent:'+origin['original_intent_id']).with_for_update(of=operational_checkpoints)).one()
-        adoption=original.adoption['data']
         if original.phase in {'personal_stopped','will_abandoned'} or canonical_sha256(original.adoption)!=origin['adoption_sha256']:
             raise ValueError('original maintenance adoption changed or stopped')
         source=connection.execute(sa.select(e.payload,e.payload_sha256).where(e.tenant_id==owner._scope.tenant_id,
@@ -381,7 +380,7 @@ def _original_outcome(authority,service,store,origin,*,action,proof,review=None)
             result.update(content=content,content_sha256=hashlib.sha256(content.encode()).hexdigest(),filename='initiatief-resultaat.md',
                 provider='eva:verified-component-maintenance',maintenance_state='installed',maintenance_proof=proof,
                 builder_result_sha256=result['result_sha256'])
-            value=transition_timeline_thread(connection,owner._scope,thread_id=thread,expected_revision=row.revision,
+            transition_timeline_thread(connection,owner._scope,thread_id=thread,expected_revision=row.revision,
                 checkpoint_id=thread+':maintenance-result:'+proof['candidate_sha256'][:20],phase='initiative_completed',status='completed',
                 event_type='PERSONAL_INITIATIVE_COMPLETED',occurred_at=now,data=result)
             # Each transition reads the current locked revision; no detached evidence lane.
@@ -398,7 +397,6 @@ def _software_inventory(settings):
     """Current selected names and loaded factory source; never credentials/settings."""
     import inspect,hashlib
     from pathlib import Path
-    from importlib import metadata
     providers=[];extensions=[]
     for loaded in (() if settings.external_provider is None else settings.external_provider.providers):
         factory=loaded.factory if inspect.isclass(loaded.factory) else type(loaded.factory)

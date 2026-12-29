@@ -4,10 +4,7 @@ from __future__ import annotations
 
 from eva.operations.restore_activation import require_restore_activation
 
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-import json
-import os
+from datetime import UTC, datetime
 from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Callable
@@ -71,9 +68,7 @@ from eva.application.conversation import (
     RecentConversationMessage,
 )
 from eva.providers.runtime import (
-    ExternalProviderSettings,
     build_external_provider_bundle,
-    load_external_provider_settings,
     build_provider_owner_media,
     build_provider_services,
 )
@@ -91,10 +86,6 @@ from eva.application.people_memory_overview import (
     PeopleMemoryOverviewPort,
 )
 from eva.contracts.workboard import WorkBoard
-from eva.contracts.runtime_budget import (
-    RuntimeResourceBudget,
-    RuntimeResourceBudgetError,
-)
 from eva.application.telegram_group_consent import TelegramGroupConsentStorePort
 from eva.application.telegram_ingress import TelegramPrincipalBindings
 from eva.application.durable_goals import DurableGoalSpec, DurableGoalState
@@ -105,11 +96,7 @@ from eva.application.free_will import (
     ProactiveExpressionClaim,
     ProactiveExpressionWorker,
 )
-from eva.application.sensory import SensoryIngestionWorker, SensoryEventRevalidatorPort
-from eva.adapters.credentials.runtime_files import (
-    environment_secret,
-    read_private_runtime_file_bytes,
-)
+from eva.application.sensory import SensoryIngestionWorker
 from eva.bootstrap.telegram_ingress import load_principal_bindings
 from eva.adapters.postgres.telegram_pairing import PostgresPrivateTelegramRecipient
 from eva.operations.portable_restore_authority import PrivateRestoreAuthorityStore

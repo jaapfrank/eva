@@ -1,7 +1,6 @@
 """Shared camera evidence is bounded interpretation, never identity authority."""
 from copy import deepcopy
 from datetime import datetime
-import math
 import re
 
 from eva.contracts.canonical_json import canonical_json_bytes

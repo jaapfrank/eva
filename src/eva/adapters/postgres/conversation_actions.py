@@ -4,19 +4,18 @@ from __future__ import annotations
 
 from eva.application.task_runtime import engine as _actions
 
-import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 import hashlib
 import re
 import time
-from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 import sqlalchemy as sa
 
-from eva.adapters.postgres.delivery import PostgresFanoutDeliveryStore
+# Native action_jobs::fanout resolves this factory on the adapter module.
+from eva.adapters.postgres.delivery import PostgresFanoutDeliveryStore as PostgresFanoutDeliveryStore
 from eva.adapters.postgres.durable_goals import PostgresDurableGoalStore
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict,

@@ -25,8 +25,7 @@ from eva.adapters.connectors.home_assistant_family_calendar import (
     read_calendar_batch, read_family_calendar,
 )
 from eva.adapters.connectors.home_assistant_rooms import (
-    ROOM_STOP_WORDS as _STOP_WORDS,
-    ROOM_SYNONYMS as _ROOM_SYNONYMS,
+    ROOM_SYNONYMS,
     ha_http_request,
     normalize_room_tokens as _normalize_room_tokens,
     rank_ha_entities as _rank_ha_entities,
@@ -971,5 +970,7 @@ class SmartHomeFastActions:
             (f"/api/services/automation/{auto_action}", {"entity_id": chosen_auto})],
             _safe_summary, "automation", automation_action=auto_action)
 
+
+_ROOM_SYNONYMS = ROOM_SYNONYMS  # Existing room vocabulary for fast-path integrations.
 
 __all__ = ["SMART_HOME_LIVE", "SmartHomeFastActions"]

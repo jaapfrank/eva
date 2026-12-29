@@ -2145,7 +2145,6 @@ class HindsightMemoryEngine:
         self, documents: tuple[ConversationMemoryDocument, ...]
     ) -> tuple[MemoryRetentionReceipt, ...]:
         """Dispatch one immutable batch using the previously persistable identity."""
-        strategy = "eva-ordinary-dream-v1"
         bank_id, request = self._prepare_dream_batch(documents)
         if self.ensure_bank(documents[0].tenant_id, documents[0].installation_id) != bank_id:
             raise HindsightMemoryScopeError("dream bank identity differs")

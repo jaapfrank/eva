@@ -12,7 +12,7 @@ import json
 import secrets
 import time
 import httpx
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid5
 import xml.etree.ElementTree as ET
 from aiohttp import web
 

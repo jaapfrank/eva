@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
 from pathlib import Path
-from uuid import UUID
 
 from eva.adapters.model.research_tools import OwnerResearchContinuationTool, validate_public_projection
 from eva.adapters.postgres.conversation_actions import PostgresConversationActions

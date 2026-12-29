@@ -105,7 +105,7 @@ def _resolve_original(procedures, turn, target):
 def verify_saved_release(review_id, release, *, review_authorities=None, allow_legacy=False):
     # Imported lazily: the existing application queue calls this discriminator.
     from eva.operations.reviewed_component_application import _artifact, _path
-    from eva.operations.component_release_import import canonical, checked_evidence, digest
+    from eva.operations.component_release_import import canonical, digest
     if set(release) != {"kind", "package", "review", "publication", "update_receipt"}:
         raise ValueError("saved release configuration differs")
     paths, objects = {}, {}
