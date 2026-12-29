@@ -50,7 +50,7 @@ def programming_descriptors():
             "voer relevante controles uit en lees het echte resultaat terug."),
         ConversationToolDescriptor(START,
             "Voer een shellopdracht rechtstreeks uit in je geïsoleerde programmeerwerkruimte. "
-            "Gebruik dit voor Python/Node/Git en controles; geen extra JSON-string rond command. "
+            "Gebruik dit voor Python/Node/Git en controles. Controleer bij Rust of cargo beschikbaar is, gebruik cargo test --offline. Geef command zonder extra JSON-string. "
             "timeout_ms bepaalt hoelang deze aanroep op uitvoer wacht, niet hoelang het "
             "programma mag lopen. Lees een nog lopend proces met read_process_output via "
             "de overige programmeertools. Bestanden in /workspace blijven bewaard. "

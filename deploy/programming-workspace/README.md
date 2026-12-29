@@ -9,7 +9,7 @@ reviewed code and images only. Keep its credentials off the model and out of log
 ## First installation
 
 Use a systemd Linux host with Python 3.12, Docker Engine, a standalone
-`/usr/bin/node` compatible with Debian 13, and an `eva-runtime` group for the core
+Node binary compatible with Debian 13 (`/usr/bin/node` by default, override with `EVA_NODE_BINARY`), and an `eva-runtime` group for the core
 and worker. Building needs package registry access. Run in the repository root,
 using Eva's development environment for the tests.
 
@@ -42,6 +42,14 @@ start. After sessions finish, `systemctl disable --now eva-programming` stops th
 service and leaves task state intact. During upgrades keep the same image until
 existing work finishes. Receipts bind to the image and do not replay under a
 different image.
+
+## Rust
+
+The image includes Debian rustc, Cargo and a C linker. Use `cargo test --offline`
+for projects using the standard library or vendored dependencies. Registry
+downloads are unavailable. Cargo places build artifacts in `/tmp/eva-target`
+so the task stores source and lockfiles without checkpointing compiler caches.
+Copy any required deliverable to `/workspace` before closing the session.
 
 ## Isolation and persistence
 
