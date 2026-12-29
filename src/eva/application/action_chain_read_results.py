@@ -3,7 +3,10 @@
 from __future__ import annotations
 from eva.contracts.timestamps import format_utc_timestamp as _format_timestamp
 from eva.contracts.timestamps import parse_utc_timestamp as _parse_timestamp
-from eva.contracts.timestamps import require_utc_second as _require_utc_second
+from eva.application.action_chain_exchange import (
+    ProviderResult, provider_evidence, validate_exchange,
+    required_read_method,
+)
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,15 +25,12 @@ from eva.contracts.connector_rpc import (
     ConnectorInitializeRequest,
     ConnectorInvokeRequest,
     ConnectorInvokeSuccess,
-    ConnectorProtocolFailure,
 )
 from eva.contracts.evidence import EvidenceEnvelopeV2
 from eva.contracts.execution import ReadAttempt, ReadObservation
 
 
-ProviderReadResult: TypeAlias = (
-    ConnectorInvokeSuccess | ConnectorErrorResponse | ConnectorProtocolFailure
-)
+ProviderReadResult: TypeAlias = ProviderResult
 TerminalReadState: TypeAlias = Literal[
     "observed", "ambiguous", "rejected", "rate_limited"
 ]
@@ -61,42 +61,11 @@ def project_action_chain_read_result(
 ) -> ProjectedActionChainReadResult:
     """Revalidate and bind a provider result without writing or retrying anything."""
 
-    for value, label in (
-        (observed_at, "observed_at"),
-        (recorded_at, "recorded_at"),
-        (retention_until, "retention_until"),
-    ):
-        _require_utc_second(value, label)
-    if attempt.state != "dispatch_authorized" or attempt.response_sha256 is not None:
-        raise ValueError("provider result requires a dispatch-authorized read attempt")
-    if observed_at < _parse_timestamp(attempt.created_at):
-        raise ValueError("provider observation precedes read authorization")
-    if recorded_at < observed_at:
-        raise ValueError("provider result recording precedes observation")
-    if retention_until < recorded_at:
-        raise ValueError("provider result retention ends before recording")
-    _validate_exchange_authority(
-        attempt=attempt,
-        initialize=initialize,
-        invoke=invoke,
-        tenant_id=tenant_id,
+    operation = validate_exchange(
+        tenant_id=tenant_id, attempt=attempt, initialize=initialize, invoke=invoke,
+        manifest=manifest, result=result, observed_at=observed_at, recorded_at=recorded_at,
+        retention_until=retention_until,
     )
-    if canonical_sha256(manifest) != attempt.connector_manifest_sha256:
-        raise ValueError("selected connector manifest differs from read attempt")
-    invoke.validate_against_initialize(initialize, manifest)
-    operation = next(
-        (
-            item
-            for item in manifest.operations
-            if item.operation == invoke.params.operation
-        ),
-        None,
-    )
-    if operation is None:
-        raise ValueError("read operation is absent from connector manifest")
-    if isinstance(result, ConnectorInvokeSuccess):
-        result.validate_against_request(invoke, manifest)
-
     state, response_sha256, read_ok = _classify_result(
         attempt=attempt,
         initialize=initialize,
@@ -106,30 +75,8 @@ def project_action_chain_read_result(
         observed_at=observed_at,
         recorded_at=recorded_at,
     )
-    provider_result_sha256 = canonical_sha256(result)
-    evidence_id = uuid5(UUID(attempt.read_attempt_id), "provider-evidence:v1")
-    evidence = EvidenceEnvelopeV2.model_validate(
-        {
-            "schema_version": 2,
-            "contract": "EvidenceEnvelope/v2",
-            "evidence_id": str(evidence_id),
-            "tenant_id": str(tenant_id),
-            "aggregate_type": "action_chain_read_attempt",
-            "aggregate_id": attempt.read_attempt_id,
-            "sequence": 1,
-            "idempotency_key": "provider-result:v1",
-            "producer": "eva.action_chain.read.executor",
-            "subject_contract": result.contract,
-            "subject_id": _result_subject_id(result),
-            "subject_payload_sha256": provider_result_sha256,
-            "object_ref_id": None,
-            "object_sha256": None,
-            "predecessor_sha256": None,
-            "provenance_refs": [],
-            "captured_at": _format_timestamp(recorded_at),
-            "privacy_class": "confidential",
-            "retention_until": _format_timestamp(retention_until),
-        }
+    evidence_id, evidence, provider_result_sha256 = provider_evidence(
+        tenant_id, attempt, result, recorded_at, retention_until,
     )
     terminal_attempt = attempt.model_copy(
         update={"state": state, "response_sha256": response_sha256}
@@ -178,7 +125,7 @@ def _classify_result(
             or provider_result.connector_manifest_sha256
             != attempt.connector_manifest_sha256
             or envelope.connector_manifest_sha256 != attempt.connector_manifest_sha256
-            or invoke.method != _required_read_method(envelope.operation)
+            or invoke.method != required_read_method(envelope.operation)
         ):
             raise ValueError("provider success binds another read request")
         completed_at = _parse_timestamp(provider_result.completed_at)
@@ -203,6 +150,7 @@ def _classify_result(
             payload = outcome.payload
             if (
                 invoke.method != "effect.readback"
+                or not isinstance(request_payload, dict)
                 or outcome.idempotency_key != request_payload.get("idempotencyKey")
                 or outcome.request_sha256 != request_payload.get("requestSha256")
                 or outcome.provider_resource_id
@@ -259,39 +207,6 @@ def _classify_result(
     return "rejected", result_sha256, None
 
 
-def _validate_exchange_authority(
-    *,
-    attempt: ReadAttempt,
-    initialize: ConnectorInitializeRequest,
-    invoke: ConnectorInvokeRequest,
-    tenant_id: UUID,
-) -> None:
-    envelope = invoke.params
-    params = initialize.params
-    if (
-        invoke.method != _required_read_method(envelope.operation)
-        or envelope.tenant_id != str(tenant_id)
-        or canonical_sha256(envelope) != attempt.request_sha256
-        or envelope.connector_manifest_sha256 != attempt.connector_manifest_sha256
-        or envelope.capability_grant_id != attempt.capability_grant_id
-        or envelope.credential_grant_id != attempt.credential_grant_id
-        or envelope.deadline != attempt.deadline
-        or envelope.correlation_id != params.correlation_id
-        or envelope.connector_id != params.connector_id
-        or envelope.connector_manifest_sha256 != params.connector_manifest_sha256
-        or envelope.connector_binding_id != params.connector_binding.binding_id
-        or envelope.capability_id != params.capability_grant.capability_id
-        or envelope.operation != params.capability_grant.operation
-        or envelope.resource_scope != params.capability_grant.resource_scope
-        or envelope.request_payload_sha256
-        != params.capability_grant.authorized_payload_sha256
-        or params.capability_grant.grant_id != attempt.capability_grant_id
-        or params.credential_grant.credential_grant_id != attempt.credential_grant_id
-        or params.deadline != attempt.deadline
-    ):
-        raise ValueError("provider exchange binds another read attempt")
-
-
 def _build_observation(
     *,
     attempt: ReadAttempt,
@@ -346,18 +261,6 @@ def _normalized_payload(payload: object) -> object:
     if object_handle is None:
         raise ValueError("provider read payload is not typed")
     return object_handle.model_dump(mode="json")
-
-
-def _required_read_method(operation: str) -> str:
-    if operation == "effect.readback":
-        return "effect.readback"
-    return "resource.read"
-
-
-def _result_subject_id(result: ProviderReadResult) -> str:
-    return (
-        result.request_id if isinstance(result, ConnectorProtocolFailure) else result.id
-    )
 
 
 __all__ = [

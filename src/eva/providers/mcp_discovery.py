@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Literal, Protocol
@@ -32,6 +31,7 @@ from eva.application.conversation import (
 from eva.application.orchestration import ToolDispatchResult, ToolProofObservation, ToolRequest
 from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
+from eva.adapters.local_tokenizer import native_text
 from eva.application.schema_validation import validate_schema_value
 from eva.adapters.connectors.browser_autostart import ManagedBrowserAutostart, managed_browser_session_id
 
@@ -111,12 +111,8 @@ class McpArgumentFieldsRejected(ConversationConflict):
         self._retained = set(retained)
         self._retained_sha256 = canonical_sha256(retained)
         self._expected = self._retained | missing
-        # Never echo supplied values, unknown keys, descriptions or provider errors.
-        safe = sorted(key for key in self._expected if re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,39}", key))
-        self.fields = tuple(f"arguments_json.{key}" for key in safe if key in missing)[:12] or ("arguments_json",)
-        names = ", ".join(safe)
-        hint = ("Exact keys: " + (names or "none") if len(names) <= 96 and len(safe) == len(self._expected)
-                else "Follow the registered schema.")
+        fields, hint = native_text().gateway_field_hint(self._expected, missing)
+        self.fields = tuple(fields)
         self.prompt = ("Keep tool_id and existing valid values. In arguments_json only remove unknown keys "
                        "and add missing required keys. " + hint)
 

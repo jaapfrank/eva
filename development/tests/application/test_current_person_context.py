@@ -6,7 +6,7 @@ import pytest
 
 from eva.adapters.projection.hindsight import HindsightMemoryEngine, HindsightProjectionConfig
 from eva.adapters.model.pydantic_conversation import PydanticConversationModel
-from eva.application.conversation import ConversationActionCall, ConversationModelUsage, IdentityProfile, LivingConversation
+from eva.application.conversation import ConversationActionCall, ConversationModelUsage, LivingConversation
 from eva.application.human_understanding import (build_human_understanding_document,
     parse_human_understanding_record, current_person_context)
 from eva.application.memory import RecallCurrentFacts
@@ -261,3 +261,46 @@ def test_personal_and_continuity_questions_trigger_eager_recall_while_neutral_tu
 
     guest_prompt = build_realtime_eva_instructions({"household": {"guest_mode_active": True}})
     assert "donker Home Assistant-thema via Samba" not in guest_prompt
+
+
+def test_projection_checks_each_chain_once_per_model_request(monkeypatch):
+    from eva.application import human_understanding as policy
+
+    old = source("before", "2026-10-19T10:00:00Z", text="Outdated conclusion")
+    new = source("after", "2026-10-20T10:00:00Z", previous=old, text="Current revision", outcome="refuted")
+    memory = engine([old, new]).read_contact_context(query())
+    validated = []
+    check = policy.validate_human_understanding_context
+
+    def counted(context, *, source_ref, evidence_ref):
+        validated.append(source_ref)
+        return check(context, source_ref=source_ref, evidence_ref=evidence_ref)
+
+    monkeypatch.setattr(policy, "validate_human_understanding_context", counted)
+    instructions = object.__new__(PydanticConversationModel)._instructions(IDENTITY, memory, ())
+    assert sorted(validated) == ["after", "before"]
+    assert instructions.count("Current revision") == 1 and "Outdated conclusion" not in instructions
+
+
+def test_projection_byte_limit_accounts_for_commas_and_two_digit_omission_count():
+    from eva.application.human_understanding import person_projection
+
+    base = engine([source("a", NOW)]).read_contact_context(query())
+    ref = {"principal_id": "jaap", "source_ref": "a", "evidence_ref": "proof"}
+
+    def pattern(index, text):
+        return base.confirmed_facts[0].model_copy(update={
+            "fact_id": f"pattern:{index}", "predicate": "memory.observation",
+            "value": {"text": text, "semantic_trust": "model_inference_unconfirmed",
+                      "observation_source_refs": [ref],
+                      "observation_sources": [{**ref, "text": "source", "occurred_at": NOW}]}})
+
+    small = (pattern(0, "grens"), pattern(1, "één"))
+    expected = current_person_context(replace(base, confirmed_facts=small))
+    expected["omitted_by_limit"] = 10
+    size = len(canonical_json_bytes(expected)) + 32
+    facts = (small[0], *(pattern(i, "é" * 1400) for i in range(2, 12)), small[1])
+    memory = replace(base, confirmed_facts=facts)
+    assert person_projection(memory, maximum_bytes=size) == (expected, {"pattern:0", "pattern:1"})
+    reduced, excluded = person_projection(memory, maximum_bytes=size - 1)
+    assert excluded == {"pattern:0"} and reduced["omitted_by_limit"] == 11

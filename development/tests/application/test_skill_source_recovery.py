@@ -210,3 +210,25 @@ def test_renamed_source_keeps_working_skill_and_refreshes_after_restart(tmp_path
     latest = fifth.receipts[-1].output["result"]
     assert latest["code_sha256"] == original and latest["output"] == {"boxes": 5}
     assert wire.request.call_count == 6
+
+
+def test_repairing_one_query_does_not_close_another_on_the_same_service():
+    other = {"symbol": "XYZ"}
+    history = [
+        read("a", "request", CHANGED),
+        read("b", "request", CHANGED, params={"query": other}),
+        read("fix-a", "repair_public", FRESH, params=FIX),
+    ]
+    assert skill_gap(history) == SkillGap("public_schema_changed", True)
+    duplicate = read("repeat", "repair_public", FRESH, params=FIX)
+    assert not skill_followup_allowed(history, duplicate.call)
+    second = read("fix-b", "repair_public", FRESH, params=dict(FIX, query=other))
+    assert skill_followup_allowed(history, second.call)
+    assert skill_gap([*history, second]) is None
+
+
+@pytest.mark.parametrize("flag", [0, None, "false"])
+def test_public_retry_requires_literal_false_from_host(flag):
+    params = {"url": "https://warehouse.example.org/current", "query": QUERY, "expect_keys": ["a"]}
+    failure = read("init", "connect_public", {"ok": flag, "status": "invalid_public_connection"}, params=params)
+    assert skill_gap([failure]) == SkillGap("public_source_unverified", False)

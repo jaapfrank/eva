@@ -9,11 +9,12 @@ from __future__ import annotations
 import http.client
 import importlib
 import json
-import re
 import ssl
 import threading
 from typing import Any, Mapping
 from urllib.parse import urlsplit
+
+from eva.adapters.local_tokenizer import native_text
 
 _HA_POOL_LOCK = threading.Lock()
 _HA_POOLS: dict[str, Any] = {}
@@ -83,84 +84,36 @@ def normalize_room_tokens(target: str | None) -> tuple[str, str, tuple[str, ...]
     raw = (target or "").strip().casefold()
     if not raw or raw in _ALL_SCOPE_WORDS:
         return "", "", ()
-    words = [w for w in re.split(r"\W+", raw) if len(w) >= 2 and w not in ROOM_STOP_WORDS]
-    expanded: list[str] = [raw, *words]
-    canonical_room = raw
-    for canonical, syns in ROOM_SYNONYMS.items():
-        if raw == canonical or any(w in syns for w in words) or any(s in raw for s in syns):
-            if canonical_room == raw:
-                canonical_room = canonical
-            expanded.extend(syns)
-    return raw, canonical_room, tuple(dict.fromkeys(t for t in expanded if t))
+    room, tokens = native_text().ha_query(raw, ROOM_SYNONYMS, ROOM_STOP_WORDS)
+    return raw, room, tokens
 
 
 def detect_room_in_text(text_lower: str) -> str:
-    """Detect the first canonical household room mentioned in a lowercased Dutch utterance."""
-    low = (text_lower or "").casefold()
-    for room, syns in ROOM_SYNONYMS.items():
-        if any(re.search(rf"\b{re.escape(s)}\b", low) for s in syns):
-            return room
-    return ""
+    return native_text().ha_room((text_lower or "").casefold(), ROOM_SYNONYMS)
 
 
-def score_entity_match(
-    row: Mapping[str, Any],
-    raw_needle: str,
-    tokens: tuple[str, ...],
-    *,
-    canonical_room: str = "",
-) -> int:
-    """Score how closely a Home Assistant entity state row matches a room/device query."""
-    if not raw_needle and not canonical_room and not tokens:
-        return 1
-    eid = str(row.get("entity_id") or "").casefold()
-    attrs = row.get("attributes") if isinstance(row.get("attributes"), Mapping) else {}
-    friendly = str(attrs.get("friendly_name") or "").casefold()
-    hay = f"{eid} {friendly}"
-    if raw_needle and (eid == raw_needle or friendly == raw_needle):
-        return 100
-    if canonical_room and (eid == canonical_room or friendly == canonical_room):
-        return 100
-    if raw_needle and raw_needle in hay:
-        return 60
-    if canonical_room and canonical_room in hay:
-        return 60
-    return sum(1 for tok in tokens if tok in hay) * 15
+def score_entity_match(row: Mapping[str, Any], raw_needle: str, tokens: tuple[str, ...],
+                       *, canonical_room: str = "") -> int:
+    hits = native_text().ha_matches((row,), raw_needle, tokens, room=canonical_room)
+    return hits[0][0] if hits else 0
+
+
+class AmbiguousHomeTarget(ValueError):
+    """Several entities match equally well for a single-target write."""
 
 
 def rank_ha_entities(
-    states: list[dict[str, Any]],
-    domain_prefix: str,
-    target: str | None,
-    *,
-    exclude_unavailable: bool = False,
-    exclude_unknown: bool = False,
-    deprioritize_climate_home: bool = False,
+    states: list[dict[str, Any]], domain_prefix: str, target: str | None, *,
+    exclude_unavailable: bool = False, exclude_unknown: bool = False,
+    deprioritize_climate_home: bool = False, unique: bool = False,
 ) -> list[dict[str, Any]]:
-    """Filter and rank Home Assistant state rows for a domain prefix and Dutch room/device query."""
-    raw_needle, canonical_room, tokens = normalize_room_tokens(target)
-    blocked_states: set[str] = set()
-    if exclude_unavailable:
-        blocked_states.add("unavailable")
-    if exclude_unknown:
-        blocked_states.add("unknown")
-
-    scored: list[tuple[int, dict[str, Any]]] = []
-    for row in states:
-        eid = str(row.get("entity_id") or "")
-        if not eid.startswith(domain_prefix):
-            continue
-        if blocked_states and str(row.get("state") or "") in blocked_states:
-            continue
-        score = score_entity_match(row, raw_needle, tokens, canonical_room=canonical_room)
-        if score > 0:
-            scored.append((score, row))
-
-    if deprioritize_climate_home:
-        scored.sort(key=lambda x: (-x[0], 1 if str(x[1].get("entity_id") or "") == "climate.home" else 0))
-    else:
-        scored.sort(key=lambda x: -x[0])
-    return [row for _, row in scored]
+    raw, room, tokens = normalize_room_tokens(target)
+    blocked = [state for state, skip in (("unavailable", exclude_unavailable), ("unknown", exclude_unknown)) if skip]
+    hits = native_text().ha_matches(states, raw, tokens, room=room, prefix=domain_prefix,
+                                    blocked=blocked, rank=True, home_last=deprioritize_climate_home, unique=unique)
+    if hits is None:
+        raise AmbiguousHomeTarget(target)
+    return [row for _, row in hits]
 
 
 def ha_ws_url(base_url: str) -> str:

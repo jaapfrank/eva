@@ -79,3 +79,56 @@ def test_group_dispatch_and_readback_freeze_ids_without_repeating_failed_effects
     assert result.disposition == ("conflict" if partial else "verified")
     assert asyncio.run(adapter.observe(command, None)).disposition == "conflict"
     assert sorted(sent) == ["light.a", "light.b"]
+
+
+def test_native_room_vocabulary_stable_ties_and_availability():
+    from eva.adapters.connectors.home_assistant_rooms import (
+        detect_room_in_text, normalize_room_tokens, rank_ha_entities, score_entity_match,
+    )
+
+    assert detect_room_in_text("Kantoorhoek en HAL") == "gang"
+    assert detect_room_in_text("wc_licht") == ""
+    raw, room, tokens = normalize_room_tokens("Lamp in de huiskamer")
+    assert room == "woonkamer" and tokens[:2] == (raw, "huiskamer")
+    assert len(set(tokens)) == len(tokens)
+    assert score_entity_match({"attributes": {"friendly_name": "Woonkamer"}}, raw, tokens,
+                              canonical_room=room) == 100
+    rows = [{"entity_id": "climate." + name, "state": state, "attributes": {"friendly_name": "Straße"}}
+            for name, state in (("home", "heat"), ("z", "heat"), ("a", "heat"),
+                                ("x", "unknown"), ("y", "unavailable"))]
+    ranked = rank_ha_entities(rows, "climate.", "STRASSE", exclude_unknown=True,
+                              exclude_unavailable=True, deprioritize_climate_home=True)
+    assert ranked == [rows[1], rows[2], rows[0]]
+    assert ranked[0] is rows[1]
+    assert rank_ha_entities(rows, "climate.", "alles") == rows
+
+
+def test_native_matching_protects_ring_and_keeps_ambiguous_calendars():
+    from eva.adapters.local_tokenizer import native_text
+
+    native = native_text()
+    rows = [{"entity_id": key} for key in ("light.desk", "switch.desk_led_ring", "sensor.desk")]
+    assert native.ha_matches(rows, "desk", (), domains={"switch", "light"}, lights=True) == [(60, rows[0])]
+    calendars = [("calendar.one", "Jan Werkt"), ("calendar.two", "Jan Werk"), ("calendar.three", "Jan")]
+    assert native.ha_calendar(calendars, "calendar.two") == [calendars[1]]
+    assert native.ha_calendar(calendars, "jan") == [calendars[2]]
+    assert native.ha_calendar(calendars[:2], "jan") == calendars[:2]
+    assert native.ha_calendar(calendars, "werk") == [calendars[1]]
+    assert native.ha_calendar(calendars, "!") == []
+
+
+def test_short_room_codes_require_boundaries_or_dutch_compounds():
+    from eva.adapters.connectors.home_assistant_rooms import (
+        AmbiguousHomeTarget, normalize_room_tokens, rank_ha_entities,
+    )
+
+    for target, canonical in (("halogeen", "halogeen"), ("combimagnetron", "combimagnetron"),
+                              ("hallamp", "gang"), ("lamp_mb", "slaapkamer"),
+                              ("tuinverlichting", "buiten"), ("woonkamerlamp", "woonkamer")):
+        assert normalize_room_tokens(target)[1] == canonical
+    rows = [{"entity_id": "light.halogeen"}, {"entity_id": "light.combimagnetron"}]
+    for room in ("gang", "slaapkamer"):
+        assert not rank_ha_entities(rows, "light.", room)
+    assert rank_ha_entities(rows, "light.", "light.halogeen", unique=True) == rows[:1]
+    with pytest.raises(AmbiguousHomeTarget):
+        rank_ha_entities(rows, "light.", "alle", unique=True)

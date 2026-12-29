@@ -4452,35 +4452,27 @@ class ApplianceSetupService:
                 return "guest", None
         if isinstance(speaker_match, Mapping):
             st = str(speaker_match.get("status") or "").strip()
-            if st == "unknown_voice" or (speaker_match.get("matched") is False and speaker_match.get("enrolled_count")):
+            if st == "unknown_voice" or (speaker_match.get("matched") is False and (st == "household_voice_candidate" or speaker_match.get("enrolled_count"))):
                 return "guest", None
             if st == "household_voice_candidate":
-                sp_mid = str(speaker_match.get("member_id") or "").strip()
-                if sp_mid == "owner" or sp_mid.startswith("owner-"):
+                # Never substitute a namesake for an absent or revoked ID.
+                mid = str(speaker_match.get("member_id") or "").strip()
+                name = str(speaker_match.get("display_name") or "").strip().casefold()
+                members = self._read_household_view().get("members") or ()
+                matches = [m for m in members if isinstance(m, Mapping) and (
+                    str(m.get("member_id") or "") == mid if mid else
+                    name and str(m.get("display_name") or "").strip().casefold() == name
+                )]
+                if len(matches) != 1 or matches[0].get("status") != "active":
+                    return "guest", None
+                member = matches[0]
+                role = member.get("role")
+                if role == "gezinshoofd":
                     return "owner", None
-                sp_nm = str(speaker_match.get("display_name") or "").strip().lower()
-                hh_view = self._read_household_view()
-                members = [m for m in (hh_view.get("members") or []) if isinstance(m, Mapping)]
-                matched_m = next(
-                    (
-                        m
-                        for m in members
-                        if (sp_mid and str(m.get("member_id") or "") == sp_mid)
-                        or (sp_nm and str(m.get("display_name") or "").strip().lower() == sp_nm)
-                    ),
-                    None,
-                )
-                if matched_m is not None:
-                    role = str(matched_m.get("role") or "").strip().lower()
-                    if role in {"gast", "guest", "visitor", "bekende", "familie_extern"}:
-                        return "guest", None
-                    if role != "gezinshoofd":
-                        eff_mid = str(matched_m.get("principal_id") or matched_m.get("member_id") or sp_mid or sp_nm or "member")
-                        return "household_member", eff_mid
-                elif sp_nm:
-                    owner_nm = str(self._load_state().get("owner", {}).get("display_name") or "").strip().lower()
-                    if owner_nm and sp_nm != owner_nm:
-                        return "household_member", re.sub(r"[^a-z0-9._-]+", "-", sp_nm).strip("-") or "member"
+                principal = str(member.get("principal_id") or member.get("member_id") or "").strip()
+                if role == "gezin" and principal:
+                    return "household_member", principal
+                return "guest", None
         return "owner", None
 
     def _try_core_conversation_turn(

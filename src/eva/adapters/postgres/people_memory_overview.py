@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.memory_outbox import (
-    PostgresMemoryOutbox,
+    PostgresMemoryOutbox, memory_event_parts, retention_receipt,
     conversation_memory_document_from_outbox_data,
     validate_historical_retain_prefix,
 )
@@ -37,7 +37,7 @@ from eva.application.people_memory_overview import (
     PeopleMemoryOverview,
     PeopleMemoryOverviewError,
 )
-from eva.application.memory import ConversationMemoryDocument, MemoryRetentionReceipt, RecallCurrentFacts
+from eva.application.memory import ConversationMemoryDocument, RecallCurrentFacts
 from eva.application.memory_source_lifecycle import (
     CompactedPrivateMemorySource, compacted_private_memory_source_from_data,
 )
@@ -1088,15 +1088,7 @@ class PostgresPeopleMemoryOverview:
             raise ValueError("people and memory overview scope is required")
         self._tenant_id = tenant_id
         self._installation_id = installation_id
-        self._timeline = PostgresOperationalTimeline(
-            engine,
-            TimelineScope(
-                tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-                installation_id=uuid5(
-                    NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"
-                ),
-            ),
-        )
+        self._timeline = PostgresOperationalTimeline(engine, TimelineScope.for_installation(tenant_id, installation_id))
 
     def snapshot(
         self, *, now: datetime, hindsight_state: HindsightState
@@ -1156,42 +1148,7 @@ class PostgresPeopleMemoryOverview:
 
     @staticmethod
     def _event_data(event: TimelineEvent) -> dict[str, object]:
-        if set(event.payload) != {"checkpoint", "data"}:
-            raise PeopleMemoryOverviewError(
-                "people and memory event payload is malformed"
-            )
-        checkpoint = event.payload.get("checkpoint")
-        data = event.payload.get("data")
-        if not isinstance(checkpoint, dict) or not isinstance(data, dict):
-            raise PeopleMemoryOverviewError(
-                "people and memory event payload is malformed"
-            )
-        if set(checkpoint) != {
-            "checkpoint_id",
-            "deadline",
-            "last_error_fingerprint",
-            "operation_id",
-            "phase",
-            "retry_count",
-            "revision",
-            "status",
-            "updated_at",
-        }:
-            raise PeopleMemoryOverviewError(
-                "people and memory event checkpoint is malformed"
-            )
-        if (
-            checkpoint["checkpoint_id"] != event.checkpoint_id
-            or checkpoint["operation_id"] != event.operation_id
-            or checkpoint["revision"] != event.sequence
-            or checkpoint["updated_at"]
-            != event.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ")
-            or checkpoint["deadline"] is not None
-        ):
-            raise PeopleMemoryOverviewError(
-                "people and memory event checkpoint differs"
-            )
-        return data
+        return memory_event_parts(event, PeopleMemoryOverviewError, "people and memory")[1]
 
     @staticmethod
     def _require_event_state(
@@ -1906,11 +1863,7 @@ class PostgresPeopleMemoryOverview:
                     raise PeopleMemoryOverviewError("memory retention success is out of order")
                 if set(data) != {"bank_id", "content_sha256", "document_id"}:
                     raise PeopleMemoryOverviewError("memory retention success is malformed")
-                receipt = MemoryRetentionReceipt(
-                    bank_id=data.get("bank_id"),  # type: ignore[arg-type]
-                    document_id=data.get("document_id"),  # type: ignore[arg-type]
-                    content_sha256=data.get("content_sha256"),  # type: ignore[arg-type]
-                )
+                receipt = retention_receipt(data)
                 if (
                     receipt.document_id != document.document_id
                     or (source_content_sha256 is not None

@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 from eva.application.task_runtime import engine
 from eva.application.skill_sources import (
-    PublicReads, SkillGap as SkillGap, _BUILD, _HEX, _REPAIR, _VAULT, _fingerprint, _json,
+    SkillGap as SkillGap, _BUILD, _HEX, _REPAIR, _VAULT, _fingerprint, _json,
     _request, _sha, _specs as _specs, _trusted_result,
 )
 
@@ -152,7 +152,7 @@ def _evaluate(name, args, result, cid, previous):
 
 
 def _pending(receipts, attempts=None):
-    sources = PublicReads()
+    sources = engine().PublicReads()
     unresolved = {}
     seen = set()
     for receipt in receipts:

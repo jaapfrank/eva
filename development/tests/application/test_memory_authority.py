@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from eva.application.memory import (
@@ -140,7 +142,7 @@ class _Repository:
         )
 
     def recall_current(
-        self, _query: RecallCurrentFacts
+        self, query: RecallCurrentFacts
     ) -> tuple[RecalledMemoryFact, ...]:
         return self.recalled
 
@@ -169,13 +171,8 @@ def test_untrusted_external_content_cannot_become_memory() -> None:
     assert repository.commands == []
 
 
-def test_presence_recall_is_built_from_current_fact_and_complete_provenance() -> None:
-    source = _source()
-    fact = _fact()
-    repository = _Repository(
-        (RecalledMemoryFact(fact, (source,), "postgres_full_text_match"),)
-    )
-    query = RecallCurrentFacts(
+def _query() -> RecallCurrentFacts:
+    return RecallCurrentFacts(
         recall_id="recall:telegram:5002",
         installation_id=INSTALLATION_ID,
         tenant_id=TENANT_ID,
@@ -190,6 +187,74 @@ def test_presence_recall_is_built_from_current_fact_and_complete_provenance() ->
         query_text="warm overkapping",
     )
 
+
+@pytest.mark.parametrize("query,reason", [
+    (replace(_query(), subject_ids=(PRINCIPAL_ID, PRINCIPAL_ID)), "subject IDs must be unique"),
+    (replace(_query(), maximum_facts=65), "64 facts"),
+    (replace(_query(), candidate_fact_ids=(FACT_ID, FACT_ID)), "candidate fact IDs must be unique"),
+    (replace(_query(), candidate_fact_ids=(FACT_ID,) * 257), "too many candidate facts"),
+])
+def test_bad_recall_scope_cannot_reach_the_repository(query, reason):
+    class RejectReads(_Repository):
+        def recall_current(self, query: RecallCurrentFacts) -> tuple[RecalledMemoryFact, ...]:
+            pytest.fail("invalid recall reached storage")
+
+    with pytest.raises(InvalidMemoryAssertion, match=reason):
+        MemoryAuthority(RejectReads()).recall_for_presence(query)
+
+
+def test_duplicate_and_incomplete_memory_evidence_fail_closed():
+    item = RecalledMemoryFact(_fact(), (_source(),), "current")
+    duplicate = MemoryAuthority(_Repository((item, item)))
+    with pytest.raises(InvalidMemoryAssertion, match="exceeded"):
+        duplicate.recall_for_presence(replace(_query(), maximum_facts=1))
+    with pytest.raises(InvalidMemoryAssertion, match="duplicate fact"):
+        duplicate.recall_for_presence(_query())
+    wrong = replace(item, source_events=(_source(source_event_id=EVIDENCE_ID),))
+    with pytest.raises(InvalidMemoryAssertion, match="provenance is incomplete"):
+        MemoryAuthority(_Repository((wrong,))).recall_for_presence(_query())
+
+
+@pytest.mark.parametrize("limit", [True, 1.0, 1.5])
+def test_recall_requires_integer_limit(limit):
+    with pytest.raises(InvalidMemoryAssertion, match="64 facts"):
+        MemoryAuthority(_Repository()).recall_for_presence(replace(_query(), maximum_facts=limit))
+
+
+@pytest.mark.parametrize("changes,reason", [
+    ({"tenant_id": "another-tenant"}, "another tenant"),
+    ({"subject_id": "another-subject"}, "admitted memory scope"),
+    ({"privacy_class": "restricted"}, "admitted memory scope"),
+    ({"trust": "untrusted_external"}, "untrusted external"),
+    ({"source_event_id": SOURCE_ID}, "duplicated"),
+])
+def test_every_recall_source_is_checked(changes, reason):
+    fact = _fact(source_event_ids=[SOURCE_ID, EVIDENCE_ID])
+    secondary = _source(**{"source_event_id": EVIDENCE_ID, **changes})
+    item = RecalledMemoryFact(fact, (_source(), secondary), "current")
+    with pytest.raises(InvalidMemoryAssertion, match=reason):
+        MemoryAuthority(_Repository((item,))).recall_for_presence(_query())
+
+
+def test_sources_follow_fact_order_and_must_be_unique():
+    primary = _source()
+    secondary = _source(source_event_id=EVIDENCE_ID, source_ref="telegram:message:5002")
+    item = RecalledMemoryFact(_fact(source_event_ids=[SOURCE_ID, EVIDENCE_ID]), (secondary, primary), "current")
+    result = MemoryAuthority(_Repository((item,))).recall_for_presence(_query())
+    assert result.confirmed_facts[0].source_ref == primary.source_ref
+    assert result.recall.selected[0].source_event_ids == [SOURCE_ID, EVIDENCE_ID]
+    repeated = replace(item, fact=_fact(source_event_ids=[SOURCE_ID, SOURCE_ID]))
+    with pytest.raises(InvalidMemoryAssertion, match="duplicate recall source reference"):
+        MemoryAuthority(_Repository((repeated,))).recall_for_presence(_query())
+
+
+def test_presence_recall_is_built_from_current_fact_and_complete_provenance() -> None:
+    source = _source()
+    fact = _fact()
+    repository = _Repository(
+        (RecalledMemoryFact(fact, (source,), "postgres_full_text_match"),)
+    )
+    query = _query()
     context = MemoryAuthority(repository).recall_for_presence(query)
 
     assert [item.fact_id for item in context.recall.selected] == [FACT_ID]
@@ -206,20 +271,7 @@ def test_repository_cannot_widen_recall_subject_scope() -> None:
     repository = _Repository(
         (RecalledMemoryFact(other, (_source(subject_id="other-person"),), "rank"),)
     )
-    query = RecallCurrentFacts(
-        recall_id="recall:telegram:5003",
-        installation_id=INSTALLATION_ID,
-        tenant_id=TENANT_ID,
-        principal_id=PRINCIPAL_ID,
-        audience=MemoryAudience.private_person(principal_id=PRINCIPAL_ID),
-        conversation_id="conversation:telegram:jaap",
-        project_id=None,
-        query_purpose="reply",
-        requested_valid_at=NOW,
-        scope={"kind": "person", "principal_id": PRINCIPAL_ID},
-        subject_ids=(PRINCIPAL_ID,),
-        query_text="warm",
-    )
+    query = replace(_query(), recall_id="recall:telegram:5003", query_text="warm")
     with pytest.raises(InvalidMemoryAssertion, match="widened"):
         MemoryAuthority(repository).recall_for_presence(query)
 

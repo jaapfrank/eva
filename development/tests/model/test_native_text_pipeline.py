@@ -213,3 +213,24 @@ def test_private_specialists_return_after_discovery_without_dropping_controls():
     restored, _ = compact_catalog(names, hidden, (receipt,), frozenset())
     assert restored == names and visible_guidance(context, restored) == context
     assert compact_catalog(names, hidden, (), frozenset(), background=True)[0] == names[:-2]
+
+
+def test_private_question_uses_discovery_without_dropping_authority_or_active_controls():
+    from eva.adapters.model.tool_namespaces import phase_catalog
+    from eva.application.independent_work import DIGITAL_WORK_GUIDANCE
+
+    names = ("discover_tools", "start_digital_work", "search_public_info", "control_or_read_smart_home",
+             "stop_related_work", "revoke_website_permission", "custom", "gateway_tool")
+    hidden = frozenset({"gateway_tool"})
+    context = ("active task", DIGITAL_WORK_GUIDANCE)
+    turn = SimpleNamespace(text="Wat betekent dit?", reply_context=None, media_context=None, project_id=None)
+    def phase(receipts=(), preferred=frozenset()):
+        return phase_catalog(names, hidden, receipts, preferred, False, context, turn)
+    offered, guide, kept = phase()
+    assert offered == (names[0], names[2], *names[4:7])
+    assert kept == ("active task",) and "start_digital_work" in guide
+    assert phase(preferred=frozenset({names[1]}))[2] == context
+    receipt = SimpleNamespace(call=SimpleNamespace(name="discover_tools"), result=[])
+    assert phase((receipt,)) == (names, "", context)
+    turn.reply_context = "follow up"
+    assert phase()[0] == names[:-1]

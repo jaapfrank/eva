@@ -6,7 +6,6 @@ from dataclasses import asdict
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 import hashlib
-from uuid import NAMESPACE_URL, uuid5
 
 import sqlalchemy as sa
 
@@ -78,15 +77,7 @@ class PostgresSensoryEventStore:
         buffer_home_assistant: bool = False,
     ) -> None:
         self._buffer_home_assistant = buffer_home_assistant
-        self._timeline = PostgresOperationalTimeline(
-            engine,
-            TimelineScope(
-                tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-                installation_id=uuid5(
-                    NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"
-                ),
-            ),
-        )
+        self._timeline = PostgresOperationalTimeline(engine, TimelineScope.for_installation(tenant_id, installation_id))
         if not 10 <= decision_lease_seconds <= 300:
             raise ValueError("sensory decision lease is outside 10..300 seconds")
         self._decision_lease_seconds = decision_lease_seconds

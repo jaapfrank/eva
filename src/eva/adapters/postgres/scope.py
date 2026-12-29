@@ -17,8 +17,11 @@ from eva.application.episode_repository import (
 
 
 class _ScopedIds(Protocol):
-    tenant_id: UUID
-    installation_id: UUID
+    @property
+    def tenant_id(self) -> UUID: ...
+
+    @property
+    def installation_id(self) -> UUID: ...
 
 
 class PostgresScopedRole:

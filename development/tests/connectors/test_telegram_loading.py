@@ -45,6 +45,7 @@ with endpoint("split", "ok", "ok") as (url, seen):
         polling.close()
     assert [r[1] for r in seen] == ["getUpdates", "getUpdates", "sendMessage"]
 assert "aiogram" not in sys.modules
-"""], cwd=Path(__file__).parent, env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[3] / "src")},
+"""], cwd=Path(__file__).parent, env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (
+        str(Path(__file__).resolve().parents[3] / "src"), os.environ.get("PYTHONPATH"))))},
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr

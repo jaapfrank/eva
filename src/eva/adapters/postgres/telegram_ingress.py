@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import hashlib
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
@@ -42,10 +42,7 @@ class PostgresTelegramIngressStore:
         if not 10 <= delivery_lease_seconds <= 120:
             raise ValueError("Telegram delivery lease is outside 10..120 seconds")
         self._engine = engine
-        self._scope = TimelineScope(
-            tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-            installation_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"),
-        )
+        self._scope = TimelineScope.for_installation(tenant_id, installation_id)
         self._timeline = PostgresOperationalTimeline(engine, self._scope)
         self._delivery_lease_seconds = delivery_lease_seconds
 
@@ -485,8 +482,14 @@ class PostgresTelegramIngressStore:
 
     def finish_unsent(self, job: TelegramIngressJob, *, retry: bool, now: datetime) -> None:
         """Release only a fresh claim stopped before the first provider call."""
-        if job.phase != "delivery_claimed" or job.reply is None or job.message.chat_id != str(job.message.sender_id):
-            raise ValueError("Telegram reply has no private delivery claim")
+        if job.phase != "delivery_claimed" or job.reply is None:
+            raise ValueError("Telegram reply has no delivery claim")
+        if job.message.chat_id != str(job.message.sender_id):
+            from eva.application.memory_audience import TelegramGroupConsentReference
+            operation = job.reply.group_consent_operation
+            if not operation:
+                raise ValueError("Telegram reply has no group consent operation")
+            TelegramGroupConsentReference(job.principal_id, job.message.chat_id, operation)
         thread = self._thread_id(job.message.update_id)
         self._timeline.transition(
             thread_id=thread, expected_revision=job.revision,

@@ -191,127 +191,41 @@ def validate_human_understanding_context(context: object, *, source_ref: str,
     return context
 
 
-def _learning_heads(memory):
-    """Resolve overlaps before ranking, including corrections outside the display budget."""
-    heads, replaced = {}, set()
-    for index, fact in enumerate(memory.confirmed_facts):
-        value = fact.value
-        if not isinstance(value, dict) or value.get("learning_context") is None:
-            continue
-        provenance = value.get("reference_provenance", {})
-        if not isinstance(provenance, dict):
-            continue
-        try:
-            records = validate_human_understanding_context(value["learning_context"],
-                source_ref=provenance.get("source_ref", fact.source_ref),
-                evidence_ref=provenance.get("evidence_ref", fact.evidence_ref))["records"]
-        except (ValueError, TypeError, KeyError):
-            continue
-        head = records[0]
-        heads[index] = (fact.subject, head["source_ref"], head["evidence_ref"])
-        replaced.update((fact.subject, r["source_ref"], r["evidence_ref"]) for r in records[1:])
-    return heads, replaced
+def _learning_entry(fact, head, now):
+    """Render a validated head in the public person-context schema."""
+    record = head["record"]
+    return {
+        "fact_id": fact.fact_id, "kind": record["kind"],
+        "text": record["interpretation"], "recorded_at": record["recorded_at"],
+        "epistemic_status": "model_inference_unconfirmed",
+        "outcome": record["outcome"], "uncertainty_reason": record["uncertainty_reason"],
+        "source_refs": [{"principal_id": fact.subject,
+            "source_ref": head["source_ref"], "evidence_ref": head["evidence_ref"],
+            "source_text_sha256": record["source_text_sha256"]}],
+        "supersedes": None if record["previous_source_ref"] is None else {
+            "source_ref": record["previous_source_ref"],
+            "evidence_ref": record["previous_evidence_ref"]},
+        "review_at": record["review_at"],
+        "review_due": bool(record["review_at"] is not None
+            and record["outcome"] in ("open", "unknown")
+            and record["review_at"] <= now),
+    }
+
+
+def person_projection(memory, *, maximum_bytes: int = 8192) -> tuple[dict[str, Any], set[str]]:
+    """Project current heads and their fallback exclusions from one validated snapshot."""
+    from eva.application.task_runtime import engine
+    return engine().person_projection(memory, maximum_bytes)
 
 
 def current_person_context(memory, *, maximum_bytes: int = 8192) -> dict[str, Any]:
-    """Project current, already source-checked memory; never infer another profile.
-
-    Native Hindsight observations provide synthesis. Typed records provide exact
-    corrections and expectations. Neither becomes a proven trait or a mandate.
-    Unbound legacy facts stay in ordinary recall, outside this current view.
-    """
-    result = {
-        "contract": "EvaCurrentPersonContext/v1",
-        "as_of": memory.recall.requested_valid_at,
-        "coverage": "selected_current_sources_only",
-        "history_deferred": memory.recall.projection_version == "conversation-not-retrieved-v1",
-        "is_execution_permission": False,
-        "entries": [],
-        "omitted_by_limit": 0,
-    }
-    seen = set()
-    heads, replaced = _learning_heads(memory)
-    for index, fact in enumerate(memory.confirmed_facts):
-        value = fact.value
-        if not isinstance(value, dict):
-            continue
-        learning = value.get("learning_context")
-        entry = None
-        if learning is not None:
-            key = heads.get(index)
-            if key is None or key in replaced:
-                continue
-            head = learning["records"][0]
-            record = head["record"]
-            entry = {
-                "fact_id": fact.fact_id, "kind": record["kind"],
-                "text": record["interpretation"], "recorded_at": record["recorded_at"],
-                "epistemic_status": "model_inference_unconfirmed",
-                "outcome": record["outcome"], "uncertainty_reason": record["uncertainty_reason"],
-                "source_refs": [{"principal_id": fact.subject,
-                    "source_ref": head["source_ref"], "evidence_ref": head["evidence_ref"],
-                    "source_text_sha256": record["source_text_sha256"]}],
-                "supersedes": None if record["previous_source_ref"] is None else {
-                    "source_ref": record["previous_source_ref"],
-                    "evidence_ref": record["previous_evidence_ref"]},
-                "review_at": record["review_at"],
-                "review_due": bool(record["review_at"] is not None
-                    and record["outcome"] in ("open", "unknown")
-                    and record["review_at"] <= memory.recall.requested_valid_at),
-            }
-        elif fact.predicate == "memory.observation":
-            sources = value.get("observation_sources")
-            refs = value.get("observation_source_refs")
-            if (not isinstance(sources, list) or not 1 <= len(sources) <= 3
-                    or not isinstance(refs, list) or len(sources) != len(refs)
-                    or value.get("semantic_trust") != "model_inference_unconfirmed"
-                    or not isinstance(value.get("text"), str)):
-                continue
-            keys = ("principal_id", "source_ref", "evidence_ref")
-            if any(not isinstance(s, dict) or not isinstance(ref, dict)
-                    or any(not isinstance(s.get(k), str) or s.get(k) != ref.get(k) for k in keys)
-                    or not (isinstance(s.get("text"), str) or (s.get("raw_state") == "compacted"
-                        and s.get("text") is None and isinstance(s.get("content_sha256"), str)
-                        and _SHA256.fullmatch(s["content_sha256"])))
-                    for s, ref in zip(sources, refs)):
-                continue
-            try:
-                for source in sources:
-                    if _timestamp(source.get("occurred_at")) > memory.recall.requested_valid_at:
-                        raise ValueError("future observation source")
-            except ValueError:
-                continue
-            key = ("observation", fact.fact_id)
-            entry = {
-                "fact_id": fact.fact_id, "kind": "native_observation",
-                "text": value["text"], "recorded_at": value.get("source_observed_at"),
-                "epistemic_status": "model_inference_unconfirmed",
-                "source_refs": [{**{k: s[k] for k in keys},
-                    "source_text_sha256": (s["content_sha256"] if s.get("raw_state") == "compacted"
-                        else hashlib.sha256(s["text"].encode()).hexdigest()),
-                    "occurred_at": s["occurred_at"]} for s in sources],
-            }
-        if entry is None or key in seen:
-            continue
-        seen.add(key)
-        if len(result["entries"]) >= MAX_LEARNING_RECORDS:
-            result["omitted_by_limit"] += 1
-            continue
-        trial = {**result, "entries": [*result["entries"], entry]}
-        if len(canonical_json_bytes(trial)) > maximum_bytes - 32:
-            result["omitted_by_limit"] += 1
-            continue
-        result["entries"].append(entry)
-    return result
+    return person_projection(memory, maximum_bytes=maximum_bytes)[0]
 
 
 def person_context_fact_ids(memory, context: dict[str, Any]) -> set[str]:
-    """Keep projected heads and their superseded versions out of fallback recall."""
-    ids = {entry["fact_id"] for entry in context["entries"]}
-    heads, replaced = _learning_heads(memory)
-    projected = {key for i, key in heads.items() if memory.confirmed_facts[i].fact_id in ids}
-    return ids | {memory.confirmed_facts[i].fact_id for i, key in heads.items()
-                  if key in replaced or key in projected}
+    """Support callers with a previously projected context, including custom limits."""
+    from eva.application.task_runtime import engine
+    return engine().person_context_fact_ids(memory, context)
 
 
 def current_learning_chain(reference, source):
@@ -340,16 +254,5 @@ def current_learning_chain(reference, source):
 
 def owner_card_evidence(memory, installation_id: str) -> dict[str, Any]:
     """Keep provenance on disk. Private content requires fresh authority on each turn."""
-    context = current_person_context(memory)
-    entries = [{
-        "source_sha256": canonical_sha256(item["source_refs"]),
-        "recorded_at": item["recorded_at"], "epistemic_status": item["epistemic_status"],
-        "outcome": item.get("outcome"), "review_at": item.get("review_at"),
-        "kind": item["kind"],
-    } for item in context["entries"]]
-    return {
-        "contract": "EvaOwnerPersonCard/v2", "updated_at": context["as_of"],
-        "owner_principal_sha256": hashlib.sha256(memory.recall.principal_id.encode()).hexdigest(),
-        "scope_sha256": canonical_sha256([memory.recall.tenant_id, installation_id, memory.recall.principal_id]),
-        "fact_count": len(entries), "entries": entries, "is_execution_permission": False,
-    }
+    from eva.application.task_runtime import engine
+    return engine().owner_card_evidence(memory, installation_id)

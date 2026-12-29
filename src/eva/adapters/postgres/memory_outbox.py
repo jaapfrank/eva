@@ -15,6 +15,9 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.operational_timeline import (
+    locked_checkpoint,
+    redact_event,
+    thread_filter,
     CheckpointConflict,
     CheckpointState,
     PostgresOperationalTimeline,
@@ -159,12 +162,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         self._engine = engine
         self._tenant_id = tenant_id
         self._installation_id = installation_id
-        self._scope_value = TimelineScope(
-            tenant_id=uuid5(NAMESPACE_URL, f"eva2:{tenant_id}"),
-            installation_id=uuid5(
-                NAMESPACE_URL, f"eva2:{tenant_id}:{installation_id}"
-            ),
-        )
+        self._scope_value = TimelineScope.for_installation(tenant_id, installation_id)
         self._timeline = PostgresOperationalTimeline(engine, self._scope_value)
 
     @staticmethod
@@ -1385,25 +1383,11 @@ class PostgresMemoryOutbox(PostgresScopedRole):
 
         with self._engine.begin() as connection:
             self._scope(connection)
-            checkpoint = connection.execute(
-                sa.select(operational_checkpoints)
-                .where(
-                    operational_checkpoints.c.tenant_id
-                    == self._scope_value.tenant_id,
-                    operational_checkpoints.c.installation_id
-                    == self._scope_value.installation_id,
-                    operational_checkpoints.c.thread_id == thread_id,
-                )
-                .with_for_update()
-            ).one_or_none()
+            checkpoint = locked_checkpoint(connection, self._scope_value, thread_id)
             queued = connection.execute(
                 sa.select(operational_events)
                 .where(
-                    operational_events.c.tenant_id
-                    == self._scope_value.tenant_id,
-                    operational_events.c.installation_id
-                    == self._scope_value.installation_id,
-                    operational_events.c.thread_id == thread_id,
+                    thread_filter(operational_events, self._scope_value, thread_id),
                     operational_events.c.event_type == "MEMORY_RETAIN_QUEUED",
                 )
                 .limit(1)
@@ -1490,21 +1474,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             redacted_data = dict(value)
             redacted_data.pop("content", None)
             redacted_data["content_erasure"] = expected_erasure
-            redacted_payload = dict(payload)
-            redacted_payload["data"] = redacted_data
-            changed = connection.scalar(
-                sa.text(
-                    "SELECT eva_core.erase_conversation_event_content("
-                    ":event_id, :expected_hash, :payload, :new_hash)"
-                ),
-                {
-                    "event_id": queued.event_id,
-                    "expected_hash": bytes(queued.payload_sha256),
-                    "payload": canonical_json_bytes(redacted_payload).decode("utf-8"),
-                    "new_hash": bytes.fromhex(canonical_sha256(redacted_payload)),
-                },
-            )
-            if changed is not True:
+            if not redact_event(connection, queued, payload, redacted_data):
                 raise RuntimeError("memory outbox erasure target vanished")
 
         return MemoryOutboxContentErasureReceipt(
@@ -1562,24 +1532,36 @@ def _parse_utc_second_text(value: object, message: str) -> datetime:
         raise RuntimeError(message) from error
 
 
-def _validate_retain_event_envelope(event: TimelineEvent) -> tuple[dict[str, object], dict[str, object]]:
+def memory_event_parts(event: TimelineEvent, error: type[RuntimeError], source: str) -> tuple[dict, dict]:
+    """The outbox and the people view must bind the same immutable checkpoint."""
     if not isinstance(event.payload, dict) or set(event.payload) != {"checkpoint", "data"}:
-        raise RuntimeError("historical chronology event payload is malformed")
-    checkpoint = event.payload.get("checkpoint")
-    data = event.payload.get("data")
+        raise error(f"{source} event payload is malformed")
+    checkpoint, data = event.payload["checkpoint"], event.payload["data"]
     if not isinstance(checkpoint, dict) or not isinstance(data, dict):
-        raise RuntimeError("historical chronology event payload is malformed")
+        raise error(f"{source} event payload is malformed")
     if set(checkpoint) != _CHECKPOINT_SNAPSHOT_KEYS:
-        raise RuntimeError("historical chronology event checkpoint is malformed")
-    retry_count = checkpoint.get("retry_count")
-    fingerprint = checkpoint.get("last_error_fingerprint")
+        raise error(f"{source} event checkpoint is malformed")
     if (
         checkpoint["checkpoint_id"] != event.checkpoint_id
         or checkpoint["operation_id"] != event.operation_id
         or checkpoint["revision"] != event.sequence
         or checkpoint["updated_at"] != event.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ")
         or checkpoint["deadline"] is not None
-        or type(retry_count) is not int
+    ):
+        raise error(f"{source} event checkpoint differs")
+    return checkpoint, data
+
+
+def retention_receipt(data: dict) -> MemoryRetentionReceipt:
+    return MemoryRetentionReceipt(bank_id=data["bank_id"], document_id=data["document_id"],
+                                  content_sha256=data["content_sha256"])
+
+
+def _validate_retain_event_envelope(event: TimelineEvent) -> tuple[dict[str, object], dict[str, object]]:
+    checkpoint, data = memory_event_parts(event, RuntimeError, "historical chronology")
+    retry_count, fingerprint = checkpoint["retry_count"], checkpoint["last_error_fingerprint"]
+    if (
+        type(retry_count) is not int
         or not 0 <= retry_count <= 3
         or (fingerprint is not None and (not isinstance(fingerprint, str) or not _SHA256_RE.fullmatch(fingerprint)))
     ):
@@ -1867,11 +1849,7 @@ def validate_historical_retain_prefix(
         elif etype == "MEMORY_RETAIN_SUCCEEDED":
             if set(data) != {"bank_id", "content_sha256", "document_id"}:
                 raise RuntimeError("historical chronology success event is malformed")
-            receipt = MemoryRetentionReceipt(
-                bank_id=data.get("bank_id"),  # type: ignore[arg-type]
-                document_id=data.get("document_id"),  # type: ignore[arg-type]
-                content_sha256=data.get("content_sha256"),  # type: ignore[arg-type]
-            )
+            receipt = retention_receipt(data)
             if (
                 receipt.document_id != document_id
                 or (observed_content_sha256 is not None and receipt.content_sha256 != observed_content_sha256)

@@ -851,9 +851,11 @@ class TelegramIngressWorker:
     ) -> TelegramIngressJob | None:
         # Recheck after slow work and after restart. A new grant cannot
         # authorize an old reply. Never relabel a possibly sent message.
-        if message.chat_id.startswith("-") and job.phase != "delivery_claimed":
+        group = message.chat_id.startswith("-")
+        operation = job.reply.group_consent_operation if job.reply else None
+        if group and job.phase != "delivery_claimed":
             live = self._group_reference(message, job.principal_id)
-            if live is None or job.reply is None or live.operation_id != job.reply.group_consent_operation:
+            if live is None or live.operation_id != operation:
                 self._store.reject_admitted(job, reason="group_consent_required", now=self._now())
                 return None
         if (message.chat_id == str(message.sender_id) and not pairing_started
@@ -866,12 +868,21 @@ class TelegramIngressWorker:
         claimed = self._store.claim_delivery(job, now=self._now())
         if claimed is None:
             return None
-        if message.chat_id == str(message.sender_id) and not pairing_started:
-            # A database wait may outlive the authorization checked before the claim.
-            # This path owns a fresh claim and has not entered the provider yet.
+        if group or (message.chat_id == str(message.sender_id) and not pairing_started):
+            # A database wait may outlive either grant. Only release a fresh,
+            # unsent claim, never a possibly delivered one recovered after restart.
             try:
-                current = self._private_recipient_current(
-                    message, claimed.principal_id, admitted_bindings, prepared=claimed.reply)
+                if group:
+                    bindings = self._bindings_reader() if self._bindings_reader else self._bindings
+                    principal, conflict = self._resolve_principal(message, bindings=bindings)
+                    live = self._group_reference(message, claimed.principal_id)
+                    current = (not conflict and principal == claimed.principal_id == job.principal_id
+                               and claimed.reply is not None and operation is not None and live is not None
+                               and live.principal_id == principal and live.group_chat_id == message.chat_id
+                               and live.operation_id == operation == claimed.reply.group_consent_operation)
+                else:
+                    current = self._private_recipient_current(
+                        message, claimed.principal_id, admitted_bindings, prepared=claimed.reply)
             except Exception:
                 release = getattr(self._store, "finish_unsent", None)
                 if callable(release):

@@ -3,7 +3,9 @@
 from __future__ import annotations
 from eva.contracts.timestamps import format_utc_timestamp as _format_timestamp
 from eva.contracts.timestamps import parse_utc_timestamp as _parse_timestamp
-from eva.contracts.timestamps import require_utc_second as _require_utc_second
+from eva.application.action_chain_exchange import (
+    ProviderResult, provider_evidence, validate_exchange,
+)
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,15 +23,12 @@ from eva.contracts.connector_rpc import (
     ConnectorInitializeRequest,
     ConnectorInvokeRequest,
     ConnectorInvokeSuccess,
-    ConnectorProtocolFailure,
 )
 from eva.contracts.evidence import EvidenceEnvelopeV2
 from eva.contracts.execution import EffectAttempt, EffectIntent, EffectReceipt
 
 
-ProviderEffectResult: TypeAlias = (
-    ConnectorInvokeSuccess | ConnectorErrorResponse | ConnectorProtocolFailure
-)
+ProviderEffectResult: TypeAlias = ProviderResult
 TerminalEffectAttemptState: TypeAlias = Literal[
     "provider_accepted",
     "definitive_reject",
@@ -74,41 +73,12 @@ def project_action_chain_effect_result(
 ) -> ProjectedActionChainEffectResult:
     """Revalidate one claimed exchange and derive its durable terminal records."""
 
-    for value, label in (
-        (observed_at, "observed_at"),
-        (recorded_at, "recorded_at"),
-        (retention_until, "retention_until"),
-    ):
-        _require_utc_second(value, label)
-    if intent.state != "dispatch_authorized":
-        raise ValueError("effect result requires a dispatch-authorized intent")
-    if attempt.state != "dispatch_authorized" or attempt.response_sha256 is not None:
-        raise ValueError("effect result requires a dispatch-authorized attempt")
-    if observed_at < _parse_timestamp(attempt.created_at):
-        raise ValueError("provider observation precedes effect authorization")
-    if recorded_at < observed_at:
-        raise ValueError("provider result recording precedes observation")
-    if retention_until < recorded_at:
-        raise ValueError("provider result retention ends before recording")
-    _validate_exchange_authority(
-        tenant_id=tenant_id,
+    validate_exchange(
         intent=intent,
-        attempt=attempt,
-        initialize=initialize,
-        invoke=invoke,
+        tenant_id=tenant_id, attempt=attempt, initialize=initialize, invoke=invoke,
+        manifest=manifest, result=result, observed_at=observed_at, recorded_at=recorded_at,
+        retention_until=retention_until,
     )
-    if canonical_sha256(manifest) != attempt.connector_manifest_sha256:
-        raise ValueError("selected connector manifest differs from effect attempt")
-    invoke.validate_against_initialize(initialize, manifest)
-    operation = next(
-        (item for item in manifest.operations if item.operation == intent.operation),
-        None,
-    )
-    if operation is None or not operation.writes_provider_state:
-        raise ValueError("effect result requires a state-writing manifest operation")
-    if isinstance(result, ConnectorInvokeSuccess):
-        result.validate_against_request(invoke, manifest)
-
     attempt_state, intent_state, response_sha256, receipt_outcome = _classify_result(
         attempt=attempt,
         initialize=initialize,
@@ -117,30 +87,8 @@ def project_action_chain_effect_result(
         observed_at=observed_at,
         recorded_at=recorded_at,
     )
-    provider_result_sha256 = canonical_sha256(result)
-    evidence_id = uuid5(UUID(attempt.effect_attempt_id), "provider-evidence:v1")
-    evidence = EvidenceEnvelopeV2.model_validate(
-        {
-            "schema_version": 2,
-            "contract": "EvidenceEnvelope/v2",
-            "evidence_id": str(evidence_id),
-            "tenant_id": str(tenant_id),
-            "aggregate_type": "action_chain_effect_attempt",
-            "aggregate_id": attempt.effect_attempt_id,
-            "sequence": 1,
-            "idempotency_key": "provider-result:v1",
-            "producer": "eva.action_chain.effect.executor",
-            "subject_contract": result.contract,
-            "subject_id": _result_subject_id(result),
-            "subject_payload_sha256": provider_result_sha256,
-            "object_ref_id": None,
-            "object_sha256": None,
-            "predecessor_sha256": None,
-            "provenance_refs": [],
-            "captured_at": _format_timestamp(recorded_at),
-            "privacy_class": "confidential",
-            "retention_until": _format_timestamp(retention_until),
-        }
+    evidence_id, evidence, provider_result_sha256 = provider_evidence(
+        tenant_id, attempt, result, recorded_at, retention_until,
     )
     terminal_attempt = EffectAttempt.model_validate(
         {
@@ -245,44 +193,6 @@ def _classify_result(
     return "internal_failure", "blocked", None, None
 
 
-def _validate_exchange_authority(
-    *,
-    tenant_id: UUID,
-    intent: EffectIntent,
-    attempt: EffectAttempt,
-    initialize: ConnectorInitializeRequest,
-    invoke: ConnectorInvokeRequest,
-) -> None:
-    envelope = invoke.params
-    params = initialize.params
-    if (
-        invoke.method != "effect.execute"
-        or envelope.tenant_id != str(tenant_id)
-        or envelope.request_id != intent.idempotency_key
-        or canonical_sha256(envelope) != attempt.request_sha256
-        or envelope.connector_manifest_sha256 != attempt.connector_manifest_sha256
-        or envelope.capability_grant_id != attempt.capability_grant_id
-        or envelope.credential_grant_id != attempt.credential_grant_id
-        or envelope.deadline != attempt.deadline
-        or envelope.operation != intent.operation
-        or envelope.resource_scope != intent.resource_scope
-        or envelope.request_payload_sha256 != intent.frozen_payload_sha256
-        or envelope.correlation_id != params.correlation_id
-        or envelope.connector_id != params.connector_id
-        or envelope.connector_manifest_sha256 != params.connector_manifest_sha256
-        or envelope.connector_binding_id != params.connector_binding.binding_id
-        or envelope.capability_id != params.capability_grant.capability_id
-        or envelope.operation != params.capability_grant.operation
-        or envelope.resource_scope != params.capability_grant.resource_scope
-        or envelope.request_payload_sha256
-        != params.capability_grant.authorized_payload_sha256
-        or params.capability_grant.grant_id != attempt.capability_grant_id
-        or params.credential_grant.credential_grant_id != attempt.credential_grant_id
-        or params.deadline != attempt.deadline
-    ):
-        raise ValueError("provider exchange binds another effect attempt")
-
-
 def _build_receipt(
     *,
     intent: EffectIntent,
@@ -323,12 +233,6 @@ def _result_completed_at(
     if isinstance(result, ConnectorInvokeSuccess):
         return _parse_timestamp(result.result.completed_at)
     return observed_at
-
-
-def _result_subject_id(result: ProviderEffectResult) -> str:
-    return (
-        result.request_id if isinstance(result, ConnectorProtocolFailure) else result.id
-    )
 
 
 __all__ = [

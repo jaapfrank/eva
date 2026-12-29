@@ -15,6 +15,12 @@ mod frame;
 mod events;
 mod reader;
 mod relevance;
+mod title_rank;
+mod speaker_data;
+mod vision;
+mod home;
+mod channel_text;
+mod gateway;
 mod audio;
 mod biometrics;
 mod devices;
@@ -295,6 +301,12 @@ impl Vocabulary {
 fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INTERFACE_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(frame::camera_frame, m)?)?;
+    title_rank::register(m)?;
+    speaker_data::register(m)?;
+    vision::register(m)?;
+    home::register(m)?;
+    channel_text::register(m)?;
+    gateway::register(m)?;
     audio::register(m)?;
     biometrics::register(m)?;
     devices::register(m)?;

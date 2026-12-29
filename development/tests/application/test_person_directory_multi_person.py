@@ -207,6 +207,7 @@ def test_one_click_invite_redemption_home_location_and_revocation(tmp_path: Path
         encoding="utf-8",
     )
 
+    bindings_path.chmod(0o600)
     provider = _FakeTelegramProvider([], bot_username="onze_eva_bot")
     bridge = PersonDirectoryTelegramBridge(
         engine=None,
@@ -524,3 +525,36 @@ def test_role_tool_filtering_hermes_isolation_and_ha_allowlist(tmp_path: Path, m
         shared_wall=True,
     ) == ("household_member", dochter_pid)
     assert normalize_person_role("ouder") == "familie_extern"
+
+
+@pytest.mark.parametrize("case", ["missing", "ambiguous", "group", "wrong_grant", "bool", "normal", "legacy"])
+def test_missing_directory_requires_unique_private_owner_binding(tmp_path, monkeypatch, case):
+    owner = "11111111-1111-4111-8111-111111111111"
+    grant = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    member = "22222222-2222-4222-8222-222222222222"
+    other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    monkeypatch.setenv("EVA_TELEGRAM_PROACTIVE_CHAT_ID", "333")
+    rows = [dict(telegram_user_id=333, principal_id=member, principal_binding_id=other, allowed_chat_ids=["333"])]
+    if case != "missing":
+        rows.append(dict(telegram_user_id=True if case == "bool" else 222, principal_id=owner,
+                         principal_binding_id=other if case == "wrong_grant" else grant,
+                         allowed_chat_ids=[{"group": "-444", "bool": "1"}.get(case, "222")]))
+    if case == "ambiguous":
+        rows.append(dict(rows[-1], telegram_user_id=111, allowed_chat_ids=["111"]))
+    if case == "legacy":
+        for row in rows:
+            row.pop("principal_binding_id")
+    path = tmp_path / "bindings.json"
+    contract = "EvaTelegramPrincipalBindings/v1" if case == "legacy" else "EvaTelegramPrincipalBindings/v2"
+    original = json.dumps({"contract": contract, "bindings": rows})
+    path.write_text(original, encoding="utf-8")
+    path.chmod(0o600)
+    bridge = PersonDirectoryTelegramBridge(engine=None, provider=object(), mp_dir=tmp_path,
+        bindings_file=path, owner_principal_id=owner, owner_binding_id=grant)
+    if case in {"normal", "legacy"}:
+        hh = bridge._hh()
+        assert hh is not None and hh.owner_telegram_id == 222
+    else:
+        assert bridge.bootstrap() is None
+        assert not (tmp_path / "household-head-state.json").exists()
+        assert path.read_text(encoding="utf-8") == original

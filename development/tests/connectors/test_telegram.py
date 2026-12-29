@@ -666,3 +666,37 @@ def test_codex_caption_cannot_become_a_command_and_ordinary_messages_are_unchang
     forwarded["message"].update(text="Ga verder", forward_origin={"type": "user"})
     message, = TelegramBotApiAdapter._parse_updates([forwarded])
     assert message.text == "Ga verder"
+
+
+def test_callback_batch_keeps_unicode_limits_and_separates_inline_identity():
+    callback = {"id": " cb ", "from": {"id": 73}, "data": "🐦" * 257}
+    envelope = {"date": 101, "message_id": 82, "chat": {"id": 73}}
+    inline, regular = TelegramBotApiAdapter._parse_updates([
+        {"update_id": 10, "callback_query": callback},
+        {"update_id": 11, "callback_query": {**callback, "message": envelope}},
+    ])
+    assert inline.chat_id == "0" and inline.sender_id == 73
+    assert regular.chat_id == "73" and regular.message_id == 82
+    assert regular.occurred_at.timestamp() == 101
+    for message in (inline, regular):
+        assert message.callback_query_id == "cb"
+        assert message.callback_data == "🐦" * 256
+        assert message.text is None and message.reply_context is None
+
+
+@pytest.mark.parametrize("bad", [
+    {"update_id": True, "callback_query": {"id": "valid", "from": {"id": 73}}},
+    {"update_id": 3, "callback_query": {"id": "  ", "from": {"id": 73}}},
+    {"update_id": 3, "message": {"chat": {"id": True}, "from": {"id": 1}, "date": 2, "message_id": 1}},
+    {"update_id": 3, "message": {"chat": {"id": 1}, "from": {"id": 1}, "date": -1, "message_id": 1}},
+])
+def test_invalid_tail_rejects_the_whole_telegram_batch(bad):
+    with pytest.raises(RuntimeError):
+        TelegramBotApiAdapter._parse_updates([_codex_update(), bad])
+
+
+@pytest.mark.parametrize("sender", [None, {}, {"id": True}, {"id": 0}, {"id": -1}, {"id": "1"}])
+def test_callback_cannot_inherit_user_one_from_an_invalid_sender(sender):
+    callback = {"id": "cb", "from": sender, "message": {"chat": {"id": 1}, "message_id": 7, "date": 12}}
+    with pytest.raises(RuntimeError, match="callback_query sender"):
+        TelegramBotApiAdapter._parse_updates([{"update_id": 1, "callback_query": callback}])

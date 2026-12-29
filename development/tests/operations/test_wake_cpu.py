@@ -138,3 +138,105 @@ def test_opt_in_warm_cpu_speech_shares_one_worker_with_wake(tmp_path, monkeypatc
             spawn.assert_called_once()
         with patch.object(daemon, "_terminate_proc"):
             daemon.close()
+
+
+def test_cpu_wake_first_shares_transcriber_until_last_response(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    daemon = LocalDutchWakeWordDaemon(tmp_path)
+    proc = Mock()
+    proc.poll.return_value = None
+    proc.stdout.readline.return_value = '{"ok":true,"full_text":"ja"}'
+    monkeypatch.setattr(daemon, "_rust_assets_ready", lambda: False)
+    with patch.object(daemon, "_spawn_python_worker_locked", return_value=(proc, "cpu")) as spawn, \
+            patch.object(daemon, "_ensure_reaper_locked"), patch("time.monotonic", return_value=10) as clock:
+        with daemon._lock:
+            assert daemon._ensure_worker_locked() is daemon._ensure_stt_worker_locked() is proc
+            spawn.assert_called_once()
+            clock.return_value += daemon.STT_IDLE_REAP_SECONDS + 1
+            assert daemon._exchange_locked(proc, {}) == {"ok": True, "full_text": "ja"}
+
+        def advance(timeout):
+            assert timeout == daemon.STT_IDLE_REAP_SECONDS
+            clock.return_value += timeout
+
+        with patch.object(daemon._lock, "wait", side_effect=advance), patch.object(daemon, "_terminate_proc") as stop:
+            daemon._reap_loop()
+            stop.assert_called_once_with(proc)
+    assert daemon._stt_proc is daemon._proc is None
+    assert not daemon._reaper_running
+
+
+@pytest.mark.parametrize("reply", ["", "invalid", "[]"])
+def test_failed_shared_worker_releases_both_pipes(tmp_path, reply):
+    from unittest.mock import Mock
+
+    daemon = LocalDutchWakeWordDaemon(tmp_path)
+    proc = Mock(stdin=io.StringIO(), stdout=io.StringIO(reply))
+    proc.poll.return_value = 1
+    daemon._stt_proc = proc
+    with daemon._lock:
+        assert daemon._exchange_locked(proc, {}) is None
+    assert daemon._stt_proc is None
+    assert proc.stdin.closed and proc.stdout.closed
+    proc.wait.assert_called_once()
+
+
+def test_malformed_startup_cannot_leave_recognizer_running(tmp_path):
+    daemon = LocalDutchWakeWordDaemon(tmp_path)
+    with patch("subprocess.Popen") as popen, patch.object(daemon, "_terminate_proc") as stop:
+        popen.return_value.stdout = io.StringIO("invalid")
+        assert daemon._start_worker(["offline"], "cpu") == (None, "")
+        stop.assert_called_once_with(popen.return_value)
+
+
+def test_closed_daemon_refuses_queued_wake_and_stt(tmp_path):
+    daemon = LocalDutchWakeWordDaemon(tmp_path)
+    daemon.close()
+    with daemon._lock, patch.object(daemon, "_start_worker") as start, \
+            patch.object(daemon, "_spawn_python_worker_locked") as spawn:
+        assert daemon._ensure_worker_locked() is None
+        assert daemon._ensure_stt_worker_locked() is None
+        start.assert_not_called()
+        spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["startup", "write", "read"])
+def test_worker_deadline_reaps_stalled_process_and_permits_recovery(tmp_path, phase):
+    import sys
+    import time
+
+    daemon = LocalDutchWakeWordDaemon(tmp_path)
+    daemon.REPLY_TIMEOUT_SECONDS = 0.15
+    ready = """print('{"ready":true}', flush=True)"""
+    script = "import time; time.sleep(8)"
+    if phase == "startup":
+        daemon.START_TIMEOUT_SECONDS = 0.15
+    else:
+        script = ready + "; " + script
+    with daemon._lock, patch.object(daemon, "_terminate_proc", wraps=daemon._terminate_proc) as stop:
+        started = time.monotonic()
+        stalled, _ = daemon._start_worker([sys.executable, "-c", script], "test")
+        if phase == "startup":
+            assert stalled is None
+            assert stop.call_args is not None
+            stalled = stop.call_args.args[0]
+        else:
+            assert stalled is not None
+            daemon._stt_proc = stalled
+            payload = {"pcm_b64": "x" * (800_000 if phase == "write" else 4)}
+            assert daemon._exchange_locked(stalled, payload) is None
+        assert time.monotonic() - started < 6
+        assert stalled is not None and stalled.poll() is not None
+        assert stalled.stdin is not None and stalled.stdin.closed
+        assert stalled.stdout is not None and stalled.stdout.closed
+        assert daemon._stt_proc is None
+
+        daemon.START_TIMEOUT_SECONDS = daemon.REPLY_TIMEOUT_SECONDS = 5
+        echo = ready + "; print(input(), flush=True)"
+        proc, _ = daemon._start_worker([sys.executable, "-c", echo], "test")
+        assert proc is not None
+        try:
+            assert daemon._exchange_locked(proc, {"ok": True}) == {"ok": True}
+        finally:
+            daemon._terminate_proc(proc)

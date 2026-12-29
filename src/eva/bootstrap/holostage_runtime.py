@@ -470,6 +470,17 @@ class HoloStageConversationActions:
         wants_woonkamer = any(t in {"woonkamer", "huiskamer", "beneden", "living"} for t in specific_tokens)
         non_room_tokens = [t for t in specific_tokens if t not in {"woonkamer", "huiskamer", "beneden", "living"}]
 
+        # Restrict before choosing, approving or pairing a device. A room assignment
+        # takes precedence over an old label, even when a specific screen is named.
+        if wants_woonkamer:
+            def in_living_room(device):
+                room = str(device.get("room_id") or "").strip().casefold()
+                if room not in {"", "algemeen", "unknown", "onbekend"}:
+                    return room in {"woonkamer", "huiskamer", "living", "beneden"}
+                label = f"{device.get('device_id', '')} {device.get('display_name', '')}".casefold()
+                return bool(set(re.split(r"[\W_]+", label)) & {"woonkamer", "huiskamer", "living", "beneden"})
+            cast_devs = [dev for dev in cast_devs if in_living_room(dev)]
+
         candidate_devs: list[dict[str, Any]] = []
         if non_room_tokens:
             scored_devs: list[tuple[int, dict[str, Any]]] = []
@@ -590,19 +601,7 @@ class HoloStageConversationActions:
             try_pool = [matched_dev]
         else:
             non_ignored = [d for d in candidate_devs if d.get("consent_status") != "ignored"]
-            if wants_woonkamer:
-                wk_only = [
-                    d
-                    for d in non_ignored
-                    if "woonkamer" in f"{d.get('device_id', '')} {d.get('display_name', '')}".casefold()
-                    or (
-                        str(d.get("room_id") or "").casefold() in {"woonkamer", "huiskamer", "living"}
-                        and not any(k in f"{d.get('device_id', '')} {d.get('display_name', '')}".casefold() for k in ("schuur", "buiten", "overkapping"))
-                    )
-                ]
-                try_pool = (wk_only or non_ignored)[:3]
-            else:
-                try_pool = non_ignored[:3]
+            try_pool = non_ignored[:3]
         last_offline_id = dev_id
         last_offline_label = dev_label
 

@@ -10,7 +10,7 @@ import sqlalchemy as sa
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict,
     external_timeline_scope,
-    PostgresOperationalTimeline,
+    PostgresOperationalTimeline, TimelineEvent,
 )
 from eva.application.delivery import (
     FanoutDeliveryError,
@@ -65,7 +65,7 @@ class PostgresFanoutDeliveryStore:
             )
             return "admitted"
         except CheckpointConflict:
-            durable = self._request(thread_id)
+            durable = self._request(self._timeline.events(thread_id))
             if durable != request:
                 raise FanoutDeliveryError("fan-out operation identity collision") from None
             return "already_admitted"
@@ -77,77 +77,93 @@ class PostgresFanoutDeliveryStore:
             operation_id=operation_id, requested_by=requested_by
         )
         events = self._timeline.events(thread_id)
-        if not events:
-            return None
-        return self._request(thread_id)
+        return self._request(events) if events else None
+
+    @staticmethod
+    def _request(events: tuple[TimelineEvent, ...]) -> FanoutDeliveryRequest:
+        if not events or events[0].event_type != "FANOUT_DELIVERY_ADMITTED":
+            raise FanoutDeliveryError("fan-out request does not exist")
+        return FanoutDeliveryRequest.from_payload(events[0].payload.get("data"))
+
+    def _history(self, request: FanoutDeliveryRequest):
+        thread_id = self._thread_id(request)
+        events = self._timeline.events(thread_id)
+        if self._request(events) != request:
+            raise FanoutDeliveryError("fan-out durable request differs")
+        return thread_id, events
+
+    @staticmethod
+    def _prepared(events: tuple[TimelineEvent, ...], recipient: str):
+        return [data for event in events if event.event_type == "FANOUT_RECIPIENT_PREPARED"
+                and isinstance(data := event.payload.get("data"), dict)
+                and data.get("recipient") == recipient]
+
+    @staticmethod
+    def _recorded(events: tuple[TimelineEvent, ...], wanted: set[str]) -> dict[str, FanoutRecipientReceipt]:
+        # Index a single validated history, never reuse the snapshot across operations.
+        recorded = {}
+        for event in events:
+            if event.event_type != "FANOUT_RECIPIENT_RECORDED":
+                continue
+            data = event.payload.get("data")
+            recipient = data.get("recipient") if isinstance(data, dict) else None
+            if isinstance(recipient, str) and recipient in wanted:
+                if recipient in recorded:
+                    raise FanoutDeliveryError("fan-out recipient has duplicate results")
+                recorded[recipient] = FanoutRecipientReceipt.from_payload(data)
+        return recorded
 
     def result_for(
         self, request: FanoutDeliveryRequest, recipient: str
     ) -> FanoutRecipientReceipt | None:
-        self._require_request(request)
-        matches = [
-            event
-            for event in self._timeline.events(self._thread_id(request))
-            if event.event_type == "FANOUT_RECIPIENT_RECORDED"
-            and isinstance(event.payload.get("data"), dict)
-            and event.payload["data"].get("recipient") == recipient
-        ]
-        if len(matches) > 1:
-            raise FanoutDeliveryError("fan-out recipient has duplicate results")
-        if not matches:
-            return None
-        return FanoutRecipientReceipt.from_payload(matches[0].payload.get("data"))
+        return self._recorded(self._history(request)[1], {recipient}).get(recipient)
+
+    def _revision(self, thread_id: str, events: tuple[TimelineEvent, ...]) -> int:
+        revision = self._timeline.load(thread_id).revision
+        if revision != len(events):
+            raise CheckpointConflict("fan-out history changed")
+        return revision
+
+    def _append_recipient(self, thread_id, events, request, recipient, stage, occurred_at, data):
+        try:
+            self._timeline.transition(
+                thread_id=thread_id,
+                expected_revision=self._revision(thread_id, events),
+                checkpoint_id=f"checkpoint:{thread_id}:recipient-{self._recipient_key(recipient)}-{stage}",
+                occurred_at=occurred_at, data=data,
+                event_type=f"FANOUT_RECIPIENT_{stage.upper()}",
+                phase=f"fanout_recipient_{stage}",
+                status="active", operation_id=request.operation_id,
+            )
+        except CheckpointConflict as error:
+            label = "preparation" if stage == "prepared" else "result"
+            raise FanoutDeliveryError(f"fan-out {label} raced another worker") from error
+        return stage
 
     def prepare(self, request: FanoutDeliveryRequest, recipient: str) -> str:
-        self._require_request(request)
+        thread_id, events = self._history(request)
         if recipient not in request.recipients:
             raise FanoutDeliveryError("fan-out recipient is outside request")
-        if self.result_for(request, recipient) is not None:
+        if self._recorded(events, {recipient}):
             return "already_recorded"
-        thread_id = self._thread_id(request)
         data = {
             "idempotency_key": request.idempotency_key(recipient),
             "message_sha256": request.message_sha256,
             "recipient": recipient,
             "request_sha256": request.request_sha256,
         }
-        existing = [
-            event
-            for event in self._timeline.events(thread_id)
-            if event.event_type == "FANOUT_RECIPIENT_PREPARED"
-            and isinstance(event.payload.get("data"), dict)
-            and event.payload["data"].get("recipient") == recipient
-        ]
+        existing = self._prepared(events, recipient)
         if existing:
-            if len(existing) != 1 or existing[0].payload.get("data") != data:
+            if existing != [data]:
                 raise FanoutDeliveryError("fan-out preparation differs")
             return "already_prepared"
-        state = self._timeline.load(thread_id)
-        try:
-            self._timeline.transition(
-                thread_id=thread_id,
-                expected_revision=state.revision,
-                checkpoint_id=(
-                    f"checkpoint:{thread_id}:recipient-"
-                    f"{self._recipient_key(recipient)}-prepared"
-                ),
-                occurred_at=datetime.now(tz=request.created_at.tzinfo).replace(
-                    microsecond=0
-                ),
-                data=data,
-                event_type="FANOUT_RECIPIENT_PREPARED",
-                phase="fanout_recipient_prepared",
-                status="active",
-                operation_id=request.operation_id,
-            )
-        except CheckpointConflict as error:
-            raise FanoutDeliveryError("fan-out preparation raced another worker") from error
-        return "prepared"
+        now = datetime.now(tz=request.created_at.tzinfo).replace(microsecond=0)
+        return self._append_recipient(thread_id, events, request, recipient, "prepared", now, data)
 
     def record(
         self, request: FanoutDeliveryRequest, receipt: FanoutRecipientReceipt
     ) -> str:
-        self._require_request(request)
+        thread_id, events = self._history(request)
         if (
             receipt.recipient not in request.recipients
             or receipt.idempotency_key
@@ -155,65 +171,33 @@ class PostgresFanoutDeliveryStore:
             or receipt.message_sha256 != request.message_sha256
         ):
             raise FanoutDeliveryError("fan-out receipt authority differs")
-        existing = self.result_for(request, receipt.recipient)
+        existing = self._recorded(events, {receipt.recipient}).get(receipt.recipient)
         if existing is not None:
             if existing != receipt:
                 raise FanoutDeliveryError("fan-out provider result changed")
             return "already_recorded"
-        thread_id = self._thread_id(request)
-        prepared = [
-            event
-            for event in self._timeline.events(thread_id)
-            if event.event_type == "FANOUT_RECIPIENT_PREPARED"
-            and isinstance(event.payload.get("data"), dict)
-            and event.payload["data"].get("recipient") == receipt.recipient
-        ]
-        if len(prepared) != 1:
+        if len(self._prepared(events, receipt.recipient)) != 1:
             raise FanoutDeliveryError("fan-out recipient was not durably prepared")
-        state = self._timeline.load(thread_id)
-        try:
-            self._timeline.transition(
-                thread_id=thread_id,
-                expected_revision=state.revision,
-                checkpoint_id=(
-                    f"checkpoint:{thread_id}:recipient-"
-                    f"{self._recipient_key(receipt.recipient)}-recorded"
-                ),
-                occurred_at=receipt.observed_at,
-                data=receipt.to_payload(),
-                event_type="FANOUT_RECIPIENT_RECORDED",
-                phase="fanout_recipient_recorded",
-                status="active",
-                operation_id=request.operation_id,
-            )
-        except CheckpointConflict as error:
-            raise FanoutDeliveryError("fan-out result raced another worker") from error
-        return "recorded"
+        return self._append_recipient(thread_id, events, request, receipt.recipient,
+                                      "recorded", receipt.observed_at, receipt.to_payload())
 
     def complete(self, request: FanoutDeliveryRequest) -> FanoutDeliveryResult:
-        self._require_request(request)
-        receipts = tuple(
-            self.result_for(request, recipient) for recipient in request.recipients
-        )
-        if any(item is None for item in receipts):
+        thread_id, events = self._history(request)
+        wanted = set(request.recipients)
+        recorded = self._recorded(events, wanted)
+        if len(recorded) != len(wanted):
             raise FanoutDeliveryError("fan-out delivery is not complete")
-        result = FanoutDeliveryResult(request, receipts)  # type: ignore[arg-type]
-        thread_id = self._thread_id(request)
-        completed = [
-            event
-            for event in self._timeline.events(thread_id)
-            if event.event_type == "FANOUT_DELIVERY_COMPLETED"
-        ]
+        result = FanoutDeliveryResult(request, tuple(recorded[r] for r in request.recipients))
+        completed = [event for event in events if event.event_type == "FANOUT_DELIVERY_COMPLETED"]
         if completed:
             if len(completed) != 1 or completed[0].payload.get("data") != (
                 result.to_payload()
             ):
                 raise FanoutDeliveryError("fan-out completion differs")
             return result
-        state = self._timeline.load(thread_id)
         self._timeline.transition(
             thread_id=thread_id,
-            expected_revision=state.revision,
+            expected_revision=self._revision(thread_id, events),
             checkpoint_id=f"checkpoint:{thread_id}:completed",
             occurred_at=max(item.observed_at for item in result.receipts),
             data=result.to_payload(),
@@ -223,16 +207,6 @@ class PostgresFanoutDeliveryStore:
             operation_id=request.operation_id,
         )
         return result
-
-    def _require_request(self, request: FanoutDeliveryRequest) -> None:
-        if self._request(self._thread_id(request)) != request:
-            raise FanoutDeliveryError("fan-out durable request differs")
-
-    def _request(self, thread_id: str) -> FanoutDeliveryRequest:
-        events = self._timeline.events(thread_id)
-        if not events or events[0].event_type != "FANOUT_DELIVERY_ADMITTED":
-            raise FanoutDeliveryError("fan-out request does not exist")
-        return FanoutDeliveryRequest.from_payload(events[0].payload.get("data"))
 
 
 __all__ = ["PostgresFanoutDeliveryStore"]

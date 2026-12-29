@@ -183,18 +183,12 @@ impl<'py> Cycle<'py> {
                 .getattr("output")?
                 .contains("independent_slot")?
         {
-            let text = self
-                .py
-                .import("eva.application.independent_work")?
-                .call_method1(
-                    "continue_group",
-                    (
-                        &self.turn,
-                        &self.receipts,
-                        &self.actions,
-                        self.ports.getattr("checkpoint")?,
-                    ),
-                )?;
+            let text = super::jobs::continue_group(
+                &self.turn,
+                &self.receipts,
+                &self.actions,
+                &self.ports.getattr("checkpoint")?,
+            )?;
             let guard = if factory.is_callable() {
                 factory.call1((&self.turn, self.tuple()?))?
             } else {
