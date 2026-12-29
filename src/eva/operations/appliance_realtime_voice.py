@@ -26,10 +26,8 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import signal
 import ssl
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -40,6 +38,7 @@ from uuid import uuid4
 from eva.application.guest_conversation import GUEST_INSTRUCTIONS, guest_session
 from eva.data_paths import model_provider_dir
 from eva.operations import realtime_voice_codec as voice_codec
+from eva.operations.voice_process import terminate_process_tree as _terminate_process_tree
 from eva.operations.voice_core_session import CoreTurns, media_instructions
 from eva.operations.realtime_dial import Dial, remaining, retire, send
 from eva.application.character_style import PRIVATE_FILE, profile_reader, personal_style, resolve_character
@@ -833,33 +832,6 @@ def build_openai_realtime_tools() -> list[dict[str, Any]]:
             },
         },
     ]
-
-
-def _terminate_process_tree(proc: subprocess.Popen[Any] | None, *, timeout_s: float = 1.8) -> None:
-    """Terminate a spawned `codex app-server` and its entire POSIX process group so zero orphans remain."""
-    if proc is None:
-        return
-    try:
-        if proc.poll() is None:
-            if os.name != "nt":
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except OSError:
-                    proc.terminate()
-            else:
-                proc.terminate()
-            try:
-                proc.wait(timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                if os.name != "nt":
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except OSError:
-                        proc.kill()
-                else:
-                    proc.kill()
-    except Exception:
-        pass
 
 
 @dataclass(frozen=True)

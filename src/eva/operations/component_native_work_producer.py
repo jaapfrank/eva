@@ -22,7 +22,6 @@ import re
 import shlex
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 from types import SimpleNamespace

@@ -4,7 +4,7 @@ import sqlalchemy as sa
 from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, operational_events
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
-from eva.application.procedure_references import ProcedureScope, VerifiedSaveSource, ProcedureReferenceRejected, verified_save_arguments
+from eva.application.procedure_references import VerifiedSaveSource, ProcedureReferenceRejected, verified_save_arguments
 from eva.application.conversation import ConversationConflict
 from eva.application.background_execution import authorize_background_dispatch, background_execution_namespace
 

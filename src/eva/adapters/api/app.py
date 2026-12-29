@@ -63,7 +63,6 @@ from eva.application.memory import (
 )
 from eva.application.memory_audience import (
     memory_audience_from_wire,
-    memory_audience_to_wire,
 )
 from eva.application.people_memory_overview import PeopleMemoryOverview
 from eva.contracts.workboard import WorkBoard

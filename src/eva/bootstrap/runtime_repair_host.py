@@ -4,7 +4,6 @@ This is invoked by fixed host code using docker exec, not a conversation/API
 tool. It never accepts Python, shell commands, model-selected settings or rights.
 """
 from contextlib import contextmanager
-from datetime import UTC, datetime
 import re
 
 import sqlalchemy as sa

@@ -10,20 +10,20 @@ import re
 
 from eva.application.background_execution import background_execution_namespace
 from eva.application.conversation import ConversationConflict
-from eva.contracts.base import validate_json_value
 from eva.contracts.canonical_json import canonical_sha256
 
+# Existing readers import these schema names here, including legacy archives.
 from eva.application.connector_receipts import (
-    LEGACY_SOURCE_RESPONSE_FIELDS,
-    MODEL_INLINE_BOUND,
+    LEGACY_SOURCE_RESPONSE_FIELDS as LEGACY_SOURCE_RESPONSE_FIELDS,
+    MODEL_INLINE_BOUND as MODEL_INLINE_BOUND,
     READER_PREFIX,
     SOURCE_RESPONSE_FIELDS,
-    _legacy_selection_schema,
+    _legacy_selection_schema as _legacy_selection_schema,
     ancestor_action_presentation,
     encode_connector_result as _encoded,
     retained_action_body,
     retained_source_navigation,
-    selection_schema,
+    selection_schema as selection_schema,
     stored_result_manifest,
 )
 

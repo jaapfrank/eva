@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 import fcntl
 import json
 import math
@@ -29,6 +29,7 @@ import secrets
 import threading
 from typing import Any, Iterator, TYPE_CHECKING
 
+from eva.application.household_head_settings import _iso, _parse_iso_offset as _parse_iso, _utc_now
 from eva.application.household_usage import daily_rows, record_usage
 
 if TYPE_CHECKING:
@@ -42,21 +43,6 @@ MAX_DAILY_BUCKETS = 30
 MAX_PRIOR_WINDOWS = 16
 SEVEN_DAYS_HOURS = 168.0
 REQUIRED_ACTIVE_DAYS = 7
-
-
-def _utc_now(now: datetime | None = None) -> datetime:
-    current = now or datetime.now(UTC)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=UTC)
-    return current.astimezone(UTC).replace(microsecond=0)
-
-
-def _iso(dt: datetime) -> str:
-    return dt.astimezone(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_iso(raw: str) -> datetime:
-    return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(UTC)
 
 
 def _normalize_release_id(raw: str | None) -> str:

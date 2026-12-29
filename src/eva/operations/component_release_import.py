@@ -8,7 +8,6 @@ attestations, not proof that a model's claim of improvement is correct.
 """
 from __future__ import annotations
 
-import argparse
 import ast
 import difflib
 import hashlib

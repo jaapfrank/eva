@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib import error, parse, request as urllib_request
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -34,6 +34,9 @@ from eva.application.orchestration import (
     ToolRequest,
 )
 from eva.contracts.base import JsonValue, validate_json_value
+
+if TYPE_CHECKING:
+    from eva.adapters.connectors.home_assistant_automations import HomeAssistantAutomationConfig
 
 
 _NAME = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -533,7 +536,62 @@ class _HomeAssistantResponseTooLarge(RuntimeError):
     pass
 
 
-class HomeAssistantToolAdapter:
+class _HomeAssistantJSON:
+    _config: HomeAssistantConfig | HomeAssistantAutomationConfig
+    _automation_response = False
+
+    async def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, JsonValue] | None = None,
+    ) -> JsonValue:
+        return await asyncio.to_thread(self._request_json_sync, method, path, payload)
+
+    def _request_json_sync(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, JsonValue] | None,
+    ) -> JsonValue:
+        body = None
+        if payload is not None:
+            validate_json_value(payload)
+            body = json.dumps(
+                payload,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        endpoint = f"{self._config.base_url.rstrip('/')}{path}"
+        request = urllib_request.Request(
+            endpoint,
+            data=body,
+            method=method,
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {self._config.token}",
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib_request.urlopen(
+            request, timeout=self._config.request_timeout_seconds
+        ) as response:
+            raw = response.read(1_048_577)
+            if len(raw) > 1_048_576:
+                if self._automation_response:
+                    raise RuntimeError("Home Assistant automation response is too large")
+                raise _HomeAssistantResponseTooLarge("Home Assistant response is too large")
+        if self._automation_response and not raw:
+            return None
+        decoded = json.loads(raw)
+        safe = _json_safe(decoded)
+        validate_json_value(safe)
+        return safe
+
+
+class HomeAssistantToolAdapter(_HomeAssistantJSON):
     def __init__(self, config: HomeAssistantConfig, *, household_inventory=None, capability_profile=None, device_context=None) -> None:
         self._config = config
         self._household_inventory = household_inventory
@@ -1109,53 +1167,6 @@ class HomeAssistantToolAdapter:
              "group_state_confirmed": observed == expected,
              "member_states": states, "unverified_member_ids": unverified,
              "guidance": "Report member uncertainty explicitly; do not repeat this group write automatically."})
-
-    async def _request_json(
-        self,
-        method: str,
-        path: str,
-        payload: dict[str, JsonValue] | None = None,
-    ) -> JsonValue:
-        return await asyncio.to_thread(self._request_json_sync, method, path, payload)
-
-    def _request_json_sync(
-        self,
-        method: str,
-        path: str,
-        payload: dict[str, JsonValue] | None,
-    ) -> JsonValue:
-        body = None
-        if payload is not None:
-            validate_json_value(payload)
-            body = json.dumps(
-                payload,
-                ensure_ascii=False,
-                allow_nan=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode()
-        endpoint = f"{self._config.base_url.rstrip('/')}{path}"
-        request = urllib_request.Request(
-            endpoint,
-            data=body,
-            method=method,
-            headers={
-                "Accept": "application/json",
-                "Authorization": f"Bearer {self._config.token}",
-                "Content-Type": "application/json",
-            },
-        )
-        with urllib_request.urlopen(
-            request, timeout=self._config.request_timeout_seconds
-        ) as response:
-            raw = response.read(1_048_577)
-            if len(raw) > 1_048_576:
-                raise _HomeAssistantResponseTooLarge("Home Assistant response is too large")
-        decoded = json.loads(raw)
-        safe = _json_safe(decoded)
-        validate_json_value(safe)
-        return safe
-
 
 def _light_group_fields(command):
     arguments = command.arguments

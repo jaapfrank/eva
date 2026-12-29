@@ -31,7 +31,6 @@ from eva.adapters.postgres.operational_timeline import (
 )
 from eva.adapters.postgres.people_memory_overview import PostgresPeopleMemoryOverview
 from eva.application.memory import ConversationMemoryDocument, MemoryRetentionReceipt
-from eva.application.memory_source_lifecycle import CompactedPrivateMemorySource
 from eva.application.people_memory_overview import PeopleMemoryOverviewError
 from eva.contracts.canonical_json import canonical_sha256
 

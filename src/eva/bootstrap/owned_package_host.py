@@ -62,9 +62,7 @@ def _execution_leaf(store, spec, owner):
 
 
 def current_package_origin(authority, origin, *, service=None, store=None, _connection=None, leaf=False):
-    from eva.adapters.postgres.current_catalog import delegated_work_runs as runs
     from eva.adapters.postgres.delegated_work import PostgresDelegatedWorkStore
-    from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
     from eva.adapters.postgres.work_source_retention import TaskSourceLoader
     from eva.providers.mcp_autonomy import _SourceTurnLoader
     from eva.adapters.postgres.conversation_journal import PostgresConversationJournal

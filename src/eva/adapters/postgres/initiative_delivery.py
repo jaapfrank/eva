@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from eva.application.free_will import ProactiveExpressionClaim
 from eva.adapters.postgres.operational_timeline import (
     PostgresOperationalTimeline, insert_initial_timeline_thread,
-    operational_checkpoints, operational_events, transition_timeline_thread,
+    operational_checkpoints, operational_events,
 )
 
 
@@ -34,7 +34,7 @@ class InitiativeCompletionDelivery:
                 (str(scope) + activation_id).encode()).digest()[:8], "big", signed=True)
             if not conn.scalar(sa.select(sa.func.pg_try_advisory_xact_lock(lock_id))):
                 return "idle"
-            c, e = operational_checkpoints.c, operational_events.c
+            c = operational_checkpoints.c
             activation = conn.execute(sa.select(operational_checkpoints).where(
                 c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
                 c.thread_id == activation_id)).one_or_none()

@@ -301,6 +301,20 @@ class AuthenticatedFoundSameReadback:
     authenticated: Literal[True]
 
 
+def envelope_comparisons(
+    candidate: EncryptedObjectCandidate, inspected: ObjectEnvelopeMetadata,
+) -> tuple[tuple[object, object, str], ...]:
+    """Compare the same six immutable fields during initial storage and recovery."""
+    return (
+        (candidate.binding, inspected.binding, "binding"),
+        (candidate.canonical_aad, inspected.canonical_aad, "canonical AAD"),
+        (candidate.ciphertext_sha256, inspected.ciphertext_sha256, "ciphertext SHA-256"),
+        (candidate.plaintext_sha256, inspected.plaintext_sha256, "plaintext SHA-256"),
+        (candidate.plaintext_byte_length, inspected.plaintext_byte_length, "plaintext length"),
+        (candidate.stored_envelope_byte_length, inspected.stored_envelope_byte_length, "stored envelope length"),
+    )
+
+
 def _require_candidate_metadata(
     candidate: EncryptedObjectCandidate,
     inspected: ObjectEnvelopeMetadata,
@@ -308,28 +322,7 @@ def _require_candidate_metadata(
 ) -> None:
     expected_hash = hashlib.sha256(expected_plaintext).hexdigest()
     comparisons = (
-        (candidate.binding, inspected.binding, "binding"),
-        (candidate.canonical_aad, inspected.canonical_aad, "canonical AAD"),
-        (
-            candidate.ciphertext_sha256,
-            inspected.ciphertext_sha256,
-            "ciphertext SHA-256",
-        ),
-        (
-            candidate.plaintext_sha256,
-            inspected.plaintext_sha256,
-            "plaintext SHA-256",
-        ),
-        (
-            candidate.plaintext_byte_length,
-            inspected.plaintext_byte_length,
-            "plaintext length",
-        ),
-        (
-            candidate.stored_envelope_byte_length,
-            inspected.stored_envelope_byte_length,
-            "stored envelope length",
-        ),
+        *envelope_comparisons(candidate, inspected),
         (candidate.plaintext_sha256, expected_hash, "plaintext SHA-256"),
         (
             candidate.plaintext_byte_length,

@@ -31,7 +31,7 @@ from eva.application.conversation import (
 )
 from eva.application.orchestration import ToolDispatchResult, ToolProofObservation, ToolRequest
 from eva.contracts.base import JsonValue
-from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+from eva.contracts.canonical_json import canonical_sha256
 from eva.application.schema_validation import validate_schema_value
 from eva.adapters.connectors.browser_autostart import ManagedBrowserAutostart, managed_browser_session_id
 

@@ -34,7 +34,7 @@ from eva.contracts.delegated_work import (
 from eva.contracts.delegated_digital_work import DelegatedHouseholdDigitalWorkSpec, DelegatedInitiativeDigitalWorkSpec
 from eva.contracts.workboard import WorkBoard
 from eva.application.delegated_work_delivery import PrivateWorkDestination
-from eva.application.initiative_execution import unstarted_profile_refresh, certified_preparation_evidence, valid_preparation_evidence
+from eva.application.initiative_execution import unstarted_profile_refresh, certified_preparation_evidence
 from eva.adapters.postgres.delegated_work_delivery import record_admission_destination
 
 principal_bindings = metadata.tables["eva_core.principal_bindings"]

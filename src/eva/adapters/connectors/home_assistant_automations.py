@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
-from decimal import Decimal
 import hashlib
-import json
 import re
-from typing import Any, Protocol
-from urllib import error, parse, request as urllib_request
+from typing import Protocol
+from urllib import error, parse
 
 from eva.application.orchestration import (
     ToolDispatchResult,
@@ -24,6 +21,7 @@ from eva.application.conversation import (
     ConversationToolPreparation,
     ConversationTurn,
 )
+from eva.adapters.connectors.home_assistant import _HomeAssistantJSON
 from eva.adapters.connectors.home_assistant_automation_config import (
     advanced_automation,
     advanced_state_automation,
@@ -344,7 +342,9 @@ def acceptance_automation(automation_id: str) -> dict[str, JsonValue]:
     }
 
 
-class HomeAssistantAutomationAdapter:
+class HomeAssistantAutomationAdapter(_HomeAssistantJSON):
+    _automation_response = True
+
     def __init__(self, config: HomeAssistantAutomationConfig) -> None:
         self._config = config
 
@@ -436,52 +436,6 @@ class HomeAssistantAutomationAdapter:
         )
         if not isinstance(value, dict):
             raise RuntimeError("Home Assistant automation config is invalid")
-        return value
-
-    async def _request_json(
-        self,
-        method: str,
-        path: str,
-        payload: dict[str, JsonValue] | None = None,
-    ) -> JsonValue:
-        return await asyncio.to_thread(self._request_json_sync, method, path, payload)
-
-    def _request_json_sync(
-        self,
-        method: str,
-        path: str,
-        payload: dict[str, JsonValue] | None,
-    ) -> JsonValue:
-        body = None
-        if payload is not None:
-            validate_json_value(payload)
-            body = json.dumps(
-                payload,
-                ensure_ascii=False,
-                allow_nan=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode()
-        request = urllib_request.Request(
-            f"{self._config.base_url.rstrip('/')}{path}",
-            data=body,
-            method=method,
-            headers={
-                "Accept": "application/json",
-                "Authorization": f"Bearer {self._config.token}",
-                "Content-Type": "application/json",
-            },
-        )
-        with urllib_request.urlopen(
-            request, timeout=self._config.request_timeout_seconds
-        ) as response:
-            raw = response.read(1_048_577)
-            if len(raw) > 1_048_576:
-                raise RuntimeError("Home Assistant automation response is too large")
-        if not raw:
-            return None
-        value = _json_safe(json.loads(raw))
-        validate_json_value(value)
         return value
 
 
@@ -637,18 +591,6 @@ def _optional_string(value: JsonValue) -> str | None:
 
 def _optional_integer(value: JsonValue) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _json_safe(value: Any) -> JsonValue:
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        return int(value) if value.is_integer() else format(Decimal(str(value)), "f")
-    if isinstance(value, list):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    return str(value)
 
 
 __all__ = [

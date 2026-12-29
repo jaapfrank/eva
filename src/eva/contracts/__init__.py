@@ -46,6 +46,7 @@ def __dir__():
 __all__ = [
     "CANONICAL_JSON_PROFILE",
     "CONTRACT_REGISTRY",
+    "contract_reader",
     "JSON_SAFE_INTEGER_MAX",
     "MAX_CONTRACT_BYTES",
     "ContractModel",

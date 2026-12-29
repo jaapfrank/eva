@@ -17,7 +17,6 @@ import secrets
 import shutil
 import socket
 import ssl
-import stat
 import subprocess
 import sys
 import threading
@@ -46,7 +45,6 @@ from eva.application.appliance_setup import (
     HARDWARE_TIERS,
     MODULE_CATALOG,
     HardwareTier,
-    ProactivityLevel,
     build_budget_for_tier,
     build_character_soul_markdown,
     get_character_preset,
@@ -65,7 +63,7 @@ from eva.application.soul_markdown import (
     soul_markdown_to_draft,
 )
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
-from eva.contracts.runtime_budget import RuntimeResourceBudget, RuntimeResourceBudgetError
+from eva.contracts.runtime_budget import RuntimeResourceBudget
 from eva.operations.identity_pack_lifecycle import IdentityPackLifecycleError, bootstrap_identity_authority
 from eva.operations.appliance_core_reply import PROVIDER_RATE_LIMITED, read_core_reply, spoken_result, unconfirmed_reply_message
 from eva.application.character_style import PRIVATE_FILE, STYLE_FILE, humour_axis, public_axes
@@ -99,8 +97,7 @@ from eva.operations.installer_identity_storage import (
     atomic_write_private,
     read_private_artifact,
 )
-from eva.operations.installer_safety import owner_only_lock, require_owner_only_directory
-from eva.operations.model_credentials import build_access_lease
+from eva.operations.installer_safety import require_owner_only_directory
 from eva.operations.model_provider_settings import (
     MODEL_PROVIDER_PRESETS,
     ModelProviderSettings,
@@ -9265,7 +9262,6 @@ class ApplianceSetupService:
         base_origin: str | None = None,
     ) -> dict[str, Any]:
         """Wake Eva's executive mind to independently research, browse, build in her Atelier, and log her real thoughts."""
-        from zoneinfo import ZoneInfo
 
         if isinstance(payload, Mapping):
             focus_hint = str(payload.get("focus_hint") or focus_hint).strip()

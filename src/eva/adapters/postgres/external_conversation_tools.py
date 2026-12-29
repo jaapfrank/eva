@@ -339,7 +339,7 @@ class PostgresExternalConversationTools:
         self._authorize(turn)
         if getattr(self._provider, "supports_stored_results", False) and call.name == "use_connector_tool":
             from eva.adapters.postgres.connector_results import (
-                ConnectorResults, ConnectorSelectionError, READER_PREFIX, selection_schema,
+                READER_PREFIX,
             )
             from eva.providers.mcp_discovery import _arguments
             reader, arguments = _arguments(call)

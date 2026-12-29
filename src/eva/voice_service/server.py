@@ -12,7 +12,6 @@ from pathlib import Path
 from uuid import uuid4
 from urllib.parse import urlsplit
 
-import httpx
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from livekit import api, rtc
@@ -21,7 +20,7 @@ from livekit.plugins import silero
 
 from eva.adapters.connectors.home_assistant_voice import HomeAssistantSpeechInput, HomeAssistantSpeechOutput
 from eva.voice_service.agent import BridgeState, CoreClient, EvaAgent, authorize_saved_return
-from eva.voice_service.media import HomeAssistantSTT, HomeAssistantTTS, home_assistant_ice_servers, streaming_speech_output
+from eva.voice_service.media import HomeAssistantSTT, home_assistant_ice_servers, streaming_speech_output
 from eva.voice_service.lifecycle import SessionLease
 
 
