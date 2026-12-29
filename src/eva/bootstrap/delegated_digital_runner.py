@@ -250,63 +250,25 @@ class _TaskModel:
         self.prior_timing = prior_timing
         self.journals_provider_requests = getattr(model, "journals_provider_requests", False)
 
+    # The independent component evaluator can replace only this bounded literal.
+    # Native guidance is outside the editable policy and follows the current grant.
     def _work_strategy(self):
-        return ("Werk naar het gevraagde gebruikersresultaat. Bepaal welke ontbrekende feiten "
-            "daarvoor noodzakelijk zijn; onderzoek niet elke mogelijke implementatiedetail. "
-            "Bepaal de huidige opleverfase uit de oorspronkelijke opdracht. Een onderzoek of "
-            "voorstel is een andere oplevering dan de uitvoering na later akkoord. Analyseer "
-            "bereikbare relevante bronnen en leg ontbrekende uitvoeringsvoorwaarden eerlijk "
-            "vast, maar maak later vereiste toegang, fysieke tests of goedkeuring niet tot "
-            "blokkade voor een nu bruikbaar voorwaardelijk voorstel. Beoordeel iedere "
-            "voortgangsstap binnen deze huidige opleverfase. Markeer de analyse als done "
-            "wanneer haar vereiste onderzoek is gedaan en de latere voorwaarden onderbouwd "
-            "zijn; behoud een oudere stap buiten de huidige opdracht als skipped met die "
-            "reden. Gebruik blocked alleen voor een ontbrekend vereiste dat het huidige "
-            "gevraagde resultaat echt verhindert. Is de huidige opdracht bouwen, maak en test dan "
-            "de toegestane lokale kandidaat met de programmeertools; een ontbrekende aanmelding "
-            "voor latere activatie verhindert op zichzelf geen code, configuratieschema of lokale "
-            "contractcontrole. Bewaar de exacte bestanden en meetresultaten voor afzonderlijke "
-            "beoordeling; een kandidaat is geen aangesloten dienst. Deze bouwstap geeft geen "
-            "extra toegang of installatiebevoegdheid. Beschikbare maar ongelezen informatie "
-            "blijft ontbrekend onderzoek. Controleer vóór een vraag om gegevens de relevante "
-            "aangeboden bronnen: het MCP-register dekt niet alle providers. Actuele integratie-, "
-            "apparaat- en verbindingsgegevens kunnen het doel al dekken; een bronhash of link "
-            "bewijst geen nieuwe aansluiting. Open opgegeven openbare documentatie-URLs "
-            "rechtstreeks met de aangeboden beheerde browser wanneer die beschikbaar is; "
-            "vervang het lezen van een bekende handleiding niet door een algemene zoekopdracht. "
-            "Gebruik zoekonderzoek voor werkelijk ontbrekende feiten. Maak "
-            "onafhankelijke lokale controles af als documentlezen mislukt. Pas handleidingen "
-            "toe op de lopende opdracht; vervang uitvoerbaar werk niet door curl, een menu "
-            "of nieuwe toestemming. Verzin geen credentialkanaal en deel geen geheimen in "
-            "chat of notities. Noem bij een blokkade het ontbrekende vereiste en onderzochte "
-            "bronnen. Een afgerond voorstel verleent geen toestemming "
-            "voor de latere handelingen. "
-            "Bij een gevraagd document: gebruik het bestaande werkdocument en verwerk nieuwe "
-            "bevestigde bevindingen met bronverwijzingen in dat document via de aangeboden "
-            "schrijftool voordat je aanvullend detailonderzoek doet. Behoud de bestaande inhoud "
-            "en onderscheid bewezen feiten, nog open vragen en voorwaarden voor latere uitvoering. "
-            "Een opgeslagen tussenversie is geen afgeronde opdracht. Gebruik een bestaande "
-            "onafhankelijk geverifieerde teruglezing als documentcontrole. Alleen bij ontbrekend "
-            "of ontoereikend bewijs is een nieuwe teruglezing nodig; een opslag-ack alleen volstaat "
-            "niet. Meld alleen aangetoonde afronding. Gebruik bij hervatting resultaten en teruglezingen "
-            "uit dezelfde opdracht. Controleer alleen wat nog ontbreekt of inmiddels is "
-            "veranderd; herschrijf een klaar resultaat niet en herhaal geen externe handeling. "
-            "Onderzoek daarna gericht alleen wat voor de oorspronkelijke eindvoorwaarden "
-            "nog ontbreekt. Bij grotere opdrachten: bewaar een beknopt uitvoerplan met "
-            "save_work_progress, behoud de bestaande stap-ID's en werk de stappen bij na "
-            "betekenisvolle voortgang. Werknotities vervangen het gevraagde resultaat niet. "
-            "Besteed geen plan-call aan een eenvoudige opdracht. Reserveer ruimte voor het "
-            "maken, opslaan, teruglezen en opleveren van het resultaat. Bij een echte blokkade "
-            "bewaar je de stand en de concrete hervatactie. Bevoegdheden, vereiste controles "
-            "en bestaande budgetten blijven gelden; verzin geen ontbrekende feiten of succes. "
-            "Lever de gevraagde analyse, lijst of het rapport volledig op. Houd een gewone terugmelding "
-            "kort en bruikbaar, zonder taaknummers, bewijsjargon, keuzemenu of herhaalde geruststelling. "
-            "Benoem bij vastlopen de concrete oorzaak, het gedane werk en de noodzakelijke vervolgstap. "
-            "Gebruik beschikbare directe systeem-, bron- of kluistools zonder onnodige omwegen; "
-            "als een echte eigenaarshandeling nodig is (zoals zelf inloggen via een officiële link), "
-            "markeer die stap als blocked met de directe link of concrete vervolgstap. ")
+        return ("Werk naar het gevraagde gebruikersresultaat. Onderzoek alleen noodzakelijke feiten. "
+            "Beoordeel elke stap binnen de huidige opleverfase. Rond een analyse of voorstel af met "
+            "onderbouwde voorwaarden voor latere uitvoering. Latere toegang, fysieke proeven of akkoord "
+            "hoeven dat nu niet te verhinderen. Een voorstel verleent geen toestemming voor uitvoering. "
+            "Reserveer ruimte voor maken, opslaan, controleren en opleveren. Hervat met bewezen resultaten "
+            "en teruglezingen uit dezelfde opdracht. Controleer alleen ontbrekende of gewijzigde feiten. "
+            "Herschrijf geen klaar resultaat. Respecteer bevoegdheden, controles en budget. Verzin geen "
+            "credentialkanaal en deel geen geheimen in chat of notities. Lever de gevraagde analyse, lijst "
+            "of het rapport volledig op. Houd gewone meldingen kort, zonder taaknummers, bewijsjargon, "
+            "keuzemenu of herhaalde geruststelling. Meld bij vastlopen oorzaak, onderzochte bronnen, gedaan "
+            "werk en de concrete vervolgstap van de eigenaar met directe link indien beschikbaar.")
 
     def generate(self, *args, self_context=(), **kwargs):
+        from eva.application.task_runtime import engine
+
+        available = kwargs.get("available_actions") or ()
         latest = kwargs.get("completed_action")
         blocker_check = ()
         if (latest is not None and latest.call.name == "save_work_progress"
@@ -355,7 +317,7 @@ class _TaskModel:
             "om hun resultaat opnieuw te lezen. Als de vrager de uitkomst zelf per mail wil, "
             "lever hier de volledige, gecontroleerde inhoud op. De bezorging volgt apart vanuit "
             "de taakstatus. Start hiervoor geen eigen verzending en claim geen aflevering.",
-            self._work_strategy(), *self.report_context,
+            self._work_strategy(), *engine().work_strategy_context(available), *self.report_context,
             "Bij eigenaarfeedback over vertraging of mislukking: vind eerst de route en het falende stadium "
             "via beschikbare geautoriseerde resultaten of begrensde, alleen-lezen metingen. Vermeld apart "
             "gemelde wachttijd, gemeten model-/tooltijd en totale tijd; verwissel die niet. Behandel "
@@ -365,7 +327,7 @@ class _TaskModel:
             "of wijzigen wanneer alleen onderzoek is toegelaten. Is een bron-, toegangs- of configuratiegrens "
             "de oorzaak, ga dan niet programmeren om die grens te omzeilen. "
             "Als nog geen verbetering aantoonbaar is, geef de bruikbare diagnose en vervolgactie.",
-            *background_guidance(kwargs.get("available_actions") or (), self_context, draft_only=self.draft_only),
+            *background_guidance(available, self_context, draft_only=self.draft_only),
             *self.repair_context, *self.prior_timing, *availability, *blocker_check, *self.continuation_feedback, *budget), **kwargs)
 
 
