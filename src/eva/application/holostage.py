@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 import fcntl
 import hashlib
 import hmac
@@ -34,7 +34,9 @@ from urllib.parse import urlsplit
 from eva.data_paths import core_model_provider_dir
 from eva.application.biometric_presence import BiometricPresenceFusion
 from eva.application.home_proprioception import HomeProprioceptionManager, is_safe_lan_ipv4
-from eva.application.household_head_settings import HouseholdHeadSettings, _clean_text
+from eva.application.household_head_settings import (
+    HouseholdHeadSettings, _clean_text, _ensure_household_dir, _iso, _parse_iso_offset as _parse_iso, _utc_now,
+)
 from eva.contracts.holostage import (
     ShoppingListItem,
     StageCardKind,
@@ -74,21 +76,6 @@ _REMOVE_SHOPPING_RE = re.compile(
     r"\b(?:haal|verwijder|streep)\s+(.{1,200}?)\s+(?:van|uit|door\s+op)\s+(?:de\s+)?boodschappen(?:lijst|lijstje)?\b",
     re.IGNORECASE,
 )
-
-
-def _utc_now(now: datetime | None = None) -> datetime:
-    current = now or datetime.now(UTC)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=UTC)
-    return current.astimezone(UTC).replace(microsecond=0)
-
-
-def _iso(dt: datetime) -> str:
-    return dt.astimezone(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_iso(raw: str) -> datetime:
-    return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(UTC)
 
 
 def _strip_markdown_for_speech(text: str) -> str:
@@ -143,15 +130,9 @@ class HoloStageManager:
                 self._SHARED_BIOMETRICS.move_to_end(key)
         self.biometrics = bio
 
-    def _ensure_dir(self) -> None:
-        created = not self.directory.exists()
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if created:
-            os.chmod(self.directory, 0o700)
-
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        self._ensure_dir()
+        _ensure_household_dir(self.directory)
         fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)

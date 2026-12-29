@@ -18,10 +18,6 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows host preflight
-    fcntl = None  # type: ignore[assignment]
 import hashlib
 from importlib import import_module
 import json
@@ -34,7 +30,9 @@ import threading
 from typing import Any, Iterator, Literal
 
 from eva.data_paths import runtime_data_dir
-from eva.application.household_head_settings import HouseholdHeadSettings
+from eva.application.household_head_settings import (
+    HouseholdHeadSettings, _household_lock, _iso, _parse_iso_offset as _parse_iso,
+)
 from eva.contracts.holostage import BiometricFrameFaceInput, VisitorClassification, VisitorReviewEntry
 
 FACE_EVIDENCE_KIND = "face_tracklet_candidate_not_authentication"
@@ -75,14 +73,6 @@ def _utc_now(now: datetime | None = None) -> datetime:
     if current.tzinfo is None:
         current = current.replace(tzinfo=UTC)
     return current.astimezone(UTC)
-
-
-def _iso(dt: datetime) -> str:
-    return dt.astimezone(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_iso(raw: str) -> datetime:
-    return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(UTC)
 
 
 def _clean_source_id(value: str, fallback: str = "camera.stage") -> str:
@@ -275,26 +265,8 @@ class LocalSpeakerBiometrics:
         self.state_file = self.directory / "biometric-voiceprints.json"
         self.lock_file = self.directory / ".biometric-voiceprints.lock"
 
-    def _ensure_dir(self) -> None:
-        created = not self.directory.exists()
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if created:
-            os.chmod(self.directory, 0o700)
-
-    @contextmanager
-    def _locked(self) -> Iterator[None]:
-        self._ensure_dir()
-        fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+    def _locked(self):
+        return _household_lock(self.directory, self.lock_file)
 
     def _active_household_map(self, now: datetime) -> dict[str, dict[str, Any]]:
         return self._active_members(self.household_settings.status(now=now))
@@ -766,26 +738,8 @@ class BiometricPresenceFusion:
         self._gaze_engaged_until: datetime | None = None
         self._last_visitor_by_source: dict[str, tuple[str, datetime]] = {}
 
-    def _ensure_dir(self) -> None:
-        created = not self.directory.exists()
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if created:
-            os.chmod(self.directory, 0o700)
-
-    @contextmanager
-    def _visitor_locked(self) -> Iterator[None]:
-        self._ensure_dir()
-        fd = os.open(str(self.visitor_lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+    def _visitor_locked(self):
+        return _household_lock(self.directory, self.visitor_lock_file)
 
     def _resolve_person_label(
         self, raw_label: str | None, *, now: datetime

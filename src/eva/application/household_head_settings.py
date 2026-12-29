@@ -110,6 +110,33 @@ def _parse_iso(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
+def _parse_iso_offset(raw: str) -> datetime:
+    return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(UTC)
+
+
+def _ensure_household_dir(directory: Path) -> None:
+    created = not directory.exists()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if created:
+        os.chmod(directory, 0o700)
+
+
+@contextmanager
+def _household_lock(directory: Path, lock_file: Path) -> Iterator[None]:
+    _ensure_household_dir(directory)
+    fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _clean_text(value: str, *, field_name: str, max_len: int) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field_name} moet tekst zijn")
@@ -202,26 +229,8 @@ class HouseholdHeadSettings:
         m.setdefault("updated_at", now_str)
         return m, changed
 
-    def _ensure_private_directory(self) -> None:
-        created = not self.directory.exists()
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if created:
-            os.chmod(self.directory, 0o700)
-
-    @contextmanager
-    def _locked(self) -> Iterator[None]:
-        self._ensure_private_directory()
-        fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+    def _locked(self):
+        return _household_lock(self.directory, self.lock_file)
 
     def _default_state(self, now: datetime) -> dict[str, Any]:
         now_str = _iso(now)
@@ -347,7 +356,7 @@ class HouseholdHeadSettings:
         return raw
 
     def _write_unlocked(self, state: dict[str, Any]) -> None:
-        self._ensure_private_directory()
+        _ensure_household_dir(self.directory)
         tmp_path = self.directory / f".household-head-state.{secrets.token_hex(6)}.tmp"
         encoded = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
         fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

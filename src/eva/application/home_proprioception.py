@@ -15,10 +15,9 @@ import ast
 import asyncio
 import base64
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 import fcntl
 import hashlib
-import hmac
 import http.client
 import ipaddress
 import json
@@ -27,6 +26,7 @@ import os
 from pathlib import Path
 
 from eva.application import restricted_steps
+from eva.application.household_head_settings import _iso, _parse_iso, _utc_now
 from eva.data_paths import core_model_provider_dir
 import re
 import secrets
@@ -122,21 +122,6 @@ ROOM_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("gang", ("gang", "hal", "voordeur", "entree")),
     ("tuin_buiten", ("tuin", "buiten", "schutting", "overkapping", "schuur", "palmboom")),
 )
-
-
-def _utc_now(now: datetime | None = None) -> datetime:
-    current = now or datetime.now(UTC)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=UTC)
-    return current.astimezone(UTC).replace(microsecond=0)
-
-
-def _iso(dt: datetime) -> str:
-    return dt.astimezone(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_iso(value: str) -> datetime:
-    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
 def _slugify(value: str, *, max_len: int = 40) -> str:
