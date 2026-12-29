@@ -98,3 +98,15 @@ def direct_candidates(text, descriptors, available, completed, prior=(), *, conv
     return frozenset(native_text().direct_tools(
         text, descriptors, available, completed, prior, conversation_id, history, deferred, private_voice,
     ))
+
+
+def phase_catalog(names, discoverable, receipts, preferred, background, context):
+    """Match instructions to the tools visible in this phase without changing grants."""
+    from eva.adapters.local_tokenizer import native_text
+    from eva.providers.home_assistant_policy import visible_guidance
+
+    offered, guidance = native_text().compact_catalog(
+        names, discoverable, receipts, preferred, background=background)
+    if guidance and not receipts and preferred is not None and not background:
+        context = visible_guidance(context, offered)
+    return offered, guidance, context

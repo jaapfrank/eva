@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, ordinary_length, native_text
-from eva.adapters.model.tool_namespaces import direct_tool_hints, preference_for_turn, presentation_rules
+from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, ordinary_length
+from eva.adapters.model.tool_namespaces import direct_tool_hints, phase_catalog, preference_for_turn, presentation_rules
 from eva.adapters.model.conditional_goals import CREATE as CREATE_GOAL, goal_tools, goal_guidance
 from eva.application.character_style import PRIVATE_FILE, profile_reader, dialogue_direction, has_selected_style, personal_style, resolve_character
 from eva.adapters.model.private_contact import conversation_prompt, spoken_message, DIRECT_REPLY, FIRST_CHOICE, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
@@ -1692,15 +1692,8 @@ class PydanticConversationModel:
         background = bool(receipts) and background_execution_namespace(turn) is not None
         checkpoint_due = engine().research_checkpoint_due(
             receipts, available_actions, archived_job=background and archive is not None)
-        available_actions, discovery_guidance = native_text().compact_catalog(
-            available_actions, self._discoverable_action_names, receipts, preferred,
-            background=background)
-        if discovery_guidance and not receipts and preferred is not None and not background:
-            # Providers prepare their instructions before native tool selection.
-            # Preserve live state and user context, removing only the exact static
-            # instructions of deferred actions. Discovery restores both together.
-            from eva.providers.home_assistant_policy import visible_guidance
-            self_context = visible_guidance(self_context, available_actions)
+        available_actions, discovery_guidance, self_context = phase_catalog(
+            available_actions, self._discoverable_action_names, receipts, preferred, background, self_context)
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
         offer_memory = not guest and not social and (not receipts or all(
             receipt.call.name == SPEAK_DESCRIPTOR.name for receipt in receipts))
