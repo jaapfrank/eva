@@ -22,6 +22,10 @@ class CameraSnapshot:
 
     def __post_init__(self) -> None:
         data = self.data
+        # Freeze mutable provider buffers before validating and sharing a digest.
+        if type(data) is not bytes and len(data) <= 2_097_152:
+            data = bytes(data)
+            object.__setattr__(self, "data", data)
         valid = (
             (self.content_type == "image/jpeg" and data.startswith(b"\xff\xd8\xff"))
             or (self.content_type == "image/png" and data.startswith(b"\x89PNG\r\n\x1a\n"))
@@ -29,11 +33,6 @@ class CameraSnapshot:
         )
         if not valid or len(data) > 2_097_152:
             raise RuntimeError("camera response does not match its image media type or size limit")
-
-        # Freeze mutable provider buffers before sharing one digest between
-        # observation, recognition, vision and the private snapshot archive.
-        if type(data) is not bytes:
-            object.__setattr__(self, "data", bytes(data))
 
     @property
     def sha256(self) -> str:

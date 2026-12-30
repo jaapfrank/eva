@@ -16,8 +16,16 @@ except ImportError:  # pragma: no cover - Windows preflight
 
 def private_directory(directory: Path, *, tighten: bool = True) -> None:
     """Never follow a symlink when enforcing permissions on the state directory."""
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = directory.lstat()
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        if directory == directory.parent:
+            raise
+        # pathlib's parents=True would create intermediate directories with
+        # the default mode. Do not chmod existing application ancestors.
+        private_directory(directory.parent, tighten=False)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode):
         raise PermissionError("private state directory must be a real directory")
     if tighten and info.st_mode & 0o077:
