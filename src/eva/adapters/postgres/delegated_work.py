@@ -3,6 +3,7 @@
 from __future__ import annotations
 from eva.contracts.timestamps import parse_utc_timestamp as _parse_timestamp
 
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 import re
 import hashlib
@@ -40,6 +41,7 @@ from eva.adapters.postgres.delegated_work_delivery import record_admission_desti
 principal_bindings = metadata.tables["eva_core.principal_bindings"]
 principals = metadata.tables["eva_core.principals"]
 
+OPEN_STATES = frozenset({"admitted", "call_started"})
 _HOUSEHOLD_WORK_TYPES = (DelegatedHouseholdResearchSpec, DelegatedHouseholdDigitalWorkSpec)
 
 
@@ -380,6 +382,12 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
     ) -> None:
         """Fail startup before chat can advertise a stale delegated authority."""
 
+        with self._owner_read(owner_principal_id, principal_binding_id):
+            pass
+
+    @contextmanager
+    def _owner_read(self, owner_principal_id: UUID, principal_binding_id: UUID) -> Iterator[sa.Connection]:
+        """Keep both FOR SHARE locks through all checks on this read."""
         with self._engine.connect() as connection:
             transaction = connection.begin()
             try:
@@ -389,6 +397,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                     owner_principal_id=owner_principal_id,
                     principal_binding_id=principal_binding_id,
                 )
+                yield connection
             finally:
                 transaction.rollback()
 
@@ -1366,13 +1375,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
             selected = connection.scalar(
                 sa.select(delegated_work_runs.c.work_id)
                 .where(
-                    delegated_work_runs.c.tenant_id == self._scope_value.tenant_id,
-                    delegated_work_runs.c.installation_id
-                    == self._scope_value.installation_id,
-                    delegated_work_runs.c.spec_payload["audience"].astext == "private",
-                    delegated_work_runs.c.owner_principal_id == owner_principal_id,
-                    delegated_work_runs.c.principal_binding_id
-                    == principal_binding_id,
+                    *self._private_work_scope(owner_principal_id, principal_binding_id),
                     delegated_work_runs.c.state.in_(
                         ("admitted", "call_started", "stopped")
                     ),
@@ -1394,6 +1397,40 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 )
             return selected
 
+    def _private_work_scope(self, owner_principal_id: UUID, principal_binding_id: UUID):
+        """Narrow a scoped query to the verified owner's private work."""
+        c = delegated_work_runs.c
+        return (
+            c.tenant_id == self.scope.tenant_id,
+            c.installation_id == self.scope.installation_id,
+            c.owner_principal_id == owner_principal_id,
+            c.principal_binding_id == principal_binding_id,
+            c.spec_payload["audience"].astext == "private",
+        )
+
+    def _authorize_loaded(self, connection: sa.Connection, loaded: StoredDelegatedWork, *,
+                          owner_principal_id: UUID, principal_binding_id: UUID,
+                          household_origin=None, household_continuation_execution_id: str | None = None,
+                          household_request_origin=None, household_delivery_binding=None,
+                          household_read_origin=None, household_explicit_delivery=False) -> StoredDelegatedWork:
+        """Check each validated payload under the transaction's owner binding."""
+        if household_explicit_delivery and (household_delivery_binding is None or household_read_origin is not None):
+            raise DelegatedWorkConflict("explicit household output requires its retained delivery binding")
+        if household_read_origin is not None:
+            if any(value is not None for value in (household_continuation_execution_id,
+                    household_request_origin, household_delivery_binding)):
+                raise DelegatedWorkConflict("household read paths cannot be combined")
+            self._authorize_household_request(loaded, connection, origin=household_origin,
+                request_origin=household_read_origin, read_only=True)
+        else:
+            self._authorize_household_access(loaded, connection, origin=household_origin,
+                execution_id=household_continuation_execution_id, request_origin=household_request_origin,
+                delivery_binding=household_delivery_binding, explicit_delivery=household_explicit_delivery)
+        if (loaded.spec.owner_principal_id != str(owner_principal_id)
+                or loaded.spec.principal_binding_id != str(principal_binding_id)):
+            raise DelegatedWorkNotFound("delegated work is absent")
+        return loaded
+
     def load(
         self,
         work_id: str,
@@ -1407,35 +1444,35 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
         household_read_origin=None,
         household_explicit_delivery=False,
     ) -> StoredDelegatedWork:
-        with self._engine.connect() as connection:
-            transaction = connection.begin()
-            try:
-                self._scope(connection)
-                self._validate_owner_binding(
-                    connection,
-                    owner_principal_id=owner_principal_id,
-                    principal_binding_id=principal_binding_id,
-                )
-                loaded = self._load_locked(connection, work_id)
-                if household_explicit_delivery and (household_delivery_binding is None or household_read_origin is not None):
-                    raise DelegatedWorkConflict("explicit household output requires its retained delivery binding")
-                if household_read_origin is not None:
-                    if any(value is not None for value in (household_continuation_execution_id,
-                            household_request_origin, household_delivery_binding)):
-                        raise DelegatedWorkConflict("household read paths cannot be combined")
-                    self._authorize_household_request(loaded, connection, origin=household_origin,
-                        request_origin=household_read_origin, read_only=True)
-                else:
-                    self._authorize_household_access(loaded, connection, origin=household_origin,
-                        execution_id=household_continuation_execution_id, request_origin=household_request_origin,
-                        delivery_binding=household_delivery_binding, explicit_delivery=household_explicit_delivery)
-                if loaded.spec.owner_principal_id != str(
-                    owner_principal_id
-                ) or loaded.spec.principal_binding_id != str(principal_binding_id):
-                    raise DelegatedWorkNotFound("delegated work is absent")
-                return loaded
-            finally:
-                transaction.rollback()
+        with self._owner_read(owner_principal_id, principal_binding_id) as connection:
+            loaded = self._load_locked(connection, work_id)
+            return self._authorize_loaded(connection, loaded,
+                owner_principal_id=owner_principal_id, principal_binding_id=principal_binding_id,
+                household_origin=household_origin,
+                household_continuation_execution_id=household_continuation_execution_id,
+                household_request_origin=household_request_origin,
+                household_delivery_binding=household_delivery_binding,
+                household_read_origin=household_read_origin,
+                household_explicit_delivery=household_explicit_delivery)
+
+    def load_private_page(
+        self, *, owner_principal_id: UUID, principal_binding_id: UUID,
+        filters: Callable[[], tuple[sa.ColumnElement[bool], ...]],
+        offset: int = 0, active_first: bool = False,
+    ) -> tuple[tuple[StoredDelegatedWork, ...], bool]:
+        """Read a bounded private page under one binding, with the same checks as load."""
+        c = delegated_work_runs.c
+        with self._owner_read(owner_principal_id, principal_binding_id) as connection:
+            query = sa.select(delegated_work_runs).where(
+                *self._private_work_scope(owner_principal_id, principal_binding_id), *filters())
+            if active_first:
+                query = query.order_by(sa.case((c.state.in_(OPEN_STATES), 0), else_=1))
+            rows = connection.execute(query.order_by(c.created_at.desc(), c.work_id.desc())
+                                      .offset(offset).limit(21)).mappings().all()
+            works = tuple(self._authorize_loaded(connection, self._validated(connection, row),
+                owner_principal_id=owner_principal_id, principal_binding_id=principal_binding_id)
+                for row in rows[:20])
+            return works, len(rows) > 20
 
     def next_memory_outcome(self, *, owner_principal_id: UUID,
                             principal_binding_id: UUID, now: datetime,
@@ -1454,13 +1491,9 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 operational_checkpoints.c.installation_id == self.scope.installation_id,
                 operational_checkpoints.c.thread_id == marker))
             row = connection.execute(sa.select(delegated_work_runs).where(
-                delegated_work_runs.c.tenant_id == self.scope.tenant_id,
-                delegated_work_runs.c.installation_id == self.scope.installation_id,
-                delegated_work_runs.c.owner_principal_id == owner_principal_id,
-                delegated_work_runs.c.principal_binding_id == principal_binding_id,
+                *self._private_work_scope(owner_principal_id, principal_binding_id),
                 delegated_work_runs.c.spec_payload["contract"].astext.in_(
                     ("DelegatedDigitalWork/v4", "DelegatedInitiativeDigitalWork/v1")),
-                delegated_work_runs.c.spec_payload["audience"].astext == "private",
                 delegated_work_runs.c.state.in_(("succeeded", "verified", "failed", "stopped", "needs_help")),
                 delegated_work_runs.c.completed_at >= completed_since,
                 delegated_work_runs.c.retention_until > now, ~processed,
@@ -1501,11 +1534,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                 self._validate_owner_binding(connection, owner_principal_id=owner_principal_id,
                                              principal_binding_id=principal_binding_id)
                 selection = sa.select(delegated_work_runs).where(
-                    delegated_work_runs.c.tenant_id == self._scope_value.tenant_id,
-                    delegated_work_runs.c.installation_id == self._scope_value.installation_id,
-                    delegated_work_runs.c.spec_payload["audience"].astext == "private",
-                    delegated_work_runs.c.owner_principal_id == owner_principal_id,
-                    delegated_work_runs.c.principal_binding_id == principal_binding_id,
+                    *self._private_work_scope(owner_principal_id, principal_binding_id),
                 )
                 if retained_at is not None:
                     selection = selection.where(delegated_work_runs.c.retention_until > retained_at,

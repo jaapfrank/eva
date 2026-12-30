@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, native_text, ordinary_length
-from eva.adapters.model.tool_namespaces import admission_registry, brief_tools, catalog_question, direct_tool_hints, phase_catalog, preference_for_turn, presentation_rules
+from eva.adapters.model.tool_namespaces import admission_registry, brief_tools, catalog_question, direct_tool_hints, followup_catalog, phase_catalog, preference_for_turn, presentation_rules
 from eva.adapters.model.conditional_goals import goal_tools
 from eva.application.character_style import PRIVATE_FILE, profile_reader, dialogue_direction, has_selected_style, personal_style, resolve_character
 from eva.adapters.model.private_contact import conversation_prompt, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
@@ -778,6 +778,7 @@ class PydanticConversationModel:
         from eva.application.model_routing import for_request
         self = for_request(self, turn, completed_action, prior_actions)
         local_time = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(self._conversation_timezone)
+        request_context = self_context
         self_context = (*self_context, f"Tijdstip van dit actuele bericht (UTC): {turn.occurred_at}. "
             f"Lokale tijd in de ingestelde tijdzone {self._conversation_timezone.key}: {local_time.isoformat()}. "
             f"Vandaag: {local_time.date()}; morgen: {local_time.date() + timedelta(days=1)}; "
@@ -835,6 +836,10 @@ class PydanticConversationModel:
         knowledge = (native_text().prompt_knowledge(turn, prompt, window, identity, available_actions, sizes)
                      if compact and voice is None and scene == "ordinary" else None)
         if compact and voice is None:
+            if not knowledge and view is turn and prompt == turn.text and not receipts and not background:
+                pydantic_catalog = followup_catalog(
+                    self, pydantic_catalog, turn, recent_messages, memory, request_context, original_actions, preferred,
+                )
             pydantic_catalog = brief_tools(self, pydantic_catalog, knowledge=bool(knowledge))
         while True:
             instructions = (guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)) if guest else knowledge or self._instructions(

@@ -9,11 +9,13 @@ from eva.application.cron_schedule import configured_timezone
 from eva.application.cancellation import WorkInterrupted, check_cancellation
 from eva.application.conversation import ConversationConflict, ConversationTurn
 from eva.application.initiative_execution import require_initiative_context
-from eva.operations.public_computation import compute_public
-from eva.operations.spoken_fact_request import indoor_measurement, parse_fact
+from eva.operations.public_computation import plan_public
+from eva.operations.spoken_fact_request import (
+    WALL_TOPIC, IndoorMeasurement, PublicFacts, parse_fact, select_facts, wall_followup,
+)
 
 
-def _thermostat(provider: Any, room: str, humidity: bool, inventory=None) -> float | None:
+def _thermostats(provider: Any, target: str | list[str], humidity: bool, inventory=None):
     """Legacy inventory and REST lack the live registry needed to admit sensors."""
     from eva.adapters.local_tokenizer import native_text
 
@@ -41,30 +43,43 @@ def _thermostat(provider: Any, room: str, humidity: bool, inventory=None) -> flo
             if key in states:
                 return None
             states[key] = row
-    return native_text().ha_room_measurement(
-        {"areas": areas, "entities": list(states.values()), "devices": []}, states, room, humidity, False,
-    )
+    registry = {"areas": areas, "entities": list(states.values()), "devices": []}
+    native = native_text()
+    read = native.ha_room_measurements if isinstance(target, list) else native.ha_room_measurement
+    return read(registry, states, target, humidity, False)
 
 
-def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | None]) -> str | None:
-    """One current measurement only. Never return names, setpoints, modes or other state."""
+def _ambient(provider: Any, turn: ConversationTurn, question: IndoorMeasurement) -> str | None:
+    """Only current measurements, never sensor names, setpoints or modes."""
+    from eva.adapters.local_tokenizer import native_text
     from eva.operations.spoken_facts import _degrees, _fmt
 
-    room = question["room"] or ""
+    rooms = question.get("rooms")
+    target = rooms or question["room"]
     humidity = bool(question["humidity"])
-    measure = getattr(provider._device_context, "room_measurement", None)
+    context = provider._device_context
+    measure = getattr(context, "room_measurements" if rooms else "room_measurement", None)
     if callable(measure):
         allow_sensor = (turn.audience.kind == "private_person"
                         and not turn.conversation_id.startswith("household:guest:")
                         and provider._principal_in_allowlist(turn) and provider.available_for(turn))
-        try:
-            value = measure(room, humidity, allow_sensor=allow_sensor)
-        except (WorkInterrupted, ConversationConflict):
+    try:
+        if callable(measure):
+            value = measure(target, humidity, allow_sensor=allow_sensor)
+        else:
+            # Compact inventories can omit temperature units. Compare only fresh states.
+            inventory = None if rooms else getattr(context, "inventory", None)
+            value = _thermostats(provider, target, humidity, inventory)
+    except (WorkInterrupted, ConversationConflict):
+        raise
+    except (OSError, RuntimeError):
+        # Never complete part of a comparison using another source snapshot.
+        if not rooms and not callable(measure):
             raise
-        except (OSError, RuntimeError):
-            value = _thermostat(provider, room, humidity)
-    else:
-        value = _thermostat(provider, room, humidity, getattr(provider._device_context, "inventory", None))
+        value = None if rooms else _thermostats(provider, target, humidity)
+    if rooms:
+        values = value if value is not None else [None] * len(rooms)
+        return native_text().voice_room_answer(rooms, humidity, question["compare"], values)
     if value is None:
         return None
     if humidity:
@@ -72,23 +87,27 @@ def _ambient(provider: Any, turn: ConversationTurn, question: dict[str, str | No
     return f"Daar is het nu {_degrees(value)}."
 
 
-def room_answer(runtime: Any, turn: ConversationTurn, words: str, recent=None) -> str | None:
-    if recent is None and (answer := compute_public(words)):
-        return answer
+def room_answer(
+    runtime: Any, turn: ConversationTurn, words: str, recent=None, facts: PublicFacts | None = None,
+) -> str | None:
+    if recent is None:
+        answer, facts = plan_public(words)
+        if answer:
+            return answer
     if not words or len(words) > 240 or require_initiative_context(turn) is not None:
         return None
     try:
         now = datetime.now(configured_timezone(fallback="UTC"))
-        from eva.operations.spoken_fact_request import wall_followup
+        if facts is None or facts.words != words or facts.today != now.date() or facts.zone != now.tzinfo:
+            facts = select_facts(words, now)
+        req, indoor = facts.request, facts.indoor
         # The suffix is context, never authority. Accept only a supported
         # public weather read and validate the original request independently.
-        raw, marker, topic = words.partition(" [Opnieuw lezen uit Home Assistant: ")
+        raw, marker, topic = words.partition(WALL_TOPIC)
         if marker and words.endswith("]"):
             previous = parse_fact(topic[:-1], now.date())
             if previous and previous.kind == "weather" and wall_followup(raw, previous, now.date())[0] == words:
-                words = topic[:-1]
-        req = parse_fact(words, now.date())
-        indoor = indoor_measurement(words)
+                req, indoor = previous, None
         if not indoor and (not req or req.kind != "weather"):
             return None
         if indoor and recent:

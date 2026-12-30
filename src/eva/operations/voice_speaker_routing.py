@@ -179,10 +179,10 @@ def record_live_speaker_match(
     return True
 
 
-def wall_monitor_result(service, match, bound):
+def wall_monitor_result(service, match, bound, client_id=None):
     """Report only a fixed status and disclose the speaker only after the guest check."""
     if match.get("status") == "household_voice_candidate" and service._stage_guest(
-            {"channel": "Wandscherm", "speaker_match": match}):
+            {"channel": "Wandscherm", "speaker_match": match, "client_id": client_id}):
         match = {"status": "unknown_voice", "reason": "guest_shield"}
     status, projection = native_text().voice_monitor(dict(match))
     if bound:
@@ -680,13 +680,16 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
 
 def voice_session_snapshot(service: Any, state: Mapping[str, Any], client_id: object) -> dict[str, Any]:
     """Resolve the audience before collecting private context for a new live session."""
+    from eva.operations.stage_turns import stage_audience
+
     client = _clean_client_id(client_id)
     recorded = getattr(service, "_latest_live_speaker_match", None)
     match = (None if not client or _unresolved_probe(service)
              else service._recent_live_speaker_match(max_age_s=_DEFAULT_SHARED_VOICE_TTL_S))
     reason, _ = _speaker_access(service, match, preview=client)
     if (not reason
-            and not service._stage_guest({"channel": "Wandscherm", "speaker_match": match})
+            and stage_audience(service, {"channel": "Wandscherm", "speaker_match": match,
+                                         "client_id": client}).mode == "owner"
             and recorded is getattr(service, "_latest_live_speaker_match", None)
             and not _unresolved_probe(service)):
         return service._fast_realtime_stage_snapshot(state)

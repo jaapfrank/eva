@@ -22,6 +22,7 @@ from eva.adapters.projection.hindsight import HindsightMemoryEngine, HindsightPr
 from eva.application.conversation import IdentityProfile
 from eva.application.identity_verifier import load_identity_pack_trust_binding
 from eva.application.memory import ConversationMemoryDocument
+from eva.application.telegram_ingress import private_memory_target
 from eva.bootstrap.telegram_ingress import load_principal_bindings
 
 
@@ -82,37 +83,12 @@ def build_private_conversation_resources(settings, engine, *, group_consent,
         # semantic cache hit. A previous read grants no lasting source access.
         bindings = (None if settings.telegram_principal_bindings_file is None
                     else load_principal_bindings(settings.telegram_principal_bindings_file))
-        target_owner = UUID(settings.background_principal_id)
-        target_binding = UUID(settings.dashboard_principal_binding_id)
-        owner_alias = (
-            None
-            if bindings is None
-            else bindings.private_bridge_principal(
-                principal_id=str(target_owner),
-                principal_binding_id=target_binding,
-            )
-        )
-        if query.principal_id not in {str(target_owner), owner_alias}:
-            matched_b = (
-                None
-                if bindings is None
-                else next(
-                    (
-                        b
-                        for b in bindings._by_user.values()
-                        if (b.principal_id == query.principal_id or f"telegram:{b.telegram_user_id}" == query.principal_id)
-                        and b.principal_binding_id is not None
-                    ),
-                    None,
-                )
-            )
-            if matched_b is None:
-                return ()
-            try:
-                target_owner = UUID(matched_b.principal_id)
-                target_binding = UUID(matched_b.principal_binding_id)
-            except ValueError:
-                return ()
+        try:
+            target_owner, target_binding = private_memory_target(
+                query.principal_id, owner=UUID(settings.background_principal_id),
+                binding=UUID(settings.dashboard_principal_binding_id), bindings=bindings)
+        except LookupError:
+            return ()
         reader = PostgresOwnerMemorySources(
             engine, tenant_id=settings.background_tenant_id,
             installation_id=settings.background_installation_id,

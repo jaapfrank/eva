@@ -139,7 +139,7 @@ fn open_question(text: &str) -> bool {
 
 // A previous spoken question can lack its punctuation. Only use this
 // relaxation for a completed local pair. A label never authenticates anyone.
-fn completed_pair(user: &Obj<'_>, reply: &Obj<'_>) -> PyResult<bool> {
+fn completed_pair(user: &Obj<'_>, reply: &Obj<'_>, plain_calendar: bool) -> PyResult<bool> {
     if !matches!(
         field(reply, "role")?.to_lowercase().as_str(),
         "assistant" | "eva"
@@ -148,12 +148,13 @@ fn completed_pair(user: &Obj<'_>, reply: &Obj<'_>) -> PyResult<bool> {
     }
     let status = reply.getattr("playback_status")?;
     let answer = field(reply, "text")?;
-    Ok(user.getattr("source_turn_sha256")?.is_truthy()?
+    let source = user.getattr("source_turn_sha256")?;
+    // Legacy plain text can lack both hashes. A speech receipt or a
+    // partially bound pair always needs the original common source.
+    Ok((source.is_truthy()? || (plain_calendar && source.is_none() && status.is_none()))
         && user.getattr("playback_status")?.is_none()
         && (status.is_none() || status.eq("completed")?)
-        && user
-            .getattr("source_turn_sha256")?
-            .eq(reply.getattr("source_turn_sha256")?)?
+        && source.eq(reply.getattr("source_turn_sha256")?)?
         && user
             .getattr("occurred_at")?
             .le(reply.getattr("occurred_at")?)?
@@ -186,6 +187,11 @@ fn previous_question(item: &Obj<'_>, raw: &str) -> PyResult<bool> {
     };
     if matches!(request.split_whitespace().next(), Some("en" | "and")) {
         return Ok(false);
+    }
+    if spoken {
+        if let Some(valid) = crate::speech_turn::calendar_request(item.py(), &request)? {
+            return Ok(valid);
+        }
     }
     if spoken && closed_request(&request) {
         return Ok(true);
@@ -226,13 +232,18 @@ pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
         let role = field(&item, "role")?.to_lowercase();
         match role.as_str() {
             "user" | "gebruiker" => {
-                if !closed_request(&text)
-                    && (pending
-                        || index + 1 >= recent.len()?
-                        || !completed_pair(&item, &recent.get_item(index + 1)?)?
-                        || !previous_question(&item, &raw)?)
-                {
-                    return Ok(true);
+                let calendar = crate::speech_turn::calendar_request(item.py(), &text)?;
+                if calendar.is_some() || !closed_request(&text) {
+                    if pending || index + 1 >= recent.len()? || calendar == Some(false) {
+                        return Ok(true);
+                    }
+                    let reply = recent.get_item(index + 1)?;
+                    let plain = calendar.is_some() && text.trim_end().ends_with('?');
+                    if !completed_pair(&item, &reply, plain)?
+                        || (calendar.is_none() && !previous_question(&item, &raw)?)
+                    {
+                        return Ok(true);
+                    }
                 }
                 pending = true;
             }

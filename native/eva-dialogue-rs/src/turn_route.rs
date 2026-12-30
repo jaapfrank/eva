@@ -1,0 +1,136 @@
+//! A local candidate carries only the current turn's interpretation. Source
+//! access and history checks stay after admission and context enrichment.
+use super::{authority, numbers, Obj};
+use pyo3::prelude::*;
+
+const PUBLIC: &str = "eva.operations.public_computation";
+
+pub(super) enum Route<'p> {
+    Ordinary,
+    Immediate(Obj<'p>),
+    Deferred {
+        question: Obj<'p>,
+        facts: Obj<'p>,
+        calendar: bool,
+    },
+}
+
+impl<'p> Route<'p> {
+    pub(super) fn select(turn: &Obj<'p>, voice: &Obj<'p>) -> PyResult<Self> {
+        if !voice.is_none() {
+            return Ok(Self::Ordinary);
+        }
+        let py = turn.py();
+        let audience = turn.getattr("audience")?;
+        let kind = audience.getattr("kind")?;
+        let household = kind.eq("household")?;
+        let channel: String = turn.getattr("conversation_id")?.extract()?;
+        let allowed = if household {
+            channel.starts_with("household:")
+                && turn
+                    .getattr("principal_id")?
+                    .extract::<String>()?
+                    .starts_with("household-device:")
+        } else {
+            kind.eq("private_person")?
+                && [
+                    "dashboard:",
+                    "voice:room:",
+                    "household:member:",
+                    "household:guest:",
+                ]
+                .iter()
+                .any(|prefix| channel.starts_with(prefix))
+        };
+        if !allowed {
+            return Ok(Self::Ordinary);
+        }
+        let text = turn.getattr("text")?;
+        if (household && text.len()? > 240) || text.contains("\n")? {
+            return Ok(Self::Ordinary);
+        }
+        for field in [
+            "media_context",
+            "reply_context",
+            "project_id",
+            "observation_binding",
+        ] {
+            if !turn.getattr(field)?.is_none() {
+                return Ok(Self::Ordinary);
+            }
+        }
+        // A shared speaker may calculate here but cannot read private room data.
+        if household {
+            return Self::calculate(&text);
+        }
+        let direct = py.import("eva.application.direct_contact")?;
+        let question = direct.call_method1("current_utterance", (&text,))?;
+        if !(1..=240).contains(&question.len()?) {
+            return Ok(Self::Ordinary);
+        }
+        if let route @ Self::Immediate(_) = Self::calculate(&question)? {
+            return Ok(route);
+        }
+        let (answer, facts): (Obj<'p>, Obj<'p>) = py
+            .import(PUBLIC)?
+            .call_method1("inspect_facts", (&question,))?
+            .extract()?;
+        if !answer.is_none() {
+            return Ok(Self::Immediate(answer));
+        }
+        let calendar = !text.contains(direct.getattr("UNBOUND_TURN")?)?
+            && !authority::guest_turn(turn)?
+            && audience
+                .getattr("principal_id")?
+                .eq(turn.getattr("principal_id")?)?;
+        Ok(Self::Deferred {
+            question,
+            facts,
+            calendar,
+        })
+    }
+
+    fn calculate(question: &Obj<'p>) -> PyResult<Self> {
+        let py = question.py();
+        match numbers::spoken_numbers(py, question.extract()?)? {
+            Some(answer) => Ok(Self::Immediate(answer.into_pyobject(py)?.into_any())),
+            None => Ok(Self::Ordinary),
+        }
+    }
+
+    pub(super) fn after_history(
+        self,
+        runtime: &Obj<'p>,
+        turn: &Obj<'p>,
+        recent: &Obj<'p>,
+    ) -> PyResult<Option<Obj<'p>>> {
+        let Self::Deferred {
+            question,
+            facts,
+            calendar,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let py = turn.py();
+        // A negative parse has no room source to open. A missing parse (e.g.
+        // a one-word request) still needs the ordinary room interpretation.
+        if facts.is_none() || facts.getattr("needs_room")?.is_truthy()? {
+            let answer = py
+                .import("eva.bootstrap.room_facts")?
+                .call_method1("room_answer", (runtime, turn, &question, recent, facts))?;
+            if !answer.is_none() {
+                return Ok(Some(answer));
+            }
+        }
+        if calendar {
+            let answer = py
+                .import(PUBLIC)?
+                .call_method1("calendar_answer", (question, recent))?;
+            if !answer.is_none() {
+                return Ok(Some(answer));
+            }
+        }
+        Ok(None)
+    }
+}

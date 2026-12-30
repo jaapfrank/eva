@@ -5,6 +5,8 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 mod calendar;
+mod rooms;
+pub(crate) use calendar::calendar_request;
 
 type Request = (String, Option<i32>, String);
 const DAYS: [&str; 7] = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"];
@@ -22,11 +24,6 @@ static TAIL: LazyLock<Regex> = LazyLock::new(|| {
 static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     full(
         r"(?:hoe ?laat (?:is het|het is|is 't|hebben we)|welke tijd is het|(?:wat is (?:nu )?|geef (?:me )?)de (?:huidige |lokale |actuele )?tijd)(?: (?:nu|dan|al|hier|op dit moment|nou|precies|eigenlijk)){0,4}",
-    )
-});
-static INDOOR: LazyLock<Regex> = LazyLock::new(|| {
-    full(
-        r"(?:(?:hoe warm|hoe koud|hoe ?veel graden) (?:is het|het is)|(?:(?:wat|hoe hoog) is (?:nu )?)?(?:de )?(?:temperatuur|(?P<humidity>luchtvochtigheid))) (?:(?:nu|op dit moment|hier) )?(?:in|op) (?:de |het )?(?P<room>[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+){0,3}?)(?: nu| op dit moment)?",
     )
 });
 const WHEN_PATTERN: &str = r"\b(?:(?:voor|op) )?(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|gisteren|vandaag|morgen|overmorgen|nu|op dit moment|dan)\b";
@@ -103,24 +100,6 @@ fn question(mut text: &str) -> &str {
         text = next;
     }
     text
-}
-
-#[pyfunction]
-fn voice_room(text: &str) -> Option<(String, Option<String>)> {
-    static BAD: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\b(?:in|op)\s+[^.,?!:…]+[.,?!:…]+\s*[\p{L}\p{N}_]").unwrap());
-    static EXCLUDED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\b(?:en|niet|of|maar|morgen|gisteren)\b").unwrap());
-    if text.contains('\n') || BAD.is_match(&TAIL.replace(text.trim_end_matches(|c| ".,?!:… ".contains(c)), "")) {
-        return None;
-    }
-    let words = words(text);
-    let captures = INDOOR.captures(question(&words))?;
-    let room = captures.name("room")?.as_str();
-    if EXCLUDED.is_match(room) {
-        return None;
-    }
-    Some((room.to_owned(), captures.name("humidity").map(|m| m.as_str().to_owned())))
 }
 
 fn request(kind: &str, day: Option<i32>, focus: &str) -> Option<Request> {
@@ -431,6 +410,5 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(voice_fact_key, m)?)?;
     m.add_function(wrap_pyfunction!(voice_fact, m)?)?;
     m.add_function(wrap_pyfunction!(voice_followup, m)?)?;
-    m.add_function(wrap_pyfunction!(voice_room, m)?)?;
-    Ok(())
+    rooms::register(m)
 }

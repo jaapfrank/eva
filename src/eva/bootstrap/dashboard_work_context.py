@@ -3,7 +3,6 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 from eva.bootstrap.dashboard_work import require_dashboard_grant
-import sqlalchemy as sa
 from eva.application.conversation import ConversationTurn, ConversationConflict
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.adapters.postgres.current_catalog import delegated_work_runs as runs
@@ -33,25 +32,16 @@ def owner_turn(runtime):
 
 
 def conversation_jobs(runtime):
-    service, turn = owner_turn(runtime); store = service.store
-    with store._engine.connect() as conn:
-        transaction = conn.begin()
-        try:
-            store._scope(conn); store._validate_owner_binding(conn, **service._owner)
-            ids = conn.execute(sa.select(runs.c.work_id).where(
-                runs.c.tenant_id == store.scope.tenant_id, runs.c.installation_id == store.scope.installation_id,
-                runs.c.owner_principal_id == service.owner_principal_id,
-                runs.c.principal_binding_id == service.principal_binding_id,
-                runs.c.spec_payload["audience"].astext == "private",
-                runs.c.spec_payload["episode_id"].astext == private_episode(turn),
-                runs.c.retention_until > service.now()).order_by(
-                    sa.case((runs.c.state.in_(("admitted", "call_started")), 0), else_=1),
-                    runs.c.created_at.desc(), runs.c.work_id.desc()).limit(21)).scalars().all()
-        finally: transaction.rollback()
+    service, turn = owner_turn(runtime)
+    episode = private_episode(turn)
+    works, truncated = service.store.load_private_page(
+        **service._owner, active_first=True,
+        filters=lambda: (runs.c.spec_payload["episode_id"].astext == episode,
+                         runs.c.retention_until > service.now()),
+    )
     jobs = []
-    for identifier in ids[:20]:
-        work = store.load(identifier, **service._owner)
-        if work.spec.episode_id != private_episode(turn) or work.retention_until <= service.now():
+    for work in works:
+        if work.spec.episode_id != episode or work.retention_until <= service.now():
             raise ConversationConflict("conversation work scope changed")
         item = service._view(work, include_result=False, turn=turn)
         item["origin_message_id"] = (work.spec.source.message_id
@@ -60,7 +50,7 @@ def conversation_jobs(runtime):
         jobs.append(item)
     _validate_current(runtime, service, turn)
     return {"contract": "EvaConversationWork/v1", "conversation_id": turn.conversation_id,
-            "jobs": jobs, "truncated": len(ids) > 20}
+            "jobs": jobs, "truncated": truncated}
 
 
 def work_context(runtime, work_id):

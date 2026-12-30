@@ -49,34 +49,30 @@ def local_plans(root, name, local, *, upcoming=False, member_id=""):
     return native_engine().household_local_plans(raw, name, days, local, upcoming, member_id)
 
 
-def _receipt(feedback, rows, principal, alias, before, now):
+def _receipt(feedback, proofs, principal, alias, before, now):
     if feedback is None or not alias:
         return None
+    chat_id = alias.removeprefix("telegram:")
     authorized = set()
-    for row in rows:
+    for row in proofs:
         fires = row.match_config.get("_fires", [])
-        if (row.principal_id == principal and row.trigger_kind in ("one_shot", "cron", "calendar")
-                and row.status in ("active", "completed") and row.last_fired_at is not None
-                and fires and latest_outcome(row, now) == "delivered"):
-            key = delivery_key(fires[-1]["token"], alias.removeprefix("telegram:"))
-            authorized.add((row.tenant_id, row.installation_id, key))
-            if row.trigger_kind == "one_shot":
-                for requested in (True, False):
-                    key = delivery_key(fires[-1]["token"], alias.removeprefix("telegram:"), timer=True,
-                                       requested=requested)
-                    authorized.add((row.tenant_id, row.installation_id, key))
+        if not fires or latest_outcome(row, now) != "delivered":
+            continue
+        token = fires[-1]["token"]
+        authorized.add((row.tenant_id, row.installation_id, delivery_key(token, chat_id)))
+        if row.trigger_kind == "one_shot":
+            for requested in (True, False):
+                key = delivery_key(token, chat_id, timer=True, requested=requested)
+                authorized.add((row.tenant_id, row.installation_id, key))
     if not authorized:
         return None
-    for note in feedback.list_recent(principal_id=principal, limit=8):
-        if (note.principal_id != principal or note.channel != "telegram"
-                or note.outcome not in {"pending", "executed", "expired_ignored"} or note.created_at > before
-                or not timedelta() <= now - note.created_at <= _RECEIPT_AGE):
-            continue
-        if (note.tenant_id, note.installation_id, note.notification_id) in authorized:
-            text = note.body if note.title.lower() in note.body.lower() else note.title + "\n" + note.body
-            return RecentConversationMessage(REMINDER_ROLE, text[:600],
-                note.created_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    return None
+    note = native_engine().household_receipt(
+        feedback.list_recent(principal_id=principal, limit=8), authorized, principal, now - _RECEIPT_AGE, before)
+    if note is None:
+        return None
+    text = note.body if note.title.lower() in note.body.lower() else note.title + "\n" + note.body
+    return RecentConversationMessage(REMINDER_ROLE, text[:600],
+        note.created_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
 
 
 def add_personal_day(runtime, member, turn, recent, facts, local):
@@ -95,17 +91,13 @@ def add_personal_day(runtime, member, turn, recent, facts, local):
                                  through=through, since=now - _RECEIPT_AGE, feedback=feedback,
                                  chat_id=(alias or "").removeprefix("telegram:"))
                       if select_day else clock.store.list_triggers(principal_id=principal))
-        rows = [r for r in candidates
-                if r.principal_id == principal and r.execution_mode == "deterministic"
-                and r.created_at <= before]
-        future = sorted((r for r in rows if r.trigger_kind in ("one_shot", "cron")
-                        and r.status == "active" and r.fire_at and now < r.fire_at <= through),
-                        key=lambda r: r.fire_at)
+        future, proofs = native_engine().household_personal_day(
+            candidates, principal, before, now, through, feedback is not None)
         if future:
             facts["planned_reminders"] = [
                 {"time": r.fire_at.astimezone(local.tzinfo).isoformat(),
-                 "text": str(r.action_payload.get("message") or r.name)[:180]} for r in future[:4]]
-        note = _receipt(feedback, rows, principal, alias, before, now)
+                 "text": str(r.action_payload.get("message") or r.name)[:180]} for r in future]
+        note = _receipt(feedback, proofs, principal, alias, before, now)
         if note and not any(m.occurred_at == note.occurred_at and m.text == note.text for m in recent):
             return tuple(sorted((*recent, note), key=lambda m: m.occurred_at))
     except Exception as exc:

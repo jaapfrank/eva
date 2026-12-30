@@ -200,6 +200,12 @@ class HomeAssistantDeviceContext:
             self._registries, self._states, room, humidity, allow_sensor,
         ), timeout=0.15)
 
+    def room_measurements(self, rooms: list[str], humidity: bool, *, allow_sensor: bool) -> list[float | None]:
+        """Resolve the whole comparison behind one barrier on the same connection."""
+        return self._read(lambda: native_text().ha_room_measurements(
+            self._registries, self._states, rooms, humidity, allow_sensor,
+        ), timeout=0.15)
+
     def read_entity(self, entity_id: str) -> dict | None:
         """Read one exact entity only, never for effect verification."""
         return self._read(lambda: deepcopy(self._states.get(entity_id)), timeout=0.15)

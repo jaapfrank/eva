@@ -3,6 +3,7 @@ const API: &str = "eva.bootstrap.family_projects";
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(initiative_projects, m)?)?;
+    m.add_function(wrap_pyfunction!(initiative_project_turn, m)?)?;
     m.add_function(wrap_pyfunction!(initiative_project_choices, m)?)
 }
 
@@ -92,6 +93,29 @@ fn initiative_project_choices<'p>(
     recent: &Obj<'p>,
     explicit_only: bool,
 ) -> PyResult<Obj<'p>> {
+    choose_projects(prefs, text, recent, explicit_only, None)
+}
+
+// Reuse the validated catalog for same-turn evidence and opening bindings.
+// The caller still rechecks the live profile after reading selected sources.
+#[pyfunction]
+fn initiative_project_turn<'p>(
+    prefs: &Obj<'p>,
+    text: &Obj<'p>,
+    recent: &Obj<'p>,
+) -> PyResult<(Dict<'p>, Obj<'p>)> {
+    let selected = initiative_projects(prefs)?;
+    let choices = choose_projects(prefs, text, recent, false, Some(selected.clone()))?;
+    Ok((selected, choices))
+}
+
+fn choose_projects<'p>(
+    prefs: &Obj<'p>,
+    text: &Obj<'p>,
+    recent: &Obj<'p>,
+    explicit_only: bool,
+    catalog: Option<Dict<'p>>,
+) -> PyResult<Obj<'p>> {
     let py = prefs.py();
     let api = py.import(API)?;
     let empty = PySet::empty(py)?.into_any();
@@ -99,7 +123,10 @@ fn initiative_project_choices<'p>(
     if skip(text)? {
         return Ok(empty);
     }
-    let selected = initiative_projects(prefs)?;
+    let selected = match catalog {
+        Some(selected) => selected,
+        None => initiative_projects(prefs)?,
+    };
     if selected.is_empty() {
         return Ok(empty);
     }

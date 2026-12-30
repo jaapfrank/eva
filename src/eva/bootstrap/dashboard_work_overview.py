@@ -2,12 +2,11 @@
 import sqlalchemy as sa
 
 from eva.adapters.postgres.current_catalog import delegated_work_runs as runs
-from eva.adapters.postgres.delegated_work import DelegatedWorkNotFound
+from eva.adapters.postgres.delegated_work import OPEN_STATES, DelegatedWorkNotFound
 from eva.adapters.postgres.operational_timeline import operational_checkpoints
 from eva.adapters.postgres.scheduled_work import ScheduledOwnerWork
 
 
-OPEN_STATES = frozenset({"admitted", "call_started"})
 CLOSED_STATES = frozenset({"succeeded", "verified", "failed", "ambiguous", "needs_help", "stopped", "expired"})
 
 
@@ -60,17 +59,12 @@ def owner_work_overview(service, turn, result):
     """Keep bounded history, but count and select open work before the card limit."""
     service.validate_authority(turn)
     store = service.store
-    scope = (
-        runs.c.tenant_id == store.scope.tenant_id,
-        runs.c.installation_id == store.scope.installation_id,
-        runs.c.owner_principal_id == service.owner_principal_id,
-        runs.c.principal_binding_id == service.principal_binding_id,
-        runs.c.spec_payload["audience"].astext == "private",
-    )
+    binding = service._owner
+    scope = store._private_work_scope(**binding)
     with store._engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn:
         with conn.begin():
             store._scope(conn)
-            store._validate_owner_binding(conn, **service._owner)
+            store._validate_owner_binding(conn, **binding)
             counts = dict(conn.execute(sa.select(runs.c.state, sa.func.count()).where(
                 *scope).group_by(runs.c.state)).all())
             if set(counts) - OPEN_STATES - CLOSED_STATES:

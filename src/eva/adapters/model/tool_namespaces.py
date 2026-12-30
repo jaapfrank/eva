@@ -107,6 +107,22 @@ def phase_catalog(names, discoverable, receipts, preferred, background, context,
         names, discoverable, receipts, preferred, background, turn, current_voice_context() is not None, context)
 
 
+def followup_catalog(model, catalog, turn, recent, memory, context, names, preferred):
+    """Narrow schemas only. Never substitute the question in instructions or evidence."""
+    if (preferred is None or not turn.conversation_id.startswith("dashboard:")
+            or not 4 <= len(recent) < 12 or "discover_tools" not in names):
+        return catalog
+    from eva.adapters.local_tokenizer import native_text
+
+    native = native_text()
+    question = native.knowledge_reference(turn, recent[-2:])
+    if not question:
+        return catalog
+    return native.model_followup_tools(
+        catalog, names, model._discoverable_action_names, preferred, question, recent, memory, context,
+    )
+
+
 def brief_tools(model, catalog, *, knowledge):
     """Project exact registered definitions for only this authenticated phase."""
     from eva.adapters.local_tokenizer import native_text

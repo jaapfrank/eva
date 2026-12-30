@@ -26,7 +26,7 @@ from eva.adapters.credentials.runtime_files import (
     required_environment as _required_environment,
 )
 from eva.adapters.credentials.telegram_bindings import load_principal_bindings
-from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
+from eva.adapters.postgres.connection import create_runtime_engine
 from eva.adapters.postgres.delegated_work import PostgresDelegatedWorkStore
 from eva.adapters.postgres.operational_timeline import external_timeline_scope
 from eva.adapters.postgres.telegram_group_consent import (
@@ -557,14 +557,7 @@ def main() -> int:
     tenant_id = _required_environment("EVA_RUNTIME_TENANT_ID")
     installation_id = _required_environment("EVA_RUNTIME_INSTALLATION_ID")
     bindings_file_env = _required_environment("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE")
-    engine = sa.create_engine(
-        sqlalchemy_postgres_dsn(database_dsn),
-        pool_pre_ping=True,
-        connect_args={
-            "prepare_threshold": None,
-            "options": "-c plan_cache_mode=force_custom_plan",
-        },
-    )
+    engine = create_runtime_engine(database_dsn)
     polling = TelegramPollingSession()
     provider = TelegramBotApiAdapter(
         polling=polling,

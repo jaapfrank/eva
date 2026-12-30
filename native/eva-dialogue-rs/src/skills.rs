@@ -45,7 +45,7 @@ pub(crate) fn skill_instructions<'p>(
 }
 
 #[pyfunction]
-fn recovery_guidance(reason: &str) -> String {
+pub(crate) fn recovery_guidance(reason: &str) -> String {
     let step = match reason {
         "public_connection_retry" => return "De eerste openbare koppeling gaf geen geldige meting. Controleer de gedocumenteerde velden. \
             Probeer connect_public één keer opnieuw met dezelfde service_id, URL en query. Corrigeer \

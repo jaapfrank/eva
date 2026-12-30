@@ -9,6 +9,11 @@ connection uses the pinned psycopg v3 wheel.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sqlalchemy import Engine
+
 
 _PLAIN_PREFIX = "postgresql://"
 _PSYCOPG_PREFIX = "postgresql+psycopg://"
@@ -33,4 +38,15 @@ def sqlalchemy_postgres_dsn(database_dsn: str) -> str:
     raise ValueError("Eva database DSN must use PostgreSQL with psycopg")
 
 
-__all__ = ["sqlalchemy_postgres_dsn"]
+def create_runtime_engine(database_dsn: str, *, utc: bool = False) -> Engine:
+    """Create an independent runtime pool. Only the core pins its session timezone."""
+    import sqlalchemy as sa
+
+    options = "-c plan_cache_mode=force_custom_plan"
+    if utc:
+        options += " -c timezone=UTC"
+    return sa.create_engine(sqlalchemy_postgres_dsn(database_dsn), pool_pre_ping=True,
+                            connect_args={"prepare_threshold": None, "options": options})
+
+
+__all__ = ["create_runtime_engine", "sqlalchemy_postgres_dsn"]
