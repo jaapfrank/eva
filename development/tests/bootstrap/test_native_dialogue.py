@@ -365,7 +365,8 @@ def test_postgres_replay_uses_one_checked_snapshot_and_rejects_changed_ingress(c
     from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
     from eva.adapters.postgres.operational_timeline import CheckpointConflict, TimelineScope
 
-    engine = SimpleNamespace(url=SimpleNamespace(get_backend_name=lambda: "postgresql"))
+    engine = Mock()
+    engine.url.get_backend_name.return_value = "postgresql"
     journal = PostgresConversationJournal(engine, TimelineScope(uuid4(), uuid4()))
     monkeypatch.setattr(journal, "execution", lambda turn: nullcontext())
     case.runtime._journal.return_value = journal
