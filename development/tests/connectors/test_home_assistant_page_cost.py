@@ -2,6 +2,7 @@
 
 import asyncio
 from copy import deepcopy
+import hashlib
 import json
 from threading import Thread
 from types import SimpleNamespace
@@ -15,7 +16,8 @@ from eva.adapters.connectors import home_assistant_admin as ha
 def test_pagination_reuses_verified_projection(monkeypatch):
     state = "off"
     reads = []
-    digests = full_copies = 0
+    encodings = []
+    full_copies = 0
 
     def fake_ha(socket):
         socket.send('{"type":"auth_required"}')
@@ -33,12 +35,12 @@ def test_pagination_reuses_verified_projection(monkeypatch):
                         for i in range(600)]
             socket.send(json.dumps({"id": req["id"], "type": "result", "success": True, "result": rows}))
 
-    digest = ha.HomeAssistantAdminAdapter._snapshot_digest
+    encode = ha.HomeAssistantAdminAdapter._snapshot_bytes
 
-    def counted_digest(inventory):
-        nonlocal digests
-        digests += 1
-        return digest(inventory)
+    def counted_encoding(inventory):
+        data = encode(inventory)
+        encodings.append(hashlib.sha256(data).hexdigest())
+        return data
 
     def counted_copy(value):
         nonlocal full_copies
@@ -46,7 +48,7 @@ def test_pagination_reuses_verified_projection(monkeypatch):
             full_copies += 1
         return deepcopy(value)
 
-    monkeypatch.setattr(ha.HomeAssistantAdminAdapter, "_snapshot_digest", staticmethod(counted_digest))
+    monkeypatch.setattr(ha.HomeAssistantAdminAdapter, "_snapshot_bytes", staticmethod(counted_encoding))
     monkeypatch.setattr(ha, "deepcopy", counted_copy)
 
     with serve(fake_ha, "127.0.0.1", 0) as server:
@@ -81,11 +83,13 @@ def test_pagination_reuses_verified_projection(monkeypatch):
             assert second["items"][0]["entity_id"] == "light.fixture_0050"
             assert all(row["state"] == "off" for row in second["items"])
             assert len(reads) == 4
-            print("Work after initial and two continuation pages:", digests, full_copies)
-            assert (digests, full_copies) == (1, 1)
+            print("Work after initial and two continuation pages:", len(encodings), full_copies)
+            assert (len(encodings), full_copies) == (1, 0)
+            assert encodings == [cursor]
             fresh = asyncio.run(page())
             assert len(reads) == 8 and fresh["snapshot_sha256"] != cursor
             assert fresh["items"][0]["state"] == "on"
+            assert encodings == [cursor, fresh["snapshot_sha256"]] and full_copies == 0
         finally:
             server.shutdown()
             worker.join(3)

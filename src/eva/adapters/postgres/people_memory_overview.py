@@ -149,7 +149,12 @@ class PostgresOwnerMemorySources:
         rows = self._read(now=now, limit=len(keys), _day_references=keys, _recent_private_exchanges=True)
         if not isinstance(rows, tuple):
             raise PeopleMemoryOverviewError("private day source response is invalid")
-        matching = {(doc.principal_id, doc.source_ref, doc.evidence_ref): doc for doc, _ in rows}
+        matching = {}
+        for pair in rows:
+            if not isinstance(pair, tuple) or len(pair) != 2 or not isinstance(pair[0], ConversationMemoryDocument):
+                raise PeopleMemoryOverviewError("private day source document is invalid")
+            doc = pair[0]
+            matching[(doc.principal_id, doc.source_ref, doc.evidence_ref)] = doc
         return tuple(matching.get(ref) for ref in references)
 
     def owner_identity(self, *, now):

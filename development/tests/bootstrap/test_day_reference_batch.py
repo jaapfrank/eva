@@ -1,5 +1,6 @@
 """One current snapshot and one ordered reply read, no live database."""
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,6 +10,7 @@ import pytest
 from tests.bootstrap.test_private_continuity_reads import _document, _event, _journal
 
 from eva.adapters.postgres.people_memory_overview import PostgresOwnerMemorySources
+from eva.application.memory import ConversationMemoryDocument
 from eva.bootstrap import family_life
 from eva.bootstrap import private_continuity as continuity
 
@@ -22,6 +24,7 @@ def _case(monkeypatch):
         doc.evidence_ref = "conversation-reply:" + doc.source_ref
         doc.retention_mode = "dream"
         doc.trust = "direct_user"
+    docs = tuple(ConversationMemoryDocument(**vars(doc), privacy_class="internal") for doc in docs)
     pairs = tuple((doc, "day_context") for doc in docs)
     journal = _journal()
     reader = PostgresOwnerMemorySources(journal._engine, tenant_id="tenant", installation_id="installation",
@@ -70,14 +73,12 @@ def test_failed_selection_never_retries_with_a_different_snapshot(monkeypatch, c
 def test_day_duplicates_require_identical_source_content_and_state(monkeypatch):
     runtime, _, _, pairs, _ = _case(monkeypatch)
     doc, state = pairs[0]
-    other = deepcopy(pairs[1][0])
-    other.content = doc.content
+    other = replace(pairs[1][0], content=doc.content)
     reader = runtime._owner_memory_sources()
     monkeypatch.setattr(reader, "recent_private_exchanges",
                         lambda **kw: ((doc, state), (deepcopy(doc), state), (other, state)))
     view = continuity.private_initiative_day_context(runtime, now=NOW)
     assert [source["source_ref"] for source in view["sources"]] == [doc.source_ref, other.source_ref]
-    changed = deepcopy(doc)
-    changed.content += " correction"
+    changed = replace(doc, content=doc.content + " correction")
     cases = ((doc, state), (changed, state), (doc, "retained"))
     assert continuity._distinct_exchanges(cases) == cases
