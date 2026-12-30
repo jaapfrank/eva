@@ -85,3 +85,42 @@ def test_private_initiative_previews_defer_only_when_authorized_readers_can_rest
     assert "Archiefvoorbeeld uit week 8" not in reduced and "get_own_initiative_result" in reduced
     assert all(part in reduced for part in ("Niet hervatten", "Nieuwe opdracht", "Eerder contact", "closed"))
     assert render((), readers[:1], True) == render(readers, readers, True) == render((), readers, False) == "- " + line
+
+
+def test_current_task_producer_and_prompt_share_the_same_boundary():
+    from eva.application.task_runtime import engine
+
+    card = dict(intent_id="example", status="done", motivation="oude aanleiding",
+                feedback="Bewaar feedback", result_preview="Volledig eindresultaat")
+    service = SimpleNamespace(
+        active_work_metadata=lambda turn: {"jobs": [], "truncated": True},
+        own_initiative_metadata=lambda turn: {
+            "initiatives": [card], "recent_private_contacts": [], "as_of": NOW, "limited": False,
+        },
+    )
+    lines = engine().delegation_context(service, _turn())
+    assert len(lines) == 2
+    grants = ("list_delegated_work", "get_delegated_work", "list_own_initiatives", "get_own_initiative_result")
+    compact = native_text().prompt_context(lines, (), True, False, grants)[0]
+    assert "Volledig eindresultaat" not in compact
+    assert "Bewaar feedback" in compact and "get_own_initiative_result" in compact
+    assert "Herhaal geen toegelaten stap" in compact
+    assert "Volledig eindresultaat" in native_text().prompt_context(lines, grants, False, False, grants)[0]
+    changed = lines[1] + " Nieuwe instructie."
+    assert native_text().prompt_context((changed,), (), True, False, grants)[0] == "- " + changed
+
+
+def test_compact_memory_deduplicates_guidance_only():
+    facts = tuple(SimpleNamespace(
+        fact_id=str(i), trust="direct_user", observed_at=NOW,
+        value={"text": f"Feit {i}", "original_source": {
+            "occurred_at": NOW, "project_id": None, "text": f"Bron {i}", "truncated": i == 2,
+        }},
+    ) for i in range(3))
+    memory = SimpleNamespace(preference_hint=None, confirmed_facts=facts)
+    concise = "\n".join(native_text().prompt_memory(memory, set(), True))
+    original = "\n".join(native_text().prompt_memory(memory, set()))
+    assert concise.count("precieze bedoeling") == 1 and original.count("precieze bedoeling") == 3
+    assert all(f"Bron {i}" in concise and f"Feit {i}" in concise for i in range(3))
+    assert concise.count("directe gebruiker") == 3 and concise.count(NOW) == 6
+    assert "overige brontekst ontbreekt" in concise
