@@ -53,9 +53,7 @@ class PostgresDurableGoalStore:
     def _slot_thread(slot_id):
         return "document-slot:" + canonical_sha256({"slot_id": slot_id})
 
-    def _document_claim(self, thread, events):
-        if not events:
-            return None
+    def _document_claim(self, thread, events) -> dict:
         if len(events) != 1 or events[0].event_type != "DOCUMENT_SLOT_CLAIMED":
             raise DurableGoalError("document slot journal differs")
         claim = dict(self._data(events[0]))
@@ -66,7 +64,8 @@ class PostgresDurableGoalStore:
 
     def document_slot(self, slot_id: str) -> dict | None:
         thread = self._slot_thread(slot_id)
-        return self._document_claim(thread, self._timeline.events(thread))
+        events = self._timeline.events(thread)
+        return self._document_claim(thread, events) if events else None
 
     def document_claims(self, *, after: str = "", limit: int = 100) -> tuple[tuple[str, dict], ...]:
         """Keyset-page immutable claims within this store's installation scope."""
@@ -101,10 +100,10 @@ class PostgresDurableGoalStore:
                 data=payload, event_type="DOCUMENT_SLOT_CLAIMED", phase="document_slot_claimed",
                 status="completed", operation_id=payload["task_id"])
         except CheckpointConflict:
-            existing = self._document_claim(thread, self._timeline.events(thread))
-            if existing is None:
+            events = self._timeline.events(thread)
+            if not events:
                 raise DurableGoalError("document slot conflict without durable claim")
-            return existing
+            return self._document_claim(thread, events)
         return payload
 
     def admit(self, goal: DurableGoalSpec) -> str:
@@ -252,11 +251,10 @@ class PostgresDurableGoalStore:
         if self._last(events, "GOAL_WAKE_SCHEDULED") is None:
             raise DurableGoalError("durable wake was not scheduled")
         self._require_waiting(events)
-        payload = evidence.to_payload()
-        digest = canonical_sha256(payload)
+        digest = evidence.sha256
         data = {
             "condition_matched": evidence.values.get(goal.wake.field) == goal.wake.expected_value,
-            "evidence": payload,
+            "evidence": evidence.to_payload(),
             "evidence_sha256": digest,
             "goal_sha256": goal.sha256,
         }

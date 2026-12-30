@@ -235,3 +235,34 @@ def test_delivery_cutoff_precedes_limit_but_keeps_current_erasure_and_expiry(sel
     for invalid in (NOW + timedelta(seconds=1), NOW.replace(tzinfo=None)):
         with pytest.raises(ValueError, match="cutoff"):
             case.reader.recent_private_exchanges(now=NOW, through=invalid)
+
+
+def test_day_revalidation_uses_one_exact_snapshot_and_rejects_erasure(selected_private_case):
+    from types import SimpleNamespace
+
+    from eva.bootstrap.private_continuity import private_initiative_day_context, private_initiative_day_context_current
+
+    case = selected_private_case
+    seed(case, "batch-dashboard", seconds=40)
+    voice = seed(case, "batch-voice", seconds=30, conversation="voice:private")
+    seed(case, "batch-telegram", seconds=20, principal="telegram:101", conversation="telegram:101")
+    runtime = SimpleNamespace(_owner_memory_sources=lambda: case.reader)
+    view = private_initiative_day_context(runtime, now=NOW)
+    assert len(view["sources"]) == 3
+    for i in range(4):
+        seed(case, "newer-batch-" + str(i), seconds=i+1)
+    statements = []
+
+    def collect(_conn, _cursor, statement, *_):
+        if "recent_private_ingress" in statement:
+            statements.append(statement)
+
+    sa.event.listen(case.engine, "before_cursor_execute", collect)
+    try:
+        assert private_initiative_day_context_current(runtime, view, now=NOW)
+    finally:
+        sa.event.remove(case.engine, "before_cursor_execute", collect)
+    assert len(statements) == 1 and "DISTINCT ON" in statements[0]
+    case.outbox.erase_content(principal_sha256=hashlib.sha256(str(case.owner).encode()).hexdigest(),
+        document_id=voice.document_id, operation_sha256="ab"*32, erased_at=NOW)
+    assert not private_initiative_day_context_current(runtime, view, now=NOW)

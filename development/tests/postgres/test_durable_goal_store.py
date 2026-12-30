@@ -9,7 +9,6 @@ import pytest
 
 from eva.adapters.postgres.durable_goals import PostgresDurableGoalStore
 from eva.adapters.postgres.operational_timeline import OperationalTimelineError
-from eva.contracts.canonical_json import canonical_sha256
 from eva.application.durable_goals import (
     DurableGoalError,
     DurableGoalSpec,
@@ -17,6 +16,8 @@ from eva.application.durable_goals import (
     GoalEvidence,
     GoalWakeCondition,
 )
+from eva.contracts.base import JsonValue
+from eva.contracts.canonical_json import canonical_sha256
 
 
 NOW = datetime(2026, 8, 24, 7, 0, tzinfo=UTC)
@@ -247,7 +248,7 @@ def test_document_page_keeps_hash_identity_and_single_record_checks_in_one_batch
     store = PostgresDurableGoalStore(engine, tenant_id="test", installation_id="fixture")
     rows = []
     for slot in ("slot-a", "slot-b"):
-        payload = {"data": {"slot_id": slot, "task_id": "job-" + slot}}
+        payload: dict[str, JsonValue] = {"data": {"slot_id": slot, "task_id": "job-" + slot}}
         rows.append(SimpleNamespace(
             thread_id=store._slot_thread(slot), operation_id="job-" + slot,
             event_id=uuid4(), checkpoint_id="checkpoint-" + slot, sequence=1,
