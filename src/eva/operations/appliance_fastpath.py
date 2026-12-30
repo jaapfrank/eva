@@ -817,17 +817,24 @@ class ApplianceFastPathEngine:
         if not climate:
             code = self._ha_post(url, token, "/api/services/scene/turn_on", {"entity_id": eid})
             return {"ok": 200 <= code < 300, "scene": name}
+        from eva.application.task_runtime import engine
+
+        native = engine()
+        source = matches[0].get("attributes", {})
+        wire = native.ha_climate_target(source, temp_c)
+        if wire is None:
+            return {"ok": False, "verified": False, "fout_nl": "De temperatuureenheid van de thermostaat is onduidelijk."}
         code = self._ha_post(
-            url, token, "/api/services/climate/set_temperature", {"entity_id": eid, "temperature": temp_c}
+            url, token, "/api/services/climate/set_temperature", {"entity_id": eid, "temperature": wire}
         )
         if not 200 <= code < 300:
             return {"ok": False, "fout_nl": f"Home Assistant weigerde thermostaatactie (HTTP {code})."}
         rb = self._readback_entity_states(url, token, [eid])
-        rb_temp = (rb[0].get("attributes") or {}).get("temperature") if rb else None
+        fresh = rb[0] if rb and rb[0].get("state") not in ("unknown", "unavailable") else {}
+        verified, readback_c = native.ha_climate_readback(source, fresh.get("attributes"), wire)
         return {
             "ok": True, "thermostaat": name, "ingesteld_op_c": temp_c,
-            "verified": isinstance(rb_temp, (int, float)) and not isinstance(rb_temp, bool) and abs(rb_temp - temp_c) <= 0.25,
-            "readback_target_c": rb_temp,
+            "verified": verified, "readback_target_c": readback_c,
         }
 
     def _exec_fast_skill_or_vault_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:

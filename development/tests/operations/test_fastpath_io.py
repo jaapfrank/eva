@@ -130,3 +130,51 @@ def test_thermostat_fences_status_reads_during_post_and_in_flight(home, monkeypa
     monkeypatch.setattr(engine, "_ha_request", request)
     assert engine._fetch_ha_states("fake", "token") == [before]
     assert engine._fetch_ha_states("fake", "token") == [after]
+
+
+_F = {"temperature_unit": "°F"}
+_C = {"unit_of_measurement": "°C"}
+_PRECISE = _F | {"temperature": 69.0, "target_temp_step": 0.1}
+
+
+@pytest.mark.parametrize("source,wire,observed,value,verified,celsius", [
+    (_C, 20.5, _C, 20.7, True, 20.7),
+    (_F, 68.9, _F | {"target_temp_step": 1}, 69, True, 37 / 1.8),
+    (_PRECISE, 68.9, _F, 69, False, 37 / 1.8),
+    (_F, 68.9, _PRECISE, 69, False, 37 / 1.8),
+    (_PRECISE, 68.9, _C, 20.5, True, 20.5),
+    (_C, 20.5, _F, 68.9, True, 20.5),
+    (_F, 68.9, _C | _F, 68.9, False, None),
+    (_F, 68.9, {}, 20.5, False, None),
+    (_F | _C, None, _F, 68.9, False, None),
+])
+def test_fast_thermostat_uses_device_units_and_independent_proof(
+    home, monkeypatch, source, wire, observed, value, verified, celsius,
+):
+    engine, calls = home
+    device = {"entity_id": "climate.bureau", "state": "heat"}
+
+    def request(url, token, method, path, body=None):
+        calls.append((method, path, body))
+        if path == "/api/states":
+            return 200, [device | {"attributes": source}]
+        if method == "POST":
+            return 200, []
+        assert path == "/api/states/climate.bureau"
+        return 200, device | {"attributes": observed | {"temperature": value}}
+
+    monkeypatch.setattr(engine, "_ha_request", request)
+    result = engine._exec_fast_smart_home_tool({
+        "actie": "stel_thermostaat_in", "kamer_of_apparaat": "climate.bureau", "waarde": "20,5",
+    })
+    assert result["verified"] is verified
+    if wire is None:
+        assert not result["ok"] and calls == [("GET", "/api/states", None)]
+        return
+    assert calls == [
+        ("GET", "/api/states", None),
+        ("POST", "/api/services/climate/set_temperature", {"entity_id": "climate.bureau", "temperature": wire}),
+        ("GET", "/api/states/climate.bureau", None),
+    ]
+    assert result["ingesteld_op_c"] == 20.5
+    assert result["readback_target_c"] == (pytest.approx(celsius) if celsius is not None else None)
