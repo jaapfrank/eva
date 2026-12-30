@@ -2,7 +2,6 @@
 from __future__ import annotations
 import asyncio
 import json
-import re
 import time
 import httpx
 from pathlib import Path
@@ -343,14 +342,7 @@ class CodexMediaSession:
 
     def transport_diagnostic(self, stage):
         # Only protocol state enums: never SDP, addresses, tokens or provider text.
-        allowed={'new','checking','connecting','connected','completed',
-                 'disconnected','failed','closed','stable','have-local-offer',
-                 'have-remote-offer','have-local-pranswer','have-remote-pranswer'}
-        fields={}
-        for name in ('connectionState','iceConnectionState','signalingState'):
-            value=getattr(self.peer,name,None)
-            fields[name]=value if isinstance(value,str) and value in allowed else 'unknown'
-        self.diagnostic(stage,**fields)
+        self.diagnostic(stage, **_native().media_transport_state(self.peer))
 
     def send_speech_context(self, event):
         """Send the pinned renderer protocol on its existing ordered channel."""
@@ -433,14 +425,9 @@ class CodexMediaSession:
         This is confirmation provenance, not an acoustic verifier or a buffer:
         a mismatch cannot undo audio already played by the streaming transport.
         """
-        expected=re.findall(r'\w+', (self._speech_text or '').casefold())
-        state=('missing' if not isinstance(transcript,str)
-               else 'over_limit' if len(transcript)>16000
-               else 'present' if transcript.strip() else 'missing')
-        actual=re.findall(r'\w+',transcript.casefold()) if state=='present' else None
-        matched=bool(expected) and actual==expected
+        matched, state, expected, actual = _native().media_fidelity(self._speech_text or '', transcript)
         self.diagnostic('render_fidelity',matched=matched,transcript_state=state,
-            expected_words=len(expected),actual_words=None if actual is None else len(actual))
+            expected_words=expected, actual_words=actual)
         return matched
 
     def provider_message(self, raw):
@@ -546,30 +533,13 @@ class CodexMediaSession:
     def input_transport_turn(self, phase, identity):
         """Settle failed transcription without inventing or repeating a core turn."""
         self.current()
-        if phase == 'started':
-            if identity not in self._transport_input_turns:
-                pending=set(self._input_open) | {row[0] for row in self._input_fragments}
-                self._transport_input_turns[identity]=(pending,self._generation)
-                while len(self._transport_input_turns)>128:
-                    self._transport_input_turns.pop(next(iter(self._transport_input_turns)))
+        settlement = _native().media_transport_turn(self, phase, identity)
+        if settlement is None:
             return
-        bound=self._transport_input_turns.pop(identity,None)
-        if phase!='failed' or bound is None:return
-        identities,generation=bound
-        pending=self._input_open | {row[0] for row in self._input_fragments}
-        failed=identities & pending
-        if not failed:return  # Already admitted work and newer input are untouched.
-        announce=(generation==self._generation and generation>=self._response_floor)
-        # Revoke stale answers BEFORE waking response_allowed waiters.
-        self._response_floor=max(self._response_floor,generation+1)
-        self._generation=max(self._generation,self._response_floor)
-        self._failed_input_turns.update(failed)
-        self._input_open.difference_update(failed)
-        self._input_fragments=[row for row in self._input_fragments if row[0] not in failed]
-        self._input_empty_generation=0
+        retired, announce = settlement
         self._input_changed.set()
         self.last_activity=time.monotonic()
-        self.diagnostic('input_transport_settled',retired_inputs=len(failed),
+        self.diagnostic('input_transport_settled',retired_inputs=retired,
             repeat_prompt=announce,generation=self._generation,response_floor=self._response_floor)
         if announce:
             self.renderer.interrupt()
@@ -598,50 +568,26 @@ class CodexMediaSession:
         elif kind in {'error','session.closed'}:
             self.task(self.aclose())
         elif turn.get('role')=='user' and kind=='turn.created':
-            identity=turn.get('id')
-            if not isinstance(identity,str) or not 1<=len(identity)<=256:
-                raise ValueError('Missing input turn identity')
-            if identity in self._failed_input_turns:return
-            if identity in self._input_generations:return
-            if len(self._input_generations)>=128:raise ValueError('Voice capacity reached')
+            if _native().media_input_event(self, turn, True) == 'ignore':
+                return
             self.last_activity=time.monotonic()
-            self._generation+=1
-            self._input_generations[identity]=self._generation
-            self._input_open.add(identity)
             if self._input_flush and not self._input_flush.done():self._input_flush.cancel()
             if self.greeting and not self.greeting.done():self.greeting.cancel()
             self.renderer.interrupt()
             self.emit('user_state_changed',new_state='speaking')
         elif turn.get('role')=='user' and kind=='turn.done':
-            identity=turn.get('id');text=turn.get('transcript')
-            if isinstance(identity,str) and identity in self._failed_input_turns:return
-            if not isinstance(identity,str) or not 1<=len(identity)<=256:
-                raise ValueError('Missing input turn identity')
-            if not isinstance(text,str):raise ValueError('Invalid input transcript')
-            if len(text)>4096:raise ValueError('Input turn too long')
-            if identity in self._turns:
-                if self._turns[identity]!=text:raise ValueError('Conflicting input turn')
+            result = _native().media_input_event(self, turn, False)
+            if result == 'ignore':
                 return
-            if len(self._turns)>=128 or self._core_pending>=8:
-                raise ValueError('Voice capacity reached')
-            self._turns[identity]=text
-            self._input_open.discard(identity)
             self._input_changed.set()
-            if not text.strip():
-                # Settled noise may release a buffered sentence, but an explicit
-                # STOP after that noise must still revoke its eventual speech.
-                generation=self._input_generations.get(identity,-1)
-                if self._input_fragments and generation==self._generation:
-                    self._input_empty_generation=max(self._input_empty_generation,generation)
+            if result == 'over_limit':
+                raise ValueError('Input utterance too long')
+            if result == 'empty':
                 if self._input_flush and not self._input_flush.done():self._input_flush.cancel()
                 if self._input_fragments and not self._input_open:
                     self._input_flush=self.task(self.flush_input())
                 return
-            self._response_floor=max(self._response_floor,
-                self._input_generations.get(identity,self._generation))
-            self._input_fragments.append((identity,text,self._input_generations.get(identity,self._generation)))
-            if sum(len(row[1]) for row in self._input_fragments)>4096:
-                raise ValueError('Input utterance too long')
+            identity, text = turn['id'], turn['transcript']
             self.last_activity=time.monotonic()
             self.task(self.caption('user',text,identity))
             if self._input_flush and not self._input_flush.done():self._input_flush.cancel()
@@ -655,17 +601,9 @@ class CodexMediaSession:
         # window before admitting work; new speech cancels this pending flush.
         await asyncio.sleep(INPUT_FRAGMENT_QUIET_SECONDS)
         self.current()
-        if self._input_open:return
-        fragments=sorted(self._input_fragments,key=lambda row:row[2])
-        self._input_fragments=[]
-        if not fragments:return
-        if self._core_pending>=8:raise ValueError('Voice capacity reached')
-        text=' '.join(row[1].strip() for row in fragments)
-        key='voice-turn:'+json.dumps([row[0] for row in fragments],separators=(',',':'))
-        self._core_pending+=1
-        generation=max(fragments[-1][2],self._input_empty_generation)
-        self._input_empty_generation=0
-        self.task(self.core_turn(text,key,generation))
+        ready = _native().media_input_flush(self)
+        if ready is not None:
+            self.task(self.core_turn(*ready))
 
     async def response_allowed(self, generation):
         # Unsettled microphone input may still prove to be empty noise. Session
@@ -739,17 +677,14 @@ class CodexMediaSession:
                 self.bridge.transcript('assistant',answer,interrupted=(
                     True if handle.task.cancelled() else None if handle.interrupted else False))
         self.current()
-        normalized=re.sub(r"[.!?,]+$", "", text.strip().casefold()).strip()
-        farewell=re.fullmatch(r"(?:(?:dank\s*je(?:\s*wel)?|bedankt)(?:[,\s.!]+h[eèé])?[,\s.!]+)?(?:(?:tot\s+)?do\s*ei|tot ziens|tot later|tot morgen|bye|goodbye)(?:[, ]+eva)?",normalized)
-        if farewell and await self.response_allowed(generation):
+        if _native().media_farewell(text) and await self.response_allowed(generation):
             self.diagnostic('farewell_session_close')
             await self.aclose()
 
     def user_transcript(self, text):
         # Session controls match a complete standalone utterance, never a word
         # inside a question, quotation, cancellation of work or longer sentence.
-        normalized=re.sub(r"[.!?,]+$", "", text.strip().casefold()).strip()
-        if not re.fullmatch(r"(?:(?:dank\s*je(?:\s*wel)?|bedankt)(?:[,\s.!]+h[eèé])?[,\s.!]+)?(?:(?:tot\s+)?do\s*ei|tot ziens|tot later|tot morgen|bye|goodbye)(?:[, ]+eva)?", normalized):
+        if not _native().media_farewell(text):
             return
         if self._farewell_task and not self._farewell_task.done():return
         self.diagnostic('farewell_detected')

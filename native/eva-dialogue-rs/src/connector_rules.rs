@@ -6,7 +6,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use std::collections::{BTreeSet, HashSet};
 
+mod capture;
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    capture::register(m)?;
     m.add_function(wrap_pyfunction!(gateway_settings, m)?)?;
     m.add_function(wrap_pyfunction!(gateway_catalog_policy, m)?)?;
     m.add_function(wrap_pyfunction!(gateway_authorize, m)?)?;

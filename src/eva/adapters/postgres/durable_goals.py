@@ -119,78 +119,9 @@ class PostgresDurableGoalStore:
         return "admitted"
 
     def state(self, goal_id: str, owner_id: str) -> DurableGoalState | None:
-        events = self._timeline.events(self._thread_id(goal_id, owner_id))
-        if not events:
-            return None
-        if events[0].event_type != "GOAL_ADMITTED":
-            raise DurableGoalError("durable goal admission is missing")
-        spec = DurableGoalSpec.from_payload(self._data(events[0]))
-        evidence_event = self._last(events, "GOAL_EVIDENCE_READ")
-        pivot_event = self._last(events, "GOAL_PLAN_PIVOTED")
-        first_event = self._last(events, "GOAL_EFFECT_COMPLETED")
-        artifact_event = (first_event if spec.followup_instruction is None else
-                          self._last(events, "GOAL_FOLLOWUP_COMPLETED"))
-        delivery_event = next(
-            (
-                event
-                for event in reversed(events)
-                if event.event_type in {"GOAL_COMPLETED", "GOAL_DELIVERY_FAILED"}
-            ),
-            None,
-        )
-        cancelled = self._last(events, "GOAL_CANCELLED")
-        needs_help = self._last(events, "GOAL_NEEDS_HELP")
-        status: str = "waiting"
-        cancellation_reason: str | None = None
-        delivery_status = None
-        delivery_reason = None
-        if cancelled is not None:
-            status = "cancelled"
-            reason = self._data(cancelled).get("reason")
-            cancellation_reason = reason if isinstance(reason, str) else None
-        elif needs_help is not None:
-            status = "needs_help"
-        elif delivery_event is not None:
-            data = self._data(delivery_event)
-            raw_status = data.get("status")
-            raw_reason = data.get("reason")
-            if raw_status not in {"accepted", "rejected"}:
-                raise DurableGoalError("durable goal delivery result is malformed")
-            delivery_status = raw_status
-            delivery_reason = raw_reason if isinstance(raw_reason, str) else None
-            status = (
-                "completed" if delivery_event.event_type == "GOAL_COMPLETED"
-                else "delivery_failed"
-            )
-        selected_instruction = spec.primary_instruction
-        if pivot_event is not None:
-            raw = self._data(pivot_event).get("selected_instruction")
-            if not isinstance(raw, str) or raw != spec.pivot_instruction:
-                raise DurableGoalError("durable goal pivot is malformed")
-            selected_instruction = raw
-        return DurableGoalState(
-            spec=spec,
-            status=status,  # type: ignore[arg-type]
-            evidence=(
-                None
-                if evidence_event is None
-                else GoalEvidence.from_payload(self._data(evidence_event).get("evidence"))
-            ),
-            selected_instruction=selected_instruction,
-            artifact=(
-                None
-                if artifact_event is None
-                else GoalArtifact.from_payload(self._data(artifact_event).get("artifact"))
-            ),
-            delivery_status=delivery_status,
-            delivery_reason=delivery_reason,
-            cancellation_reason=cancellation_reason,
-            first_artifact=(None if first_event is None else
-                GoalArtifact.from_payload(self._data(first_event).get("artifact"))),
-            effect_dispatch_reservations=sum(
-                event.event_type == "GOAL_EFFECT_DISPATCH_RESERVED" for event in events
-            ),
-        )
+        from eva.application.task_runtime import engine
+
+        return engine().goal_state(self._timeline.events(self._thread_id(goal_id, owner_id)))
 
     def document_plan_binding(self, goal: DurableGoalSpec) -> tuple[str, str] | None:
         event = self._last(self._events(goal), "GOAL_DOCUMENT_PLAN_BOUND")

@@ -42,7 +42,7 @@ fn current(state: &Obj<'_>, phase: &str, status: &str) -> PyResult<bool> {
 }
 
 #[pyfunction]
-fn retention_history<'p>(
+pub(super) fn retention_history<'p>(
     py: Python<'p>,
     events: &Bound<'p, PyTuple>,
     queued: &Obj<'p>,
@@ -97,6 +97,16 @@ fn checkpoint(
         "people and memory event state is malformed",
     )
 }
+pub(super) fn failed_predecessor(previous: &Obj<'_>) -> PyResult<bool> {
+    let kind = previous.getattr("event_type")?;
+    let prev = get(&previous.getattr("payload")?, "data")?;
+    let isolated = kind.eq(ISOLATED)?
+        && prev.is_instance_of::<PyDict>()
+        && get(&prev, "contract")?.eq(CONTRACT)?
+        && get(&prev, "terminal_disposition")?.eq("needs_help")?;
+    Ok(kind.eq(FAILED)? || kind.eq("MEMORY_RETAIN_RETRY_SCHEDULED")? || isolated)
+}
+
 #[pyfunction]
 fn retention_closed<'p>(
     py: Python<'p>,
@@ -112,15 +122,9 @@ fn retention_closed<'p>(
     let event = events.get_item(n - 1)?;
     let receipt = owner.call_method1("_event_data", (&event,))?;
     let previous = events.get_item(n - 2)?;
-    let kind = previous.getattr("event_type")?;
-    let prev = get(&previous.getattr("payload")?, "data")?;
-    let isolated = kind.eq(ISOLATED)?
-        && prev.is_instance_of::<PyDict>()
-        && get(&prev, "contract")?.eq(CONTRACT)?
-        && get(&prev, "terminal_disposition")?.eq("needs_help")?;
     checked(
         event.getattr("event_type")?.eq(CLOSED)?
-            && (kind.eq(FAILED)? || kind.eq("MEMORY_RETAIN_RETRY_SCHEDULED")? || isolated)
+            && failed_predecessor(&previous)?
             && keys(
                 &receipt,
                 &[

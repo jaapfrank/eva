@@ -24,6 +24,7 @@ from eva.adapters.postgres.operational_timeline import (
     CheckpointState,
     PostgresOperationalTimeline,
     TimelineEvent,
+    TimelineNotFound,
     TimelineScope,
     operational_checkpoints,
     operational_events,
@@ -50,9 +51,8 @@ def _source_digest(document: ConversationMemoryDocument | CompactedPrivateMemory
     return hashlib.sha256(document.content.encode()).hexdigest()
 
 
-def _dispatch_bindings(events):
-    return [event.payload.get("data") for event in events
-            if event.event_type == "MEMORY_DREAM_DISPATCH_BOUND"]
+def _error_fingerprint(error: Exception) -> str:
+    return hashlib.sha256(f"{type(error).__name__}:{error}".encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,10 +157,10 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         if not document_id.startswith("procedure-reference:"):
             return None
         thread_id = self._thread_id(document_id)
-        events = self._timeline.events(thread_id)
-        if not events:
+        try:
+            state, events = self._timeline.load_with_events(thread_id)
+        except TimelineNotFound:
             return None
-        state = self._timeline.load(thread_id)
         if state.phase != "memory_source_recorded" or state.status != "completed":
             return None
         data = events[0].payload.get("data")
@@ -267,7 +267,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                 status="completed" if source_only else "active",
             )
         except CheckpointConflict:
-            events = self._timeline.events(thread_id)
+            state, events = self._timeline.load_with_events(thread_id)
             first = events[0] if events else None
             first_data = (
                 first.payload.get("data")
@@ -283,7 +283,6 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                 if self._document_data(replace(previous, retention_mode=document.retention_mode)) != data:
                     raise RuntimeError("memory outbox replay differs") from None
                 document = previous
-            state = self._timeline.load(thread_id)
         if source_only and state.phase != "memory_source_recorded":
             raise RuntimeError("source-only replay is unavailable")
         return DurableMemoryRetentionJob(document, state)
@@ -477,13 +476,12 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         if not bank_id or not operation_id:
             raise ValueError("dream native operation binding is missing")
         data = {"bank_id": bank_id, "operation_id": operation_id}
-        events = self._timeline.events(batch.state.thread_id)
-        prior = _dispatch_bindings(events)
-        if prior:
-            if prior != [data]:
+        current, events = self._timeline.load_with_events(batch.state.thread_id)
+        prior = engine().retention_dispatch(events)
+        if prior is not None:
+            if prior != data:
                 raise RuntimeError("dream native operation binding changed")
             return
-        current = self._timeline.load(batch.state.thread_id)
         if current.status in {"completed", "needs_help"}:
             raise RuntimeError("closed dream batch cannot dispatch")
         self._timeline.transition(thread_id=current.thread_id, expected_revision=current.revision,
@@ -495,7 +493,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         current = self._timeline.load(thread_id)
         if current.status in {"completed", "needs_help"}:
             return current
-        fingerprint = hashlib.sha256(f"{type(error).__name__}:{error}".encode()).hexdigest()
+        fingerprint = _error_fingerprint(error)
         return self._timeline.transition(thread_id=current.thread_id, expected_revision=current.revision,
             checkpoint_id=current.thread_id+":needs-help", operation_id=current.operation_id,
             occurred_at=max(current.updated_at, now), event_type="MEMORY_DREAM_BATCH_NEEDS_HELP",
@@ -503,7 +501,9 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             last_error_fingerprint=fingerprint, data={"error_fingerprint": fingerprint})
 
     def matches_dream_dispatch(self, batch: DurableDreamMemoryBatch, binding: dict[str, str]) -> bool:
-        return _dispatch_bindings(self._timeline.events(batch.state.thread_id)) == [binding]
+        events = self._timeline.events(batch.state.thread_id)
+        dispatch = engine().retention_dispatch(events)
+        return dispatch is not None and dispatch == binding
 
     def next_blocked_dream(self, after: str) -> str | None:
         """Rotate through already dispatched batches. Never create a new operation."""
@@ -533,29 +533,19 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                 e.payload["data"]["members"].contains([{"document_id": document_id}]),
             )))
         for thread_id in thread_ids:
-            state = self._timeline.load(thread_id)
-            events = self._timeline.events(state.thread_id)
+            state, events = self._timeline.load_with_events(thread_id)
             if not events:
                 raise RuntimeError("dream batch has no manifest")
             members = self._dream_members(events[0].payload.get("data"), state.thread_id)
             if not any(member["document_id"] == document_id for member in members):
                 continue
-            bound = _dispatch_bindings(events)
-            if len(bound) > 1:
-                raise RuntimeError("dream operation has multiple bindings")
-            binding = bound[0] if bound else None
-            if binding is not None and (not isinstance(binding, dict)
-                    or set(binding) != {"bank_id", "operation_id"}
-                    or not all(isinstance(value, str) and value for value in binding.values())):
-                raise RuntimeError("dream operation binding is invalid")
-            batches.append((state, binding))
+            batches.append((state, engine().retention_dispatch(events)))
         return tuple(batches)
 
     def cancel_undispatched_dream_batch(self, thread_id: str, *, now: datetime):
-        events = self._timeline.events(thread_id)
-        if any(event.event_type == "MEMORY_DREAM_DISPATCH_BOUND" for event in events):
+        current, events = self._timeline.load_with_events(thread_id)
+        if engine().retention_dispatch(events) is not None:
             raise RuntimeError("dispatched dream batch must settle before erasure")
-        current = self._timeline.load(thread_id)
         if current.status == "completed":
             return current
         return self._timeline.transition(thread_id=thread_id, expected_revision=current.revision,
@@ -565,10 +555,9 @@ class PostgresMemoryOutbox(PostgresScopedRole):
 
     def cancel_absent_dream_batch(self, thread_id: str, *, bank_id: str,
                                  operation_id: str, now: datetime):
-        bindings = _dispatch_bindings(self._timeline.events(thread_id))
-        if bindings != [{"bank_id": bank_id, "operation_id": operation_id}]:
+        current, events = self._timeline.load_with_events(thread_id)
+        if engine().retention_dispatch(events) != {"bank_id": bank_id, "operation_id": operation_id}:
             raise RuntimeError("absent dream operation binding differs")
-        current = self._timeline.load(thread_id)
         if current.status == "completed":
             return current
         return self._timeline.transition(thread_id=thread_id, expected_revision=current.revision,
@@ -580,19 +569,17 @@ class PostgresMemoryOutbox(PostgresScopedRole):
 
     def cancel_settled_failed_dream_batch(self, thread_id: str, *, bank_id: str,
                                           operation_id: str, now: datetime):
-        events = self._timeline.events(thread_id)
+        current, events = self._timeline.load_with_events(thread_id)
         if not events:
             raise RuntimeError("dream batch has no manifest")
         members = self._dream_members(events[0].payload.get("data"), thread_id)
-        bindings = _dispatch_bindings(events)
-        if bindings != [{"bank_id": bank_id, "operation_id": operation_id}]:
+        if engine().retention_dispatch(events) != {"bank_id": bank_id, "operation_id": operation_id}:
             raise RuntimeError("settled failed dream operation binding differs")
         for member in members:
             source_events = self._timeline.events(self._thread_id(member["document_id"]))
             source = source_events[0].payload.get("data") if source_events else None
             if not isinstance(source, dict) or not source.get("content_erasure"):
                 raise RuntimeError("settled failed dream batch still has non-erased member")
-        current = self._timeline.load(thread_id)
         if current.status == "completed":
             return current
         return self._timeline.transition(thread_id=thread_id, expected_revision=current.revision,
@@ -635,21 +622,12 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                                 receipt: MemoryRetentionReceipt, *, now: datetime):
         """Acknowledge GET-only completion without inventing another extraction attempt."""
         current_batch, events = self._dream_snapshot(batch.state.thread_id)
-        matches = [job for job in current_batch.jobs if job.document.document_id == receipt.document_id]
-        bindings = _dispatch_bindings(events)
-        binding = {"bank_id": receipt.bank_id, "operation_id": receipt.operation_id}
-        if (len(matches) != 1 or bindings != [binding]
-                or receipt.selected_fact_count is None
-                or receipt.content_sha256 != _source_digest(matches[0].document)):
-            raise RuntimeError("settled dream receipt does not match its immutable operation/source")
-        job = matches[0]
+        job, data = engine().retention_settlement(current_batch, events, receipt)
         if job.state.status == "completed":
             self.succeed(job, receipt, now=now)
             return job
         if job.state.phase == "memory_retaining":
             return job
-        data = {**binding, "document_id": job.document.document_id,
-                "batch_thread_id": batch.state.thread_id}
         state = self._timeline.transition(thread_id=job.state.thread_id,
             expected_revision=job.state.revision,
             checkpoint_id=job.state.thread_id+":dream-reconciled",
@@ -909,48 +887,19 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         self, job: DurableMemoryRetentionJob, *, now: datetime | None = None
     ) -> DurableMemoryRetentionJob | None:
         current = self._timeline.load(job.state.thread_id)
-        if isinstance(job.document, CompactedPrivateMemorySource):
-            if current.status != "completed":
-                raise RuntimeError("compacted source cannot be a pending retention job")
-            return None
-        if current.status in {"completed", "needs_help"}:
+        plan = engine().retention_attempt(current, job.document)
+        if plan is None:
             return None
         # The worker clock can precede the already committed source by a few seconds.
-        occurred_at = max(current.updated_at, now or self._now())
-        if current.retry_count >= 3:
-            self._timeline.transition(
-                thread_id=current.thread_id,
-                expected_revision=current.revision,
-                checkpoint_id=f"{current.thread_id}:needs-help",
-                operation_id=current.operation_id,
-                occurred_at=occurred_at,
-                data={
-                    "document_id": job.document.document_id,
-                    "reason": "retry_budget_exhausted_after_ambiguous_restart",
-                },
-                event_type="MEMORY_RETAIN_NEEDS_HELP",
-                phase="memory_needs_help",
-                status="needs_help",
-                retry_count=current.retry_count,
-                last_error_fingerprint=current.last_error_fingerprint,
-            )
-            return None
         attempted = self._timeline.transition(
             thread_id=current.thread_id,
             expected_revision=current.revision,
-            checkpoint_id=f"{current.thread_id}:attempt:{current.retry_count + 1}",
             operation_id=current.operation_id,
-            occurred_at=occurred_at,
-            data={
-                "document_id": job.document.document_id,
-                "attempt": current.retry_count + 1,
-            },
-            event_type="MEMORY_RETAIN_ATTEMPTED",
-            phase="memory_retaining",
-            status="waiting_for_proof",
-            retry_count=current.retry_count + 1,
-            last_error_fingerprint=current.last_error_fingerprint,
+            occurred_at=max(current.updated_at, now or self._now()),
+            **plan,
         )
+        if attempted.status == "needs_help":
+            return None
         return DurableMemoryRetentionJob(job.document, attempted)
 
     def succeed(
@@ -1004,50 +953,13 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         journal boundary binds that proof and receipt to the unchanged failed job;
         it cannot turn a positive, pending or unknown result into zero selection.
         """
-        import re
         if (isinstance(job.document, CompactedPrivateMemorySource)
-                or not isinstance(proof_sha256, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", proof_sha256)
-                or receipt.disposition != "not_selected"
-                or type(receipt.selected_fact_count) is not int
-                or receipt.selected_fact_count != 0
-                or not isinstance(receipt.operation_id, str) or not receipt.operation_id
-                or receipt.document_id != job.document.document_id
-                or receipt.content_sha256 != hashlib.sha256(job.document.content.encode()).hexdigest()
                 or job.state.thread_id != self._thread_id(job.document.document_id)):
             raise RuntimeError("closed memory reconciliation proof differs")
-        current = self._timeline.load(job.state.thread_id)
-        events = self._timeline.events(current.thread_id)
-        if (not events or events[0].event_type != "MEMORY_RETAIN_QUEUED"
-                or events[0].payload.get("data") != self._document_data(job.document)):
-            raise RuntimeError("closed memory reconciliation source changed")
-        prefix = events[:-1] if events[-1].event_type == "MEMORY_RETAIN_RESULT_RECONCILED" else events
-        history_sha256 = canonical_sha256([
-            {"event_id": str(event.event_id), "sequence": event.sequence,
-             "event_type": event.event_type, "occurred_at": event.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-             "payload_sha256": event.payload_sha256} for event in prefix])
-        data = {"document_id": receipt.document_id, "bank_id": receipt.bank_id,
-                "content_sha256": receipt.content_sha256, "operation_id": receipt.operation_id,
-                "selected_fact_count": 0, "disposition": "not_selected", "proof_sha256": proof_sha256,
-                "source_history_sha256": history_sha256}
-        if current.status == "completed":
-            if (events[-1].event_type != "MEMORY_RETAIN_RESULT_RECONCILED"
-                    or events[-1].payload.get("data") != data):
-                raise RuntimeError("closed memory reconciliation replay differs")
+        current, events = self._timeline.load_with_events(job.state.thread_id)
+        data = engine().retention_reconcile(job, receipt, proof_sha256, current, events)
+        if data is None:
             return current
-        prior_isolated_needs_help = (
-            events[-1].event_type == "MEMORY_RETAIN_CHRONOLOGY_ISOLATED"
-            and isinstance(events[-1].payload.get("data"), dict)
-            and events[-1].payload["data"].get("contract") == "EvaHistoricalChronologyIsolation/v1"
-            and events[-1].payload["data"].get("terminal_disposition") == "needs_help"
-        )
-        if (current.revision != job.state.revision
-                or (current.phase, current.status) not in {
-                    ("memory_needs_help", "needs_help"), ("memory_retry", "failed")}
-                or (events[-1].event_type not in {
-                    "MEMORY_RETAIN_NEEDS_HELP", "MEMORY_RETAIN_RETRY_SCHEDULED"}
-                    and not prior_isolated_needs_help)):
-            raise RuntimeError("closed memory reconciliation job is no longer failed")
         return self._timeline.transition(
             thread_id=current.thread_id, expected_revision=current.revision,
             checkpoint_id=current.thread_id + ":result-reconciled",
@@ -1122,16 +1034,8 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             raise RuntimeError("historical chronology source is newer than cutoff")
         if validated.defect_code is None:
             raise RuntimeError("historical chronology is already valid")
-        tail_history_sha256 = canonical_sha256([
-            {
-                "event_id": str(event.event_id),
-                "sequence": event.sequence,
-                "event_type": event.event_type,
-                "occurred_at": event.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "payload_sha256": event.payload_sha256,
-            }
-            for event in prefix[1:]
-        ])
+        # Tail records never include the compacted queue event.
+        tail_history_sha256 = canonical_sha256(memory_retain_records(prefix[1:], {}))
         if iso_index is not None:
             existing_data = events[iso_index].payload.get("data")
             if (
@@ -1196,34 +1100,13 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         current = self._timeline.load(job.state.thread_id)
         if current.status == "completed":
             return current  # A stale failure cannot reopen any acknowledged source.
-        fingerprint = hashlib.sha256(
-            f"{type(error).__name__}:{error}".encode("utf-8")
-        ).hexdigest()
-        terminal = current.retry_count >= 3
+        plan = engine().retention_failure(current, job.document, _error_fingerprint(error))
         return self._timeline.transition(
             thread_id=current.thread_id,
             expected_revision=current.revision,
-            checkpoint_id=(
-                f"{current.thread_id}:needs-help"
-                if terminal
-                else f"{current.thread_id}:retry:{current.retry_count}"
-            ),
             operation_id=current.operation_id,
             occurred_at=max(current.updated_at, now or self._now()),
-            data={
-                "document_id": job.document.document_id,
-                "error_fingerprint": fingerprint,
-                "retry_count": current.retry_count,
-            },
-            event_type=(
-                "MEMORY_RETAIN_NEEDS_HELP"
-                if terminal
-                else "MEMORY_RETAIN_RETRY_SCHEDULED"
-            ),
-            phase="memory_needs_help" if terminal else "memory_retry",
-            status="needs_help" if terminal else "failed",
-            retry_count=current.retry_count,
-            last_error_fingerprint=fingerprint,
+            **plan,
         )
 
     def erase_content(
@@ -1267,49 +1150,20 @@ class PostgresMemoryOutbox(PostgresScopedRole):
             if checkpoint is None or queued is None:
                 raise RuntimeError("memory outbox erasure target does not exist")
             payload = dict(queued.payload)
-            value = payload.get("data")
-            if not isinstance(value, dict):
-                raise RuntimeError("memory outbox erasure target is malformed")
-            durable_principal = value.get("principal_id")
-            source_message_id = value.get("source_ref")
-            if (
-                value.get("kind") != "hindsight_memory_document"
-                or value.get("document_id") != document_id
-                or not isinstance(durable_principal, str)
-                or hashlib.sha256(durable_principal.encode("utf-8")).hexdigest()
-                != principal_sha256
-                or not isinstance(source_message_id, str)
-                or not source_message_id
-            ):
-                raise RuntimeError("memory outbox erasure scope differs")
-            source_message_sha256 = hashlib.sha256(
-                source_message_id.encode("utf-8")
-            ).hexdigest()
-            expected_erasure = {
-                "contract": "EvaConversationContentErasure/v1",
-                "erased_at": erased_text,
-                "message_sha256": source_message_sha256,
-                "operation_sha256": operation_sha256,
-                "principal_sha256": principal_sha256,
-                "status": "erased",
-            }
-            existing = value.get("content_erasure")
-            if "content" not in value and existing is not None:
-                if existing != expected_erasure:
-                    raise RuntimeError("memory outbox erasure proof differs")
-                return MemoryOutboxContentErasureReceipt(
-                    operation_sha256=operation_sha256,
-                    principal_sha256=principal_sha256,
-                    document_sha256=document_sha256,
-                    source_message_sha256=source_message_sha256,
-                    erased_at=erased_text,
-                    redacted_event_count=0,
-                    replayed=True,
-                )
-            if existing is not None:
-                raise RuntimeError("memory outbox content and erasure proof coexist")
-            if "content" not in value:
-                compacted_private_memory_source_from_data(value)
+            source_message_sha256, redacted_data = engine().retention_redaction(
+                payload.get("data"), principal_sha256, document_id, operation_sha256, erased_text,
+            )
+            receipt = MemoryOutboxContentErasureReceipt(
+                operation_sha256=operation_sha256,
+                principal_sha256=principal_sha256,
+                document_sha256=document_sha256,
+                source_message_sha256=source_message_sha256,
+                erased_at=erased_text,
+                redacted_event_count=int(redacted_data is not None),
+                replayed=redacted_data is None,
+            )
+            if receipt.replayed:
+                return receipt
 
             if str(checkpoint.status) != "completed":
                 last_error_fingerprint = (
@@ -1343,21 +1197,10 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                     last_error_fingerprint=last_error_fingerprint,
                 )
 
-            redacted_data = dict(value)
-            redacted_data.pop("content", None)
-            redacted_data["content_erasure"] = expected_erasure
             if not redact_event(connection, queued, payload, redacted_data):
                 raise RuntimeError("memory outbox erasure target vanished")
 
-        return MemoryOutboxContentErasureReceipt(
-            operation_sha256=operation_sha256,
-            principal_sha256=principal_sha256,
-            document_sha256=document_sha256,
-            source_message_sha256=source_message_sha256,
-            erased_at=erased_text,
-            redacted_event_count=1,
-            replayed=False,
-        )
+        return receipt
 
 
 @dataclass(frozen=True, slots=True)

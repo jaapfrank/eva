@@ -2,8 +2,11 @@
 use super::*;
 use pyo3::types::{PyInt, PyList, PyTuple};
 use std::collections::{HashMap, HashSet};
+mod transitions;
 const API: &str = "eva.adapters.postgres.memory_outbox";
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    transitions::register(m)?;
+    m.add_function(wrap_pyfunction!(retention_dispatch, m)?)?;
     m.add_function(wrap_pyfunction!(retention_cohort, m)?)?;
     m.add_function(wrap_pyfunction!(retention_member, m)?)?;
     m.add_function(wrap_pyfunction!(retention_ack, m)?)?;
@@ -123,6 +126,32 @@ fn data_for<'p>(events: &Obj<'p>, kind: &str) -> PyResult<Vec<Obj<'p>>> {
 }
 
 #[pyfunction]
+fn retention_dispatch<'p>(events: &Obj<'p>) -> PyResult<Option<Obj<'p>>> {
+    let mut bindings = data_for(events, "MEMORY_DREAM_DISPATCH_BOUND")?;
+    require(bindings.len() <= 1, "dream operation has multiple bindings")?;
+    let Some(binding) = bindings.pop() else {
+        return Ok(None);
+    };
+    const ERROR: &str = "dream operation binding is invalid";
+    require(binding.is_instance_of::<PyDict>() && binding.len()? == 2, ERROR)?;
+    for field in ["bank_id", "operation_id"] {
+        let value = get(&binding, field)?;
+        require(value.is_instance_of::<PyString>() && value.is_truthy()?, ERROR)?;
+    }
+    Ok(Some(binding))
+}
+
+fn receipt_matches(doc: &Obj<'_>, receipt: &Obj<'_>, binding: &Obj<'_>) -> PyResult<bool> {
+    let count = receipt.getattr("selected_fact_count")?;
+    Ok(receipt.getattr("content_sha256")?.eq(doc.py().import(API)?.call_method1("_source_digest", (doc,))?)?
+        && receipt.getattr("bank_id")?.eq(get(binding, "bank_id")?)?
+        && receipt.getattr("operation_id")?.eq(get(binding, "operation_id")?)?
+        && count.is_exact_instance_of::<PyInt>()
+        && count.ge(0)?
+        && receipt.getattr("disposition")?.eq(if count.eq(0)? { "not_selected" } else { "retained" })?)
+}
+
+#[pyfunction]
 fn retention_ack<'p>(
     py: Python<'p>,
     current: &Obj<'p>,
@@ -130,12 +159,9 @@ fn retention_ack<'p>(
     receipts: &Obj<'p>,
 ) -> PyResult<Option<Bound<'p, PyDict>>> {
     let api = py.import(API)?;
-    let bindings = data_for(events, "MEMORY_DREAM_DISPATCH_BOUND")?;
-    require(
-        bindings.len() == 1 && receipts.is_instance_of::<PyTuple>(),
-        "dream receipts lack one immutable dispatch binding",
-    )?;
-    let binding = &bindings[0];
+    const BINDING: &str = "dream receipts lack one immutable dispatch binding";
+    let binding = retention_dispatch(events)?.ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err(BINDING))?;
+    require(receipts.is_instance_of::<PyTuple>(), BINDING)?;
     let mut expected = HashMap::new();
     for job in current.getattr("jobs")?.try_iter()? {
         let doc = job?.getattr("document")?;
@@ -151,20 +177,7 @@ fn retention_ack<'p>(
         let doc = expected
             .get(&id)
             .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("dream receipt source differs"))?;
-        let count = receipt.getattr("selected_fact_count")?;
-        require(
-            receipt.getattr("content_sha256")?.eq(api.call_method1("_source_digest", (doc,))?)?
-                && receipt.getattr("bank_id")?.eq(get(binding, "bank_id")?)?
-                && receipt.getattr("operation_id")?.eq(get(binding, "operation_id")?)?
-                && count.is_exact_instance_of::<PyInt>()
-                && count.ge(0)?
-                && receipt.getattr("disposition")?.eq(if count.eq(0)? {
-                    "not_selected"
-                } else {
-                    "retained"
-                })?,
-            "dream receipt acknowledgement differs",
-        )?;
+        require(receipt_matches(doc, &receipt, &binding)?, "dream receipt acknowledgement differs")?;
         found.insert(id.clone());
         records.push((id, py.import("dataclasses")?.call_method1("asdict", (receipt,))?));
     }
@@ -249,11 +262,11 @@ fn retention_compact<'p>(
     if ack.is_empty() {
         return Ok(None);
     }
-    let mut binding = data_for(events, "MEMORY_DREAM_DISPATCH_BOUND")?;
+    let binding = retention_dispatch(events)?.ok_or_else(||
+        pyo3::exceptions::PyRuntimeError::new_err("compaction cohort acknowledgement differs"))?;
     let id = batch.getattr("state")?.getattr("thread_id")?;
     require(
         ack.len() == 1
-            && binding.len() == 1
             && get(&ack[0], "contract")?.eq("EvaDreamReceipts/v1")?
             && get(&ack[0], "source_manifest_sha256")?
                 .eq(id.call_method1("removeprefix", ("memory-dream:",))?)?,
@@ -280,5 +293,5 @@ fn retention_compact<'p>(
             return Ok(None);
         }
     }
-    Ok(Some((records, binding.remove(0))))
+    Ok(Some((records, binding)))
 }

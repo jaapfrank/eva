@@ -439,62 +439,33 @@ class DurableGoalWorker:
         state = self._required_state(goal)
         if state.status != "waiting":
             return state
-        first_artifact = (state.first_artifact if goal.followup_instruction is not None
-                          else state.artifact)
-        if first_artifact is None:
-            self._store.prepare_effect(goal, instruction)
-            effect_key = self.effect_idempotency_key(goal)
-            artifact = await self._work.readback(
-                goal=goal, idempotency_key=effect_key
-            )
-            if self._required_state(goal).status != "waiting":
-                return self._required_state(goal)
-            if artifact is None:
-                if goal.followup_instruction is not None:
-                    self._store.reserve_effect_dispatch(goal, followup=False)
-                artifact = await self._work.execute(
-                    goal=goal,
-                    instruction=instruction,
-                    evidence=evidence,
-                    idempotency_key=effect_key,
-                )
-            if self._required_state(goal).status != "waiting":
-                return self._required_state(goal)
-            self._store.record_effect(goal, artifact)
-        else:
-            artifact = first_artifact
-        if goal.followup_instruction is not None:
+        followup = goal.followup_instruction
+        artifact = state.first_artifact if followup is not None else state.artifact
+        if artifact is None:
+            result = await self._step(goal, evidence, instruction)
+            if isinstance(result, DurableGoalState):
+                return result
+            artifact = result
+        if followup is not None:
             state = self._required_state(goal)
             if state.status != "waiting":
                 return state
             if state.artifact is None:
-                self._store.prepare_followup(goal)
-                key = self.followup_idempotency_key(goal, artifact)
-                result = await self._work.readback(goal=goal, idempotency_key=key)
-                if self._required_state(goal).status != "waiting":
-                    return self._required_state(goal)
-                if result is None:
-                    self._store.reserve_effect_dispatch(goal, followup=True)
-                    result = await self._work.execute(
-                        goal=goal, instruction=goal.followup_instruction,
-                        evidence=evidence, idempotency_key=key,
-                        previous_artifact=artifact,
-                    )
-                if self._required_state(goal).status != "waiting":
-                    return self._required_state(goal)
-                self._store.record_followup(goal, result)
+                result = await self._step(goal, evidence, followup, artifact)
+                if isinstance(result, DurableGoalState):
+                    return result
                 artifact = result
             else:
                 artifact = state.artifact
-        if self._required_state(goal).status != "waiting":
-            return self._required_state(goal)
+        if (state := self._required_state(goal)).status != "waiting":
+            return state
         self._store.prepare_delivery(goal, artifact)
         key = self.delivery_idempotency_key(goal, artifact)
         delivered = await self._delivery.readback(
             recipient=goal.delivery_recipient, idempotency_key=key
         )
-        if self._required_state(goal).status != "waiting":
-            return self._required_state(goal)
+        if (state := self._required_state(goal)).status != "waiting":
+            return state
         if delivered is None:
             delivered = await self._delivery.deliver(
                 recipient=goal.delivery_recipient,
@@ -502,10 +473,42 @@ class DurableGoalWorker:
                 content_sha256=artifact.content_sha256,
                 idempotency_key=key,
             )
-        if self._required_state(goal).status != "waiting":
-            return self._required_state(goal)
+        if (state := self._required_state(goal)).status != "waiting":
+            return state
         self._store.record_delivery(goal, artifact, delivered[0], delivered[1])
         return self._required_state(goal)
+
+    async def _step(
+        self, goal: DurableGoalSpec, evidence: GoalEvidence, instruction: str,
+        previous: GoalArtifact | None = None,
+    ) -> GoalArtifact | DurableGoalState:
+        """Read back before dispatch and recheck cancellation after every await."""
+        if previous is None:
+            self._store.prepare_effect(goal, instruction)
+            key = self.effect_idempotency_key(goal)
+        else:
+            self._store.prepare_followup(goal)
+            key = self.followup_idempotency_key(goal, previous)
+        artifact = await self._work.readback(goal=goal, idempotency_key=key)
+        if (state := self._required_state(goal)).status != "waiting":
+            return state
+        if artifact is None:
+            if goal.followup_instruction is not None:
+                self._store.reserve_effect_dispatch(goal, followup=previous is not None)
+            if previous is None:
+                artifact = await self._work.execute(
+                    goal=goal, instruction=instruction, evidence=evidence, idempotency_key=key)
+            else:
+                artifact = await self._work.execute(
+                    goal=goal, instruction=instruction, evidence=evidence, idempotency_key=key,
+                    previous_artifact=previous)
+            if (state := self._required_state(goal)).status != "waiting":
+                return state
+        if previous is None:
+            self._store.record_effect(goal, artifact)
+        else:
+            self._store.record_followup(goal, artifact)
+        return artifact
 
     def _required_state(self, goal: DurableGoalSpec) -> DurableGoalState:
         state = self._store.state(goal.goal_id, goal.owner_id)

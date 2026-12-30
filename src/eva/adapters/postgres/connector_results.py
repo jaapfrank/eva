@@ -6,7 +6,6 @@ from dataclasses import asdict
 import base64
 import hashlib
 import json
-import re
 
 from eva.application.background_execution import background_execution_namespace
 from eva.application.conversation import ConversationConflict
@@ -89,39 +88,7 @@ def selection_owner(turn, namespace: str | None) -> str:
 
 def check_selection_slot(row, owner: str, expected_threads: dict[str, int]) -> None:
     """A local slot may hold a page or a rejected selection, never an external effect."""
-    from eva.application.connector_receipts import CONNECTOR_ACTION_NAME, parse_connector_arguments
-    from eva.application.conversation import ConversationActionCall
-    data = row["payload"]["data"]
-    thread = row["thread_id"]
-    step = data.get("step_index")
-    if (type(step) is not int or expected_threads.get(thread) != step or data.get("owner") != owner
-            or data.get("action_name") != CONNECTOR_ACTION_NAME or not isinstance(data.get("action_call_id"), str)
-            or not isinstance(data.get("action_arguments"), dict)
-            or row["operation_id"] != thread.removeprefix("tool:")
-            or row["current_operation"] != row["operation_id"]):
-        raise ConversationConflict("stored selection slot binding differs")
-    reader, _ = parse_connector_arguments(ConversationActionCall(
-        data["action_call_id"], CONNECTOR_ACTION_NAME, data["action_arguments"]))
-    if not reader.startswith(READER_PREFIX):
-        raise ConversationConflict("stored selection reader differs")
-    if (row["revision"], row["phase"], row["status"]) == (1, "selection_admitted", "active"):
-        # Occupied, NOT completed. Only pending() can recover this exact local
-        # reader under current authorization and the existing dispatch budget.
-        return
-    final = row["final_payload"]
-    if ((row["revision"], row["phase"], row["status"]) != (2, "selection_completed", "completed")
-            or row["final_type"] != "CONNECTOR_SELECTION_COMPLETED" or not isinstance(final, dict)
-            or canonical_sha256(final) != bytes(row["final_sha256"]).hex()):
-        raise ConversationConflict("stored selection completion differs")
-    output = final["data"].get("receipt_output")
-    if (not isinstance(output, dict) or output.get("source") != "stored_connector_result"
-            or output.get("external_state_verified") is not False
-            or output.get("status") not in ("verified", "selection_invalid")):
-        raise ConversationConflict("stored selection receipt differs")
-    if output["status"] == "verified":
-        result = output.get("result")
-        if not isinstance(result, dict) or result.get("external_state_verified") is not False:
-            raise ConversationConflict("stored selection lacks a local page")
+    engine().connector_selection_slot(row, owner, expected_threads, READER_PREFIX)
 
 
 class ConnectorResults:
@@ -134,47 +101,22 @@ class ConnectorResults:
             "configuration": command.tool_configuration_sha256, "phase": phase,
             "tool": command.tool_name, "arguments": command.arguments}
 
-    def _events(self, identifier):
+    def _bytes(self, identifier):
         self.authorize(self.turn)
         thread = "connector-result:" + identifier
         self.timeline.load(thread)
         events = self.timeline.events(thread)
-        if not events or events[0].event_type != "CONNECTOR_CAPTURE_STARTED":
-            raise ConversationConflict("stored connector result is absent")
-        binding = events[0].payload["data"]
-        if binding.get("owner") != self.owner or canonical_sha256(binding) != identifier:
-            raise ConversationConflict("stored connector result owner or request differs")
-        return events
-
-    def _bytes(self, identifier):
-        events = self._events(identifier)
-        if events[-1].event_type != "CONNECTOR_CAPTURE_SEALED":
-            raise ConversationConflict("connector outcome uncertain; automatic invocation replay refused")
-        parts = []
-        for index, event in enumerate(events[1:-1]):
-            data = event.payload["data"]
-            if event.event_type != "CONNECTOR_CAPTURE_CHUNK" or data.get("index") != index:
-                raise ConversationConflict("stored connector result chunks differ")
-            parts.append(base64.b64decode(data["bytes"], validate=True))
-        raw = b"".join(parts)
-        seal = events[-1].payload["data"]
-        if (len(raw) != seal.get("length") or len(raw) > _TRANSPORT_BOUND
-                or hashlib.sha256(raw).hexdigest() != seal.get("sha256")):
-            raise ConversationConflict("stored connector result hash differs")
+        raw, digest = engine().connector_capture_bytes(events, self.owner, identifier, _TRANSPORT_BOUND)
         binding = events[0].payload["data"]
         if "retained_source" in binding and raw != self._retained_bytes(binding["retained_source"]):
             raise ConversationConflict("stored result differs from retained action source")
-        return raw, seal["sha256"]
+        return raw, digest
 
     def _retained_bytes(self, source):
         """Recheck the original proof, not a new external observation."""
         from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
         from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
-        if (not isinstance(source, dict) or set(source) != {
-                "thread_id", "call_id", "step_index", "observation_key", "receipt_sha256", "proof_sha256",
-                "source_ingress_sha256"}
-                or type(source.get("step_index")) is not int or source["step_index"] < 0
-                or source.get("observation_key") not in {"result", "inventory", "action_body"}
+        if (not engine().connector_source_identity(source)
                 or source.get("source_ingress_sha256") != canonical_sha256(
                     PostgresConversationJournal._ingress_data(self.turn))):
             raise ConversationConflict("retained read source is malformed")
@@ -196,15 +138,9 @@ class ConnectorResults:
         if source["thread_id"] != port._thread_id(self.turn, admission["action_name"], source["step_index"]):
             raise ConversationConflict("retained read thread differs")
         receipt = port._receipt(self.turn, events, source["step_index"], project=False)
-        proof = receipt.output.get("proof")
-        evidence = proof.get("evidence") if isinstance(proof, dict) else None
-        observation = receipt.output.get(source["observation_key"])
-        if (canonical_sha256(receipt.output) != source["receipt_sha256"]
-                or canonical_sha256(proof) != source["proof_sha256"]
-                or not isinstance(observation, dict)
-                or not isinstance(evidence, dict) or evidence.get("observation") != observation):
+        if not engine().connector_source_matches(source, receipt):
             raise ConversationConflict("retained read receipt or proof differs")
-        return _encoded(observation)
+        return _encoded(receipt.output[source["observation_key"]])
 
     def _retained_action_bytes(self, source, events):
         from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
@@ -221,8 +157,7 @@ class ConnectorResults:
                 or admission.get("action_call_id") != source["call_id"]):
             raise ConversationConflict("retained action thread or call differs")
         if name == "use_connector_tool" and events[0].event_type == "CONNECTOR_SELECTION_ADMITTED":
-            if (len(events) != 2 or events[0].event_type != "CONNECTOR_SELECTION_ADMITTED"
-                    or events[-1].event_type != "CONNECTOR_SELECTION_COMPLETED"
+            if (len(events) != 2 or events[-1].event_type != "CONNECTOR_SELECTION_COMPLETED"
                     or admission.get("owner") != self.owner):
                 raise ConversationConflict("retained local selection differs")
             call = ConversationActionCall(source["call_id"], name, admission["action_arguments"])
@@ -247,26 +182,30 @@ class ConnectorResults:
                 if reader.startswith(READER_PREFIX):
                     raise ConversationConflict("retained external action is a local reader")
             receipt = port._receipt(self.turn, events, source["step_index"], project=False)
-        if (receipt.output.get("status") != "verified"
-                or canonical_sha256(receipt.output) != source["receipt_sha256"]
-                or canonical_sha256(receipt.output.get("proof")) != source["proof_sha256"]):
+        if not engine().connector_source_matches(source, receipt):
             raise ConversationConflict("retained action receipt or proof differs")
         return _encoded(retained_action_body(receipt))
 
-    def retained_body_model_view(self, receipt, thread_id, *, step_index):
+    def _retained_manifest(self, receipt, thread_id, step_index, key):
+        """Compare with the authorized original before storing or offering a reader."""
         from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+        body = key == "action_body"
+        proof = receipt.output.get("proof") if body else receipt.output["proof"]
         source = {"thread_id": thread_id, "call_id": receipt.call.call_id,
-            "step_index": step_index, "observation_key": "action_body",
+            "step_index": step_index, "observation_key": key,
             "receipt_sha256": canonical_sha256(receipt.output),
-            "proof_sha256": canonical_sha256(receipt.output.get("proof")),
+            "proof_sha256": canonical_sha256(proof),
             "source_ingress_sha256": canonical_sha256(PostgresConversationJournal._ingress_data(self.turn))}
         raw = self._retained_bytes(source)
-        if raw != _encoded(retained_action_body(receipt)):
-            raise ConversationConflict("retained action presentation differs")
+        if raw != _encoded(retained_action_body(receipt) if body else receipt.output[key]):
+            raise ConversationConflict("retained action presentation differs" if body else "retained read presentation differs")
         binding = {"owner": self.owner, "operation": thread_id, "retained_source": source}
         output = json.loads(raw)
         self._store(binding, output)
-        manifest = self._manifest(canonical_sha256(binding), output)
+        return source, self._manifest(canonical_sha256(binding), output)
+
+    def retained_body_model_view(self, receipt, thread_id, *, step_index):
+        source, manifest = self._retained_manifest(receipt, thread_id, step_index, "action_body")
         # Older bodies are reachable without repeating even a preview of content.
         manifest.update(preview="", preview_omitted=True)
         projection = {"contract": "EvaRetainedActionBodyModelView/v1", "source": source, "manifest": manifest}
@@ -274,24 +213,9 @@ class ConnectorResults:
         return projection
 
     def retained_model_view(self, receipt, thread_id, *, step_index, observation_key):
-        from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
-        source = {"thread_id": thread_id, "call_id": receipt.call.call_id,
-                  "step_index": step_index, "observation_key": observation_key,
-                  "receipt_sha256": canonical_sha256(receipt.output),
-                  "proof_sha256": canonical_sha256(receipt.output["proof"]),
-                  "source_ingress_sha256": canonical_sha256(PostgresConversationJournal._ingress_data(self.turn))}
-        # Compare the caller's raw output with the actual retained observation
-        # before making any capture or offering a reader.
-        raw = self._retained_bytes(source)
-        if raw != _encoded(receipt.output[observation_key]):
-            raise ConversationConflict("retained read presentation differs")
-        binding = {"owner": self.owner, "operation": thread_id,
-                   "retained_source": source}
-        output = json.loads(raw)
-        self._store(binding, output)
-        # Use the same manifest/reader; its key binds the exact retained source.
-        identifier = canonical_sha256(binding)
-        manifest = self._manifest(identifier, output)
+        if observation_key not in ("result", "inventory"):
+            raise ConversationConflict("retained read source is malformed")
+        source, manifest = self._retained_manifest(receipt, thread_id, step_index, observation_key)
         manifest["source_output_truncated"] = receipt.output[observation_key].get("truncated") is True
         manifest["source_response"] = {key: receipt.output[observation_key][key]
             for key in SOURCE_RESPONSE_FIELDS if key in receipt.output[observation_key]}
@@ -388,12 +312,12 @@ class ConnectorResults:
         return output
 
     def read(self, reader, arguments):
-        match = re.fullmatch(re.escape(READER_PREFIX)+r"([0-9a-f]{64}):([0-9a-f]{64})", reader)
-        if not match:
+        reference = engine().connector_reader_parts(reader, READER_PREFIX)
+        if reference is None:
             raise ConnectorSelectionError("stored connector result reference is malformed; copy the exact tool_id from the offered reader without shortening or rewriting it")
         batched, selections = engine().stored_selections(arguments)
-        raw, digest = self._bytes(match[1])
-        if digest != match[2]:
+        raw, digest = self._bytes(reference[0])
+        if digest != reference[1]:
             raise ConversationConflict("stored connector result reference hash differs")
         result = engine().stored_pages(json.loads(raw), selections, batched, digest, len(raw), _encoded)
         if len(_encoded(result)) > _BOUND:
