@@ -25,7 +25,7 @@ def store():
 
 def test_claim_uses_one_locked_row_and_keeps_scope_and_deadline(monkeypatch):
     worker, connection = store(), Mock()
-    worker._engine.begin.return_value = nullcontext(connection)
+    monkeypatch.setattr(worker._engine, "begin", Mock(return_value=nullcontext(connection)))
     monkeypatch.setattr(worker, "_scope", Mock())
     row = SimpleNamespace(current_plan_id=uuid4(), attention_id=uuid4(), state="pending", not_before=NOW)
     connection.execute.return_value.one_or_none.return_value = row
@@ -63,10 +63,10 @@ def test_step_transition_retains_exact_scope_revision_and_explicit_predicates(st
 
 def test_child_event_uses_the_locked_revision_and_original_plan_deadline(monkeypatch):
     worker, connection = store(), Mock()
-    checkpoint = SimpleNamespace(thread_id="chain-step:fixture", revision=6)
+    checkpoint = Mock(thread_id="chain-step:fixture", revision=6)
     append = Mock()
     monkeypatch.setattr(ledger, "transition_timeline_thread", append)
-    worker._record_step(connection, SimpleNamespace(plan=SimpleNamespace(deadline=END)), checkpoint,
+    worker._record_step(connection, Mock(plan=SimpleNamespace(deadline=END)), checkpoint,
                         "retry:2", NOW, phase="action_chain_step_admitted", status="failed",
                         event_type="ACTION_CHAIN_STEP_RETRY_FAILED", data={}, retry_count=2,
                         last_error_fingerprint="e" * 64)

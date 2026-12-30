@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 
 import httpx2
+from pydantic_ai.models import ModelRequestParameters
 import pytest
 from tests.model.test_optional_model_providers import configured
 from tests.model.test_pydantic_conversation_model import _identity, _memory, _turn
@@ -69,7 +70,7 @@ def test_withdrawal_between_creation_and_non_streaming_request_stops_dispatch(tm
     backend = OptionalBackend(control.settings, identifier, transport=control.transport,
                               admission_check=lambda: control.settings.disable(identifier))
     with pytest.raises(CodexProviderError, match="protocol"):
-        asyncio.run(backend.request([], None, None))
+        asyncio.run(backend.request([], None, ModelRequestParameters()))
     assert backend.client.is_closed()
 
 
@@ -79,12 +80,14 @@ def test_withdrawal_between_creation_and_non_streaming_request_stops_dispatch(tm
     (429, "rate_limited"), (503, "unavailable"), (True, "protocol"), ("429", "protocol"),
 ])
 def test_nested_response_status_without_exception_text(code, category):
-    inner = ValueError("private upstream body")
-    inner.response = SimpleNamespace(status_code=code)
+    class ResponseError(ValueError):
+        response = SimpleNamespace(status_code=code)
+
+    inner = ResponseError("private upstream body")
     outer = RuntimeError("private headers")
     outer.__cause__ = inner
     result = _classify_upstream_provider_error(outer)
-    assert result.category == category and "private" not in str(result)
+    assert result is not None and result.category == category and "private" not in str(result)
 
 
 def test_control_exceptions_and_cyclic_transport_chains():
@@ -95,7 +98,8 @@ def test_control_exceptions_and_cyclic_transport_chains():
     original = ConnectionError()
     original.__cause__ = TimeoutError()
     original.__cause__.__cause__ = original
-    assert _classify_upstream_provider_error(original).category == "deadline"
+    result = _classify_upstream_provider_error(original)
+    assert result is not None and result.category == "deadline"
     assert _classify_upstream_provider_error(CodexProviderError("rate_limited")) is None
     assert _classify_upstream_provider_error(RuntimeError("provider usage is unconfirmed")) is None
 
@@ -112,7 +116,7 @@ def test_rotated_key_blocks_already_constructed_client(tmp_path, monkeypatch, ki
 
     monkeypatch.setattr(control.settings, "connection", rotated)
     with pytest.raises(RuntimeError, match="^model connection changed$"):
-        asyncio.run(adapter.request([], None, None))
+        asyncio.run(adapter.request([], None, ModelRequestParameters()))
     assert adapter.client.is_closed()
 
 
@@ -146,7 +150,7 @@ def test_budget_is_checked_again_after_admission_callback(tmp_path):
                               budget_blocked=lambda row: budget["blocked"])
 
     async def stream():
-        async with backend.request_stream([], None, None):
+        async with backend.request_stream([], None, ModelRequestParameters()):
             pytest.fail("opened stream outside budget")
 
     with pytest.raises(ConversationModelError, match="external model spend is disabled"):

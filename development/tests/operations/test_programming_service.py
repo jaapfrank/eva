@@ -403,11 +403,11 @@ def test_pending_programming_replay_checks_authority_and_keeps_cleanup(monkeypat
     def denied(_):
         raise ConversationConflict("revoked")
 
-    current.authorize = denied
+    monkeypatch.setattr(current, "authorize", denied)
     with pytest.raises(ConversationConflict, match="revoked"):
         current.pending(turn, step_index=4)
     assert not current.started
-    current.authorize = lambda _: None
+    monkeypatch.setattr(current, "authorize", lambda _: None)
     assert current.pending(turn, step_index=4) == receipt
     assert current.started
     changed = ConversationActionCall("other", actions.LIST, {"tool_name": ""})

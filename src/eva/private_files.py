@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 import stat
 from tempfile import mkstemp
-from typing import BinaryIO, Iterator, Literal
+from io import BufferedReader
+from typing import Iterator, Literal
 
 try:
     import fcntl
@@ -16,8 +17,16 @@ except ImportError:  # pragma: no cover - Windows preflight
 
 def private_directory(directory: Path, *, tighten: bool = True) -> None:
     """Never follow a symlink when enforcing permissions on the state directory."""
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = directory.lstat()
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        if directory == directory.parent:
+            raise
+        # pathlib's parents=True would create intermediate directories with
+        # the default mode. Do not chmod existing application ancestors.
+        private_directory(directory.parent, tighten=False)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode):
         raise PermissionError("private state directory must be a real directory")
     if tighten and info.st_mode & 0o077:
@@ -56,7 +65,7 @@ def private_lock(path: Path, *, shared: bool = False, tighten: bool = True) -> I
 
 
 @contextmanager
-def private_reader(path: Path, maximum: int) -> Iterator[BinaryIO]:
+def private_reader(path: Path, maximum: int) -> Iterator[BufferedReader]:
     """Bound reads to a regular owner-only file, even if a path is replaced."""
     if path.is_symlink():
         raise PermissionError("refusing symlinked private file")

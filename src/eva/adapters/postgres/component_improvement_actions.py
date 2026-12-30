@@ -672,7 +672,7 @@ class ComponentImprovementActions(RecordedStepActions):
             record["repair_candidate"] = proposal
             record["repair_spec_sha256"] = self.spec.sha256
         thread = self._thread(step_index)
-        saved = dict(thread_id=thread, checkpoint_id=thread + ":saved", occurred_at=self.clock(),
+        saved: dict = dict(thread_id=thread, checkpoint_id=thread + ":saved", occurred_at=self.clock(),
                      phase="recorded", status="completed", event_type="COMPONENT_ACTION_RECORDED", data=record)
         if call.name == REPAIR:
             self.timeline.transition(expected_revision=1, **saved)
