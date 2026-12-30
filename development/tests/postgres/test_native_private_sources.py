@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from eva.application.task_runtime import engine
-from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+from eva.contracts.canonical_json import JsonValue, canonical_json_bytes, canonical_sha256
 from tests.postgres.test_memory_rules import DOC, HASH, NOW
 
 
@@ -78,8 +78,8 @@ def test_draft_source_and_context_are_stable_bounded_and_do_not_mutate_history()
 
 def test_feedback_rechecks_payload_and_adoption_before_using_the_owner_response():
     runtime = engine()
-    payload = {"data": {"intent_id": "intent", "owner_principal_id": "owner", "feedback": "test"}}
-    adoption = {"data": {"intent_id": "intent"}}
+    payload: dict[str, JsonValue] = {"data": {"intent_id": "intent", "owner_principal_id": "owner", "feedback": "test"}}
+    adoption: dict[str, JsonValue] = {"data": {"intent_id": "intent"}}
     row = SimpleNamespace(payload=payload, adoption=adoption, payload_sha256=bytes.fromhex(canonical_sha256(payload)),
                           adoption_sha=bytes.fromhex(canonical_sha256(adoption)))
     ref = runtime.sensor_feedback(row, "owner", None)

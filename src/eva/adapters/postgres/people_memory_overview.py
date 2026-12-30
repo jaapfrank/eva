@@ -601,7 +601,7 @@ class PostgresOwnerMemorySources:
                 if reference_ids is not None:
                     if _reference_lookup in reference_ids:
                         query = query.where(e.event_id.in_(reference_ids[_reference_lookup]))
-                    elif _learning_document and all(ref in reference_ids for ref in selected_refs):
+                    elif _learning_document and selected_refs is not None and all(ref in reference_ids for ref in selected_refs):
                         query = query.where(e.event_id.in_(
                             [eid for ref in selected_refs for eid in reference_ids[ref]]))
                 if _reference_lookup is not None:
