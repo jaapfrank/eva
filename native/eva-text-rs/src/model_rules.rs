@@ -156,7 +156,8 @@ fn model_catalog<'p>(
     background: bool,
     turn: &Obj<'p>,
     voice: bool,
-) -> PyResult<(Obj<'p>, String)> {
+    context: &Obj<'p>,
+) -> PyResult<(Obj<'p>, String, Obj<'p>)> {
     let private = preferred.is_some() && !background && !voice && plain(turn)?;
     let question = (private && !receipts.is_truthy()?)
         .then(|| utterance(turn))
@@ -164,14 +165,63 @@ fn model_catalog<'p>(
     // The existing execution-phase filter retains all verified actions plus
     // directly ranked ones. Only names explicitly marked discoverable may hide.
     let execution = background || (private && selected(names, &discoverable, receipts)?);
-    relevance::compact_catalog(
+    let filter = preferred.is_some() && !background && !receipts.is_truthy()?;
+    let (offered, guidance) = relevance::compact_catalog(
         names,
         discoverable,
         receipts,
         preferred,
         execution,
         question.as_deref(),
-    )
+    )?;
+    let context = if filter && !guidance.is_empty() {
+        phase_context(names, &offered, context)?
+    } else {
+        context.clone()
+    };
+    Ok((offered, guidance, context))
+}
+
+// Match built-in instructions exactly. Tool selection affects presentation
+// only. A typed hint can carry a source even when its text matches a rule.
+fn phase_context<'p>(names: &Obj<'p>, offered: &Obj<'p>, context: &Obj<'p>) -> PyResult<Obj<'p>> {
+    let py = names.py();
+    let cues = py.import("eva.application.conversation_guidance")?;
+    let skills = py.import("eva.application.skill_guidance")?;
+    let work = py.import("eva.application.independent_work")?;
+    let mut skip = HashSet::new();
+    for (name, module, key) in [
+        ("start_digital_work", &work, "DIGITAL_WORK_GUIDANCE"),
+        ("start_background_research", &cues, "RESEARCH"),
+        ("send_camera_photo", &cues, "CAMERA_PHOTO"),
+        ("send_telegram_message", &cues, "TELEGRAM"),
+        ("use_vault_service", &skills, "PUBLIC_CONNECTION_GUIDANCE"),
+        (
+            "request_owner_connection",
+            &skills,
+            "PRIVATE_LOGIN_GUIDANCE",
+        ),
+        ("build_and_run_capability", &skills, "SKILL_GUIDANCE"),
+        ("build_and_run_capability", &skills, "REUSE_GUIDANCE"),
+        ("build_and_run_capability", &skills, "DEVELOPMENT_GUIDANCE"),
+    ] {
+        if names.contains(name)? && !offered.contains(name)? {
+            skip.insert(module.getattr(key)?.extract::<String>()?);
+        }
+    }
+    let rules = py
+        .import("eva.providers.home_assistant_policy")?
+        .call_method1("visible_guidance", (context, offered))?;
+    let mut result = Vec::new();
+    for item in rules.try_iter()? {
+        let line = item?;
+        if !line.is_exact_instance_of::<pyo3::types::PyString>()
+            || !skip.contains(line.extract::<&str>()?)
+        {
+            result.push(line);
+        }
+    }
+    Ok(PyTuple::new(py, result)?.into_any())
 }
 
 // Return legal window starts once. A budget retry must retain the latest

@@ -144,6 +144,18 @@ def test_two_hints_then_two_implicit_references_cross_the_same_owner_bridge(sess
         case.outbox.enqueue(doc)
         docs.append(doc)
 
+    # Both reply threads must be checked together on each turn, even when
+    # their source and target principals differ across the private bridge.
+    from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline
+    grouped = PostgresOperationalTimeline.interest_events
+    batches = []
+
+    def observe_batch(self, keys):
+        batches.append(tuple(key.thread_id for key in keys))
+        return grouped(self, keys)
+
+    monkeypatch.setattr(PostgresOperationalTimeline, "interest_events", observe_batch)
+    expected_threads = tuple("conversation:" + doc.source_ref for doc in docs)
     for i, question in enumerate(questions):
         turn = replace(destination, message_id=f"{destination.conversation_id}:question:{i}",
                        occurred_at=_time(20 - i * 10), text=question)
@@ -158,6 +170,7 @@ def test_two_hints_then_two_implicit_references_cross_the_same_owner_bridge(sess
             assert [m.text for m in recent[2:]] == [questions[0], answers[0]]
         assert reply.text == answers[i]
         assert runtime._respond_admitted(turn) == reply and len(model.calls) == 3 + i
+        assert batches.count(expected_threads) == i + 1
 
     for principal, channel in (("telegram:202", "telegram:202"),
                                ("guest-room-visitor", "household:guest:screen"),

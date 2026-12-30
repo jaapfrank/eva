@@ -36,7 +36,7 @@ fn scope<'p>(host: &Obj<'p>) -> PyResult<Obj<'p>> {
 fn initiative<'p>(turn: &Obj<'p>) -> PyResult<Obj<'p>> {
     turn.py().import(INITIATIVE)?.call_method1("require_initiative_context", (turn,))
 }
-fn indexed(p: &Obj<'_>) -> PyResult<bool> {
+pub(super) fn indexed(p: &Obj<'_>) -> PyResult<bool> {
     p.getattr_opt("supports_indexed_steps")?.map_or(Ok(false), |v| v.is_truthy())
 }
 
@@ -213,15 +213,7 @@ fn action_step<'p>(
     let kw = PyDict::new(py);
     kw.set_item("step_index", index)?;
     if pending {
-        for p in action_providers(host, turn)?.iter() {
-            if indexed(&p)? {
-                let receipt = p.call_method("pending", (turn,), Some(&kw))?;
-                if !receipt.is_none() {
-                    return Ok(receipt);
-                }
-            }
-        }
-        return Ok(py.None().into_bound(py));
+        return super::journal::pending_providers(&action_providers(host, turn)?, turn, Some(&kw));
     }
     let (allowed, tools) = routes(host, turn, View::Both)?;
     let name = call.getattr("name")?;
@@ -310,11 +302,9 @@ fn action_pending<'p>(host: &Obj<'p>, turn: &Obj<'p>) -> PyResult<Obj<'p>> {
             }
         }
     }
-    for p in action_providers(host, turn)?.iter() {
-        let receipt = p.call_method1("pending", (turn,))?;
-        if !receipt.is_none() {
-            return Ok(receipt);
-        }
+    let receipt = super::journal::pending_providers(&action_providers(host, turn)?, turn, None)?;
+    if !receipt.is_none() {
+        return Ok(receipt);
     }
     if !private || !initiative(turn)?.is_none() {
         return Ok(py.None().into_bound(py));

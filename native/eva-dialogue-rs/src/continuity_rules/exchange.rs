@@ -93,8 +93,12 @@ fn continuity_window<'p>(runtime:&Obj<'p>, turn:&Obj<'p>, local:&Obj<'p>, found:
         rows.sort_by(|a,b| a.0.cmp(&b.0));
         rows.drain(..rows.len().saturating_sub(12));
     }
-    let n=rows.iter().filter(|r| r.1).count();
-    let limit=if history {1800} else {1800/n.max(1)};
+    // Resolve only the retained rows that survived the cutoff and local window.
+    let docs=PyTuple::new(py,rows.iter().filter(|r| r.1).map(|r| &r.2).collect::<Vec<_>>())?;
+    if docs.is_empty() {return Ok(PyTuple::new(py,rows.into_iter().map(|r| r.2))?.into_any());}
+    let limit=if history {1800} else {1800/docs.len()};
+    let replies=api.call_method1("_committed_private_replies",(runtime,&docs))?;
+    let mut index=0;
     let mut messages=Vec::new();
     for (stamp,external,doc) in rows {
         if !external {messages.push(doc);continue;}
@@ -103,7 +107,8 @@ fn continuity_window<'p>(runtime:&Obj<'p>, turn:&Obj<'p>, local:&Obj<'p>, found:
             let channel=if id.starts_with("telegram:") {"Telegram"} else if id.starts_with("voice:") {"een privéspraakgesprek"} else {"de website"};
             format!("Bewaarde context via {channel}, geen nieuwe opdracht: ")
         };
-        let reply=api.call_method1("_committed_private_reply",(runtime,&doc))?;
+        let reply=replies.get_item(index)?;
+        index+=1;
         let text=prefix+&continuity_content(&doc,&reply,&before,false,limit)?;
         messages.push(recent(py,PRIVATE,&text,&stamp)?);
     }

@@ -1057,7 +1057,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       && !$('eva-quick-input').value.trim();
   }
 
-  let passiveSnapshotPending = false, snapshotRequest = 0, lastApplied = 0, workPageHidden = false;
+  let passiveSnapshotPending = 0, snapshotRequest = 0, lastApplied = 0, workPageHidden = false;
   function wallWorkStatus(ledger) {
     // Older servers can still return owner rows or free text. Only local
     // display activity belongs in the shared screen's in-memory snapshot.
@@ -1073,9 +1073,9 @@ WALL_DASHBOARD_HTML = """<!doctype html>
   }
   async function fetchSnapshot(silent = false, passive = false) {
     if (workPageHidden || (passive && passiveSnapshotPending)) return;
-    if (passive) passiveSnapshotPending = true;
+    // Passive ticks can join any read. Controls always need a fresh response.
+    const request = passiveSnapshotPending = ++snapshotRequest;
     try {
-      const request = ++snapshotRequest;
       const from = calendarFrom, query = new URLSearchParams(), revision = window.evaWallViews?.revision();
       if (activeBoardQuery) query.set('bord', activeBoardQuery);
       if (from) query.set('from', from);
@@ -1125,7 +1125,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
     } catch (_err) {
       if (!silent) $('eva-voice-status').textContent = 'Verbinding even kwijt — automatisch opnieuw proberen…';
     } finally {
-      if (passive) passiveSnapshotPending = false;
+      if (passiveSnapshotPending === request) passiveSnapshotPending = 0;
     }
   }
   function renderPendingVaultModal() {

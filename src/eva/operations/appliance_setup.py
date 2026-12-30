@@ -2191,13 +2191,7 @@ class ApplianceSetupService:
         if os.name != "nt":
             from eva.application.holostage import HoloStageManager
 
-            mgr = HoloStageManager(mp_dir)
-            snap = mgr.build_stage_state(viewer_kind="owner")
-            return [
-                dict(g)
-                for g in (snap.get("device_grants") or [])
-                if isinstance(g, dict) and g.get("status") == "active"
-            ]
+            return HoloStageManager(mp_dir).active_device_grants()
         stage_file = mp_dir / "holostage-state.json"
         data = _read_json_if_present(stage_file) or {}
         return [
@@ -5859,25 +5853,8 @@ class ApplianceSetupService:
             parts = chosen_id.split(":", 2)
             if len(parts) == 3:
                 _, sid, cam_uuid = parts
-                hub = self._integration_hub()
-                cfg = hub._load_service_cfg(sid)
-                if cfg:
-                    user, secret = hub._get_credentials(sid)
-                    hdrs = hub._unifi_headers(cfg, user, secret)
-                    hdrs["Accept"] = "image/jpeg, */*"
-                    base_url = str(cfg["base_url"]).rstrip("/")
-                    verify_tls = bool(cfg.get("verify_tls", False))
-                    for p in (
-                        f"/proxy/protect/integration/v1/cameras/{cam_uuid}/snapshot",
-                        f"/proxy/protect/api/cameras/{cam_uuid}/snapshot?force=true",
-                    ):
-                        try:
-                            st, r_hdrs, raw = hub._http_request(base_url, "GET", p, headers=hdrs, verify_tls=verify_tls)
-                            if st == 200 and len(raw) > 512:
-                                ct = (r_hdrs.get("content-type") or "image/jpeg").split(";", 1)[0].strip()
-                                return raw, ct or "image/jpeg"
-                        except Exception:
-                            continue
+                from eva.adapters.local_tokenizer import native_text
+                return native_text().camera_snapshot(self._integration_hub(), sid, cam_uuid, True)
             return None, "image/jpeg"
 
         ha_url = str(state["modules"]["smart_home"].get("url") or "").strip().rstrip("/")

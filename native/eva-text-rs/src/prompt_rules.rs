@@ -132,7 +132,7 @@ fn fixed_guidance(
     Ok(Some(rule))
 }
 
-#[pyfunction(signature = (context, available, compact, metrics, original, stable=None))]
+#[pyfunction(signature = (context, available, compact, metrics, original, stable=None, profile=""))]
 fn prompt_context(
     context: &Obj<'_>,
     available: &Obj<'_>,
@@ -140,6 +140,7 @@ fn prompt_context(
     metrics: bool,
     original: &Obj<'_>,
     stable: Option<&Bound<'_, PyList>>,
+    profile: &str,
 ) -> PyResult<(String, String, String)> {
     let py = context.py();
     let cues = py.import("eva.application.conversation_guidance")?;
@@ -151,9 +152,10 @@ fn prompt_context(
     for item in context.try_iter()? {
         let line = item?;
         let s = line.extract::<String>()?;
-        let house = s
-            .starts_with("Kies uit actuele Home Assistant-acties op basis van de betekenis van de vraag. ")
-            && s.ends_with("alleen leeg bij aankomende afspraken zonder specifieke periode.");
+        let house = s.starts_with(
+            "Kies uit actuele Home Assistant-acties op basis van de betekenis van de vraag. ",
+        ) && s
+            .ends_with("alleen leeg bij aankomende afspraken zonder specifieke periode.");
         let camera = s.starts_with("Je hebt directe live cameratoegang via `send_camera_photo`")
             && s.ends_with("eerst `send_camera_photo` aan te roepen.");
         if compact {
@@ -173,6 +175,11 @@ fn prompt_context(
             }
         }
         let summary = if compact
+            && line.is_exact_instance_of::<PyString>()
+            && s.starts_with("Actief Gezinshoofd-profiel voor ")
+        {
+            digest::family(&s, profile)
+        } else if compact
             && s.starts_with(digest::WORK)
             && !available.contains("list_delegated_work")?
             && !available.contains("get_delegated_work")?

@@ -124,3 +124,43 @@ def test_compact_memory_deduplicates_guidance_only():
     assert all(f"Bron {i}" in concise and f"Feit {i}" in concise for i in range(3))
     assert concise.count("directe gebruiker") == 3 and concise.count(NOW) == 6
     assert "overige brontekst ontbreekt" in concise
+
+
+def test_family_card_only_folds_identical_fields_of_the_selected_profile():
+    from eva.adapters.local_tokenizer import native_text
+    profile = "Levend karakterprofiel & huisstijl:\n- Karakterkern: Helder.\n- Toon & spreekstijl: Rustig.\n"
+    tail = "Huidige gesprekspartner: Sam. Vaste huisregels van het gezinshoofd: regel B."
+    card = "Actief Gezinshoofd-profiel voor Sam (v4): Helder. Spreekstijl: Rustig. " + tail
+
+    def render(style, compact=True):
+        return native_text().prompt_context((card,), (), compact, True, (), [], style)[0]
+
+    assert render(profile).endswith(tail) and "Rustig." not in render(profile)
+    assert "Sam (v4)" in render(profile)
+    for other in ("", profile.replace("Helder.", "Anders."), profile.replace("Rustig.", "Rustig. Extra.")):
+        assert render(other) == "- " + card
+    assert render(profile, False) == "- " + card
+
+
+def test_deferred_provider_rules_preserve_facts_hints_and_discovery():
+    from types import SimpleNamespace
+    from eva.adapters.model.tool_namespaces import phase_catalog
+    from eva.application.conversation_guidance import CAMERA_PHOTO
+    from eva.application.skill_guidance import SkillInputHint
+    from eva.providers.home_assistant_policy import SERVICE_QUERY_GUIDANCE
+
+    names = ("discover_tools", "send_camera_photo", "home_assistant_request")
+    hint = SkillInputHint(SERVICE_QUERY_GUIDANCE)
+    facts = ("Laatste cameramelding", hint, CAMERA_PHOTO + " Eigen tekst.")
+    context = (CAMERA_PHOTO, SERVICE_QUERY_GUIDANCE, *facts)
+    turn = SimpleNamespace(text="Wat is de hoofdstad van Finland?", project_id=None, reply_context=None,
+                           media_context=None)
+
+    def phase(preferred=(), receipts=()):
+        return phase_catalog(names, frozenset(names[1:]), receipts, frozenset(preferred), False, context, turn)
+
+    offered, _, remaining = phase()
+    assert offered == names[:1] and remaining == facts and remaining[1] is hint
+    assert phase(names[1:])[2] == context
+    receipt = SimpleNamespace(call=SimpleNamespace(name="discover_tools"), result=[])
+    assert phase(receipts=(receipt,))[2] == context

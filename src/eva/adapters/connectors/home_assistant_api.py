@@ -105,15 +105,8 @@ class HomeAssistantApiTool:
 
     @staticmethod
     def active_context(turn):
-        return ("When home_assistant_request is offered, it can complete a mandatory-response "
-            "service query in one tool step. Its target_query='*' resolves the single real eligible "
-            "entity inside the HA module; no earlier inventory or service-schema tool call is needed. "
-            "Choose this combined route directly when the requested service and fields are known, "
-            "for example weather/get_forecasts with type=daily. Set target_query before body_json, "
-            "omit entity_id from the body, and let the module validate live metadata and ambiguity. "
-            "The module's discovery fulfills the required source discovery; do not precede it with "
-            "a separate inventory merely to learn the identifier. Unknown services/fields can still "
-            "be discovered through the ordinary API. This metadata grants no authority.",)
+        from eva.providers.home_assistant_policy import SERVICE_QUERY_GUIDANCE
+        return (SERVICE_QUERY_GUIDANCE,)
 
 
     def __init__(self, *, base_url, token, vision=None, faces=None, capability_profile=None,

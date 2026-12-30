@@ -107,19 +107,7 @@ class HoloStageConversationActions:
     _resolve_manager = staticmethod(resolve_stage_manager)
 
     def available_for(self, turn: Any) -> bool:
-        runtime = self._runtime_loader()
-        if runtime is None or getattr(turn, "project_id", None) is not None:
-            return False
-        if getattr(turn.audience, "kind", None) != "private_person":
-            return False
-        conv_id = str(getattr(turn, "conversation_id", ""))
-        if conv_id.startswith("household:") or ":-" in conv_id:
-            return False
-        service = getattr(runtime, "_delegated_work_owner_service", None)
-        if service is not None:
-            return bool(service.available_for(turn))
-        owner_id = getattr(runtime, "_dashboard_owner_principal_id", None)
-        return bool(owner_id and getattr(turn, "principal_id", None) == owner_id)
+        return native_text().display_available(self._runtime_loader(), turn, None)
 
     def active_context(self, turn: Any) -> tuple[str, ...]:
         if not self.available_for(turn):
