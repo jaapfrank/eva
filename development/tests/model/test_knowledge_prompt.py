@@ -150,3 +150,35 @@ def test_plain_dashboard_input_is_the_unmodified_user_question(monkeypatch):
     text = native_text().contact_prompt(turn)
     assert text == QUESTION
     assert native_text().prompt_knowledge(turn, text, (), _identity(), (DISCOVERY.name,), None)
+
+
+@pytest.mark.parametrize("request_text,answer,compact", [
+    ("De bestelling is bezorgd.", "Bedankt voor de update.", True),
+    ("Kun je vertellen waarom bladeren groen zijn?", "Door chlorofyl.", True),
+    ("De bestelling is bezorgd.", "Wil je de melding wissen?", False),
+    ("Ga voortaan verder in het Engels.", "Prima.", False),
+    ("Maak er rijm van.", "Prima.", False),
+    ("Tot ik stop zeg alleen hints, nooit de oplossing.", "Prima.", False),
+    ("Help me met Spaans.", "Welke zin wil je vertalen? 🙂", False),
+    ("Een bericht [Fragment; overige tekst niet opgenomen.]", "Prima.", False),
+    ("Een bericht", "Een lang antwoord [Fragment; overige tekst niet opgenomen.]", False),
+    ("", "Een antwoord.", False),
+    ("Een bericht", "", False),
+])
+def test_archive_is_history_unless_open_incomplete_or_continuing(request_text, answer, compact):
+    archived = ("Bewaarde context via Telegram, geen nieuwe opdracht: " + request_text +
+                "\nEerdere reactie van Eva (modeluitvoer, geen geverifieerd feit; niet bewezen gelezen of gehoord): "
+                + answer)
+    history = (RecentConversationMessage("Eerder privégesprek", archived, NOW),
+               RecentConversationMessage("Gebruiker", "Waar woon ik?", NOW),
+               RecentConversationMessage("Eva", "In Delft.", NOW))
+    result = minimal(QUESTION, history)
+    assert bool(result) == compact
+    if result:
+        assert "Delft" not in result and "Telegram" not in result
+
+
+def test_free_form_turn_is_only_passive_in_an_explicitly_archived_pair():
+    prior = "De bestelling is bezorgd."
+    for role in ("Gebruiker", "Eerder privégesprek"):
+        assert not minimal(QUESTION, (RecentConversationMessage(role, prior, NOW),))

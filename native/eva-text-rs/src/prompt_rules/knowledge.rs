@@ -11,7 +11,9 @@ fn independent(raw: &str) -> bool {
         return false;
     }
     let lower = raw.trim().to_lowercase();
-    let Some((question, tail)) = lower.split_once('?') else { return false };
+    let Some((question, tail)) = lower.split_once('?') else {
+        return false;
+    };
     if !tail.trim().is_empty() && !format_only(tail) {
         return false;
     }
@@ -51,30 +53,44 @@ fn format_only(tail: &str) -> bool {
     FORMAT.is_match(tail.trim())
 }
 
-// Only a single, self-contained earlier question or simple greeting
-// is safe to leave out. Free-form requests might govern future turns.
-fn closed_request(text: &str) -> bool {
+fn continuing_instruction(text: &str) -> bool {
     static CONTINUITY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"\b(?:voortaan|vanaf nu|altijd|volgende|komende|straks|steeds|herhaal|onthoud|",
             r"quiz|toets|spel|spelletje|raadsel|oefenen|vertaal|vertalen|antwoord|antwoorden|",
             r"reageer|noem|schrijf|geef|gebruik|spreek|praat|zet|omzetten|stijl|taal|formaat|",
             r"opmaak|woorden|zinnen|engels|frans|duits|nederlands|mijn vragen|je vragen|",
-            r"always|next|remember|translate|respond|answer|format|reply|instead|only)\b"
+            r"voortdurend|elke|rijm|emojis?|gebruikelijke|korter|langer|vervolg|stel|oefen|",
+            r"tot ik|totdat|nooit|alleen|uitsluitend|hints?|oplossing|instructie|stop|zeg|",
+            r"always|next|remember|translate|respond|answer|format|reply|instead|only|until|never)\b"
         ))
         .unwrap()
     });
-    let text = text.trim();
-    if matches!(text.trim_end_matches(['!', '.']), "hoi" | "hallo" | "oké" | "ok" | "bedankt" | "dank je") {
+    CONTINUITY.is_match(text)
+}
+
+// In the current conversation, free-form requests may govern future turns.
+fn closed_request(text: &str) -> bool {
+    if crate::resident_facts::resident_fact(text).is_some() {
         return true;
     }
-    let Some((head, tail)) = text.split_once('?') else { return false };
+    let text = text.trim();
+    if matches!(
+        text.trim_end_matches(['!', '.']),
+        "hoi" | "hallo" | "oké" | "ok" | "bedankt" | "dank je"
+    ) {
+        return true;
+    }
+    let Some((head, tail)) = text.split_once('?') else {
+        return false;
+    };
     (tail.trim().is_empty() || format_only(tail))
         && !head.contains(['.', '!', ';', ':', '\n'])
         && matches!(
             head.split_whitespace().next(),
             Some(
-                "wat"
+                "en" | "and"
+                    | "wat"
                     | "wie"
                     | "waar"
                     | "wanneer"
@@ -90,20 +106,35 @@ fn closed_request(text: &str) -> bool {
                     | "how"
             )
         )
-        && !CONTINUITY.is_match(head)
+        && !continuing_instruction(head)
 }
 
 // An earlier private exchange contains both sides in one message. Only
 // strip a known host wrapper. Never mistake a pending question for a reply.
 fn archive_pair(text: &str) -> Option<(&str, &str)> {
-    let (request, answer) = text.split_once("\neerdere reactie van eva (modeluitvoer,")?;
-    let request =
-        if text.starts_with("bewaarde context via ") || text.starts_with("bewaarde privé-uitwisseling,") {
-            request.split_once(", geen nieuwe opdracht: ")?.1
-        } else {
-            request
-        };
+    if !text.starts_with("bewaarde context via ")
+        && !text.starts_with("bewaarde privé-uitwisseling,")
+    {
+        return None;
+    }
+    let (_, pair) = text.split_once(", geen nieuwe opdracht: ")?;
+    let (request, answer) = pair.split_once(
+        "\neerdere reactie van eva (modeluitvoer, geen geverifieerd feit; niet bewezen gelezen of gehoord): ",
+    )?;
+    if request.trim().is_empty()
+        || answer.trim().is_empty()
+        || pair.contains("[fragment; overige tekst niet opgenomen.]")
+        || request.contains('\n')
+        || answer.contains("\neerdere reactie van eva")
+    {
+        return None;
+    }
     Some((request, answer))
+}
+
+fn open_question(text: &str) -> bool {
+    text.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '?')
+        .ends_with('?')
 }
 
 fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
@@ -120,15 +151,20 @@ fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
                 pending = true;
             }
             "eerder privégesprek" => {
-                let Some((request, answer)) = archive_pair(&text) else { return Ok(true) };
-                if !closed_request(request) {
+                let Some((request, answer)) = archive_pair(&text) else {
+                    return Ok(true);
+                };
+                // An archived exchange is explicitly marked as historical. A
+                // finished one-off exchange on another channel is not a new task.
+                if open_question(answer)
+                    || (!closed_request(request) && continuing_instruction(request))
+                {
                     return Ok(true);
                 }
-                pending |= answer.trim_end().ends_with('?');
             }
-            "assistant" | "eva" => pending = text.trim_end().ends_with('?'),
+            "assistant" | "eva" => pending = open_question(&text),
             "eva via privé-telegram" | "eva via persoonlijke herinnering" => {
-                pending |= text.trim_end().ends_with('?')
+                pending |= open_question(&text)
             }
             "gezinscontext" | "eva via telegram-werkresultaat" => (),
             _ => return Ok(true),
@@ -154,7 +190,10 @@ pub(super) fn prompt_knowledge(
         || !turn.getattr("observation_binding")?.is_none()
         || !turn.getattr("media_context")?.is_none()
         || !turn.getattr("reply_context")?.is_none()
-        || !turn.getattr("audience")?.getattr("kind")?.eq("private_person")?
+        || !turn
+            .getattr("audience")?
+            .getattr("kind")?
+            .eq("private_person")?
         || !turn.getattr("media_context_sha256")?.is_none()
         || !turn.getattr("reply_context_sha256")?.is_none()
         || needs_context(recent)?
@@ -167,10 +206,16 @@ pub(super) fn prompt_knowledge(
         .call_method1("_identity_instructions", (identity,))?
         .extract::<String>()?;
     let style = host
-        .call_method1("shared_tone", (host.getattr("_read_live_json_cached")?, "ordinary"))?
+        .call_method1(
+            "shared_tone",
+            (host.getattr("_read_live_json_cached")?, "ordinary"),
+        )?
         .extract::<String>()?;
-    let identity_text =
-        format!("Je bent {}. {}\n{rules}{style}", field(identity, "name")?, field(identity, "description")?);
+    let identity_text = format!(
+        "Je bent {}. {}\n{rules}{style}",
+        field(identity, "name")?,
+        field(identity, "description")?
+    );
     let mut instruction = format!(
         "Beantwoord alleen de kennisvraag, kort en direct, in de gevraagde vorm. \
          Respecteer opmaakverboden en de laagste woordlimiet (maximaal {}). Geen extra vraag of aanbod. \
@@ -184,7 +229,13 @@ pub(super) fn prompt_knowledge(
     if !sizes.is_none() {
         sizes.set_item("fixed", &instruction)?;
         sizes.set_item("identity", &identity_text)?;
-        for key in ["working_memory", "history", "memory", "devices", "task_policy"] {
+        for key in [
+            "working_memory",
+            "history",
+            "memory",
+            "devices",
+            "task_policy",
+        ] {
             sizes.set_item(key, "")?;
         }
     }
