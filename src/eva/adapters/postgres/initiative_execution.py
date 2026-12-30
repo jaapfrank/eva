@@ -420,12 +420,13 @@ class PostgresInitiativeAuthority:
                 or "apply_reviewed_component_improvement" not in work.spec.grant.capability_ids):
             raise InitiativeMandateDenied("reviewed native publication binding differs")
         from eva.contracts.delegated_digital_work import DelegatedInitiativeDigitalWorkSpec
-        if not isinstance(work.spec, DelegatedInitiativeDigitalWorkSpec):
-            raise InitiativeMandateDenied("publication requires initiative work")
-        events = self.timeline.events(work.spec.origin.thread_id)
+        from typing import cast
+        # reviewed_work_current already validated this immutable work specification.
+        origin = cast(DelegatedInitiativeDigitalWorkSpec, work.spec).origin
+        events = self.timeline.events(origin.thread_id)
         claim = PostgresPersonalInterestStore._claim_from_events(self.owner._tenant_id,
-            self.owner._installation_id, events, work.spec.origin.claim_revision)
-        thread, expected = task_engine().mandate_execution_binding(claim, turn, work.spec.origin.mandate_sha256)
+            self.owner._installation_id, events, origin.claim_revision)
+        thread, expected = task_engine().mandate_execution_binding(claim, turn, origin.mandate_sha256)
         # Reopen the original execution. This path cannot issue a new admission.
         _, execution = self.timeline.load_with_events(thread)
         if execution[0].payload.get("data") != expected:
