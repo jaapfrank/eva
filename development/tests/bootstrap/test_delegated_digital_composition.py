@@ -125,6 +125,7 @@ def test_runner_factory_reuses_resource_factory_and_exposes_only_connector_tools
     assert observed["model"]["model"] == settings.conversation_model
     assert observed["model"]["conversation_tools"] == composition.digital_tools(bundle)[0]
     assert observed["owner"]["owner_principal_id"] == UUID(settings.background_principal_id)
+    assert observed["resources"]["refresh_on_start"] is False
     assert observed["resources"]["identity_pack"] == "signed-identity"
     assert observed["resources"]["household_voice"] == "household-consent"
     assert runner.profile.release == composition.build_digital_profile(settings, bundle).release

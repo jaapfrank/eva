@@ -83,7 +83,6 @@ def test_identity_loader_reloads_pack_and_trust(monkeypatch):
                         lambda path: reads.append(path) or "trust")
     monkeypatch.setattr(resources, "load_current_identity_pack",
                         lambda path, **kwargs: (path, kwargs))
-    query = SimpleNamespace(principal_id=configured.background_principal_id, query_purpose="private_conversation")
     for _ in range(2):
         assert resources.load_conversation_identity_pack(configured) == (
             Path(configured.identity_pack_file), {"trust": "trust"})
@@ -113,3 +112,19 @@ def test_unpaired_installation_retires_legacy_and_keeps_guest_shield(monkeypatch
     assert not card.exists()
     assert memory._private_shield and memory._private_shield()
     assert memory.refresh_owner_person_card() is None
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_only_core_schedules_initial_owner_card_refresh(tmp_path, monkeypatch, worker):
+    scheduled = []
+    config = settings()
+    config.telegram_principal_bindings_file = None
+    monkeypatch.setenv("EVA_MODEL_PROVIDER_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr(resources.HindsightMemoryEngine, "_maybe_schedule_person_card_refresh",
+                        lambda self, *scope: scheduled.append(scope))
+    options = {"refresh_on_start": False} if worker else {}
+    memory, _ = resources.build_private_conversation_resources(
+        config, object(), group_consent=None, household_voice=None, identity_pack=None, **options)
+    assert scheduled == ([] if worker else [("tenant", "installation")])
+    assert memory._person_card_file == tmp_path / "owner-person-card.json"
+    assert memory._private_source_resolver is not None

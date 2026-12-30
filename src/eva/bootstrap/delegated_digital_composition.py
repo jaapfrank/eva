@@ -297,7 +297,7 @@ def build_digital_runner(settings, store, *, provider_bundle=None, household_aut
         identity_loader=lambda: load_conversation_identity_pack(settings))
     memory, identity = build_private_conversation_resources(settings, engine,
         group_consent=group_consent, household_voice=household_voice,
-        identity_pack=identity_pack)
+        identity_pack=identity_pack, refresh_on_start=False)
     # Foreground-style defaults apply outside an admitted task. The runner
     # binds each background response to that task's remaining deadline.
     model = PydanticConversationModel(auth_file=Path(settings.conversation_auth_file),
