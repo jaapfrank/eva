@@ -33,6 +33,7 @@ mod title_rank;
 mod speaker_data;
 mod vision;
 mod home;
+mod home_zone;
 mod channel_text;
 mod gateway;
 mod audio;
@@ -333,6 +334,7 @@ fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     speaker_data::register(m)?;
     vision::register(m)?;
     home::register(m)?;
+    m.add_function(wrap_pyfunction!(home_zone::home_zone_town, m)?)?;
     channel_text::register(m)?;
     gateway::register(m)?;
     audio::register(m)?;

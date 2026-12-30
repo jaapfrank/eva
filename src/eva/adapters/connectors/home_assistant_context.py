@@ -167,10 +167,26 @@ class HomeAssistantDeviceContext:
         return {"binding_sha256": self._binding, "source": "ha_subscribe_entities",
                 "checked_at": datetime.now(UTC).isoformat(), "complete": True}
 
+    def _stream_current(self) -> bool:
+        return self._ready() and bool(self._last_pong) and 0 <= self._clock() - self._last_pong <= 8
+
+    def home_zone(self) -> dict | None:
+        """Read only the latest home coordinates from the existing live stream."""
+        from eva.operations.home_zone import home_point
+        with self._lock:
+            if not self._stream_current():
+                return None
+            zone = self._states.get("zone.home")
+            point = home_point(zone)
+            if point is None or zone is None:
+                return None
+            return {"entity_id": "zone.home", "state": zone["state"],
+                    "attributes": {"latitude": point[0], "longitude": point[1]}}
+
     def satellite_room(self, satellite: str, device: str) -> str | None:
         """Resolve only this admitted pair from the live registry under the stream lock."""
         with self._lock:
-            if not self._ready() or not self._last_pong or self._clock() - self._last_pong > 8:
+            if not self._stream_current():
                 return None
             return engine().ha_satellite_room(self._registries, satellite, device)
 
