@@ -39,6 +39,7 @@ from eva.adapters.connectors.telegram import (
 )
 from eva.adapters.objects.identity_verifier import load_current_identity_pack
 from eva.application.task_runtime import engine as _appliance_engine
+from eva.operations.appliance_hardware import describe_host, host_capacity as _host_capacity
 from eva.application.appliance_setup import (
     CHARACTER_PRESETS,
     DASHBOARD_DOCUMENT_PATHS,
@@ -317,44 +318,8 @@ def _detect_lan_ipv4s() -> list[str]:
     return list(res_ips)
 
 
-def _host_capacity() -> tuple[int, float]:
-    cpu_count = os.cpu_count() or 2
-    ram_gib = 8.0
-    meminfo = Path("/proc/meminfo")
-    if meminfo.is_file():
-        try:
-            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("MemTotal:"):
-                    kb = int(line.split()[1])
-                    ram_gib = round(kb / (1024 * 1024), 1)
-                    break
-        except (OSError, ValueError, IndexError):
-            pass
-    return cpu_count, ram_gib
-
-
 def _detect_host_hardware() -> dict[str, Any]:
-    cpu_count, ram_gib = _host_capacity()
-    disk_free_gib = 50.0
-    try:
-        usage = shutil.disk_usage("/")
-        disk_free_gib = round(usage.free / (1024**3), 1)
-    except OSError:
-        pass
-    import platform
-
-    raw_machine = platform.machine().lower()
-    arch = "arm64" if raw_machine in {"aarch64", "arm64"} else "amd64"
-    recommended = recommend_hardware_tier(ram_gib, cpu_count)
-    return {
-        "architecture": arch,
-        "cpu_count": cpu_count,
-        "ram_gib": ram_gib,
-        "disk_free_gib": disk_free_gib,
-        "recommended_tier": recommended,
-        "hostname": socket.gethostname(),
-        "lan_ips": _detect_lan_ipv4s(),
-    }
+    return describe_host(_detect_lan_ipv4s)
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
