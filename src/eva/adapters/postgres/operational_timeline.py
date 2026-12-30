@@ -26,10 +26,22 @@ living_metadata = sa.MetaData()
 TIMELINE_SCHEMA = "4e_0017_model_lookup"
 
 
-def require_timeline_schema(engine: Engine) -> None:
+def require_timeline_schema(engine: Engine, *, runtime: bool = False) -> None:
     """Check before a worker constructs a plan or the core accepts traffic."""
     with engine.connect() as connection:
-        if connection.scalar(sa.text("SELECT version_num FROM public.eva_alembic_version")) != TIMELINE_SCHEMA:
+        if runtime:
+            # The Compose runtime has no access to the migration ledger. Verify
+            # the required generated column without reading any tenant events.
+            ready = connection.scalar(sa.text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = 'eva_core.operational_events'::regclass
+                      AND attname = 'model_message_key' AND attgenerated = 's' AND NOT attisdropped
+                )
+            """))
+        else:
+            ready = connection.scalar(sa.text("SELECT version_num FROM public.eva_alembic_version")) == TIMELINE_SCHEMA
+        if not ready:
             raise RuntimeError("timeline schema head differs; migrate before starting Eva")
 
 

@@ -776,7 +776,7 @@ def create_runtime_app() -> FastAPI:
     )
     try:
         require_restore_activation(engine)
-        require_timeline_schema(engine)
+        require_timeline_schema(engine, runtime=True)
     except BaseException:
         engine.dispose()
         raise

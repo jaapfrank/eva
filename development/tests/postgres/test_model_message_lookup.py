@@ -1,5 +1,7 @@
 """Model accounting remains scoped with old rows and identical message prefixes."""
 from dataclasses import replace
+from contextlib import nullcontext
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -22,6 +24,8 @@ def test_forward_migration_and_long_common_prefix(database):  # noqa: F811
     command.downgrade(config(database), "4e_0016_sensor_inbox")
     with pytest.raises(RuntimeError, match="schema head differs"):
         require_timeline_schema(database)
+    with pytest.raises(RuntimeError, match="schema head differs"):
+        require_timeline_schema(database, runtime=True)
     assert upgrade(database).final_revision == "4e_0017_model_lookup"
     require_timeline_schema(database)
     assert journal.model_usage(first).model_attempts == 1
@@ -33,6 +37,10 @@ def test_forward_migration_and_long_common_prefix(database):  # noqa: F811
     assert other.model_usage(first).model_attempts is None
     with database.begin() as conn:
         journal._scope(conn)
+        assert not conn.scalar(sa.text(
+            "SELECT has_table_privilege(current_user, 'public.eva_alembic_version', 'SELECT')"
+        ))
+        require_timeline_schema(SimpleNamespace(connect=lambda: nullcontext(conn)), runtime=True)
         conn.execute(sa.text("SET LOCAL enable_seqscan = off"))
         rows = conn.execute(sa.text(
             "EXPLAIN SELECT event_id FROM eva_core.operational_events "
