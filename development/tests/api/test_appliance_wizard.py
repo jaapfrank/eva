@@ -4234,7 +4234,9 @@ def test_stage_turn_reads_service_registry_only_for_connection_options(tmp_path,
             assert (hub.get_pending_connection() or {}).get("service_id") == "gezins_agenda"
             assert requests == [("/internal/v1/dashboard/conversation/respond", {"text": text})
                                 for text in (greeting, connect, connect_missing)]
-            assert (normal_reads, linked_reads, missing_reads) == (2, 2, 2)
+            # A normal refresh shares the integration listing with display discovery.
+            # Connection decisions still read before the turn and again after Core.
+            assert (normal_reads, linked_reads, missing_reads) == (1, 2, 2)
         finally:
             server.shutdown()
             worker.join(5)

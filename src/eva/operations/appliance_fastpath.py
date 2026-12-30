@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import atexit
 import base64
+from concurrent.futures import Future
 from contextlib import suppress
 from hashlib import sha256
 import json
@@ -743,6 +744,7 @@ class ApplianceFastPathEngine:
         self._load_ha_cfg = ha_config_loader
         self._states_lock = threading.Lock()
         self._states_generation = 0
+        self._states_readers: dict[tuple[int, str, bytes], Future[list[dict[str, Any]]]] = {}
         self._states_cache: tuple[float, str, bytes, list[dict[str, Any]]] | None = None
         self._hub_instance: UniversalIntegrationHub | None = None
         self._hub_lock = threading.Lock()
@@ -806,14 +808,36 @@ class ApplianceFastPathEngine:
             cache = self._states_cache
             if not force_fresh and cache and now - cache[0] < 15.0 and cache[1:3] == (url, identity):
                 return cache[3]
-        status, data = self._ha_request(url, token, "GET", "/api/states")
-        if status != 200 or not isinstance(data, list):
-            return []
-        rows = [r for r in data if isinstance(r, dict) and isinstance(r.get("entity_id"), str)]
-        with self._states_lock:
-            if generation == self._states_generation and (not self._states_cache or self._states_cache[0] <= now):
-                self._states_cache = (now, url, identity, rows)
-        return rows
+            # Only ordinary simultaneous reads can share a request. Effects and
+            # their readbacks always issue a new GET, even during a pending read.
+            key = (generation, url, identity)
+            pending = None if force_fresh else self._states_readers.get(key)
+            leader = pending is None
+            if leader and not force_fresh:
+                pending = self._states_readers[key] = Future()
+        if not leader:
+            assert pending is not None
+            return pending.result()
+        try:
+            status, data = self._ha_request(url, token, "GET", "/api/states")
+            valid = status == 200 and isinstance(data, list)
+            rows = ([r for r in data if isinstance(r, dict) and isinstance(r.get("entity_id"), str)]
+                    if valid else [])
+            with self._states_lock:
+                cache = self._states_cache
+                if valid and generation == self._states_generation and (not cache or cache[0] <= now):
+                    self._states_cache = (now, url, identity, rows)
+            if pending is not None:
+                pending.set_result(rows)
+            return rows
+        except BaseException as error:
+            if pending is not None:
+                pending.set_exception(error)
+            raise
+        finally:
+            if pending is not None:
+                with self._states_lock:
+                    self._states_readers.pop(key, None)
 
     @staticmethod
     def _rank_entities(

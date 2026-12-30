@@ -555,10 +555,13 @@ class PostgresOperationalTimeline:
         return by_thread
 
     def interest_events(self, states):
-        """One scoped read for the bounded personal-interest selection."""
+        """Read and verify a bounded selection of threads in one scoped query."""
         with self._engine.connect() as connection:
             self._scope(connection)
             return self._event_groups(connection, states)
+
+    # The native action reader uses interest_events, goals use the same scoped read.
+    grouped_events = interest_events
 
     def iter_threads(
         self, *, thread_prefix: str, page_size: int = 256,

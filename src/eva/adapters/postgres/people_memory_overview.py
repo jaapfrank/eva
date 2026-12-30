@@ -125,14 +125,30 @@ class PostgresOwnerMemorySources:
             raise LookupError("owner memory source unavailable")
         return found
 
+    @staticmethod
+    def _check_reference(values):
+        if (not isinstance(values, tuple) or len(values) != 3
+                or any(not isinstance(v, str) or not v or len(v) > 1024 for v in values)):
+            raise ValueError("memory reference is invalid")
+
     def document_reference(self, principal_id, source_ref, evidence_ref, *, now,
                            recent_private_exchange: bool = False):
         """Resolve a semantic result to its exact current private source ID."""
         values = (principal_id, source_ref, evidence_ref)
-        if any(not isinstance(v, str) or not v or len(v) > 1024 for v in values):
-            raise ValueError("memory reference is invalid")
+        self._check_reference(values)
         return self._read(now=now, limit=1, _reference_lookup=values,
                           _recent_private_exchanges=recent_private_exchange)
+
+    def current_day_documents(self, references, *, now):
+        """Recheck up to three exact sources together, in the caller's order."""
+        if not isinstance(references, tuple) or not 1 <= len(references) <= 3:
+            raise ValueError("recent private exchange limit is invalid")
+        for ref in references:
+            self._check_reference(ref)
+        keys = tuple(dict.fromkeys(references))
+        rows = self._read(now=now, limit=len(keys), _day_references=keys, _recent_private_exchanges=True)
+        matching = {(doc.principal_id, doc.source_ref, doc.evidence_ref): doc for doc, _ in rows}
+        return tuple(matching.get(ref) for ref in references)
 
     def owner_identity(self, *, now):
         """Only the configured person; never enumerate another person's profile."""
@@ -377,15 +393,21 @@ class PostgresOwnerMemorySources:
             refs[(principal, source, evidence)].append(event_id)
         return refs
 
-    def _compacted_sources(self, conn, base, keys, owners, alias, stamp, reference_ids):
-        """Read the same latest per-reference proofs in one authorized snapshot."""
+    @staticmethod
+    def _latest_reference_rows(base, keys):
+        """Apply the single-reference newest-first order to each exact triple."""
         e = operational_events.c
         data = e.payload["data"]
         columns = (data["principal_id"].astext, data["source_ref"].astext, data["evidence_ref"].astext)
-        if reference_ids is not None and all(key in reference_ids for key in keys):
-            base = base.where(e.event_id.in_([eid for key in keys for eid in reference_ids[key]]))
-        query = base.where(sa.tuple_(*columns).in_(keys)).ext(distinct_on(*columns)).order_by(
+        return base.where(sa.tuple_(*columns).in_(keys)).ext(distinct_on(*columns)).order_by(
             *columns, e.occurred_at.desc(), e.event_id.desc())
+
+    def _compacted_sources(self, conn, base, keys, owners, alias, stamp, reference_ids):
+        """Read the same latest per-reference proofs in one authorized snapshot."""
+        if reference_ids is not None and all(key in reference_ids for key in keys):
+            ids = [eid for key in keys for eid in reference_ids[key]]
+            base = base.where(operational_events.c.event_id.in_(ids))
+        query = self._latest_reference_rows(base, keys)
         return memory_engine().retention_compacted_sources(
             self, conn.execute(query).all(), owners, alias, stamp)
 
@@ -395,7 +417,7 @@ class PostgresOwnerMemorySources:
               selected_refs=None, selected_query: RecallCurrentFacts | None = None,
               _connection=None, _learning_document: bool = False,
               _follow_learning_revisions: bool = True, _recent_learning: bool = False,
-              _reference_lookup=None, _recent_private_exchanges: bool = False,
+              _reference_lookup=None, _day_references=None, _recent_private_exchanges: bool = False,
               _verified_auth=None, _channel_through: str | None = None, _day_terms=()):
         cursor = memory_source_page_request(limit, before)
         if now.tzinfo is None or now.utcoffset() != timedelta(0) or now.microsecond:
@@ -670,7 +692,9 @@ class PostgresOwnerMemorySources:
                     if not cand_ids:
                         return ()
                     query = query.where(e.event_id.in_(cand_ids))
-                if selected_refs is None:
+                if _day_references is not None:
+                    query = self._latest_reference_rows(query, _day_references)
+                elif selected_refs is None:
                     query = query.order_by(e.occurred_at.desc(), e.event_id.desc())
                 # Only pagination and duplicate detection need a look-ahead row.
                 paged = (not _recent_private_exchanges and selected_refs is None and source_id is None

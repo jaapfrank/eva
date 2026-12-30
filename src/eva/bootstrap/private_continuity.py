@@ -16,6 +16,13 @@ def _reader(runtime, turn):
     return sources(turn.principal_id) if callable(sources) else runtime._owner_memory_sources()
 
 
+def _distinct_exchanges(rows):
+    """Collapse only repeated complete (document, state) pairs in the bounded selection."""
+    if not isinstance(rows, (tuple, list)) or not 2 <= len(rows) <= 3:
+        return rows
+    return type(rows)(pair for i, pair in enumerate(rows) if pair not in rows[:i])
+
+
 def with_private_continuity(runtime, turn, recent):
     """Refresh projections after erasure, revocation or a delayed turn on any channel."""
     native = engine()
@@ -38,7 +45,7 @@ def with_private_continuity(runtime, turn, recent):
             found = read(turn, now=now, after=parse_utc_timestamp(oldest))
         else:
             found = read(turn, now=now)
-        return native.continuity_window(runtime, turn, recent, found, False)
+        return native.continuity_window(runtime, turn, recent, _distinct_exchanges(found), False)
     except Exception:
         _LOG.debug("Private channel continuity unavailable")
         return recent
@@ -78,7 +85,7 @@ def search_private_history(runtime, turn, query_text):
         found = reader.search_private_history(
             turn, query_text, now=datetime.now(UTC).replace(microsecond=0), limit=3,
         )
-        return engine().continuity_window(runtime, turn, (), found, True)
+        return engine().continuity_window(runtime, turn, (), _distinct_exchanges(found), True)
     except Exception:
         # Semantic memory remains available when historical source retrieval fails.
         _LOG.debug("Private conversation history search unavailable")
@@ -153,31 +160,54 @@ def private_initiative_day_context(runtime, *, now, terms=(), principal=None, th
             selection["through"] = through
         limit = 1 if terms else 3
         found = reader.recent_private_exchanges(now=now, limit=limit, **selection)
-        return engine().continuity_day(found, now, limit)
+        return engine().continuity_day(_distinct_exchanges(found), now, limit)
     except Exception:
         return {"contract": "EvaPrivateDayContext/v1", "available": False,
             "reason": "current_private_day_context_unavailable", "is_execution_permission": False}
 
 
+def _day_reference(item):
+    return item["principal_id"], item["source_ref"], item["evidence_ref"]
+
+
 def _current_day_document(reader, item, *, now):
-    found = reader.document_reference(item["principal_id"], item["source_ref"],
-        item["evidence_ref"], now=now, recent_private_exchange=True)
+    found = reader.document_reference(*_day_reference(item), now=now, recent_private_exchange=True)
     if found is None:
         return None
     _identifier, doc, _state = found
     return doc if engine().continuity_matches(doc, item) else None
 
 
+def _current_day_batch(reader, items, now):
+    """None means no batch support. A rejected source never falls back to another snapshot."""
+    read = getattr(reader, "current_day_documents", None)
+    if len(items) < 2 or not callable(read):
+        return None
+    documents = tuple(read(tuple(map(_day_reference, items)), now=now))
+    matches = engine().continuity_matches
+    if not all(doc is not None and matches(doc, item) for doc, item in zip(documents, items, strict=True)):
+        raise ValueError("private day source changed")
+    return documents
+
+
+def _visible_reply(reply):
+    return reply if reply is not None and reply.response_mode == "reply" and reply.text.strip() else None
+
+
+def private_day_exchange_replies(runtime, items, *, now):
+    """For the day view only. Verify each source before the scoped journal batch."""
+    reader = getattr(runtime, "_owner_memory_sources", None)
+    docs = _current_day_batch(reader(), items, now) if callable(reader) else None
+    if docs is None:
+        return None
+    return tuple(map(_visible_reply, _committed_private_replies(runtime, docs)))
+
+
 def private_day_exchange_reply(runtime, item, *, now):
     """A first follow-up needs both sides, with independently verified scope."""
     try:
         doc = _current_day_document(runtime._owner_memory_sources(), item, now=now)
-        if doc is None:
-            return None
-        reply = _committed_private_reply(runtime, doc)
-        if reply is None or reply.response_mode != "reply" or not reply.text.strip():
-            return None
-        return reply
+        return None if doc is None else _visible_reply(_committed_private_reply(runtime, doc))
     except Exception:
         return None
 
@@ -186,7 +216,9 @@ def private_initiative_day_context_current(runtime, context, *, now):
     """Recheck the exact selected source, including erasure; new messages may arrive."""
     try:
         reader = runtime._owner_memory_sources()
-        return all(_current_day_document(reader, item, now=now) is not None
-                   for item in context["sources"])
+        items = context["sources"]
+        if _current_day_batch(reader, items, now) is not None:
+            return True
+        return all(_current_day_document(reader, item, now=now) is not None for item in items)
     except Exception:
         return False

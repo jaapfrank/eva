@@ -2,10 +2,14 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import pytest
 
 from eva.adapters.postgres.durable_goals import PostgresDurableGoalStore
+from eva.adapters.postgres.operational_timeline import OperationalTimelineError
+from eva.contracts.canonical_json import canonical_sha256
 from eva.application.durable_goals import (
     DurableGoalError,
     DurableGoalSpec,
@@ -21,8 +25,10 @@ NOW = datetime(2026, 8, 24, 7, 0, tzinfo=UTC)
 class Timeline:
     def __init__(self) -> None:
         self.rows: list[SimpleNamespace] = []
+        self.thread_id = ""
 
     def create_thread(self, **values):  # type: ignore[no-untyped-def]
+        self.thread_id = values["thread_id"]
         self.rows.append(
             SimpleNamespace(
                 event_type=values["event_type"], payload={"data": values["data"]}
@@ -44,7 +50,10 @@ class Timeline:
         )
 
     def list_checkpoints(self, **_values):  # type: ignore[no-untyped-def]
-        return (SimpleNamespace(thread_id="goal:jaap:goal-rejected"),)
+        return (SimpleNamespace(thread_id=self.thread_id),)
+
+    def grouped_events(self, states):
+        return {state.thread_id: self.rows for state in states}
 
 
 def spec(goal_id: str = "goal-1") -> DurableGoalSpec:
@@ -191,3 +200,72 @@ def test_projection_rejects_malformed_result(kind: str) -> None:
     timeline.rows.append(SimpleNamespace(event_type=kind, payload={"data": {}}))
     with pytest.raises(DurableGoalError):
         store.state(goal.goal_id, goal.owner_id)
+
+
+def test_waiting_batches_verified_sources_in_order_and_rejects_cross_owner_history():
+    store, timeline = store_with_timeline()
+    goals = [spec(f"work-{i}") for i in range(35)]
+    keys = [store._thread_id(goal.goal_id, goal.owner_id) for goal in goals]
+    states = [SimpleNamespace(thread_id=key) for key in keys]
+    histories = {key: [SimpleNamespace(event_type="GOAL_ADMITTED", payload={"data": goal.to_payload()})]
+                 for key, goal in zip(keys, goals)}
+    histories[keys[4]].append(SimpleNamespace(event_type="GOAL_DELIVERY_FAILED",
+                                               payload={"data": {"status": "rejected"}}))
+    with (patch.object(timeline, "list_checkpoints", return_value=states),
+          patch.object(timeline, "events", side_effect=AssertionError("individual history read")),
+          patch.object(timeline, "grouped_events", return_value=histories) as batches):
+        found = store.waiting(observed_before=NOW, limit=len(states))
+        assert found == tuple(goal for goal in reversed(goals) if goal != goals[4])
+        assert [len(call.args[0]) for call in batches.call_args_list] == [32, 3]
+        histories[keys[0]][0].payload["data"]["owner_id"] = "someone-else"
+        with pytest.raises(DurableGoalError, match="projection differs"):
+            store.waiting(observed_before=NOW, limit=len(states))
+
+
+def test_append_cannot_adopt_a_new_revision_after_making_its_decision():
+    store, timeline = store_with_timeline()
+    goal = spec()
+    store.admit(goal)
+    original_load = timeline.load
+
+    def concurrent_read(thread):
+        timeline.rows.append(SimpleNamespace(event_type="RECOVERY_FAILED", payload={"data": {}}))
+        return original_load(thread)
+
+    with (patch.object(timeline, "load", side_effect=concurrent_read),
+          patch.object(timeline, "events", wraps=timeline.events) as reads):
+        with pytest.raises(DurableGoalError, match="raced another worker"):
+            store.schedule_wake(goal)
+        reads.assert_called_once()
+    assert [row.event_type for row in timeline.rows] == ["GOAL_ADMITTED", "RECOVERY_FAILED"]
+
+
+def test_document_page_keeps_hash_identity_and_single_record_checks_in_one_batch():
+    engine = MagicMock()
+    engine.url.get_backend_name.return_value = "postgresql"
+    connection = engine.begin.return_value.__enter__.return_value
+    store = PostgresDurableGoalStore(engine, tenant_id="test", installation_id="fixture")
+    rows = []
+    for slot in ("slot-a", "slot-b"):
+        payload = {"data": {"slot_id": slot, "task_id": "job-" + slot}}
+        rows.append(SimpleNamespace(
+            thread_id=store._slot_thread(slot), operation_id="job-" + slot,
+            event_id=uuid4(), checkpoint_id="checkpoint-" + slot, sequence=1,
+            event_type="DOCUMENT_SLOT_CLAIMED", occurred_at=NOW, payload=payload,
+            payload_sha256=bytes.fromhex(canonical_sha256(payload))))
+    page = SimpleNamespace(all=lambda: rows)
+    # First execute applies the installation scope. The next two select keys and events.
+    connection.execute.side_effect = [None, page, list(reversed(rows))]
+    assert store.document_claims() == tuple((r.thread_id, r.payload["data"]) for r in rows)
+    assert connection.execute.call_count == 3 and engine.begin.call_count == 1
+    connection.execute.side_effect = [None, page, rows + rows[:1]]
+    with pytest.raises(DurableGoalError, match="journal differs"):
+        store.document_claims()
+    rows[0].operation_id = "other"
+    connection.execute.side_effect = [None, page, rows]
+    with pytest.raises(DurableGoalError, match="identity differs"):
+        store.document_claims()
+    rows[0].payload_sha256 = bytes(32)
+    connection.execute.side_effect = [None, page, rows]
+    with pytest.raises(OperationalTimelineError, match="hash differs"):
+        store.document_claims()

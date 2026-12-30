@@ -12,7 +12,9 @@ from eva.adapters.connectors.project_progress import project_progress
 from eva.application.task_runtime import engine as native_engine
 from eva.application.conversation import RecentConversationMessage
 from eva.bootstrap.family_sources import _member, _preferences, _private_snapshot_key, _source_ids, exchange_hash as exchange_hash
-from eva.bootstrap.private_continuity import private_initiative_day_context, private_day_exchange_reply
+from eva.bootstrap.private_continuity import (
+    private_day_exchange_replies, private_day_exchange_reply, private_initiative_day_context,
+)
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.timestamps import parse_utc_timestamp
 from eva.bootstrap.family_board_context import board_facts, board_for as board_for, facts_proof, local_time, plan_facts
@@ -122,11 +124,12 @@ def _previous(runtime, member, now, turn, facts, openings, *, allow_resume=False
             if not set(ref["sources"]) <= docs.keys():
                 return None
         if "answers" in ref:
-            for key, expected in zip(ref["sources"], ref["answers"], strict=True):
-                if expected is not None:
-                    reply = private_day_exchange_reply(runtime, docs[key], now=now)
-                    if reply is None or exchange_hash(docs[key], reply) != expected:
-                        return None
+            checks = [(docs[key], proof) for key, proof in zip(ref["sources"], ref["answers"], strict=True)
+                      if proof is not None]
+            replies = _day_replies(runtime, [doc for doc, _ in checks], now)
+            for (doc, expected), reply in zip(checks, replies, strict=True):
+                if reply is None or exchange_hash(doc, reply) != expected:
+                    return None
         if option.get("project") is True:
             current = project_view(view, option, prefs)[0]["project"]
             facts.update(view)
@@ -135,8 +138,8 @@ def _previous(runtime, member, now, turn, facts, openings, *, allow_resume=False
                 "is_execution_permission": False}
     else:
         source = payload["private_exchange_source"]
-        for item in day["sources"]:
-            reply = private_day_exchange_reply(runtime, item, now=now)
+        replies = _day_replies(runtime, day["sources"], now)
+        for item, reply in zip(day["sources"], replies, strict=True):
             if reply and exchange_hash(item, reply) == source["source_sha256"]:
                 break
         else:
@@ -230,12 +233,25 @@ def with_family_context(runtime, turn, recent):
         return original
 
 
+def _day_replies(runtime, items, now):
+    if len(items) > 1 and not any(item.get("truncated") for item in items):
+        replies = private_day_exchange_replies(runtime, items, now=now)
+        if replies is not None:
+            return replies
+    return (private_day_exchange_reply(runtime, item, now=now) for item in items)
+
+
+def _pairs(runtime, sources, now):
+    # Preserve timing, source hash and the quiet period, never a partial assertion.
+    items = tuple({**s, "text": ""} if s.get("truncated") else s for s in sources)
+    quiet_before = now - timedelta(minutes=20)
+    for item, reply in zip(items, _day_replies(runtime, items, now), strict=True):
+        yield native_engine().household_exchange_pair(item, reply, quiet_before)
+
+
 def _pair(runtime, item, now):
-    if item.get("truncated"):
-        # Preserve timing, source hash and the quiet period, never a partial assertion.
-        item = {**item, "text": ""}
-    reply = private_day_exchange_reply(runtime, item, now=now)
-    return native_engine().household_exchange_pair(item, reply, now - timedelta(minutes=20))
+    """Single extra topical exchange requested by household_related_sources."""
+    return next(_pairs(runtime, (item,), now))
 
 
 def _read(runtime, owner, now) -> tuple:
@@ -256,11 +272,10 @@ def _read(runtime, owner, now) -> tuple:
     # Carry the actual answer, even when the next occasion is unrelated to
     # the latest chat. Missing replies are never filled in by inference.
     paired = []
-    for item in sources:
-        item = _pair(runtime, item, now)
-        if item is None:
+    for pair in _pairs(runtime, sources, now):
+        if pair is None:
             return ()
-        paired.append(item)
+        paired.append(pair)
     store = runtime._private_followup_store
     previous = store.delivered_contact(owner, now=now)
     topics = [canonical_sha256([member[3], member[4], topic_for(o), o.get("project") is True]) for o in active]
