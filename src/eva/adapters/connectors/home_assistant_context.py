@@ -15,6 +15,7 @@ import threading
 import time
 from uuid import uuid4
 
+from eva.adapters.local_tokenizer import native_text
 from eva.application.task_runtime import engine
 
 
@@ -113,12 +114,14 @@ class HomeAssistantDeviceContext:
                 except TimeoutError:
                     raw = None
                 if raw is not None:
-                    frame = json.loads(raw)
+                    frame = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                    del raw
                     if not isinstance(frame, dict):
                         raise ValueError("HA live context frame is invalid")
                     self._consume(frame)
                     if frame.get("type") == "event" and frame.get("id") == 1:
-                        handler(raw)
+                        handler(frame)
+                    del frame
                 with self._lock:
                     age = self._clock() - self._last_pong
                     if age > 8:
@@ -133,13 +136,14 @@ class HomeAssistantDeviceContext:
         with self._lock:
             if not self._ready():
                 raise RuntimeError("HA live context is not current")
+            generation = self._generation
             number = self._send("ping")
             self._waiters[number] = waiter
         try:
             if not waiter.wait(timeout):
                 raise TimeoutError("HA context read barrier expired")
             with self._lock:
-                if not self._ready() or number in self._waiters or self._clock() - self._last_pong > 8:
+                if generation != self._generation or number in self._waiters or not self._stream_current():
                     raise RuntimeError("HA live context changed during read")
                 return project()
         finally:
@@ -189,6 +193,16 @@ class HomeAssistantDeviceContext:
             if not self._stream_current():
                 return None
             return engine().ha_satellite_room(self._registries, satellite, device)
+
+    def room_measurement(self, room: str, humidity: bool, *, allow_sensor: bool) -> float | None:
+        """Fence queued HA updates and project only the requested measurement."""
+        return self._read(lambda: native_text().ha_room_measurement(
+            self._registries, self._states, room, humidity, allow_sensor,
+        ), timeout=0.15)
+
+    def read_entity(self, entity_id: str) -> dict | None:
+        """Read one exact entity only, never for effect verification."""
+        return self._read(lambda: deepcopy(self._states.get(entity_id)), timeout=0.15)
 
     def _inventory(self):
         from eva.adapters.connectors.home_assistant_admin import HomeAssistantAdminAdapter

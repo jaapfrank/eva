@@ -1,4 +1,5 @@
 //! Snapshot-bound Home Assistant discovery. Only explicitly public fields leave the registry.
+mod ambient;
 use super::relevance::folded;
 use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*};
 use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString};
@@ -10,9 +11,9 @@ type Index<'p> = BTreeMap<String, Map<'p>>;
 const SECTIONS: [&str; 4] = ["areas", "devices", "entities", "automations"];
 
 macro_rules! row {
-    ($py:expr, $($k:expr => $v:expr),+ $(,)?) => {{
+    ($py:expr, $($k:literal => $v:expr),+ $(,)?) => {{
         let d = PyDict::new($py);
-        $(d.set_item($k, $v)?;)+
+        $(d.set_item(pyo3::intern!($py, $k), $v)?;)+
         d
     }};
 }
@@ -100,13 +101,16 @@ fn ha_inventory<'p>(areas: &Obj<'p>, devices: &Obj<'p>, entities: &Obj<'p>, stat
     let empty = PyDict::new(py);
     let items = PyList::empty(py);
     let automations = PyList::empty(py);
-    let mut counts = BTreeMap::<&str, usize>::new();
+    // Domain values are provider data. Share them within this observation only.
+    let mut counts = BTreeMap::new();
     for id in registry.keys().chain(states.keys()).collect::<BTreeSet<_>>() {
         let reg = registry.get(id).unwrap_or(&empty);
         let state = states.get(id).unwrap_or(&empty);
         let attrs = state.get_item("attributes")?.unwrap_or_else(|| empty.clone().into_any())
             .cast_into::<PyDict>().map_err(|_| PyRuntimeError::new_err("Home Assistant state attributes are invalid"))?;
         let (domain, _) = id.split_once('.').ok_or_else(|| PyRuntimeError::new_err("Home Assistant entity identity is invalid"))?;
+        let (domain_name, count) = counts.entry(domain).or_insert_with(|| (PyString::new(py, domain), 0usize));
+        *count += 1;
         let device = field(reg, "device_id")?;
         let mut area = field(reg, "area_id")?;
         device.hash()?;
@@ -117,15 +121,15 @@ fn ha_inventory<'p>(areas: &Obj<'p>, devices: &Obj<'p>, entities: &Obj<'p>, stat
         let class = field(&attrs, "device_class")?;
         let entry = row!(py,
             "entity_id" => id, "name" => first(py, &[(reg, "name"), (&attrs, "friendly_name"), (reg, "original_name")], id)?,
-            "domain" => domain, "device_id" => device, "area_id" => area,
+            "domain" => &*domain_name, "device_id" => device, "area_id" => area,
             "registered" => registry.contains_key(id), "has_state" => states.contains_key(id),
             "disabled" => !field(reg, "disabled_by")?.is_none(), "entity_category" => field(reg, "entity_category")?,
             "device_class" => &class);
         let group = matches!(domain, "light" | "switch");
         if domain == "sensor" { class.hash()?; }
         if group || domain == "climate" || (domain == "sensor" && matches!(class.extract::<&str>(), Ok("temperature" | "humidity"))) {
-            entry.set_item("state", field(state, "state")?)?;
-            entry.set_item("attributes", comfort(&attrs, group)?)?;
+            entry.set_item(pyo3::intern!(py, "state"), field(state, "state")?)?;
+            entry.set_item(pyo3::intern!(py, "attributes"), comfort(&attrs, group)?)?;
         }
         if domain == "automation" {
             let automation = entry.copy()?;
@@ -138,7 +142,6 @@ fn ha_inventory<'p>(areas: &Obj<'p>, devices: &Obj<'p>, entities: &Obj<'p>, stat
             automations.append(automation)?;
         }
         items.append(entry)?;
-        *counts.entry(domain).or_default() += 1;
     }
     let zones = PyList::empty(py);
     for (id, area) in areas {
@@ -160,7 +163,7 @@ fn ha_inventory<'p>(areas: &Obj<'p>, devices: &Obj<'p>, entities: &Obj<'p>, stat
     result.set_item("entities", items)?;
     result.set_item("automations", automations)?;
     let domains = PyDict::new(py);
-    for (domain, count) in counts { domains.set_item(domain, count)?; }
+    for (domain, count) in counts.into_values() { domains.set_item(domain, count)?; }
     result.set_item("domain_counts", domains)?;
     result.set_item("coverage", row!(py, "registry_and_state_entities" => true, "automation_configurations" => false,
         "omitted" => vec!["state values except automation status", "raw state attributes", "device connections and identifiers", "integration credentials and configuration"]))?;
@@ -478,7 +481,41 @@ fn ha_automation_results<'p>(rows: &Bound<'p,PyList>, full: bool) -> PyResult<Ma
     Ok(row!(py,"automations" => rows, "requested" => rows.len(), "configurations_read" => count))
 }
 
+// runtime.env is a settings file, never a shell program. Keep the different
+// duplicate-key rules of the installer and the read-only service loaders.
+#[pyfunction]
+fn runtime_settings<'p>(py: Python<'p>, raw: &str, mode: &str) -> PyResult<Map<'p>> {
+    let values = PyDict::new(py);
+    let ha = matches!(mode, "ha" | "camera");
+    if !ha && !matches!(mode, "installer" | "service") {
+        return Err(PyValueError::new_err("unknown runtime settings reader"));
+    }
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.starts_with('#') { continue; }
+        let Some((key, value)) = line.split_once('=') else { continue; };
+        let key = if mode == "ha" {key} else {key.trim()};
+        if ha && !matches!(key, "EVA_HOME_ASSISTANT_URL" | "EVA_HOME_ASSISTANT_TOKEN_FILE") {
+            continue;
+        }
+        let value = value.trim();
+        let value = if ha {
+            let v = value.trim_matches('"').trim_matches('\'');
+            if key.ends_with("_URL") {v.trim_end_matches('/')} else {v}
+        } else if mode == "service" && value.len() >= 2 && value.starts_with(['"', '\''])
+            && value.as_bytes().first() == value.as_bytes().last() {
+            &value[1..value.len()-1]
+        } else { value };
+        if (mode == "installer" || !values.contains(key)?) && (!ha || !value.is_empty()) {
+            values.set_item(key, value)?;
+        }
+    }
+    Ok(values)
+}
+
 pub(super) fn register(m: &Bound<'_,PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(runtime_settings, m)?)?;
+    ambient::register(m)?;
     m.add_function(wrap_pyfunction!(ha_inventory,m)?)?;
     m.add_function(wrap_pyfunction!(ha_inventory_query,m)?)?;
     m.add_function(wrap_pyfunction!(ha_inventory_validate,m)?)?;

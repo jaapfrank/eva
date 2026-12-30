@@ -358,16 +358,10 @@ def _detect_host_hardware() -> dict[str, Any]:
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
     if not path.is_file():
-        return values
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        values[key.strip()] = value.strip()
-    return values
+        return {}
+    from eva.adapters.local_tokenizer import native_text
+    return native_text().runtime_settings(path.read_text(encoding="utf-8"), "installer")
 
 
 def _write_env_file(path: Path, values: Mapping[str, str]) -> None:
@@ -558,30 +552,35 @@ class ApplianceSetupService:
                 pass
             # Boot may heal services already installed. Only an explicit updater
             # may admit or activate a different source version.
-            env_txt = (self.runtime_root / "runtime.env").read_text(encoding="utf-8", errors="ignore")
-            worker_enabled = "EVA_DELEGATED_WORK_ENABLED=true" in env_txt
-            if not contracts_repaired:
-                # Give an already-starting `eva2-local-core.service` time to finish importing before restarting
-                wait_until = time.monotonic() + 26.0
-                while time.monotonic() < wait_until:
-                    if self._runtime_health().get("core_ready"):
+            settings = _parse_env_file(self.runtime_root / "runtime.env")
+            core = "eva2-local-core.service"
+            worker = "eva2-local-worker.service"
+
+            def running(unit: str) -> bool:
+                return (self._run(["systemctl", "is-active", unit]).stdout or "").strip() in {"active", "activating"}
+
+            def restart(unit: str) -> None:
+                for command in ("reset-failed", "restart"):
+                    self._run(["sudo", "-n", "systemctl", command, unit])
+
+            # A cold boot under memory pressure can take over 30 s. Poll only
+            # Core. The dashboard, Telegram and Hindsight have separate health checks.
+            restart_core = contracts_repaired
+            if not restart_core:
+                deadline = time.monotonic() + 90
+                while True:
+                    status, body = self._http_get_json(f"{self.core_base_url}/readyz")
+                    if status == 200 and body and body.get("ready"):
                         break
-                    act = self._run(["systemctl", "is-active", "eva2-local-core.service"])
-                    if (act.stdout or "").strip() not in {"active", "activating"}:
+                    if time.monotonic() >= deadline or not running(core):
+                        restart_core = True
                         break
                     time.sleep(2.0)
-            health = self._runtime_health()
-            if contracts_repaired or not health.get("core_ready"):
-                self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
-                self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"])
-                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
-                if worker_enabled:
-                    self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
-            elif worker_enabled:
-                w_act = self._run(["systemctl", "is-active", "eva2-local-worker.service"])
-                if (w_act.stdout or "").strip() not in {"active", "activating"}:
-                    self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"])
-                    self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
+            if restart_core:
+                restart(core)
+            if settings.get("EVA_DELEGATED_WORK_ENABLED") == "true" and (restart_core or not running(worker)):
+                restart(worker)
+
         except Exception:
             pass
 

@@ -312,7 +312,15 @@ def test_local_dashboard_final_commit_cannot_be_retried_as_stop_or_limit(case, e
     case.journal.ensure_running.assert_called_once_with(turn)
     case.journal.commit_reply.assert_called_once()
     assert case.journal.commit_reply.call_args.args[1].provider == "core:public-computation"
-    case.journal.model_usage.assert_not_called()
+    case.journal.model_usage.assert_called_once_with(turn)
+
+
+@pytest.mark.parametrize("text", ["Hoeveel is 12 plus 5?", "Welke datum is het over twee weken?"])
+def test_local_route_does_not_replace_a_previous_attempt(case, text):
+    turn = replace(TURN, conversation_id="dashboard:fixture", text=text)
+    case.journal.model_usage.return_value = DURABLE
+    assert case.run(turn) == ANSWER
+    case.model.assert_called_once()
 
 
 @pytest.mark.parametrize("text,local", [

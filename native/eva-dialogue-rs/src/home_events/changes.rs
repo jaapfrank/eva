@@ -10,6 +10,27 @@ fn near(attrs: &Obj<'_>, key: &str, target: &Obj<'_>, factor: f64, tolerance: f6
     }
     Ok((value.extract::<f64>()? - target.extract::<f64>()? * factor).abs() <= tolerance)
 }
+fn temperature_matches(before: &Obj<'_>, attrs: &Obj<'_>, target: &Obj<'_>) -> PyResult<bool> {
+    use super::controls::fahrenheit;
+    let Some(sent_f) = fahrenheit(&get(before, "attributes")?)? else { return Ok(false) };
+    let Some(read_f) = fahrenheit(attrs)? else { return Ok(false) };
+    if sent_f && !attrs.contains("temperature_unit")? && !attrs.contains("unit_of_measurement")? {
+        return Ok(false);
+    }
+    let sent = target.extract::<f64>()?;
+    let expected = match (sent_f, read_f) {
+        (true, false) => (sent - 32.0) / 1.8,
+        (false, true) => (sent * 18.0 + 320.0) / 10.0,
+        _ => sent,
+    };
+    let actual = field(attrs, "temperature")?;
+    if !actual.is_exact_instance_of::<PyFloat>() && !actual.is_exact_instance_of::<PyInt>() {
+        return Ok(false);
+    }
+    let actual = actual.extract::<f64>()?;
+    // Whole-degree Fahrenheit thermostats report the nearest integer.
+    Ok(expected.is_finite() && ((actual - expected).abs() <= 0.01 || read_f && actual == expected.round()))
+}
 fn changed(old: &Obj<'_>, new: &Obj<'_>) -> PyResult<bool> {
     if !new.is_truthy()? || new.eq("unknown")? || new.eq("unavailable")? || new.eq(old)? {
         return Ok(false);
@@ -43,7 +64,7 @@ fn ha_change_matches(before: &Obj<'_>, after: &Obj<'_>, service: &str, body: &Ob
         "climate" => {
             return Ok((!body.contains("hvac_mode")? || get(body, "hvac_mode")?.eq(state)?)
                 && (!body.contains("temperature")?
-                    || near(&attrs, "temperature", &body.get_item("temperature")?, 1., 0.01)?))
+                    || temperature_matches(before, &attrs, &body.get_item("temperature")?)?))
         }
         "media_player" => {
             return Ok(match service {

@@ -1,0 +1,250 @@
+"""One authenticated synthetic HA socket, no live household, network or model."""
+
+from contextlib import nullcontext
+from dataclasses import replace
+from hashlib import sha256
+from unittest.mock import Mock
+
+import pytest
+
+from eva.application.conversation import ConversationActionCall, ConversationTurn
+from eva.bootstrap.room_facts import room_answer
+from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
+from eva.providers.home_assistant import HomeAssistantProviderSettings
+from eva.providers.smart_home_fast_actions import SMART_HOME_LIVE, SmartHomeFastActions
+from tests.connectors.test_home_assistant_device_context import connected
+
+
+def turn(text="Hoe warm is het in het atelier?", *, channel="dashboard:fixture", who="owner"):
+    return ConversationTurn.private("tenant", "fixture", who, channel, "question", text, "2026-03-15T10:00:00Z")
+
+
+@pytest.fixture
+def home(monkeypatch):
+    with connected() as (context, socket, errors):
+        with context._lock:
+            context._registries["areas"] = [{"area_id": "a", "name": "Atelier", "aliases": ["Werkplek"]}]
+            context._registries["devices"] = [{"id": "d", "area_id": "a"}]
+            context._registries["entities"] = [
+                {"entity_id": "sensor.t", "device_id": "d"},
+                {"entity_id": "sensor.h", "area_id": "a"},
+                {"entity_id": "climate.zone", "area_id": "a"},
+            ]
+        socket.delta({"a": {
+            "sensor.t": {"s": "20.5", "lc": 101, "a": {
+                "friendly_name": "Atelier Temperatuur", "device_class": "temperature", "unit_of_measurement": "°C"}},
+            "sensor.h": {"s": "51", "lc": 101, "a": {
+                "friendly_name": "Luchtvochtigheid", "device_class": "humidity", "unit_of_measurement": "%"}},
+        }})
+        ha = HomeAssistantProviderSettings("http://test.invalid", "token", False, (),
+                                            (sha256(b"owner").hexdigest(),), (), True)
+        provider = SmartHomeFastActions(ha, device_context=context)
+        monkeypatch.setattr(provider, "_ha_request", lambda *a, **k: pytest.fail("unexpected REST"))
+        monkeypatch.setattr(context, "_inventory", lambda: pytest.fail("unexpected full inventory"))
+        runtime = Mock()
+        runtime._conversation_actions._step_tools.return_value = (provider,)
+        yield runtime, provider, context, socket
+    assert not errors
+
+
+@pytest.mark.parametrize("channel", ["dashboard:fixture", "voice:room:owner"])
+def test_run_turn_uses_live_reading_before_model_and_checks_stop(home, channel):
+    runtime, _, _, socket = home
+    journal = runtime._journal.return_value
+    journal.execution.return_value = nullcontext()
+    journal.committed_reply.return_value = None
+    journal.commit_reply.side_effect = lambda t, reply: reply
+    socket.delta({"c": {"sensor.t": {"+": {"s": "0"}}}})
+    request = turn("Hoe warm is het op de werkplek?", channel=channel)
+    reply = PostgresHindsightMemoryRuntime._respond_admitted(runtime, request)
+    assert reply.provider == "core:public-computation"
+    assert reply.text == "Daar is het nu 0 graden."
+    runtime.admit_turn_audience.assert_called_with(request)
+    journal.ensure_running.assert_called_once_with(request)
+    journal.commit_reply.assert_called_once_with(request, reply)
+    runtime._conversation.respond.assert_not_called()
+
+
+def test_only_bound_member_gets_a_single_typed_sensor(home):
+    runtime, _, context, socket = home
+    question = turn()
+    assert room_answer(runtime, question, question.text) == "Daar is het nu 20,5 graden."
+    assert room_answer(runtime, question, "Hoe hoog is de luchtvochtigheid in het atelier?") == (
+        "De luchtvochtigheid is daar nu 51 procent.")
+    for other in (turn(channel="household:guest:1"), turn(who="other")):
+        assert room_answer(runtime, other, other.text) is None
+    socket.delta({"c": {"sensor.t": {"+": {"s": "68", "a": {"unit_of_measurement": "°F"}}}}})
+    assert room_answer(runtime, question, question.text) == "Daar is het nu 20 graden."
+    with context._lock:
+        context._registries["entities"][0]["area_id"] = "elsewhere"
+    assert room_answer(runtime, question, question.text) is None
+
+
+def test_prefer_current_thermostat_never_setpoint_or_ambiguous_source(home):
+    runtime, _, context, socket = home
+    question = turn()
+    socket.delta({"a": {"climate.zone": {"s": "off", "lc": 102, "a": {"temperature": 25}}}})
+    assert room_answer(runtime, question, question.text) == "Daar is het nu 20,5 graden."
+    socket.delta({"c": {"climate.zone": {"+": {"a": {"current_temperature": 19}}}}})
+    assert room_answer(runtime, question, question.text) == "Daar is het nu 19 graden."
+    with context._lock:
+        context._registries["entities"].append({"entity_id": "climate.two", "area_id": "a"})
+    socket.delta({"a": {"climate.two": {"s": "heat", "lc": 103, "a": {"current_temperature": 18}}}})
+    assert room_answer(runtime, question, question.text) is None
+    socket.delta({"r": ["climate.two", "climate.zone"]})
+    with context._lock:
+        context._registries["areas"].append({"area_id": "b", "name": "Other", "aliases": ["Atelier"]})
+    assert room_answer(runtime, question, question.text) is None
+
+
+def test_sensor_ambiguity_units_category_and_missing_data(home):
+    runtime, _, context, socket = home
+    question = turn()
+    with context._lock:
+        context._registries["entities"].append({"entity_id": "sensor.extra", "area_id": "a"})
+    socket.delta({"a": {"sensor.extra": {"s": "21", "lc": 102, "a": {
+        "friendly_name": "Temperatuur", "unit_of_measurement": "°C", "device_class": "temperature"}}}})
+    assert room_answer(runtime, question, question.text) is None
+    socket.delta({"r": ["sensor.extra"]})
+    for key in ("disabled_by", "hidden_by", "entity_category"):
+        with context._lock:
+            context._registries["entities"][0][key] = "diagnostic"
+        assert room_answer(runtime, question, question.text) is None
+        with context._lock:
+            del context._registries["entities"][0][key]
+    for state in ("unknown", "unavailable", "nan", "90"):
+        socket.delta({"c": {"sensor.t": {"+": {"s": state}}}})
+        assert room_answer(runtime, question, question.text) is None
+    for changed in ({"friendly_name": "Oven"}, {"unit_of_measurement": "%"}, {"device_class": "battery"}):
+        attrs = {"friendly_name": "Temperatuur", "device_class": "temperature", "unit_of_measurement": "°C"}
+        socket.delta({"c": {"sensor.t": {"+": {"s": "24", "a": attrs | changed}}}})
+        assert room_answer(runtime, question, question.text) is None
+
+
+def test_status_and_climate_use_current_stream_then_fresh_rest_on_timeout(home, monkeypatch):
+    _, provider, _, socket = home
+
+    def execute(**args):
+        return provider.execute(turn(), ConversationActionCall("chosen", SMART_HOME_LIVE.name, args)).output
+
+    assert execute(operation="read_climate", target="atelier")["sensors"][0]["state"] == "20.5"
+    socket.delta({"c": {"light.yard": {"+": {"s": "on"}}}})
+    assert execute(operation="read_status", domain="light")["entities"][0]["state"] == "on"
+    socket.delta({"c": {"light.yard": {"+": {"s": "off"}}}})
+    assert execute(operation="read_status", target="light.yard")["entities"][0]["state"] == "off"
+    socket.pongs = False
+    fresh = Mock(return_value={"entity_id": "light.yard", "state": "on", "attributes": {}})
+    monkeypatch.setattr(provider, "_ha_request", fresh)
+    assert execute(operation="read_status", target="light.yard")["entities"][0]["state"] == "on"
+    fresh.assert_called_once_with("GET", "/api/states/light.yard")
+
+
+def test_stale_stream_never_supplies_a_room_answer(home, monkeypatch):
+    runtime, provider, _, socket = home
+    socket.pongs = False
+    fresh = Mock(return_value=[])
+    monkeypatch.setattr(provider, "_fetch_states", fresh)
+    assert room_answer(runtime, turn(), turn().text) is None
+    fresh.assert_called_once_with()
+
+
+def test_registered_area_beats_a_thermostat_named_after_another_room(home):
+    runtime, _, _, socket = home
+    socket.delta({"a": {"climate.zone": {"s": "heat", "lc": 101, "a": {
+        "friendly_name": "Slaapkamer", "current_temperature": 18}}}})
+    question = turn("Hoe warm is het in de slaapkamer?")
+    assert room_answer(runtime, question, question.text) is None
+    assert room_answer(runtime, turn(), turn().text) == "Daar is het nu 18 graden."
+
+
+def test_climate_temperature_units_match_in_stream_and_rest(home, monkeypatch):
+    runtime, provider, _, socket = home
+    question = turn()
+    attrs = {"friendly_name": "Atelier", "current_temperature": 50, "temperature_unit": "°F"}
+    row = {"entity_id": "climate.zone", "state": "off", "attributes": attrs}
+    socket.delta({"r": ["sensor.t"], "a": {"climate.zone": {"s": "off", "lc": 101, "a": attrs}}})
+    for source in ("stream", "rest"):
+        if source == "rest":
+            provider._device_context = None
+            monkeypatch.setattr(provider, "_fetch_states", lambda: [row])
+        for extra, expected in (
+            ({}, "Daar is het nu 10 graden."),
+            ({"unit_of_measurement": "°F"}, "Daar is het nu 10 graden."),
+            ({"unit_of_measurement": "°C"}, None),
+            ({"temperature_unit": "K"}, None),
+            ({"temperature_unit": None}, None),
+        ):
+            row["attributes"] = attrs | extra
+            if source == "stream" and extra:
+                socket.delta({"c": {"climate.zone": {"+": {"a": extra}}}})
+            assert room_answer(runtime, question, question.text) == expected
+
+
+def test_climate_receipts_do_not_label_fahrenheit_as_celsius(home):
+    _, provider, _, socket = home
+    socket.delta({"a": {"climate.zone": {"s": "heat", "lc": 101, "a": {
+        "temperature_unit": "°F", "current_temperature": 50, "temperature": 68}}}})
+    call = ConversationActionCall("chosen", SMART_HOME_LIVE.name, {
+        "operation": "read_climate", "target": "climate.zone",
+    })
+    climate = provider.execute(turn(), call).output["climate_zones"][0]
+    assert climate["current_temperature_c"] == "10"
+    assert climate["target_temperature_c"] == "20"
+    socket.delta({"c": {"climate.zone": {"+": {"a": {"unit_of_measurement": "°C"}}}}})
+    climate = provider.execute(turn(), call).output["climate_zones"][0]
+    assert climate["current_temperature_c"] is None and climate["target_temperature_c"] is None
+
+
+_CELSIUS = {"temperature_unit": "°C"}
+_FAHRENHEIT = {"temperature_unit": "°F"}
+_CONFLICT = {"temperature_unit": "°F", "unit_of_measurement": "°C"}
+
+
+@pytest.mark.parametrize("source,wire,readback,value,status", [
+    (_CELSIUS, 20.5, _CELSIUS, 20.5, "verified"),
+    ({}, 20.5, {}, 20.5, "verified"),
+    (_FAHRENHEIT, 68.9, _FAHRENHEIT, 69, "verified"),
+    ({"unit_of_measurement": "°F"}, 68.9, _FAHRENHEIT, 68.9, "verified"),
+    (_FAHRENHEIT, 68.9, _CELSIUS, 20.5, "verified"),
+    (_CELSIUS, 20.5, _FAHRENHEIT, 68.9, "verified"),
+    (_FAHRENHEIT, 68.9, _FAHRENHEIT, 68, "effect_unconfirmed"),
+    (_FAHRENHEIT, 68.9, _CELSIUS, 68.9, "effect_unconfirmed"),
+    (_CELSIUS, 20.5, _FAHRENHEIT, 20.5, "effect_unconfirmed"),
+    (_FAHRENHEIT, 68.9, {}, 20.5, "effect_unconfirmed"),
+    (_CELSIUS, 20.5, _CONFLICT, 20.5, "effect_unconfirmed"),
+    (_CONFLICT, None, {}, 20.5, "unavailable"),
+])
+def test_climate_write_and_independent_readback_units(home, monkeypatch, source, wire, readback, value, status):
+    _, provider, _, _ = home
+    provider._ha = replace(provider._ha, effects_enabled=True)
+    identity = {"entity_id": "climate.zone", "state": "heat"}
+    posts = []
+    reads = []
+
+    def request(method, path, payload=None):
+        if method == "POST":
+            posts.append((path, payload))
+            return []
+        assert method == "GET"
+        reads.append(path)
+        attrs = (readback | {"temperature": value}) if posts else source
+        row = identity | {"attributes": attrs}
+        if path == "/api/states":
+            return [row]
+        assert path == "/api/states/climate.zone" and posts
+        return row
+
+    monkeypatch.setattr(provider, "_ha_request", request)
+    call = ConversationActionCall("chosen", SMART_HOME_LIVE.name, {
+        "operation": "set_climate", "target": "climate.zone", "temperature_c": "20,5",
+    })
+    output = provider.execute(turn(), call).output
+    assert output["status"] == status
+    if wire is None:
+        assert not posts and output["action_admitted"] is False
+    else:
+        assert posts == [("/api/services/climate/set_temperature", {"entity_id": "climate.zone", "temperature": wire})]
+        assert reads[:2] == ["/api/states", "/api/states/climate.zone"]
+    if status == "verified":
+        celsius = (value - 32) / 1.8 if readback == _FAHRENHEIT else value
+        assert float(output["climate"]["target_temperature_c"]) == pytest.approx(celsius, abs=0.0001)

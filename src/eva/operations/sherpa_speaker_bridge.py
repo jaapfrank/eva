@@ -528,19 +528,8 @@ def _resolve_ha_url_and_token(ha_url: str | None, ha_token: str | None) -> tuple
     tok_file = os.environ.get("EVA_HOME_ASSISTANT_TOKEN_FILE", "").strip()
     if not url or (not tok and not tok_file):
         try:
-            rt = runtime_data_dir()
-            env_p = rt / "runtime.env"
-            if env_p.is_file():
-                for line in env_p.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    s = line.strip()
-                    if s.startswith("EVA_HOME_ASSISTANT_URL=") and not url:
-                        url = s.split("=", 1)[1].strip().strip('"').strip("'").rstrip("/")
-                    elif s.startswith("EVA_HOME_ASSISTANT_TOKEN_FILE=") and not tok_file:
-                        tok_file = s.split("=", 1)[1].strip().strip('"').strip("'")
-            if not tok_file:
-                cand_sec = rt / "secrets" / "home-assistant-token"
-                if cand_sec.is_file():
-                    tok_file = str(cand_sec)
+            from eva.data_paths import ha_runtime_paths
+            url, tok_file = ha_runtime_paths(runtime_data_dir(), url, tok_file)
         except Exception:
             pass
     if not tok and tok_file and Path(tok_file).is_file():

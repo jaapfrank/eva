@@ -355,7 +355,7 @@ def require_runtime() -> None:
             "ha_receipt_checkpoint", "ha_receipt_recoverable", "ha_receipt_observation", "ha_receipt_state_args",
             "ha_receipt_state_target", "ha_receipt_selectors", "ha_receipt_dispatch",
             "ha_exact_readback_path", "ha_rest_change_verified",
-            "ha_inventory", "ha_inventory_query", "ha_inventory_validate", "ha_inventory_page",
+            "runtime_settings", "prompt_needs_context", "voice_calendar", "ha_room_measurement", "ha_inventory", "ha_inventory_query", "ha_inventory_validate", "ha_inventory_page",
             "ha_automation_summary", "ha_automation_selection", "ha_automation_results",
             "learned_terms", "learned_mentions", "learned_label", "learned_lookup", "learned_source",
             "learned_read", "learned_result", "learned_first", "learned_save", "learned_resolve",

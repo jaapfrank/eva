@@ -259,17 +259,49 @@ class SmartHomeFastActions:
             raise error.HTTPError(f"{self._ha.endpoint_url.rstrip('/')}{path}", status, f"HTTP {status}", None, None)  # type: ignore[arg-type]
         return json.loads(raw.decode("utf-8")) if raw else None
 
+    def _catalog(self, domains: str | tuple[str, ...]) -> list[dict[str, Any]] | None:
+        catalog = getattr(self._device_context, "catalog", None)
+        if callable(catalog):
+            try:
+                return catalog(domains, timeout=0.15)
+            except (ConversationConflict, WorkInterrupted):
+                raise
+            except (OSError, RuntimeError, ValueError):
+                pass
+        return None
+
     def _binding_states(self, call: ConversationActionCall) -> list[dict[str, Any]]:
         # Check all possible names in the same domain. Never use a stream
         # snapshot for a write or for its independent readback.
         domain, _, _ = str(call.arguments.get("target") or "").partition(".")
         if self._device_context is not None and domain and learned_controls.is_read(call):
-            try:
-                domains = ("light", "switch") if domain in {"light", "switch"} else domain
-                return self._device_context.catalog(domains, timeout=0.15)
-            except (OSError, RuntimeError, ValueError):
-                pass
+            rows = self._catalog(("light", "switch") if domain in {"light", "switch"} else domain)
+            if rows is not None:
+                return rows
         return self._fetch_states()
+
+    def _stream_states(self, operation: str, domain: str | None, entity_id: str | None):
+        """Use only the admitted read domains. None asks the caller to use fresh REST."""
+        if self._device_context is None or operation not in {"read_status", "read_climate"}:
+            return None
+        domains = (("climate", "sensor", "weather") if operation == "read_climate"
+                   else (domain,) if domain else tuple(_READABLE_DOMAINS))
+        if entity_id is None:
+            return self._catalog(domains[0] if len(domains) == 1 else domains)
+        exact = entity_id.partition(".")[0]
+        read = getattr(self._device_context, "read_entity", None)
+        if exact not in domains or is_forbidden_ha_domain(exact) or not callable(read):
+            return None
+        try:
+            row = read(entity_id)
+        except (ConversationConflict, WorkInterrupted):
+            raise
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if (isinstance(row, dict) and row.get("entity_id") == entity_id
+                and isinstance(row.get("state"), str) and isinstance(row.get("attributes"), dict)):
+            return [row]
+        return None
 
     def _fetch_states(self) -> list[dict[str, Any]]:
         rows = self._ha_request("GET", "/api/states")

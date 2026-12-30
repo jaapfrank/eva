@@ -483,15 +483,9 @@ def _load_runtime_env(runtime_root: Path) -> dict[str, str]:
     if not env_file.is_file() or env_file.is_symlink():
         return result
     try:
-        for raw in env_file.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            v = v.strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-                v = v[1:-1]
-            result.setdefault(k.strip(), v)
+        from eva.adapters.local_tokenizer import native_text
+        defaults = native_text().runtime_settings(env_file.read_text(encoding="utf-8"), "service")
+        return defaults | result
     except OSError:
         pass
     return result

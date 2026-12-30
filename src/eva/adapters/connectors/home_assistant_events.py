@@ -142,8 +142,8 @@ class HomeAssistantEventStream:
             if authenticated.get("type") != "auth_ok":
                 raise _HomeAssistantAuthRejected("Home Assistant websocket authentication failed")
             if self._device_context is not None:
-                def retain(raw):
-                    event = self._event_from_frame(raw)
+                def retain(frame):
+                    event = engine().ha_stream_frame(self, frame)
                     if event is not None:
                         handler(event)
                 self._device_context.listen(socket, stop, retain, version=authenticated.get("ha_version"))

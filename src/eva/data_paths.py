@@ -105,3 +105,19 @@ def subscription_state_file() -> Path:
         except OSError:
             continue
     return candidates[0]
+
+
+def ha_runtime_paths(root: Path, url: str, token_file: str, *, camera: bool = False) -> tuple[str, str]:
+    """Resolve missing service paths. Leave token handling to the authorized caller."""
+    path = root / "runtime.env"
+    if (not url or not token_file) and path.is_file() and not (camera and path.is_symlink()):
+        from eva.adapters.local_tokenizer import native_text
+        raw = path.read_text(encoding="utf-8", errors="replace" if camera else "ignore")
+        values = native_text().runtime_settings(raw, "camera" if camera else "ha")
+        url = url or values.get("EVA_HOME_ASSISTANT_URL", "")
+        token_file = token_file or values.get("EVA_HOME_ASSISTANT_TOKEN_FILE", "")
+    if not token_file:
+        path = root / "secrets" / "home-assistant-token"
+        if path.is_file():
+            token_file = str(path)
+    return url, token_file
