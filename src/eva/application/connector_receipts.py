@@ -162,7 +162,7 @@ def ancestor_action_presentation(receipt, projection, *, compact_reader=False):
     reference = native.connector_reader_parts(reader.get("tool_id"), READER_PREFIX) if isinstance(reader, dict) else None
     if (not isinstance(projection, dict) or set(projection) != {"contract", "source", "manifest"}
             or projection["contract"] != "EvaRetainedActionBodyModelView/v1"
-            or not native.connector_source_identity(source) or source["observation_key"] != "action_body"
+            or not isinstance(source, dict) or not native.connector_source_identity(source) or source["observation_key"] != "action_body"
             or not native.connector_source_matches(source, receipt)
             or not isinstance(manifest, dict)
             or manifest.get("contract") != "EvaStoredConnectorResult/v1"
@@ -199,7 +199,7 @@ def ancestor_action_presentation(receipt, projection, *, compact_reader=False):
         content = nested.get("content") if isinstance(nested, dict) else None
         proof = receipt.output.get("proof")
         expected, observed = (proof.get("expected"), proof.get("observed")) if isinstance(proof, dict) else (None, None)
-        if isinstance(expected, dict) and expected == observed and expected.get("content") == content:
+        if isinstance(nested, dict) and isinstance(expected, dict) and expected == observed and expected.get("content") == content:
             ref = _document_reference(content, reader_id, "/call/arguments/arguments_json")
             if ref is not None:
                 # The exact original JSON string remains readable through the bound body.

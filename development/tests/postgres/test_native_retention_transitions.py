@@ -4,7 +4,7 @@ from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
-import sqlalchemy as sa
+from sqlalchemy import event as sql_event
 
 from eva.adapters.postgres.operational_timeline import CheckpointConflict
 from eva.application.memory import MemoryRetentionReceipt
@@ -92,6 +92,7 @@ def test_undispatched_cancellation_cannot_race_a_new_dispatch(postgres_engine, t
     outbox, installation = _case(postgres_engine, tmp_path)
     jobs = _queue(outbox, _dream(installation, "race"))
     batch = outbox.prepare_dream_batch(jobs, now=NOW)
+    assert batch is not None
     binding = {"bank_id": "bank", "operation_id": "operation"}
     changed = False
 
@@ -101,12 +102,12 @@ def test_undispatched_cancellation_cannot_race_a_new_dispatch(postgres_engine, t
             changed = True
             outbox.bind_dream_operation(batch, **binding, now=NOW)
 
-    sa.event.listen(postgres_engine, "after_cursor_execute", dispatch_after_read)
+    sql_event.listen(postgres_engine, "after_cursor_execute", dispatch_after_read)
     try:
         with pytest.raises(CheckpointConflict, match="revision changed"):
             outbox.cancel_undispatched_dream_batch(batch.state.thread_id, now=NOW)
     finally:
-        sa.event.remove(postgres_engine, "after_cursor_execute", dispatch_after_read)
+        sql_event.remove(postgres_engine, "after_cursor_execute", dispatch_after_read)
     assert changed and outbox.matches_dream_dispatch(batch, binding)
     with pytest.raises(RuntimeError, match="must settle"):
         outbox.cancel_undispatched_dream_batch(batch.state.thread_id, now=NOW)

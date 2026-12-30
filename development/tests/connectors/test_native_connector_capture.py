@@ -9,7 +9,7 @@ from eva.adapters.postgres.connector_results import check_selection_slot
 from eva.application.connector_receipts import READER_PREFIX
 from eva.application.conversation import ConversationConflict
 from eva.application.task_runtime import engine
-from eva.contracts.canonical_json import canonical_sha256
+from eva.contracts.canonical_json import JsonValue, canonical_sha256
 
 
 IDENTIFIER = "a" * 64
@@ -26,7 +26,7 @@ def _slot():
 
 
 def _finish(row, output):
-    final = {"data": {"receipt_output": output}}
+    final: dict[str, JsonValue] = {"data": {"receipt_output": output}}
     row.update(revision=2, phase="selection_completed", status="completed",
                final_type="CONNECTOR_SELECTION_COMPLETED", final_payload=final,
                final_sha256=bytes.fromhex(canonical_sha256(final)))
@@ -60,7 +60,7 @@ def test_local_selection_cannot_move_to_another_slot(bad):
                                    {"result": {"external_state_verified": True}}, {"status": "other"}])
 def test_even_rehashed_selection_cannot_claim_external_success(patch):
     slot = _slot()
-    output = {"status": "verified", "source": "stored_connector_result", "external_state_verified": False,
+    output: dict[str, JsonValue] = {"status": "verified", "source": "stored_connector_result", "external_state_verified": False,
               "result": {"external_state_verified": False}}
     _finish(slot, output)
     _check(slot)
@@ -73,7 +73,7 @@ def test_sealed_capture_checks_owner_sequence_limit_and_digest():
     def event(kind, data):
         return SimpleNamespace(event_type="CONNECTOR_CAPTURE_" + kind, payload={"data": data})
 
-    binding = {"owner": "original", "operation": "request"}
+    binding: dict[str, JsonValue] = {"owner": "original", "operation": "request"}
     source = canonical_sha256(binding)
     raw = "één".encode()
     digest = hashlib.sha256(raw).hexdigest()
@@ -110,8 +110,8 @@ def test_source_and_reference_require_the_original_receipt_and_exact_digests():
     for invalid in [READER + "a", READER[:-1], READER.replace(DIGEST, DIGEST.upper()), None]:
         assert native.connector_reader_parts(invalid, READER_PREFIX) is None
     observation = {"text": "original"}
-    proof = {"evidence": {"observation": dict(observation)}}
-    output = {"proof": proof, "result": observation}
+    proof: dict[str, JsonValue] = {"evidence": {"observation": dict(observation)}}
+    output: dict[str, JsonValue] = {"proof": proof, "result": observation}
     receipt = SimpleNamespace(call=SimpleNamespace(call_id="call"), output=output)
     source = {"thread_id": "thread", "step_index": 0, "call_id": "call", "observation_key": "result",
               "receipt_sha256": canonical_sha256(output), "proof_sha256": canonical_sha256(proof),

@@ -106,3 +106,12 @@ def test_only_literal_complete_farewells_end_the_call():
         assert _native().media_farewell(text)
     for text in ("Zeg doei", "Wat betekent bye?", "Tot morgen en bel dan", "Tot overmorgen"):
         assert not _native().media_farewell(text)
+
+
+def test_media_service_checks_compatibility_before_the_first_call(monkeypatch):
+    from eva.voice_service import pcm
+
+    pcm.require_media_runtime()
+    monkeypatch.setattr(pcm, "_native", lambda: SimpleNamespace(SPEECH_PCM_VERSION=1))
+    with pytest.raises(ImportError, match="media runtime"):
+        pcm.require_media_runtime()
