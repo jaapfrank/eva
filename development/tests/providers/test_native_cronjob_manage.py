@@ -40,7 +40,7 @@ def test_update_preserves_recipient_pause_and_explicit_timezone(timers):
     assert item["fire_at"] == "2026-10-25T00:30:00+00:00"
     execute(action="pause", trigger_id=tid)
     before = store.get_trigger(tid)
-    assert before.principal_id == rows[1]["principal_id"] and not before.match_config
+    assert before.principal_id == rows[1]["principal_id"] and before.match_config == {"_fires": []}
     for changes in ({"message": "Other"}, {"fire_at": "2026-10-25T02:30"}, {"target_member": "Cia"}):
         with pytest.raises(ConversationConflict):
             execute(**{"action": "update", "trigger_id": tid, "fire_at": "2026-10-25T02:30+01:00", **changes})

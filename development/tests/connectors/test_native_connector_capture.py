@@ -109,7 +109,7 @@ def test_source_and_reference_require_the_original_receipt_and_exact_digests():
     assert native.connector_reader_parts(READER, READER_PREFIX) == (IDENTIFIER, DIGEST)
     for invalid in [READER + "a", READER[:-1], READER.replace(DIGEST, DIGEST.upper()), None]:
         assert native.connector_reader_parts(invalid, READER_PREFIX) is None
-    observation = {"text": "original"}
+    observation: dict[str, JsonValue] = {"text": "original"}
     proof: dict[str, JsonValue] = {"evidence": {"observation": dict(observation)}}
     output: dict[str, JsonValue] = {"proof": proof, "result": observation}
     receipt = SimpleNamespace(call=SimpleNamespace(call_id="call"), output=output)
