@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, native_text, ordinary_length
-from eva.adapters.model.tool_namespaces import catalog_question, direct_tool_hints, phase_catalog, preference_for_turn, presentation_rules
+from eva.adapters.model.tool_namespaces import admission_registry, catalog_question, direct_tool_hints, knowledge_tools, phase_catalog, preference_for_turn, presentation_rules
 from eva.adapters.model.conditional_goals import goal_tools
 from eva.application.character_style import PRIVATE_FILE, profile_reader, dialogue_direction, has_selected_style, personal_style, resolve_character
 from eva.adapters.model.private_contact import conversation_prompt, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
@@ -142,7 +142,7 @@ def _input_tokenizer() -> Any:
             raise ValueError("tokenizer data hash differs")
     except (OSError, ValueError) as error:
         raise ConversationModelError("conversation input tokenizer data is unavailable or differs") from error
-    return from_verified_bytes(data, name="o200k_base")
+    return from_verified_bytes(data, name="o200k_base", verified_sha256=_INPUT_ENCODING_SHA256)
 
 
 _MODEL_LEASE_READER_GID = 65532
@@ -819,20 +819,20 @@ class PydanticConversationModel:
             SPEAK_DESCRIPTOR.name, _registry()["_MEMORY_SEARCH_TOOL"])
         if current_voice_context() is not None and SPEAK_DESCRIPTOR.name in available_actions:
             pydantic_catalog = tuple(_voice_preamble_tool(tool) for tool in pydantic_catalog)
-        prompt = conversation_prompt(turn)
-        window = recent_messages[-12:]
+        prompt, window = conversation_prompt(turn), recent_messages[-12:]
         starts = native_text().model_history(window)
         compact, first = native_text().prompt_window(
             turn, window, starts,
             preferred is not None and not receipts and offer_memory and current_voice_context() is None
             and "discover_tools" in available_actions)
-        selected_recent, omitted = window[first:], bool(first)
+        selected_recent, omitted, local_reads_deferred = window[first:], bool(first), False
         shorter_windows = (offset for offset in starts if offset > first)
         sizes = {} if os.getenv("EVA_PROMPT_METRICS") == "1" else None
-        local_reads_deferred = False
         scene = conversation_scene(turn, guest=guest, social=social, after_action=bool(receipts))
         knowledge = (native_text().prompt_knowledge(turn, prompt, window, identity, available_actions, sizes)
                      if compact and scene == "ordinary" else None)
+        if knowledge:
+            pydantic_catalog = knowledge_tools(self, pydantic_catalog)
         while True:
             instructions = (guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)) if guest else knowledge or self._instructions(
                 identity, memory, selected_recent,
@@ -842,7 +842,7 @@ class PydanticConversationModel:
             )
             if not knowledge and scene not in {"", "shared"}:
                 instructions += response_cue(scene, selected_recent, social=social, after_action=bool(receipts))
-            instructions += discovery_guidance + (reference_focus(turn, selected_recent, available_actions) if not knowledge and not guest and not social else "")
+            instructions += "" if knowledge else discovery_guidance + (reference_focus(turn, selected_recent, available_actions) if not guest and not social else "")
             if checkpoint_due:
                 instructions += (
                     "\nJe hebt meerdere lokale bronselecties gelezen. Maak of actualiseer je "
@@ -1430,7 +1430,7 @@ class PydanticConversationModel:
             return
         try:
             from eva.application.voice_context import current_voice_context
-            registered = getattr(self, "_conversation_tools", {})
+            registered = admission_registry(self)
             if not native_text().prompt_catalog_valid(body.get("tools"), registered, current_voice_context()):
                 raise ConversationModelError("conversation deferred tool catalog is invalid")
             # Count the complete, unchanged envelope with real BPE rather than

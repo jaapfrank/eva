@@ -30,11 +30,13 @@ import urllib.request
 
 if __package__:
     from .proactive_usage import USAGE_SQL
+    from .check_delegated_runtime_profiles import profile_differences, systemd_profile
     from .compose_test_resources import LIST_COMPOSE, isolated_groups, isolated_process, postgres_usage
 else:
     # Direct invocation starts in src/tools. Resolve our own package first.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.proactive_usage import USAGE_SQL
+    from tools.check_delegated_runtime_profiles import profile_differences, systemd_profile
     from tools.compose_test_resources import LIST_COMPOSE, isolated_groups, isolated_process, postgres_usage
 
 CONTRACT = "EvaLiveRealityCheck/v1"
@@ -114,14 +116,48 @@ def _parse_env_file(path: Path) -> dict[str, str]:
     return out
 
 
+def _source_commit(port: int) -> str:
+    from http.client import HTTPConnection, HTTPException
+    conn = HTTPConnection("127.0.0.1", port, timeout=1)
+    try:
+        conn.request("GET", "/internal/v1/runtime/source-commit")
+        response = conn.getresponse()
+        value = response.read(41) if response.status == 200 else b""
+        return value.decode("ascii") if re.fullmatch(rb"[0-9a-f]{40}", value) else ""
+    except (OSError, EOFError, HTTPException):
+        return ""
+    finally:
+        conn.close()
+
+
 def check_deploy_parity(repo_root: Path, runtime_root: Path) -> dict[str, Any]:
     issues: list[str] = []
-    rc, head, _ = _run(["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"])
-    head = head if rc == 0 else "unknown"
+    git = ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"]
+    if repo_root == Path("/opt/eva2") and os.geteuid() == 0 and repo_root.is_dir():
+        # The updater runs as root, while the repository is owned by the appliance user.
+        git = ["runuser", "-u", repo_root.owner(), "--", *git]
+    rc, head, _ = _run(git)
+    head = head if rc == 0 and re.fullmatch(r"[0-9a-f]{40}", head) else ""
     sync_file = runtime_root / "work" / "model-providers" / "last-synced-commit.txt"
-    synced = sync_file.read_text(encoding="utf-8", errors="replace").strip() if sync_file.is_file() else ""
-    if synced and head != "unknown" and not head.startswith(synced[:7]) and not synced.startswith(head[:7]):
+    try:
+        synced = sync_file.read_text(encoding="ascii").strip()
+    except (UnicodeError, OSError):
+        synced = ""
+    if not re.fullmatch(r"[0-9a-f]{40}", synced):
+        synced = ""
+        issues.append("Synchronisatieversie ontbreekt of is ongeldig")
+    if not head:
+        issues.append("Git HEAD kon niet worden vastgesteld")
+    elif synced and head != synced:
         issues.append(f"git HEAD {head} != synced {synced}")
+    live = {name: _source_commit(port) for name, port in (("core", 44710), ("wizard", 8765))}
+    for name, commit in live.items():
+        if not commit:
+            issues.append(f"{name} meldt geen geldige opstartversie")
+        elif commit != (head or synced):
+            issues.append(f"{name} draait {commit[:12]} en wijkt af van de installatie")
+    versions = ", ".join(f"{name} {value[:12] or 'onbekend'}"
+                         for name, value in (("HEAD", head), ("sync", synced), *live.items()))
 
     required_units = [
         "eva2-appliance-wizard.service",
@@ -148,9 +184,9 @@ def check_deploy_parity(repo_root: Path, runtime_root: Path) -> dict[str, Any]:
     return {
         "ok": not issues,
         "label": "Deploy & Services",
-        "summary": f"HEAD {head}, {sum(v == 'active' for v in unit_states.values())}/{len(required_units)} kern-units actief",
+        "summary": f"{versions}, {sum(v == 'active' for v in unit_states.values())}/{len(required_units)} kern-units actief",
         "issues": issues,
-        "metrics": {"git_head": head, "synced_commit": synced, "units": unit_states, "orphan_codex": len(orphans)},
+        "metrics": {"git_head": head, "synced_commit": synced, "running_commits": live, "units": unit_states, "orphan_codex": len(orphans)},
     }
 
 
@@ -210,6 +246,8 @@ def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
     test_groups, test_databases = isolated_groups(listing if rc == 0 else "")
     test_rss_kb = test_count = 0
     eva_rss_kb = 0
+    wake_count = stt_count = 0
+    stt_cpu = stt_rss_mb = 0.0
     wake_cpu = 0.0
     wake_rss_mb = 0.0
     proc_count = 0
@@ -233,9 +271,16 @@ def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
             continue
         eva_rss_kb += rss_kb
         proc_count += 1
-        if "faster_whisper" in cmd or "vosk-model-small" in cmd or "wake-worker" in cmd:
+        # Only the Rust decoder is a dedicated wake worker. The full speech model
+        # can double as fallback, but command lines alone cannot establish that role.
+        if re.match(r"(?:\S*/)?eva-edge-rs\s+wake-worker(?:\s|$)", cmd):
+            wake_count += 1
             wake_cpu += cpu
             wake_rss_mb += rss_kb / 1024.0
+        elif "faster_whisper" in cmd or "vosk-model-small" in cmd:
+            stt_count += 1
+            stt_cpu += cpu
+            stt_rss_mb += rss_kb / 1024.0
 
     # Add docker postgres container RSS if not already matched by cmdline
     rc, stats, _ = _run(["docker", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}"])
@@ -248,6 +293,8 @@ def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
     wake_rss_mb = round(wake_rss_mb, 1)
     wake_cpu = round(wake_cpu, 1)
 
+    wake_summary = f"wake {wake_cpu}% CPU / {wake_rss_mb} MB" if wake_count else "geen aparte wake-worker actief"
+    speech_summary = f"STT {stt_cpu:.1f}% CPU / {stt_rss_mb:.1f} MB" if stt_count else "geen STT-worker actief"
     if total_rss_mb > float(max_total_rss_mb):
         issues.append(f"totaal RAM {total_rss_mb} MB > plafond {max_total_rss_mb} MB")
     if wake_cpu > 8.0 or wake_rss_mb > 120.0:
@@ -256,7 +303,7 @@ def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
     return {
         "ok": not issues,
         "label": "RAM & Idle CPU",
-        "summary": f"{total_rss_mb} MB RAM ({proc_count} proc), wake {wake_cpu}% CPU / {wake_rss_mb} MB{separate}",
+        "summary": f"{total_rss_mb} MB RAM ({proc_count} proc), {wake_summary}, {speech_summary}{separate}",
         "issues": issues,
         "metrics": {
             "total_rss_mb": total_rss_mb,
@@ -267,6 +314,10 @@ def check_resources_idle_budget(max_total_rss_mb: int) -> dict[str, Any]:
             "compose_test_database_mb": round(test_db_mb, 1),
             "compose_test_total_mb": round(test_mb, 1),
             "rss_including_test_processes_mb": combined_mb,
+            "wake_process_count": wake_count,
+            "stt_process_count": stt_count,
+            "stt_cpu_pct": round(stt_cpu, 1),
+            "stt_rss_mb": round(stt_rss_mb, 1),
             "wake_cpu_pct": wake_cpu,
             "wake_rss_mb": wake_rss_mb,
         },
@@ -344,25 +395,79 @@ print("motion-filter-ok")
     return rc == 0 and out == "motion-filter-ok"
 
 
+def _route_flags(config):
+    def present(key):
+        path = Path(config.get(key, "").strip())
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except (ValueError, OSError):
+            return False
+
+    work = config.get("EVA_DELEGATED_WORK_ENABLED", "false").strip().lower()
+    flag = config.get("EVA_DELEGATED_RESULT_DELIVERY_ENABLED")
+    state = flag.strip().lower() if flag is not None else "unset"
+    return {
+        "work_enabled": work == "true",
+        "token_present": present("EVA_TELEGRAM_BOT_TOKEN_FILE"),
+        "bindings_present": present("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE"),
+        "delivery_setting": state if state in {"true", "false"} or flag is None else "invalid",
+    }
+
+
+def _installed_configuration(config, issues, metrics):
+    profiles = {}
+    active = None
+    mismatched = []
+    for role in ("core", "worker"):
+        try:
+            profiles[role], env = systemd_profile(role)
+        except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError):
+            issues.append(f"{role} actief werkprofiel niet controleerbaar")
+            continue
+        if profiles[role].get("initiative_profile_mismatch"):
+            mismatched.append(role)
+        if role == "core":
+            active = env
+            metrics["active_route"] = _route_flags(env)
+            fields = ("EVA_DELEGATED_WORK_ENABLED", "EVA_DELEGATED_RESULT_DELIVERY_ENABLED",
+                      "EVA_TELEGRAM_BOT_TOKEN_FILE", "EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE",
+                      "EVA_INITIATIVE_MANDATE_FILE", "EVA_MCP_AUTONOMY_MANDATE_FILE")
+            if any(config.get(key) != env.get(key) for key in fields):
+                issues.append("Actieve Core-instellingen voor aflevering of mandaat wijken af van runtime.env")
+    metrics["initiative_profile_mismatch_roles"] = mismatched
+    if mismatched:
+        issues.append("Digitaal werkprofiel wijkt af van initiatiefmandaat (" + ", ".join(mismatched) + ")")
+    if len(profiles) == 2:
+        differences = profile_differences(profiles["core"], profiles["worker"])
+        metrics["mismatched_profiles"] = differences
+        if any(name != "initiative_worker_profile" for name in differences):
+            issues.append("Werkprofielen van Core en werker verschillen")
+    return config if active is None else active
+
+
 def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str, Any]:
     issues: list[str] = []
-    env_map = _parse_env_file(runtime_root / "runtime.env")
-    tg_tok_f = env_map.get("EVA_TELEGRAM_BOT_TOKEN_FILE", "").strip()
-    tg_bind_f = env_map.get("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE", "").strip()
-    has_telegram_route = (
-        env_map.get("EVA_DELEGATED_WORK_ENABLED", "").lower() == "true"
-        and bool(tg_tok_f and Path(tg_tok_f).is_file() and Path(tg_tok_f).stat().st_size > 0)
-        and bool(tg_bind_f and Path(tg_bind_f).is_file())
-    )
-    deliv_enabled = env_map.get("EVA_DELEGATED_RESULT_DELIVERY_ENABLED", "").lower() == "true"
-    if has_telegram_route and not deliv_enabled:
-        issues.append("EVA_DELEGATED_RESULT_DELIVERY_ENABLED != true (#67)")
-    elif not has_telegram_route and deliv_enabled:
-        issues.append(
-            "EVA_DELEGATED_RESULT_DELIVERY_ENABLED == true zonder geldige Telegram-route (Core boot crash)"
-        )
+    config = _parse_env_file(runtime_root / "runtime.env")
+    metrics = {"configured_route": _route_flags(config), "active_route": None}
+    installed = repo_root == Path("/opt/eva2") and runtime_root == Path("/var/lib/eva2-local")
+    env_map = _installed_configuration(config, issues, metrics) if installed else config
+    flags = _route_flags(env_map)
+    has_telegram_route = flags["token_present"] and flags["bindings_present"]
+    delivery = flags["delivery_setting"]
+    if delivery == "invalid":
+        issues.append("EVA_DELEGATED_RESULT_DELIVERY_ENABLED ongeldig")
+    elif has_telegram_route and flags["work_enabled"] and delivery != "true":
+        cause = "expliciet uit" if delivery == "false" else "ontbreekt, standaard uit"
+        issues.append(f"EVA_DELEGATED_RESULT_DELIVERY_ENABLED {cause} bij aanwezige Telegram-bestanden (#67)")
+    elif delivery == "true" and not (has_telegram_route and flags["work_enabled"]):
+        issues.append("Resultaataflevering aan zonder gedelegeerd werk of Telegram-bestanden (Core boot crash)")
+    elif flags["token_present"] != flags["bindings_present"]:
+        issues.append("Telegram-bestanden onvolledig")
 
-    mandate_p = runtime_root / "private" / "initiative-mandate.json"
+    configured = env_map.get("EVA_INITIATIVE_MANDATE_FILE") or ""
+    base = env_map.get("EVA_MCP_AUTONOMY_MANDATE_FILE")
+    mandate_p = Path(configured) if configured else (
+        Path(base).with_name("initiative-mandate.json") if base else runtime_root / "private" / "initiative-mandate.json")
     tg_contact_enabled = False
     if mandate_p.is_file():
         try:
@@ -373,8 +478,8 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
                 issues.append("initiative-mandate.json staat uit (#67)")
             elif has_telegram_route and not tg_contact_enabled:
                 issues.append("initiative-mandate.json private_contact telegram staat uit (#67)")
-        except Exception as exc:
-            issues.append(f"initiative-mandate.json onleesbaar: {exc}")
+        except (OSError, ValueError):
+            issues.append("initiative-mandate.json onleesbaar")
     else:
         issues.append("initiative-mandate.json ontbreekt")
 
@@ -403,7 +508,8 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
         if will_1h_tokens > 30_000:
             issues.append(f"Proactieve beslissingen verbruiken {will_1h_tokens:,} inputtokens/uur (#67)")
 
-    tg_summary = "Telegram-route geconfigureerd" if has_telegram_route else "geen Telegram-route op host (veilig uit)"
+    tg_summary = "Telegram-bestanden aanwezig" if has_telegram_route else "geen volledige Telegram-route"
+    tg_summary += ", resultaataflevering " + ("aan" if delivery == "true" else "uit")
     return {
         "ok": not issues,
         "label": "Huis & Telegram",
@@ -414,6 +520,8 @@ def check_proactive_and_tokens(repo_root: Path, runtime_root: Path) -> dict[str,
         ),
         "issues": issues,
         "metrics": {
+            **metrics,
+            "delegated_result_delivery_enabled": delivery == "true",
             "will_1h_count": will_1h_count,
             "will_1h_tokens": will_1h_tokens,
             "will_1h_usage_incomplete": will_1h_usage_incomplete,

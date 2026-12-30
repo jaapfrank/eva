@@ -18,6 +18,7 @@ mod relevance;
 mod pairing;
 mod contact;
 mod forms;
+mod ha_receipts;
 mod ha_state;
 mod ha_completion;
 mod ha_admin;
@@ -56,6 +57,9 @@ fn space(ch: char) -> bool {
 }
 
 const EMPTY: u32 = u32::MAX;
+// Both pinned tables fit in 18 bits. Keep a hash tag in the remaining
+// bits to skip unrelated byte-pool reads while probing a denser index.
+const RANK_MASK: u32 = (1 << 18) - 1;
 
 struct Table {
     bytes: Vec<u8>,
@@ -72,7 +76,7 @@ impl Table {
         let mut table = Self {
             bytes: Vec::with_capacity(data.len() / 2),
             end: Vec::with_capacity(count + 1),
-            slots: vec![EMPTY; (count * 2).next_power_of_two()],
+            slots: vec![EMPTY; count * 5 / 3],
             longest: 0,
         };
         table.end.push(0);
@@ -93,11 +97,11 @@ impl Table {
                 return Err("empty token");
             }
             let token = &raw[..n];
-            let slot = table.slot(token);
+            let (slot, tag) = table.slot(token);
             if table.slots[slot] != EMPTY {
                 return Err("duplicate token");
             }
-            table.slots[slot] = rank as u32;
+            table.slots[slot] = tag | rank as u32;
             table.bytes.extend_from_slice(token);
             table.end.push(table.bytes.len() as u32);
             table.longest = table.longest.max(n);
@@ -113,24 +117,31 @@ impl Table {
         let b = *self.end.get(i + 1)? as usize;
         Some(&self.bytes[a..b])
     }
-    fn slot(&self, piece: &[u8]) -> usize {
-        let mask = self.slots.len() - 1;
+    fn slot(&self, piece: &[u8]) -> (usize, u32) {
         let mut hash = 2166136261u32;
         for &b in piece {
             hash = (hash ^ u32::from(b)).wrapping_mul(16777619);
         }
-        let mut i = hash as usize & mask;
-        while self.slots[i] != EMPTY && self.token(self.slots[i]) != Some(piece) {
-            i = (i + 1) & mask;
+        // Scale the high bits to the exact capacity without division.
+        let mut i = ((u64::from(hash) * self.slots.len() as u64) >> 32) as usize;
+        let tag = hash << 18;
+        loop {
+            let entry = self.slots[i];
+            if entry == EMPTY || (entry & !RANK_MASK == tag && self.token(entry & RANK_MASK) == Some(piece)) {
+                return (i, tag);
+            }
+            i += 1;
+            if i == self.slots.len() {
+                i = 0;
+            }
         }
-        i
     }
     fn rank(&self, piece: &[u8]) -> Option<u32> {
         if piece.len() > self.longest {
             return None;
         }
-        let id = self.slots[self.slot(piece)];
-        (id != EMPTY).then_some(id)
+        let entry = self.slots[self.slot(piece).0];
+        (entry != EMPTY).then_some(entry & RANK_MASK)
     }
     fn segment(&self, part: &[u8], emit: &mut impl FnMut(u32), work: &mut Scratch) {
         if let Some(id) = self.rank(part) {
@@ -320,6 +331,7 @@ fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pairing::register(m)?;
     contact::register(m)?;
     forms::register(m)?;
+    ha_receipts::register(m)?;
     ha_state::register(m)?;
     ha_completion::register(m)?;
     ha_admin::register(m)?;

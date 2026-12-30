@@ -13,7 +13,7 @@ from eva.application.task_runtime import engine as native_engine
 from eva.application.conversation import RecentConversationMessage
 from eva.bootstrap.family_sources import _member, _preferences, _private_snapshot_key, _source_ids, exchange_hash as exchange_hash
 from eva.bootstrap.private_continuity import private_initiative_day_context, private_day_exchange_reply
-from eva.contracts.canonical_json import canonical_sha256, canonical_json_bytes
+from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.timestamps import parse_utc_timestamp
 from eva.bootstrap.family_board_context import board_facts, board_for as board_for, facts_proof, local_time, plan_facts
 from eva.bootstrap.personal_day import REMINDER_ROLE, add_personal_day
@@ -37,10 +37,7 @@ def _facts(member, now, prefs=None, *, ids=None):
 
 
 def _related(runtime, now, option, owner, *, through=None):
-    configured = option.get("terms")
-    if not isinstance(configured, list):
-        return None
-    terms = tuple(t for t in configured if isinstance(t, str) and re.fullmatch(r"[a-zà-ÿ]{3,28}", t))[:24]
+    terms = native_engine().household_related_terms(option.get("terms"))
     if not terms:
         return None
     scoped = private_initiative_day_context(runtime, now=now, terms=terms, principal=owner, through=through)
@@ -53,19 +50,7 @@ def _related(runtime, now, option, owner, *, through=None):
 
 def _with_related(runtime, now, match, sources):
     """Keep the latest exchange first. A relevant older statement survives size trimming."""
-    if not match or not sources:
-        return sources
-    key = _source_ids([match])[0]
-    ids = _source_ids(sources)
-    if ids[0] == key:
-        return sources
-    if key in ids:
-        match = sources[ids.index(key)]
-    else:
-        match = _pair(runtime, match, now)
-        if match is None:
-            return None
-    return [sources[0], match, *(s for s, i in zip(sources[1:], ids[1:], strict=True) if i != key)][:3]
+    return native_engine().household_related_sources(runtime, now, match, sources)
 
 
 def _delivered_facts_match(member, option, facts, ref, now, delivered_at):
@@ -250,14 +235,7 @@ def _pair(runtime, item, now):
         # Preserve timing, source hash and the quiet period, never a partial assertion.
         item = {**item, "text": ""}
     reply = private_day_exchange_reply(runtime, item, now=now)
-    if reply is not None:
-        completed = parse_utc_timestamp(reply.generated_at)
-        if completed > now - timedelta(minutes=20):
-            return None
-        if not item.get("truncated") and completed >= parse_utc_timestamp(item["occurred_at"]):
-            return {**item, "reply_text": reply.text[:280], "reply_partial": len(reply.text) > 280,
-                    "exchange_hash": exchange_hash(item, reply)}
-    return item
+    return native_engine().household_exchange_pair(item, reply, now - timedelta(minutes=20))
 
 
 def _read(runtime, owner, now) -> tuple:
@@ -299,7 +277,6 @@ def _read(runtime, owner, now) -> tuple:
     result = []
     for option, topic_binding in zip(active, topics, strict=True):
         scope = canonical_sha256([member[3], member[4], option])
-        topic = option["topic"]
         project = option.get("project") is True
         planning = option.get("needs_plan") is True
         try:
@@ -331,69 +308,16 @@ def _read(runtime, owner, now) -> tuple:
         hour, minute = map(int, option["until"].split(":"))
         end = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
         until = end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        moment = {"review_until": until, "facts": {**view, "board": dict(view["board"])}, "interest": topic,
-                  "previous_opening_unanswered": unanswered}
-        if planning:
-            moment["prepare"] = True
-        if deferred:
-            moment["asked_later"] = True
-        if project:
-            moment["facts"].pop("board", None)
-            moment["facts"].pop("board_dates", None)
         match = _related(runtime, now, option, owner)
         selected = _with_related(runtime, now, match, paired)
         if selected is None:
             continue
-        context = {**day, "sources": list(selected), "family_moment": moment}
-        while len(canonical_json_bytes(context)) > 4096:
-            context["truncated"] = True
-            if len(context["sources"]) > (2 if selected is not paired else 1):
-                context["sources"].pop()
-            elif len(moment["facts"].get("board_dates", ())) > 1:
-                moment["facts"]["board_dates"] = moment["facts"]["board_dates"][:-1]
-            elif planning and len(moment["facts"]["board"].get("focus_items", [])) > 1:
-                moment["facts"]["board"]["focus_items"] = moment["facts"]["board"]["focus_items"][:-1]
-            elif not planning and moment["facts"].get("board"):
-                moment["facts"]["board"].popitem()
-            elif len(context["sources"]) > 1:
-                context["sources"].pop()
-            else:
-                break
-        if len(canonical_json_bytes(context)) > 4096:
-            continue
-        context["sources"].sort(key=lambda s: s["occurred_at"], reverse=True)
-        refs = _source_ids(context["sources"])
-        if option.get("needs_exchange") and deferred and feedback:
-            # A later reply may displace incidental exchanges. Require the exact
-            # topic source to remain present in both independently checked views.
-            prior_ids = set(feedback[2]["sources"])
-            if option.get("terms"):
-                if not match or _source_ids([match])[0] not in prior_ids.intersection(refs):
-                    continue
-            elif not prior_ids <= set(refs):
-                continue
-        # New evidence can lead to contact again. A clock tick, a restart or
-        # crossing midnight cannot on its own keep reviving an old idea.
-        trigger = refs[0] if refs and not (project or planning) else ""
-        revision = view["project"]["recent_local_commits"][0]["revision"] if project else facts_proof(moment["facts"], False)
-        if planning:
-            # A new chat or date alone cannot keep reopening the same work.
-            revision = canonical_sha256([view.get("board_dates", []), view["board"].get("focus_items", [])])
-        if feedback and feedback[1] == "dismiss" and feedback[2].get("revision") == revision:
-            continue
-        if feedback and (deferred or feedback[1] == "resume"):
-            trigger = feedback[3] if deferred or project or planning else trigger
-        key = {"episode": canonical_sha256([owner, scope, revision, trigger]), "sources": refs, "project": project,
-               "facts": proof, "scope": scope, "topic": canonical_sha256(topic_for(option))}
-        if feedback:
-            key["response"] = feedback[3]
-        key["revision"] = revision
-        key["topic_binding"] = topic_binding
-        if deferred:
-            key["deferred"] = True
-        key["until"] = until
-        key["answers"] = [s.get("exchange_hash") for s in context["sources"]]
-        result.append((key, context))
+        moment = native_engine().household_family_moment(
+            day, selected, selected is not paired, match, view, option, owner, scope, topic_binding,
+            proof, feedback, deferred, unanswered, until,
+        )
+        if moment is not None:
+            result.append(moment)
     return tuple(result)
 
 

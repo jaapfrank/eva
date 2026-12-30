@@ -208,7 +208,7 @@ def _recall_tokenizer() -> Any:
             raise ValueError("tokenizer data hash differs")
     except (OSError, ValueError) as error:
         raise HindsightProjectionProtocolError("recall tokenizer data unavailable or differs") from error
-    return from_verified_bytes(data, name="cl100k_base")
+    return from_verified_bytes(data, name="cl100k_base", verified_sha256=_RECALL_ENCODING_SHA256)
 
 
 def _bounded_recall_query(text: str) -> str:
@@ -532,7 +532,7 @@ class HindsightMemoryEngine:
             query.principal_id, query.audience.audience_id,
         ])
         request = canonical_sha256([
-            query.query_text, query.requested_valid_at, query.query_purpose,
+            query.recall_id, query.conversation_id, query.query_text, query.requested_valid_at, query.query_purpose,
             list(query.allowed_privacy_classes), list(query.subject_ids),
             query.maximum_facts, query.scope,
         ])
@@ -550,22 +550,7 @@ class HindsightMemoryEngine:
 
     def read_style_context(self, query: RecallCurrentFacts) -> str | None:
         """Read the same private style mirror without semantic history retrieval."""
-        if not query.subject_ids or query.principal_id not in query.subject_ids:
-            raise HindsightMemoryScopeError(
-                "memory recall must include the admitted principal"
-            )
-        if query.audience.kind != "private_person":
-            return None
-        shield = self._private_shield
-        if self._private_source_resolver is not None or (shield and shield()):
-            return None
-        self._require_private_recall_audience(query)
-        principals = self._private_recall_principals(query)
-        bank_id = self.ensure_bank(query.tenant_id, query.installation_id)
-        style = self._recall_style_mirror(bank_id, query.principal_id)
-        if principals != self._private_recall_principals(query):
-            return None
-        return None if shield and shield() else style
+        return engine().retention_style_context(self, query)
 
     def refresh_owner_person_card(
         self,
@@ -702,23 +687,7 @@ class HindsightMemoryEngine:
         The conversation service keeps its deferred-history marker. Source checks
         run on every turn, so a cold-path summary never delays a correction.
         """
-        if not query.subject_ids or query.principal_id not in query.subject_ids:
-            raise HindsightMemoryScopeError("memory recall must include the admitted principal")
-        if query.audience.kind == "private_person":
-            self._require_private_recall_audience(query)
-        principals = self._private_recall_principals(query)
-        if (
-            self._person_card_file is not None
-            and query.audience.kind == "private_person"
-            and self._person_card_owner_principal_id in principals
-        ):
-            self._maybe_schedule_person_card_refresh(query.tenant_id, query.installation_id)
-        # The native style mirror has no current PG source/revision proof. It
-        # cannot serve as a fallback when a fresh correction is pending/erased.
-        memory = self._with_private_sources(query, self._empty_presence(query))
-        if principals != self._private_recall_principals(query):
-            return self._empty_presence(query)
-        return memory
+        return engine().retention_contact(self, query)
 
     def recall_for_presence_fast(self, query: RecallCurrentFacts) -> PresenceMemory:
         """Supply relevant memory before answering, including the first turn.
@@ -752,17 +721,7 @@ class HindsightMemoryEngine:
 
     def _with_private_sources(self, query: RecallCurrentFacts, memory: PresenceMemory) -> PresenceMemory:
         """Resolve selected sources and current typed learning on every cache hit."""
-        shield = self._private_shield if query.audience.kind == "private_person" else None
-        if shield and shield():
-            return self._empty_presence(query)
-        recall, facts, hint = engine().retention_private(self, query, memory)
-        current = replace(memory, recall=recall, confirmed_facts=facts, preference_hint=hint,
-            style_mirror=(None if self._private_source_resolver is not None
-                and query.audience.kind == "private_person" else memory.style_mirror))
-        if self._development_projection is not None:
-            from eva.application.housemate_development import with_current_development
-            current = with_current_development(current, query, self._development_projection)
-        return self._empty_presence(query) if shield and shield() else current
+        return engine().retention_presence(self, query, memory)
 
     @staticmethod
     def _project_partition(installation_id: str, project_id: str) -> str:
@@ -1562,9 +1521,7 @@ class HindsightMemoryEngine:
         plan = runtime.retention_plan(self, query)
         if plan is None:
             return self._empty_presence(query)
-        private_principals, audience_tag, observation_binding_sha256, global_bank_id, requests = plan
-        group_recall = query.audience.kind == "telegram_group"
-        household_recall = query.audience.kind == "household"
+        _, audience_tag, _, _, requests = plan
 
         def read(request):
             text, bank_id, project, binding = request
@@ -1576,31 +1533,7 @@ class HindsightMemoryEngine:
             with ThreadPoolExecutor(max_workers=len(requests)) as executor:
                 batches = tuple(executor.map(read, requests))
 
-        results, selected, confirmed, excluded_reasons = runtime.memory_recall_rows(
-            self, query, batches, private_principals, observation_binding_sha256
-        )
-
-        if household_recall and not self._household_admitted(query.audience):
-            return self._empty_presence(query)
-        recall = query.build_recall(
-            projection_version=_PROJECTION_VERSION, selected=selected, excluded_reasons=excluded_reasons
-        )
-        memory = PresenceMemory(
-            recall=recall,
-            confirmed_facts=tuple(confirmed),
-            style_mirror=(
-                None
-                # Journal-backed turns accept only current, source-checked revisions.
-                if group_recall or household_recall or self._private_source_resolver is not None
-                else self._recall_style_mirror(global_bank_id, query.principal_id)
-            ),
-        )
-
-        if private_principals != self._private_recall_principals(query):
-            return self._empty_presence(query)
-        if _LOGGER.isEnabledFor(logging.INFO):
-            self._log_selection(query, results, recall)
-        return self._with_private_sources(query, memory)
+        return runtime.memory_recall_presence(self, query, batches, plan)
 
     @staticmethod
     def _log_selection(query, results, recall) -> None:
