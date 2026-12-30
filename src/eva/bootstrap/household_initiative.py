@@ -5,8 +5,8 @@ Private memory and native owner execution keep their existing audience boundary.
 """
 from eva.application.task_runtime import engine as native
 from datetime import UTC, datetime, time, timedelta  # noqa: F401 - native interval recovery
-from zoneinfo import ZoneInfo
 
+from eva.application.cron_schedule import configured_timezone
 from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
 from eva.application.free_will import SensoryDecisionWorker
 from eva.application.household_initiative import HouseholdInitiativeBinding, HouseholdInitiativeContext
@@ -28,7 +28,7 @@ class HouseholdInitiativeLoop:
         self._components = {}
         self._interval_source = None
         self._last_decision_mono: float | None = None
-        self._timezone = ZoneInfo("Europe/Amsterdam")
+        self._timezone = configured_timezone()
 
     def _selected(self):
         # A recent session can supply the preferred output, but is not permission

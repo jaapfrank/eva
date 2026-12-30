@@ -7,8 +7,6 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
-import os
-from zoneinfo import ZoneInfo
 import re
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -37,6 +35,7 @@ from eva.application.people_memory_overview import (
     PeopleMemoryOverview,
     PeopleMemoryOverviewError,
 )
+from eva.application.cron_schedule import configured_timezone
 from eva.application.task_runtime import engine as memory_engine
 from eva.application.memory import ConversationMemoryDocument, RecallCurrentFacts
 from eva.application.memory_source_lifecycle import (
@@ -67,7 +66,7 @@ def private_history_window(query: str) -> tuple[str, dict[str, str]]:
             continue
         if key in bounds or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
             raise ValueError("Invalid history date filter")
-        zone = ZoneInfo(os.environ.get("EVA_TIMEZONE") or "Europe/Amsterdam")
+        zone = configured_timezone()
         midnight = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=zone)
         bounds[key] = midnight.astimezone(UTC).isoformat().replace("+00:00", "Z")
     if not words or ("since" in bounds and "before" in bounds and bounds["since"] >= bounds["before"]):

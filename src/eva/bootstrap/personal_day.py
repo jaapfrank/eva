@@ -38,18 +38,18 @@ def event_start(row, zone):
         return None
 
 
-def local_plans(root, name, local, *, upcoming=False):
+def local_plans(root, name, local, *, upcoming=False, member_id=""):
     """Read only explicitly shared or unambiguously assigned board dates."""
     path = root / "wall-dashboard-config.json"
     if not path.is_file() or path.is_symlink():
         return []
     raw = json.loads(path.read_bytes())
     days = [(local.date() + timedelta(days=n)).isoformat() for n in range(3)]
-    return native_engine().household_local_plans(raw, name, days, local, upcoming)
+    return native_engine().household_local_plans(raw, name, days, local, upcoming, member_id)
 
 
 def _receipt(feedback, rows, principal, alias, before, now):
-    if feedback is None:
+    if feedback is None or not alias:
         return None
     authorized = set()
     for row in rows:
@@ -80,7 +80,7 @@ def _receipt(feedback, rows, principal, alias, before, now):
 
 def add_personal_day(runtime, member, turn, recent, facts, local):
     """No provider polling, no scheduling, no transfer of one member's chats to another."""
-    _, principal, _, alias, _ = member
+    principal, alias = member[1], member[3]
     clock = getattr(runtime, "heartbeat", None)
     if clock is None:
         return recent
@@ -106,7 +106,7 @@ def add_personal_day(runtime, member, turn, recent, facts, local):
 
 def postpone_telegram(engine, scope, principal, message, notification_id):
     """Only invoked after the Telegram worker authenticated the sender and chat."""
-    from zoneinfo import ZoneInfo
+    from eva.application.cron_schedule import configured_timezone
     import os
     from eva.application.calm_escalation import default_attention_policy
     from eva.application.resident_attention import _inside_quiet_hours
@@ -115,7 +115,7 @@ def postpone_telegram(engine, scope, principal, message, notification_id):
     from eva.data_paths import core_model_provider_dir
 
     clock = datetime.now(UTC)
-    zone = ZoneInfo(os.environ.get("EVA_TIMEZONE") or "Europe/Amsterdam")
+    zone = configured_timezone()
     policy = default_attention_policy(zone.key)
     active, chat = resolve_active_member_telegram_chat_id(principal,
         settings_dir=core_model_provider_dir(), telegram_bindings_file=os.environ.get("EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE"))

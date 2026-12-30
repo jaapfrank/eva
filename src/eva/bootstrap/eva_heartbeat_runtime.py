@@ -9,11 +9,11 @@ import os
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any, Callable
-from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
 
 from eva.application import task_runtime
+from eva.application.cron_schedule import configured_timezone
 
 from eva.adapters.postgres.household_triggers import (
     HouseholdTrigger,
@@ -108,7 +108,7 @@ def _build_calendar_reader(
 ) -> Callable[[str, datetime], list[dict[str, Any]]] | None:
     if runtime_root is None:
         return None
-    tz_name = os.environ.get("EVA_TIMEZONE", "Europe/Amsterdam").strip() or "Europe/Amsterdam"
+    zone = configured_timezone()
 
     reservation = Lock()
     last_poll: dict[str, datetime] = {}
@@ -127,10 +127,7 @@ def _build_calendar_reader(
 
             hub = UniversalIntegrationHub(runtime_root)
             svc = PersonalBriefingService(runtime_root, hub=hub)
-            try:
-                now_local = now.astimezone(ZoneInfo(tz_name))
-            except Exception:
-                now_local = now.astimezone(timezone.utc)
+            now_local = now.astimezone(zone)
             from eva.bootstrap.personal_day import event_start
             events = svc.collect_member_events(member, now_local=now_local, days=2,
                 personal_only=True, unique_display=unique) or []
@@ -165,20 +162,17 @@ def _build_house_hooks(runtime_root: Path | None) -> Callable[[datetime], None] 
     """Unified house clock replacing `_autonomous_mind_daemon_loop` and `start_sleep_consolidation_daemon`."""
     if runtime_root is None:
         return None
-    tz_name = os.environ.get("EVA_TIMEZONE", "Europe/Amsterdam").strip() or "Europe/Amsterdam"
+    zone = configured_timezone()
     state = {"last_sleep_day": "", "last_aide2_ts": 0.0}
 
     def _run_hooks(now: datetime) -> None:
-        try:
-            local_now = now.astimezone(ZoneInfo(tz_name))
-        except Exception:
-            local_now = now.astimezone(timezone.utc)
+        local_now = now.astimezone(zone)
         # 1. Scheduled automations & PersonalBriefingService (#192)
         try:
             from eva.operations.appliance_mcp_gateway import UniversalIntegrationHub
 
             hub = UniversalIntegrationHub(runtime_root)
-            hub.run_due_scheduled_automations(tz_name=tz_name)
+            hub.run_due_scheduled_automations(tz_name=zone.key)
         except Exception:
             hub = None
 
@@ -189,7 +183,7 @@ def _build_house_hooks(runtime_root: Path | None) -> Callable[[datetime], None] 
             try:
                 from eva.operations.sleep_time_consolidation import SleepTimeConsolidator
 
-                result = SleepTimeConsolidator(runtime_root, time_zone=tz_name).maybe_run_nightly(now=now)
+                result = SleepTimeConsolidator(runtime_root, time_zone=zone.key).maybe_run_nightly(now=now)
                 # A late conversation may still end well inside the quiet window.
                 if result.get("reason") != "conversation_recently_active":
                     state["last_sleep_day"] = day_key
@@ -237,12 +231,6 @@ def build_eva_heartbeat_bundle(
     mail_reader, mail_owner_pid = _load_agentmail_reader_and_owner()
     dispatcher: CalmEscalationDispatcher | None = None
     if engine is not None and tenant_id and installation_id:
-        tz_raw = os.environ.get("EVA_TIMEZONE", "Europe/Amsterdam").strip() or "Europe/Amsterdam"
-        try:
-            ZoneInfo(tz_raw)
-            tz_safe = tz_raw
-        except Exception:
-            tz_safe = "Europe/Amsterdam"
         dispatcher = build_calm_escalation_dispatcher(
             engine=engine,
             tenant_id=tenant_id,
@@ -251,7 +239,7 @@ def build_eva_heartbeat_bundle(
             runtime_root=rt_root or s_dir.parent.parent,
             proactive_delivery=proactive_delivery,
             telegram_bindings_file=telegram_bindings_file,
-            timezone_name=tz_safe,
+            timezone_name=configured_timezone().key,
         )
 
     fallback_deliver = _build_deliver_fn(

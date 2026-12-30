@@ -18,7 +18,7 @@ import base64
 from functools import cache
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
+from eva.application.cron_schedule import configured_timezone
 import hashlib
 from eva.application.task_runtime import engine
 import json
@@ -341,7 +341,7 @@ class PydanticConversationModel:
         self._auth_file = auth_file
         # Deployment-owned civil time; never infer a calendar date from UTC
         # alone or from an older recalled conversation.
-        self._conversation_timezone = ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC"))
+        self._conversation_timezone = configured_timezone(fallback="UTC")
         self._model = model
         self._endpoint = endpoint
         self._timeout_seconds = timeout_seconds
@@ -826,23 +826,23 @@ class PydanticConversationModel:
             turn, window, starts,
             preferred is not None and not receipts and offer_memory and current_voice_context() is None
             and "discover_tools" in available_actions)
-        selected_recent = window[first:]
+        selected_recent, omitted = window[first:], bool(first)
         shorter_windows = (offset for offset in starts if offset > first)
-        omitted = bool(first)
         sizes = {} if os.getenv("EVA_PROMPT_METRICS") == "1" else None
         local_reads_deferred = False
         scene = conversation_scene(turn, guest=guest, social=social, after_action=bool(receipts))
-        personal = scene not in {"", "shared"}
+        knowledge = (native_text().prompt_knowledge(turn, prompt, window, identity, available_actions, sizes)
+                     if compact and scene == "ordinary" else None)
         while True:
-            instructions = (guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)) if guest else self._instructions(
+            instructions = (guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)) if guest else knowledge or self._instructions(
                 identity, memory, selected_recent,
                 available_actions=available_actions, greeting=social and scene != "shared" and plain_greeting(turn.text),
                 private_dialogue=turn.audience.kind == "private_person", social_contact=social, scene=scene,
                 completed_action=completed_action, self_context=self_context, compact=compact, sizes=sizes, original_actions=original_actions,
             )
-            if personal:
+            if not knowledge and scene not in {"", "shared"}:
                 instructions += response_cue(scene, selected_recent, social=social, after_action=bool(receipts))
-            instructions += discovery_guidance + (reference_focus(turn, selected_recent, available_actions) if not guest and not social else "")
+            instructions += discovery_guidance + (reference_focus(turn, selected_recent, available_actions) if not knowledge and not guest and not social else "")
             if checkpoint_due:
                 instructions += (
                     "\nJe hebt meerdere lokale bronselecties gelezen. Maak of actualiseer je "
@@ -855,7 +855,7 @@ class PydanticConversationModel:
                     "taakafronding. Alle gewone aangeboden tools blijven beschikbaar; "
                     "een beperkt aanbod uit een eerdere fase is geen blijvende blokkade."
                 )
-            if omitted and not social:
+            if omitted and not social and not knowledge:
                 instructions += (
                     "\nOudere gespreksbeurten zijn buiten deze invoer gelaten, niet "
                     "gewist. Gebruik geheugenzoeken als ontbrekende geschiedenis "
@@ -884,7 +884,7 @@ class PydanticConversationModel:
                 # Keep the latest exchange intact: a short confirmation must not
                 # lose the proposal it refers to. Never trim identity, current
                 # input, recalled facts, active work or the latest tool receipt.
-                start = next(shorter_windows, None)
+                start = None if knowledge else next(shorter_windows, None)
                 if start is None:
                     raise
                 selected_recent = window[start:]
@@ -1609,7 +1609,7 @@ class PydanticConversationModel:
         from eva.application.human_understanding import person_projection
         person_context, projected_ids = person_projection(memory)
         person_context.pop("contract", None)  # Internal schema identity is not the configured speaker's name.
-        remembered = native_text().prompt_memory(memory, projected_ids, compact)
+        remembered, person = native_text().prompt_recall(memory, projected_ids, person_context, compact)
         style_mirror_section = (
             f"Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n{memory.style_mirror.strip()}\n\n"
             if memory.style_mirror is not None and memory.style_mirror.strip()
@@ -1637,7 +1637,6 @@ class PydanticConversationModel:
         durable_self, devices, work = native_text().prompt_context(
             self_context, available_actions, compact, sizes is not None, original_actions, stable, profile)
         fixed = "".join(rule + "\n" for rule in stable)
-        person = json.dumps(person_context, ensure_ascii=False, separators=(",", ":"))
         if sizes is not None:
             sizes.update(fixed=prefix.replace(identity_rules, "", 1), identity=identity_rules + profile,
                          working_memory=working_memory, history=recent, memory=memories + person + style_mirror_section,

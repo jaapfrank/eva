@@ -18,7 +18,10 @@ const RECALL: &str = "Antwoord direct als je genoeg weet. Ontbreekt bepalende pe
     iemand wat die eerder zei of koos? Zoek eerst met search_personal_memory op één kenmerkend bronwoord. \
     Gebruik voor periodes since:JJJJ-MM-DD en before:JJJJ-MM-DD (privégesprekken, lokale dagen, einddatum \
     exclusief). Controleer brondatum en gewijzigde feiten. Verzin niets.";
-const LIMIT: &str = " woorden. Respecteer lagere gebruikerslimieten en opmaakverboden. Interpretaties blijven voorlopig; open werk is geen opdracht. Claim alleen wat aantoonbaar is gelukt. Herhaal geen voltooide actie. Gebruik de volgende passende tool tot alles klaar is of een concrete belemmering resteert.";
+const REVIEW: &str = " confirmed/refuted beoordeelt een interpretatie, geen bewezen persoonsfeit. \
+    review_due vraagt alleen herbeoordeling. Herzie bij actuele tegeninformatie via record_human_understanding \
+    met de nieuwste source_ref/evidence_ref als previous_source_ref/previous_evidence_ref.";
+const LIMIT: &str = " woorden. Respecteer lagere gebruikerslimieten en opmaakverboden. Interpretaties blijven voorlopig. Open werk is geen opdracht. Claim alleen wat aantoonbaar is gelukt. Herhaal geen voltooide actie. Gebruik de volgende passende tool tot alles klaar is of een concrete belemmering resteert.";
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -51,13 +54,16 @@ pub(super) fn prompt_intro(
         (PUBLIC, GENERAL)
     };
     let goals = if compact { COMPACT } else { RULES };
-    let limit = if compact && !learning { LIMIT } else { WORDS };
+    let limit = if compact { LIMIT } else { WORDS };
     let mut prompt = format!(
         "Je bent {}. {}\n\n{direct}{tone}{direction}{execution}{goals}{rules}Antwoord in maximaal {}{limit}",
         field(identity, "name")?,
         field(identity, "description")?,
         field(identity, "maximum_reply_words")?
     );
+    if compact && learning {
+        prompt += REVIEW;
+    }
     if preamble {
         prompt += VOICE;
     }

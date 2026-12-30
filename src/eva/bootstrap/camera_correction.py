@@ -69,7 +69,7 @@ def correction(runtime, turn, *, offer=None, confirmation=None):
         member = _member(runtime, turn.principal_id, now, turn)
         if not member or member[3] != turn.conversation_id:
             return _EXPIRED if quote else None
-        root, principal, _, alias, binding = member
+        root, principal, _, alias, binding = member[:5]
         chat = alias.split(":")[1]
         status = HouseholdHeadSettings(root).status(now=now)
         mid = resident_id(status, chat)

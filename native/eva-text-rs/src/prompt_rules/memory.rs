@@ -1,4 +1,6 @@
 use super::*;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 
 #[pyfunction]
 pub(super) fn prompt_identity(identity: &Obj<'_>, selected: bool) -> PyResult<String> {
@@ -106,13 +108,81 @@ pub(super) fn prompt_profile(
     })
 }
 
+fn same_source(reference: &Value, source: &Value) -> bool {
+    if !reference.as_object().is_some_and(|obj| obj.len() == 5)
+        || !["principal_id", "source_ref", "evidence_ref", "occurred_at"]
+            .iter().all(|&k| reference[k].is_string() && reference[k] == source[k])
+    {
+        return false;
+    }
+    let Some(hash) = reference["source_text_sha256"].as_str() else { return false };
+    if source["raw_state"] == "compacted" {
+        source["text"].is_null() && source["content_sha256"] == hash
+    } else {
+        source["text"].as_str().is_some_and(|s| sha256_hex(s.as_bytes()) == hash)
+    }
+}
+
+// A projected observation repeats both the recalled fact and its source
+// identities. Link only an exact match to the displayed rank. All original
+// hashes stay in source order. No projected entry changes in the host.
+fn link_observation(context: &mut Value, rank: usize, id: &str, data: &str, sources: &[Value]) {
+    let Some(entries) = context.get_mut("entries").and_then(Value::as_array_mut) else { return };
+    for entry in entries {
+        if entry["kind"] != "native_observation" || entry["fact_id"] != id
+            || entry["text"] != data || entry["epistemic_status"] != "model_inference_unconfirmed"
+            || entry.get("text_and_sources_at_memory_rank").is_some()
+            || entry.get("source_text_sha256").is_some()
+        {
+            continue;
+        }
+        let Some(refs) = entry["source_refs"].as_array() else { continue };
+        if refs.len() != sources.len()
+            || !refs.iter().zip(sources).all(|(r, source)| same_source(r, source))
+        {
+            continue;
+        }
+        let hashes: Vec<_> = refs.iter().map(|r| r["source_text_sha256"].clone()).collect();
+        if let Some(fields) = entry.as_object_mut() {
+            fields.remove("source_refs");
+            fields.remove("text");
+            fields.insert("text_and_sources_at_memory_rank".into(), json!(rank));
+            fields.insert("source_text_sha256".into(), Value::Array(hashes));
+        }
+    }
+}
+
+#[pyfunction]
+pub(super) fn prompt_recall(
+    memory: &Obj<'_>, projected: &Obj<'_>, person: &Obj<'_>, compact: bool,
+) -> PyResult<(Vec<String>, String)> {
+    let full = encoded(person, false)?;
+    if compact {
+        if let Ok(mut context) = serde_json::from_str::<Value>(&full) {
+            let lines = render(memory, projected, true, Some(&mut context))?;
+            if let Some(entries) = context.get_mut("entries") {
+                digest::table(entries);
+            }
+            return Ok((lines, context.to_string()));
+        }
+    }
+    Ok((prompt_memory(memory, projected, compact)?, full))
+}
+
 #[pyfunction(signature = (memory, projected, compact=false))]
 pub(super) fn prompt_memory(memory: &Obj<'_>, projected: &Obj<'_>, compact: bool) -> PyResult<Vec<String>> {
+    render(memory, projected, compact, None)
+}
+
+fn render(
+    memory: &Obj<'_>, projected: &Obj<'_>, compact: bool, mut context: Option<&mut Value>,
+) -> PyResult<Vec<String>> {
     let py = memory.py();
     let mut out = Vec::new();
     // Explanations are fixed host text. Every item still carries its own
     // rank, time, trust, original text, truncation status and source evidence.
-    let mut originals = std::collections::HashMap::new();
+    let mut originals = HashMap::new();
+    let mut observed = HashMap::new();
     let mut explained = HashSet::new();
     let mut note = |rule: &'static str| if !compact || explained.insert(rule) { rule } else { "" };
     let preference = memory.getattr("preference_hint")?;
@@ -178,7 +248,32 @@ pub(super) fn prompt_memory(memory: &Obj<'_>, projected: &Obj<'_>, compact: bool
         }
         let sources = get(value, "observation_sources")?;
         if sources.is_instance_of::<PyList>() && sources.is_truthy()? {
-            out.push(format!("{SOURCES}{}{}", encoded(&sources, false)?, note(WEIGH)));
+            let mut shown = encoded(&sources, false)?;
+            if compact {
+                let rank = index + 1;
+                if let Ok(mut rows) = serde_json::from_str::<Vec<Value>>(&shown) {
+                    if let Some(person) = context.as_deref_mut() {
+                        link_observation(person, rank, &field(&fact, "fact_id")?, data.trim(), &rows);
+                    }
+                    // Compare the entire source, including project, principal,
+                    // source/evidence references, time and truncation markers.
+                    for (n, row) in rows.iter_mut().enumerate() {
+                        if !row.is_object() {
+                            continue;
+                        }
+                        let key = row.to_string();
+                        if key.len() >= 96 {
+                            let here = (rank, n + 1);
+                            let (r, s) = *observed.entry(key).or_insert(here);
+                            if (r, s) != here {
+                                *row = json!({"same_as_memory_rank": r, "source_number": s});
+                            }
+                        }
+                    }
+                    shown = Value::Array(rows).to_string();
+                }
+            }
+            out.push(format!("{SOURCES}{shown}{}", note(WEIGH)));
         } else if !learning.is_truthy()? {
             let refs = get(value, "observation_source_refs")?;
             if refs.is_truthy()? {
@@ -200,13 +295,18 @@ pub(super) fn prompt_memory(memory: &Obj<'_>, projected: &Obj<'_>, compact: bool
             // One source message can underpin several facts. Reference only an
             // identical rendering within this request, including project and completeness.
             if compact && body.len() >= 96 {
-                let key = (stamp.clone(), project.clone(), fragment, body.clone());
+                let key = encoded(&original, true)?;
                 let rank = *originals.entry(key).or_insert(index + 1);
                 if rank != index + 1 {
                     out.push(format!("  Zelfde oorspronkelijke privébericht als bij rang {rank}.{fragment}"));
                     continue;
                 }
             }
+            let body = if compact && body.len() >= 96 && body == data.trim() {
+                "tekst identiek aan dit feit"
+            } else {
+                &body
+            };
             out.push(format!("  Oorspronkelijk bewaard privébericht op {stamp}, project {project}: {body}{fragment}{}", note(ORIGINAL)));
         }
     }

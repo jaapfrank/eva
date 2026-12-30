@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-import os
 from zoneinfo import ZoneInfo
+
+from eva.application.cron_schedule import configured_timezone
 
 from eva.operations.spoken_fact_request import indoor_measurement, parse_fact
 from eva.operations.spoken_numbers import spoken_numbers
@@ -35,7 +36,7 @@ def preview_public(text: str, *, zone: str | None = None) -> tuple[str | None, b
     if len(text.split()) < 2:
         return None, False
     try:
-        now = datetime.now(ZoneInfo(zone or os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC")))
+        now = datetime.now(ZoneInfo(zone) if zone else configured_timezone(fallback="UTC"))
     except (ValueError, KeyError, OSError):
         return None, False
     req = parse_fact(text, now.date())

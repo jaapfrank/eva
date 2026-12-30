@@ -27,8 +27,7 @@ _SENT = "Eva via privé-Telegram"
 
 
 def _facts(member, now, prefs=None, *, ids=None):
-    root, _, name, _, _ = member
-    facts = board_facts(root, name, now)
+    facts = board_facts(member, now)
     if prefs is None:
         prefs = _preferences(member)
     if prefs.get("interests"):
@@ -171,18 +170,23 @@ def with_family_context(runtime, turn, recent):
         from eva.bootstrap.private_followup import guest_present
         if guest_present():
             return recent
-        member = _member(runtime, turn.principal_id, now, turn)
+        def day_member(at):
+            if turn.conversation_id.startswith("dashboard:"):
+                return _member(runtime, turn.principal_id, at, turn, dashboard_day=True)
+            return _member(runtime, turn.principal_id, at, turn)
+
+        member = day_member(now)
         if not member:
             return recent
-        prefs = _preferences(member)
+        prefs = _preferences(member) if member[3] else {}
         selection = requested_projects(prefs, turn.text, recent)
         ids = selection or set()
         facts, openings = _facts(member, now, prefs, ids=ids)
-        prior = _previous(runtime, member, now, turn, facts, openings, allow_resume=selection is None)
+        prior = _previous(runtime, member, now, turn, facts, openings, allow_resume=selection is None) if member[3] else None
         if "project" in facts or "projects" in facts:
             # A selection, private binding or guest state can change during I/O.
-            if (guest_present() or prefs != _preferences(member)
-                    or member != _member(runtime, turn.principal_id, datetime.now(UTC).replace(microsecond=0), turn)):
+            if (guest_present() or (member[3] and prefs != _preferences(member))
+                    or member != day_member(datetime.now(UTC).replace(microsecond=0))):
                 return recent
         from eva.bootstrap.school_day import day_facts
         school = day_facts(member, now)
@@ -208,7 +212,7 @@ def with_family_context(runtime, turn, recent):
         facts["local_now"] = local_time(now).isoformat()
         facts["first_in_recent_today"] = not any(
             local_time(parse_utc_timestamp(m.occurred_at)).date() == local_time(now).date() for m in recent)
-        if facts["first_in_recent_today"] and local_time(now).hour < 12 and local_time(now).hour >= 5:
+        if member[3] and facts["first_in_recent_today"] and local_time(now).hour < 12 and local_time(now).hour >= 5:
             # The journal may be empty after a channel change. Reuse the
             # person's own authorized 24h view, including the previous evening.
             reader = runtime.private_person_memory_sources(turn.principal_id)
@@ -230,8 +234,8 @@ def with_family_context(runtime, turn, recent):
                 facts["project_commitment"] = decision
         # Day lookups can outlive the selection or the audience. Never keep
         # a proposal already appended to recent if authority changed.
-        if (guest_present() or prefs != _preferences(member)
-                or member != _member(runtime, turn.principal_id, datetime.now(UTC).replace(microsecond=0), turn)):
+        if (guest_present() or (member[3] and prefs != _preferences(member))
+                or member != day_member(datetime.now(UTC).replace(microsecond=0))):
             return original
         context = RecentConversationMessage(_ROLE, json.dumps(facts, ensure_ascii=False, separators=(",", ":")),
                                             turn.occurred_at)

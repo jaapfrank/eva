@@ -8,20 +8,27 @@ from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.contracts.canonical_json import canonical_sha256
 
 
-def _member(runtime, principal, now, turn=None):
+def _member(runtime, principal, now, turn=None, *, dashboard_day=False):
     """Match the current chat, binding and household record. Never route by display name."""
     root = Path(os.environ["EVA_MODEL_PROVIDER_DIRECTORY"])
     reader = runtime.private_person_memory_sources(principal)
     if turn is not None and not reader._private_channels(turn):
         return None
     owner = str(reader._owner)
-    alias = reader._bindings.private_bridge_principal(principal_id=owner, principal_binding_id=reader._binding)
-    if not alias or principal not in (owner, alias):
+    alias = (None if reader._bindings is None else reader._bindings.private_bridge_principal(
+        principal_id=owner, principal_binding_id=reader._binding))
+    # Only the day view may use the exact authenticated dashboard without a
+    # Telegram bridge. Action providers and private delivery still need it.
+    if not alias:
+        if (not dashboard_day or turn is None or principal != owner or turn.principal_id != owner
+                or turn.conversation_id != f"dashboard:{reader._binding}"):
+            return None
+    elif principal not in (owner, alias):
         return None
     rows = HouseholdHeadSettings(root).status(now=now)["members"]
     matches = [m for m in rows if m.get("status") == "active" and m.get("role") in ("gezin", "gezinshoofd")
                and m.get("principal_id") == owner and m.get("principal_binding_id") == str(reader._binding)
-               and "telegram:" + str(m.get("telegram_user_id")) == alias]
+               and (not alias or "telegram:" + str(m.get("telegram_user_id")) == alias)]
     if len(matches) != 1:
         return None
     reader.owner_identity(now=now)
@@ -29,7 +36,7 @@ def _member(runtime, principal, now, turn=None):
     name = member["display_name"].strip()
     if not name or sum(m.get("display_name", "").strip().casefold() == name.casefold() for m in rows) != 1:
         return None
-    return root, owner, name, alias, str(reader._binding)
+    return root, owner, name, alias, str(reader._binding), str(member.get("member_id") or "")
 
 
 def _preferences(member):
