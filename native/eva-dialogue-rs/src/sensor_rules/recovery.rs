@@ -74,7 +74,7 @@ fn sensor_stale(store:&Obj<'_>,claim:&Obj<'_>,now:&Obj<'_>)->PyResult<bool>{
 }
 
 #[pyfunction]
-fn sensor_claim_current(state:&Obj<'_>,claim:&Obj<'_>,phase:&str,now:&Obj<'_>)->PyResult<bool>{
+pub(super) fn sensor_claim_current(state:&Obj<'_>,claim:&Obj<'_>,phase:&str,now:&Obj<'_>)->PyResult<bool>{
     let deadline=state.getattr("deadline")?;
     Ok(state.getattr("phase")?.eq(phase)? && state.getattr("status")?.eq("active")?
         && state.getattr("revision")?.eq(claim.getattr("revision")?)? && !deadline.is_none() && deadline.gt(now)?)

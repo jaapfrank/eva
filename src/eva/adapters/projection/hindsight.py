@@ -12,28 +12,33 @@ available for frozen migration evidence.  New runtime code uses
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import importlib
 import json
 import logging
 import os
-from pathlib import Path
 import re
-import socket
 import ssl
 import tempfile
 import threading
 import time
 import urllib.parse
-from uuid import UUID, uuid4
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal, Protocol
+from functools import cache
+from pathlib import Path
+from typing import Any, Literal, Protocol
+from uuid import UUID, uuid4
 
-from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, native_recall_text
-from eva.application.task_runtime import engine
+from eva.adapters.local_tokenizer import (
+    from_verified_bytes,
+    idle_tokenizer,
+    native_recall_text,
+    native_text,
+)
 from eva.application.memory import (
     ConversationMemoryDocument,
     MemoryRetentionReceipt,
@@ -43,40 +48,35 @@ from eva.application.memory import (
     SemanticMemoryProviderError,
 )
 from eva.application.memory_audience import (
-    MemoryAudience,
     HouseholdConsentReference,
+    MemoryAudience,
     TelegramGroupConsentReference,
 )
-from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 from eva.application.preference_feedback import PrivateSources
-
+from eva.application.task_runtime import engine
+from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
 _RECALL_QUERY_TOKEN_LIMIT = 500
 _RECALL_ENCODING_URL = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
 
 _HS_POOL_LOCK = threading.Lock()
 _HS_SHARED_CLIENT: Any | None = None
-_HS_HTTPX_MOD: Any | None = None
-_HS_HTTPX_LOADED = False
 
 
+@cache
 def _load_httpx_module() -> Any | None:
-    global _HS_HTTPX_MOD, _HS_HTTPX_LOADED
-    if _HS_HTTPX_LOADED:
-        return _HS_HTTPX_MOD
-    with _HS_POOL_LOCK:
-        if _HS_HTTPX_LOADED:
-            return _HS_HTTPX_MOD
+    for name in ("httpx", "httpx2"):
         try:
-            for mod_name in ("httpx", "httpx2"):
-                try:
-                    _HS_HTTPX_MOD = importlib.import_module(mod_name)
-                    return _HS_HTTPX_MOD
-                except Exception:
-                    continue
-            return None
-        finally:
-            _HS_HTTPX_LOADED = True
+            return importlib.import_module(name)
+        except Exception:
+            continue
+    return None
+
+
+def _hindsight_network_errors() -> tuple[type[BaseException], ...]:
+    errors: tuple[type[BaseException], ...] = (OSError, http.client.HTTPException)
+    httpx = _load_httpx_module()
+    return errors if httpx is None else (*errors, httpx.TimeoutException, httpx.HTTPError)
 
 
 def _parse_hindsight_origin(base_url: str) -> tuple[str, str] | None:
@@ -84,16 +84,16 @@ def _parse_hindsight_origin(base_url: str) -> tuple[str, str] | None:
     raw = str(base_url or "").strip().rstrip("/")
     if not raw or any(ord(c) < 32 or ord(c) == 127 for c in raw):
         return None
-    parsed = urllib.parse.urlsplit(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        raw_port = parsed.port
+    except ValueError:
+        return None
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return None
     if parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return None
     if ".." in parsed.path or "\\" in parsed.path:
-        return None
-    try:
-        raw_port = parsed.port
-    except ValueError:
         return None
     if raw_port is not None and raw_port <= 0:
         return None
@@ -122,30 +122,57 @@ def _get_pooled_hindsight_client(_origin: str = "") -> Any | None:
         return _HS_SHARED_CLIENT
 
 
-def _stdlib_hindsight_request(
-    origin: str,
-    full_path: str,
+def _hindsight_exchange(
+    target: tuple[str, str] | None,
     method: str,
-    headers: dict[str, str],
-    raw_body: bytes | None,
+    path: str,
+    body: dict[str, Any] | None,
     timeout: float,
     max_bytes: int,
-) -> tuple[int, bytes]:
-    parsed = urllib.parse.urlsplit(origin)
-    is_https = parsed.scheme == "https"
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if is_https else 80)
-    conn = (
-        http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ssl.create_default_context())
-        if is_https
-        else http.client.HTTPConnection(host, port=port, timeout=timeout)
-    )
+    allowed_statuses: frozenset[int] | None,
+    receive: Callable[..., str],
+) -> tuple[int, dict[str, Any]]:
+    """One bounded reader for the strict engine and the soft knowledge-bank API."""
+    if target is None:
+        raise HindsightProjectionProtocolError("Hindsight base URL is invalid")
+    origin, base_path = target
+    full_path = base_path + path
+    headers = {"Accept": "application/json"}
+    if body is not None or allowed_statuses is not None:
+        headers["Content-Type"] = "application/json"
+    data = None if body is None else json.dumps(
+        body, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")
+    client = _get_pooled_hindsight_client(origin)
     try:
-        conn.request(method.upper(), full_path, body=raw_body, headers=headers)
-        resp = conn.getresponse()
-        return int(resp.status), resp.read(max_bytes + 1)
-    finally:
-        conn.close()
+        if client is not None:
+            with client.stream(method, origin + full_path, content=data, headers=headers, timeout=timeout) as resp:
+                status = int(resp.status_code)
+                text = receive(status, lambda _: resp.iter_bytes(), max_bytes, allowed_statuses, method, path)
+        else:
+            parsed = urllib.parse.urlsplit(origin)
+            connection = (
+                http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout, context=ssl.create_default_context())
+                if parsed.scheme == "https"
+                else http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+            )
+            try:
+                connection.request(method.upper(), full_path, body=data, headers=headers)
+                resp = connection.getresponse()
+                status = int(resp.status)
+                text = receive(status, lambda n: (resp.read(n),), max_bytes, allowed_statuses, method, path)
+            finally:
+                connection.close()
+        decoded = json.loads(text) if text else {}
+    except _hindsight_network_errors() as error:
+        raise HindsightProjectionUnavailable(f"Hindsight {method} {path} is unavailable") from error
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HindsightProjectionProtocolError("Hindsight response is not valid UTF-8 JSON") from error
+    if isinstance(decoded, dict):
+        return status, decoded
+    if allowed_statuses is None:
+        return status, {}
+    raise HindsightProjectionProtocolError("Hindsight response must be a JSON object")
 
 
 def hindsight_http_json_request(
@@ -163,35 +190,16 @@ def hindsight_http_json_request(
         return 0, {}
     if not isinstance(path, str) or not path.startswith("/") or any(bad in path for bad in ("..", "\\", "\r", "\n", "\x00")):
         return 0, {}
-    origin, base_path = parsed_origin
-    full_path = f"{base_path}{path}"
-    full_url = f"{origin}{full_path}"
-    headers: dict[str, str] = {"Accept": "application/json"}
     try:
-        raw_body: bytes | None = None
-        if body is not None:
-            raw_body = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        client = _get_pooled_hindsight_client(origin)
-        if client is not None:
-            with client.stream(method.upper(), full_url, content=raw_body, headers=headers, timeout=timeout) as resp:
-                status = int(resp.status_code)
-                if 300 <= status <= 399:
-                    return 0, {}
-                buf = bytearray()
-                for chunk in resp.iter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        return 0, {}
-                raw_out = bytes(buf)
-        else:
-            status, raw_out = _stdlib_hindsight_request(origin, full_path, method, headers, raw_body, timeout, max_bytes)
-            if 300 <= status <= 399 or len(raw_out) > max_bytes:
-                return 0, {}
-        decoded = json.loads(raw_out.decode("utf-8")) if raw_out else {}
-        return status, decoded if isinstance(decoded, dict) else {}
+        if max_bytes < 0:
+            return 0, {}
+        return _hindsight_exchange(
+            parsed_origin, method.upper(), path, body, timeout, max_bytes, None, native_text().hindsight_response,
+        )
     except Exception:
         return 0, {}
+
+
 _RECALL_ENCODING_SHA256 = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
 
 
@@ -403,9 +411,10 @@ class HindsightMemoryEngine:
         person_card_installation_id: str | None = None,
         skip_unchanged_reflections: bool = False,
     ) -> None:
-        self._presence = importlib.import_module("eva_text_rs")
+        self._presence = native_text()
         if not all(callable(getattr(self._presence, name, None)) for name in (
             "presence_lookup", "presence_store", "presence_forget",
+            "hindsight_response", "hindsight_selection", "hindsight_card",
         )):
             raise ImportError("Incomplete Eva memory cache library")
         self._development_projection = development_projection
@@ -420,7 +429,7 @@ class HindsightMemoryEngine:
         self._person_card_installation_id = person_card_installation_id
         self._skip_unchanged_reflections = skip_unchanged_reflections
         self._config = config
-        self._base_url = config.base_url.rstrip("/")
+        self._origin = _parse_hindsight_origin(config.base_url)
         self._known_banks: set[str] = set()
         self._cache_lock = threading.Lock()
         self._fast_presence_cache: dict[str, tuple[float, PresenceMemory]] = {}
@@ -434,10 +443,7 @@ class HindsightMemoryEngine:
         self._active_household_consent_resolver = active_household_consent_resolver
 
     def _bank_id(self, tenant_id: str, installation_id: str) -> str:
-        raw = canonical_json_bytes(
-            [self._config.bank_namespace, tenant_id, installation_id]
-        )
-        digest = hashlib.sha256(raw).hexdigest()
+        digest = canonical_sha256([self._config.bank_namespace, tenant_id, installation_id])
         return f"{self._config.bank_namespace}-{digest[:32]}"
 
     @staticmethod
@@ -526,17 +532,36 @@ class HindsightMemoryEngine:
         return PresenceMemory(query.build_recall(projection_version=_PROJECTION_VERSION), ())
 
     @staticmethod
+    def _audience_key(source: RecallCurrentFacts | ConversationMemoryDocument) -> str:
+        return canonical_sha256([
+            source.tenant_id, source.installation_id, source.principal_id, source.audience.audience_id,
+        ]) + ":"
+
+    @staticmethod
     def _fast_presence_key(query: RecallCurrentFacts) -> str:
-        audience = canonical_sha256([
-            query.tenant_id, query.installation_id,
-            query.principal_id, query.audience.audience_id,
-        ])
+        audience = HindsightMemoryEngine._audience_key(query)
         request = canonical_sha256([
             query.recall_id, query.conversation_id, query.query_text, query.requested_valid_at, query.query_purpose,
             list(query.allowed_privacy_classes), list(query.subject_ids),
             query.maximum_facts, query.scope,
         ])
-        return f"{audience}:{request}"
+        return audience + request
+
+    def _invalidate_presence_locked(
+        self, changed_bank: str | None, document: ConversationMemoryDocument | None = None,
+    ) -> None:
+        """Fence in-flight reads while the caller holds the cache lock."""
+        self._fast_presence_generation += 1
+        # A linked private source may be cached under either identity.
+        if document is None or (
+            self._private_alias_resolver is not None and document.audience.kind == "private_person"
+        ):
+            self._fast_presence_cache.clear()
+        else:
+            self._presence.presence_forget(self._fast_presence_cache, self._audience_key(document))
+        if changed_bank is not None:
+            versions = self._retain_generation_by_bank
+            versions[changed_bank] = versions.get(changed_bank, 0) + 1
 
     def _private_recall_principals(self, query: RecallCurrentFacts) -> tuple[str, ...]:
         """Resolve current private aliases; failed authority never widens recall."""
@@ -605,35 +630,16 @@ class HindsightMemoryEngine:
     def _standalone_person_card(self, query: RecallCurrentFacts) -> dict[str, Any]:
         """Legacy Hindsight-only export for installations without a journal."""
         recalled = self.recall_for_presence(query)
-        style_mirror = self.read_style_context(query)
-        facts: list[str] = []
-        seen_norm: set[str] = set()
-        for fact in recalled.confirmed_facts:
-            raw_text = fact.value.get("text") if isinstance(fact.value, dict) else None
-            if not isinstance(raw_text, str):
-                continue
-            cleaned = re.sub(r"\s+", " ", raw_text).strip()
-            # Strip trailing English Hindsight metadata tags (e.g. "| Involving: ... | Where: ...")
-            cleaned = re.sub(r"\s*\|\s*(?:Involving|Where|When|Context)\s*:.*$", "", cleaned).strip()
-            if not cleaned:
-                continue
-            norm = cleaned.casefold().rstrip(".")
-            if norm in seen_norm:
-                continue
-            seen_norm.add(norm)
-            if len(cleaned) > 360:
-                cut = cleaned[:360].rsplit(" ", 1)[0].rstrip(" ,;:-")
-                cleaned = (cut or cleaned[:360]) + "…"
-            facts.append(cleaned)
-            if len(facts) >= 14:
-                break
+        # Standalone private recall includes its checked style read, including
+        # absence. Never fetch it again outside that same consent snapshot.
+        facts = self._presence.hindsight_card(recalled)
         return {
             "contract": "EvaOwnerPersonCard/v1",
             "updated_at": query.requested_valid_at,
             "owner_principal_sha256": hashlib.sha256(query.principal_id.encode("utf-8")).hexdigest(),
             "fact_count": len(facts),
             "facts": facts,
-            "style_mirror": style_mirror,
+            "style_mirror": recalled.style_mirror,
         }
 
     def _maybe_schedule_person_card_refresh(
@@ -818,89 +824,10 @@ class HindsightMemoryEngine:
         *,
         allowed_statuses: frozenset[int] = frozenset(),
     ) -> tuple[int, dict[str, Any]]:
-        data = None
-        if body is not None:
-            data = json.dumps(
-                body,
-                ensure_ascii=False,
-                separators=(",", ":"),
-                allow_nan=False,
-            ).encode("utf-8")
-        parsed_origin = _parse_hindsight_origin(self._base_url)
-        if parsed_origin is None:
-            raise HindsightProjectionProtocolError("Hindsight base URL is invalid")
-        origin, base_path = parsed_origin
-        full_path = f"{base_path}{path}"
-        full_url = f"{origin}{full_path}"
-        req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        client = _get_pooled_hindsight_client(origin)
-        httpx_mod = _load_httpx_module()
-        net_errors: tuple[type[BaseException], ...] = (TimeoutError, socket.timeout, OSError, http.client.HTTPException)
-        if httpx_mod is not None:
-            net_errors = (*net_errors, httpx_mod.TimeoutException, httpx_mod.HTTPError)
-        try:
-            if client is not None:
-                with client.stream(
-                    method,
-                    full_url,
-                    content=data,
-                    headers=req_headers,
-                    timeout=self._config.timeout_seconds,
-                ) as response:
-                    status = int(response.status_code)
-                    if (status >= 400 or 300 <= status <= 399) and status not in allowed_statuses:
-                        if status == 429 or 500 <= status <= 599:
-                            raise HindsightProjectionUnavailable(
-                                f"Hindsight {method} {path} is unavailable (HTTP {status})"
-                            )
-                        detail_buf = bytearray()
-                        for chunk in response.iter_bytes():
-                            remaining = 2048 - len(detail_buf)
-                            if remaining <= 0:
-                                break
-                            detail_buf.extend(chunk[:remaining])
-                        detail = bytes(detail_buf).decode("utf-8", errors="replace")
-                        raise HindsightProjectionProtocolError(
-                            f"Hindsight {method} {path} returned HTTP {status}: {detail}"
-                        )
-                    buf = bytearray()
-                    for chunk in response.iter_bytes():
-                        buf.extend(chunk)
-                        if len(buf) > _MAX_RESPONSE_BYTES:
-                            raise HindsightProjectionProtocolError("Hindsight response is too large")
-                    raw = bytes(buf)
-            else:
-                status, raw = _stdlib_hindsight_request(
-                    origin, full_path, method, req_headers, data, self._config.timeout_seconds, _MAX_RESPONSE_BYTES
-                )
-                if (status >= 400 or 300 <= status <= 399) and status not in allowed_statuses:
-                    if status == 429 or 500 <= status <= 599:
-                        raise HindsightProjectionUnavailable(
-                            f"Hindsight {method} {path} is unavailable (HTTP {status})"
-                        )
-                    detail = raw[:2048].decode("utf-8", errors="replace")
-                    raise HindsightProjectionProtocolError(
-                        f"Hindsight {method} {path} returned HTTP {status}: {detail}"
-                    )
-                if len(raw) > _MAX_RESPONSE_BYTES:
-                    raise HindsightProjectionProtocolError("Hindsight response is too large")
-        except (HindsightProjectionUnavailable, HindsightProjectionProtocolError):
-            raise
-        except net_errors as error:
-            raise HindsightProjectionUnavailable(
-                f"Hindsight {method} {path} is unavailable"
-            ) from error
-        try:
-            decoded = json.loads(raw.decode("utf-8")) if raw else {}
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise HindsightProjectionProtocolError(
-                "Hindsight response is not valid UTF-8 JSON"
-            ) from error
-        if not isinstance(decoded, dict):
-            raise HindsightProjectionProtocolError(
-                "Hindsight response must be a JSON object"
-            )
-        return status, decoded
+        return _hindsight_exchange(
+            self._origin, method, path, body, self._config.timeout_seconds, _MAX_RESPONSE_BYTES,
+            allowed_statuses, self._presence.hindsight_response,
+        )
 
     def health(self) -> dict[str, Any]:
         _, response = self._request("GET", "/health")
@@ -1234,9 +1161,7 @@ class HindsightMemoryEngine:
         bank_id, request = runtime.retention_prepare(self, documents, "import")
         runtime.retention_send(self, bank_id, request, "import")
         with self._cache_lock:
-            self._fast_presence_generation += 1
-            self._fast_presence_cache.clear()
-            self._retain_generation_by_bank[bank_id] = self._retain_generation_by_bank.get(bank_id, 0) + 1
+            self._invalidate_presence_locked(bank_id)
         self._maybe_schedule_person_card_refresh(
             documents[0].tenant_id, documents[0].installation_id, force=True
         )
@@ -1313,8 +1238,7 @@ class HindsightMemoryEngine:
         request: dict[str, Any], completed: dict[str, Any],
     ) -> tuple[MemoryRetentionReceipt, ...]:
         with self._cache_lock:
-            self._fast_presence_generation += 1
-            self._fast_presence_cache.clear()
+            self._invalidate_presence_locked(None)
         counts, selected = engine().retention_counts(self, bank_id, request, completed)
         if selected:
             with self._cache_lock:
@@ -1404,22 +1328,7 @@ class HindsightMemoryEngine:
         operation_id, completed = runtime.retention_send(self, bank_id, request, "single")
         selected_count, not_selected = runtime.retention_selection(document, completed)
         with self._cache_lock:
-            # A completed retain may correct a previously recalled preference.
-            # Drop this audience's old snapshot and fence any earlier read still
-            # in flight; unrelated warm snapshots remain available.
-            self._fast_presence_generation += 1
-            audience_key = canonical_sha256([
-                document.tenant_id, document.installation_id,
-                document.principal_id, document.audience.audience_id,
-            ]) + ":"
-            # Linked private identities may have cached the same source under
-            # either actor. Retention is infrequent; invalidate the bounded cache
-            # rather than retaining a second, potentially stale authority map.
-            if self._private_alias_resolver is not None and document.audience.kind == "private_person":
-                self._fast_presence_cache.clear()
-            self._presence.presence_forget(self._fast_presence_cache, audience_key)
-            if selected_count != 0:
-                self._retain_generation_by_bank[bank_id] = self._retain_generation_by_bank.get(bank_id, 0) + 1
+            self._invalidate_presence_locked(bank_id if selected_count != 0 else None, document)
         if selected_count != 0:
             self._maybe_schedule_person_card_refresh(
                 document.tenant_id, document.installation_id, force=True
@@ -1473,9 +1382,7 @@ class HindsightMemoryEngine:
                 except OSError:
                     pass
             with self._cache_lock:
-                self._fast_presence_generation += 1
-                self._fast_presence_cache.clear()
-                self._retain_generation_by_bank[bank_id] = self._retain_generation_by_bank.get(bank_id, 0) + 1
+                self._invalidate_presence_locked(bank_id)
                 self._settled_reflection_gen.pop((bank_id, mental_model_id), None)
                 self._person_card_last_refreshed_mono = 0.0
         self._maybe_schedule_person_card_refresh(force=True)
@@ -1535,34 +1442,10 @@ class HindsightMemoryEngine:
 
         return runtime.memory_recall_presence(self, query, batches, plan)
 
-    @staticmethod
-    def _log_selection(query, results, recall) -> None:
-        # Preserve retrieval-versus-selection evidence without copying memory
-        # text, queries, principals, source references or provider diagnostics.
+    def _log_selection(self, query, results, recall) -> None:
         try:
-            _LOGGER.info("memory_recall_selection %s", json.dumps({
-                "recall_sha256": canonical_sha256(query.recall_id),
-                "scope_sha256": canonical_sha256({
-                    "tenant": query.tenant_id, "installation": query.installation_id,
-                    "principal": query.principal_id, "audience": query.audience.audience_id,
-                    "scope": query.scope,
-                }),
-                "query_sha256": canonical_sha256(query.query_text),
-                "candidates": [{
-                    "fact_sha256": canonical_sha256("hindsight:" + item["id"]),
-                    "memory_type": (item.get("type") if isinstance(item.get("type"), str) and item.get("type") in
-                                    {"world", "experience", "observation"} else "unknown"),
-                    "final_score": item["scores"]["final"],
-                    "source_metadata_present": isinstance(
-                        item.get("_eva_source_metadata") if item.get("type") == "observation"
-                        else item.get("metadata"), dict),
-                } for item in results],
-                "selected": [canonical_sha256(row.fact_id) for row in recall.selected],
-                "explicit_exclusions": {
-                    canonical_sha256(fact_id): reason
-                    for fact_id, reason in recall.excluded_reasons.items()
-                },
-            }, separators=(",", ":")))
+            event = self._presence.hindsight_selection(query, results, recall, canonical_sha256)
+            _LOGGER.info("memory_recall_selection %s", json.dumps(event, separators=(",", ":")))
         except Exception:
             # Diagnostics must never change a successful recall or expose errors.
             pass

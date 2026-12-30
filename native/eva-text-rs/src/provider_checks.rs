@@ -6,6 +6,8 @@ use pyo3::types::{PyDict, PyInt, PyString};
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 
+mod hindsight;
+
 type Obj<'p> = Bound<'p, PyAny>;
 type Map<'p> = Bound<'p, PyDict>;
 
@@ -14,7 +16,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(provider_http_failure, m)?)?;
     m.add_function(wrap_pyfunction!(provider_usage, m)?)?;
     m.add_function(wrap_pyfunction!(provider_validate_usage, m)?)?;
-    Ok(())
+    hindsight::register(m)
 }
 fn get<'p>(row: &Obj<'p>, key: &str) -> PyResult<Obj<'p>> {
     if let Ok(d) = row.cast::<PyDict>() {

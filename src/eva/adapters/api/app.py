@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
 import hmac
-import json
 import os
 from pathlib import Path
 import re
@@ -40,6 +39,7 @@ from eva.adapters.api.runtime_source import install_runtime_source_route
 from eva.adapters.api.native_voice import NativeVoiceService, install_native_voice
 from eva.adapters.api.dashboard_voice import DashboardVoice, install_dashboard_voice
 
+from eva.adapters.local_tokenizer import native_text
 from eva.application.task_runtime import engine
 from eva.application.conversation import (
     ConversationConflict,
@@ -52,7 +52,7 @@ from eva.application.identity_drafts import identity_presentation_diff
 from eva.application.soul_markdown import (
     SoulMarkdownError,
     soul_markdown_sha256,
-    soul_markdown_to_draft,
+    soul_markdown_preview,
 )
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.identity import IdentityPack, IdentityPackDraft
@@ -75,6 +75,17 @@ from eva.application.durable_goals import (
     DurableGoalState,
     GoalWakeCondition,
 )
+
+
+def _private_json(payload: Any) -> JSONResponse:
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
+def _api_input(operation: str, payload: dict[str, Any]) -> Any:
+    try:
+        return native_text().api_request(operation, payload)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 def _accepts_ndjson(request: Request) -> bool:
@@ -290,33 +301,7 @@ def create_app(
 
         dashboard_access.require(request)
         identity = current_dashboard_identity()
-        return JSONResponse(
-            {
-                "contract": "EvaDashboardIdentity/v1",
-                "read_only": True,
-                "identity": {
-                    "display_name": identity.display_name,
-                    "identity_id": identity.identity_id,
-                    "language": identity.language,
-                    "pack_sha256": canonical_sha256(identity),
-                    "pack_version": identity.pack_version,
-                    "state": identity.state,
-                    "temperament": identity.temperament,
-                    "voice_style": {
-                        "maximum_paragraphs": identity.voice_style.maximum_paragraphs,
-                        "name": identity.voice_style.name,
-                        "qualities": identity.voice_style.qualities,
-                    },
-                },
-            },
-            headers={"Cache-Control": "no-store"},
-        )
-
-    def preview_changes(draft: IdentityPackDraft, identity: IdentityPack) -> list[dict[str, Any]]:
-        return [
-            {"field": item.field, "before": item.before, "after": item.after}
-            for item in identity_presentation_diff(draft, identity)
-        ]
+        return _private_json(native_text().api_identity(identity, canonical_sha256(identity)))
 
     @app.post("/internal/v1/dashboard/identity/diff")
     def dashboard_identity_diff(
@@ -328,19 +313,11 @@ def create_app(
         identity = current_dashboard_identity()
         try:
             draft = IdentityPackDraft.model_validate(payload)
-            differences = preview_changes(draft, identity)
+            differences = identity_presentation_diff(draft, identity)
         except ValueError:
             raise HTTPException(status_code=422, detail="identity draft is invalid")
-        return JSONResponse(
-            {
-                "contract": "EvaDashboardIdentityDiff/v1",
-                "draft_id": draft.draft_id,
-                "read_only": True,
-                "base_pack_sha256": canonical_sha256(identity),
-                "changes": differences,
-            },
-            headers={"Cache-Control": "no-store"},
-        )
+        # The diff has verified this hash against the active identity.
+        return _private_json(native_text().api_identity(draft, draft.base_pack_sha256, differences))
 
     @app.post("/internal/v1/dashboard/identity/soul-import/diff")
     def dashboard_identity_soul_import_diff(
@@ -349,33 +326,15 @@ def create_app(
         """Preview a small human SOUL.md without retaining or activating it."""
 
         dashboard_access.require(request)
-        if set(payload) != {"draft_id", "soul_markdown"}:
-            raise HTTPException(status_code=422, detail="SOUL.md import is invalid")
-        draft_id = payload["draft_id"]
-        markdown = payload["soul_markdown"]
-        if not isinstance(draft_id, str) or not isinstance(markdown, str):
-            raise HTTPException(status_code=422, detail="SOUL.md import is invalid")
+        draft_id, markdown = _api_input("soul", payload)
         identity = current_dashboard_identity()
         try:
-            draft = soul_markdown_to_draft(markdown, draft_id=draft_id, base=identity)
-            differences = preview_changes(draft, identity)
+            draft, differences = soul_markdown_preview(markdown, draft_id=draft_id, base=identity)
         except SoulMarkdownError:
             raise HTTPException(status_code=422, detail="SOUL.md import is invalid")
-        return JSONResponse(
-            {
-                "contract": "EvaSoulMarkdownImportPreview/v1",
-                "draft_id": draft.draft_id,
-                "read_only": True,
-                "source_sha256": soul_markdown_sha256(markdown),
-                "base_pack_sha256": canonical_sha256(identity),
-                "changes": differences,
-                "non_claims": [
-                    "SOUL.md is not opgeslagen of geactiveerd.",
-                    "SOUL.md kan geen prompt, tool, policy, geheugen of permissie wijzigen.",
-                ],
-            },
-            headers={"Cache-Control": "no-store"},
-        )
+        return _private_json(native_text().api_identity(
+            draft, draft.base_pack_sha256, differences, soul_markdown_sha256(markdown),
+        ))
 
     def require_conversation_storage() -> None:
         # Keep setup/recovery available when PostgreSQL alone is offline.
@@ -433,6 +392,32 @@ def create_app(
             },
         )
 
+    def buffered_response(
+        submit: Callable[[], tuple[ConversationTurn, GroundedReply]],
+        tasks: BackgroundTasks, started: float, *, room: Callable[[], str | None] | None = None,
+    ) -> JSONResponse:
+        audience = "owner" if room is None else "room"
+        try:
+            turn, reply = submit()
+            if not isinstance(turn, ConversationTurn) or not isinstance(reply, GroundedReply):
+                raise ValueError("conversation result is invalid")
+        except ConversationConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=f"{audience} conversation is invalid") from error
+        except RuntimeError as error:
+            if room is None:
+                ledger = getattr(runtime, "_household_observation", None)
+                if ledger is not None:
+                    try:
+                        ledger.record_runtime_fault(critical=False)
+                    except Exception:
+                        pass
+            raise HTTPException(status_code=503, detail=f"{audience} conversation unavailable") from error
+        schedule_reply_observation(tasks, runtime, reply, started, room=room)
+        tasks.add_task(runtime.after_response, turn, reply)
+        return _private_json(grounded_reply_wire(reply, buffered_dashboard=True))
+
     @app.post("/internal/v1/dashboard/conversation/respond")
     def dashboard_conversation_respond(
         request: Request, payload: dict[str, Any], background_tasks: BackgroundTasks
@@ -440,12 +425,12 @@ def create_app(
         """Submit one bound owner turn; browser input never sets its scope."""
 
         dashboard_access.require(request)
-        if set(payload) != {"text"} or not isinstance(payload["text"], str):
-            raise HTTPException(status_code=422, detail="owner conversation is invalid")
-        obs_ledger = getattr(runtime, "_household_observation", None)
+        text = _api_input("owner", payload)
         t0_cockpit = time.perf_counter()
-        vault_match = _PRE_LLM_VAULT_CMD_RE.match(payload["text"].strip())
+        streaming = "application/x-ndjson" in request.headers.get("accept", "")
+        vault_match = _PRE_LLM_VAULT_CMD_RE.match(text.strip())
         if vault_match is not None:
+            obs_ledger = getattr(runtime, "_household_observation", None)
             hh = _runtime_household_settings()
             arg_tail = (vault_match.group(1) or "").strip()
             parts_v = arg_tail.split(maxsplit=1) if arg_tail else []
@@ -479,62 +464,25 @@ def create_app(
                     )
                 except Exception:
                     pass
-            now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            msg_id = f"vault-local:{secrets.token_hex(8)}"
-            text_sha = hashlib.sha256(vault_reply_text.encode("utf-8")).hexdigest()
-            streaming = "application/x-ndjson" in request.headers.get("accept", "")
-            message = {
-                "contract": "EvaInternalGroundedReply/v1" if streaming else "EvaDashboardGroundedReply/v1",
-                "conversation_id": "dashboard:owner",
-                "evidence_memory_ids": [],
-                "generated_at": now_iso,
-                "message_id": msg_id,
-                "provider": "vault-pre-llm",
-                "text": vault_reply_text,
-                "text_sha256": text_sha,
-            }
+            reply = GroundedReply(
+                "dashboard:owner", f"vault-local:{secrets.token_hex(8)}", vault_reply_text, (),
+                datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), "vault-pre-llm",
+            )
             if streaming:
-                line = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
                 return StreamingResponse(
-                    iter((line,)),
+                    iter((native_text().api_stream_line("final", reply),)),
                     media_type="application/x-ndjson",
                     headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
                 )
-            return JSONResponse(message, headers={"Cache-Control": "no-store"})
+            return _private_json(grounded_reply_wire(reply, buffered_dashboard=True))
         respond_as_owner = getattr(runtime, "dashboard_turn", None)
         if not callable(respond_as_owner):
             raise HTTPException(
                 status_code=503, detail="owner conversation unavailable"
             )
-        if "application/x-ndjson" in request.headers.get("accept", ""):
-            return dashboard_stream_response(runtime, payload["text"])
-        try:
-            turn, reply = respond_as_owner(payload["text"])
-            if not isinstance(turn, ConversationTurn) or not isinstance(
-                reply, GroundedReply
-            ):
-                raise ValueError("owner conversation result is invalid")
-        except ConversationConflict as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        except ValueError as error:
-            raise HTTPException(
-                status_code=422, detail="owner conversation is invalid"
-            ) from error
-        except RuntimeError as error:
-            if obs_ledger is not None:
-                try:
-                    obs_ledger.record_runtime_fault(critical=False)
-                except Exception:
-                    pass
-            raise HTTPException(
-                status_code=503, detail="owner conversation unavailable"
-            ) from error
-        schedule_reply_observation(background_tasks, runtime, reply, t0_cockpit)
-        background_tasks.add_task(runtime.after_response, turn, reply)
-        return JSONResponse(
-            grounded_reply_wire(reply, buffered_dashboard=True),
-            headers={"Cache-Control": "no-store"},
-        )
+        if streaming:
+            return dashboard_stream_response(runtime, text)
+        return buffered_response(lambda: respond_as_owner(text), background_tasks, t0_cockpit)
 
     @app.post("/internal/v1/dashboard/conversation/room-respond")
     def dashboard_room_conversation_respond(
@@ -543,25 +491,15 @@ def create_app(
         """Submit one shared-room or visitor turn isolated from private owner memory & tools."""
 
         dashboard_access.require(request)
-        allowed_keys = {"text", "audience_mode", "member_id"}
-        if (
-            not set(payload).issubset(allowed_keys)
-            or not isinstance(payload.get("text"), str)
-            or payload.get("audience_mode") not in {"guest", "household_member"}
-            or (
-                payload.get("member_id") is not None
-                and not isinstance(payload.get("member_id"), str)
-            )
-        ):
-            raise HTTPException(status_code=422, detail="room conversation is invalid")
-        if _PRE_LLM_VAULT_CMD_RE.match(payload["text"].strip()) is not None:
+        text = _api_input("room", payload)
+        if _PRE_LLM_VAULT_CMD_RE.match(text.strip()) is not None:
             raise HTTPException(status_code=403, detail="vault commands require authenticated owner")
         build_room_turn = getattr(runtime, "build_shared_room_turn", None)
         if not callable(build_room_turn):
             raise HTTPException(status_code=503, detail="room conversation unavailable")
         try:
             turn = build_room_turn(
-                payload["text"],
+                text,
                 audience_mode=str(payload["audience_mode"]),
                 member_id=payload.get("member_id"),
             )
@@ -575,22 +513,7 @@ def create_app(
         t0_room = time.perf_counter()
         if "application/x-ndjson" in request.headers.get("accept", ""):
             return conversation_stream_response(runtime, turn, (), observe_room=observer)
-        try:
-            reply = runtime.respond(turn)
-            if not isinstance(reply, GroundedReply):
-                raise ValueError("room conversation result is invalid")
-        except ConversationConflict as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail="room conversation is invalid") from error
-        except RuntimeError as error:
-            raise HTTPException(status_code=503, detail="room conversation unavailable") from error
-        schedule_reply_observation(background_tasks, runtime, reply, t0_room, room=observer)
-        background_tasks.add_task(runtime.after_response, turn, reply)
-        return JSONResponse(
-            grounded_reply_wire(reply, buffered_dashboard=True),
-            headers={"Cache-Control": "no-store"},
-        )
+        return buffered_response(lambda: (turn, runtime.respond(turn)), background_tasks, t0_room, room=observer)
 
     @app.post("/internal/v1/dashboard/conversation/remember-voice")
     def dashboard_conversation_remember_voice(request: Request) -> None:
@@ -613,10 +536,10 @@ def create_app(
             raise HTTPException(status_code=409, detail="conversation stop conflicted") from error
         except (RuntimeError, ValueError) as error:
             raise HTTPException(status_code=503, detail="conversation stop unavailable") from error
-        return JSONResponse({
+        return _private_json({
             "contract": "EvaDashboardConversationStop/v1",
             "requested_count": count,
-        }, headers={"Cache-Control": "no-store"})
+        })
 
     @app.post("/internal/v1/dashboard/conversation/erase")
     def dashboard_conversation_erase(
@@ -625,26 +548,14 @@ def create_app(
         """Erase one dashboard exchange under the server-bound owner scope."""
 
         dashboard_access.require(request)
-        if set(payload) != {"message_id"}:
-            raise HTTPException(
-                status_code=422, detail="conversation erasure is invalid"
-            )
-        message_id = payload["message_id"]
-        if (
-            not isinstance(message_id, str)
-            or not message_id.strip()
-            or len(message_id) > 240
-        ):
-            raise HTTPException(
-                status_code=422, detail="conversation erasure is invalid"
-            )
+        message_id = _api_input("erase", payload)
         erase = getattr(runtime, "dashboard_erase_conversation_message", None)
         if not callable(erase):
             raise HTTPException(
                 status_code=503, detail="conversation erasure unavailable"
             )
         try:
-            erased = erase(message_id.strip())
+            erased = erase(message_id)
             if not isinstance(erased, bool):
                 raise RuntimeError("conversation erasure result is invalid")
         except ConversationConflict as error:
@@ -657,26 +568,18 @@ def create_app(
             raise HTTPException(
                 status_code=503, detail="conversation erasure unavailable"
             ) from error
-        return JSONResponse(
-            {
-                "contract": "EvaDashboardConversationErasure/v1",
-                "disposition": "erased" if erased else "already_requested",
-                "message_sha256": hashlib.sha256(
-                    message_id.strip().encode("utf-8")
-                ).hexdigest(),
-            },
-            headers={"Cache-Control": "no-store"},
-        )
+        return _private_json({
+            "contract": "EvaDashboardConversationErasure/v1",
+            "disposition": "erased" if erased else "already_requested",
+            "message_sha256": hashlib.sha256(message_id.encode("utf-8")).hexdigest(),
+        })
 
     @app.get("/internal/v1/dashboard/progress")
     def dashboard_progress(request: Request) -> JSONResponse:
         """Expose the maintained proof ladder without implying live runtime state."""
 
         dashboard_access.require(request)
-        return JSONResponse(
-            cockpit_progress(),
-            headers={"Cache-Control": "no-store"},
-        )
+        return _private_json(cockpit_progress())
 
     def dashboard_overview(request: Request, name: str, expected: type, detail: str) -> Any:
         dashboard_access.require(request)
@@ -697,10 +600,7 @@ def create_app(
         overview = dashboard_overview(
             request, "dashboard_people_memory", PeopleMemoryOverview, "people and memory overview unavailable"
         )
-        return JSONResponse(
-            overview.to_payload(),
-            headers={"Cache-Control": "no-store"},
-        )
+        return _private_json(overview.to_payload())
 
     @app.get("/internal/v1/dashboard/workboard")
     def dashboard_workboard(request: Request) -> JSONResponse:
@@ -709,10 +609,7 @@ def create_app(
         workboard = dashboard_overview(
             request, "dashboard_workboard", WorkBoard, "workboard unavailable"
         )
-        return JSONResponse(
-            workboard.model_dump(mode="json"),
-            headers={"Cache-Control": "no-store"},
-        )
+        return _private_json(workboard.model_dump(mode="json"))
 
     @app.post("/internal/v1/dashboard/effects/stop")
     def dashboard_stop_effect(
@@ -721,51 +618,19 @@ def create_app(
         """Persist one owner stop request; never claim an external undo."""
 
         dashboard_access.require(request)
-        if set(payload) != {"effect_intent_id"}:
-            raise HTTPException(
-                status_code=422, detail="effect stop request is invalid"
-            )
-        raw_effect_intent_id = payload["effect_intent_id"]
-        if not isinstance(raw_effect_intent_id, str):
-            raise HTTPException(
-                status_code=422, detail="effect stop request is invalid"
-            )
         try:
-            effect_intent_id = UUID(raw_effect_intent_id)
+            effect_intent_id = UUID(_api_input("effect", payload))
         except ValueError:
-            raise HTTPException(
-                status_code=422, detail="effect stop request is invalid"
-            )
+            raise HTTPException(status_code=422, detail="effect stop request is invalid")
         stop = getattr(runtime, "dashboard_stop_effect", None)
         if not callable(stop):
             raise HTTPException(status_code=503, detail="effect stop unavailable")
         try:
             result = stop(effect_intent_id)
-            if str(result.effect_intent_id) != str(effect_intent_id):
-                raise ValueError("effect stop result crossed the requested intent")
-            disposition = result.disposition
-            message = result.message
-            readback_required = result.readback_required
-            if (
-                not isinstance(disposition, str)
-                or not isinstance(message, str)
-                or not isinstance(readback_required, bool)
-            ):
-                raise ValueError("effect stop result is invalid")
+            receipt = native_text().api_effect_receipt(result, str(effect_intent_id))
         except Exception as error:
-            raise HTTPException(
-                status_code=503, detail="effect stop unavailable"
-            ) from error
-        return JSONResponse(
-            {
-                "contract": "EvaDashboardEffectStop/v1",
-                "effect_intent_id": str(effect_intent_id),
-                "disposition": disposition,
-                "message": message,
-                "readback_required": readback_required,
-            },
-            headers={"Cache-Control": "no-store"},
-        )
+            raise HTTPException(status_code=503, detail="effect stop unavailable") from error
+        return _private_json(receipt)
 
     @app.post("/internal/v1/memory/recall")
     def recall(payload: dict[str, Any]) -> dict[str, Any]:
@@ -794,22 +659,18 @@ def create_app(
         # Same trusted connector boundary as /turns/respond; never a browser's
         # choice of principal. Runtime validates installation and current audience.
         try:
-            payload = dict(payload)
-            request_message_id = payload.pop("stop_request_message_id", None)
-            if request_message_id is not None and (
-                not isinstance(request_message_id, str) or not request_message_id or len(request_message_id) > 240
-            ):
-                raise ValueError("stop request identity invalid")
-            turn, _ = _turn_from_wire(payload)
+            wire, request_message_id = _api_input("turn_stop", payload)
+            turn, _ = _turn_from_wire(wire)
             target_message_id = runtime.request_turn_stop(turn, request_message_id=request_message_id)
         except (KeyError, TypeError, ValueError) as error:
             raise HTTPException(status_code=422, detail="turn stop is invalid") from error
         except RuntimeError as error:
             raise HTTPException(status_code=503, detail="turn stop unavailable") from error
-        return JSONResponse({"contract": "EvaTurnStop/v1", "conversation_id": turn.conversation_id,
-                             "message_id": target_message_id,
-                             **({} if request_message_id is None else {"stop_request_message_id": request_message_id})},
-                            headers={"Cache-Control": "no-store"})
+        result = {"contract": "EvaTurnStop/v1", "conversation_id": turn.conversation_id,
+                  "message_id": target_message_id}
+        if request_message_id is not None:
+            result["stop_request_message_id"] = request_message_id
+        return _private_json(result)
 
     @app.post("/internal/v1/turns/respond")
     def respond(
@@ -818,19 +679,14 @@ def create_app(
         try:
             turn, recent_messages = _turn_from_wire(payload)
             runtime.admit_turn_audience(turn)
-            chat_tail = turn.conversation_id.removeprefix("telegram:")
-            if (
-                turn.conversation_id.startswith("telegram:")
-                and chat_tail.isdigit()
-                and int(chat_tail) > 0
-            ):
-                delegated = getattr(runtime, "respond_telegram_delegated_work", None)
-                if callable(delegated):
-                    delegated_reply = delegated(
-                        turn, telegram_user_id=int(chat_tail), chat_id=chat_tail
-                    )
-                    if isinstance(delegated_reply, GroundedReply):
-                        return grounded_reply_wire(delegated_reply)
+            if turn.conversation_id.startswith("telegram:"):
+                chat_tail = turn.conversation_id.removeprefix("telegram:")
+                if chat_tail.isdigit() and (user_id := int(chat_tail)) > 0:
+                    delegated = getattr(runtime, "respond_telegram_delegated_work", None)
+                    if callable(delegated):
+                        delegated_reply = delegated(turn, telegram_user_id=user_id, chat_id=chat_tail)
+                        if isinstance(delegated_reply, GroundedReply):
+                            return grounded_reply_wire(delegated_reply)
             if turn.audience.kind == "private_person" and _accepts_ndjson(request):
                 return conversation_stream_response(runtime, turn, recent_messages)
             reply = runtime.respond(turn, recent_messages)
@@ -863,52 +719,23 @@ def create_app(
 
     @app.get("/internal/v1/telegram/bindings/active")
     def get_active_telegram_bindings() -> JSONResponse:
-        hh = _runtime_household_settings()
-        return JSONResponse(
-            hh.active_telegram_bindings(),
-            headers={"Cache-Control": "no-store"},
-        )
+        return _private_json(_runtime_household_settings().active_telegram_bindings())
 
     @app.post("/internal/v1/telegram/bindings/sync")
     def sync_active_telegram_bindings(payload: dict[str, Any]) -> JSONResponse:
         hh = _runtime_household_settings()
-        if isinstance(payload, dict):
-            bot_username = str(payload.get("bot_username") or "").strip()
-            if bot_username:
-                hh.register_bot_username(bot_username, force=False)
-        return JSONResponse(
-            hh.active_telegram_bindings(),
-            headers={"Cache-Control": "no-store"},
-        )
+        bot_username = str(payload.get("bot_username") or "").strip()
+        if bot_username:
+            hh.register_bot_username(bot_username, force=False)
+        return _private_json(hh.active_telegram_bindings())
 
     @app.post("/internal/v1/telegram/invites/redeem")
     def redeem_telegram_invite(payload: dict[str, Any]) -> JSONResponse:
-        if not {"token", "telegram_user_id"} <= set(payload) or (
-            set(payload) - {"token", "telegram_user_id", "first_name", "username"}
-        ):
-            raise HTTPException(status_code=422, detail="invalid invite redeem request")
-        raw_token = payload.get("token")
-        tg_uid = payload.get("telegram_user_id")
-        first_name = str(payload.get("first_name") or "")[:128]
-        username = payload.get("username")
-        if (
-            not isinstance(raw_token, str)
-            or not isinstance(tg_uid, int)
-            or isinstance(tg_uid, bool)
-            or tg_uid < 1
-            or (username is not None and not isinstance(username, str))
-        ):
-            raise HTTPException(status_code=422, detail="invalid invite redeem parameters")
-        hh = _runtime_household_settings()
-        redeemed = hh.redeem_telegram_invite(
-            raw_token=raw_token,
-            telegram_user_id=tg_uid,
-            first_name=first_name,
-            username=username,
+        raw_token, tg_uid, first_name, username = _api_input("invite", payload)
+        redeemed = _runtime_household_settings().redeem_telegram_invite(
+            raw_token=raw_token, telegram_user_id=tg_uid, first_name=first_name, username=username,
         )
-        if redeemed is None:
-            return JSONResponse({"admitted": False}, headers={"Cache-Control": "no-store"})
-        return JSONResponse(redeemed, headers={"Cache-Control": "no-store"})
+        return _private_json({"admitted": False} if redeemed is None else redeemed)
 
     def _verify_telegram_bridge_hmac(request: Request) -> None:
         token_file = (
@@ -941,27 +768,15 @@ def create_app(
 
     @app.post("/internal/v1/telegram/vault/store")
     def store_telegram_vault_secret(payload: dict[str, Any], request: Request) -> JSONResponse:
-        if not {"telegram_user_id", "chat_id", "device_id", "secret_value"} <= set(payload) or (
-            set(payload) - {"telegram_user_id", "chat_id", "device_id", "secret_value", "message_deleted"}
-        ):
+        required = {"telegram_user_id", "chat_id", "device_id", "secret_value"}
+        if not required <= payload.keys() <= required | {"message_deleted"}:
             raise HTTPException(status_code=422, detail="invalid vault store request")
         _verify_telegram_bridge_hmac(request)
-        tg_uid = payload.get("telegram_user_id")
-        chat_id = str(payload.get("chat_id") or "").strip()
-        dev_id = str(payload.get("device_id") or "").strip()
-        secret_raw = payload.get("secret_value")
-        msg_deleted = payload.get("message_deleted", True)
-        if (
-            not isinstance(tg_uid, int)
-            or isinstance(tg_uid, bool)
-            or not isinstance(secret_raw, str)
-            or not isinstance(msg_deleted, bool)
-            or not dev_id
-            or not secret_raw.strip()
-        ):
-            raise HTTPException(status_code=422, detail="invalid vault store parameters")
+        tg_uid, chat_id, dev_id, secret_raw, msg_deleted = _api_input("vault", payload)
         hh = _runtime_household_settings()
-        if tg_uid != hh.owner_telegram_id or chat_id != str(hh.owner_telegram_id):
+        # Bind sender and private destination to the same current owner read.
+        owner = hh.owner_telegram_id
+        if tg_uid != owner or chat_id != str(owner):
             raise HTTPException(status_code=403, detail="Alleen het gezinshoofd mag geheimen in de kluis opslaan")
         from eva.application.home_proprioception import HomeProprioceptionManager
 
@@ -982,32 +797,20 @@ def create_app(
             f"🔐 Geheim veilig AES-256-GCM versleuteld opgeslagen in mijn kluis voor '{meta['device_id']}' "
             f"(buiten het taalmodel om; {delete_note})."
         )
-        return JSONResponse(
-            {"stored": True, "device_id": meta["device_id"], "reply_text": reply_text},
-            headers={"Cache-Control": "no-store"},
-        )
+        return _private_json({"stored": True, "device_id": meta["device_id"], "reply_text": reply_text})
 
     @app.post("/internal/v1/telegram/outbound-media/claim")
     def claim_telegram_outbound_media(payload: dict[str, Any], request: Request) -> JSONResponse:
-        if set(payload) != {"chat_id", "message_id"}:
+        if payload.keys() != {"chat_id", "message_id"}:
             raise HTTPException(status_code=422, detail="invalid outbound media claim")
         _verify_telegram_bridge_hmac(request)
-        chat_id = str(payload.get("chat_id") or "").strip()
-        msg_id = payload.get("message_id")
-        if not chat_id or not isinstance(msg_id, int) or isinstance(msg_id, bool) or msg_id < 1:
-            raise HTTPException(status_code=422, detail="invalid outbound media parameters")
-        hh = _runtime_household_settings()
-        if chat_id != str(hh.owner_telegram_id):
-            return JSONResponse({"has_photo": False}, headers={"Cache-Control": "no-store"})
-        from eva.application.outbound_media_claims import claim_telegram_outbound_photo
+        chat_id, msg_id = _api_input("media", payload)
+        claimed = None
+        if chat_id == str(_runtime_household_settings().owner_telegram_id):
+            from eva.application.outbound_media_claims import claim_telegram_outbound_photo
 
-        claimed = claim_telegram_outbound_photo(f"telegram:{chat_id}:{msg_id}")
-        if claimed is None:
-            return JSONResponse({"has_photo": False}, headers={"Cache-Control": "no-store"})
-        return JSONResponse(
-            {"has_photo": True, **claimed},
-            headers={"Cache-Control": "no-store"},
-        )
+            claimed = claim_telegram_outbound_photo(f"telegram:{chat_id}:{msg_id}")
+        return _private_json({"has_photo": False} if claimed is None else {"has_photo": True, **claimed})
 
     def goal_request(operation: str, payload: dict[str, Any], method: str) -> dict[str, Any]:
         try:
@@ -1055,7 +858,7 @@ def create_app(
         acknowledge = getattr(runtime, "acknowledge_proactive_expression", None)
         if not callable(acknowledge):
             raise HTTPException(status_code=501, detail="Proactive outbox unavailable")
-        if set(payload) != {"channel", "provider_message_id", "revision", "thread_id"}:
+        if payload.keys() != {"channel", "provider_message_id", "revision", "thread_id"}:
             raise HTTPException(status_code=422, detail="Proactive receipt is invalid")
         try:
             acknowledge(**payload)
