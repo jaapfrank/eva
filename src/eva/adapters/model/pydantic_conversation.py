@@ -1609,7 +1609,7 @@ class PydanticConversationModel:
         from eva.application.human_understanding import person_projection
         person_context, projected_ids = person_projection(memory)
         person_context.pop("contract", None)  # Internal schema identity is not the configured speaker's name.
-        remembered = native_text().prompt_memory(memory, projected_ids)
+        remembered = native_text().prompt_memory(memory, projected_ids, compact)
         style_mirror_section = (
             f"Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n{memory.style_mirror.strip()}\n\n"
             if memory.style_mirror is not None and memory.style_mirror.strip()

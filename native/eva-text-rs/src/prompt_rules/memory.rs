@@ -29,8 +29,11 @@ pub(super) fn prompt_identity(identity: &Obj<'_>, selected: bool) -> PyResult<St
         traits.extend(pack.getattr("temperament")?.extract::<Vec<String>>()?);
         let mut seen = HashSet::new();
         traits.retain(|s| seen.insert(s.clone()));
-        result +=
-            &format!("- Stem en temperament: {}\n- Humor: {}\n", traits.join(", "), field(&pack, "humour")?);
+        result += &format!(
+            "- Stem en temperament: {}\n- Humor: {}\n",
+            traits.join(", "),
+            field(&pack, "humour")?
+        );
     }
     result+=&format!("- Waarden: {}\n- Gespreksgrenzen: {}\n- Initiatief: {}\n- Vermijd zichtbaar deze systeemwoorden: {}\n- Klink als een karaktervolle huisgenoot en nooit als een formele klantenservice of stijve helpdesk.\n- Maximaal {} alinea's.\n\n",join("values",", ")?,join("conversation_boundaries","; ")?,join("initiative_preferences","; ")?,voice.getattr("forbidden_wording")?.extract::<Vec<String>>()?.join(", "),field(&voice,"maximum_paragraphs")?);
     Ok(result)
@@ -103,10 +106,14 @@ pub(super) fn prompt_profile(
     })
 }
 
-#[pyfunction]
-pub(super) fn prompt_memory(memory: &Obj<'_>, projected: &Obj<'_>) -> PyResult<Vec<String>> {
+#[pyfunction(signature = (memory, projected, compact=false))]
+pub(super) fn prompt_memory(memory: &Obj<'_>, projected: &Obj<'_>, compact: bool) -> PyResult<Vec<String>> {
     let py = memory.py();
     let mut out = Vec::new();
+    // Explanations are fixed host text. Every item still carries its own
+    // rank, time, trust, original text, truncation status and source evidence.
+    let mut explained = HashSet::new();
+    let mut note = |rule: &'static str| if !compact || explained.insert(rule) { rule } else { "" };
     let preference = memory.getattr("preference_hint")?;
     if preference.is_truthy()? {
         out.push(text(&preference)?);
@@ -142,9 +149,13 @@ pub(super) fn prompt_memory(memory: &Obj<'_>, projected: &Obj<'_>) -> PyResult<V
         let (label, historical) = if time.is_truthy()? {
             (format!("waargenomen {}", text(&time)?), "")
         } else {
-            ("oorspronkelijke brondatum onbekend".into(), UNDATED)
+            ("oorspronkelijke brondatum onbekend".into(), note(UNDATED))
         };
-        out.push(format!("- [rang {}; {label}; {trust}] {}{qualifier}{historical}", index + 1, data.trim()));
+        out.push(format!(
+            "- [rang {}; {label}; {trust}] {}{qualifier}{historical}",
+            index + 1,
+            data.trim()
+        ));
         let mut learning = get(value, "learning_context")?;
         if learning.is_instance_of::<PyDict>() {
             let provenance =
@@ -159,17 +170,18 @@ pub(super) fn prompt_memory(memory: &Obj<'_>, projected: &Obj<'_>) -> PyResult<V
                 Some(&kw),
             )?;
             out.push(format!(
-                "  Brongebonden voorlopige leercyclus (nieuwste herziening eerst): {}{PROVENANCE}",
-                encoded(&learning, false)?
+                "  Brongebonden voorlopige leercyclus (nieuwste herziening eerst): {}{}",
+                encoded(&learning, false)?,
+                note(PROVENANCE)
             ));
         }
         let sources = get(value, "observation_sources")?;
         if sources.is_instance_of::<PyList>() && sources.is_truthy()? {
-            out.push(format!("{SOURCES}{}{WEIGH}", encoded(&sources, false)?));
+            out.push(format!("{SOURCES}{}{}", encoded(&sources, false)?, note(WEIGH)));
         } else if !learning.is_truthy()? {
             let refs = get(value, "observation_source_refs")?;
             if refs.is_truthy()? {
-                out.push(format!("{REFERENCES}{}{SHARED}", encoded(&refs, false)?));
+                out.push(format!("{REFERENCES}{}{}", encoded(&refs, false)?, note(SHARED)));
             }
         }
         let original = get(value, "original_source")?;
@@ -183,9 +195,10 @@ pub(super) fn prompt_memory(memory: &Obj<'_>, projected: &Obj<'_>) -> PyResult<V
             let project =
                 if project.is_truthy()? { text(&project)? } else { "geen afzonderlijk project".into() };
             out.push(format!(
-                "  Oorspronkelijk bewaard privébericht op {}, project {project}: {}{fragment}{ORIGINAL}",
+                "  Oorspronkelijk bewaard privébericht op {}, project {project}: {}{fragment}{}",
                 original.get_item("occurred_at")?.extract::<String>()?,
-                original.get_item("text")?.extract::<String>()?
+                original.get_item("text")?.extract::<String>()?,
+                note(ORIGINAL)
             ));
         }
     }

@@ -26,16 +26,15 @@ wanneer welke werk werken willen worden zelf zien zoek zoeken actuele eerst auto
 bepaalde controleer gebruik geven gekoppelde invoer kies lijst manier nodig passende terug
 relevante enkele beheer zonder beperkte eigen eerder
 about action check could current data from help list make please read show task that this what when
-where which with work would your".split_whitespace().collect()
+where which with work would your"
+        .split_whitespace()
+        .collect()
 });
 pub(super) fn separator(c: char) -> bool {
     if c.is_ascii() {
         return !c.is_ascii_alphanumeric();
     }
-    !matches!(
-        c.general_category_group(),
-        GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
-    )
+    !matches!(c.general_category_group(), GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number)
 }
 
 // Use the interpreter's full Unicode case folding (e.g. Straße → strasse).
@@ -43,9 +42,7 @@ pub(super) fn folded(py: Python<'_>, s: &str) -> PyResult<String> {
     if s.is_ascii() {
         return Ok(s.to_ascii_lowercase());
     }
-    pyo3::types::PyString::new(py, s)
-        .call_method0("casefold")?
-        .extract()
+    pyo3::types::PyString::new(py, s).call_method0("casefold")?.extract()
 }
 
 fn words(py: Python<'_>, s: &str) -> PyResult<Terms> {
@@ -54,18 +51,13 @@ fn words(py: Python<'_>, s: &str) -> PyResult<Terms> {
 
 fn normalized_words(mut text: String) -> Terms {
     if !text.is_ascii() {
-        text = text
-            .nfkd()
-            .filter(|c| canonical_combining_class(*c) == 0)
-            .collect();
+        text = text.nfkd().filter(|c| canonical_combining_class(*c) == 0).collect();
     }
     text.split(separator)
         .filter(|t| {
             t.chars().count() >= 4
                 && !GENERIC.contains(t)
-                && !t
-                    .chars()
-                    .all(|c| c.general_category() == GeneralCategory::DecimalNumber)
+                && !t.chars().all(|c| c.general_category() == GeneralCategory::DecimalNumber)
         })
         .map(str::to_owned)
         .collect()
@@ -78,9 +70,7 @@ fn purposes(py: Python<'_>) -> PyResult<&'static Purposes> {
     if let Some(data) = DATA.get() {
         return Ok(data);
     }
-    let source = py
-        .import("eva.application.tool_vocabulary")?
-        .getattr("TOOL_PURPOSES")?;
+    let source = py.import("eva.application.tool_vocabulary")?.getattr("TOOL_PURPOSES")?;
     let data = source
         .cast::<PyDict>()?
         .iter()
@@ -114,10 +104,8 @@ fn overlap(py: Python<'_>, text: &str, query: &Terms) -> PyResult<Terms> {
 fn rank(text: &str, catalog: &Catalog<'_>) -> PyResult<Vec<String>> {
     let py = catalog.py();
     let lower = folded(py, text)?;
-    let ids: HashSet<_> = lower
-        .split(|c| c != '_' && c != '-' && separator(c))
-        .filter(|t| !t.is_empty())
-        .collect();
+    let ids: HashSet<_> =
+        lower.split(|c| c != '_' && c != '-' && separator(c)).filter(|t| !t.is_empty()).collect();
     let mut exact = Vec::new();
     for (name, _) in catalog.iter() {
         let name: &str = name.extract()?;
@@ -138,28 +126,20 @@ fn rank(text: &str, catalog: &Catalog<'_>) -> PyResult<Vec<String>> {
     let mut primary = Terms::new();
     for (name, tool) in catalog.iter() {
         let name: String = name.extract()?;
-        let purpose: Terms = purposes
-            .get(&name)
-            .map(|p| p.intersection(&query).cloned().collect())
-            .unwrap_or_default();
+        let purpose: Terms =
+            purposes.get(&name).map(|p| p.intersection(&query).cloned().collect()).unwrap_or_default();
         let title = overlap(py, &name, &query)?;
         let description = tool.getattr("description")?;
         let mut terms = overlap(py, description.extract()?, &query)?;
         terms.extend(title.iter().chain(&purpose).cloned());
         if !terms.is_empty() {
             primary.extend(purpose.iter().cloned());
-            hits.push(Hit {
-                name,
-                title,
-                purpose,
-                terms,
-            });
+            hits.push(Hit { name, title, purpose, terms });
         }
     }
     let mut frequency = HashMap::new();
     for hit in &mut hits {
-        hit.terms
-            .retain(|t| !primary.contains(t) || hit.title.contains(t) || hit.purpose.contains(t));
+        hit.terms.retain(|t| !primary.contains(t) || hit.title.contains(t) || hit.purpose.contains(t));
         for t in &hit.terms {
             *frequency.entry(t.clone()).or_insert(0usize) += 1;
         }
@@ -200,12 +180,7 @@ fn rank(text: &str, catalog: &Catalog<'_>) -> PyResult<Vec<String>> {
     }
     let mut independent = Vec::new();
     for (hit, score) in scores {
-        if score != best
-            && hit
-                .terms
-                .iter()
-                .any(|t| !covered.contains(t) && frequency[t] == 1)
-        {
+        if score != best && hit.terms.iter().any(|t| !covered.contains(t) && frequency[t] == 1) {
             independent.push(hit.name.clone());
         }
     }
@@ -247,25 +222,18 @@ fn specialist(text: &str, catalog: &Catalog<'_>, deferred: &Any<'_>) -> PyResult
         let Some(tool) = catalog.get_item(&name)? else {
             continue;
         };
-        let props = tool
-            .getattr("input_schema")?
-            .call_method1("get", ("properties", PyDict::new(tool.py())))?;
+        let props =
+            tool.getattr("input_schema")?.call_method1("get", ("properties", PyDict::new(tool.py())))?;
         let Ok(props) = props.cast::<PyDict>() else {
             continue;
         };
         let purpose = purposes.get(&name).cloned().unwrap_or_default();
         let mut options = purpose.clone();
         for field in ["action", "actie", "operation"] {
-            let Some(entry) = props
-                .get_item(field)?
-                .and_then(|v| v.cast_into::<PyDict>().ok())
-            else {
+            let Some(entry) = props.get_item(field)?.and_then(|v| v.cast_into::<PyDict>().ok()) else {
                 continue;
             };
-            let Some(values) = entry
-                .get_item("enum")?
-                .and_then(|v| v.cast_into::<PyList>().ok())
-            else {
+            let Some(values) = entry.get_item("enum")?.and_then(|v| v.cast_into::<PyList>().ok()) else {
                 continue;
             };
             for value in values.iter() {
@@ -275,8 +243,7 @@ fn specialist(text: &str, catalog: &Catalog<'_>, deferred: &Any<'_>) -> PyResult
             }
         }
         options.retain(|term| {
-            term.chars().count() >= 5
-                && (query.contains(term) || query.contains(&format!("{term}s")))
+            term.chars().count() >= 5 && (query.contains(term) || query.contains(&format!("{term}s")))
         });
         let found = (options.len(), options.intersection(&purpose).count());
         if found > best {
@@ -287,25 +254,15 @@ fn specialist(text: &str, catalog: &Catalog<'_>, deferred: &Any<'_>) -> PyResult
             winners.insert(name);
         }
     }
-    Ok(if winners.len() == 1 {
-        winners.into_iter().collect()
-    } else {
-        vec![]
-    })
+    Ok(if winners.len() == 1 { winners.into_iter().collect() } else { vec![] })
 }
 
 pub(super) fn verified(module: &Any<'_>, receipt: &Any<'_>) -> PyResult<bool> {
     let output = receipt.getattr("output")?;
     Ok(output.call_method1("get", ("status",))?.eq("verified")?
-        && !output
-            .call_method1("get", ("recoverable_read_error",))?
-            .is_truthy()?
-        && !module
-            .call_method1("negative_fields", (output,))?
-            .is_truthy()?
-        && !module
-            .call_method1("receipt_failures", (receipt,))?
-            .is_truthy()?)
+        && !output.call_method1("get", ("recoverable_read_error",))?.is_truthy()?
+        && !module.call_method1("negative_fields", (output,))?.is_truthy()?
+        && !module.call_method1("receipt_failures", (receipt,))?.is_truthy()?)
 }
 
 fn fresh_choices(
@@ -332,9 +289,7 @@ fn fresh_choices(
     let Ok(result) = result.cast::<PyDict>() else {
         return Ok(vec![]);
     };
-    if module
-        .call_method1("negative_fields", (result,))?
-        .is_truthy()?
+    if module.call_method1("negative_fields", (result,))?.is_truthy()?
         || (output.contains("status")? && !verified(module, completed)?)
     {
         return Ok(vec![]);
@@ -357,18 +312,14 @@ fn fresh_choices(
                     let Ok(row) = row.cast::<PyDict>() else {
                         continue;
                     };
-                    let Some(name) = row
-                        .get_item("name")?
-                        .and_then(|v| v.extract::<String>().ok())
-                    else {
+                    let Some(name) = row.get_item("name")?.and_then(|v| v.extract::<String>().ok()) else {
                         continue;
                     };
                     if !catalog.contains(&name)? {
                         continue;
                     }
-                    if let Some(guide) = row
-                        .get_item("guide_nl")?
-                        .filter(|v| v.is_instance_of::<pyo3::types::PyString>())
+                    if let Some(guide) =
+                        row.get_item("guide_nl")?.filter(|v| v.is_instance_of::<pyo3::types::PyString>())
                     {
                         if !terms.is_disjoint(&words(catalog.py(), guide.extract()?)?) {
                             guided.push(name)
@@ -382,6 +333,37 @@ fn fresh_choices(
         }
     }
     rank(text)
+}
+
+fn question_opening(text: &str) -> bool {
+    text.split_whitespace().next().is_some_and(|word| {
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "wie"
+                | "wat"
+                | "waar"
+                | "wanneer"
+                | "waarom"
+                | "hoe"
+                | "hoeveel"
+                | "welke"
+                | "what"
+                | "who"
+                | "where"
+                | "why"
+                | "how"
+        )
+    })
+}
+
+fn skill_match(history: &Any<'_>) -> PyResult<bool> {
+    let hint = history.py().import("eva.application.skill_guidance")?.getattr("SkillInputHint")?;
+    for entry in history.try_iter()? {
+        if entry?.get_type().is(&hint) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Presentation only. Authorization is bounded by the current descriptor set.
@@ -413,36 +395,37 @@ pub fn direct_tools(
     let module = py.import("eva.application.outcome_learning")?;
     let private = conversation.starts_with("dashboard:")
         || (conversation.starts_with("telegram:") && !conversation.starts_with("telegram:-"));
-    let pop = |name: &str| {
-        catalog
-            .call_method1("pop", (name, py.None()))
-            .map(|v| !v.is_none())
-    };
-    let pinned = (private || private_voice) && pop(BUILDER)?;
+    let pop = |name: &str| catalog.call_method1("pop", (name, py.None())).map(|v| !v.is_none());
+    // A private question can rank the builder like any other action. Preserve
+    // the direct path for calculations, trusted matches, and ongoing work.
+    let rank_builder = private
+        && !private_voice
+        && completed.is_none()
+        && !prior.is_truthy()?
+        && catalog.contains(BUILDER)?
+        && available.contains("discover_tools")?
+        && deferred.is_truthy()?
+        && !deferred.contains(BUILDER)?
+        && question_opening(text)
+        && !text.chars().any(char::is_numeric)
+        && !skill_match(history)?;
+    let pinned = (private || private_voice) && !rank_builder && pop(BUILDER)?;
     let older: Vec<_> = prior.try_iter()?.collect::<PyResult<_>>()?;
     let mut recent = Vec::new();
     for receipt in std::iter::once(completed).chain(older.iter().rev()) {
         if receipt.is_none() {
             continue;
         }
-        let name = receipt
-            .getattr("call")?
-            .getattr("name")?
-            .extract::<String>()?;
+        let name = receipt.getattr("call")?.getattr("name")?.extract::<String>()?;
         if pop(&name)? && verified(&module, receipt)? {
             recent.push(name);
         }
     }
-    let mut fresh = if catalog.is_empty() {
-        vec![]
-    } else {
-        fresh_choices(text, &catalog, completed, &module)?
-    };
+    let mut fresh =
+        if catalog.is_empty() { vec![] } else { fresh_choices(text, &catalog, completed, &module)? };
     if completed.is_none() && !prior.is_truthy()? {
         if private && fresh.len() < MAX_DIRECT {
-            let hint_type = py
-                .import("eva.application.tool_vocabulary")?
-                .getattr("RecentToolHint")?;
+            let hint_type = py.import("eva.application.tool_vocabulary")?.getattr("RecentToolHint")?;
             let mut hints = Vec::new();
             for entry in history.try_iter()? {
                 let item = entry?;
@@ -466,10 +449,7 @@ pub fn direct_tools(
         let call = completed.getattr("call")?;
         let name = call.getattr("name")?.extract::<String>()?;
         if recent.contains(&name)
-            && call
-                .getattr("arguments")?
-                .call_method1("get", ("operation",))?
-                .eq("read_status")?
+            && call.getattr("arguments")?.call_method1("get", ("operation",))?.eq("read_status")?
         {
             if let Some(next) = py
                 .import("eva.application.tool_vocabulary")?
@@ -583,10 +563,7 @@ pub fn compact_catalog<'p>(
     let mut used = HashSet::new();
     for receipt in receipts.try_iter()? {
         let receipt = receipt?;
-        let name = receipt
-            .getattr("call")?
-            .getattr("name")?
-            .extract::<String>()?;
+        let name = receipt.getattr("call")?.getattr("name")?.extract::<String>()?;
         if SEARCH.contains(&name.as_str()) {
             if !background {
                 return unchanged();
@@ -612,13 +589,27 @@ pub fn compact_catalog<'p>(
     // connector-only lookup cannot stand in for general tool discovery.
     let first = !background && search && preferred.is_some() && !receipts.is_truthy()?;
     // Only change the first presentation. Never remove ranked, unknown or stop tools.
-    let concise = first && question.and_then(|s| s.split_whitespace().next()).is_some_and(|word|
-        matches!(word.to_ascii_lowercase().as_str(), "wie" | "wat" | "waar" | "wanneer" | "waarom" |
-            "hoe" | "hoeveel" | "welke" | "what" | "who" | "where" | "why" | "how"));
-    let extra = |n: &str| concise && matches!(n, "connect_service" | "use_connector_tool" |
-        "manage_connected_services" | "discover_connector_tools" | "request_owner_connection" |
-        "use_vault_service" | "control_or_read_smart_home" | "start_background_research" |
-        "start_delegated_work" | "start_digital_work");
+    let concise = first && question.is_some_and(question_opening);
+    let extra = |n: &str| {
+        concise
+            && matches!(
+                n,
+                "connect_service"
+                    | "use_connector_tool"
+                    | "manage_connected_services"
+                    | "discover_connector_tools"
+                    | "request_owner_connection"
+                    | "use_vault_service"
+                    | "control_or_read_smart_home"
+                    | "start_background_research"
+                    | "start_delegated_work"
+                    | "start_digital_work"
+                    | BUILDER
+                    | "read_personal_source"
+                    | "beheer_wandscherm"
+                    | "create_bounded_durable_goal"
+            )
+    };
     let mut local = Vec::new();
     let mut kept = Vec::with_capacity(names.len());
     for name in names.iter().map(String::as_str) {
@@ -650,12 +641,7 @@ pub fn compact_catalog<'p>(
         } else {
             guidance += &format!(
                 "Deferred names include {}. ",
-                hidden
-                    .into_iter()
-                    .filter(|n| !used.contains(*n))
-                    .take(24)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                hidden.into_iter().filter(|n| !used.contains(*n)).take(24).collect::<Vec<_>>().join(", ")
             );
         }
     }

@@ -96,13 +96,22 @@ def phase_catalog(names, discoverable, receipts, preferred, background, context,
     offered, guidance = native_text().model_catalog(
         names, discoverable, receipts, preferred, background, turn, current_voice_context() is not None)
     if guidance and not receipts and preferred is not None and not background:
-        from eva.application.conversation_guidance import RESEARCH
+        from eva.application.conversation_guidance import RESEARCH, TELEGRAM
         from eva.application.independent_work import DIGITAL_WORK_GUIDANCE
-        from eva.application.skill_guidance import PUBLIC_CONNECTION_GUIDANCE, PRIVATE_LOGIN_GUIDANCE
+        from eva.application import skill_guidance as skills
 
-        # Only exact host rules for hidden actions. Keep user text, grants and task state.
-        rules = {"start_digital_work": DIGITAL_WORK_GUIDANCE, "start_background_research": RESEARCH,
-                 "use_vault_service": PUBLIC_CONNECTION_GUIDANCE, "request_owner_connection": PRIVATE_LOGIN_GUIDANCE}
-        skip = tuple(rule for name, rule in rules.items() if name in names and name not in offered)
-        context = tuple(line for line in visible_guidance(context, offered) if line not in skip)
+        # Only exact built-in rules. Typed SkillInputHint/SkillSummary values
+        # and ordinary task state survive even when the builder is deferred.
+        rules = {
+            "start_digital_work": (DIGITAL_WORK_GUIDANCE,),
+            "start_background_research": (RESEARCH,),
+            "use_vault_service": (skills.PUBLIC_CONNECTION_GUIDANCE,),
+            "request_owner_connection": (skills.PRIVATE_LOGIN_GUIDANCE,),
+            "send_telegram_message": (TELEGRAM,),
+            "build_and_run_capability": (skills.SKILL_GUIDANCE, skills.REUSE_GUIDANCE, skills.DEVELOPMENT_GUIDANCE),
+        }
+        hidden = set(names).difference(offered)
+        skip = {rule for name in hidden for rule in rules.get(name, ())}
+        context = tuple(line for line in visible_guidance(context, offered)
+                        if type(line) is not str or line not in skip)
     return offered, guidance, context
