@@ -1102,14 +1102,10 @@ def create_runtime_app() -> FastAPI:
         None
         if settings.background_tenant_id is None
         or settings.background_installation_id is None
-        else PostgresSensoryEventStore(
+        else PostgresSensoryEventStore.for_live_ingress(
             engine,
             tenant_id=settings.background_tenant_id,
             installation_id=settings.background_installation_id,
-            recovery_started_at=datetime.now(tz=UTC).replace(microsecond=0),
-            historical_group_size=16, buffer_home_assistant=True,
-            decision_lease_seconds=300,
-            max_historical_batch_age_seconds=1800,
             initiative_principal_id=settings.background_principal_id,
             initiative_authorizer=lambda: runtime._initiative_authority().policy(),
         )

@@ -804,17 +804,13 @@ def test_telegram_pairing_resumes_the_crash_between_request_and_waiting_state(
         "EVA-ABCDEFGHJKLM", 606, "606", pairing_expiry(NOW)
     )
     thread_id = "telegram-pairing-request:81003"
-    store._timeline.create_thread(  # noqa: SLF001
-        thread_id=thread_id,
-        checkpoint_id=f"{thread_id}:requested",
-        operation_id="telegram-pairing-request:81003",
-        occurred_at=NOW,
-        data=store._challenge_data(challenge, update_id=81003),  # noqa: SLF001
-        event_type="TELEGRAM_PAIRING_REQUESTED",
-        phase="pairing_requested",
-        status="active",
-    )
+    from unittest.mock import patch
 
+    # Use the real admission and fail exactly between the two durable writes.
+    with patch.object(store._timeline, "transition", side_effect=RuntimeError("power loss")):
+        with pytest.raises(RuntimeError, match="power loss"):
+            store.start(challenge, update_id=81003, now=NOW)
+    assert store._timeline.load(thread_id).phase == "pairing_requested"
     assert store.start(challenge, update_id=81003, now=NOW) == challenge
     assert store._timeline.load(thread_id).status == "waiting_for_proof"  # noqa: SLF001
 
