@@ -16,6 +16,7 @@ import tempfile
 
 DEFAULT_HTML_MODULES: tuple[str, ...] = (
     "src/eva/adapters/api/immersive_stage_html.py",
+    "src/eva/adapters/api/member_welcome_html.py",
     "src/eva/adapters/api/wall_dashboard_html.py",
     "src/eva/adapters/api/dashboard_holostage.py",
     "src/eva/adapters/api/appliance_wizard.py",

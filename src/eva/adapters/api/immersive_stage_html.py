@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from eva.adapters.api.member_welcome_html import MEMBER_WELCOME_HTML
-
 IMMERSIVE_STAGE_HTML = """<!doctype html>
 <html lang="nl">
 <head>
@@ -8111,4 +8109,4 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
 """
 
 
-__all__ = ["IMMERSIVE_STAGE_HTML", "MEMBER_WELCOME_HTML"]
+__all__ = ["IMMERSIVE_STAGE_HTML"]

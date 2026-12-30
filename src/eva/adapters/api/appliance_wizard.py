@@ -26,10 +26,8 @@ from eva.application.task_runtime import engine as _appliance_engine
 from eva.adapters.api.appliance_recovery import recovery_html, requests_html_document
 from eva.adapters.api.dashboard_work import is_private_work_path
 from eva.adapters.api.runtime_source import install_runtime_source_route
-from eva.adapters.api.immersive_stage_html import (
-    IMMERSIVE_STAGE_HTML,
-    MEMBER_WELCOME_HTML,
-)
+from eva.adapters.api.immersive_stage_html import IMMERSIVE_STAGE_HTML
+from eva.adapters.api.member_welcome_html import MEMBER_WELCOME_HTML
 from eva.adapters.api.wall_dashboard_html import WALL_DASHBOARD_HTML
 from eva.adapters.api.wall_wake import install_wall_wake, notice_local_wake
 from eva.application.appliance_setup import DASHBOARD_DOCUMENT_PATHS, ApplianceSetupPort
