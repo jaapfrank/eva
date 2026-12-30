@@ -111,7 +111,7 @@ class HomeAssistantProviderFactory:
         "providers/home_assistant_command_cache.py", "providers/learned_controls.py",
         "providers/control_intent.py", "providers/reading_intent.py", "providers/local_fact_route.py",
         "operations/spoken_fact_request.py", "operations/spoken_facts.py", "operations/spoken_numbers.py",
-        "operations/appliance_fastpath.py",
+        "operations/appliance_fastpath.py", "operations/home_zone.py",
         "adapters/connectors/home_assistant_context.py",
         "adapters/connectors/home_assistant_mcp.py",
         "providers/home_assistant_receipts.py", "providers/receipt_policies.py",

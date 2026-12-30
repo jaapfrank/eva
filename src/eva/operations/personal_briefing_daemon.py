@@ -20,6 +20,7 @@ from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.application.task_runtime import engine
 from eva.operations.appliance_fastpath import ha_list_all_states
 from eva.operations.doorbell_tts_ring import append_wall_proactive_alert
+from eva.operations.home_zone import zone_town
 from eva.operations.personal_calendar_routes import (
     DEFAULT_TZ_NAME,
     TravelRouteProvider,
@@ -181,6 +182,10 @@ class PersonalBriefingService:
                 except Exception:
                     states = []
         ha_weather, zone_home_name = engine().household_brief_states(states)
+        for row in states:
+            if isinstance(row, Mapping) and row.get("entity_id") == "zone.home":
+                zone_home_name = zone_town(row) or zone_home_name
+                break
         return states, ha_weather, zone_home_name
 
     def _ha_calendar_req(self) -> Callable[[str, str, float], tuple[int, bytes]] | None:
@@ -270,12 +275,15 @@ class PersonalBriefingService:
         mid, name, role = str(matched["member_id"]), str(matched.get("display_name") or "daar"), str(matched.get("role") or "gezin")
         prefs = self.get_member_preferences(mid)
         norm_kind = (kind or "dagoverzicht").strip().lower()
-        if norm_kind == "weer" and (role == "familie_extern" or str(matched.get("home_location") or "").strip()):
+        # Empty locations otherwise let the weather provider fall back to the household.
+        resident = role in {"gezinshoofd", "gezin"}
+        own_location = str(matched.get("home_location") or "").strip()
+        if not resident or (norm_kind == "weer" and own_location):
             ha_states, ha_weather, zone_home = [], None, ""
         else:
             ha_states, ha_weather, zone_home = self._ha_states_and_weather()
         home_loc = self.resolve_member_home_location(matched, members, zone_home_fallback=zone_home)
-        prefer_ha = role in {"gezinshoofd", "gezin"} and not str(matched.get("home_location") or "").strip()
+        prefer_ha = resident and not own_location
         weather = self.routes.fetch_weather_for_location(home_loc, ha_weather=ha_weather, prefer_ha=prefer_ha)
 
         events = [] if norm_kind == "weer" else self.collect_member_events(

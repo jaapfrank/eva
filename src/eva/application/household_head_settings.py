@@ -405,12 +405,18 @@ class HouseholdHeadSettings:
 
     def _member_command(self, sender, parsed, current):
         command, arg, _ = parsed
-        decision = engine().household_member_command(
-            self, self._read_readonly(current), sender, command, arg, current)
+        state = self._read_readonly(current)
+        decision = engine().household_member_command(self, state, sender, command, arg, current)
         if not isinstance(decision, dict):
             return decision
         from eva.operations.personal_briefing_daemon import PersonalBriefingService
         root = self.directory.parent.parent if self.directory.name == "model-providers" else self.directory.parent
+        if decision["kind"] == "home_zone":
+            from eva.operations.home_zone import configured_home_town
+            town = configured_home_town(root)
+            if self._read_readonly(current) != state:
+                return None
+            return f"Volgens de thuiszone van Home Assistant wonen we in {town}." if town else decision["fallback"]
         res = PersonalBriefingService(root).build_and_deliver_briefing(**decision)
         return str(res.get("text_nl") or "Geen overzicht beschikbaar.")
 

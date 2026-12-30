@@ -81,7 +81,9 @@ fn household_member_command<'p>(
     }
     let result = if arg.is_empty() {
         let loc = text(m, "home_location")?;
-        if loc.trim().is_empty() {
+        if loc.trim().is_empty() && matches!(kind.as_str(), HEAD | "gezin") {
+            return Ok(Some(map!(py,"kind"=>"home_zone","fallback"=>LOCATION_HELP)));
+        } else if loc.trim().is_empty() {
             LOCATION_HELP.into()
         } else {
             format!("Jouw ingestelde woonplaats is: {}", loc.trim())

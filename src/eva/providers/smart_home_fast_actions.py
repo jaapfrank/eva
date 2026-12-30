@@ -167,8 +167,23 @@ class SmartHomeFastActions:
         return house_lights.light_reply(turn, receipt)
 
     def active_context(self, turn: Any) -> tuple[str, ...]:
-        _ = turn
-        return ()
+        read = getattr(self._device_context, "home_zone", None)
+        if not callable(read) or getattr(turn.audience, "kind", None) != "private_person":
+            return ()
+        if not self.available_for(turn):
+            return ()
+        from eva.application.household_head_settings import HouseholdHeadSettings
+        from eva.operations.home_zone import zone_town
+        try:
+            ctx = HouseholdHeadSettings().build_turn_context(
+                principal_id=turn.principal_id, conversation_id=turn.conversation_id)
+        except (OSError, ValueError, RuntimeError):
+            return ()
+        if (not ctx["allowed"] or not ctx["member_id"] or ctx["speaker_role"] not in ("gezinshoofd", "gezin")
+                or ctx["home_location"] or ctx["person_principal_id"] != turn.principal_id):
+            return ()
+        town = zone_town(read())
+        return (f"Woonplaats van ons huishouden volgens de thuiszone van Home Assistant (BAG): {town}.",) if town else ()
 
     def conversation_instructions(self, turn: Any, available_names: tuple[str, ...]) -> tuple[str, ...]:
         if SMART_HOME_LIVE.name not in available_names or not self.available_for(turn):
