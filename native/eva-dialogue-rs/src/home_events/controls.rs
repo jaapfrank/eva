@@ -61,6 +61,11 @@ pub(super) fn fahrenheit(attrs: &Obj<'_>) -> PyResult<Option<bool>> {
     }
     Ok(Some(unit.unwrap_or(false)))
 }
+#[pyfunction]
+fn ha_climate_target(attrs: &Obj<'_>, celsius: f64) -> PyResult<Option<f64>> {
+    Ok(fahrenheit(attrs)?.map(|f| if f { (celsius * 18.0 + 320.0) / 10.0 } else { celsius }))
+}
+
 fn climate_degrees<'p>(attrs: &Obj<'p>, key: &str) -> PyResult<Obj<'p>> {
     let py = attrs.py();
     let value = field(attrs, key)?;
@@ -616,11 +621,9 @@ fn ha_single_plan<'p>(
                 ))?;
             }
             if let Some(t) = temp {
-                let t = match fahrenheit(&get(&row, "attributes")?)? {
-                    Some(true) => (t * 18.0 + 320.0) / 10.0,
-                    Some(false) => t,
-                    None => return Ok(row!(py,"status"=>"unavailable","operation"=>op,
-                                          "action_admitted"=>false,"reason"=>"temperature_unit").into_any()),
+                let Some(t) = ha_climate_target(&get(&row, "attributes")?, t)? else {
+                    return Ok(row!(py,"status"=>"unavailable","operation"=>op,
+                                   "action_admitted"=>false,"reason"=>"temperature_unit").into_any());
                 };
                 commands.append((
                     "/api/services/climate/set_temperature",
@@ -667,7 +670,7 @@ fn ha_single_plan<'p>(
     Ok((commands, kind, kwargs).into_pyobject(py)?.into_any())
 }
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    exports!(m, ha_route, ha_summary, ha_source_label, ha_presence, ha_admit_control)
+    exports!(m, ha_route, ha_climate_target, ha_summary, ha_source_label, ha_presence, ha_admit_control)
 }
 
 /// Bind exact entity reads to their original ID before ranking. Device lookup

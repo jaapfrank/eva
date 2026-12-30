@@ -163,7 +163,7 @@ def engine():
             "ha_catalog", "ha_change_matches", "ha_completion_candidates", "ha_condition_binding",
             "ha_condition_state", "ha_context_consume", "ha_context_delta", "ha_effect_args", "ha_effect_plan",
             "ha_effect_reply", "ha_family_responses", "ha_family_result", "ha_group_proof", "ha_history_result",
-            "ha_inbox_source", "ha_intent_history", "ha_inventory_admit", "ha_inventory_command",
+            "ha_climate_target", "ha_climate_readback", "ha_inbox_source", "ha_intent_history", "ha_inventory_admit", "ha_inventory_command",
             "ha_inventory_proof", "ha_mcp_discover", "ha_mcp_receipt", "ha_mcp_result", "ha_mcp_select",
             "ha_member_proof", "ha_member_state", "ha_presence", "ha_previous_silence", "ha_profile",
             "ha_profile_catalog", "ha_read_plan", "ha_read_proof", "ha_recheck_members", "ha_rechecked",

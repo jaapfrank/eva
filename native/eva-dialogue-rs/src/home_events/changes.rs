@@ -10,15 +10,18 @@ fn near(attrs: &Obj<'_>, key: &str, target: &Obj<'_>, factor: f64, tolerance: f6
     }
     Ok((value.extract::<f64>()? - target.extract::<f64>()? * factor).abs() <= tolerance)
 }
-fn temperature_matches(before: &Obj<'_>, attrs: &Obj<'_>, target: &Obj<'_>) -> PyResult<bool> {
+#[pyfunction]
+fn ha_climate_readback(source: &Obj<'_>, attrs: &Obj<'_>, sent: f64) -> PyResult<(bool, Option<f64>)> {
+    // The local voice route historically allows a quarter-degree Celsius tolerance.
+    climate_readback(source, attrs, sent, 0.25)
+}
+fn climate_readback(source: &Obj<'_>, attrs: &Obj<'_>, sent: f64, tolerance_c: f64) -> PyResult<(bool, Option<f64>)> {
     use super::controls::fahrenheit;
-    let source = get(before, "attributes")?;
-    let Some(sent_f) = fahrenheit(&source)? else { return Ok(false) };
-    let Some(read_f) = fahrenheit(attrs)? else { return Ok(false) };
+    let Some(sent_f) = fahrenheit(source)? else { return Ok((false, None)) };
+    let Some(read_f) = fahrenheit(attrs)? else { return Ok((false, None)) };
     if sent_f && !attrs.contains("temperature_unit")? && !attrs.contains("unit_of_measurement")? {
-        return Ok(false);
+        return Ok((false, None));
     }
-    let sent = target.extract::<f64>()?;
     let expected = match (sent_f, read_f) {
         (true, false) => (sent - 32.0) / 1.8,
         (false, true) => (sent * 18.0 + 320.0) / 10.0,
@@ -26,25 +29,30 @@ fn temperature_matches(before: &Obj<'_>, attrs: &Obj<'_>, target: &Obj<'_>) -> P
     };
     let actual = field(attrs, "temperature")?;
     if !actual.is_exact_instance_of::<PyFloat>() && !actual.is_exact_instance_of::<PyInt>() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let actual = actual.extract::<f64>()?;
-    if (actual - expected).abs() <= 0.01 {
-        return Ok(true);
+    if !actual.is_finite() || !expected.is_finite() {
+        return Ok((false, None));
+    }
+    let degrees = Some(if read_f { (actual - 32.0) / 1.8 } else { actual });
+    let tolerance = if read_f || sent_f { 0.01 } else { tolerance_c };
+    if (actual - expected).abs() <= tolerance {
+        return Ok((true, degrees));
     }
     // A precise setpoint must not be confirmed by an unchanged nearby integer.
-    if !read_f || !expected.is_finite() || actual != expected.round() {
-        return Ok(false);
+    if !read_f || actual != expected.round() {
+        return Ok((false, degrees));
     }
-    for state in [&source, attrs] {
+    for state in [source, attrs] {
         if state.contains("target_temp_step")? {
             let step = field(state, "target_temp_step")?;
             if step.is_instance_of::<PyBool>() || step.extract::<f64>().ok() != Some(1.0) {
-                return Ok(false);
+                return Ok((false, degrees));
             }
         }
     }
-    Ok(true)
+    Ok((true, degrees))
 }
 fn changed(old: &Obj<'_>, new: &Obj<'_>) -> PyResult<bool> {
     if !new.is_truthy()? || new.eq("unknown")? || new.eq("unavailable")? || new.eq(old)? {
@@ -79,7 +87,8 @@ fn ha_change_matches(before: &Obj<'_>, after: &Obj<'_>, service: &str, body: &Ob
         "climate" => {
             return Ok((!body.contains("hvac_mode")? || get(body, "hvac_mode")?.eq(state)?)
                 && (!body.contains("temperature")?
-                    || temperature_matches(before, &attrs, &body.get_item("temperature")?)?))
+                    || climate_readback(&get(before, "attributes")?, &attrs,
+                                        body.get_item("temperature")?.extract()?, 0.01)?.0))
         }
         "media_player" => {
             return Ok(match service {
@@ -247,5 +256,5 @@ fn ha_verify_changes<'p>(
     }
 }
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    exports!(m, ha_change_matches, ha_verify_changes)
+    exports!(m, ha_change_matches, ha_climate_readback, ha_verify_changes)
 }
