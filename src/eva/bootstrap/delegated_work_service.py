@@ -72,15 +72,13 @@ from eva.adapters.postgres.delegated_work import (
 )
 from eva.adapters.postgres.connection import sqlalchemy_postgres_dsn
 from eva.adapters.postgres.operational_timeline import (
-    TimelineScope,
-    external_timeline_scope,
+    TimelineScope, TIMELINE_SCHEMA as _SCHEMA_HEAD,
+    external_timeline_scope, require_timeline_schema,
 )
 from eva.adapters.credentials.runtime_files import read_runtime_secret_file
 from eva.operations.delegated_work_worker import ChildRunner, DelegatedWorkWorker
 from eva.bootstrap.worker_liveness import MAX_WORKER_LANES
 
-# Timeline reads select the generated lookup key as of this migration.
-_SCHEMA_HEAD = "4e_0017_model_lookup"
 
 
 def _provider_release() -> DelegatedWorkReleaseSelector:
@@ -306,12 +304,7 @@ def _probe_live_worker_health(
 
     try:
         validate_delegated_model_access_lease(lease_file)
-        with engine.connect() as connection:
-            revision = connection.scalar(
-                sa.text("SELECT version_num FROM public.eva_alembic_version")
-            )
-            if revision != _SCHEMA_HEAD:
-                raise RuntimeError("delegated worker schema head differs")
+        require_timeline_schema(engine)
         key = _compute_health_cache_key(lease_file=lease_file, dsn_file=dsn_file)
         _write_health_cache_atomic(cache_file, key)
         return True
@@ -622,6 +615,7 @@ async def serve_delegated_work_service(
     )
     try:
         require_restore_activation(engine)
+        require_timeline_schema(engine)
         workers = []
         native_slots = []
         selective = (selected.native_mode == "drain" and not once
@@ -800,12 +794,7 @@ def check_openai_delegated_work(
             digital = build_digital_runner(runtime_settings,
                 PostgresDelegatedWorkStore(engine, selected.service.scope), household_authority=household_authority)
             digital.profile.release  # Validate exact source pins without a model request.
-        with engine.connect() as connection:
-            revision = connection.scalar(
-                sa.text("SELECT version_num FROM public.eva_alembic_version")
-            )
-            if revision != _SCHEMA_HEAD:
-                raise RuntimeError("delegated worker schema head differs")
+        require_timeline_schema(engine)
         if use_cache and cache_key:
             with suppress(OSError):
                 _write_health_cache_atomic(cache_file, cache_key)

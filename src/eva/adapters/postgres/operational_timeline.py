@@ -23,6 +23,15 @@ from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
 
 living_metadata = sa.MetaData()
+TIMELINE_SCHEMA = "4e_0017_model_lookup"
+
+
+def require_timeline_schema(engine: Engine) -> None:
+    """Check before a worker constructs a plan or the core accepts traffic."""
+    with engine.connect() as connection:
+        if connection.scalar(sa.text("SELECT version_num FROM public.eva_alembic_version")) != TIMELINE_SCHEMA:
+            raise RuntimeError("timeline schema head differs; migrate before starting Eva")
+
 
 operational_events = sa.Table(
     "operational_events",

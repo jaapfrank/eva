@@ -2,11 +2,12 @@
 from dataclasses import replace
 from uuid import uuid4
 
+import pytest
 import sqlalchemy as sa
 from alembic import command
 
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
-from eva.adapters.postgres.operational_timeline import TimelineScope
+from eva.adapters.postgres.operational_timeline import TimelineScope, require_timeline_schema
 from tests.postgres.test_conversation_usage_journal import _turn
 from tests.postgres.test_timeline_type_time_index import config, upgrade
 from tests.postgres.test_scheduled_failure_return import database  # noqa: F401
@@ -19,7 +20,10 @@ def test_forward_migration_and_long_common_prefix(database):  # noqa: F811
     second = replace(first, message_id="é" * 120 + "2")
     journal._begin_model_request(first)
     command.downgrade(config(database), "4e_0016_sensor_inbox")
+    with pytest.raises(RuntimeError, match="schema head differs"):
+        require_timeline_schema(database)
     assert upgrade(database).final_revision == "4e_0017_model_lookup"
+    require_timeline_schema(database)
     assert journal.model_usage(first).model_attempts == 1
     assert journal.model_usage(second).model_attempts is None
     journal._begin_model_request(second)
