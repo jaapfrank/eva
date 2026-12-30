@@ -22,9 +22,6 @@ from eva.adapters.postgres.action_chain_ledger import (
     plan_steps,
 )
 from eva.adapters.postgres.catalog import metadata
-from eva.adapters.postgres.operational_timeline import (
-    transition_timeline_thread,
-)
 from eva.adapters.postgres.action_chain_validation_common import (
     authority_rows, capability_models, chain_checkpoint,
     select_scoped,
@@ -181,7 +178,6 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                 raise ActionChainEffectConflict("effect lease is stale or expired")
 
             ready_revision = 1 if not stored_step.dependency_step_ids else 2
-            running_revision = ready_revision + 1
             frozen_payload_sha256 = canonical_sha256(action.arguments)
             idempotency_key = f"action-chain:{expected_intent_id}:effect:v1"
             intent = EffectIntent(
@@ -203,6 +199,7 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                 deadline=chain.plan.deadline,
             )
             payload = intent.model_dump(mode="json")
+            intent_digest = canonical_sha256(intent)
             connection.execute(
                 sa.insert(effect_intents).values(
                     tenant_id=self._scope_value.tenant_id,
@@ -229,7 +226,7 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                     policy_pack_sha256=bytes.fromhex(chain.plan.policy_sha256),
                     deadline=_parse_timestamp(intent.deadline),
                     payload=payload,
-                    payload_sha256=bytes.fromhex(canonical_sha256(intent)),
+                    payload_sha256=bytes.fromhex(intent_digest),
                     revision=1,
                     retention_policy_id=chain.retention_policy_id,
                     retention_until=chain.retention_until,
@@ -238,24 +235,12 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                 )
             )
             step_update = connection.execute(
-                sa.update(plan_steps)
-                .where(
-                    plan_steps.c.tenant_id == self._scope_value.tenant_id,
-                    plan_steps.c.installation_id == self._scope_value.installation_id,
-                    plan_steps.c.plan_step_id == claim.plan_step_id,
+                self._step_update(claim.plan_step_id, "ready", ready_revision, now).where(
                     plan_steps.c.plan_id == claim.plan_id,
-                    plan_steps.c.state == "ready",
                     plan_steps.c.read_intent_id.is_(None),
                     plan_steps.c.effect_intent_id.is_(None),
                     plan_steps.c.outcome_ref.is_(None),
-                    plan_steps.c.revision == ready_revision,
-                )
-                .values(
-                    state="running",
-                    effect_intent_id=expected_intent_id,
-                    revision=running_revision,
-                    updated_at=now,
-                )
+                ).values(state="running", effect_intent_id=expected_intent_id)
             )
             if step_update.rowcount != 1:
                 raise ActionChainEffectConflict(
@@ -269,7 +254,7 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                 "claim_token_sha256": claim.token_sha256,
                 "connector_binding_id": str(authority.connector_binding_id),
                 "effect_intent_id": str(expected_intent_id),
-                "effect_intent_payload_sha256": canonical_sha256(intent),
+                "effect_intent_payload_sha256": intent_digest,
                 "frozen_payload_sha256": frozen_payload_sha256,
                 "idempotency_key": idempotency_key,
                 "logical_step_key": claim.logical_step_key,
@@ -280,19 +265,12 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                 chain.plan, claim.logical_step_key
             )
             child_checkpoint = chain_checkpoint(connection, self._scope_value, child_operation_id, lock=True)
-            transition_timeline_thread(
-                connection,
-                self._scope_value,
-                thread_id=child_operation_id,
-                expected_revision=int(child_checkpoint.revision),
-                checkpoint_id=f"checkpoint:{child_operation_id}:effect-prepared",
+            self._record_step(
+                connection, chain, child_checkpoint, "effect-prepared", now,
                 phase="action_chain_effect_prepared",
                 status="waiting_for_proof",
                 event_type="ACTION_CHAIN_EFFECT_INTENT_PREPARED",
-                occurred_at=now,
                 data=event_data,
-                operation_id=child_operation_id,
-                deadline=_parse_timestamp(chain.plan.deadline),
                 retry_count=int(child_checkpoint.retry_count),
                 last_error_fingerprint=(
                     None
@@ -301,11 +279,7 @@ class PostgresActionChainEffectPreparer(PostgresActionChainStore):
                 ),
             )
             write_action_chain_attention(
-                connection,
-                self._scope_value,
-                chain,
-                attention_row,
-                state="waiting",
+                connection, self._scope_value, chain, attention_row, state="waiting",
                 now=now,
                 root_event_type="ACTION_CHAIN_EFFECT_INTENT_PREPARED",
                 root_status="active",

@@ -11,6 +11,7 @@ from .base import (
     Identifier,
     JsonValue,
     MimeType,
+    PositiveInt32,
     Sha256,
     ShortText,
     Timestamp,
@@ -100,7 +101,7 @@ class ConnectorEnvelope(Version1Contract):
     request_id: Identifier
     correlation_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     connector_id: Identifier
     connector_binding_id: Identifier
     capability_id: Identifier

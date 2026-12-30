@@ -155,3 +155,24 @@ def test_unresolved_request_cannot_be_rebound_to_another_original_source():
     component.spec.source_ingress_sha256 = "e" * 64
     with pytest.raises(ConversationConflict, match="source binding differs"):
         component.pending(component.source, step_index=3)
+
+
+def test_repair_replay_keeps_exact_historical_source_and_step_hashes():
+    from unittest.mock import Mock
+
+    component, calls = adapter()
+    spec = component.spec
+    spec.generation = 1
+    spec.grant = SimpleNamespace(maximum_tool_calls=8)
+    base = {"execution": spec.execution_id, "source": spec.source.model_dump(mode="json")}
+    expected = ["component-draft:" + canonical_sha256({**base, "step": i}) for i in range(4)]
+    call = ConversationActionCall("repair", REPAIR, {"action": "submit"})
+    component.execute(component.source, call, step_index=3)
+    assert calls[0]["request_id"] == canonical_sha256({**base, "step": 3, "action": "submit"})
+    assert calls[0]["scope_sha256"] == canonical_sha256(vars(component.source))
+    assert tuple(component.timeline.rows) == (expected[3],)
+    spec.source.model_dump = Mock(wraps=spec.source.model_dump)
+    component.timeline.existing_threads = Mock(return_value=())
+    assert component._prior_proposal(4) is None
+    component.timeline.existing_threads.assert_called_once_with(expected)
+    spec.source.model_dump.assert_called_once_with(mode="json")

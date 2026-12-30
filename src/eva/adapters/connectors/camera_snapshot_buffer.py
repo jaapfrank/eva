@@ -14,19 +14,13 @@ import json
 import os
 from pathlib import Path
 import re
-from importlib import import_module
 from eva.adapters.local_tokenizer import native_text
 import threading
 from typing import Any, Iterator
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows local test fallback
-    fcntl = None  # type: ignore[assignment]
-
 from eva.adapters.connectors.camera_observer import HomeAssistantCameraDiscovery
 from eva.adapters.connectors.home_assistant_camera import CameraSnapshot, HomeAssistantCameraSource
-from eva.operations.private_file_owner import replace_private_bytes
+from eva.private_files import private_lock, private_reader, read_private_bytes, replace_private_bytes
 from eva.data_paths import LEGACY_RUNTIME_ROOT, configured_data_dir, model_provider_dir
 
 
@@ -36,7 +30,14 @@ def _read_secret_file(path_value: str) -> str:
         return ""
     return path.read_text(encoding="utf-8").strip()
 
+_INDEX_LIMIT = 4_194_304
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def camera_file_matches(path: Path, digest: str) -> bool:
+    """Check the current file, never rely on a prior capture or index hash alone."""
+    with private_reader(path, 2_097_152) as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == digest
 
 
 class CameraSnapshotRingBuffer:
@@ -73,41 +74,29 @@ class CameraSnapshotRingBuffer:
         self._lock_path = self.directory / ".buffer.lock"
         self._lock = threading.RLock()
 
-    def _ensure_dir(self) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.directory, 0o700)
-        except OSError:
-            pass
-
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        with self._lock:
-            self._ensure_dir()
-            if fcntl is None:
-                yield
-                return
-            fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                yield
-            finally:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
+        with self._lock, private_lock(self._lock_path):
+            yield
 
     def _write_private_bytes(self, path: Path, payload: bytes) -> None:
-        replace_private_bytes(path, payload, sync="required")
+        replace_private_bytes(path, payload, sync="required", reject_symlink=True)
 
-    def _load_entries_unlocked(self, *, now: datetime) -> list[dict[str, Any]]:
+    def _window_unlocked(
+        self, *, now: datetime, incoming: dict[str, Any] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str], bool]:
         try:
-            raw = json.loads(self._index_path.read_text(encoding="utf-8"))
-        except Exception:
-            return []
-        items = raw.get("items") if isinstance(raw, dict) else None
-        if not isinstance(items, list):
-            return []
+            raw = json.loads(read_private_bytes(self._index_path, _INDEX_LIMIT))
+            if (not isinstance(raw, dict) or not isinstance(raw.get("items"), list)
+                    or raw.get("contract", "EvaCameraSnapshotBuffer/v1") != "EvaCameraSnapshotBuffer/v1"):
+                raise ValueError("invalid camera index")
+            items = raw["items"]
+        except FileNotFoundError:
+            items = []
+        except (OSError, ValueError, RecursionError):
+            if incoming is not None:
+                raise  # Never replace an unreadable archive or publish an untracked image.
+            return [], [], False
 
         def fresh(stamp: str) -> bool | None:
             try:
@@ -118,12 +107,17 @@ class CameraSnapshotRingBuffer:
                 captured = captured.replace(tzinfo=UTC)
             return (now - captured).total_seconds() <= self.ttl_seconds
 
-        kept, expired = import_module("eva_text_rs").snapshot_window(
-            items, self.directory, self.max_items, fresh)
-        for name in expired:
-            self._evict(name)
-        if len(kept) != len(items):
+        kept, expired = native_text().snapshot_window(
+            items, self.directory, self.max_items, fresh, incoming,
+        )
+        return kept, expired, len(kept) != len(items)
+
+    def _load_entries_unlocked(self, *, now: datetime) -> list[dict[str, Any]]:
+        kept, expired, changed = self._window_unlocked(now=now)
+        if changed:
             self._save_entries_unlocked(kept)
+            for name in expired:
+                self._evict(name)
         return kept
 
     def _evict(self, name: str) -> None:
@@ -134,10 +128,10 @@ class CameraSnapshotRingBuffer:
 
     def _save_entries_unlocked(self, items: list[dict[str, Any]]) -> None:
         doc = {"contract": "EvaCameraSnapshotBuffer/v1", "items": items}
-        self._write_private_bytes(
-            self._index_path,
-            (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
-        )
+        encoded = (json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(encoded) > _INDEX_LIMIT:
+            raise ValueError("camera index too large")
+        self._write_private_bytes(self._index_path, encoded)
 
     def record_snapshot(
         self,
@@ -155,15 +149,30 @@ class CameraSnapshotRingBuffer:
         entry = native_text().camera_record(
             snapshot, area_id or "", camera_label or "", event_occurred_at or "", scene_description or "", source_kind, stamp,
         )
-        filename, snap_id = entry["filename"], entry["snapshot_id"]
         with self._locked():
-            existing = self._load_entries_unlocked(now=ts)
-            self._write_private_bytes(self.directory / filename, snapshot.data)
-            updated = [entry, *(row for row in existing if row["snapshot_id"] != snap_id)]
-            if len(updated) > self.max_items:
-                self._evict(updated.pop()["filename"])
-            self._save_entries_unlocked(updated)
-        return dict(entry)
+            kept, expired, _ = self._window_unlocked(now=ts, incoming=entry)
+            path = self.directory / entry["filename"]
+            # Repeated stills update their metadata but need no second fsync
+            # of identical image bytes. Repair corrupt or truncated files.
+            created = False
+            try:
+                unchanged = camera_file_matches(path, entry["image_sha256"])
+            except FileNotFoundError:
+                created, unchanged = True, False
+            except ValueError:
+                unchanged = False
+            if not unchanged:
+                self._write_private_bytes(path, snapshot.data)
+            try:
+                self._save_entries_unlocked(kept)
+            except BaseException:
+                if created:
+                    self._evict(entry["filename"])
+                raise
+            # No previous file can be evicted until its replacement index is durable.
+            for name in expired:
+                self._evict(name)
+        return entry
 
     def list_recent(
         self,
@@ -194,18 +203,17 @@ class CameraSnapshotRingBuffer:
             if not selected_rows:
                 return None
             selected = selected_rows[0]
-            file_path = self.directory / str(selected["filename"])
+            file_path = self.directory / selected.pop("filename")
             try:
-                raw_bytes = file_path.read_bytes()
-            except OSError:
+                raw_bytes = read_private_bytes(file_path, 2_097_152)
+            except (OSError, ValueError):
                 return None
         expected_sha = selected.get("image_sha256")
         if not isinstance(expected_sha, str) or not _SHA256_RE.match(expected_sha):
             return None
         if hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
             return None
-        meta = {k: v for k, v in selected.items() if k != "filename"}
-        return meta, raw_bytes
+        return selected, raw_bytes
 
 
 def _fetch_ha_state_cameras(base_url: str, token: str) -> dict[str, str]:
@@ -229,10 +237,13 @@ def discover_configured_cameras() -> list[dict[str, Any]]:
         token = _read_secret_file(token_file)
         if not token:
             return []
-        state_labels = _fetch_ha_state_cameras(base_url, token)
+        state_labels: dict[str, str] = {}
         try:
-            devices = HomeAssistantCameraDiscovery(base_url=base_url, token=token).discover().devices
+            # One authenticated get_states frame serves registry joins and
+            # independent camera labels, including cameras without a trigger.
+            devices = HomeAssistantCameraDiscovery(base_url=base_url, token=token).discover(labels=state_labels).devices
         except Exception:
+            state_labels = _fetch_ha_state_cameras(base_url, token)
             devices = ()
         return native_text().camera_devices(devices, state_labels)
     except Exception:

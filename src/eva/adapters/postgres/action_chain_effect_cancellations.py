@@ -10,7 +10,6 @@ from __future__ import annotations
 from eva.contracts.timestamps import (
     format_normalized_utc_timestamp as _format_timestamp,
 )
-from eva.contracts.timestamps import parse_utc_timestamp as _parse_timestamp
 from eva.contracts.timestamps import require_utc_second as _require_utc_second
 
 from dataclasses import dataclass
@@ -21,21 +20,16 @@ from uuid import UUID
 import sqlalchemy as sa
 from eva.adapters.postgres.scope import _ScopedIds
 
-from eva.adapters.postgres.action_chain_validation_common import chain_checkpoint, select_scoped
+from eva.adapters.postgres.action_chain_validation_common import chain_checkpoint, latest_event, select_scoped
 
 from eva.adapters.postgres.action_chain_effects import ActionChainEffectConflict
 from eva.adapters.postgres.action_chain_ledger import (
     PostgresActionChainStore,
-    attention_items,
     plan_steps,
 )
-from eva.adapters.postgres.action_chain_leases import write_action_chain_attention
+from eva.adapters.postgres.action_chain_leases import _locked_attention, write_action_chain_attention
 from eva.adapters.postgres.catalog import metadata
-from eva.adapters.postgres.operational_timeline import (
-    TimelineScope,
-    operational_events,
-    transition_timeline_thread,
-)
+from eva.adapters.postgres.operational_timeline import TimelineScope
 from eva.application.action_chain import action_chain_step_operation_id
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.execution import EffectAttempt, EffectIntent
@@ -151,13 +145,7 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
             operation_id = action_chain_step_operation_id(
                 chain.plan, step_row.logical_step_key
             )
-            latest = connection.execute(
-                select_scoped(operational_events, self._scope_value).where(
-                    operational_events.c.thread_id == operation_id,
-                )
-                .order_by(operational_events.c.sequence.desc())
-                .limit(1)
-            ).one()
+            latest = connection.execute(latest_event(self._scope_value, operation_id)).one()
             expected_event = (
                 "ACTION_CHAIN_EFFECT_INTENT_PREPARED"
                 if cancellation_stage == "prepared"
@@ -167,6 +155,7 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
                 return CancelledActionChainEffect("already_dispatched", intent)
 
             cancelled = intent.model_copy(update={"state": "cancelled"})
+            intent_digest = canonical_sha256(cancelled)
             expected_revision = int(intent_row.revision)
             intent_update = connection.execute(
                 sa.update(effect_intents)
@@ -181,26 +170,15 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
                 .values(
                     state="cancelled",
                     payload=cancelled.model_dump(mode="json"),
-                    payload_sha256=bytes.fromhex(canonical_sha256(cancelled)),
+                    payload_sha256=bytes.fromhex(intent_digest),
                     revision=expected_revision + 1,
                     updated_at=now,
                 )
             )
             step_update = connection.execute(
-                sa.update(plan_steps)
-                .where(
-                    plan_steps.c.tenant_id == self._scope_value.tenant_id,
-                    plan_steps.c.installation_id == self._scope_value.installation_id,
-                    plan_steps.c.plan_step_id == step_row.plan_step_id,
+                self._step_update(step_row.plan_step_id, "running", step_row.revision, now).where(
                     plan_steps.c.effect_intent_id == effect_intent_id,
-                    plan_steps.c.state == "running",
-                    plan_steps.c.revision == step_row.revision,
-                )
-                .values(
-                    state="cancelled",
-                    revision=int(step_row.revision) + 1,
-                    updated_at=now,
-                )
+                ).values(state="cancelled")
             )
             if intent_update.rowcount != 1 or step_update.rowcount != 1:
                 raise ActionChainEffectCancellationConflict("effect cancellation raced")
@@ -221,42 +199,22 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
                     None if not attempts else str(attempts[0].effect_attempt_id)
                 ),
                 "effect_intent_id": str(effect_intent_id),
-                "effect_intent_payload_sha256": canonical_sha256(cancelled),
+                "effect_intent_payload_sha256": intent_digest,
                 "logical_step_key": step_row.logical_step_key,
                 "owner_principal_id": str(cancellation_owner.principal_id),
                 "plan_id": str(chain.plan_id),
                 "plan_step_id": str(step_row.plan_step_id),
                 "principal_binding_id": str(cancellation_owner.principal_binding_id),
             }
-            transition_timeline_thread(
-                connection,
-                self._scope_value,
-                thread_id=operation_id,
-                expected_revision=int(checkpoint.revision),
-                checkpoint_id=f"checkpoint:{operation_id}:effect-cancelled",
-                phase="action_chain_effect_cancelled",
-                status="completed",
-                event_type="ACTION_CHAIN_EFFECT_CANCELLED",
-                occurred_at=now,
-                data=cancellation_context,
-                operation_id=operation_id,
-                deadline=_parse_timestamp(chain.plan.deadline),
-                retry_count=int(checkpoint.retry_count),
-                last_error_fingerprint=None,
+            self._record_step(
+                connection, chain, checkpoint, "effect-cancelled", now,
+                phase="action_chain_effect_cancelled", status="completed", event_type="ACTION_CHAIN_EFFECT_CANCELLED",
+                data=cancellation_context, retry_count=int(checkpoint.retry_count), last_error_fingerprint=None,
             )
-            attention_row = connection.execute(
-                select_scoped(attention_items, self._scope_value).where(
-                    attention_items.c.attention_id
-                    == UUID(chain.attention.attention_id),
-                )
-                .with_for_update()
-            ).one()
+            attention_row = _locked_attention(connection, self._scope_value, UUID(chain.attention.attention_id),
+                                              required=True)
             write_action_chain_attention(
-                connection,
-                self._scope_value,
-                chain,
-                attention_row,
-                state="completed",
+                connection, self._scope_value, chain, attention_row, state="completed",
                 now=now,
                 reason="Actie door eigenaar geannuleerd.",
                 root_event_type="ACTION_CHAIN_EFFECT_CANCELLED",

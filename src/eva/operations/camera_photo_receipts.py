@@ -15,7 +15,8 @@ from pathlib import Path
 import re
 import stat
 
-from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer, camera_file_matches
+from eva.private_files import read_private_bytes as _read
 from eva.adapters.local_tokenizer import native_text
 
 UNLINKED_PHOTO = "Camerafoto van Eva (geen geldige koppeling)"
@@ -27,16 +28,6 @@ _INVALID = (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowEr
 
 def _hash(*parts: str) -> str:
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
-
-
-def _read(path: Path, maximum: int = 262144) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
-                or info.st_uid != os.getuid() or info.st_size > maximum):
-            raise ValueError("invalid private file")
-        return stream.read(maximum + 1)
 
 
 def _root(ring: CameraSnapshotRingBuffer) -> Path:
@@ -61,24 +52,25 @@ def _current(root: Path, chat_id: str) -> str | None:
 
 def _rows(root: Path, now: int, ttl: int) -> list[dict]:
     try:
-        rows = json.loads(_read(root / _FILE))
+        rows = json.loads(_read(root / _FILE, 262144))
     except FileNotFoundError:
         return []
     return native_text().camera_receipts(rows, now, ttl, _LIMIT)
 
 
-def _snapshot(ring: CameraSnapshotRingBuffer, row: dict, now: int) -> str | None:
+def _snapshot(ring: CameraSnapshotRingBuffer, row: dict, now: int, index: dict | None = None) -> str | None:
     # The ring's public get_snapshot also evicts old frames. This lookup must be
     # read-only, including on an expired reference or when the index is missing.
     root, digest = ring.directory, row["sha256"]
     if not re.fullmatch("[a-f0-9]{64}", digest):
         return None
-    index = json.loads(_read(root / "index.json", 1048576))
+    if index is None:
+        index = json.loads(_read(root / "index.json", 1048576))
     selected = native_text().camera_receipt_image(index, row, now, ring.max_items, ring.ttl_seconds)
     if selected is None:
         return None
     snap, name = selected
-    return snap if hashlib.sha256(_read(root / name, 2097152)).hexdigest() == digest else None
+    return snap if camera_file_matches(root / name, digest) else None
 
 
 def record_camera_photo(photo_root: Path, member_id: str, chat_id: str, bot_id: str,
@@ -202,7 +194,14 @@ def has_recent_camera_photo(chat_id: str, *, member_id: str, now: datetime) -> b
             return False
         when = int(now.timestamp())
         recipient = _hash(chat_id, member_id)
-        return any(r["recipient"] == recipient and _snapshot(ring, r, when)
-                   for r in _rows(root, when, 300))
+        index = None
+        for row in _rows(root, when, 300):
+            if row["recipient"] != recipient:
+                continue
+            if index is None:
+                index = json.loads(_read(root / "index.json", 1048576))
+            if _snapshot(ring, row, when, index):
+                return True
+        return False
     except _INVALID:
         return False

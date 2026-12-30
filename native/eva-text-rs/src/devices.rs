@@ -22,15 +22,27 @@ fn inventory_projection<'py>(
 // Only files created by the ring may be evicted. A malformed index must
 // never turn an arbitrary filename into an unlink request.
 #[pyfunction]
+#[pyo3(signature = (items, directory, limit, fresh, incoming=None))]
 fn snapshot_window<'py>(
     items: &Bound<'py, PyList>,
     directory: std::path::PathBuf,
     limit: usize,
     fresh: &Bound<'py, PyAny>,
+    incoming: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<(Bound<'py, PyList>, Vec<String>)> {
     let kept = PyList::empty(items.py());
     let mut expired = Vec::new();
     let mut active = std::collections::HashSet::new();
+    // Reserve the first slot before inspecting old rows. A repeated capture
+    // refreshes its metadata, never evicting the incoming frame itself.
+    let mut replaced = None;
+    if let Some(entry) = incoming {
+        let id = entry.as_any().get_item("snapshot_id")?.extract::<String>()?;
+        let name = entry.as_any().get_item("filename")?.extract::<String>()?;
+        replaced = Some(id);
+        active.insert(name);
+        kept.append(entry)?;
+    }
     for row in items.iter() {
         let Ok(item) = row.cast::<PyDict>() else {
             continue;
@@ -51,6 +63,10 @@ fn snapshot_window<'py>(
             || !matches!(name.strip_prefix(&id), Some(".jpg" | ".png" | ".webp"))
             || active.contains(&name)
         {
+            continue;
+        }
+        if replaced.as_ref() == Some(&id) {
+            expired.push(name);
             continue;
         }
         let Some(valid) = fresh.call1((time,))?.extract::<Option<bool>>()? else {

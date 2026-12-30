@@ -8,8 +8,10 @@ from pydantic import Field, StringConstraints, model_validator
 
 from .base import (
     ContractModel,
+    EffectClass,
     Identifier,
     LanguageTag,
+    PositiveInt32,
     Sha256,
     ShortText,
     Timestamp,
@@ -49,27 +51,14 @@ class IdentityPresentationPatch(ContractModel):
 
     @model_validator(mode="after")
     def _requires_one_closed_change(self) -> "IdentityPresentationPatch":
-        if all(
-            value is None
-            for value in (
-                self.display_name,
-                self.pronouns,
-                self.language,
-                self.voice_style,
-                self.temperament,
-                self.humour,
-                self.channel_presentations,
-            )
-        ):
-            raise ValueError(
-                "identity presentation patch must change at least one field"
-            )
-        if self.channel_presentations is not None:
-            channel_classes = [
-                item.channel_class for item in self.channel_presentations
-            ]
-            if len(channel_classes) != len(set(channel_classes)):
-                raise ValueError("identity channel presentations must be unique")
+        if all(value is None for value in (
+            self.display_name, self.pronouns, self.language, self.voice_style,
+            self.temperament, self.humour, self.channel_presentations,
+        )):
+            raise ValueError("identity presentation patch must change at least one field")
+        channels = self.channel_presentations
+        if channels is not None and len({item.channel_class for item in channels}) != len(channels):
+            raise ValueError("identity channel presentations must be unique")
         return self
 
 
@@ -79,7 +68,7 @@ class IdentityPackDraft(Version1Contract):
     contract: Literal["IdentityPackDraft/v1"]
     draft_id: Identifier
     base_identity_id: Identifier
-    base_pack_version: int = Field(ge=1, le=2_147_483_647)
+    base_pack_version: PositiveInt32
     base_pack_sha256: Sha256
     parent_draft_sha256: Sha256 | None
     state: Literal["staged"]
@@ -89,7 +78,7 @@ class IdentityPackDraft(Version1Contract):
 class IdentityPack(Version1Contract):
     contract: Literal["IdentityPack/v1"]
     identity_id: Identifier
-    pack_version: int = Field(ge=1, le=2_147_483_647)
+    pack_version: PositiveInt32
     state: Literal["staged", "current", "superseded", "revoked"]
     display_name: ShortText
     pronouns: list[Pronoun] = Field(min_length=1, max_length=8)
@@ -120,15 +109,7 @@ class IdentityPack(Version1Contract):
 
 class EffectPolicy(ContractModel):
     operation: Identifier
-    effect_class: Literal[
-        "read",
-        "effect",
-        "confirmation_delivery_effect",
-        "outcome_delivery_effect",
-        "recovery_read",
-        "verification_read",
-        "breaker_probe_read",
-    ]
+    effect_class: EffectClass
     consent_exempt: bool
     proof_floor: ShortText
     maximum_attempts: int = Field(ge=1, le=2)
@@ -147,7 +128,7 @@ class RuntimeBudgets(ContractModel):
 class PolicyPack(Version1Contract):
     contract: Literal["PolicyPack/v1"]
     policy_id: Identifier
-    policy_version: int = Field(ge=1, le=2_147_483_647)
+    policy_version: PositiveInt32
     effect_policies: list[EffectPolicy] = Field(min_length=1, max_length=256)
     budgets: RuntimeBudgets
     retry_policy_id: Identifier

@@ -361,7 +361,8 @@ def test_discover_configured_cameras_skips_low_resolution_entities(
         def __init__(self, *, base_url: str, token: str) -> None:
             _ = (base_url, token)
 
-        def discover(self) -> Any:
+        def discover(self, *, labels) -> Any:
+            labels["camera.yard_high_resolution_channel"] = "Yard High"
             return SimpleNamespace(
                 devices=(
                     SimpleNamespace(camera_entity_id="camera.yard_low_resolution_channel", area_id="", integration="unifiprotect"),
@@ -370,7 +371,7 @@ def test_discover_configured_cameras_skips_low_resolution_entities(
             )
 
     monkeypatch.setattr(csb, "HomeAssistantCameraDiscovery", _FakeDiscovery)
-    monkeypatch.setattr(csb, "_fetch_ha_state_cameras", lambda b, t: {"camera.yard_high_resolution_channel": "Yard High"})
+    monkeypatch.setattr(csb, "_fetch_ha_state_cameras", lambda *_: pytest.fail("duplicate state request"))
     cams = csb.discover_configured_cameras()
     eids = [c["camera_entity_id"] for c in cams]
     assert eids == ["camera.yard_high_resolution_channel"]

@@ -18,6 +18,7 @@ class CameraSnapshot:
     content_type: str
     data: bytes = field(repr=False)
     retrieved_at: datetime
+    _digest: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         data = self.data
@@ -29,9 +30,16 @@ class CameraSnapshot:
         if not valid or len(data) > 2_097_152:
             raise RuntimeError("camera response does not match its image media type or size limit")
 
+        # Freeze mutable provider buffers before sharing one digest between
+        # observation, recognition, vision and the private snapshot archive.
+        if type(data) is not bytes:
+            object.__setattr__(self, "data", bytes(data))
+
     @property
     def sha256(self) -> str:
-        return hashlib.sha256(self.data).hexdigest()
+        if not self._digest:
+            object.__setattr__(self, "_digest", hashlib.sha256(self.data).hexdigest())
+        return self._digest
 
 
 class HomeAssistantCameraSource:

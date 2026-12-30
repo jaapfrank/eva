@@ -10,6 +10,7 @@ from .base import (
     ContractModel,
     Identifier,
     NaturalText,
+    PositiveInt32,
     Sha256,
     Timestamp,
     Version1Contract,
@@ -66,7 +67,7 @@ class IngressOutcome(Version1Contract):
     request_id: Identifier
     canonical_input_sha256: Sha256
     episode_id: Identifier | None
-    generation: int | None = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32 | None
     pending_attention_id: Identifier | None
     rejection_code: (
         Literal[

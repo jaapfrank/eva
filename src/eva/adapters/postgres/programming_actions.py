@@ -3,7 +3,8 @@ import json
 
 from eva.adapters.connectors.programming_workspace import configured_programming_workspace
 from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline, external_timeline_scope
-from eva.application.conversation import ConversationActionCall, ConversationActionInputRejected, ConversationActionReceipt, ConversationConflict, ConversationToolDescriptor
+from eva.adapters.postgres.recorded_actions import RecordedStepActions, action_record
+from eva.application.conversation import ConversationActionInputRejected, ConversationActionReceipt, ConversationConflict, ConversationToolDescriptor
 from eva.application.schema_validation import validate_schema_value
 from eva.contracts.canonical_json import canonical_sha256
 
@@ -83,9 +84,7 @@ def programming_tool_name(call):
     return _DIRECT_TOOLS.get(call.name, call.arguments.get("tool_name"))
 
 
-class ProgrammingActions:
-    supports_indexed_steps = True
-
+class ProgrammingActions(RecordedStepActions):
     def __init__(self, engine, spec, source, authorize, dispatch, clock, client=None):
         self.client = client if client is not None else configured_programming_workspace()
         self.action_names = () if self.client is None else (LIST, CALL, WRITE, START)
@@ -108,34 +107,18 @@ class ProgrammingActions:
         self.authorize(turn)
         return self.client is not None and turn == self.source
 
-    def active_context(self, turn):
-        self.authorize(turn)
-        return ()
-
-    def pending(self, turn, *, step_index=0):
-        self.authorize(turn)
-        events = self.timeline.events(self._thread(step_index))
-        if not events:
-            return None
-        # The conversation loop replays via pending(), without execute().
-        # Keep ownership of any acknowledged remote process on that route too.
+    def _recorded_data(self, events):
+        # Even pending-only recovery owns inspection and cleanup of a remote process.
         self.started = True
-        data = events[0].payload["data"]
-        return ConversationActionReceipt(ConversationActionCall(
-            data["call_id"], data["name"], data["arguments"]), data["output"])
+        return events[0].payload["data"]
 
     def execute(self, turn, call, *, step_index=0):
         if (not self.available_for(turn) or call.name not in self.action_names
                 or type(step_index) is not int or step_index < 0):
             raise ConversationConflict("programming task differs")
         validate_schema_value(call.arguments, _SCHEMAS[call.name], "programming_action")
-        saved = self.pending(turn, step_index=step_index)
+        saved = self._replay(turn, call, step_index, "programming replay differs")
         if saved is not None:
-            if saved.call != call:
-                raise ConversationConflict("programming replay differs")
-            # A worker may replay an acknowledged call while its remote process
-            # still runs. Retain session inspection and cleanup ownership.
-            self.started = True
             return saved
         args = dict(call.arguments) if call.name in _DIRECT_TOOLS else None
         if call.name == CALL:
@@ -167,7 +150,7 @@ class ProgrammingActions:
                 name=programming_tool_name(call), arguments=args, request_id=request_id)
         output = {"status": "verified", "programming_result": result,
                   "workspace": "/workspace", "semantic_success_verified": False, "installed": False}
-        data = {"call_id": call.call_id, "name": call.name, "arguments": call.arguments, "output": output}
+        data = action_record(call, output)
         thread = self._thread(step_index)
         self.timeline.create_thread(thread_id=thread, checkpoint_id=thread + ":1",
             phase="programming_result", status="active", event_type="PROGRAMMING_ACTION_RECORDED",

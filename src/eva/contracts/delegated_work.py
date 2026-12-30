@@ -7,9 +7,11 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, StringConstraints, model_validator
 
+from eva.contracts import base
 from eva.contracts.base import (
     Identifier,
     NaturalText,
+    PositiveInt32,
     Sha256,
     Timestamp,
     Version1Contract,
@@ -22,8 +24,6 @@ class DelegatedWorkError(RuntimeError):
 
 
 class _DelegatedContract(Version1Contract):
-    schema_version: Literal[1]
-
     def to_payload(self) -> dict[str, object]:
         return self.model_dump(mode="json")
 
@@ -60,16 +60,17 @@ class DelegatedWorkGrant(_DelegatedContract):
     maximum_claims_before_call_start: int = Field(ge=1, le=3)
     delegation_depth: Literal[1]
 
+    def _validate_token_budget(self, label: str) -> None:
+        if self.maximum_total_tokens < max(self.maximum_input_tokens, self.maximum_output_tokens):
+            raise ValueError(f"{label} total token budget is invalid")
+
     @model_validator(mode="after")
     def _first_slice_is_explicitly_isolated(self) -> DelegatedWorkGrant:
         if len(set(self.context_refs)) != len(self.context_refs):
             raise ValueError("delegated work context references must be unique")
         if len(set(self.capability_ids)) != len(self.capability_ids):
             raise ValueError("delegated work capabilities must be unique")
-        if self.maximum_total_tokens < max(
-            self.maximum_input_tokens, self.maximum_output_tokens
-        ):
-            raise ValueError("delegated work total token budget is invalid")
+        self._validate_token_budget("delegated work")
         if (
             self.context_refs
             or self.capability_ids
@@ -88,7 +89,7 @@ class DelegatedWorkSpec(_DelegatedContract):
     contract: Literal["DelegatedWork/v1"]
     work_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     parent_task_id: Identifier
     owner_principal_id: Identifier
     principal_binding_id: Identifier
@@ -131,8 +132,7 @@ class DelegatedResearchGrant(DelegatedWorkGrant):
         if (self.context_refs or self.workspace_ref is not None or self.child_network_access
                 or self.capability_ids != ["research.public_sources"]):
             raise ValueError("research grant only permits the host public research tool")
-        if self.maximum_total_tokens < max(self.maximum_input_tokens, self.maximum_output_tokens):
-            raise ValueError("research total token budget is invalid")
+        self._validate_token_budget("research")
         return self
 
 
@@ -202,6 +202,22 @@ class HouseholdWorkOrigin(_DelegatedContract):
             "device_id", "session_id", "session_generation", "conversation_id",
             "consent_operation_id", "household_policy_sha256", "research_policy_sha256")}
 
+    def _within_window(self, work: DelegatedWorkSpec) -> bool:
+        from datetime import timedelta
+
+        from eva.contracts.timestamps import parse_utc_timestamp
+
+        return (parse_utc_timestamp(work.deadline) <= parse_utc_timestamp(work.created_at) + timedelta(minutes=5)
+                and work.created_at >= self.received_at)
+
+    def _matches_work(self, work: DelegatedWorkSpec, namespace: str, destination_sha256: str) -> bool:
+        from uuid import NAMESPACE_URL, uuid5
+
+        destination = self.destination()
+        episode = uuid5(NAMESPACE_URL, namespace + ":" + canonical_sha256(destination))
+        binding = canonical_sha256({"origin": destination, "work_id": work.work_id, "generation": work.generation})
+        return work.episode_id == str(episode) and destination_sha256 == binding
+
 
 class DelegatedHouseholdResearchSpec(DelegatedResearchSpec):
     """Explicit v3 research, never a private task relabeled by a destination."""
@@ -213,35 +229,28 @@ class DelegatedHouseholdResearchSpec(DelegatedResearchSpec):
 
     @model_validator(mode="after")
     def _household_binding(self):
-        from uuid import NAMESPACE_URL, uuid5
-        from datetime import timedelta
-        from eva.contracts.timestamps import parse_utc_timestamp
-        if (parse_utc_timestamp(self.deadline) > parse_utc_timestamp(self.created_at) + timedelta(minutes=5)
-                or self.created_at < self.origin.received_at):
+        if not self.origin._within_window(self):
             raise ValueError("household deadline or original receipt differs")
-        expected_episode = str(uuid5(NAMESPACE_URL, "household-public-research:" +
-                                     canonical_sha256(self.origin.destination())))
-        expected_destination = canonical_sha256({"origin": self.origin.destination(),
-            "work_id": self.work_id, "generation": self.generation})
-        if (self.episode_id != expected_episode or self.destination_sha256 != expected_destination
+        if (not self.origin._matches_work(self, "household-public-research", self.destination_sha256)
                 or (self.generation == 1 and self.created_at != self.origin.received_at)):
             raise ValueError("household task origin/episode/destination binding differs")
         return self
 
 
 def load_delegated_work_spec(raw: object) -> DelegatedWorkSpec:
-    if isinstance(raw, dict) and raw.get("contract") == "DelegatedInitiativeDigitalWork/v1":
-        from eva.contracts.delegated_digital_work import DelegatedInitiativeDigitalWorkSpec
+    contract = raw.get("contract") if isinstance(raw, dict) else None
+    if contract == "DelegatedInitiativeDigitalWork/v1":
+        from .delegated_digital_work import DelegatedInitiativeDigitalWorkSpec
         return DelegatedInitiativeDigitalWorkSpec.model_validate(raw)
-    if isinstance(raw, dict) and raw.get("contract") == "DelegatedHouseholdDigitalWork/v1":
-        from eva.contracts.delegated_digital_work import DelegatedHouseholdDigitalWorkSpec
+    if contract == "DelegatedHouseholdDigitalWork/v1":
+        from .delegated_digital_work import DelegatedHouseholdDigitalWorkSpec
         return DelegatedHouseholdDigitalWorkSpec.model_validate(raw)
-    if isinstance(raw, dict) and raw.get("contract") == "DelegatedDigitalWork/v4":
+    if contract == "DelegatedDigitalWork/v4":
         from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
         return DelegatedDigitalWorkSpec.model_validate(raw)
-    if isinstance(raw, dict) and raw.get("contract") == "DelegatedHouseholdResearchWork/v3":
+    if contract == "DelegatedHouseholdResearchWork/v3":
         return DelegatedHouseholdResearchSpec.model_validate(raw)
-    if isinstance(raw, dict) and raw.get("contract") == "DelegatedResearchWork/v2":
+    if contract == "DelegatedResearchWork/v2":
         return DelegatedResearchSpec.model_validate(raw)
     return DelegatedWorkSpec.model_validate(raw)
 
@@ -250,42 +259,20 @@ class DelegatedWorkUsage(_DelegatedContract):
     """Portable counters with explicit completeness; unknown is never zero."""
 
     contract: Literal["DelegatedWorkUsage/v1"]
-    measurement: Literal["measured", "partial", "unmeasured"]
+    measurement: base.UsageMeasurement
     completed_model_responses: int | None = Field(default=None, ge=0, le=1_000)
     tool_calls: int | None = Field(default=None, ge=0, le=1_000)
-    input_tokens: int | None = Field(default=None, ge=0, le=3_200_000)
-    output_tokens: int | None = Field(default=None, ge=0, le=1_000_000)
-    total_tokens: int | None = Field(default=None, ge=0, le=3_300_000)
-    cost_usd_micros: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    input_tokens: base.UsageInputTokens = None
+    output_tokens: base.UsageOutputTokens = None
+    total_tokens: base.UsageTotalTokens = None
+    cost_usd_micros: base.UsageCostMicros = None
 
     @model_validator(mode="after")
     def _measurement_is_honest(self) -> DelegatedWorkUsage:
-        values = (
-            self.completed_model_responses,
-            self.tool_calls,
-            self.input_tokens,
-            self.output_tokens,
-            self.total_tokens,
-            self.cost_usd_micros,
+        base.validate_usage_counters(
+            "delegated work", self.measurement, self.input_tokens, self.output_tokens,
+            self.total_tokens, self.cost_usd_micros, self.completed_model_responses, self.tool_calls,
         )
-        if self.measurement == "unmeasured" and any(
-            value is not None for value in values
-        ):
-            raise ValueError("unmeasured delegated work usage cannot carry values")
-        if self.measurement == "measured" and any(value is None for value in values):
-            raise ValueError("measured delegated work usage must carry every value")
-        if self.measurement == "partial" and not any(
-            value is not None for value in values
-        ):
-            raise ValueError("partial delegated work usage must carry a value")
-        tokens = (self.input_tokens, self.output_tokens, self.total_tokens)
-        if all(value is not None for value in tokens):
-            assert self.input_tokens is not None
-            assert self.output_tokens is not None
-            if self.total_tokens != self.input_tokens + self.output_tokens:
-                raise ValueError("delegated work total tokens differ")
-        elif any(value is not None for value in tokens):
-            raise ValueError("delegated work token counters must be present together")
         return self
 
     @classmethod
@@ -307,12 +294,16 @@ class DelegatedWorkResult(_DelegatedContract):
     usage: DelegatedWorkUsage
     completed_at: Timestamp
 
+    def _validate_output(self, label: str) -> None:
+        output = self.output.encode("utf-8")
+        if len(output) > 65_536:
+            raise ValueError(f"{label} output exceeds 65,536 UTF-8 bytes")
+        if self.output_sha256 != hashlib.sha256(output).hexdigest():
+            raise ValueError(f"{label} output hash differs")
+
     @model_validator(mode="after")
     def _bind_success_output_and_usage(self) -> DelegatedWorkResult:
-        if len(self.output.encode("utf-8")) > 65_536:
-            raise ValueError("delegated work output exceeds 65,536 UTF-8 bytes")
-        if self.output_sha256 != hashlib.sha256(self.output.encode()).hexdigest():
-            raise ValueError("delegated work output hash differs")
+        self._validate_output("delegated work")
         if self.usage.measurement != "measured":
             raise ValueError("successful delegated work usage must be measured")
         if self.usage.completed_model_responses != 1:

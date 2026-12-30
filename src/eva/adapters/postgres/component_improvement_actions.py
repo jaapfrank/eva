@@ -7,6 +7,7 @@ if TYPE_CHECKING:
 import json
 
 from eva.adapters.connectors.component_evaluation import configured_component_evaluator
+from eva.adapters.postgres.recorded_actions import RecordedStepActions, action_record
 
 from eva.application.component_development import (
     WORK_STRATEGY_EVALUATION_PATH, compare_development_evaluations,
@@ -197,9 +198,12 @@ def _draft_step(evaluation: ConversationActionReceipt, before: int) -> int:
     return step
 
 
-class ComponentImprovementActions:
+def _scope_sha256(turn):
+    return canonical_sha256({key: getattr(turn, key) for key in ("tenant_id", "installation_id", "principal_id")})
+
+
+class ComponentImprovementActions(RecordedStepActions):
     action_names = (READ, DRAFT)
-    supports_indexed_steps = True
 
     def __init__(self, engine, spec, source, authorize, dispatch, clock, *, source_resolver=None, repair_guard=None):
         self.evaluator = configured_component_evaluator()
@@ -275,9 +279,15 @@ class ComponentImprovementActions:
             current["_baseline_package_content"] = resolved["baseline_package_content"]
         return current
 
-    def _thread(self, step_index):
-        return "component-draft:" + canonical_sha256({"execution": self.spec.execution_id,
-            "source": self.spec.source.model_dump(mode="json"), "step": step_index})
+    def _step_origin(self):
+        return {"execution": self.spec.execution_id, "source": self.spec.source.model_dump(mode="json")}
+
+    def _step_digest(self, step_index, *, origin=None, **details):
+        key = self._step_origin() if origin is None else origin
+        return canonical_sha256({**key, "step": step_index, **details})
+
+    def _thread(self, step_index, *, origin=None):
+        return "component-draft:" + self._step_digest(step_index, origin=origin)
 
     def available_for(self, turn):
         self.authorize(turn)
@@ -298,15 +308,7 @@ class ComponentImprovementActions:
             unavailable.update((READ, DRAFT))
         return tuple(name for name in self.action_names if name not in unavailable)
 
-    def active_context(self, turn):
-        self.authorize(turn)
-        return ()
-
-    def pending(self, turn, *, step_index=0):
-        self.authorize(turn)
-        events = self.timeline.events(self._thread(step_index))
-        if not events:
-            return None
+    def _recorded_data(self, events):
         admission = _record(events[0].payload["data"])
         if events[0].event_type == "RUNTIME_REPAIR_REQUEST_ADMITTED":
             if (admission["execution_id"] != self.spec.execution_id
@@ -316,15 +318,17 @@ class ComponentImprovementActions:
                 # Admission is a one-way dispatch fence, never an effect receipt.
                 # A lost response/crash requires inspection, not another POST.
                 raise ConversationConflict("runtime repair request requires reconciliation")
-        data = _record(events[-1].payload["data"])
-        return ConversationActionReceipt(ConversationActionCall(data["call_id"], data["name"], data["arguments"]), data["output"])
+        return admission if len(events) == 1 else _record(events[-1].payload["data"])
 
     def _prior_proposal(self, step_index: int) -> dict | None:
         from eva.operations.runtime_repair_target import submitted_local_proposal
         # A resumed generation continues in the original execution's physical slots.
         if step_index >= (self.spec.generation + 1) * self.spec.grant.maximum_tool_calls:
             raise ConversationConflict("repair step outside retained execution")
-        threads = [self._thread(i) for i in range(step_index)]
+        if step_index <= 0:
+            return None
+        origin = self._step_origin()
+        threads = [self._thread(i, origin=origin) for i in range(step_index)]
         for thread in self.timeline.existing_threads(threads):
             events = self.timeline.events(thread)
             if (events and events[0].event_type == "RUNTIME_REPAIR_REQUEST_ADMITTED"
@@ -372,14 +376,11 @@ class ComponentImprovementActions:
                          if (key not in {"parent_draft_step", "selection_step", "resource_path", "start_line"} or value is not None)
                          and not (key == "resource_path" and value == "")}
         validate_schema_value(arguments, _SCHEMAS[call.name], "component_action")
-        replay = self.pending(turn, step_index=step_index)
+        replay = self._replay(turn, call, step_index, "component action changed during replay")
         if replay is not None:
-            if replay.call != call:
-                raise ConversationConflict("component action changed during replay")
             return replay
         if call.name in {APPLY, APPLICATION_STATUS}:
-            scope = canonical_sha256({key: getattr(turn, key) for key in
-                                      ("tenant_id", "installation_id", "principal_id")})
+            scope = _scope_sha256(turn)
             if (dict(self._require_evaluator().reviewed_releases).get(call.arguments["review_id"]) != scope
                     and scope not in getattr(self.evaluator, 'owned_package_scopes', ())
                     and not (call.name == APPLICATION_STATUS and scope in dict(
@@ -400,9 +401,10 @@ class ComponentImprovementActions:
             guard.check(turn)
             if getattr(guard,'maintenance_role',None) is not None and call.arguments['action']!='describe':
                 raise ConversationConflict('independent maintenance stage may only describe its input')
-            request_id=canonical_sha256({'execution':self.spec.execution_id,'source':self.spec.source.model_dump(mode='json'),'step':step_index,'action':call.arguments['action']})
-            scope=canonical_sha256({key:getattr(turn,key) for key in ('tenant_id','installation_id','principal_id')})
-            value=self._require_evaluator().maintenance(call.arguments['action'],task_id=self.spec.work_id,request_id=request_id,scope_sha256=scope)
+            request_id = self._step_digest(step_index, action=call.arguments["action"])
+            identity = _scope_sha256(turn)
+            value = self._require_evaluator().maintenance(call.arguments["action"], task_id=self.spec.work_id,
+                request_id=request_id, scope_sha256=identity)
             scope='component_maintenance_handoff_not_installed'
         elif call.name == REPAIR:
             guard = self.repair_guard
@@ -412,10 +414,8 @@ class ComponentImprovementActions:
             incident_id = guard._repair_incident_id
             if incident_id is None or (guard.repair_role is not None and call.arguments['action']!='describe'):
                 raise ConversationConflict('assessment can only read its own host-bound inputs')
-            scope = canonical_sha256({key:getattr(turn,key) for key in
-                ('tenant_id','installation_id','principal_id')})
-            request_id = canonical_sha256({'execution':self.spec.execution_id,
-                'source':self.spec.source.model_dump(mode='json'),'step':step_index,'action':call.arguments['action']})
+            scope = _scope_sha256(turn)
+            request_id = self._step_digest(step_index, action=call.arguments["action"])
             request = {"action": call.arguments["action"], "incident_id": incident_id,
                 "task_id": self.spec.work_id, "request_id": request_id, "scope_sha256": scope}
             thread = self._thread(step_index)
@@ -477,9 +477,7 @@ class ComponentImprovementActions:
                 raise
             scope = 'runtime_repair_handoff_not_installed'
         elif call.name in {APPLY, APPLICATION_STATUS}:
-            request_id = canonical_sha256({"execution": self.spec.execution_id,
-                "source": self.spec.source.model_dump(mode="json"), "step": step_index,
-                "review_id": call.arguments["review_id"]})
+            request_id = self._step_digest(step_index, review_id=call.arguments["review_id"])
             operation = "request" if call.name == APPLY else "status"
             value = self._require_evaluator().application(operation, review_id=call.arguments["review_id"],
                 request_id=request_id, task_id=self.spec.work_id,
@@ -551,11 +549,8 @@ class ComponentImprovementActions:
                 except (ValueError, KeyError, TypeError) as error:
                     raise ConversationConflict(str(error)) from error
                 if draft_receipt.call.arguments.get("path") in dict(getattr(self.evaluator, "final_assessment_scopes", ())):
-                    identity = canonical_sha256({key: getattr(turn, key) for key in
-                        ("tenant_id", "installation_id", "principal_id")})
-                    request_id = canonical_sha256({"execution": self.spec.execution_id,
-                        "source": self.spec.source.model_dump(mode="json"), "step": step_index,
-                        "package": value["candidate_package_sha256"]})
+                    identity = _scope_sha256(turn)
+                    request_id = self._step_digest(step_index, package=value["candidate_package_sha256"])
                     handoff = self._require_evaluator().assess(value, request_id=request_id,
                         task_id=self.spec.work_id, scope_sha256=identity)
                     value["final_assessment_handoff"] = handoff
@@ -581,8 +576,7 @@ class ComponentImprovementActions:
                     and draft["path"] in getattr(evaluator, "work_execution_paths", ())):
                 thread_id = self._thread(draft_step)
                 events = self.timeline.events(thread_id)
-                expected = {"call_id": draft_receipt.call.call_id, "name": DRAFT,
-                    "arguments": draft_receipt.call.arguments, "output": draft_receipt.output}
+                expected = action_record(draft_receipt.call, draft_receipt.output)
                 if (len(events) != 1 or events[0].thread_id != thread_id
                         or events[0].event_type != "COMPONENT_ACTION_RECORDED"
                         or events[0].payload.get("data") != expected
@@ -646,8 +640,7 @@ class ComponentImprovementActions:
                 path = value.get("path")
                 if (self.evaluator is not None and hasattr(self.evaluator, "round_status")
                         and path in dict(getattr(self.evaluator, "final_assessment_scopes", ()))):
-                    identity = canonical_sha256({key: getattr(turn, key) for key in
-                        ("tenant_id", "installation_id", "principal_id")})
+                    identity = _scope_sha256(turn)
                     current_round = self.evaluator.round_status(path, scope_sha256=identity)
                     value["improvement_round"] = current_round
                     target = value.get("source_target")
@@ -673,17 +666,16 @@ class ComponentImprovementActions:
         output = {"status": "verified", "operation_result": value, "scope": scope,
                   "component_step": step_index}
         self.authorize(turn)
-        record = {"call_id": call.call_id, "name": call.name, "arguments": call.arguments, "output": output}
+        record = action_record(call, output)
         if proposal is not None:
             # Preserve exact proposal bytes in the original private receipt only.
             record["repair_candidate"] = proposal
             record["repair_spec_sha256"] = self.spec.sha256
+        thread = self._thread(step_index)
+        saved = dict(thread_id=thread, checkpoint_id=thread + ":saved", occurred_at=self.clock(),
+                     phase="recorded", status="completed", event_type="COMPONENT_ACTION_RECORDED", data=record)
         if call.name == REPAIR:
-            self.timeline.transition(thread_id=self._thread(step_index), expected_revision=1,
-                checkpoint_id=self._thread(step_index) + ":saved", occurred_at=self.clock(),
-                phase="recorded", status="completed", event_type="COMPONENT_ACTION_RECORDED", data=record)
+            self.timeline.transition(expected_revision=1, **saved)
         else:
-            self.timeline.create_thread(thread_id=self._thread(step_index),
-                checkpoint_id=self._thread(step_index) + ":saved", occurred_at=self.clock(),
-                phase="recorded", status="completed", event_type="COMPONENT_ACTION_RECORDED", data=record)
+            self.timeline.create_thread(**saved)
         return ConversationActionReceipt(call, output)

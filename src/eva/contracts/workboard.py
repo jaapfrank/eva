@@ -6,42 +6,24 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from eva.contracts import base
 from eva.contracts.base import ShortText, Timestamp, Version1Contract
 
 
 class WorkBoardUsage(Version1Contract):
     contract: Literal["EvaWorkBoardUsage/v1"]
-    measurement: Literal["measured", "partial", "unmeasured"]
-    input_tokens: int | None = Field(default=None, ge=0, le=3_200_000)
-    output_tokens: int | None = Field(default=None, ge=0, le=1_000_000)
-    total_tokens: int | None = Field(default=None, ge=0, le=3_300_000)
-    cost_usd_micros: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    measurement: base.UsageMeasurement
+    input_tokens: base.UsageInputTokens = None
+    output_tokens: base.UsageOutputTokens = None
+    total_tokens: base.UsageTotalTokens = None
+    cost_usd_micros: base.UsageCostMicros = None
 
     @model_validator(mode="after")
     def _unknown_is_never_zero(self) -> WorkBoardUsage:
-        values = (
-            self.input_tokens,
-            self.output_tokens,
-            self.total_tokens,
-            self.cost_usd_micros,
+        base.validate_usage_counters(
+            "workboard", self.measurement, self.input_tokens, self.output_tokens,
+            self.total_tokens, self.cost_usd_micros,
         )
-        if self.measurement == "unmeasured" and any(
-            value is not None for value in values
-        ):
-            raise ValueError("unmeasured workboard usage cannot carry values")
-        if self.measurement == "measured" and any(value is None for value in values):
-            raise ValueError("measured workboard usage must carry every value")
-        if self.measurement == "partial" and not any(
-            value is not None for value in values
-        ):
-            raise ValueError("partial workboard usage must carry a value")
-        if all(value is not None for value in values[:3]):
-            assert self.input_tokens is not None
-            assert self.output_tokens is not None
-            if self.total_tokens != self.input_tokens + self.output_tokens:
-                raise ValueError("workboard token counters differ")
-        elif any(value is not None for value in values[:3]):
-            raise ValueError("workboard token counters must stay together")
         return self
 
 

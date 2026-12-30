@@ -18,7 +18,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-import fcntl
 import hashlib
 import hmac
 import json
@@ -32,10 +31,11 @@ from typing import Any, Iterator, Literal
 from eva.adapters.local_tokenizer import native_text
 from eva.application.task_runtime import engine
 from eva.data_paths import core_model_provider_dir
+from eva.private_files import replace_private_bytes
 from eva.application.biometric_presence import BiometricPresenceFusion
 from eva.application.home_proprioception import HomeProprioceptionManager, is_safe_lan_ipv4
 from eva.application.household_head_settings import (
-    HouseholdHeadSettings, _clean_text, _ensure_household_dir, _iso, _parse_iso_offset as _parse_iso, _utc_now,
+    HouseholdHeadSettings, _clean_text, _household_lock, _iso, _parse_iso_offset as _parse_iso, _utc_now,
 )
 from eva.contracts.holostage import (
     ShoppingListItem,
@@ -111,18 +111,8 @@ class HoloStageManager:
                 self._SHARED_BIOMETRICS.move_to_end(key)
         self.biometrics = bio
 
-    @contextmanager
-    def _locked(self) -> Iterator[None]:
-        _ensure_household_dir(self.directory)
-        fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+    def _locked(self):
+        return _household_lock(self.directory, self.lock_file)
 
     def _default_state(self, now: datetime) -> dict[str, Any]:
         return engine().stage_initial_state(_iso(now))
@@ -149,19 +139,8 @@ class HoloStageManager:
 
     def _write_unlocked(self, state: dict[str, Any]) -> None:
         state["revision"] = int(state.get("revision", 0)) + 1
-        tmp = self.directory / f".holostage-state.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(tmp), flags, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                stream.write(json.dumps(state, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode())
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp, self.state_file)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        raw = json.dumps(state, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+        replace_private_bytes(self.state_file, raw, sync="required", reject_symlink=True)
 
     @contextmanager
     def _edit(self, ts: datetime) -> Iterator[dict[str, Any]]:

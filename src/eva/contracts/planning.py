@@ -13,14 +13,15 @@ from .base import (
     LanguageTag,
     MimeType,
     NaturalText,
+    PositiveInt32,
     Sha256,
     ShortText,
     Timestamp,
     Version1Contract,
     validate_json_value,
 )
-from .connector import ConnectorResult
 from .canonical_json import canonical_sha256
+from .connector import ConnectorResult
 from .execution import (
     ConsentGrant,
     DeliveryIntent,
@@ -92,7 +93,7 @@ class PresenceContext(Version1Contract):
     principal_id: Identifier
     conversation_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     identity_pack: CurrentIdentityPack
     identity_pack_sha256: Sha256
     relationships: list[RelationshipBinding] = Field(max_length=32)
@@ -181,7 +182,7 @@ class ProposedAction(ContractModel):
 class ModelDecision(Version1Contract):
     contract: Literal["ModelDecision/v1"]
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     purpose: Literal["plan"]
     decision: Literal["clarify", "request_read", "propose_effect", "wait"]
     actions: list[ProposedAction] = Field(max_length=64)
@@ -252,7 +253,7 @@ class ValidatedStep(ContractModel):
 class ValidatedPlan(Version1Contract):
     contract: Literal["ValidatedPlan/v1"]
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     model_decision_sha256: Sha256
     policy_sha256: Sha256
     steps: list[ValidatedStep] = Field(min_length=1, max_length=64)
@@ -280,7 +281,7 @@ class ModelAttempt(Version1Contract):
     contract: Literal["ModelAttempt/v1"]
     attempt_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     purpose: ModelPurpose
     ordinal: int = Field(ge=1, le=2)
     state: Literal[
@@ -336,7 +337,7 @@ class ModelAttempt(Version1Contract):
 class DocumentDraft(Version1Contract):
     contract: Literal["DocumentDraft/v1"]
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     purpose: Literal["document_draft"]
     mime_type: MimeType
     title: ShortText
@@ -375,7 +376,7 @@ class StepOutcome(ContractModel):
 class OutcomeView(Version1Contract):
     contract: Literal["OutcomeView/v1"]
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     steps: list[StepOutcome] = Field(min_length=1, max_length=64)
     overall_status: Literal[
         "completed",
@@ -484,13 +485,13 @@ class PlannerRequest(Version1Contract):
 class ReplyCandidate(Version1Contract):
     contract: Literal["ReplyCandidate/v1"]
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     purpose: Literal["reply"]
     text: NaturalText
     claim_refs: list[Identifier] = Field(max_length=128)
     unresolved_refs: list[Identifier] = Field(max_length=128)
     identity_id: Identifier
-    identity_pack_version: int = Field(ge=1, le=2_147_483_647)
+    identity_pack_version: PositiveInt32
     style_check: Literal["passed", "failed"]
 
 
@@ -503,7 +504,7 @@ class PresenceReply(Version1Contract):
     contract: Literal["PresenceReply/v1"]
     message_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     outcome_view_sha256: Sha256
     reply_candidate_sha256: Sha256 | None
     fallback_reason: Literal["candidate_rejected", "candidate_absent"] | None
@@ -511,7 +512,7 @@ class PresenceReply(Version1Contract):
     text: NaturalText
     claim_bindings: list[ClaimBinding] = Field(max_length=128)
     identity_id: Identifier
-    identity_pack_version: int = Field(ge=1, le=2_147_483_647)
+    identity_pack_version: PositiveInt32
     language: LanguageTag
     created_at: Timestamp
 

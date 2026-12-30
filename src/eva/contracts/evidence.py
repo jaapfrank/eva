@@ -7,10 +7,11 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from .base import (
+    JSON_SAFE_INTEGER_MAX,
     ContractModel,
     Identifier,
-    JSON_SAFE_INTEGER_MAX,
     MimeType,
+    PositiveInt32,
     Sha256,
     ShortText,
     Timestamp,
@@ -162,7 +163,7 @@ class EvaAcceptanceEvidenceBundle(Version1Contract):
     schema_manifest_sha256: Sha256
     fixture_sha256: Sha256
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     identity_pack_sha256: Sha256
     policy_pack_sha256: Sha256
     artifacts: list[EvidenceArtifact] = Field(min_length=1, max_length=1024)

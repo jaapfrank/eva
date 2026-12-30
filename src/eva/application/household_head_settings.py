@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows host preflight
-    fcntl = None  # type: ignore[assignment]
+from eva.private_files import private_directory, private_lock, replace_private_bytes
 import hashlib
 import hmac
 import json
@@ -18,7 +14,7 @@ from eva.data_paths import core_model_provider_dir
 from eva.application.task_runtime import engine
 import re
 import secrets
-from typing import Any, Callable, Iterator, Literal
+from typing import Any, Callable, Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 RoleKind = Literal["gezinshoofd", "gezin", "familie_extern", "bekende", "gast"]
@@ -82,27 +78,10 @@ def _parse_iso_offset(raw: str) -> datetime:
     return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(UTC)
 
 
-def _ensure_household_dir(directory: Path) -> None:
-    created = not directory.exists()
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if created:
-        os.chmod(directory, 0o700)
-
-
-@contextmanager
-def _household_lock(directory: Path, lock_file: Path) -> Iterator[None]:
-    _ensure_household_dir(directory)
-    fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+def _household_lock(directory: Path, lock_file: Path):
+    if lock_file.parent != directory:
+        raise ValueError("lock must be inside the household directory")
+    return private_lock(lock_file, tighten=False)
 
 
 def _clean_text(value: str, *, field_name: str, max_len: int) -> str:
@@ -180,16 +159,9 @@ class HouseholdHeadSettings:
         return raw
 
     def _write_unlocked(self, state: dict[str, Any]) -> None:
-        _ensure_household_dir(self.directory)
-        tmp_path = self.directory / f".household-head-state.{secrets.token_hex(6)}.tmp"
+        private_directory(self.directory, tighten=False)
         encoded = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, encoded)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(str(tmp_path), str(self.state_file))
+        replace_private_bytes(self.state_file, encoded, sync="required", reject_symlink=True)
 
     def status(self, *, now: datetime | None = None) -> dict[str, Any]:
         current = _utc_now(now)

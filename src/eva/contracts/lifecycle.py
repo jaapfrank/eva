@@ -6,7 +6,14 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from .base import Identifier, ShortText, Timestamp, Version1Contract, Version2Contract
+from .base import (
+    Identifier,
+    PositiveInt32,
+    ShortText,
+    Timestamp,
+    Version1Contract,
+    Version2Contract,
+)
 
 
 class EpisodeState(Version1Contract):
@@ -28,8 +35,8 @@ class EpisodeState(Version1Contract):
         "blocked",
         "cancelled",
     ]
-    current_generation: int = Field(ge=1, le=2_147_483_647)
-    supersedes_generation: int | None = Field(ge=1, le=2_147_483_647)
+    current_generation: PositiveInt32
+    supersedes_generation: PositiveInt32 | None
     last_event_id: Identifier
     updated_at: Timestamp
 
@@ -47,7 +54,7 @@ class Commitment(Version1Contract):
     contract: Literal["Commitment/v1"]
     commitment_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     kind: Literal[
         "complete_request", "resume_work", "deliver_outcome", "request_user_input"
     ]
@@ -62,7 +69,7 @@ class AttentionWake(Version1Contract):
     contract: Literal["AttentionWake/v1"]
     attention_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     kind: Literal[
         "ingress", "continuation", "deadline", "external_signal", "delivery_recovery"
     ]
@@ -94,7 +101,7 @@ class AttentionWakeV2(Version2Contract):
     contract: Literal["AttentionWake/v2"]
     attention_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     kind: Literal[
         "ingress",
         "continuation",
