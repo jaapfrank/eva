@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import secrets
 import threading
 import time
@@ -257,23 +256,9 @@ def media_instructions(render: bool, language: str) -> str:
 
 def voice_surface(state: Mapping[str, Any], *, display: bool, wall: bool) -> str:
     """Describe only the negotiated endpoint. It grants no permissions."""
-    if not display:
-        return ("Je spreekt via het webdashboard van Eva. De ruimte is onbekend." if wall
-                else "Je spreekt via Eva's spraakinterface. Het apparaat en de ruimte zijn niet bevestigd.")
-    config = state.get("main_display")
+    config = state.get("main_display") if display else None
     room = config.get("room") if isinstance(config, Mapping) and config.get("enabled") is True else None
-    location = ""
-    if isinstance(room, str) and re.fullmatch(r"[\w -]{1,40}", room.strip()):
-        location = f" De ingestelde ruimte is {room.strip()!r}."
-    return (
-        "Je spreekt via het gedeelde Android-wandscherm van Eva." + location +
-        " Het heeft een microfoon, luidspreker en aanraakscherm met een agenda. "
-        "Je kunt op verzoek informatie schermvullend tonen. Met Sluiten keert de gebruiker terug. "
-        "Vertel op vragen over dit apparaat wat je hier kunt doen. "
-        "Delegeer een toonverzoek meteen en stil aan Eva Core. Spreek geen tussenbericht uit. "
-        "Bevestig geen weergave voordat het scherm de inhoud heeft ontvangen. "
-        "Dit zegt niets over de identiteit of rechten van de spreker."
-    )
+    return native_text().media_voice_surface(display, wall, room)
 
 
 def negotiate_voice(service, payload: Mapping[str, Any]) -> tuple[bool, dict[str, Any]]:

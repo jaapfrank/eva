@@ -9,6 +9,7 @@ type Obj<'py> = Bound<'py, PyAny>;
 mod assessment_rules;
 mod causal;
 mod connector_rules;
+mod durable_goals;
 mod home_state;
 mod install_rules;
 mod presence_rules;
@@ -108,6 +109,7 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     improvement::register(module)?;
     assessment_rules::register(module)?;
     connector_rules::register(module)?;
+    module.add_function(wrap_pyfunction!(durable_goals::goal_state, module)?)?;
     home_state::register(module)?;
     install_rules::register(module)?;
     presence_rules::register(module)?;

@@ -165,3 +165,29 @@ def test_rejected_delivery_is_terminally_distinct_from_cancelled() -> None:
     assert state.cancellation_reason is None
 
     assert store.waiting(observed_before=NOW + timedelta(minutes=1)) == ()
+
+
+def test_projection_prioritizes_cancellation_and_counts_dispatches() -> None:
+    store, timeline = store_with_timeline()
+    goal = spec()
+    assert store.state(goal.goal_id, goal.owner_id) is None
+    store.admit(goal)
+    for kind in ("GOAL_EFFECT_DISPATCH_RESERVED", "GOAL_EFFECT_DISPATCH_RESERVED",
+                 "GOAL_COMPLETED", "GOAL_NEEDS_HELP", "GOAL_CANCELLED"):
+        timeline.rows.append(SimpleNamespace(
+            event_type=kind, payload={"data": {"reason": "cancel", "status": "accepted"}}
+        ))
+    state = store.state(goal.goal_id, goal.owner_id)
+    assert state is not None and state.status == "cancelled"
+    assert state.cancellation_reason == "cancel" and state.delivery_status is None
+    assert state.effect_dispatch_reservations == 2
+
+
+@pytest.mark.parametrize("kind", ["GOAL_COMPLETED", "GOAL_PLAN_PIVOTED", "GOAL_DELIVERY_FAILED"])
+def test_projection_rejects_malformed_result(kind: str) -> None:
+    store, timeline = store_with_timeline()
+    goal = spec()
+    store.admit(goal)
+    timeline.rows.append(SimpleNamespace(event_type=kind, payload={"data": {}}))
+    with pytest.raises(DurableGoalError):
+        store.state(goal.goal_id, goal.owner_id)

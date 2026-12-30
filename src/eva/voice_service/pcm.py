@@ -15,6 +15,15 @@ def _native():
     return module
 
 
+def require_media_runtime() -> None:
+    module = _native()
+    if not all(callable(getattr(module, symbol, None)) for symbol in (
+        "media_transport_state", "media_fidelity", "media_farewell", "media_transport_turn",
+        "media_input_event", "media_input_flush", "media_voice_surface",
+    )):
+        raise ImportError("Install the matching Eva media runtime")
+
+
 def peak_s16le(pcm: bytes) -> int:
     return _native().pcm_peak(pcm)
 

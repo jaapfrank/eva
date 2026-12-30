@@ -20,6 +20,7 @@ fn flag(d: &Dict<'_>, key: &str) -> bool {
 fn text(d: &Dict<'_>, key: &str) -> String {
     field(d, key).and_then(|v| v.extract().ok()).unwrap_or_default()
 }
+mod media;
 mod decoder;
 mod realtime;
 mod replay;
@@ -39,6 +40,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     status::register(m)?;
     assets::register(m)?;
     wire::register(m)?;
+    media::register(m)?;
     decoder::register(m)?;
     replay::register(m)?;
     routes::register(m)?;

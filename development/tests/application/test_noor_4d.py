@@ -237,7 +237,7 @@ class RealFixtureConnectorPort(Noor4DConnectorPort):
         command = (
             sys.executable,
             "-I",
-            str(EVA2_ROOT / f"connectors/{call.worker_key}/worker.py"),
+            str(EVA2_ROOT / f"src/connectors/{call.worker_key}/worker.py"),
             "--artifact",
             str(CONNECTOR_PATH),
             "--artifact-sha256",

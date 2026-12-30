@@ -128,8 +128,8 @@ _BASE_FACTS = (
     "static/identity-pack",
     "static/policy-pack",
     "static/principal-owner",
-    "development/evidence/evidence:authenticated-http:001",
-    "development/evidence/evidence:direct-user-request:001",
+    "evidence/evidence:authenticated-http:001",
+    "evidence/evidence:direct-user-request:001",
     "static/principal-binding",
     "admitted/conversation",
     "admitted/message-input",
@@ -289,7 +289,7 @@ def test_exact_fixture_rows_commit_rollback_scope_and_conflicts(
     noor_postgres_engine,
 ) -> None:
     tenant_id, installation_id = _scope()
-    immutable = _exact_fact("development/evidence/evidence:direct-user-request:001")
+    immutable = _exact_fact("evidence/evidence:direct-user-request:001")
     commitment_open = _exact_fact("commitment/open")
     commitment_fulfilled = _exact_fact("commitment/fulfilled")
     generation_current = _exact_fact("admitted/generation-current")

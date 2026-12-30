@@ -2,11 +2,10 @@
 
 import hashlib
 import json
-import re
 
 from eva.application.conversation import ConversationActionCall, ConversationConflict
 from eva.contracts.base import JsonValue, validate_json_value
-from eva.contracts.canonical_json import canonical_sha256
+from eva.application.task_runtime import engine
 
 CONNECTOR_ACTION_NAME = "use_connector_tool"
 CONNECTOR_ARGUMENT_MAX_BYTES = 65_536
@@ -117,8 +116,8 @@ def retained_source_navigation(observation):
     if (not isinstance(reader, dict) or reader.get("action") != "use_connector_tool"
             or not isinstance(reader.get("tool_id"), str)):
         return None
-    match = re.fullmatch(re.escape(READER_PREFIX) + r"[0-9a-f]{64}:([0-9a-f]{64})", reader["tool_id"])
-    if match is None or match[1] != inner.get("sha256"):
+    reference = engine().connector_reader_parts(reader["tool_id"], READER_PREFIX)
+    if reference is None or reference[1] != inner.get("sha256"):
         return None
     navigation = {"reader": {key: reader[key] for key in ("action", "tool_id")},
                   "pointer": pointer, "guidance": guidance}
@@ -142,36 +141,40 @@ def retained_action_body(receipt):
                      "arguments": receipt.call.arguments}, "output": receipt.output}
 
 
+def _document_reference(content, reader_id, pointer):
+    if not isinstance(content, str):
+        return None
+    raw = content.encode("utf-8")
+    if len(raw) <= MODEL_INLINE_BOUND:
+        return None
+    return {"model_view_encoding": "retained_document_content_v1",
+            "original_content_sha256": hashlib.sha256(raw).hexdigest(),
+            "byte_length": len(raw), "reader_tool_id": reader_id, "pointer": pointer}
+
+
 def ancestor_action_presentation(receipt, projection, *, compact_reader=False):
     """Validate a host-produced rendering against the untouched receipt bytes."""
     body = retained_action_body(receipt)
     manifest = projection.get("manifest") if isinstance(projection, dict) else None
     source = projection.get("source") if isinstance(projection, dict) else None
+    native = engine()
+    reader = manifest.get("reader") if isinstance(manifest, dict) else None
+    reference = native.connector_reader_parts(reader.get("tool_id"), READER_PREFIX) if isinstance(reader, dict) else None
     if (not isinstance(projection, dict) or set(projection) != {"contract", "source", "manifest"}
             or projection["contract"] != "EvaRetainedActionBodyModelView/v1"
-            or not isinstance(source, dict) or set(source) != {
-                "thread_id", "call_id", "step_index", "observation_key", "receipt_sha256",
-                "proof_sha256", "source_ingress_sha256"}
-            or source["observation_key"] != "action_body"
-            or source["call_id"] != receipt.call.call_id
-            or type(source["step_index"]) is not int or source["step_index"] < 0
-            or source["receipt_sha256"] != canonical_sha256(receipt.output)
-            or source["proof_sha256"] != canonical_sha256(receipt.output.get("proof"))
-            or not re.fullmatch(r"[0-9a-f]{64}", str(source["source_ingress_sha256"]))
-            or receipt.output.get("status") != "verified"
+            or not isinstance(source, dict) or not native.connector_source_identity(source) or source["observation_key"] != "action_body"
+            or not native.connector_source_matches(source, receipt)
             or not isinstance(manifest, dict)
             or manifest.get("contract") != "EvaStoredConnectorResult/v1"
             or manifest.get("stored_complete") is not True
             or manifest.get("external_state_verified") is not False
             or manifest.get("preview") != "" or manifest.get("preview_omitted") is not True
-            or not isinstance(manifest.get("reader"), dict)
-            or not re.fullmatch(re.escape(READER_PREFIX)+r"[0-9a-f]{64}:[0-9a-f]{64}",
-                                str(manifest["reader"].get("tool_id", "")))
+            or reference is None
             or manifest["reader"].get("action") != "use_connector_tool"
             or manifest["reader"].get("arguments_schema") not in (
                 _legacy_selection_schema(), selection_schema())):
         raise ConversationConflict("retained action body projection differs")
-    identifier = manifest["reader"]["tool_id"][len(READER_PREFIX):].split(":", 1)[0]
+    identifier = reference[0]
     raw = encode_connector_result(body)
     expected = stored_result_manifest(identifier, body, raw, hashlib.sha256(raw).hexdigest())
     # Old immutable receipts retain the exact schema with which they were sealed.
@@ -182,16 +185,11 @@ def ancestor_action_presentation(receipt, projection, *, compact_reader=False):
     # Keep the semantic request and selector visible. Only a large document
     # content field needs a retained-byte reference; raw call arguments stay intact.
     arguments = receipt.call.arguments
-    content = arguments.get("content")
-    if (receipt.call.name == "save_workspace_document" and isinstance(content, str)
-            and len(content.encode("utf-8")) > MODEL_INLINE_BOUND):
-        content_bytes = content.encode("utf-8")
-        arguments = {**arguments, "content": {
-            "model_view_encoding": "retained_document_content_v1",
-            "original_content_sha256": hashlib.sha256(content_bytes).hexdigest(),
-            "byte_length": len(content_bytes),
-            "reader_tool_id": manifest["reader"]["tool_id"],
-            "pointer": "/call/arguments/content"}}
+    reader_id = manifest["reader"]["tool_id"]
+    if receipt.call.name == "save_workspace_document":
+        ref = _document_reference(arguments.get("content"), reader_id, "/call/arguments/content")
+        if ref is not None:
+            arguments = {**arguments, "content": ref}
     if (receipt.call.name == "use_connector_tool"
             and isinstance(arguments.get("arguments_json"), str)):
         try:
@@ -201,39 +199,20 @@ def ancestor_action_presentation(receipt, projection, *, compact_reader=False):
         content = nested.get("content") if isinstance(nested, dict) else None
         proof = receipt.output.get("proof")
         expected, observed = (proof.get("expected"), proof.get("observed")) if isinstance(proof, dict) else (None, None)
-        if (isinstance(content, str) and len(content.encode("utf-8")) > MODEL_INLINE_BOUND
-                and isinstance(expected, dict) and expected == observed
-                and expected.get("content") == content):
-            # The same proven document write can arrive through connector
-            # discovery. Preserve its selector and all other fields; its exact
-            # original JSON string remains readable through the bound body.
-            content_bytes = content.encode("utf-8")
-            arguments = {**arguments, "arguments_json": json.dumps({**nested,
-                "content": {"model_view_encoding": "retained_document_content_v1",
-                    "original_content_sha256": hashlib.sha256(content_bytes).hexdigest(),
-                    "byte_length": len(content_bytes),
-                    "reader_tool_id": manifest["reader"]["tool_id"],
-                    "pointer": "/call/arguments/arguments_json",
-                    "source_encoding": "json_string_v1", "content_key": "content"}},
-                ensure_ascii=False, sort_keys=True, separators=(",", ":"))}
+        if isinstance(nested, dict) and isinstance(expected, dict) and expected == observed and expected.get("content") == content:
+            ref = _document_reference(content, reader_id, "/call/arguments/arguments_json")
+            if ref is not None:
+                # The exact original JSON string remains readable through the bound body.
+                ref.update(source_encoding="json_string_v1", content_key="content")
+                arguments = {**arguments, "arguments_json": json.dumps({**nested, "content": ref},
+                    ensure_ascii=False, sort_keys=True, separators=(",", ":"))}
     if receipt.call.name == "use_connector_tool" and receipt.output.get("source") == "stored_connector_result":
         # A local page is already bounded. Keep its text and next offset visible;
         # wrapping it again would force the model to reread what it just read.
         reader, _ = parse_connector_arguments(receipt.call)
-        match = re.fullmatch(re.escape(READER_PREFIX) + r"[0-9a-f]{64}:([0-9a-f]{64})", reader)
-        result = receipt.output.get("result")
-        pages = ([result] if isinstance(result, dict) and result.get("contract") == "EvaStoredConnectorPage/v1"
-                 else result.get("pages") if isinstance(result, dict) and result.get("contract") == "EvaStoredConnectorPages/v1" else None)
-        if (match is None or not isinstance(pages, list) or not 1 <= len(pages) <= 8
-                or receipt.output.get("external_state_verified") is not False
-                or result.get("sha256") != match[1] or result.get("external_state_verified") is not False
-                or len(encode_connector_result(receipt.output)) > _RESULT_BOUND
-                or any(not isinstance(page, dict) or page.get("contract") != "EvaStoredConnectorPage/v1"
-                       or page.get("sha256") != match[1] or page.get("external_state_verified") is not False
-                       or not isinstance(page.get("text"), str)
-                       or type(page.get("next_offset")) is not int or type(page.get("offset")) is not int
-                       or page["next_offset"] != page["offset"] + len(page["text"]) for page in pages)
-                or sum(len(page["text"]) for page in pages) > 8192):
+        reference = native.connector_reader_parts(reader, READER_PREFIX)
+        if (reference is None or not native.connector_local_pages(receipt.output, reference[1])
+                or len(encode_connector_result(receipt.output)) > _RESULT_BOUND):
             raise ConversationConflict("retained local page contract or bound differs")
         return arguments, receipt.output
     output = {key: receipt.output[key] for key in (

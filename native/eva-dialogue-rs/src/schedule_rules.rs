@@ -19,6 +19,7 @@ macro_rules! expose {
     }}
 }
 mod budget;
+mod cronjob;
 mod evidence;
 mod history;
 mod join;
@@ -33,6 +34,7 @@ mod will;
 mod work;
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     budget::register(m)?;
+    cronjob::register(m)?;
     outcome::register(m)?;
     history::register(m)?;
     retention::register(m)?;

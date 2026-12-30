@@ -26,6 +26,9 @@ from eva.voice_service.lifecycle import SessionLease
 
 def create_app():
     config = json.loads(Path(os.environ["EVA_VOICE_CONFIG"]).read_text())
+    if config.get("voice_engine") == "codex":
+        from eva.voice_service.pcm import require_media_runtime
+        require_media_runtime()
     token = Path(config["owner_token_file"]).read_text().strip()
     ha_token = Path(config["ha_token_file"]).read_text().strip()
     key = config["livekit_api_key"]
