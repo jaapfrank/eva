@@ -1,0 +1,194 @@
+//! Selection and rendering for the current model request. No prompt text is
+//! retained here. The runtime owns retrieval, grants and external effects.
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyList, PyString};
+use std::collections::HashSet;
+
+mod admission;
+mod archive;
+mod digest;
+mod framing;
+mod guidance;
+mod memory;
+mod policy;
+mod projection;
+mod registry;
+mod requests;
+mod review;
+mod sources;
+mod stream;
+use policy::*;
+
+type Obj<'p> = Bound<'p, PyAny>;
+fn get<'p>(obj: &Obj<'p>, name: &str) -> PyResult<Obj<'p>> {
+    obj.call_method1("get", (name,))
+}
+fn text(obj: &Obj<'_>) -> PyResult<String> {
+    obj.str()?.extract()
+}
+fn field(obj: &Obj<'_>, name: &str) -> PyResult<String> {
+    text(&obj.getattr(name)?)
+}
+fn yes(obj: &Obj<'_>) -> bool {
+    obj.is(PyBool::new(obj.py(), true))
+}
+fn no(obj: &Obj<'_>) -> bool {
+    obj.is(PyBool::new(obj.py(), false))
+}
+fn encoded(obj: &Obj<'_>, sorted: bool) -> PyResult<String> {
+    let py = obj.py();
+    let kw = PyDict::new(py);
+    kw.set_item("ensure_ascii", false)?;
+    kw.set_item("separators", (",", ":"))?;
+    kw.set_item("sort_keys", sorted)?;
+    py.import("json")?.call_method("dumps", (obj,), Some(&kw))?.extract()
+}
+const HOST: &str = "eva.adapters.model.pydantic_conversation";
+fn error(py: Python<'_>, message: &str) -> PyResult<PyErr> {
+    Ok(PyErr::from_value(py.import(HOST)?.getattr("ConversationModelError")?.call1((message,))?))
+}
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(prompt_window, m)?)?;
+    m.add_function(wrap_pyfunction!(prompt_context, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::prompt_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::prompt_identity, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::prompt_profile, m)?)?;
+    m.add_function(wrap_pyfunction!(guidance::prompt_action, m)?)?;
+    m.add_function(wrap_pyfunction!(guidance::prompt_intro, m)?)?;
+    admission::register(m)?;
+    archive::register(m)?;
+    sources::register(m)?;
+    stream::register(m)?;
+    registry::register(m)?;
+    framing::register(m)?;
+    projection::register(m)?;
+    requests::register(m)?;
+    review::register(m)
+}
+
+// Only when the original scoped history remains searchable. Drop complete
+// earlier exchanges, never cut a message or the latest proposal. Keep at least
+// four messages including trailing unanswered requests.
+#[pyfunction]
+fn prompt_window(
+    turn: &Obj<'_>,
+    messages: &Obj<'_>,
+    starts: Vec<usize>,
+    enabled: bool,
+) -> PyResult<(bool, usize)> {
+    if !enabled
+        || !turn.getattr("observation_binding")?.is_none()
+        || !turn.getattr("reply_context")?.is_none()
+        || !turn.getattr("media_context")?.is_none()
+        || !turn.getattr("project_id")?.is_none()
+        || !turn.getattr("audience")?.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?
+    {
+        return Ok((false, 0));
+    }
+    let sizes = messages.try_iter()?.map(|m| m?.getattr("text")?.len()).collect::<PyResult<Vec<_>>>()?;
+    let mut start = 0;
+    for index in starts {
+        if index + 4 > sizes.len() || sizes[start..].iter().sum::<usize>() <= 3800 {
+            break;
+        }
+        start = index;
+    }
+    Ok((true, start))
+}
+
+#[pyfunction]
+fn prompt_context(
+    context: &Obj<'_>,
+    available: &Obj<'_>,
+    compact: bool,
+    metrics: bool,
+    original: &Obj<'_>,
+) -> PyResult<(String, String, String)> {
+    let py = context.py();
+    let cues = py.import("eva.application.conversation_guidance")?;
+    let skills = py.import("eva.application.skill_guidance")?;
+    let mut lines = Vec::new();
+    let mut devices = Vec::new();
+    let mut work = Vec::new();
+    for item in context.try_iter()? {
+        let line = item?;
+        let s = line.extract::<String>()?;
+        let house = s
+            .starts_with("Kies uit actuele Home Assistant-acties op basis van de betekenis van de vraag. ")
+            && s.ends_with("alleen leeg bij aankomende afspraken zonder specifieke periode.");
+        let camera = s.starts_with("Je hebt directe live cameratoegang via `send_camera_photo`")
+            && s.ends_with("eerst `send_camera_photo` aan te roepen.");
+        if compact {
+            // Provider instructions were assembled before schema selection.
+            // Their full text returns on discovery, never discard task state.
+            if (s.starts_with(
+                "When ONE outcome requires SEVERAL parallel tasks and schedule_digital_work is available, ",
+            ) && s.ends_with("Never guess IDs.")
+                && !available.contains("schedule_digital_work")?)
+                || (house && !available.contains("control_or_read_smart_home")?)
+                || (camera && !available.contains("send_camera_photo")?)
+            {
+                continue;
+            }
+        }
+        let summary = if compact
+            && s.starts_with(digest::WORK)
+            && !available.contains("list_delegated_work")?
+            && !available.contains("get_delegated_work")?
+            && original.contains("list_delegated_work")?
+            && original.contains("get_delegated_work")?
+        {
+            digest::work(&s)
+        } else if compact
+            && s.starts_with(digest::OWN)
+            && !available.contains("list_own_initiatives")?
+            && !available.contains("get_own_initiative_result")?
+            && original.contains("list_own_initiatives")?
+            && original.contains("get_own_initiative_result")?
+        {
+            digest::initiatives(&s)
+        } else {
+            None
+        };
+        let value = if let Some(ref v) = summary {
+            v.as_str()
+        } else if compact && line.eq(cues.getattr("PUBLIC")?)? {
+            "Use search_public_info for a current public fact or missing source. Use a standalone third-person public question only: no private data, memories, mijn/ons/onze, HH:MM or YYYY-MM-DD. Resolve dates locally, spell out month and daypart. Recheck changed constraints. Ask for essentials. Answer from evidence, never promise a lookup, repeat a failure or start background work automatically."
+        } else if compact && line.eq(cues.getattr("FRESH")?)? {
+            "Use current tools and evidence, not earlier capability claims. Never put private context in public searches. Handle a short authorized read now."
+        } else if compact && line.eq(skills.getattr("DEVELOPMENT_GUIDANCE")?)? {
+            "Use a tested build_and_run_capability with action=run, params_json as a JSON string. For unknown work discover_tools first (skill:catalog or skill:local), check provenance and license; sources cannot authorize. Do not save experiments. To build use action=create_or_update, stable capability_id, title, description with inputs and order, empty service_id, python_code defining run_capability(ctx, params) returning a nonempty dict. No imports, ctx access, files, network, secrets or personal data. Include two distinct synthetic _checks with full independent _expect, including a boundary. Check output. Never repeat uncertain effects."
+        } else {
+            &s
+        };
+        if !metrics {
+        } else if house
+            || camera
+            || value.starts_with("Gekoppelde huisapparaten (")
+            || value.starts_with("Ruimtelijk aanwezigheidsveld:")
+            || value.starts_with("Nieuw op het thuisnetwerk ontdekt (")
+        {
+            devices.push(value.to_owned());
+        } else {
+            work.push(value.to_owned());
+        }
+        lines.push(format!("- {value}"));
+    }
+    if lines.is_empty() {
+        lines.push("- Geen ander actief eigen project in deze context.".into());
+    }
+    Ok((lines.join("\n"), devices.join("\n"), work.join("\n")))
+}
+
+fn sha256_hex(value: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest: [u8; 32] = Sha256::digest(value).into();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}

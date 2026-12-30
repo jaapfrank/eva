@@ -8,6 +8,7 @@ from sqlalchemy.dialects import postgresql as pg
 from eva.adapters.postgres.operational_timeline import (
     CheckpointState, _checkpoint_payload, _require_identifier, insert_initial_timeline_thread, operational_events,
 )
+from eva.application.task_runtime import engine
 from eva.contracts.canonical_json import canonical_sha256
 
 inbox = sa.Table(
@@ -75,15 +76,25 @@ def stage(timeline, event, data):
     _require_identifier(checkpoint, "checkpoint_id")
     state = CheckpointState(thread, checkpoint, key,
         "sensory_observed", "completed", 0, None, None, 1, event.occurred_at)
-    payload = _checkpoint_payload(state, data)
-    digest = bytes.fromhex(canonical_sha256(payload))
     with timeline._engine.begin() as conn:
         timeline.apply_scope(conn)
-        now = conn.scalar(sa.select(sa.func.now())).replace(microsecond=0)
+        # Skip the INSERT/DELETE pair for retries after promotion. Keep the
+        # post-insert check too, since promotion can race this snapshot.
+        recorded = sa.select(_e.payload_sha256).where(
+            _e.tenant_id == scope.tenant_id, _e.installation_id == scope.installation_id,
+            _e.thread_id == thread, _e.sequence == 1).scalar_subquery()
+        clock, prior = conn.execute(sa.select(sa.func.now(), recorded)).one()
+        now = clock.replace(microsecond=0)
         if event.occurred_at < now - timedelta(hours=24):
             return "expired"
         if event.occurred_at > now + timedelta(minutes=5):
             return "future"
+        payload = _checkpoint_payload(state, data)
+        digest = bytes.fromhex(canonical_sha256(payload))
+        if prior is not None:
+            if bytes(prior) != digest:
+                raise RuntimeError("sensory event identity collision")
+            return "already_retained"
         # Claim the inbox key before checking the journal. A concurrent promotion
         # deletes this key and appends the journal row in one transaction.
         inserted = conn.scalar(pg.insert(inbox).values(
@@ -117,12 +128,7 @@ def promote(conn, scope, thread, digest):
         if existing is None or bytes(existing).hex() != digest:
             raise ValueError("selected observation is no longer available")
         return
-    data = row.payload["data"]
-    key = data["source_event_id"]
-    if ("sensory:" + key != thread or data["source"] not in ("home_assistant", "home-assistant")
-            or data["event_type"] != "state_changed"
-            or canonical_sha256(row.payload) != digest or bytes(row.payload_sha256).hex() != digest):
-        raise ValueError("sensor inbox source differs")
+    key, data = engine().ha_inbox_source(row, thread, digest)
     insert_initial_timeline_thread(conn, scope, thread_id=thread,
         checkpoint_id=f"checkpoint:{key}:observed", operation_id=key, occurred_at=row.occurred_at,
         data=data, event_type="SENSORY_EVENT_OBSERVED", phase="sensory_observed", status="completed")
@@ -130,7 +136,6 @@ def promote(conn, scope, thread, digest):
 
 def promote_review(conn, scope, payload):
     """Only keep final references, after admission and context truncation."""
-    from eva.application.task_runtime import engine
     # Native BTreeMap iteration locks the same source keys in a stable order.
     for key, digest in engine().sensor_review_sources(payload).items():
         promote(conn, scope, "sensory:" + key, digest)
@@ -139,7 +144,7 @@ def promote_review(conn, scope, payload):
 def supersede(conn, scope, threads):
     if threads:
         conn.execute(inbox.update().where(
-            _scope(scope), _i.thread_id.in_(threads)).values(pending=False))
+            _scope(scope), _i.pending, _i.thread_id.in_(threads)).values(pending=False))
 
 
 def household_candidates(conn, scope, rows, now, freshness):

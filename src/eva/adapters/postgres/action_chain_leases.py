@@ -7,13 +7,13 @@ from eva.contracts.timestamps import require_utc_second as _require_utc_second
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-import hashlib
 from typing import Literal
 from uuid import UUID
 
 import sqlalchemy as sa
 
-from eva.adapters.postgres.action_chain_validation_common import select_scoped
+from eva.adapters.postgres.action_chain_validation_common import chain_checkpoint, select_scoped
+from eva.application.task_runtime import engine
 
 from eva.adapters.postgres.action_chain_ledger import (
     PostgresActionChainStore,
@@ -24,7 +24,6 @@ from eva.adapters.postgres.action_chain_ledger import (
 )
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
-    operational_checkpoints,
     transition_timeline_thread,
 )
 from eva.application.action_chain import (
@@ -151,9 +150,6 @@ class PostgresActionChainLeases(PostgresActionChainStore):
                         chain,
                         attention_row,
                         state="waiting",
-                        worker_id=None,
-                        lease_expires_at=None,
-                        not_before=now,
                         now=now,
                         root_event_type="ACTION_CHAIN_CONTINUATION_NEEDS_HELP",
                         root_status="needs_help",
@@ -217,25 +213,11 @@ class PostgresActionChainLeases(PostgresActionChainStore):
             )
             if attention_row is None:
                 raise ActionChainLeaseConflict("lease token does not exist in scope")
-            if (
-                attention_row.state != "claimed"
-                or attention_row.lease_owner != claim.worker_id
-                or int(attention_row.revision) != claim.attention_revision
-                or attention_row.lease_expires_at != claim.lease_expires_at
-                or claim.lease_expires_at <= now
-            ):
+            if not engine().storage_claim_current(attention_row, claim, now):
                 raise ActionChainLeaseConflict("lease token is stale or expired")
 
             chain = self._ledger.load_in_transaction(connection, claim.plan_id)
-            step = next(
-                (
-                    item
-                    for item in chain.steps
-                    if item.plan_step_id == claim.plan_step_id
-                    and item.logical_step_key == claim.logical_step_key
-                ),
-                None,
-            )
+            step = engine().storage_step(chain, claim, False)
             if step is None or step != _runnable_step(chain):
                 raise ActionChainLeaseConflict("claimed step is no longer runnable")
             if not_before > _parse_timestamp(chain.attention.deadline):
@@ -257,8 +239,6 @@ class PostgresActionChainLeases(PostgresActionChainStore):
                 chain,
                 attention_row,
                 state=final_state,
-                worker_id=None,
-                lease_expires_at=None,
                 not_before=not_before,
                 now=now,
                 reason=reason,
@@ -280,20 +260,8 @@ class PostgresActionChainLeases(PostgresActionChainStore):
         now: datetime,
     ) -> bool:
         operation_id = action_chain_step_operation_id(chain.plan, logical_step_key)
-        checkpoint = connection.execute(
-            select_scoped(operational_checkpoints, self._scope_value).where(
-                operational_checkpoints.c.thread_id == operation_id,
-            )
-            .with_for_update()
-        ).one()
-        fingerprint = hashlib.sha256(error_text.encode("utf-8")).hexdigest()
-        retry_count = (
-            min(int(checkpoint.retry_count) + 1, 3)
-            if checkpoint.last_error_fingerprint is not None
-            and bytes(checkpoint.last_error_fingerprint).hex() == fingerprint
-            else 1
-        )
-        needs_help = retry_count >= 3
+        checkpoint = chain_checkpoint(connection, self._scope_value, operation_id, lock=True)
+        fingerprint, retry_count, needs_help = engine().storage_lease_failure(checkpoint, error_text)
         transition_timeline_thread(
             connection,
             self._scope_value,
@@ -329,9 +297,9 @@ def write_action_chain_attention(
     row: sa.Row,
     *,
     state: Literal["pending", "claimed", "waiting", "completed"],
-    worker_id: str | None,
-    lease_expires_at: datetime | None,
-    not_before: datetime,
+    worker_id: str | None = None,
+    lease_expires_at: datetime | None = None,
+    not_before: datetime | None = None,
     now: datetime,
     root_event_type: str,
     root_status: Literal["active", "completed", "needs_help"],
@@ -340,6 +308,8 @@ def write_action_chain_attention(
 ) -> int:
     """CAS continuation state and append its matching root timeline event."""
 
+    if not_before is None:
+        not_before = now
     revision = int(row.revision) + 1
     payload_data = dict(row.payload)
     payload_data.update(
@@ -357,6 +327,7 @@ def write_action_chain_attention(
     )
     attention = AttentionWake.model_validate(payload_data)
     payload = attention.model_dump(mode="json")
+    digest = canonical_sha256(attention)
     result = connection.execute(
         sa.update(attention_items)
         .where(
@@ -377,7 +348,7 @@ def write_action_chain_attention(
             lease_owner=worker_id,
             lease_expires_at=lease_expires_at,
             payload=payload,
-            payload_sha256=bytes.fromhex(canonical_sha256(attention)),
+            payload_sha256=bytes.fromhex(digest),
             revision=revision,
             updated_at=now,
         )
@@ -386,15 +357,10 @@ def write_action_chain_attention(
         raise ActionChainLeaseConflict("attention lease changed")
 
     root_thread_id = action_chain_thread_id(chain.plan)
-    checkpoint = connection.execute(
-        select_scoped(operational_checkpoints, scope).where(
-            operational_checkpoints.c.thread_id == root_thread_id,
-        )
-        .with_for_update()
-    ).one()
+    checkpoint = chain_checkpoint(connection, scope, root_thread_id, lock=True)
     event_data: dict[str, object] = {
         "attention": payload,
-        "attention_payload_sha256": canonical_sha256(attention),
+        "attention_payload_sha256": digest,
         "attention_revision": revision,
         "plan_id": str(chain.plan_id),
     }
@@ -435,19 +401,7 @@ def _locked_attention(
 
 
 def _runnable_step(chain: StoredActionChain) -> StoredActionChainStep | None:
-    states = {step.plan_step_id: step.state for step in chain.steps}
-    return next(
-        (
-            step
-            for step in chain.steps
-            if step.state == "ready"
-            and all(
-                states.get(dependency) == "succeeded"
-                for dependency in step.dependency_step_ids
-            )
-        ),
-        None,
-    )
+    return engine().storage_step(chain, None, True)
 
 
 def _require_worker(worker_id: str) -> None:

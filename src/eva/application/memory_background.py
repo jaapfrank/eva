@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
 import os
 from pathlib import Path
 from queue import Queue
 from importlib import import_module
-import re
 from threading import Event, Lock, RLock, Thread, current_thread
 import time
 from typing import Callable, Protocol, cast
 
+from eva.application.task_runtime import engine as retention_engine
 from eva.data_paths import LEGACY_RUNTIME_ROOT, configured_data_dir, model_provider_dir
 from eva.application.memory import (
     ConversationMemoryDocument,
@@ -374,31 +374,7 @@ class SemanticMemoryColdPathWorker:
         self._native.memory_services(self, tasks)
 
     def submit(self, document: ConversationMemoryDocument) -> object | None:
-        if document.retention_mode == "dream" and not callable(getattr(self._outbox, "prepare_dream_batch", None)):
-            raise RuntimeError("dream memory requires the existing durable outbox")
-        self._touch()
-        admission = None
-        if self._storage_budget is not None:
-            admission = self._storage_budget.admit_memory(
-                document,
-                now=self._now(),
-            )
-            admitted = getattr(admission, "admitted", None)
-            retention_until = getattr(admission, "retention_until", None)
-            if not isinstance(admitted, bool):
-                raise RuntimeError("memory storage budget returned an invalid decision")
-            if not admitted:
-                return admission
-            if not isinstance(retention_until, str) or not retention_until:
-                raise RuntimeError(
-                    "admitted memory storage decision lacks a retention deadline"
-                )
-            document = replace(document, retention_until=retention_until)
-        durable_job = None if self._outbox is None else self._outbox.enqueue(document)
-        if durable_job is not None:
-            document = getattr(durable_job, "document", document)
-        self._queue.put_nowait(_RetainJob(document, durable_job=durable_job))
-        return admission
+        return retention_engine().retention_submit(self, document)
 
     def erase_document(
         self,
@@ -411,50 +387,10 @@ class SemanticMemoryColdPathWorker:
     ) -> bool:
         """Remove semantic and optional raw source content under one durable lease."""
 
-        if self._storage_budget is None:
-            raise RuntimeError("memory erasure requires a durable storage budget")
-        if source_message_id is not None and self._conversation_erasure is None:
-            raise RuntimeError("raw conversation erasure is not configured")
-        if source_message_id is not None and self._restore_authority_erasure is None:
-            raise RuntimeError("restore authority erasure is not configured")
-        request = {
-            "principal_id": principal_id,
-            "document_id": document_id,
-            "now": now,
-        }
-        if source_message_id is not None:
-            request["source_message_id"] = source_message_id
         with self._retention_fence, self._durable_retention_guard():
-            if document is None:
-                resolve = getattr(self._outbox, "pending_erasure_document", None)
-                if callable(resolve):
-                    document = resolve(principal_id=principal_id, document_id=document_id,
-                        source_message_id=source_message_id)
-            if isinstance(document, CompactedPrivateMemorySource) and (
-                    document.document_id != document_id or document.principal_id != principal_id
-                    or document.source_ref != source_message_id):
-                raise RuntimeError("compacted erasure source binding differs")
-            if isinstance(document, ConversationMemoryDocument) and document.retention_mode == "dream":
-                if (document.document_id != document_id or document.principal_id != principal_id
-                        or document.source_ref != source_message_id):
-                    raise RuntimeError("pending erasure source binding differs")
-                address = getattr(self._memory, "document_retention_address", None)
-                pending = getattr(self._storage_budget, "request_pending_erasure", None)
-                if not callable(address) or not callable(pending):
-                    raise RuntimeError("pending memory erasure is not configured")
-                bank_id, native_document_id = address(document)
-                if native_document_id != document_id:
-                    raise RuntimeError("pending native erasure address differs")
-                job = pending(document, bank_id=bank_id, now=now, source_message_id=source_message_id)
-            else:
-                job = self._storage_budget.request_erasure(**request)
-            if job is None:
-                return False
-            durable_source = getattr(job, "source_message_id", None)
-            if source_message_id is not None and durable_source != source_message_id:
-                raise RuntimeError("memory erasure source binding differs")
-            self._remove_job_fenced(job, now=now)
-        return True
+            return retention_engine().retention_erase(
+                self, principal_id, document_id, now, source_message_id, document
+            )
 
     @staticmethod
     def _erasure_operation_sha256(
@@ -485,110 +421,10 @@ class SemanticMemoryColdPathWorker:
         receipt, *, operation_sha256: str, principal_sha256: str,
         source: str, raw: bool,
     ) -> None:
-        field = "message_sha256" if raw else "document_sha256"
-        count = getattr(receipt, "redacted_event_count", None)
-        replayed = getattr(receipt, "replayed", None)
-        if (
-            getattr(receipt, "operation_sha256", None) != operation_sha256
-            or getattr(receipt, "principal_sha256", None) != principal_sha256
-            or getattr(receipt, field, None) != hashlib.sha256(source.encode()).hexdigest()
-            or not isinstance(replayed, bool)
-            or not isinstance(count, int)
-            or not 0 <= count <= (2 if raw else 1)
-            or replayed != (count == 0)
-        ):
-            target = "raw conversation" if raw else "memory outbox"
-            raise RuntimeError(f"{target} erasure receipt is invalid")
+        retention_engine().retention_erased(receipt, operation_sha256, principal_sha256, source, raw)
 
     def _remove_job_fenced(self, job: object, *, now: datetime) -> None:
-        if self._storage_budget is None:
-            raise RuntimeError("memory erasure requires a durable storage budget")
-        bank_id = getattr(job, "bank_id", None)
-        document_id = getattr(job, "document_id", None)
-        source_message_id = getattr(job, "source_message_id", None)
-        principal_sha256 = getattr(job, "principal_sha256", None)
-        if not isinstance(bank_id, str) or not isinstance(document_id, str):
-            raise RuntimeError("memory storage budget returned an invalid erasure job")
-        if source_message_id is not None and (
-            not isinstance(source_message_id, str) or not source_message_id
-        ):
-            raise RuntimeError("memory erasure source binding is invalid")
-        if not isinstance(principal_sha256, str) or not re.fullmatch(
-            r"[0-9a-f]{64}", principal_sha256
-        ):
-            raise RuntimeError("memory erasure principal binding is missing")
-        if source_message_id is not None and self._conversation_erasure is None:
-            raise RuntimeError("raw conversation erasure is not configured")
-        operation_sha256 = self._erasure_operation_sha256(
-            principal_sha256=principal_sha256,
-            document_id=document_id,
-            source_message_id=source_message_id,
-        )
-        if source_message_id is not None:
-            if self._restore_authority_erasure is None:
-                raise RuntimeError("restore authority erasure is not configured")
-            authority_receipt = (
-                self._restore_authority_erasure.advance_erasure_generation(
-                    operation_sha256=operation_sha256,
-                    erased_at=now,
-                )
-            )
-            if (
-                getattr(authority_receipt, "operation_sha256", None)
-                != operation_sha256
-                or not isinstance(
-                    getattr(authority_receipt, "erasure_generation", None), int
-                )
-                or authority_receipt.erasure_generation < 1
-                or not isinstance(
-                    getattr(authority_receipt, "authority_sha256", None), str
-                )
-                or re.fullmatch(
-                    r"[0-9a-f]{64}", authority_receipt.authority_sha256
-                )
-                is None
-                or not isinstance(getattr(authority_receipt, "replayed", None), bool)
-            ):
-                raise RuntimeError("restore authority erasure receipt is invalid")
-        self._settle_dream_erasure(document_id=document_id, now=now)
-        self._memory.remove_conversation_document(
-            bank_id=bank_id,
-            document_id=document_id,
-            principal_sha256=principal_sha256,
-        )
-        if source_message_id is not None:
-            assert self._conversation_erasure is not None
-            receipt = self._conversation_erasure.erase_message_content(
-                principal_sha256=principal_sha256,
-                message_id=source_message_id,
-                operation_sha256=operation_sha256,
-                erased_at=now,
-            )
-            self._validate_erasure_receipt(
-                receipt, operation_sha256=operation_sha256, principal_sha256=principal_sha256,
-                source=source_message_id, raw=True,
-            )
-        if self._outbox is not None:
-            outbox_receipt = self._outbox.erase_content(
-                principal_sha256=principal_sha256,
-                document_id=document_id,
-                operation_sha256=operation_sha256,
-                erased_at=now,
-            )
-            self._validate_erasure_receipt(
-                outbox_receipt, operation_sha256=operation_sha256, principal_sha256=principal_sha256,
-                source=document_id, raw=False,
-            )
-            cancel_failed = getattr(self._outbox, "cancel_settled_failed_dream_batch", None)
-            find = getattr(self._outbox, "dream_batches_for_erasure", None)
-            if callable(cancel_failed) and callable(find):
-                for state, binding in find(document_id):
-                    if state.status != "completed" and binding is not None:
-                        try:
-                            cancel_failed(state.thread_id, **binding, now=now)
-                        except RuntimeError:
-                            pass
-        self._storage_budget.mark_removed(job, now=now)
+        retention_engine().retention_remove(self, job, now)
 
     def _recover_jobs(self):
         if self._outbox is None:
@@ -660,22 +496,7 @@ class SemanticMemoryColdPathWorker:
             self._outbox.succeed(active_job.durable_job, receipt, now=now)
         with self._lock:
             self._last_error = None
-            from eva.adapters.projection.hindsight import is_verified_person_principal
-
-            selected_count = getattr(receipt, "selected_fact_count", None)
-            if (
-                getattr(receipt, "disposition", "retained") == "retained"
-                and selected_count != 0
-                and (
-                    active_job.document.audience.kind == "private_person"
-                    or (
-                        active_job.document.audience.kind == "household"
-                        and is_verified_person_principal(active_job.document.principal_id)
-                    )
-                )
-            ):
-                self._reflection_scopes.add((active_job.document.tenant_id,
-                    active_job.document.installation_id, active_job.document.principal_id))
+            retention_engine().retention_reflect(self, active_job.document, receipt)
 
     def _dream_key(self, documents) -> tuple[str, str]:
         identity = getattr(self._memory, "dream_operation_identity", None)
@@ -720,12 +541,7 @@ class SemanticMemoryColdPathWorker:
         return datetime.now(UTC)
 
     def _check_late_storage(self, documents, now: datetime) -> None:
-        for doc in documents:
-            if (not isinstance(doc, ConversationMemoryDocument)
-                    or (doc.retention_until and datetime.fromisoformat(doc.retention_until.replace("Z", "+00:00")) <= now)
-                    or (self._storage_budget is not None
-                        and not self._storage_budget.can_accept_late_receipt(doc, now=now))):
-                raise RuntimeError("dream storage is no longer available")
+        retention_engine().retention_late(self, documents, now)
 
     def _recover_bound_batch(self, batch) -> bool:
         return self._native.memory_recover(self, batch)

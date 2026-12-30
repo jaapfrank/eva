@@ -346,9 +346,8 @@ fn memory_recall_select<'p>(
         ) {
             return protocol(py, "Hindsight returned memory with invalid trust");
         }
-        owner.call_method1(
-            "_append_recalled_fact",
-            (query, raw, data, fact, subject, memory_type, trust, &selected, &confirmed),
+        crate::retention::append_recalled(
+            query, raw, &data, &fact, &subject, memory_type, &trust, &selected, &confirmed,
         )?;
         if confirmed.len() >= maximum {
             break;

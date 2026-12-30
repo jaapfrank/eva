@@ -1,6 +1,7 @@
 """Exercise the WebRTC prompt boundary without a microphone, account or network."""
 
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -123,7 +124,7 @@ def test_standby_thread_has_only_a_neutral_role_and_delegation_boundary(tmp_path
     monkeypatch.setattr(hub, "_read_codex_tokens", lambda *_: ("synthetic", "account"))
     monkeypatch.setattr(hub, "_delegation_bridge", SimpleNamespace(
         new_worker=object, config_toml_text=lambda _: ""))
-    monkeypatch.setattr(voice.shutil, "which", lambda _: voice.sys.executable)
+    monkeypatch.setattr(voice.shutil, "which", lambda _: sys.executable)
     monkeypatch.setattr(voice.subprocess, "Popen", lambda *_, **kw: object())
     monkeypatch.setattr(voice, "_load_live_character_voice_fallback", lambda: pytest.fail("no profile in standby"))
     monkeypatch.setattr(voice, "_load_owner_person_card_voice_lines", lambda: pytest.fail("no owner in standby"))

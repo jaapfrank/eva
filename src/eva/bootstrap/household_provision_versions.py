@@ -14,6 +14,7 @@ import stat
 import tempfile
 
 import sqlalchemy as sa
+from eva.application.task_runtime import engine as native_engine
 from eva.adapters.postgres.operational_timeline import operational_events
 
 from eva.adapters.postgres.household_provisions import PostgresHouseholdProvisions, procedure_provision_id
@@ -137,33 +138,12 @@ class HouseholdProvisionVersions:
         # Status is read-only; the existing endpoint does not admit a new task.
         status = self.evaluator.application('status', review_id=review_id,
             request_id='provision-status:'+review_id, task_id=review_id, scope_sha256=scope)
-        assessment = status.get('assessment', {})
-        application = status.get('application', {})
-        receipt = application.get('saved_artifact', {})
-        publication = receipt.get('publication', {})
-        if (status.get('review_id') != review_id or status.get('installed') is not True
-                or assessment.get('decision') != 'accept'
-                or assessment.get('semantic_improvement_verified') is not True
-                or assessment.get('baseline_sha256') != baseline['source_sha256']
-                or assessment.get('candidate_sha256') != publication.get('candidate_sha256')
-                or application.get('state') != 'completed' or application.get('installed') is not True
-                or publication.get('review_id') != review_id
-                or publication.get('source_target') != original['source_target']
-                or publication.get('baseline_sha256') != baseline['source_sha256']
-                or not receipt_confirms_application(receipt, publication, application.get('task_id'))):
-            raise ValueError('source lacks its original accepted assessment and verified publication')
+        receipt, publication = native_engine().household_assessment(
+            status, review_id, original, baseline, receipt_confirms_application)
         if reference_id is None:
             reference_id = receipt['reference']['document_id']
         target = self._source(reference_id, baseline)
-        raw = target['baseline_content'].encode('utf-8')
-        ref = receipt['reference']
-        if (not 1 <= len(raw) <= 16384 or ref['document_id'] != reference_id
-                or target['source_target']['scope'] != original['source_target']['scope']
-                or target['source_target']['content_sha256'] != publication['candidate_sha256']
-                or hashlib.sha256(raw).hexdigest() != publication['candidate_sha256']
-                or target['source_target']['artifact_path'] != publication['destination_path']
-                or target['source_target']['receipt_sha256'] != ref['receipt_sha256']):
-            raise ValueError('current source reference differs from reviewed saved bytes')
+        raw = native_engine().household_target(target, original, reference_id, receipt, publication)
         return raw, deepcopy(status)
 
     def _directory(self):
@@ -356,18 +336,9 @@ class HouseholdProvisionVersions:
             return None
         before = self._bundle(state['versions'][pending['from_version']]['evidence'])
         after = self._bundle(state['versions'][pending['to_version']]['evidence'])
-        if (config not in (before['configuration'], after['configuration'])
-                or pointer['binding_sha256'] not in {
-                    canonical_sha256(before['configuration']), canonical_sha256(after['configuration'])}
-                or _read(self.controller.review_path, 65536) not in {
-                    before['review'].encode(), after['review'].encode()}
-                or _read(self.controller.procedure_path.parent/config['source_file'], 16384)
-                   not in {before['source'].encode(), after['source'].encode()}):
-            raise ValueError('actual pending source handoff is outside its two retained endpoints')
-        return {'from_version': pending['from_version'], 'to_version': pending['to_version'],
-            'expected_revision': state['revision'], 'binding_sha256': state['evidence']['binding_sha256'],
-            'needs_completion': True, 'undo': pending['undo'],
-            'in_flight_effects_not_replayed': True}
+        return native_engine().household_handoff(
+            config, pointer, state, before, after, _read(self.controller.review_path, 65536),
+            _read(self.controller.procedure_path.parent / config['source_file'], 16384))
 
     def pending_overview(self):
         config, pointer = self._anchor()
@@ -401,25 +372,7 @@ class HouseholdProvisionVersions:
                 value['package']['source_target'] == source['source_target'],
                 value['package']['baseline_sha256'].astext == config['source_sha256'],
             ).order_by(e.occurred_at.desc(), e.thread_id).limit(8)).mappings().all()
-        choices, seen = [], set()
-        for row in rows:
-            if canonical_sha256(row['payload']) != bytes(row['payload_sha256']).hex():
-                raise ValueError('saved release handoff hash differs')
-            data = row['payload']['data']['output']['operation_result']
-            review_id = data.get('final_assessment_handoff', {}).get('review_id')
-            if (review_id != data['package'].get('candidate_package_sha256')
-                    or review_id is None or review_id in seen):
-                continue
-            seen.add(review_id)
-            try:
-                _, status = self._reviewed(review_id, None, config)
-            except ValueError:
-                continue  # Absent, rejected or not applied is not a selectable version.
-            reference_id = status['application']['saved_artifact']['reference']['document_id']
-            choices.append({'choice_id': canonical_sha256({'review_id': review_id,
-                'reference_id': reference_id, 'source_target': source['source_target']}),
-                'label': str(data['package'].get('expected_gain') or 'Beoordeelde bronverbetering')[:240],
-                'review_id': review_id, 'reference_id': reference_id, 'state': 'reviewed_saved'})
+        choices = native_engine().household_choices(self, rows, config, source)
         if self._anchor() != (config, pointer):
             raise ValueError('provision changed while listing reviewed versions')
         return {'contract': 'EvaHouseholdProvisionChoices/v1', 'choices': choices}

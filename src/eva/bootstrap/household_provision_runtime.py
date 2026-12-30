@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import sqlalchemy as sa
+from eva.application.task_runtime import engine as native_engine
 
 from eva.adapters.postgres.operational_timeline import (
     external_timeline_scope, operational_checkpoints, operational_events,
@@ -138,87 +139,27 @@ class TrustedHouseholdProvisionCallbacks:
         lineage = self.load_lineage(connection, reference, evidence)
         if lineage is None:
             return None
-        if (set(lineage) not in ({'thread_id', 'source_event_id', 'context', 'source_binding'},
-                                {'thread_id', 'source_event_id', 'context', 'source_binding', 'configuration'})
-                or not isinstance(lineage['source_event_id'], str)
-                or lineage['thread_id'] != 'sensory:' + lineage['source_event_id']
-                or len(lineage['thread_id']) > 240
-                or lineage['thread_id'] != reference['thread_id']
-                or lineage['source_event_id'] != reference['source_event_id']
-                or canonical_sha256(lineage['context']) != reference['source_context_sha256']):
-            raise ValueError('retained household lineage differs')
+        native = native_engine()
+        native.household_lineage(lineage, reference)
         result = self.read_chain(connection, self.scope, lineage['thread_id'])
         if result is None:
             return None
         checkpoint, rows = result
-        if (not rows or len(rows) > 64 or len(rows) != checkpoint['revision']
-                or any(row['sequence'] != i for i, row in enumerate(rows, 1))
-                or any(row['thread_id'] != lineage['thread_id'] for row in rows)
-                or any(row['tenant_id'] != self.scope.tenant_id
-                       or row['installation_id'] != self.scope.installation_id for row in rows)
-                or any(bytes(row['payload_sha256']).hex() != canonical_sha256(row['payload']) for row in rows)
-                or _state_from_event(_event_from_row(SimpleNamespace(**rows[-1]))) != _state_from_row(SimpleNamespace(**checkpoint))
-                or any(b['occurred_at'] < a['occurred_at'] for a, b in zip(rows, rows[1:]))):
+        prepared = native.household_chain_rows(lineage, self.scope, checkpoint, rows)
+        if _state_from_event(_event_from_row(SimpleNamespace(**rows[-1]))) != _state_from_row(SimpleNamespace(**checkpoint)):
             raise ValueError('retained household chain hash or projection differs')
         origin = rows[0]
         data = origin['payload']['data']
-        if (origin['event_type'] != 'SENSORY_EVENT_OBSERVED'
-                or data['source_event_id'] != lineage['source_event_id']):
-            raise ValueError('retained household origin differs')
         event = SensoryEvent(data['source'], data['source_event_id'], data['event_type'],
                              origin['occurred_at'], data['payload'])
         if not self.legacy.household.matches_event(event):
             raise ValueError('retained household origin audience differs')
-        prepared = next((row for row in reversed(rows)
-                         if row['event_type'] == 'PROACTIVE_EXPRESSION_PREPARED'), None)
         if prepared is None:
             return None
-        if 'configuration' in lineage:
-            retained = prepared['payload']['data'].get('household_procedure_lineage')
-            if retained != {'contract': 'EvaHouseholdProcedureLineage/v1',
-                    **{key: lineage[key] for key in ('context', 'source_binding', 'configuration')}}:
-                raise ValueError('selected lineage is not the original prepared evidence')
         return lineage, checkpoint, rows, prepared, event
 
     def _bound(self, chain, evidence, guard):
-        lineage, checkpoint, rows, prepared, event = chain
-        data, context = prepared['payload']['data'], lineage['context']
-        binding = lineage['source_binding']
-        if (not isinstance(data.get('expression'), str) or not 1 <= len(data['expression']) <= 600
-                or data.get('household_binding') != self.binding
-                or data.get('source_event_id') != lineage['source_event_id']
-                or canonical_sha256(context) != data.get('source_context_sha256')
-                or context.get('source_sha256') != evidence['source_sha256']
-                or context.get('source_binding_sha256') != canonical_sha256(binding)):
-            raise ValueError('retained context does not bind this source and household')
-        observation = context['observation']
-        parent = event.payload['observation']
-        selection = {key: context[key] for key in
-                     ('parent_observation_sha256', 'selected_observation_sha256') if key in context}
-        if parent['event_type'] == 'household_observation_batch':
-            if (set(selection) != {'parent_observation_sha256', 'selected_observation_sha256'}
-                    or selection['parent_observation_sha256'] != canonical_sha256(parent)
-                    or selection['selected_observation_sha256'] != canonical_sha256(observation)
-                    or observation not in parent['payload']['observations']):
-                raise ValueError('retained original batch selection differs')
-        elif observation != parent or selection:
-            raise ValueError('retained original observation differs')
-        if any(binding[key] != observation[key] for key in ('source', 'source_event_id', 'occurred_at')):
-            raise ValueError('retained registry binding origin differs')
-        configuration = lineage.get('configuration')
-        expression_configuration = guard
-        if configuration is not None:
-            # Source/execution guard without historical lifecycle revision must
-            # match the CURRENT actual legacy route. Preserve the exact original
-            # revision in the expression guard, never re-authorize old speech.
-            base = {key: value for key, value in configuration.items() if key != 'provision'}
-            if canonical_sha256(base) != guard:
-                raise ValueError('retained configuration is not the current source and execution')
-            expression_configuration = canonical_sha256(configuration)
-        expected = HomeAssistantProcedure._proposal_guard(expression_configuration, binding, selection)
-        if data.get('expression_guard_sha256') != expected or context.get('binding_sha256') != expected:
-            raise ValueError('retained expression guard does not match current legacy version')
-        return data
+        return native_engine().household_bound(self, chain, evidence, guard, HomeAssistantProcedure)
 
     def _offered(self, chain, prepared_data, evidence, guard):
         lineage, checkpoint, rows, prepared, event = chain

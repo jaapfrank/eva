@@ -1,7 +1,6 @@
 """Feed completed private work into Eva's existing durable cold memory path."""
 from __future__ import annotations
 
-import hashlib
 import re
 import time
 from datetime import UTC, datetime
@@ -14,7 +13,8 @@ from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict, PostgresOperationalTimeline, TimelineNotFound,
 )
 from eva.application.conversation import ConversationConflict
-from eva.application.delegated_work_memory import outcome_document, document_binding_sha256
+from eva.application.delegated_work_memory import outcome_document
+from eva.application.task_runtime import engine as task_engine
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.delegated_digital_work import DelegatedInitiativeDigitalWorkSpec
 from eva.providers.mcp_autonomy import _SourceTurnLoader
@@ -96,22 +96,7 @@ class DelegatedWorkMemory:
             return None
         if not events:
             return None
-        first = events[0]
-        if first.event_type != "MEMORY_RETAIN_QUEUED":
-            raise RuntimeError("work memory source event differs")
-        stored = dict(first.payload.get("data", {}))
-        expected = PostgresMemoryOutbox._document_data(document)
-        for value in (stored, expected):
-            value.pop("retention_until", None)
-        erasure = stored.pop("content_erasure", None)
-        if erasure is not None:
-            if (not isinstance(erasure, dict) or erasure.get("status") != "erased"
-                    or "content" in stored):
-                raise RuntimeError("work memory source erasure is invalid")
-            expected.pop("content")
-        if stored != expected:
-            raise RuntimeError("work memory source replay differs")
-        return "erased" if erasure is not None else "queued"
+        return task_engine().delegation_recorded(events[0], document, PostgresMemoryOutbox)
 
     def owns(self, document) -> bool:
         """Authorize erasure only of an exactly projected, server-loaded source."""
@@ -122,23 +107,10 @@ class DelegatedWorkMemory:
             events = self._timeline.events(thread)
         except TimelineNotFound:
             return False
-        if not events or events[0].event_type != "WORK_MEMORY_PROJECTED":
-            return False
-        data = events[0].payload.get("data", {})
-        return (data.get("disposition") == "queued"
-                and data.get("document_id") == document.document_id
-                and data.get("binding_sha256") == document_binding_sha256(document)
-                and data.get("content_sha256") == hashlib.sha256(document.content.encode()).hexdigest())
+        return task_engine().delegation_owns(events, document)
 
     def _record(self, work, now, disposition, document):
-        digest = hashlib.sha256(work.spec.work_id.encode()).hexdigest()
-        thread = "work-memory:" + digest
-        data = {"work_id": work.spec.work_id, "spec_sha256": work.spec.sha256,
-                "disposition": disposition,
-                "binding_sha256": None if document is None else document_binding_sha256(document),
-                "document_id": None if document is None else document.document_id,
-                "content_sha256": None if document is None else hashlib.sha256(
-                    document.content.encode()).hexdigest()}
+        thread, data = task_engine().delegation_marker(work.spec, disposition, document)
         try:
             self._timeline.create_thread(thread_id=thread, checkpoint_id=thread + ":projected",
                 operation_id=None, occurred_at=now, data=data,

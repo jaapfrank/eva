@@ -8,6 +8,7 @@ import re
 
 import sqlalchemy as sa
 from eva.application.schema_validation import validate_schema_value
+from eva.application.task_runtime import engine as task_engine
 
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict, PostgresOperationalTimeline, TimelineNotFound,
@@ -21,55 +22,16 @@ from eva.contracts.canonical_json import canonical_sha256
 
 def _check_profile_schema(schema):
     """Closed subset already understood by Eva's provider argument validator."""
-    common = {"type", "const", "enum"}
-    by_type = {"object": {"properties", "required", "additionalProperties"},
-               "array": {"items", "minItems", "maxItems"},
-               "string": {"minLength", "maxLength", "pattern"},
-               "integer": {"minimum", "maximum"}, "number": {"minimum", "maximum"},
-               "boolean": set(), "null": set()}
-    kind = schema.get("type") if isinstance(schema, dict) else None
-    if kind not in by_type or set(schema) - common - by_type[kind]:
-        raise InitiativeMandateDenied("unsupported capability schema constraint")
-    if kind == "object":
-        if (schema.get("additionalProperties") is not False
-                or not isinstance(schema.get("properties"), dict)
-                or not isinstance(schema.get("required"), list)
-                or not all(isinstance(k, str) and k in schema["properties"] for k in schema["required"])):
-            raise InitiativeMandateDenied("capability object boundary is invalid")
-        for child in schema["properties"].values(): _check_profile_schema(child)
-    elif kind == "array":
-        _check_profile_schema(schema.get("items"))
-    if "pattern" in schema:
-        try:
-            re.compile(schema["pattern"])
-        except (TypeError, re.error) as error:
-            raise InitiativeMandateDenied("capability path pattern is invalid") from error
+    task_engine().mandate_profile(schema)
 
 
 def _matches_profile(value, schema):
     try:
+        # Validate the full tree once. Only full-string patterns are extra.
         validate_schema_value(value, schema, "initiative arguments")
-        if isinstance(value, str) and "pattern" in schema:
-            return re.fullmatch(schema["pattern"], value) is not None
-        if isinstance(value, dict):
-            return all(_matches_profile(v, schema["properties"][k]) for k, v in value.items())
-        if isinstance(value, list):
-            return all(_matches_profile(v, schema["items"]) for v in value)
-        return True
+        return task_engine().mandate_patterns(value, schema)
     except (ConversationConflict, TypeError, ValueError):
         return False
-
-
-def _public_input_is_host_selected(schema):
-    """Public routes accept only host-listed values, never free private text."""
-    if "const" in schema or "enum" in schema:
-        return True
-    if schema.get("type") == "object":
-        return all(_public_input_is_host_selected(v) for v in schema["properties"].values())
-    if schema.get("type") == "array":
-        return "maxItems" in schema and _public_input_is_host_selected(schema["items"])
-    return False
-
 
 
 NATIVE_REPAIR_RATE_LIMIT_RECOVERY = "host_repair_rate_limit_recovery"
@@ -78,39 +40,8 @@ RATE_LIMIT_FINGERPRINT = "f92175b7d9453e3fd18889629f3147bab3b3b09eb83be99b307d94
 
 def valid_repair_rate_limit_recovery(data):
     """Validate the host's single, no-action recovery proof in the admission chain."""
-    proof = data.get("rate_limit_evidence")
-    if not isinstance(proof, dict) or set(proof) != {
-        "contract", "work_id", "spec_sha256", "incident_id", "incident_event_sha256",
-        "scope_sha256", "usage_sha256", "error_fingerprint", "tool_calls",
-        "action_slots", "completed_at", "not_before", "resumed_at",
-    }:
-        return False
-    if (proof["contract"] != "EvaNativeRepairRateLimitRecovery/v1"
-            or data.get("generation") != 2
-            or data.get("previous_mandate_sha256") != data.get("mandate_sha256")
-            or proof["work_id"] != data.get("previous_work_id")
-            or proof["spec_sha256"] != data.get("previous_spec_sha256")
-            or proof["error_fingerprint"] != RATE_LIMIT_FINGERPRINT
-            or type(proof["tool_calls"]) is not int or proof["tool_calls"] != 0
-            or type(proof["action_slots"]) is not int or proof["action_slots"] != 0
-            or not isinstance(proof["incident_id"], str)
-            or re.fullmatch(r"self-repair:[0-9a-f]{64}", proof["incident_id"]) is None
-            or any(not isinstance(proof[k], str) or re.fullmatch(r"[0-9a-f]{64}", proof[k]) is None
-                   for k in ("spec_sha256", "incident_event_sha256", "scope_sha256", "usage_sha256"))
-            or data.get("rate_limit_evidence_sha256") != canonical_sha256(proof)
-            or data.get("recovery_ingress_sha256") != canonical_sha256(proof)
-            or data.get("recovery_conversation_id") is not None
-            or data.get("recovery_message_id") is not None):
-        return False
-    from datetime import timedelta
-    from eva.contracts.timestamps import parse_utc_timestamp
-    try:
-        completed = parse_utc_timestamp(proof["completed_at"])
-        eligible = parse_utc_timestamp(proof["not_before"])
-        resumed = parse_utc_timestamp(proof["resumed_at"])
-        return eligible == completed + timedelta(minutes=5) and resumed >= eligible
-    except (TypeError, ValueError):
-        return False
+    return task_engine().mandate_recovery(data, RATE_LIMIT_FINGERPRINT)
+
 
 class InitiativeMandateDenied(ConversationConflict):
     """No execution permission; keep a concrete blocker instead of guessing."""
@@ -134,18 +65,7 @@ def execution_turn(claim):
 
 def valid_repair_profile(digital: dict, repair_digital: dict) -> bool:
     """Only these local capabilities can be attached to a separate repair grant."""
-    if (not isinstance(digital, dict) or not isinstance(repair_digital, dict)
-            or set(repair_digital) != {"worker_profile_release_sha256", "capability_ids"}):
-        return False
-    sha = repair_digital["worker_profile_release_sha256"]
-    names = repair_digital["capability_ids"]
-    return (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha) is not None
-            and sha == digital.get("worker_profile_release_sha256")
-            and isinstance(names, list) and all(isinstance(n, str) for n in names)
-            and len(names) == len(set(names))
-            and {"manage_own_runtime_repair", "write_programming_file", "use_programming_tool"} <= set(names)
-            <= {"manage_own_runtime_repair", "read_own_component_source", "write_programming_file",
-                "start_programming_process", "use_programming_tool", "list_programming_tools", "save_work_progress"})
+    return task_engine().mandate_repair_profile(digital, repair_digital)
 
 
 def _work_profile(policy, *, repair):
@@ -169,134 +89,7 @@ class PostgresInitiativeAuthority:
             data = json.loads(self._read_mandate())
         except (OSError, ValueError, RuntimeError) as error:
             raise InitiativeMandateDenied("initiative mandate file unavailable") from error
-        fields = {"contract", "mandate_id", "owner_principal_id", "enabled",
-                  "authorization_source", "capabilities", "tenant_scope", "installation_scope"}
-        if (not isinstance(data, dict) or not fields <= set(data)
-                or set(data) - fields - {"digital_work", "private_contact", "self_repair", "component_maintenance", "private_work_recovery"}
-                or data["contract"] != "EvaCostlessInitiativeMandate/v1"
-                or data["owner_principal_id"] != str(self.owner._owner)
-                or data["tenant_scope"] != str(self.owner._scope.tenant_id)
-                or data["installation_scope"] != str(self.owner._scope.installation_id)
-                or type(data["enabled"]) is not bool
-                or not all(isinstance(data[k], str) and data[k].strip()
-                           for k in ("mandate_id", "authorization_source"))
-                or not isinstance(data["capabilities"], list)):
-            raise InitiativeMandateDenied("initiative mandate is invalid")
-        if "private_work_recovery" in data:
-            recovery = data["private_work_recovery"]
-            fixed = {
-                "source_contract": "DelegatedDigitalWork/v4",
-                "error_codes": ["provider_unavailable"],
-                "maximum_additional_attempts": 1,
-                "manual_successors_count": True,
-                "new_attempt_grant": "same_limits_as_original_attempt",
-                "new_attempt_clock": "current_admission_time_original_timeout",
-                "provider_route": "same_existing_subscription_only",
-                "require_no_finite_monetary_cap": True,
-                "prior_effects": "verified_reads_only",
-            }
-            if (not isinstance(recovery, dict)
-                    or set(recovery) != set(fixed) | {
-                        "enabled", "authorization_source", "model_profile_release_sha256",
-                        "source_admitted_not_before"}
-                    or type(recovery["enabled"]) is not bool
-                    or not isinstance(recovery["authorization_source"], str)
-                    or not 1 <= len(recovery["authorization_source"].strip()) <= 1000
-                    or not isinstance(recovery["model_profile_release_sha256"], str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", recovery["model_profile_release_sha256"])
-                    or any(type(recovery[key]) is not type(value) or recovery[key] != value
-                           for key, value in fixed.items())
-                    or (recovery["enabled"] and (
-                        not isinstance(data.get("self_repair"), dict)
-                        or data["self_repair"].get("enabled") is not True))):
-                raise InitiativeMandateDenied("explicit bounded private work recovery policy required")
-            try:
-                from eva.contracts.timestamps import parse_utc_timestamp
-                parse_utc_timestamp(recovery["source_admitted_not_before"])
-            except (TypeError, ValueError):
-                raise InitiativeMandateDenied("private work recovery activation time is invalid") from None
-        if "component_maintenance" in data:
-            maintenance=data['component_maintenance']
-            if (not isinstance(maintenance,dict) or set(maintenance)!={'enabled','authorization_source','packages','target_version'}
-                    or type(maintenance['enabled']) is not bool or not isinstance(maintenance['authorization_source'],str)
-                    or not 1<=len(maintenance['authorization_source'])<=1000
-                    or maintenance['packages']!=['psycopg','psycopg-binary'] or maintenance['target_version']!='3.3.6'):
-                raise InitiativeMandateDenied('explicit bounded component maintenance policy required')
-        if "self_repair" in data:
-            repair = data["self_repair"]
-            if (not isinstance(repair, dict)
-                    or set(repair) - {"digital_work"} != {"enabled", "authorization_source"}
-                    or type(repair["enabled"]) is not bool
-                    or not isinstance(repair["authorization_source"], str)
-                    or not repair["authorization_source"].strip()
-                    or len(repair["authorization_source"]) > 1000):
-                raise InitiativeMandateDenied("automatic repair requires owner authorization")
-        if "private_contact" in data:
-            contact = data["private_contact"]
-            if (not isinstance(contact, dict)
-                    or set(contact) != {"enabled", "channel", "owner_principal_id"}
-                    or type(contact["enabled"]) is not bool
-                    or contact["channel"] != "telegram"
-                    or contact["owner_principal_id"] != str(self.owner._owner)):
-                raise InitiativeMandateDenied("private contact requires the current private owner")
-        digital = data.get("digital_work")
-        separate = data.get("self_repair", {}).get("digital_work")
-        if "digital_work" in data.get("self_repair", {}) and (
-                not isinstance(digital, dict) or not valid_repair_profile(digital, separate) or data["capabilities"]
-                or not isinstance(digital.get("capability_ids"), list)
-                or sorted(n for n in digital["capability_ids"] if isinstance(n, str)) != [
-                    "save_private_draft", "save_work_progress"]):
-            raise InitiativeMandateDenied("separate repair requires an isolated private draft profile")
-        if digital is not None:
-            from eva.contracts.delegated_digital_work import INITIATIVE_LOCAL_CAPABILITIES
-            if (not isinstance(digital, dict)
-                    or set(digital) != {"worker_profile_release_sha256", "capability_ids"}
-                    or not isinstance(digital["worker_profile_release_sha256"], str)
-                    or re.fullmatch(r"[0-9a-f]{64}", digital["worker_profile_release_sha256"]) is None
-                    or not isinstance(digital["capability_ids"], list)
-                    or not digital["capability_ids"]
-                    or any(not isinstance(name, str) or name not in INITIATIVE_LOCAL_CAPABILITIES
-                           for name in digital["capability_ids"])
-                    or len(set(digital["capability_ids"])) != len(digital["capability_ids"])):
-                raise InitiativeMandateDenied("digital initiative requires an explicit local host profile")
-            if "save_private_draft" in digital["capability_ids"] and (
-                    set(digital["capability_ids"]) - {"save_work_progress", "save_private_draft"}
-                    or data["capabilities"] or (data.get("self_repair") and separate is None)
-                    or data.get("component_maintenance")):
-                raise InitiativeMandateDenied("private draft work must remain isolated")
-        for cap in data["capabilities"]:
-            required = {"action_name", "configuration_sha256", "new_cost_eur_cents",
-                        "new_obligation", "data_scope", "communication_scope",
-                        "cost_evidence", "execute_schema", "observe_schema", "tool_name", "observation_tool_name"}
-            if (not isinstance(cap, dict) or set(cap) != required
-                    or type(cap["new_cost_eur_cents"]) is not int
-                    or cap["new_cost_eur_cents"] != 0 or cap["new_obligation"] is not False
-                    or cap["data_scope"] not in {"owner_private_local", "public_no_private_input", "public_research_minimized"}
-                    or cap["communication_scope"] != "none"
-                    or not isinstance(cap["cost_evidence"], str) or not cap["cost_evidence"].strip()
-                    or not isinstance(cap["action_name"], str) or not cap["action_name"].strip()
-                    or not isinstance(cap["configuration_sha256"], str)
-                    or len(cap["configuration_sha256"]) != 64
-                    or any(c not in "0123456789abcdef" for c in cap["configuration_sha256"])):
-                raise InitiativeMandateDenied("capability lacks a known zero-cost authority profile")
-            for key in ("execute_schema", "observe_schema"):
-                schema = cap[key]
-                # No schema retrieval or permissive argument envelope from provider text.
-                if (not isinstance(schema, dict) or schema.get("type") != "object"
-                        or schema.get("additionalProperties") is not False
-                        or '"$ref"' in json.dumps(schema)):
-                    raise InitiativeMandateDenied("capability argument boundary is invalid")
-                if cap["data_scope"] == "public_research_minimized" and (
-                        cap["action_name"] != "research_current_options"
-                        or cap["tool_name"] != "research.public_sources"
-                        or cap["observation_tool_name"] != "research.public_sources"
-                        or schema.get("properties", {}).get("public_review") != {"type": "string", "const": "public_unlinked"}
-                        or "public_review" not in schema.get("required", ())):
-                    raise InitiativeMandateDenied("minimized public scope is only for reviewed research input")
-                _check_profile_schema(schema)
-                if (cap["data_scope"] == "public_no_private_input"
-                        and not _public_input_is_host_selected(schema)):
-                    raise InitiativeMandateDenied("public capability requires host-selected input values")
+        task_engine().mandate_validate(self.owner, data)
         return data
 
     def policy(self):

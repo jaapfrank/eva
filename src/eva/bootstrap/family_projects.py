@@ -7,7 +7,6 @@ import re
 from eva.application import task_runtime
 from eva.adapters.connectors.project_progress import project_progress, valid_branch as valid_branch
 from eva.bootstrap.codex_projects import mentions_codex as mentions_codex
-from eva.contracts.canonical_json import canonical_sha256
 
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 _PROJECT = re.compile(r"\b(?:project(?:en|je|jes|status)?|repo(?:s|sitory)?|commits?|codebasis|git)\b")
@@ -67,44 +66,12 @@ def requested_projects(prefs, text, recent, *, explicit_only=False):
     return task_runtime.engine().initiative_project_choices(prefs, text, recent, explicit_only)
 
 
-def _normalized(value):
-    return " ".join(value.casefold().split())
+_GREETING = re.compile(r"^\s*(?:hey|hé|hee|hoi|hallo|dag|hi|goede\w+)(?:\s*[,!:]\s*|\s+)")
+_ADDRESS = re.compile(r"\s*[,!:]|\s+(?:hoe|wat|welke?|waar|kun|kan|wil|geef|laat|toon|vertel|ga|heb)\b")
 
 
 def _matches(message, candidates):
-    message = _normalized(message)
-    # A project may share the assistant's name. A greeting or vocative is
-    # not a reason to run Git or include private subjects in the next turn.
-    # Match occurrences, not whole labels. "Brug Noord en Brug" names
-    # two projects, while "Brug Noord" alone names just the longer one.
-    spans = {}
-    for key, labels in candidates.items():
-        for label in labels:
-            label = _normalized(label)
-            if not label or label not in message:
-                continue
-            token = r"(?<!\w)" + re.escape(label) + r"(?!\w)"
-            for hit in re.finditer(token, message):
-                spans.setdefault(hit.span(), set()).add(key)
-    found = set()
-    covered = cut = 0
-    greeting = re.match(r"^\s*(?:hey|hé|hee|hoi|hallo|dag|hi|goede\w+)(?:\s*[,!:]\s*|\s+)", message)
-    address = re.compile(r"\s*[,!:]|\s+(?:hoe|wat|welke?|waar|kun|kan|wil|geef|laat|toon|vertel|ga|heb)\b")
-    for left, right in sorted(spans, key=lambda span: (span[0], -span[1])):
-        if right <= covered:
-            continue
-        covered = right
-        if len(spans[left, right]) != 1:
-            # A shared name cannot select a directory, even via fallback.
-            return None, message
-        suffix = message[right:].lstrip()
-        heading = suffix.startswith(":") and (_PROJECT.search(suffix) or _CONTINUE.search(suffix))
-        if (greeting and left == greeting.end()) or (left == 0 and not heading and address.match(message, right)):
-            cut = right
-            continue
-        found.update(spans[left, right])
-    # Do not let a term inside a salutation select a different project.
-    return found, message[cut:]
+    return task_runtime.engine().household_project_matches(message, candidates)
 
 
 def opening_id(option, prefs):
@@ -115,32 +82,13 @@ def opening_id(option, prefs):
 
 def openings_for(prefs):
     """Bind new openings to one id, checkout and ref. Retain legacy scopes."""
-    selected = _selections(prefs)
-    result = []
-    for option in prefs.get("openings", []):
-        if "project_id" not in option:
-            result.append(option)
-            continue
-        key = opening_id(option, prefs)
-        item = selected.get(key) if isinstance(key, str) else None
-        if item and item["kind"] == "git" and item.get("path") and item.get("branch"):
-            result.append({**option, "_selection": canonical_sha256([key, item["path"], item["branch"]])})
-    return result
+    return task_runtime.engine().household_openings(prefs, _selections(prefs))
 
 
 def project_view(facts, option, prefs):
     """Neither another project nor the general portfolio belongs in a proposal."""
-    view = {k: v for k, v in facts.items() if k not in ("project", "projects")}
     key = opening_id(option, prefs)
-    if key is None:
-        return view, None
-    selection = _selections(prefs).get(key)
-    rows = [facts.get("project"), *facts.get("projects", [])]
-    current = next((p for p in rows if p and p["project_id"] == key), None)
-    if (selection and current and current["kind"] == "git" and current["status"] == "recent"
-            and current["recent_local_commits"]):
-        view["project"] = current
-    return view, selection
+    return task_runtime.engine().household_project_view(facts, key, _selections(prefs) if key is not None else {})
 
 
 def topic_for(option):

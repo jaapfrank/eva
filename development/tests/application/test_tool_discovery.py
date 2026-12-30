@@ -206,14 +206,20 @@ def test_nested_catalog_and_archived_schema_cannot_unblock_a_saved_step():
     from eva.application.conversation import ConversationActionInputRejected
     from eva.bootstrap.delegated_digital_runner import BackgroundConnectorActions
 
-    worker = BackgroundConnectorActions((), (), lambda _: None, 4)
+    from types import SimpleNamespace
+    from eva.application.task_runtime import engine
+
+    tool = SimpleNamespace(action_names=("save_work_progress",), available_for=lambda _: True)
+    worker = BackgroundConnectorActions((tool,), tool.action_names, lambda _: None, 4)
     blocked = Call("blocked", "save_work_progress", {"steps": [{"id": "step", "state": "blocked"}]})
     done = Call("done", "save_work_progress", {"steps": [{"id": "step", "state": "done"}]})
     worker.receipts.extend([INDEX, Receipt(blocked, {"status": "verified"}), nested(), ARCHIVE])
     with pytest.raises(ConversationActionInputRejected):
-        worker._require_new_evidence(done)
+        engine().delegation_begin(worker, None, done, 0)
+    assert worker.calls == 0
     worker.receipts.append(nested(READ_ID, result={"ok": True}, name="read"))
-    worker._require_new_evidence(done)
+    assert engine().delegation_begin(worker, None, done, 0) == 0
+    assert worker.calls == 1
 
 
 @pytest.mark.parametrize("name, args, data", [

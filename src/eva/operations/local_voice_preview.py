@@ -40,7 +40,7 @@ def _serve(model_path: str) -> None:
                                        without_timestamps=True, vad_filter=False)
         text = " ".join("".join(s.text for s in segments).split())
         print(base64.b64encode(text[:241].encode()).decode(), flush=True)
-        del text, samples, raw, line, segments
+        del text, samples, raw, line, segments, _
 
 
 def _free_gpu() -> bool:
@@ -58,12 +58,18 @@ def _stop() -> None:
     proc, _PROCESS = _PROCESS, None
     _RETRY = time.monotonic() + 30
     if proc:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=2)
-        for stream in (proc.stdin, proc.stdout):
-            if stream:
-                stream.close()
+        try:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=2)
+        finally:
+            _close_pipes(proc)
+
+
+def _close_pipes(proc: subprocess.Popen) -> None:
+    for stream in (proc.stdin, proc.stdout):
+        if stream:
+            stream.close()
 
 
 def _start(model_path: str) -> None:
@@ -86,10 +92,19 @@ def _start(model_path: str) -> None:
         if (not proc.stdout or not select.select([proc.stdout], [], [], 15)[0]
                 or proc.stdout.readline(16).strip() != b"ready"):
             _stop()
+            return
     except (OSError, ValueError, subprocess.SubprocessError):
         _stop()
+        return
     finally:
         _GATE.release()
+    # This background starter can reap its own idle process. Never hold the
+    # inference lock while waiting or retire a newer worker after a reconnect.
+    proc.wait()
+    with _GATE:
+        if _PROCESS is proc:
+            _PROCESS = None
+        _close_pipes(proc)
 
 
 def warm() -> bool:
@@ -107,7 +122,9 @@ def warm() -> bool:
 
 def recognize(encoded: str) -> str | None:
     """Never queue, never block the authoritative turn. One outstanding request."""
-    if not 21000 <= len(encoded) <= 171000:
+    from eva.adapters.local_tokenizer import native_text
+
+    if not 21000 <= len(encoded) <= 171000 or not native_text().preview_audio_valid(encoded):
         return None
     if not _PROCESS or _PROCESS.poll() is not None:
         warm()  # A previous hint may have expired during a long conversation.
@@ -117,9 +134,6 @@ def recognize(encoded: str) -> str | None:
     try:
         proc = _PROCESS
         if not proc or proc.poll() is not None or not proc.stdin or not proc.stdout:
-            return None
-        raw = base64.b64decode(encoded, validate=True)
-        if not 16000 <= len(raw) <= _MAX_BYTES or len(raw) % 2:
             return None
         until = time.monotonic() + .85
         os.set_blocking(proc.stdin.fileno(), False)

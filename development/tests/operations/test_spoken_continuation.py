@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from eva.adapters.local_tokenizer import native_text
 from eva.application.direct_contact import UNBOUND_TURN
 from eva.operations import spoken_continuation as growing
 from eva.operations.appliance_realtime_voice import CodexVoiceCall, _LoopbackEvaVoiceBridge
@@ -68,9 +69,11 @@ def test_superseded_stream_completes_without_spoken_fallback():
 
 
 def test_do_not_split_a_subordinate_clause_or_new_question():
-    assert not growing._extends(HEAD, HEAD + " of niet?")
-    assert not growing._extends(HEAD, HEAD + ", doe dat dan morgen")
-    assert growing._extends(HEAD, HEAD + ". Ik heb een aanvulling.")
+    chain = native_text().speech_chain
+    active = [SimpleNamespace(submitted=HEAD)]
+    assert chain(HEAD + " of niet?", active) == -1
+    assert chain(HEAD + ", doe dat dan morgen", active) == -1
+    assert chain(HEAD + ". Ik heb een aanvulling.", active) == 0
 
 
 def test_other_calls_members_and_guests_are_never_combined():

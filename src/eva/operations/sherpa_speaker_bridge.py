@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 import wave
 
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
+from eva.adapters.local_tokenizer import native_text
 from eva.data_paths import runtime_data_dir
 from eva.operations import native_rust_bridge
 
@@ -387,40 +388,24 @@ _EXTRACTOR_LOCK = threading.Lock()
 _EXTRACTOR_CACHE: dict[str, SherpaSpeakerExtractor | None] = {}
 
 
-def resolve_sherpa_speaker_assets(biometric_dir: Path | None = None) -> tuple[Path, Path] | None:
-    """Locate `(lib_dir, speaker_model_path)` hermetically (only auto-discovers global runtime dir for live paths)."""
-    explicit_model = os.environ.get("EVA_SPEAKER_ONNX_MODEL", "").strip()
-    explicit_lib = os.environ.get("EVA_SHERPA_LIB_DIR", "").strip()
-
-    candidates: list[tuple[Path, Path]] = []
-    if explicit_model:
-        mp = Path(explicit_model)
-        ld = Path(explicit_lib) if explicit_lib else (mp.parent.parent / "lib")
-        candidates.append((ld, mp))
-
+def _sherpa_assets(biometric_dir: Path | None, *, speaker: bool) -> tuple[Path, Path] | None:
+    model = "EVA_SPEAKER_ONNX_MODEL" if speaker else "EVA_SILERO_VAD_MODEL"
+    resolved = root = None
     if biometric_dir is not None:
-        b_dir = Path(biometric_dir)
-        local_sherpa = b_dir / "sherpa"
-        candidates.append((local_sherpa / "lib", local_sherpa / "speaker" / "speaker_embedding.onnx"))
         try:
-            rt_root = runtime_data_dir()
-            if b_dir.resolve().is_relative_to(rt_root.resolve()):
-                sh = rt_root / "wakeword" / "sherpa"
-                spk_dir = sh / "speaker"
-                if spk_dir.is_dir():
-                    for cand in sorted(spk_dir.glob("*.onnx")):
-                        candidates.append((sh / "lib", cand))
+            resolved = Path(biometric_dir).resolve()
+            root = runtime_data_dir().resolve()
         except Exception:
-            pass
+            pass  # Explicit and local candidates remain usable without global discovery.
+    pair = native_text().sherpa_assets(
+        speaker, os.environ.get(model, "").strip(), os.environ.get("EVA_SHERPA_LIB_DIR", "").strip(),
+        biometric_dir, resolved, root,
+    )
+    return (Path(pair[0]), Path(pair[1])) if pair else None
 
-    for lib_d, mod_p in candidates:
-        if (
-            mod_p.is_file()
-            and (lib_d / "libsherpa-onnx-c-api.so").is_file()
-            and (lib_d / "libonnxruntime.so").is_file()
-        ):
-            return lib_d, mod_p
-    return None
+
+def resolve_sherpa_speaker_assets(biometric_dir: Path | None = None) -> tuple[Path, Path] | None:
+    return _sherpa_assets(biometric_dir, speaker=True)
 
 
 _VAD_LOCK = threading.Lock()
@@ -428,36 +413,7 @@ _VAD_CACHE: dict[str, SherpaSileroVadGate | None] = {}
 
 
 def resolve_sherpa_vad_assets(biometric_dir: Path | None = None) -> tuple[Path, Path] | None:
-    """Locate `(lib_dir, silero_vad_model_path)` hermetically for live/local Silero VAD."""
-    explicit_model = os.environ.get("EVA_SILERO_VAD_MODEL", "").strip()
-    explicit_lib = os.environ.get("EVA_SHERPA_LIB_DIR", "").strip()
-
-    candidates: list[tuple[Path, Path]] = []
-    if explicit_model:
-        mp = Path(explicit_model)
-        ld = Path(explicit_lib) if explicit_lib else (mp.parent / "lib")
-        candidates.append((ld, mp))
-
-    if biometric_dir is not None:
-        b_dir = Path(biometric_dir)
-        local_sherpa = b_dir / "sherpa"
-        candidates.append((local_sherpa / "lib", local_sherpa / "silero_vad.onnx"))
-        try:
-            rt_root = runtime_data_dir()
-            if b_dir.resolve().is_relative_to(rt_root.resolve()):
-                sh = rt_root / "wakeword" / "sherpa"
-                candidates.append((sh / "lib", sh / "silero_vad.onnx"))
-        except Exception:
-            pass
-
-    for lib_d, mod_p in candidates:
-        if (
-            mod_p.is_file()
-            and (lib_d / "libsherpa-onnx-c-api.so").is_file()
-            and (lib_d / "libonnxruntime.so").is_file()
-        ):
-            return lib_d, mod_p
-    return None
+    return _sherpa_assets(biometric_dir, speaker=False)
 
 
 def extract_sherpa_vad_speech_pcm(

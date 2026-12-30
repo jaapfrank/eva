@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,6 +30,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
+from eva.application.task_runtime import engine as native_engine
 from eva.operations.private_file_owner import replace_private_bytes
 from eva.operations import aide2_source
 from eva.operations.aide2_source import source_index, source_path
@@ -105,42 +105,19 @@ class Aide2SelfEvolutionEngine:
             yield
 
     def _load_state_unlocked(self) -> dict[str, Any]:
-        default_doc: dict[str, Any] = {
-            "contract": "EvaAide2EvolutionState/v1",
-            "updated_at": "",
-            "incidents": [],
-            "trees": {},
-            "installed_updates": [],
-            "self_heal_actions": [],
-        }
-        if not self.state_file.is_file() or self.state_file.is_symlink():
-            return default_doc
-        try:
-            parsed = json.loads(self.state_file.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                for k, v in default_doc.items():
-                    parsed.setdefault(k, v)
-                # Auto-close legacy one-off scratch-script incidents (`engineering:*`) so they never trigger endless 4h AIDE² loops!
-                changed_legacy = False
-                for inc_item in parsed.get("incidents") or []:
-                    if (
-                        isinstance(inc_item, dict)
-                        and inc_item.get("status") != "resolved"
-                        and str(inc_item.get("source") or "").startswith("engineering:")
-                    ):
-                        inc_item["status"] = "resolved"
-                        inc_item["resolved_at"] = _utc_now_iso()
-                        inc_item["resolution_note"] = "Tijdelijke engineering-scriptfout automatisch afgesloten"
-                        changed_legacy = True
-                if changed_legacy:
-                    try:
-                        self._save_state_unlocked(parsed)
-                    except OSError:
-                        pass
-                return parsed
-        except (OSError, ValueError):
-            pass
-        return default_doc
+        parsed = None
+        if self.state_file.is_file() and not self.state_file.is_symlink():
+            try:
+                parsed = json.loads(self.state_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        doc, changed = native_engine().evolution_state(parsed, _utc_now_iso)
+        if changed:
+            try:
+                self._save_state_unlocked(doc)
+            except OSError:
+                pass
+        return doc
 
     def _save_state_unlocked(self, doc: dict[str, Any]) -> None:
         doc["updated_at"] = _utc_now_iso()
@@ -154,11 +131,7 @@ class Aide2SelfEvolutionEngine:
         """Keep a failed synthetic example separate from the installed skill."""
         with self.state_lock():
             doc = self._load_state_unlocked()
-            pending = doc.setdefault("pending_skill_checks", {})
-            pending[cid] = {"sha256": digest, "cases": cases, "at": _utc_now_iso()}
-            if len(pending) > 64:
-                oldest = min((k for k in pending if k != cid), key=lambda k: pending[k]["at"])
-                del pending[oldest]
+            native_engine().evolution_queue(doc, cid, digest, cases, _utc_now_iso())
             self._save_state_unlocked(doc)
 
     def pending_skill_checks(self):
@@ -177,16 +150,10 @@ class Aide2SelfEvolutionEngine:
         """Record the selected version only after the installed file was read back."""
         with self.state_lock():
             doc = self._load_state_unlocked()
-            tree = doc.get("trees", {}).get(result["tree_id"])
-            if not tree:
-                return
-            node = next((item for item in tree["nodes"] if item["node_id"] == result["node"]["node_id"]), None)
-            if not node or not node["passed"] or node["candidate_sha256"] != digest:
-                return
-            # A perfect score on an older suite is not a comparable reference.
-            tree.update(best_node_id=node["node_id"], best_score=node["score"])
-            self._save_state_unlocked(doc)
-            result.update(promoted_as_best=True, best_node_id=node["node_id"], best_score=node["score"])
+            selected = native_engine().evolution_skill(doc, result, digest)
+            if selected:
+                self._save_state_unlocked(doc)
+                result.update(promoted_as_best=True, **selected)
 
     def record_skill_check(self, report: Mapping[str, Any]) -> None:
         """Publish aggregate measurements only. Never copy inputs, results or source."""
@@ -199,37 +166,7 @@ class Aide2SelfEvolutionEngine:
         """Compact summary for Eva's 3D Stage, Living Cortex, and MCP status."""
         with self.state_lock():
             doc = self._load_state_unlocked()
-        incidents = [i for i in (doc.get("incidents") or []) if isinstance(i, dict) and "practice" not in i]
-        open_inc = [i for i in incidents if i.get("status") != "resolved"]
-        trees = doc["trees"] if isinstance(doc.get("trees"), dict) else {}
-        tree_summaries = []
-        for tid, t in sorted(trees.items(), key=lambda pair: str(pair[1].get("updated_at", "")) if isinstance(pair[1], dict) else "")[-8:]:
-            if not isinstance(t, dict) or tid.startswith("practice_"):
-                continue
-            nodes = t["nodes"] if isinstance(t.get("nodes"), list) else []
-            tree_summaries.append(
-                {
-                    "tree_id": tid,
-                    "goal": str(t.get("goal") or "")[:120],
-                    "target_kind": str(t.get("target_kind") or "capability"),
-                    "node_count": len(nodes),
-                    "best_node_id": str(t.get("best_node_id") or ""),
-                    "best_score": t.get("best_score", 0),
-                    "updated_at": str(t.get("updated_at") or ""),
-                }
-            )
-        updates = [u for u in (doc.get("installed_updates") or []) if isinstance(u, dict)]
-        heals = [h for h in (doc.get("self_heal_actions") or []) if isinstance(h, dict)]
-        return {
-            "open_incidents_count": len(open_inc),
-            "open_incidents": open_inc[-6:],
-            "trees_count": len(trees),
-            "skill_check": doc.get("skill_check") or {},
-            "trees": list(reversed(tree_summaries)),
-            "installed_updates": updates[-6:],
-            "recent_self_heals": heals[-6:],
-            "updated_at": str(doc.get("updated_at") or ""),
-        }
+        return native_engine().evolution_summary(doc)
 
     # ------------------------------------------------------------------
     # 1. Automatic Fault / Incident Capture & Resolution
@@ -242,41 +179,13 @@ class Aide2SelfEvolutionEngine:
         error_text: str,
         context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        clean_err = re.sub(r"\s+", " ", str(error_text or "")).strip()[:600]
-        if not clean_err:
+        clean, fingerprint = native_engine().evolution_error(source, error_text)
+        if not clean:
             return {"recorded": False}
-        fp = hashlib.sha256(f"{source}:{clean_err[:180]}".encode("utf-8")).hexdigest()[:16]
-        now_iso = _utc_now_iso()
+        stamp = _utc_now_iso()
         with self.state_lock():
             doc = self._load_state_unlocked()
-            incidents: list[dict[str, Any]] = [
-                dict(x) for x in (doc.get("incidents") or []) if isinstance(x, dict)
-            ]
-            existing = next((x for x in incidents if x.get("fingerprint") == fp), None)
-            if existing is not None:
-                existing["occurrences"] = int(existing.get("occurrences", 1)) + 1
-                existing["last_seen_at"] = now_iso
-                existing["error_text"] = clean_err
-                if existing.get("status") == "resolved":
-                    existing["status"] = "open"
-                if context:
-                    existing["context"] = {str(k): str(v)[:200] for k, v in list(context.items())[:8]}
-                entry = existing
-            else:
-                entry = {
-                    "incident_id": f"inc_{fp}",
-                    "fingerprint": fp,
-                    "source": str(source)[:80],
-                    "error_text": clean_err,
-                    "status": "open",
-                    "occurrences": 1,
-                    "first_seen_at": now_iso,
-                    "last_seen_at": now_iso,
-                    "context": {str(k): str(v)[:200] for k, v in list((context or {}).items())[:8]},
-                }
-                incidents.append(entry)
-            doc["incidents"] = ([i for i in incidents if "practice" not in i][-32:]
-                                + [i for i in incidents if "practice" in i])
+            entry = native_engine().evolution_incident(doc, source, clean, fingerprint, context, stamp)
             self._save_state_unlocked(doc)
         return {"recorded": True, "incident": entry}
 
@@ -284,23 +193,10 @@ class Aide2SelfEvolutionEngine:
         needle = str(incident_id_or_source or "").strip().lower()
         if not needle:
             return False
-        changed = False
-        now_iso = _utc_now_iso()
+        stamp = _utc_now_iso()
         with self.state_lock():
             doc = self._load_state_unlocked()
-            for item in doc.get("incidents") or []:
-                if not isinstance(item, dict) or "practice" in item or item.get("status") == "resolved":
-                    continue
-                if (
-                    str(item.get("incident_id") or "").lower() == needle
-                    or str(item.get("fingerprint") or "").lower() == needle
-                    or (str(item.get("source") or "").lower() == needle if needle.startswith("capability:")
-                        else needle in str(item.get("source") or "").lower())
-                ):
-                    item["status"] = "resolved"
-                    item["resolved_at"] = now_iso
-                    item["resolution_note"] = str(resolution_note)[:260]
-                    changed = True
+            changed = native_engine().evolution_resolve(doc, needle, resolution_note, stamp)
             if changed:
                 self._save_state_unlocked(doc)
         return changed
@@ -694,64 +590,17 @@ class Aide2SelfEvolutionEngine:
         metrics: Mapping[str, Any] | None = None,
         error_trace: str = "",
     ) -> dict[str, Any]:
-        clean_tid = re.sub(r"[^a-z0-9_-]+", "_", (tree_id or "aide2_default").lower()).strip("_-")[:60] or "aide2_tree"
         node_id = f"n_{secrets.token_hex(4)}"
-        now_iso = _utc_now_iso()
+        stamp = _utc_now_iso()
         bounded_score = round(max(0.0, min(1.0, float(score))), 4)
-
         with self.state_lock():
             doc = self._load_state_unlocked()
-            trees = doc.setdefault("trees", {})
-            tree = trees.get(clean_tid)
-            if not isinstance(tree, dict):
-                tree = {
-                    "tree_id": clean_tid,
-                    "goal": str(goal or clean_tid)[:200],
-                    "target_kind": str(target_kind or "capability"),
-                    "created_at": now_iso,
-                    "updated_at": now_iso,
-                    "best_node_id": "",
-                    "best_score": -1.0,
-                    "nodes": [],
-                }
-                trees[clean_tid] = tree
-
-            nodes = [dict(n) for n in (tree.get("nodes") or []) if isinstance(n, dict)]
-            eff_parent = parent_node_id or str(tree.get("best_node_id") or (nodes[-1]["node_id"] if nodes else ""))
-            node = {
-                "node_id": node_id,
-                "parent_node_id": eff_parent,
-                "stage": stage if stage in {"draft", "debug", "improve"} else "draft",
-                "hypothesis": str(hypothesis or "")[:280],
-                "passed": bool(passed),
-                "score": bounded_score,
-                "candidate_sha256": str(candidate_sha256)[:64],
-                "metrics": dict(metrics or {}),
-                "error_trace": str(error_trace or "")[:400],
-                "created_at": now_iso,
-            }
-            nodes.append(node)
-            tree["nodes"] = nodes[-24:]
-            tree["updated_at"] = now_iso
-            if goal:
-                tree["goal"] = str(goal)[:200]
-
-            promoted_as_best = False
-            if passed and not node["metrics"].get("suite_sha256") and bounded_score > float(tree.get("best_score", -1.0)):
-                tree["best_node_id"] = node_id
-                tree["best_score"] = bounded_score
-                promoted_as_best = True
-
+            result = native_engine().evolution_node(
+                doc, tree_id, goal, target_kind, stage, hypothesis, passed, bounded_score,
+                candidate_sha256, parent_node_id, metrics, error_trace, node_id, stamp,
+            )
             self._save_state_unlocked(doc)
-
-        return {
-            "tree_id": clean_tid,
-            "node": node,
-            "promoted_as_best": promoted_as_best,
-            "best_node_id": tree["best_node_id"],
-            "best_score": tree["best_score"],
-            "total_nodes": len(tree["nodes"]),
-        }
+        return result
 
     # ------------------------------------------------------------------
     # 5. Sandboxed Self-Update (`UnifiedSandboxEvaluator` + `AtomicOverlayInstaller`)

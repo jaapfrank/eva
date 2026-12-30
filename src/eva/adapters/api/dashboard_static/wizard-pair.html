@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Eva · Koppelen</title>
+<style>
+  :root{color-scheme:dark;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#07111c;color:#edf6ff;padding:1.5rem}
+  main{max-width:460px;width:100%;background:#102337;border:1px solid #2b4a66;border-radius:20px;padding:2rem;box-shadow:0 24px 60px rgba(0,0,0,.45)}
+  .badge{display:inline-block;padding:.25rem .65rem;border-radius:999px;background:#163854;color:#8ad0ff;font-size:.8rem;font-weight:600;margin-bottom:.75rem}
+  h1{margin:.2rem 0 .6rem;font-size:1.55rem}
+  p{color:#b7cde0;line-height:1.5}
+  label{display:block;margin-top:1.25rem;font-weight:600;font-size:.92rem}
+  input{box-sizing:border-box;width:100%;margin-top:.45rem;padding:.78rem .95rem;border-radius:10px;border:1px solid #486b8a;background:#081523;color:#fff;font-size:1rem;letter-spacing:.04em}
+  button{width:100%;margin-top:1rem;padding:.82rem 1rem;border:0;border-radius:10px;background:#2ea877;color:#041b12;font-weight:700;font-size:1rem;cursor:pointer}
+  button:hover{background:#3bc08a}
+  #pair-msg{margin-top:.9rem;min-height:1.3rem;color:#ffca78;font-size:.92rem}
+</style>
+</head>
+<body>
+<main>
+  <span class="badge">EVA · INSTALLER &amp; BEHEER</span>
+  <h1>Koppel met je Eva-installatie</h1>
+  <p>Alleen apparaten op jouw eigen thuisnetwerk mogen verbinden. Typ de korte 6-teken schermcode (bijv. <strong>K7M-4P9</strong>) of gebruik je eenmalige koppelcode.</p>
+  <form id="pair-form">
+    <label for="pair-code">Schermcode (6 tekens) of Koppelcode</label>
+    <input id="pair-code" autocomplete="off" spellcheck="false" placeholder="K7M-4P9  of  EVA-XXXX-XXXX-XXXX" required>
+    <button type="submit">Koppel dit scherm / apparaat</button>
+  </form>
+  <button id="pair-local-btn" type="button" hidden style="margin-top:.65rem;background:#1d4ed8;color:#eff6ff">Direct openen op deze pc</button>
+  <p id="pair-msg" role="status"></p>
+</main>
+<script>
+(() => {
+  const msg = document.getElementById('pair-msg');
+  const input = document.getElementById('pair-code');
+  const form = document.getElementById('pair-form');
+  const localBtn = document.getElementById('pair-local-btn');
+  async function tryLocalLoopbackPair() {
+    msg.textContent = 'Lokale pc herkend — Eva direct openen…';
+    const res = await fetch('/internal/v1/appliance/pair-local', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'},
+      body: '{}'
+    });
+    if (res.ok) {
+      location.replace('/');
+      return true;
+    }
+    return false;
+  }
+  async function submitCode(code) {
+    msg.textContent = 'Koppelcode controleren…';
+    const compact = String(code || '').replace(/[^A-Za-z0-9]/g, '');
+    if (compact.length === 6) {
+      const shortRes = await fetch('/internal/v1/appliance/koppel-code', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({code})
+      });
+      if (shortRes.ok) {
+        const shortData = await shortRes.json().catch(() => ({}));
+        location.replace(shortData.redirect_path || '/');
+        return;
+      }
+      let shortDetail = 'Schermcode verlopen of ongeldig.';
+      try { const d = await shortRes.json(); if (d.detail) shortDetail = d.detail; } catch {}
+      msg.textContent = shortDetail;
+      return;
+    }
+    const res = await fetch('/internal/v1/appliance/pair', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({code})
+    });
+    if (res.ok) {
+      const sp = new URLSearchParams(location.search);
+      const goKiosk = sp.get('kiosk') === '1' || String(code).startsWith('EVA-DISP-');
+      const goPocket = sp.get('pocket') === '1' || String(code).startsWith('EVA-PKT-');
+      location.replace(goKiosk ? '/?kiosk=1' : (goPocket ? '/?pocket=1' : '/'));
+      return;
+    }
+    let detail = 'Koppelcode geweigerd.';
+    try { const data = await res.json(); if (data.detail) detail = data.detail; } catch {}
+    msg.textContent = detail;
+  }
+  const hashCode = decodeURIComponent(location.hash.slice(1)).trim();
+  const isLoopbackHost = location.hostname === '127.0.0.1' || location.hostname === 'localhost' || location.hostname === '[::1]';
+  if (isLoopbackHost) {
+    localBtn.hidden = false;
+    localBtn.addEventListener('click', () => { tryLocalLoopbackPair().catch(() => {}); });
+  }
+  if (hashCode) {
+    history.replaceState(null, '', location.pathname + location.search);
+    input.value = hashCode;
+    submitCode(hashCode).catch(() => { msg.textContent = 'Verbinding met Eva mislukt.'; });
+  } else if (isLoopbackHost && location.pathname !== '/koppel') {
+    tryLocalLoopbackPair().catch(() => { msg.textContent = 'Klik op "Direct openen op deze pc" of vul je koppelcode in.'; });
+  }
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    submitCode(input.value.trim()).catch(() => { msg.textContent = 'Verbinding met Eva mislukt.'; });
+  });
+})();
+</script>
+</body>
+</html>

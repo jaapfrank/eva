@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib import error, parse, request
 
+from eva.application.task_runtime import engine
 from eva.application.cancellation import check_cancellation
 
 
@@ -34,36 +35,12 @@ class McpRegistrationConfig:
     exclusive_owner_gateway: bool = False
 
     def __post_init__(self) -> None:
-        url = parse.urlsplit(self.base_url)
-        if (url.scheme not in {"http", "https"} or not url.hostname
-                or url.username or url.password or url.query or url.fragment
-                or url.path.rstrip("/")
-                or (url.scheme == "http" and not self.allow_plain_http)
-                or not self.registration_token or len(self.registration_token) > 8192
-                or not 2 <= self.timeout_seconds <= 60
-                or not 65536 <= self.maximum_response_bytes <= 4 * 1024 * 1024
-                or self.visibility not in {"private", "public"}
-                or (self.visibility == "public" and not self.exclusive_owner_gateway)):
-            raise ValueError("MCP registration configuration is invalid")
+        engine().mcp_registration(self)
 
 
 def canonical_mcp_endpoint(raw: str) -> str:
     """Normalize syntax only; a syntactically valid URL is not authorization."""
-    if not isinstance(raw, str) or len(raw.encode("utf-8")) > 2048:
-        raise ValueError("MCP endpoint is invalid")
-    url = parse.urlsplit(raw)
-    if (url.scheme not in {"http", "https"} or not url.hostname
-            or url.username is not None or url.password is not None or url.query or url.fragment
-            or any(ord(c) < 33 for c in raw)):
-        raise ValueError("MCP endpoint is invalid")
-    try:
-        port = url.port
-    except ValueError as exc:
-        raise ValueError("MCP endpoint port is invalid") from exc
-    host = url.hostname.lower()
-    host = f"[{host}]" if ":" in host else host
-    authority = host if port is None else f"{host}:{port}"
-    return parse.urlunsplit((url.scheme.lower(), authority, url.path or "/", url.query, ""))
+    return engine().mcp_endpoint(raw)
 
 
 def registration_name(owner_key: str, endpoint: str) -> str:
@@ -107,12 +84,7 @@ class ContextForgeRegistrationClient:
 
     @staticmethod
     def _rows(value: Any) -> list[dict]:
-        # ContextForge's paginated and non-paginated forms share these records.
-        if isinstance(value, dict):
-            value = value.get("gateways", value.get("tools", value.get("data")))
-        if not isinstance(value, list) or len(value) > 1024 or any(not isinstance(x, dict) for x in value):
-            raise McpRegistrationError("MCP discovery catalog is invalid")
-        return value
+        return engine().mcp_registration_rows(value, None, McpRegistrationError)
 
     @staticmethod
     def _validate_gateway(row: dict, *, name: str, endpoint: str) -> dict:
@@ -138,18 +110,11 @@ class ContextForgeRegistrationClient:
         if existing is not None:
             return existing
         name = registration_name(owner_key, endpoint)
-        if upstream_auth is not None and (
-                not isinstance(upstream_auth, dict) or set(upstream_auth) != {'auth_type', 'auth_token'}
-                or upstream_auth['auth_type'] != 'bearer' or not isinstance(upstream_auth['auth_token'], str)
-                or not 32 <= len(upstream_auth['auth_token']) <= 256
-                or any(c.isspace() for c in upstream_auth['auth_token'])):
-            raise McpRegistrationError('host-managed upstream authentication is invalid')
+        payload = engine().mcp_registration_request(
+            name, endpoint, self.config.visibility, upstream_auth, McpRegistrationError
+        )
         try:
-            value = self._request("POST", "/gateways", {
-                "name": name, "url": endpoint, "transport": "STREAMABLEHTTP",
-                "gateway_mode": "cache", "visibility": self.config.visibility,
-                **(upstream_auth or {}),
-            })
+            value = self._request("POST", "/gateways", payload)
         except McpRegistrationError:
             # The POST may have reached the server before its response was lost.
             # Observe once; never blindly repeat a registration POST.
@@ -167,10 +132,5 @@ class ContextForgeRegistrationClient:
             raise McpRegistrationAbsent("MCP service is not registered")
         gateway_id = gateway["id"]
         query = parse.urlencode({"gateway_id": gateway_id, "include_pagination": "false", "limit": 0})
-        rows = self._rows(self._request("GET", "/tools?" + query))
-        # Filter even when an older gateway ignores the server-side selector.
-        rows = [row for row in rows if row.get("gatewayId", row.get("gateway_id")) == gateway_id]
-        names = [row.get("name") for row in rows]
-        if not rows or any(not isinstance(name, str) or not name for name in names) or len(names) != len(set(names)):
-            raise McpRegistrationError("MCP service tools are absent or ambiguous")
-        return gateway, rows
+        data = self._request("GET", "/tools?" + query)
+        return gateway, engine().mcp_registration_rows(data, gateway_id, McpRegistrationError)

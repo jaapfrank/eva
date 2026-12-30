@@ -14,10 +14,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from importlib import import_module
+from eva.adapters.local_tokenizer import native_text
 import json
 import threading
 from typing import Any, Protocol
-import unicodedata
 
 
 WYOMING_VERSION = "1.5.4"
@@ -86,55 +86,14 @@ def encode_wyoming_event(
         if data
         else b""
     )
-    header: dict[str, Any] = {
-        "type": event_type,
-        "version": WYOMING_VERSION,
-    }
-    if data_bytes:
-        header["data_length"] = len(data_bytes)
-    if payload:
-        header["payload_length"] = len(payload)
-    header_line = (json.dumps(header, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    return header_line + data_bytes + payload
+    return native_text().wyoming_frame(event_type, WYOMING_VERSION, data_bytes, payload)
 
 
-_MAX_HEADER = 65_536
-_MAX_DATA = 262_144
 _MAX_PAYLOAD = 4 * 1024 * 1024
 
 
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("duplicate Wyoming field")
-    return obj
-
-
-def _header(line: bytes, max_payload: int) -> tuple[str, dict[str, Any], int, int]:
-    if len(line) > _MAX_HEADER or not line.endswith(b"\n"):
-        raise ValueError("invalid Wyoming header length")
-    header = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_object)
-    kind = header.get("type") if isinstance(header, dict) else None
-    if (not isinstance(kind, str) or not kind.strip() or len(kind.encode()) > 128
-            or any(unicodedata.category(c) == "Cc" for c in kind)):
-        raise ValueError("invalid Wyoming event header")
-    data = header.get("data")
-    d_len = header.get("data_length", 0)
-    p_len = header.get("payload_length", 0)
-    if type(d_len) is not int or not 0 <= d_len <= _MAX_DATA:
-        raise ValueError("Wyoming data_length out of bounds")
-    if type(p_len) is not int or not 0 <= p_len <= min(max_payload, _MAX_PAYLOAD):
-        raise ValueError("Wyoming payload_length out of bounds")
-    if data is not None and not isinstance(data, dict):
-        raise ValueError("invalid Wyoming inline data")
-    return kind, data or {}, d_len, p_len
-
-
-def _merge(data: dict[str, Any], raw: bytes) -> None:
-    extra = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
-    if not isinstance(extra, dict):
-        raise ValueError("invalid Wyoming data")
-    data.update(extra)
+def _decode(raw: bytes) -> Any:
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=native_text().wyoming_object)
 
 
 async def read_wyoming_event(
@@ -146,9 +105,12 @@ async def read_wyoming_event(
     line = await reader.readline()
     if not line:
         return None
-    kind, data, d_len, p_len = _header(line, max_payload_bytes)
+    kind, data, d_len, p_len = native_text().wyoming_header(line, max_payload_bytes, _decode)
     if d_len:
-        _merge(data, await reader.readexactly(d_len))
+        extra = _decode(await reader.readexactly(d_len))
+        if not isinstance(extra, dict):
+            raise ValueError("invalid Wyoming data")
+        data.update(extra)
     return kind, data, await reader.readexactly(p_len) if p_len else b""
 
 
@@ -194,48 +156,10 @@ def query_upstream_wyoming_asr(
     try:
         with socket.create_connection((host, port), timeout=1.2) as sock:
             sock.settimeout(timeout_s)
-            sock.sendall(encode_wyoming_event("transcribe", {"language": language or "nl"}))
-            sock.sendall(
-                encode_wyoming_event(
-                    "audio-start",
-                    {"rate": 16000, "width": 2, "channels": 1},
-                )
-            )
-            chunk_sz = 16_000  # 0.5s chunks
-            for offset in range(0, len(pcm16_16k_mono), chunk_sz):
-                piece = pcm16_16k_mono[offset : offset + chunk_sz]
-                sock.sendall(
-                    encode_wyoming_event(
-                        "audio-chunk",
-                        {"rate": 16000, "width": 2, "channels": 1},
-                        payload=piece,
-                    )
-                )
-            sock.sendall(encode_wyoming_event("audio-stop"))
-
+            native = native_text()
+            native.wyoming_upload(sock.sendall, WYOMING_VERSION, pcm16_16k_mono, language or "nl")
             with sock.makefile("rb") as stream:
-                budget = _MAX_PAYLOAD
-                for _ in range(256):
-                    line = stream.readline(_MAX_HEADER + 1)
-                    if not line:
-                        return None
-                    kind, data, d_len, p_len = _header(line, _MAX_PAYLOAD)
-                    budget -= len(line) + d_len + p_len
-                    if budget < 0:
-                        return None
-                    if d_len:
-                        raw = stream.read(d_len)
-                        if len(raw) != d_len:
-                            return None
-                        _merge(data, raw)
-                    if p_len and len(stream.read(p_len)) != p_len:
-                        return None
-                    if kind == "transcript":
-                        text = data.get("text")
-                        return text.strip() if isinstance(text, str) else None
-                    if kind == "error":
-                        return None
-            return None
+                return native.wyoming_response(stream, _decode)
     except (OSError, ValueError, RecursionError):
         return None
 

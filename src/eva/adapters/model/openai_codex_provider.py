@@ -14,8 +14,6 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
-import math
-import re
 from time import monotonic
 from types import TracebackType
 from typing import Any, Literal, cast
@@ -23,13 +21,14 @@ from uuid import uuid4
 
 import httpx2
 from eva.application.request_measurement import RequestMeasurement, RequestShape
-from pydantic_ai import UnexpectedModelBehavior
+from eva.application.task_runtime import engine
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 
 from eva.adapters.model.openai_endpoint import responses_base_url
+from eva.adapters.local_tokenizer import native_text
 
 
 CredentialLoader = Callable[[], tuple[str, str]]
@@ -72,143 +71,14 @@ class CodexProviderError(RuntimeError):
         return dict(self._diagnostic) if self._diagnostic is not None else None
 
 
-    _FAILURE_EVENTS = frozenset({"error", "response.failed", "response.incomplete", "response.cancelled"})
-    _ERROR_CODES = frozenset({
-        "server_error", "rate_limit_exceeded", "invalid_prompt", "invalid_request_error",
-        "subscription_sharing_usage_limit_exceeded", "subscription_sharing_usage_unavailable",
-    })
-    _INCOMPLETE_REASONS = frozenset({"max_output_tokens", "content_filter", "steered"})
-
-
-    _HTTP_ERROR_CODES = _ERROR_CODES | frozenset({
-        "insufficient_quota", "context_length_exceeded", "model_not_found",
-        "invalid_api_key", "unsupported_parameter", "invalid_value",
-    })
-    _HTTP_ERROR_TYPES = frozenset({
-        "server_error", "internal_error", "api_error", "invalid_request_error",
-        "rate_limit_error", "authentication_error", "permission_error",
-        "not_found_error", "insufficient_quota", "overloaded_error",
-    })
-
-    @classmethod
-    def _safe_http_failure(cls, error: BaseException) -> dict[str, str | int | float | None] | None:
-        """Use already parsed SDK error fields; never read a response or retry."""
-        from datetime import timezone
-        from email.utils import parsedate_to_datetime
-
-        pending, seen = [error], set()
-        status = code = kind = request_id = retry_after = None
-        while pending and len(seen) < 8:
-            current = pending.pop(0)
-            if id(current) in seen:
-                continue
-            seen.add(id(current))
-            cause = current.__cause__ or current.__context__
-            if cause is not None:
-                pending.append(cause)
-            if isinstance(current, BaseExceptionGroup):
-                pending.extend(current.exceptions[:8])
-            try:
-                current_status = getattr(current, "status_code", None)
-                if type(current_status) is not int or not 100 <= current_status <= 599:
-                    continue
-                if status is None:
-                    status = current_status
-                if current_status != status:
-                    continue
-                body = getattr(current, "body", None)
-                if isinstance(body, str) and len(body.encode("utf-8", errors="replace")) <= 8192:
-                    try:
-                        body = json.loads(body)
-                    except (ValueError, TypeError):
-                        body = None
-                if isinstance(body, dict):
-                    fields = body.get("error", body)
-                    if isinstance(fields, dict):
-                        code = fields.get("code") if code is None else code
-                        kind = fields.get("type") if kind is None else kind
-                request_id = request_id or getattr(current, "request_id", None)
-                headers = getattr(current, "headers", None)
-                if headers is None:
-                    response = getattr(current, "response", None)
-                    headers = getattr(response, "headers", None)
-                if headers is not None:
-                    request_id = request_id or headers.get("x-request-id")
-                    retry_after = retry_after or headers.get("retry-after")
-            except Exception:
-                # Diagnostics must not replace the original failure category.
-                continue
-        if status is None:
-            return None
-
-        def label(value, known):
-            if value is None:
-                return None, None
-            if isinstance(value, str) and value in known:
-                return value, None
-            return "unrecognized", (hashlib.sha256(value.encode(errors="surrogatepass")).hexdigest()
-                                    if isinstance(value, str) else None)
-
-        safe_code, code_hash = label(code, cls._HTTP_ERROR_CODES)
-        safe_type, type_hash = label(kind, cls._HTTP_ERROR_TYPES)
-        safe_id = None
-        id_hash = None
-        if isinstance(request_id, str):
-            if re.fullmatch(r"req_[A-Za-z0-9_-]{1,128}|[0-9a-fA-F]{32}|"
-                            r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", request_id):
-                safe_id = request_id
-            else:
-                id_hash = hashlib.sha256(request_id.encode(errors="surrogatepass")).hexdigest()
-        seconds = at = retry_hash = None
-        if isinstance(retry_after, str):
-            if len(retry_after) <= 32 and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", retry_after):
-                number = float(retry_after)
-                if math.isfinite(number) and 0 <= number <= 604800:
-                    seconds = int(number) if number.is_integer() else number
-            elif len(retry_after) <= 128:
-                try:
-                    parsed = parsedate_to_datetime(retry_after)
-                    if parsed.tzinfo is not None:
-                        at = parsed.astimezone(timezone.utc).isoformat()
-                except (TypeError, ValueError, OverflowError):
-                    pass
-            if seconds is None and at is None:
-                retry_hash = hashlib.sha256(retry_after.encode(errors="surrogatepass")).hexdigest()
-        return {"event_kind": "http_error", "http_status": status,
-            "error_code": safe_code, "error_code_sha256": code_hash,
-            "error_type": safe_type, "error_type_sha256": type_hash,
-            "provider_request_id": safe_id, "provider_request_id_sha256": id_hash,
-            "retry_after_seconds": seconds, "retry_after_at": at,
-            "retry_after_sha256": retry_hash}
+    @staticmethod
+    def _safe_http_failure(error: BaseException) -> dict[str, str | int | float | None] | None:
+        return native_text().provider_http_failure(error)
 
     @staticmethod
     def _safe_provider_failure(event: dict[str, object] | None) -> dict[str, str | None] | None:
-        """Extract allowlisted labels; unknown labels are fingerprinted, not logged."""
-        import hashlib
+        return native_text().provider_failure(event)
 
-        if (not isinstance(event, dict) or not isinstance(event.get("type"), str)
-                or event["type"] not in CodexProviderError._FAILURE_EVENTS):
-            return None
-        response = event.get("response")
-        response = response if isinstance(response, dict) else {}
-        error = event.get("error") if event["type"] == "error" else response.get("error")
-        error = error if isinstance(error, dict) else event if event["type"] == "error" else {}
-        details = response.get("incomplete_details")
-        details = details if isinstance(details, dict) else {}
-
-        def label(value: object, known: frozenset[str]) -> tuple[str | None, str | None]:
-            if value is None:
-                return None, None
-            if isinstance(value, str) and value in known:
-                return value, None
-            # Codes can contain arbitrary provider text. Do not retain unknown values.
-            return "unrecognized", hashlib.sha256(value.encode(errors="surrogatepass")).hexdigest() if isinstance(value, str) else None
-
-        code, code_sha256 = label(error.get("code"), CodexProviderError._ERROR_CODES)
-        reason, reason_sha256 = label(details.get("reason"), CodexProviderError._INCOMPLETE_REASONS)
-        return {"event_kind": event["type"], "error_code": code,
-                "error_code_sha256": code_sha256, "incomplete_reason": reason,
-                "incomplete_reason_sha256": reason_sha256}
 
 @dataclass(frozen=True, slots=True)
 class RawUsageAttestation:
@@ -219,23 +89,11 @@ class RawUsageAttestation:
     total_tokens: int
 
     def __post_init__(self) -> None:
-        values = (self.input_tokens, self.output_tokens, self.total_tokens)
-        if any(type(value) is not int or value < 0 for value in values):
-            raise ValueError("raw provider usage is invalid")
-        if self.total_tokens != self.input_tokens + self.output_tokens:
-            raise ValueError("raw provider usage total is incoherent")
+        native_text().provider_validate_usage(self.input_tokens, self.output_tokens, self.total_tokens)
 
     @classmethod
     def read(cls, usage: Any) -> tuple[RawUsageAttestation, int | None]:
-        if not isinstance(usage, dict):
-            raise ValueError("provider usage is missing")
-        incoming, outgoing, total = usage.get("input_tokens"), usage.get("output_tokens"), usage.get("total_tokens")
-        if type(incoming) is not int or type(outgoing) is not int or type(total) is not int:
-            raise ValueError("provider usage is invalid")
-        receipt = cls(incoming, outgoing, total)
-        details = usage.get("input_tokens_details")
-        cached = details.get("cached_tokens") if isinstance(details, dict) else None
-        return receipt, cached if type(cached) is int and 0 <= cached <= receipt.input_tokens else None
+        return native_text().provider_usage(cls, usage)
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,71 +113,12 @@ class OpenAICodexProviderSettings:
             self.endpoint,
             invalid_error="Codex endpoint must end in /responses",
         )
-        if not self.model_name.strip() or len(self.model_name) > 120:
-            raise ValueError("Codex model name is invalid")
-        # The caller owns the phase deadline. Background work can use its
-        # admitted remaining duration; foreground callers retain their caps.
-        if (isinstance(self.timeout_seconds, bool)
-                or not isinstance(self.timeout_seconds, (int, float))
-                or not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0):
-            raise ValueError("Codex phase timeout must be positive and finite")
-        if self.reasoning_effort not in {"none", "low", "medium", "high", "xhigh", "max"}:
-            raise ValueError("Codex reasoning effort is invalid")
-        for value in (self.maximum_request_bytes, self.maximum_response_bytes):
-            if not 4_096 <= value <= 8 * 1024 * 1024:
-                raise ValueError("Codex byte limit is invalid")
+        engine().provider_settings(self, None, None)
 
 
-class _RawSseUsageAttestor:
-    """The Rust decoder never forwards deltas to Python for accounting."""
-
-    def __init__(self) -> None:
-        from eva.adapters.local_tokenizer import native_text
-
-        self._stream = native_text().ProviderStream()
-        self._terminal: RawUsageAttestation | None = None
-        self.cached_tokens: int | None = None
-        self.failure: dict[str, str | int | float | None] | None = None
-        self._failed = False
-
-    @property
-    def terminal(self) -> RawUsageAttestation | None:
-        return self._terminal
-
-    @property
-    def event_counts(self) -> dict[str, int]:
-        names = ("sse_events", "text_deltas", "tool_argument_deltas", "reasoning_deltas", "completed_events")
-        return dict(zip(names, self._stream.counts(), strict=True))
-
-    def feed(self, chunk: bytes) -> None:
-        self._consume(chunk, False)
-
-    def finish(self) -> RawUsageAttestation:
-        self._consume(b"", True)
-        if self._terminal is None:
-            raise CodexProviderError("protocol")
-        return self._terminal
-
-    def _consume(self, chunk: bytes, final: bool) -> None:
-        if self._failed:
-            raise CodexProviderError("protocol")
-        try:
-            result = self._stream.feed(chunk, final)
-            if result is None:
-                return
-            success, data = result
-            if success:
-                self._terminal, self.cached_tokens = RawUsageAttestation.read(json.loads(data))
-                return
-            error = CodexProviderError("protocol", provider_event=json.loads(data))
-            self.failure = error.diagnostic
-            self._failed = True
-            raise error
-        except (ValueError, TypeError, RecursionError):
-            self._terminal = None
-            self.cached_tokens = None
-            self._failed = True
-            raise CodexProviderError("protocol") from None
+def _RawSseUsageAttestor():
+    """Standalone decoder for recorded SSE streams outside an HTTP session."""
+    return engine().ProviderLedger.standalone()
 
 
 def _remaining(deadline: float) -> float:
@@ -329,32 +128,26 @@ def _remaining(deadline: float) -> float:
     return value
 
 
-class _AttestedStreamingBody(httpx2.AsyncByteStream):
-    """Yield bytes immediately while bounding and attesting the copied stream."""
+async def _close_resource(resource, ledger, stream_id=None) -> None:
+    ledger.begin_close(stream_id)
+    success = False
+    try:
+        await resource.aclose()
+        success = True
+    finally:
+        ledger.end_close(stream_id, success)
 
-    def __init__(
-        self,
-        stream: httpx2.AsyncByteStream,
-        *,
-        deadline: float,
-        maximum_bytes: int,
-        attest: bool,
-        retain: Callable[[RawUsageAttestation], None],
-    ) -> None:
+
+class _AttestedStreamingBody(httpx2.AsyncByteStream):
+    """Stream without retaining the transport or any previous response bodies."""
+
+    def __init__(self, stream: httpx2.AsyncByteStream, deadline: float, ledger, stream_id: int) -> None:
         self._stream = stream
         self._deadline = deadline
-        self._maximum_bytes = maximum_bytes
-        self._attestor = _RawSseUsageAttestor() if attest else None
-        self._retain = retain
-        self._retained = False
-        self.received_bytes = 0
-        self.received_chunks = 0
-        self.closed_successfully = False
-        self.close_failed = False
-        self.closes_in_progress = 0
+        self._ledger = ledger
+        self._id = stream_id
 
     async def __aiter__(self):  # type: ignore[no-untyped-def]
-        total = 0
         iterator = self._stream.__aiter__()
         while True:
             try:
@@ -365,36 +158,14 @@ class _AttestedStreamingBody(httpx2.AsyncByteStream):
             except TimeoutError as error:
                 await self.aclose()
                 raise CodexProviderError("deadline") from error
-            total += len(chunk)
-            self.received_bytes += len(chunk)
-            self.received_chunks += 1
-            if total > self._maximum_bytes:
+            if not self._ledger.receive(self._id, chunk, False):
                 await self.aclose()
                 raise CodexProviderError("response_too_large")
-            if self._attestor is not None:
-                self._attestor.feed(chunk)
-                terminal = self._attestor.terminal
-                if terminal is not None and not self._retained:
-                    self._retain(terminal)
-                    self._retained = True
             yield chunk
-        if self._attestor is not None:
-            terminal = self._attestor.finish()
-            if not self._retained:
-                self._retain(terminal)
-                self._retained = True
+        self._ledger.receive(self._id, b"", True)
 
     async def aclose(self) -> None:
-        self.closes_in_progress += 1
-        try:
-            await self._stream.aclose()
-        except BaseException:
-            self.close_failed = True
-            raise
-        else:
-            self.closed_successfully = True
-        finally:
-            self.closes_in_progress -= 1
+        await _close_resource(self._stream, self._ledger, self._id)
 
 
 class _CodexTransport(httpx2.AsyncBaseTransport):
@@ -411,79 +182,9 @@ class _CodexTransport(httpx2.AsyncBaseTransport):
     ) -> None:
         self._deadline = deadline
         self._namespace_functions = namespace_functions
-        self._maximum_request_bytes = maximum_request_bytes
-        self._maximum_response_bytes = maximum_response_bytes
         self._network = network or httpx2.AsyncHTTPTransport(retries=0)
         self.measurement: RequestMeasurement | None = None
-        self._model_requests = 0
-        self._local_count_requests = 0
-        self._attestation: RawUsageAttestation | None = None
-        self._consumed = False
-        self._streams: list[_AttestedStreamingBody] = []
-        self._network_closed = False
-        self._network_close_failed = False
-        self._network_closes_in_progress = 0
-        self.provider_scope_closed = False
-        self._started_at = monotonic()
-        self._network_started_ms: int | None = None
-        self._headers_received_ms: int | None = None
-        self._response_status: int | None = None
-
-    @property
-    def local_stream_closed(self) -> bool | None:
-        return True if (self.provider_scope_closed and self._network_closed
-                        and not self._network_close_failed and not self._network_closes_in_progress
-                        and self._streams
-                        and all(body.closed_successfully and not body.close_failed and not body.closes_in_progress
-                                for body in self._streams)) else None
-
-    @property
-    def observation(self) -> dict[str, Any]:
-        """Expose bounded transport metadata without content or credentials."""
-        failure = next((body._attestor.failure for body in self._streams
-                        if body._attestor is not None and body._attestor.failure is not None), None)
-        completed = next((body._attestor for body in self._streams if body._attestor is not None
-                          and body._attestor.terminal is not None), None)
-        if self.measurement is not None:
-            if completed is not None and self._attestation is not None:
-                self.measurement.usage(self._attestation.input_tokens, self._attestation.output_tokens,
-                                       completed.cached_tokens)
-            else:
-                self.measurement.fields.update(input_tokens=None, output_tokens=None, cached_input_tokens=None)
-        return {
-            **(self.measurement.observation() if self.measurement is not None else {}),
-            "network_started_ms": self._network_started_ms,
-            "headers_received_ms": self._headers_received_ms,
-            "response_status": self._response_status,
-            "received_bytes": sum(body.received_bytes for body in self._streams),
-            "received_chunks": sum(body.received_chunks for body in self._streams),
-            **{key: sum(body._attestor.event_counts[key] for body in self._streams
-                        if body._attestor is not None)
-               for key in ("sse_events", "text_deltas", "tool_argument_deltas",
-                            "reasoning_deltas", "completed_events")},
-            **({"provider_failure": dict(failure)} if failure is not None else {}),
-        }
-
-    @property
-    def model_requests(self) -> int:
-        return self._model_requests
-
-    @property
-    def local_count_requests(self) -> int:
-        return self._local_count_requests
-
-    def consume_attestation(self) -> RawUsageAttestation:
-        if (self._consumed or self._model_requests != 1 or self._attestation is None
-                or not any(body._attestor is not None and body._attestor.terminal is self._attestation
-                           for body in self._streams)):
-            raise CodexProviderError("protocol")
-        self._consumed = True
-        return self._attestation
-
-    def _retain(self, usage: RawUsageAttestation) -> None:
-        if self._attestation is not None:
-            raise CodexProviderError("protocol")
-        self._attestation = usage
+        self.ledger = engine().ProviderLedger(maximum_request_bytes, maximum_response_bytes, monotonic())
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         try:
@@ -491,58 +192,34 @@ class _CodexTransport(httpx2.AsyncBaseTransport):
                 content = await request.aread()
         except TimeoutError as error:
             raise CodexProviderError("deadline") from error
-        if len(content) > self._maximum_request_bytes:
-            raise CodexProviderError("request_too_large")
-        if request.url.path.endswith("/responses/input_tokens"):
-            self._local_count_requests += 1
+        is_model_request, estimate = self.ledger.request(request.url.path, len(content))
+        if estimate is not None:
             return httpx2.Response(
                 200,
                 json={
                     "object": "response.input_tokens",
-                    "input_tokens": min(2_000_000, len(content) + 256),
+                    "input_tokens": estimate,
                 },
                 request=request,
             )
-        is_model_request = request.url.path.endswith("/responses")
         if is_model_request:
-            self._model_requests += 1
-            if self._model_requests != 1:
-                raise CodexProviderError("protocol")
             request, shape = _project_sdk_request(request, self._namespace_functions)
-            if len(request.content) > self._maximum_request_bytes:
-                raise CodexProviderError("request_too_large")
+            self.ledger.check_size(len(request.content))
             self.measurement = RequestMeasurement(shape, route="sdk")
         try:
             async with asyncio.timeout(_remaining(self._deadline)):
-                self._network_started_ms = round((monotonic() - self._started_at) * 1000)
+                self.ledger.dispatched(monotonic())
                 response = await self._network.handle_async_request(request)
-                self._headers_received_ms = round((monotonic() - self._started_at) * 1000)
-                self._response_status = response.status_code
         except TimeoutError as error:
             raise CodexProviderError("deadline") from error
-        declared = response.headers.get("content-length")
-        if declared is not None:
-            try:
-                declared_bytes = int(declared)
-            except ValueError as error:
-                await response.aclose()
-                raise CodexProviderError("protocol") from error
-            if declared_bytes > self._maximum_response_bytes:
-                await response.aclose()
-                raise CodexProviderError("response_too_large")
-        # Codex can omit Content-Type even though the requested streaming
-        # Responses body is valid SSE. The already-admitted model request has
-        # ``stream=true``; status plus the strict terminal SSE attestor are the
-        # authority, not an optional response header.
-        attest = is_model_request and 200 <= response.status_code < 300
-        body = _AttestedStreamingBody(
-            cast(httpx2.AsyncByteStream, response.stream),
-            deadline=self._deadline,
-            maximum_bytes=self._maximum_response_bytes,
-            attest=attest,
-            retain=self._retain,
-        )
-        self._streams.append(body)
+        try:
+            stream_id = self.ledger.headers(monotonic(), response.status_code, is_model_request,
+                                            response.headers.get("content-length"))
+        except CodexProviderError:
+            await response.aclose()
+            raise
+        body = _AttestedStreamingBody(cast(httpx2.AsyncByteStream, response.stream),
+                                     self._deadline, self.ledger, stream_id)
         return httpx2.Response(
             response.status_code,
             headers=response.headers,
@@ -553,16 +230,7 @@ class _CodexTransport(httpx2.AsyncBaseTransport):
         )
 
     async def aclose(self) -> None:
-        self._network_closes_in_progress += 1
-        try:
-            await self._network.aclose()
-        except BaseException:
-            self._network_close_failed = True
-            raise
-        else:
-            self._network_closed = True
-        finally:
-            self._network_closes_in_progress -= 1
+        await _close_resource(self._network, self.ledger)
 
 
 def _codex_compatible_request(
@@ -725,15 +393,15 @@ class OpenAICodexSession:
 
     @property
     def observation(self) -> dict[str, Any]:
-        return self._transport.observation
+        return self._transport.ledger.observation(self._transport.measurement)
 
     @property
     def model_requests(self) -> int:
-        return self._transport.model_requests
+        return self._transport.ledger.model_requests
 
     @property
     def local_count_requests(self) -> int:
-        return self._transport.local_count_requests
+        return self._transport.ledger.local_count_requests
 
     @property
     def access_token_sha256(self) -> str | None:
@@ -742,12 +410,12 @@ class OpenAICodexSession:
         return self._used_access_token.sha256
 
     def consume_raw_usage(self) -> RawUsageAttestation:
-        return self._transport.consume_attestation()
+        return self._transport.ledger.consume_attestation()
 
     @property
     def local_stream_closed(self) -> bool | None:
         """Local owned body/transport close only; never remote provider quiescence."""
-        return self._transport.local_stream_closed
+        return self._transport.ledger.local_stream_closed
 
 
 class OpenAICodexProvider:
@@ -819,37 +487,12 @@ class OpenAICodexProvider:
                 timeout=self._settings.timeout_seconds,
             )
             profile = openai_model_profile(self._settings.model_name)
-            if self._settings.model_name in {
-                "gpt-6-astra",
-                "gpt-6-sol",
-                "gpt-6-luna",
-                "gpt-6.3-astra",
-                "gpt-6.2-astra",
-                "gpt-6.2-sol",
-                "gpt-6.2-luna",
-            }:
-                # Pydantic 2.37 omits these models' documented hosted tool search.
-                # Remove this compatibility override when upstream covers it.
-                # https://developers.openai.com/api/docs/guides/tools-tool-search
-                # https://developers.openai.com/api/docs/models/gpt-6-luna
-                profile["supported_native_tools"] = profile[
-                    "supported_native_tools"
-                ] | {NATIVE_TOOL_TYPES["tool_search"]}
-            profile["openai_responses_supports_reasoning_context"] = False
+            settings = engine().provider_settings(self._settings, profile, NATIVE_TOOL_TYPES["tool_search"])
             delegate = OpenAIResponsesModel(
                 self._settings.model_name,
                 provider=OpenAIProvider(openai_client=sdk_client),
                 profile=profile,
-                settings={
-                    "openai_reasoning_effort": self._settings.reasoning_effort,
-                    **({} if self._settings.reasoning_effort == "none" else {"openai_reasoning_summary": "auto"}),
-                    "openai_store": False,
-                    # Stateless history must not replay provider item IDs. This
-                    # public setting keeps the same contract across SDK releases.
-                    "openai_send_reasoning_ids": False,
-                    "parallel_tool_calls": False,
-                    "timeout": self._settings.timeout_seconds,
-                },
+                settings=settings,
             )
             session = OpenAICodexSession(
                 _CodexStreamingModel(delegate), transport, used_access_token
@@ -880,7 +523,7 @@ class OpenAICodexProvider:
             if http_client is not None and not http_client.is_closed:
                 await http_client.aclose()
             if session is not None:
-                session._transport.provider_scope_closed = True
+                session._transport.ledger.provider_scope_closed = True
         finally:
             if session is not None and session._transport.measurement is not None:
                 session._transport.measurement.finish()
@@ -902,67 +545,13 @@ def _load_credentials(loader: CredentialLoader) -> tuple[str, str]:
 def _log_provider_failure_origin(error: BaseException) -> None:
     """Record safe origins before SDK group unwrapping replaces exception context."""
     import logging
-    import re
-
-    records, seen, pending = [], set(), [(error, 0)]
-    while pending and len(records) < 16:
-        current, depth = pending.pop(0)
-        if id(current) in seen or depth > 8:
-            continue
-        seen.add(id(current))
-        name = type(current).__name__
-        frames, trace, count = [], current.__traceback__, 0
-        while trace is not None and count < 128:
-            count += 1
-            module = trace.tb_frame.f_globals.get("__name__", "")
-            function = trace.tb_frame.f_code.co_name
-            if (isinstance(module, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,119}", module)
-                    and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", function)):
-                frames.append({"module": module, "function": function, "line": trace.tb_lineno})
-                frames = frames[-4:]
-            trace = trace.tb_next
-        records.append({"type": name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", name) else "UnknownError",
-                        "depth": depth, "locations": frames})
-        if isinstance(current, BaseExceptionGroup):
-            pending.extend((child, depth + 1) for child in current.exceptions[:16])
-        cause = current.__cause__ or current.__context__
-        if cause is not None:
-            pending.append((cause, depth + 1))
+    records = engine().provider_failure_origin(error)
     logging.getLogger(__name__).warning("codex_failure_origin %s", json.dumps(records, separators=(",", ":")))
 
 
 def _sanitized(error: BaseException) -> CodexProviderError:
     _log_provider_failure_origin(error)
-    current: BaseException | None = error
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, CodexProviderError):
-            return current
-        status_code = getattr(current, "status_code", None)
-        if status_code in {401, 403}:
-            return CodexProviderError("credentials_rejected", http_error=current)
-        if status_code == 429:
-            return CodexProviderError("rate_limited", http_error=current)
-        if status_code == 408 or (
-            type(status_code) is int and 500 <= status_code <= 599
-        ):
-            return CodexProviderError("unavailable", http_error=current)
-        if type(status_code) is int:
-            return CodexProviderError("protocol", http_error=current)
-        if isinstance(current, UnexpectedModelBehavior):
-            return CodexProviderError("protocol", http_error=current)
-        if isinstance(current, httpx2.ProtocolError):
-            return CodexProviderError("protocol", http_error=current)
-        if isinstance(
-            current,
-            (httpx2.TimeoutException, httpx2.TransportError, TimeoutError),
-        ):
-            return CodexProviderError("unavailable", http_error=current)
-        if isinstance(current, ConnectionError):
-            return CodexProviderError("unavailable", http_error=current)
-        current = current.__cause__ or current.__context__
-    return CodexProviderError("protocol", http_error=error)
+    return engine().provider_sanitized(error)
 
 
 __all__ = [

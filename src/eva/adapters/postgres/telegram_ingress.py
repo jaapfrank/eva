@@ -6,7 +6,6 @@ from eva.application.task_runtime import engine
 
 from datetime import UTC, datetime, timedelta
 import hashlib
-from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
@@ -111,46 +110,14 @@ class PostgresTelegramIngressStore:
 
     @staticmethod
     def _valid_private_grant(grant: object) -> bool:
-        if grant in ("static:v1", "dynamic"):
-            return True
-        if not isinstance(grant, str) or not grant.startswith("static:"):
-            return False
-        try:
-            return grant == f"static:{UUID(grant.removeprefix('static:'))}"
-        except ValueError:
-            return False
+        return engine().telegram_valid_grant(grant)
 
     def _retire_if_rebound(
         self, events: tuple[TimelineEvent, ...], message: TelegramInboundMessage,
         principal_id: str | None, private_grant: str | None = None,
     ) -> bool:
-        if not events or events[0].event_type != "TELEGRAM_INGRESS_ADMITTED":
+        if not engine().telegram_rebound(self, events, message, principal_id, private_grant):
             return False
-        original = events[0].payload.get("data")
-        if not isinstance(original, dict) or not isinstance(owner := original.get("principal_id"), str):
-            raise RuntimeError("Telegram update identity collision")
-        expected = self._message_data(message, principal_id=owner)
-        # Older records pinned the quote but did not yet classify feedback.
-        if "private_response" not in original:
-            expected.pop("private_response", None)
-        stored = original.get("private_grant")
-        if "private_grant" in original:
-            if not self._valid_private_grant(stored):
-                raise RuntimeError("Invalid stored Telegram private grant")
-            expected["private_grant"] = stored
-        if original != expected:
-            raise RuntimeError("Telegram update identity collision")
-        if owner == principal_id:
-            # Store inspections do not replace the authority recorded at admission.
-            if private_grant is None or stored == private_grant:
-                return False
-            if stored is None:
-                # Before admission pinned the grant, only a prepared v2 reply
-                # could prove it. Never re-run an older unbound request.
-                reply = self._prepared_reply(events[0].thread_id)
-                if (reply is not None and reply.private_binding_id is not None
-                        and private_grant == f"static:{reply.private_binding_id}"):
-                    return False
         last = events[-1]
         stage = engine().dispatch_rebound(events)
         if stage == "terminal":
@@ -432,14 +399,8 @@ class PostgresTelegramIngressStore:
 
     def finish_unsent(self, job: TelegramIngressJob, *, retry: bool, now: datetime) -> None:
         """Release only a fresh claim stopped before the first provider call."""
-        if job.phase != "delivery_claimed" or job.reply is None:
-            raise ValueError("Telegram reply has no delivery claim")
-        if job.message.chat_id != str(job.message.sender_id):
-            from eva.application.memory_audience import TelegramGroupConsentReference
-            operation = job.reply.group_consent_operation
-            if not operation:
-                raise ValueError("Telegram reply has no group consent operation")
-            TelegramGroupConsentReference(job.principal_id, job.message.chat_id, operation)
+        from eva.application.memory_audience import TelegramGroupConsentReference
+        engine().telegram_delivery_claim(job, TelegramGroupConsentReference)
         thread = self._thread_id(job.message.update_id)
         self._timeline.transition(
             thread_id=thread, expected_revision=job.revision,

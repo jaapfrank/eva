@@ -16,6 +16,7 @@ import re
 import stat
 
 from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+from eva.adapters.local_tokenizer import native_text
 
 UNLINKED_PHOTO = "Camerafoto van Eva (geen geldige koppeling)"
 _FILE = ".telegram-camera-receipts.json"
@@ -47,13 +48,7 @@ def _root(ring: CameraSnapshotRingBuffer) -> Path:
 
 
 def resident_id(status: dict, chat_id: str) -> str | None:
-    people = [m for m in status.get("members", []) if isinstance(m, dict)
-              and type(m.get("telegram_user_id")) is int and str(m["telegram_user_id"]) == chat_id
-              and m.get("status") == "active"]
-    if len(people) != 1 or people[0].get("role") not in {"gezinshoofd", "gezin"}:
-        return None
-    member = people[0].get("member_id")
-    return member if isinstance(member, str) and member.strip() else None
+    return native_text().camera_resident(status, chat_id)
 
 
 def _current(root: Path, chat_id: str) -> str | None:
@@ -69,10 +64,7 @@ def _rows(root: Path, now: int, ttl: int) -> list[dict]:
         rows = json.loads(_read(root / _FILE))
     except FileNotFoundError:
         return []
-    if not isinstance(rows, list) or len(rows) > _LIMIT:
-        raise ValueError("invalid receipt register")
-    return [r for r in rows if isinstance(r, dict) and type(r.get("sent")) is int
-            and 0 <= now - r["sent"] <= ttl]
+    return native_text().camera_receipts(rows, now, ttl, _LIMIT)
 
 
 def _snapshot(ring: CameraSnapshotRingBuffer, row: dict, now: int) -> str | None:
@@ -81,53 +73,27 @@ def _snapshot(ring: CameraSnapshotRingBuffer, row: dict, now: int) -> str | None
     root, digest = ring.directory, row["sha256"]
     if not re.fullmatch("[a-f0-9]{64}", digest):
         return None
-    snap = "snap_" + digest[:24]
     index = json.loads(_read(root / "index.json", 1048576))
-    if index.get("contract") != "EvaCameraSnapshotBuffer/v1":
+    selected = native_text().camera_receipt_image(index, row, now, ring.max_items, ring.ttl_seconds)
+    if selected is None:
         return None
-    for item in index["items"][:ring.max_items]:
-        if item.get("snapshot_id") != snap or item.get("image_sha256") != digest:
-            continue
-        captured = datetime.fromisoformat(item["captured_at"])
-        if captured.tzinfo is None:
-            return None
-        timestamp = int(captured.timestamp())
-        if not 0 <= now - timestamp <= ring.ttl_seconds or not -30 <= row["sent"] - timestamp <= 300:
-            return None
-        name = item["filename"]
-        if name not in {snap + ext for ext in (".jpg", ".png", ".webp")}:
-            return None
-        return snap if hashlib.sha256(_read(root / name, 2097152)).hexdigest() == digest else None
-    return None
-
-
-def _file_id(message: dict) -> str:
-    photo = message.get("photo")
-    file_id = photo[-1].get("file_unique_id") if isinstance(photo, list) and photo else None
-    if not isinstance(file_id, str) or not 0 < len(file_id) <= 256:
-        raise ValueError("missing Telegram photo identity")
-    return file_id
+    snap, name = selected
+    return snap if hashlib.sha256(_read(root / name, 2097152)).hexdigest() == digest else None
 
 
 def record_camera_photo(photo_root: Path, member_id: str, chat_id: str, bot_id: str,
                         receipt: dict, raw_bytes: bytes) -> None:
     """Best effort after successful sendPhoto. Never retry a send for a local failure."""
     try:
-        sent, number = receipt["date"], receipt["message_id"]
-        sender, chat = receipt["from"], receipt["chat"]
         now = int(datetime.now(UTC).timestamp())
-        ref = f"telegram:{chat_id}:{number}"
-        if (not _REF.fullmatch(ref) or type(number) is not int or type(sent) is not int
-                or not 0 <= now - sent <= 300 or chat["type"] != "private"
-                or type(chat["id"]) is not int or str(chat["id"]) != chat_id
-                or sender["is_bot"] is not True or type(sender["id"]) is not int or str(sender["id"]) != bot_id):
+        row = native_text().camera_delivery(receipt, member_id, chat_id, bot_id, now, _hash)
+        if not member_id or not row:
             return
         ring = CameraSnapshotRingBuffer(photo_root)
         root = _root(ring)
-        if not member_id or _current(root, chat_id) != member_id:
+        if _current(root, chat_id) != member_id:
             return
-        row = {"ref": _hash(ref), "recipient": _hash(chat_id, member_id), "sent": sent,
-               "file": _hash(bot_id, _file_id(receipt)), "sha256": hashlib.sha256(raw_bytes).hexdigest()}
+        row["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
         with ring._locked():
             rows = _rows(root, now, ring.ttl_seconds)
             if any(r["ref"] == row["ref"] for r in rows) or not _snapshot(ring, row, now):
@@ -167,10 +133,9 @@ def lookup_camera_photo(source_ref: str, *, member_id: str, marker: str, photo_r
             return None
         now = int(datetime.now(UTC).timestamp())
         ref = _hash(source_ref)
-        rows = [r for r in _rows(root, now, ring.ttl_seconds) if r["ref"] == ref]
-        if len(rows) != 1 or rows[0]["recipient"] != _hash(chat, member_id):
+        row = native_text().camera_link(_rows(root, now, ring.ttl_seconds), ref, _hash(chat, member_id), False)
+        if row is None:
             return None
-        row = rows[0]
         if marker != _marker(source_ref, row["file"]):
             return None
         if occurred_at is not None and occurred_at != _stamp(row["sent"]):
@@ -195,8 +160,7 @@ def is_camera_photo_marker(text: str) -> bool:
 def photo_reference(source: dict, bot_id: str) -> str:
     """Pure provider identity: retries must hash identically even after eviction or revocation."""
     try:
-        ref = f"telegram:{source['chat']['id']}:{source['message_id']}"
-        return _marker(ref, _hash(bot_id, _file_id(source)))
+        return native_text().camera_reference(source, bot_id, _hash)
     except _INVALID:
         return UNLINKED_PHOTO
 
@@ -216,10 +180,9 @@ def adjacent_camera_photo(message_ref: str, *, member_id: str, now: datetime, oc
             return None
         when = int(now.timestamp())
         recipient = _hash(chat, member_id)
-        rows = [r for r in _rows(root, when, 120) if r["recipient"] == recipient]
-        if len(rows) != 1 or rows[0]["ref"] != _hash(previous):
+        row = native_text().camera_link(_rows(root, when, 120), _hash(previous), recipient, True)
+        if row is None:
             return None
-        row = rows[0]
         sent = _stamp(row["sent"])
         if not sent <= occurred_at <= _stamp(when) or not _snapshot(ring, row, when):
             return None

@@ -570,3 +570,48 @@ def test_reassigned_telegram_address_cannot_carry_over_an_old_group_grant():
         assert row["allowed_chat_ids"] == ["222"]
     row, = engine().directory_bindings([member], [prior], "", "")
     assert row["allowed_chat_ids"] == ["-1001", "222"]
+
+
+def test_retract_pending_invitation_releases_the_lock_before_reading_status(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    hh = HouseholdHeadSettings(tmp_path, owner_telegram_id=101)
+    invite = hh.create_invite(label="Pending", role="gast")
+    locked = hh._locked
+    inside = False
+
+    @contextmanager
+    def guard():
+        nonlocal inside
+        assert not inside, "nested file lock while reading household status"
+        with locked():
+            inside = True
+            try:
+                yield
+            finally:
+                inside = False
+
+    monkeypatch.setattr(hh, "_locked", guard)
+    response = hh.handle_owner_telegram_command(telegram_user_id=101, chat_id="101", text="/intrekken Pending")
+    assert response and "ingetrokken" in response
+    assert hh.status()["invites"][0]["status"] == "revoked"
+    assert hh.redeem_telegram_invite(raw_token=invite["start_command"].split()[1], telegram_user_id=303) is None
+
+
+def test_guest_identity_cannot_inherit_the_dashboard_owner_or_access_house_rules(tmp_path):
+    hh = HouseholdHeadSettings(tmp_path, owner_telegram_id=101)
+    hh.update_eva_profile(household_rules=["Private house rule"])
+    guest = hh.build_turn_context(principal_id="guest-room-visitor", conversation_id="dashboard:session")
+    assert guest["speaker_role"] == "gast"
+    assert "Private house rule" not in guest["self_context_note"]
+    assert hh.handle_owner_telegram_command(telegram_user_id=True, chat_id="101", text="/gezin") is None
+
+
+def test_invitation_prefers_existing_telegram_binding_over_same_name(tmp_path):
+    hh = HouseholdHeadSettings(tmp_path, owner_telegram_id=101)
+    hh.update_member_or_invite(action="upsert_member", display_name="Sam", role="gezin")
+    state = hh.update_member_or_invite(action="upsert_member", display_name="Naam", role="gast", telegram_user_id=303)
+    original = next(row for row in state["members"] if row.get("telegram_user_id") == 303)
+    invite = hh.create_invite(label="Sam", role="gezin")
+    redeemed = hh.redeem_telegram_invite(raw_token=invite["start_command"].split()[1], telegram_user_id=303)
+    assert redeemed and redeemed["member"]["principal_id"] == original["principal_id"]
+    assert sum(row.get("telegram_user_id") == 303 for row in hh.status()["members"]) == 1

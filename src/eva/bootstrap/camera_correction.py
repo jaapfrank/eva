@@ -6,6 +6,7 @@ import re
 import sqlite3
 
 from eva.adapters.connectors.camera_snapshot_buffer import CameraSnapshotRingBuffer
+from eva.adapters.local_tokenizer import native_text
 from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.bootstrap.family_life import _member
 from eva.bootstrap.private_followup import guest_present
@@ -15,19 +16,6 @@ from eva.operations.camera_photo_receipts import (
 
 _EXPIRED = "Ik kan de oorspronkelijke foto niet meer controleren. Ik heb niets aangepast."
 _CLARIFY = "Wie staat er op de foto?"
-_DIRECT = re.compile(r"(?:(?:dat|dit|die|het|hij|zij|ze) (?:is|was)|op (?:de|deze|die) foto (?:staat|stond)) (.+)", re.I)
-
-
-# A description can label the owner's exact photo. Only a separate, explicit
-# request to remember a known visitor may create a new local face profile.
-_REMEMBER = re.compile(r"onthoud (.+) als bekende", re.I)
-_RELATION = re.compile(
-    r"(?P<name>[^\W\d_]+(?:[-’'][^\W\d_]+)?),?\s+(?:(?:de|mijn|onze) )?"
-    r"(?P<relation>buurman|buurvrouw|collega|vriend|vriendin|oppas)", re.I)
-_NAME = re.compile(r"[^\W\d_]+(?:[-’'][^\W\d_]+)?")
-_UNCERTAIN = {"nee", "niet", "niemand", "iemand", "geen", "de", "een", "die", "dit", "dat",
-              "hij", "zij", "ik", "jij", "onze", "mijn", "misschien", "wellicht", "denk",
-              "wel", "onbekend", "onbekende", "geenidee", "wie", "welke", "alleen", "geennaam"}
 
 
 class _PhotoUnavailable(PermissionError):
@@ -35,26 +23,7 @@ class _PhotoUnavailable(PermissionError):
 
 
 def _visitor(text):
-    if len(text) > 160:
-        return None
-    raw = " ".join(text.split()).strip(" .!,…")
-    request = _REMEMBER.fullmatch(raw)
-    if request:
-        raw = request[1]
-    direct = _DIRECT.fullmatch(raw) if not request else None
-    if direct:
-        raw = direct[1]
-    match = _RELATION.fullmatch(raw)
-    if match:
-        name, relation = match["name"], match["relation"].lower()
-    elif (request or direct) and _NAME.fullmatch(raw) and (request or raw[0].isupper()):
-        name, relation = raw, ""
-    else:
-        return None
-    if not 2 <= len(name) <= 32 or name.casefold() in _UNCERTAIN:
-        return None
-    label = name[0].upper() + name[1:] + (" de " + relation if relation else "")
-    return label, bool(request)
+    return native_text().camera_visitor(text)
 
 
 def _label_photo(ring, stored, name, require_current):
@@ -78,33 +47,18 @@ def _words(text):
 
 def _target(text, people, sender):
     """Only whole, affirmative answers. No fuzzy matching of names or inference from a scene."""
-    words = _words(text)
-    if "?" in words or len(words) > 160:
-        return None
-    words = re.sub(r"^(?:(?:nee|neen|fout|eva)[,!. ]+)+", "", words)
-    words = re.sub(r"^(?:(?:dat|dit|het) (?:was|is) )?[\w '’-]+ niet[,!.]+ (?=(?:dat|dit|het) (?:is|was|ben) )", "", words)
-    words = re.sub(r"^(dat ben ik|dit ben ik|dat was ik|dit was ik), niet [\w '’-]+$", r"\1", words)
-    if words in {"ik", "mij", "dat ben ik", "dit ben ik", "dat was ik", "dit was ik", "ik ben het", "die ben ik"}:
-        return sender
-    words = re.sub(r"^(?:dat is |dit is |het is )?niet [\w '’-]+,? maar ", "", words)
-    found = _DIRECT.fullmatch(words)
-    name = found[1].strip() if found else words
-    matches = [p for p in people if p.get("status") == "active" and p.get("role") != "gast"
-               and _words(p.get("display_name", "")) == name]
-    return matches[0] if len(matches) == 1 else None
+    return native_text().camera_target(text, people, sender)
 
 
 def correction(runtime, turn, *, offer=None, confirmation=None):
     if (turn.audience.kind != "private_person" or turn.project_id is not None
             or not re.fullmatch(r"telegram:[1-9]\d*", turn.conversation_id)):
         return None
+    intent = native_text().camera_response(turn.text)
     quote = turn.reply_context
     if confirmation is not None:
         quote = confirmation.photo
-    elif quote is None and not (_DIRECT.fullmatch(_words(turn.text)) or _visitor(turn.text)
-                                or _NAME.fullmatch(turn.text.strip(" .!,"))
-                                or _words(turn.text).endswith(" ben ik")
-                                or _words(turn.text).startswith(("nee ", "nee,"))):
+    elif quote is None and not intent["possible"]:
         return None
     if quote is not None and (not is_camera_photo_marker(quote.text) or quote.selection):
         return None
@@ -126,27 +80,27 @@ def correction(runtime, turn, *, offer=None, confirmation=None):
         if not sender:
             return _EXPIRED if quote else None
         target = _target(turn.text, status["members"], sender)
-        visitor = _visitor(turn.text)
+        visitor = intent["visitor"]
         if confirmation is not None:
             if confirmation.binding != (mid, binding) or sender.get("role") != "gezinshoofd":
                 return _EXPIRED
             target, visitor = None, (confirmation.label, True)
         if not quote:
-            if not (target or visitor) or _words(turn.text) in {"ik", "mij"}:
+            if not (target or visitor) or intent["short"]:
                 return None
             from eva.operations.camera_photo_receipts import adjacent_camera_photo
             quote = adjacent_camera_photo(turn.message_id, member_id=mid, now=now, occurred_at=turn.occurred_at)
             if not quote:
-                if ((visitor or _DIRECT.fullmatch(_words(turn.text)) or _words(turn.text).endswith(" ben ik"))
+                if ((visitor or intent["linked"])
                         and has_recent_camera_photo(chat, member_id=mid, now=now)):
                     return "Welke foto bedoel je? Tik bij die foto op ‘Beantwoorden’."
                 return None
         if not target and not visitor:
             if "?" in turn.text:
                 return None
-            if re.search(r"\bniet\b|\bklopt niet\b|^nee\b", _words(turn.text)):
+            if intent["negative"]:
                 return "Ik heb de naam nog niet aangepast. " + _CLARIFY
-            if len(turn.text.split()) <= 4 or _DIRECT.fullmatch(_words(turn.text)):
+            if intent["clarify"]:
                 return "Ik heb niets aangepast. " + _CLARIFY
             return None
         if sender.get("role") != "gezinshoofd" or str(runtime._dashboard_owner_principal_id) != principal:
@@ -187,14 +141,9 @@ def correction(runtime, turn, *, offer=None, confirmation=None):
             label, remember = visitor
             # A shortened name may refer to a visitor already stored with a relationship.
             # Do not create a duplicate or assign it if more than one person matches.
-            if not remember and target is None and _NAME.fullmatch(label):
-                candidates = [p for p in status["members"] if p.get("status") == "active"
-                              and p.get("role") == "bekende"
-                              and _words(p.get("display_name", "")).split(" de ")[0] == _words(label)]
-                if len(candidates) > 1:
-                    return "Wie bedoel je precies? Ik ken meerdere mensen met die naam."
-                if candidates:
-                    label = candidates[0]["display_name"]
+            label = native_text().camera_known(label, remember, target is not None, status["members"])
+            if label is None:
+                return "Wie bedoel je precies? Ik ken meerdere mensen met die naam."
             try:
                 known = FaceDirectory(status).lookup(label)
             except ValueError:

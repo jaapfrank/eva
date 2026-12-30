@@ -3,16 +3,15 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
-from itertools import combinations
+from dataclasses import dataclass, field
 
-from eva.operations.camera_identity import clear_match, confirmed, cosine, plausible, quality, unit
+from eva.adapters.local_tokenizer import native_text
+
+from eva.operations.camera_identity import quality
 from eva.operations.unknown_face_ledger import SAME_PERSON_COSINE, split_unknown_embeddings
 
 # Seconds from the first shutter. Recognition may still be starting at the second shutter.
 PERSON_OFFSETS = (0.7, 2.3)
-# Conservative veto on counting a recompressed or almost unchanged face twice.
-_DUPLICATE_COSINE = .995
 
 
 @dataclass
@@ -33,60 +32,12 @@ class LocalObservation:
     __slots__ = ("faces", "unknown", "vector")
 
     def __init__(self, result):
-        faces = list(result.get("faces") or [])
-        raw = faces[0].get("_embedding") if len(faces) == 1 else None
-        candidates = split_unknown_embeddings(faces)  # removes _embedding from every face
-        if any(result.get(key, True) is not True for key in ("models_ready", "profiles_ready")):
-            self.faces = [{"status": "unknown"} for _ in faces]
-            self.unknown, self.vector = [], None
-            return
-        self.faces = faces
-        self.unknown = candidates
-        self.vector = None
-        if isinstance(raw, (tuple, list)):
-            self.vector = candidates[0][0] if candidates else unit(raw)
-        if raw is not None and self.vector is None:
-            self.faces = []
+        self.faces, self.unknown, self.vector = native_text().camera_local_observation(result, split_unknown_embeddings)
 
 
 def choose(frames, *, vectors=None, burst=False):
-    """Select the best *supporting* photo. A name never migrates to another face."""
-    if not frames:
-        return None, None
-    ranked = sorted(frames, key=Frame.quality, reverse=True)
-    best = ranked[0]
-    if any(len(frame.faces) > 1 for frame in ranked):
-        return replace(best, unknown=[]), None
-    if len(ranked) == 1 and not burst:
-        return best, confirmed(best.faces)
-
-    vectors = vectors or {}
-    usable = [frame for frame in ranked if frame.quality()]
-    if not usable:
-        return replace(best, unknown=[]), None
-
-    measured = [vectors[f.data] for f in usable if f.data in vectors]
-    if any(cosine(a, b) < SAME_PERSON_COSINE for a, b in combinations(measured, 2)):
-        # Different people crossing the sensor can each have a close match to one profile.
-        return replace(best, unknown=[]), None
-    candidates = [f for f in usable if plausible(f.faces[0])]
-    if not candidates:
-        return best, None
-    first = candidates[0].faces[0]
-    if any(f.faces[0].get(k) != first.get(k) for f in candidates
-           for k in ("member_id", "person_label", "role")):
-        return replace(best, unknown=[]), None
-    for frame, other in combinations(candidates, 2):
-        if frame.data == other.data:
-            continue
-        a, b = vectors.get(frame.data), vectors.get(other.data)
-        if a is None or b is None or cosine(a, b) >= _DUPLICATE_COSINE:
-            continue
-        if confirmed(frame.faces, other.faces):
-            selected = frame if clear_match(frame.faces[0]) else other
-            return selected, selected.faces[0]
-    # An ambiguous match does not turn a different snapshot into an enrolment prompt.
-    return replace(best, unknown=[]), None
+    """Return only the image that actually supports the selected candidate."""
+    return native_text().camera_choose(frames or (), vectors or {}, burst, SAME_PERSON_COSINE)
 
 
 def capture_person(capture, analyze, offsets, stop):
@@ -132,18 +83,13 @@ def capture_person(capture, analyze, offsets, stop):
                 anchor = time.monotonic()
             if stopped():
                 return None, None
-            if (not isinstance(raw, bytes) or not raw or len(raw) > 2_097_152 or raw in seen
-                    or getattr(snap, "data", raw) != raw or not isinstance(label, str)):
+            selected = native_text().camera_shutter(raw, snap, label, seen, camera)
+            if selected is None:
                 continue
-            source = getattr(snap, "entity_id", None)
-            if camera is None:
-                camera = source, label
-            elif source != camera[0] or label != camera[1]:
-                continue
+            camera = selected
             if pool is None:
                 observation = inspect(raw, snap, label)
                 return (None, None) if stopped() or observation is None else choose([observation[0]])
-            seen.add(raw)
             jobs.append(pool.submit(inspect, raw, snap, label))
 
         outcomes = [job.result() for job in jobs]

@@ -16,6 +16,7 @@ import stat
 import subprocess
 import threading
 
+from eva.application.task_runtime import engine as native_engine
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.timestamps import parse_utc_timestamp, format_utc_timestamp
 from eva.operations.component_evaluation import (
@@ -23,38 +24,13 @@ from eva.operations.component_evaluation import (
     validate_work_strategy_candidate,
 )
 
-_BINDING_FIELDS = {"contract", "task_id", "draft_step", "evaluation_step",
-                   "evaluation_call_id", "execution_binding_ref"}
-
 
 def validate_execution_binding(binding):
-    if (not isinstance(binding, dict) or set(binding) != _BINDING_FIELDS
-            or binding["contract"] != "EvaScopedComponentEvaluationBinding/v1"
-            or not isinstance(binding["task_id"], str)
-            or not 1 <= len(binding["task_id"]) <= 192 or "\\x00" in binding["task_id"]
-            or not isinstance(binding["evaluation_call_id"], str)
-            or not 1 <= len(binding["evaluation_call_id"]) <= 192
-            or "\\x00" in binding["evaluation_call_id"]
-            or type(binding["draft_step"]) is not int
-            or type(binding["evaluation_step"]) is not int
-            or not 0 <= binding["draft_step"] < binding["evaluation_step"]
-            or not isinstance(binding["execution_binding_ref"], str)
-            or not re.fullmatch(r"[0-9a-f]{64}", binding["execution_binding_ref"])):
-        raise ValueError("invalid scoped component work binding")
-    return deepcopy(binding)
+    return native_engine().work_scope(binding, False)
 
 
 def _verified_work_authority(value, binding):
-    fields = {"verified", "execution_binding_ref", "parent_deadline"}
-    if (not isinstance(value, dict) or set(value) != fields
-            or value["verified"] is not True
-            or value["execution_binding_ref"] != binding["execution_binding_ref"]
-            or not isinstance(value["parent_deadline"], str)):
-        raise ValueError("original component work authority differs")
-    deadline = parse_utc_timestamp(value["parent_deadline"])
-    if format_utc_timestamp(deadline) != value["parent_deadline"]:
-        raise ValueError("original component work deadline differs")
-    return deepcopy(value)
+    return native_engine().work_authority(value, binding, parse_utc_timestamp, format_utc_timestamp)
 
 
 def verify_original_execution(binding, *, path, suite_sha256, scope_sha256,
@@ -216,58 +192,11 @@ def _construction_remaining_settings(settings, usage, *, resources=None):
     Only the host's hash-bound resource document can declare that reservation.
     """
     from eva.application.conversation import ConversationModelUsage
-    model = ConversationModelUsage.from_wire(usage['model_usage'])
-    if model.measurement != 'measured' or model.model_attempts < 1:
-        raise ValueError('unmeasured construction prevents development work')
-    contact = usage.get('contact_usage')
-    if contact is None:
-        if usage.get('contact_disposition') not in {
-                'native_origin_without_foreground', 'registered_technical_origin_without_foreground'}:
-            raise ValueError('original contact accounting absent')
-        counts = (model,)
-    else:
-        contact = ConversationModelUsage.from_wire(contact)
-        if contact.measurement != 'measured':
-            raise ValueError('original contact accounting incomplete')
-        counts = (model, contact)
-    result = deepcopy(settings)
-    limits = result['limits']
-    if resources is not None and 'prospective_reserved_stages' in resources:
-        _validate_separate_development_reservation(resources, limits)
-        return result
-    limits['total_tool_calls'] -= sum(v.tool_calls for v in counts)
-    limits['total_tokens'] -= sum(v.input_tokens + v.output_tokens for v in counts)
-    if limits['total_tool_calls'] < 1 or limits['total_tokens'] < 1:
-        raise ValueError('shared construction/development budget exhausted')
-    return result
+    return native_engine().work_remaining(settings, usage, resources, ConversationModelUsage.from_wire)
 
 
 def _validate_separate_development_reservation(resources, limits):
-    stages = resources['prospective_reserved_stages']
-    joint = resources.get('remaining_joint_allowance')
-    names = {'development', 'independent_final', 'later',
-             'parent_operator_assisted_carry_forward'}
-    fields = ('input_tokens', 'output_tokens', 'total_tokens',
-              'physical_tools', 'provider_attempts')
-    if (resources.get('contract') != 'EvaWorkerStrategyProductionResources/v1'
-            or not isinstance(stages, dict) or set(stages) != names
-            or not isinstance(joint, dict)):
-        raise ValueError('separate development reservation unavailable')
-    for allocation in (*stages.values(), joint):
-        if (not isinstance(allocation, dict)
-                or any(type(allocation.get(k)) is not int or allocation[k] < 0
-                for k in fields)
-                or allocation['total_tokens'] != allocation['input_tokens'] + allocation['output_tokens']):
-            raise ValueError('separate development reservation accounting differs')
-    if any(sum(v[k] for v in stages.values()) > joint[k] for k in fields):
-        raise ValueError('separate stage reservations exceed joint allowance')
-    development = stages['development']
-    for local, reserved in (('total_tokens', 'total_tokens'),
-                            ('total_tool_calls', 'physical_tools'),
-                            ('total_provider_attempts', 'provider_attempts')):
-        if (type(limits.get(local)) is not int or limits[local] < 1
-                or limits[local] > development[reserved]):
-            raise ValueError('child limits exceed separate development reservation')
+    native_engine().work_reservation(resources, limits)
 
 
 def _private_source(path, expected_sha256):
@@ -329,19 +258,7 @@ class NativeComponentWorkProducer:
         child, _ = _ledger_usage(
             root / binding["execution_binding_ref"] / "accounting.json", registration,
             allow_absent=allow_unfinished, allow_inflight=allow_unfinished)
-        input_tokens, output_tokens, tools = child["input_tokens"], child["output_tokens"], child["physical_tools"]
-        for parent in (construction_usage["model_usage"], construction_usage.get("contact_usage")):
-            if parent is not None:
-                input_tokens += parent["input_tokens"]
-                output_tokens += parent["output_tokens"]
-                tools += parent["tool_calls"]
-        limits = resources["tokens"]
-        token_totals = (input_tokens, output_tokens, input_tokens + output_tokens)
-        token_limits = (limits["shared_input"], limits["shared_output"], limits["shared_combined"])
-        exhausted = any(actual >= ceiling if allow_unfinished else actual > ceiling
-                        for actual, ceiling in zip(token_totals, token_limits))
-        if exhausted or tools > resources["tools"]["shared_physical_total"]:
-            raise ValueError("registered construction and child budget exceeded")
+        native_engine().work_shared(child, construction_usage, resources, allow_unfinished)
 
     def _work_usage(self, binding, settings):
         root = Path(settings["accounting_root"])
@@ -461,23 +378,8 @@ class NativeComponentWorkProducer:
             self.lock.release()
 
 
-_FINAL_BINDING_FIELDS = {"contract", "task_id", "review_id", "registration_sha256",
-                         "candidate_package_sha256", "execution_binding_ref"}
-
-
 def validate_final_work_binding(value):
-    if (not isinstance(value, dict) or set(value) != _FINAL_BINDING_FIELDS
-            or value.get("contract") != "EvaIndependentComponentWorkBinding/v1"
-            or not isinstance(value.get("task_id"), str)
-            or not 1 <= len(value["task_id"]) <= 192 or "\x00" in value["task_id"]
-            or any(not isinstance(value[k], str) or not re.fullmatch(r"[0-9a-f]{64}", value[k])
-                   for k in ("review_id", "registration_sha256", "candidate_package_sha256",
-                             "execution_binding_ref"))
-            or value["review_id"] != value["candidate_package_sha256"]
-            or value["execution_binding_ref"] != canonical_sha256(
-                {k:v for k,v in value.items() if k != "execution_binding_ref"})):
-        raise ValueError("independent component work binding differs")
-    return deepcopy(value)
+    return native_engine().work_scope(value, True)
 
 
 def _ledger_usage(path, registration_sha256, *, allow_absent=False, allow_inflight=False):
@@ -492,29 +394,7 @@ def _ledger_usage(path, registration_sha256, *, allow_absent=False, allow_inflig
         raise ValueError("registered physical accounting unavailable")
     raw = path.read_bytes()
     value = json.loads(raw)
-    if (value.get("registration_sha256") != registration_sha256
-            or not isinstance(value.get("requests"), list) or not isinstance(value.get("tools"), list)):
-        raise ValueError("registered physical accounting differs")
-    totals = {"provider_attempts":len(value["requests"]), "physical_tools":len(value["tools"]),
-              "input_tokens":0, "output_tokens":0, "unknown_attempts":0, "retries":0}
-    seen = set()
-    for row in value["requests"]:
-        identifier = row.get("request_id")
-        usage = row.get("usage")
-        if not isinstance(identifier,str) or not identifier or identifier in seen:
-            raise ValueError("physical accounting request identity differs")
-        seen.add(identifier)
-        if usage is None and allow_inflight:
-            totals["unknown_attempts"] += 1
-            if totals["unknown_attempts"] > 1:
-                raise ValueError("more than one unfinished physical request")
-            continue
-        if (not isinstance(usage,dict) or set(usage) != {"input_tokens","output_tokens","total_tokens"}
-                or any(type(v) is not int or v < 0 for v in usage.values())
-                or usage["total_tokens"] != usage["input_tokens"]+usage["output_tokens"]):
-            raise ValueError("unmeasured physical accounting prevents continuation")
-        totals["input_tokens"] += usage["input_tokens"]
-        totals["output_tokens"] += usage["output_tokens"]
+    totals = native_engine().work_ledger(value, registration_sha256, allow_inflight)
     return totals, {"path":str(path),"sha256":hashlib.sha256(raw).hexdigest()}
 
 
@@ -561,41 +441,9 @@ class IndependentComponentWorkProducer:
         parent = self.runtime.reviewed_work_usage(value["binding"]["task_id"])
         if parent != value["parent_usage"]:
             raise ValueError("terminal construction accounting changed")
-        model, terminal = parent["model_usage"], parent["terminal_usage"]
-        if model["measurement"] != "measured" or terminal["measurement"] == "unmeasured":
-            raise ValueError("unmeasured construction prevents final work")
-        construction = {"provider_attempts":model["model_attempts"],
-            "physical_tools":max(model["tool_calls"],terminal["tool_calls"]),
-            "input_tokens":model["input_tokens"],"output_tokens":model["output_tokens"],
-            "unknown_attempts":0,"retries":0}
-        if any(type(v) is not int or v < 0 for v in construction.values()):
-            raise ValueError("construction accounting incomplete")
-        contact = parent.get("contact_usage")
-        if contact is not None:
-            if contact.get("measurement") != "measured":
-                raise ValueError("original contact usage is incomplete")
-            for target,source in (("provider_attempts","model_attempts"),("physical_tools","tool_calls"),
-                                  ("input_tokens","input_tokens"),("output_tokens","output_tokens")):
-                if type(contact.get(source)) is not int or contact[source] < 0:
-                    raise ValueError("original contact usage is incomplete")
-                construction[target] += contact[source]
-        elif parent.get("contact_disposition") not in {
-                "native_origin_without_foreground", "registered_technical_origin_without_foreground"}:
-            raise ValueError("original contact accounting absent")
-        budget = self.config["shared_budget"]
-        if construction["provider_attempts"] > budget["construction_attempts"]:
-            raise ValueError("registered construction allowance exceeded")
-        total = {k:development[k]+construction[k]+final[k] for k in development}
-        if (any(total[k] > budget[k] for k in
-                ("provider_attempts","physical_tools","input_tokens","output_tokens"))
-                or final["provider_attempts"] > budget["final_attempts"]):
-            raise ValueError("registered cross-stage budget exceeded")
-        return {"contract":"EvaComponentWorkSharedAccounting/v1",
-                "registration_sha256":self.registration_sha256,
-                "construction":construction,"development":development,"independent_final":final,
-                "total":total,"development_receipt":dev_ref,"final_receipt":final_ref,
-                "parent_usage_sha256":canonical_sha256(parent),
-                "limits":deepcopy(budget)}
+        return native_engine().work_totals(
+            parent, development, final, dev_ref, final_ref, self.config["shared_budget"], self.registration_sha256
+        )
 
     def activate(self, package, *, task_id, review_id, output_root, job_snapshot):
         from datetime import UTC,datetime,timedelta
@@ -603,30 +451,10 @@ class IndependentComponentWorkProducer:
         from eva.operations.reviewed_component_application import _artifact,_save
         validate_selected_package(package)
         self._metadata()
-        if (package["path"] != WORK_STRATEGY_PATH or package.get("source_target") is not None
-                or package["candidate_package_sha256"] != review_id
-                or package["baseline_sha256"] != self.config["assessment"]["work_evidence"]["baseline_sha256"]
-                or self.active is not None):
-            raise ValueError("independent package is not a fresh registered selection")
-        _, job = _artifact(job_snapshot)
-        if (job.get("state") != "answer_assessing" or job.get("task_id") != task_id
-                or job.get("review_id") != review_id or job.get("protocol_sha256") != self.registration_sha256
-                or job.get("path") != package["path"]):
-            raise ValueError("original independent job binding differs")
-        _, queued = _artifact(job["package"])
-        if queued != package:
-            raise ValueError("independent job package differs")
-        original = self.runtime.reviewed_work_binding(task_id)
-        if original["state"] != "ready":
-            raise ValueError("original work is not completed and current")
-        development_ref = package["evaluation"].get("execution_binding_ref")
-        if not isinstance(development_ref,str) or not re.fullmatch(r"[0-9a-f]{64}",development_ref):
-            raise ValueError("selected development accounting binding absent")
-        binding = {"contract":"EvaIndependentComponentWorkBinding/v1","task_id":task_id,
-                   "review_id":review_id,"registration_sha256":self.registration_sha256,
-                   "candidate_package_sha256":package["candidate_package_sha256"]}
-        binding["execution_binding_ref"] = canonical_sha256(binding)
-        validate_final_work_binding(binding)
+        native = native_engine()
+        original, development_ref, binding = native.work_selection(
+            self, package, task_id, review_id, WORK_STRATEGY_PATH, job_snapshot, _artifact
+        )
         value = {"contract":"EvaIndependentComponentWorkAdmission/v1","binding":binding,
             "original_work":original,"parent_usage":self.runtime.reviewed_work_usage(task_id),
             "development_ref":development_ref,"job_snapshot":deepcopy(job_snapshot),
@@ -636,17 +464,7 @@ class IndependentComponentWorkProducer:
             "producer_sha256":self.config["producer"]["producer_sha256"],
             "registration_sha256":self.registration_sha256}
         initial_usage = self._usage(value,final_may_be_absent=True)
-        if initial_usage["independent_final"]["provider_attempts"] != 0:
-            raise ValueError("independent stage was already consumed")
-        total,budget = initial_usage["total"],self.config["shared_budget"]
-        remaining = budget["provider_attempts"]-total["provider_attempts"]-budget["later_attempts"]
-        tools = budget["physical_tools"]-total["physical_tools"]
-        tokens = budget["input_tokens"]+budget["output_tokens"]-total["input_tokens"]-total["output_tokens"]
-        if min(remaining,tools,tokens) < 1:
-            raise ValueError("registered shared resources exhausted before final")
-        value["remaining_limits"] = {**self.config["producer"]["settings"]["limits"],
-            "total_provider_attempts":min(remaining,budget["final_attempts"]),
-            "total_tool_calls":tools,"total_tokens":tokens}
+        value["remaining_limits"] = native.work_final_limits(self.config, initial_usage)
         _save(output_root/"work-admission.private.json",value,initial=True)
         self.active = (value,deepcopy(package),output_root)
 
@@ -720,16 +538,10 @@ class IndependentComponentWorkProducer:
                 filename = Path(work[rootkey])/(source+".json")
                 refs[key] = {"path":str(filename),"sha256":hashlib.sha256(filename.read_bytes()).hexdigest()}
             return refs
-        evidence = {"contract":"EvaWorkerStrategyIndependentAnswerEvidence/v1",
-            "binding":{"registration_sha256":self.registration_sha256,
-                "case_set_sha256":work["case_set_sha256"],
-                "criteria_sha256":self.config["criteria"]["sha256"],
-                "runtime_admission_sha256":self.config["runtime_admission"]["sha256"],
-                "baseline_sha256":package["baseline_sha256"],"candidate_sha256":package["candidate_sha256"],
-                "scope_sha256":work["scope_sha256"]},
-            "baseline":references(package["baseline_sha256"]),"candidate":references(package["candidate_sha256"]),
-            "authority_proof":{"path":str(authority_file),"sha256":canonical_sha256(proof)},
-            "shared_usage":{**usage["total"],"accounting_receipt_sha256":canonical_sha256(usage)}}
+        evidence = native_engine().work_answer(
+            self.config, work, self.registration_sha256, package, usage,
+            {"path": str(authority_file), "sha256": canonical_sha256(proof)}, references
+        )
         _save(answer_evidence_file,evidence,initial=True)
 
 

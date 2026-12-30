@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import threading
 
+from eva.application.task_runtime import engine as native_engine
 from eva.contracts.canonical_json import canonical_sha256
 from eva.operations.reviewed_component_application import _artifact, _path, _save
 from eva.operations.runtime_repair_target import public_repair_target, repair_services, _sha
@@ -315,35 +316,12 @@ def _put(path,value):
     return {'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
-def validate_repair_review(target,candidate,comparison,review):
-    if (not isinstance(review,dict) or set(review)!={'contract','target_id','candidate_sha256',
-            'comparison_sha256','decision','behavioral_reason','findings'}
-            or review['contract']!='EvaIndependentRuntimeRepairReview/v1'
-            or review['target_id']!=target['target_id']
-            or review['candidate_sha256']!=canonical_sha256(candidate)
-            or review['comparison_sha256']!=canonical_sha256(comparison)
-            or review['decision'] not in {'accept','reject'}
-            or not isinstance(review['behavioral_reason'],str)
-            or not 1<=len(review['behavioral_reason'])<=8000
-            or not isinstance(review['findings'],list) or len(review['findings'])>64
-            or any(not isinstance(f,str) or not 1<=len(f)<=2000 for f in review['findings'])):
-        raise ValueError('exact independent semantic repair review required')
-    if review['decision']=='accept' and comparison['state']!='awaiting_independent_review':
-        raise ValueError('independent review cannot accept a failed comparison')
-    return deepcopy(review)
+def validate_repair_review(target, candidate, comparison, review):
+    return native_engine().repair_review(target, candidate, comparison, review)
 
 
 def _require_single_role_assessment(job, role, metadata, target_id):
-    if job is None or metadata.get('target_id') != target_id:
-        raise ValueError('independent assessment belongs to another repair target')
-    if role == 'original_behavior_oracle':
-        if (metadata.get('candidate_sha256') is not None
-                or metadata.get('comparison_sha256') is not None):
-            raise ValueError('original behavior assessment must be candidate-blind')
-    elif (role != 'independent_review'
-            or metadata.get('candidate_sha256') != job['candidate_sha256']
-            or metadata.get('comparison_sha256') != job.get('comparison_sha256')):
-        raise ValueError('independent review belongs to another snapshot')
+    native_engine().repair_assessment(job, role, metadata, target_id)
 
 
 class RuntimeRepairDevelopment:

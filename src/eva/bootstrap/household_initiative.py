@@ -3,8 +3,8 @@
 The existing configured household output is available without a recent chat.
 Private memory and native owner execution keep their existing audience boundary.
 """
-from datetime import UTC, datetime, time, timedelta
-import math
+from eva.application.task_runtime import engine as native
+from datetime import UTC, datetime, time, timedelta  # noqa: F401 - native interval recovery
 from zoneinfo import ZoneInfo
 
 from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
@@ -33,12 +33,7 @@ class HouseholdInitiativeLoop:
     def _selected(self):
         # A recent session can supply the preferred output, but is not permission
         # to speak and is not a prerequisite for household initiative.
-        recent = self.server.sessions.latest_native()
-        devices = self.voice.policy.devices
-        if recent is not None and devices.get(recent.get("satellite_id")) == recent.get("device_id"):
-            return recent
-        return next(({"satellite_id": satellite, "device_id": device}
-                     for satellite, device in devices.items()), None)
+        return native().shared_selected(self)
 
     def _authorize(self):
         self.voice.validate_current()
@@ -145,56 +140,17 @@ class HouseholdInitiativeLoop:
             **({"admit_expression": admit_expression, "settle_expression": settle_expression}
                if admit_expression is not None else {}))
         result = (store, worker, delivery, window)
+        # A replaced policy or enrollment cannot authorize new output. Drop
+        # stale workers and providers instead of retaining every past config.
+        for old in tuple(self._components):
+            if old[2:] != key[2:]:
+                del self._components[old]
         self._components[key] = result
         return result
 
     def run_once(self):
         try:
-            self._authorize()
-            destination = self._selected()
-            if destination is None:
-                return "idle"
-            store, worker, delivery, window = self._components_for(destination)
-            now = datetime.now(UTC).replace(microsecond=0)
-            if not window(now):
-                return "idle"
-            delivered = delivery.run_once()
-            if delivered != "idle":
-                return delivered
-            if (not self.can_decide()
-                    or self.model.autonomous_admission_blocker() is not None):
-                return "idle"
-            import os
-            import time as _time
-
-            min_interval_s = float(os.environ.get("EVA_WILL_MIN_INTERVAL_SECONDS", "2700"))
-            if not math.isfinite(min_interval_s) or min_interval_s < 0:
-                return "unavailable"
-            now_mono = _time.monotonic()
-            source = (store, min_interval_s)
-            if self._interval_source != source:
-                last = store.resume_household_interval(now=now, interval=timedelta(seconds=min_interval_s))
-                if last is not None:
-                    # Uptime can be shorter than the elapsed interval after a reboot.
-                    restored = now_mono - max(0.0, (now - last).total_seconds())
-                    if self._last_decision_mono is None or restored > self._last_decision_mono:
-                        self._last_decision_mono = restored
-                self._interval_source = source
-            if (self._last_decision_mono is not None
-                    and now_mono - self._last_decision_mono < min_interval_s):
-                return "idle"
-            # All external observations already live in the original sensory
-            # timeline. Project one fresh shared source; never scan/replay history.
-            original = (None if self.source_store is None else
-                        store.next_household_observation(now=now))
-            if original is not None:
-                store.schedule_household_observation(original, now=now)
-            else:
-                store.schedule_context_review(now=now)
-            outcome = worker.run_once(now=now)
-            if outcome != "idle":
-                self._last_decision_mono = now_mono
-            return outcome
+            return native().shared_tick(globals(), self)
         except Exception:
             # Availability output carries no private content or credentials.
             return "unavailable"

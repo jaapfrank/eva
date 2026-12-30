@@ -7,6 +7,7 @@ import logging
 
 from eva.adapters.postgres.heartbeat_claim import latest_outcome
 from eva.adapters.postgres.private_postponement import delivery_key
+from eva.application.task_runtime import engine as native_engine
 from eva.application.conversation import RecentConversationMessage
 from eva.contracts.timestamps import parse_utc_timestamp
 
@@ -43,25 +44,8 @@ def local_plans(root, name, local, *, upcoming=False):
     if not path.is_file() or path.is_symlink():
         return []
     raw = json.loads(path.read_bytes())
-    members = [m for m in raw.get("members", []) if m.get("id")]
-    matches = [m["id"] for m in members if str(m.get("name", "")).strip().casefold() == name.casefold()]
-    target = matches[0] if len(matches) == 1 and sum(m["id"] == matches[0] for m in members) == 1 else None
-    days = {(local.date() + timedelta(days=n)).isoformat() for n in range(3)}
-    result = []
-    for item in raw.get("custom_events", []):
-        who = item.get("member_id")
-        if not who or who not in ("gezin", target) or item.get("date") not in days:
-            continue
-        start = "" if item.get("all_day") else str(item.get("start_time") or "")[:5]
-        if upcoming and start:
-            at = event_start({"start_iso": item["date"] + "T" + start}, local.tzinfo)
-            if at is None or at <= local.astimezone(UTC):
-                continue
-        label = str(item.get("title") or "").strip()[:100]
-        if label:
-            result.append({"date": item["date"], "time": start, "title": label,
-                           "for": "family" if who == "gezin" else "self"})
-    return sorted(result, key=lambda x: (x["date"], x["time"]))[:5]
+    days = [(local.date() + timedelta(days=n)).isoformat() for n in range(3)]
+    return native_engine().household_local_plans(raw, name, days, local, upcoming)
 
 
 def _receipt(feedback, rows, principal, alias, before, now):

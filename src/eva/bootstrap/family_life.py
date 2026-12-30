@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 from eva.adapters.connectors.project_progress import project_progress
+from eva.application.task_runtime import engine as native_engine
 from eva.application.conversation import RecentConversationMessage
 from eva.bootstrap.family_sources import _member, _preferences, _private_snapshot_key, _source_ids, exchange_hash as exchange_hash
 from eva.bootstrap.private_continuity import private_initiative_day_context, private_day_exchange_reply
@@ -450,40 +451,8 @@ class FamilyMoments:
         snapshot = self._snapshot
         if not snapshot:
             return None
-        active = self.bindings(now)
-        signals = []
-        for binding, data in snapshot[1]:
-            if binding not in active or binding.get("deferred") or not data:
-                continue
-            moment = data["family_moment"]
-            facts = moment["facts"]
-            if binding.get("project"):
-                rows = facts.get("project", {}).get("recent_local_commits", [])[:1]
-                kind, timestamp = "project", "at"
-            elif moment.get("prepare"):
-                rows = facts.get("board", {}).get("focus_items", [])
-                kind, timestamp = "focus", "updated"
-            else:
-                continue
-            for row in rows:
-                try:
-                    at = datetime.fromisoformat(row[timestamp])
-                    if at.tzinfo is None or not timedelta(0) <= now - at <= timedelta(days=3):
-                        continue
-                except (KeyError, ValueError, TypeError, OverflowError):
-                    continue
-                item = {"source": kind, "item": dict(row), "is_execution_permission": False}
-                if kind == "project":
-                    item["project"] = {k: facts["project"][k] for k in ("project_id", "name", "branch")}
-                evidence = [binding["scope"], item]
-                if kind == "focus" and facts.get("board_dates"):
-                    evidence.append(facts["board_dates"])
-                proof = canonical_sha256(evidence)
-                if required is None or required == proof:
-                    signals.append((at.astimezone(UTC).isoformat(), proof, item))
-        if not signals or not self._current(snapshot, now):
-            return None
-        return max(signals, key=lambda x: (x[0], x[1]), default=None)
+        signal = native_engine().household_draft_signal(snapshot[1], self.bindings(now), now, required)
+        return signal if signal and self._current(snapshot, now) else None
 
     def result_current(self, ref, now):
         from eva.bootstrap.native_contact import current_private_result

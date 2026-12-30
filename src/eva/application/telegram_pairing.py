@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
-import hmac
 import re
 from typing import Protocol
 
@@ -21,12 +22,7 @@ class TelegramPairingChallenge:
     expires_at: datetime
 
     def __post_init__(self) -> None:
-        if not _CODE.fullmatch(self.code):
-            raise ValueError("Telegram pairing code is invalid")
-        if self.requested_user_id < 1 or self.requested_chat_id != str(self.requested_user_id):
-            raise ValueError("Telegram pairing must start in the requester's private chat")
-        if self.expires_at.tzinfo is None or self.expires_at.utcoffset() != UTC.utcoffset(self.expires_at):
-            raise ValueError("Telegram pairing expiry must be UTC")
+        engine().telegram_pairing(self, _CODE, UTC)
 
     @property
     def code_sha256(self) -> str:
@@ -126,17 +122,7 @@ def derive_pairing_code(
     secret: bytes, *, telegram_user_id: int, update_id: int
 ) -> str:
     """Recreate a short-lived code after restart without storing it in the ledger."""
-    if len(secret) < 32 or telegram_user_id < 1 or update_id < 0:
-        raise ValueError("Telegram pairing derivation input is invalid")
-    digest = hmac.new(
-        secret,
-        f"eva2-telegram-pairing-v1:{telegram_user_id}:{update_id}".encode("ascii"),
-        hashlib.sha256,
-    ).digest()
-    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    value = int.from_bytes(digest[:9], "big")
-    code = "".join(alphabet[(value >> (5 * offset)) & 31] for offset in range(12))
-    return f"EVA-{code}"
+    return engine().telegram_pair_code(secret, telegram_user_id, update_id)
 
 
 __all__ = [

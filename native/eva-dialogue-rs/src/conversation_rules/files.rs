@@ -2,7 +2,7 @@
 use super::*;
 
 #[pyfunction]
-pub(super) fn conversation_plan<'p>(kind: &str, turn: &Obj<'p>, event: &Obj<'p>) -> PyResult<Obj<'p>> {
+pub(crate) fn conversation_plan<'p>(kind: &str, turn: &Obj<'p>, event: &Obj<'p>) -> PyResult<Obj<'p>> {
     let py = turn.py();
     let (expected, scope, codec) = match kind {
         "repository" => ("REPOSITORY_SNAPSHOT_RECORDED", "repository improvement scope differs", "snapshot"),
@@ -26,7 +26,7 @@ pub(super) fn conversation_plan<'p>(kind: &str, turn: &Obj<'p>, event: &Obj<'p>)
 }
 
 #[pyfunction]
-pub(super) fn conversation_choice<'p>(
+pub(crate) fn conversation_choice<'p>(
     snapshot: &Obj<'p>,
     proposal: &Obj<'p>,
     prepared: &Obj<'p>,
@@ -73,7 +73,7 @@ pub(super) fn batch_state<'p>(result: &Obj<'p>) -> PyResult<(&'static str, &'sta
 }
 
 #[pyfunction]
-pub(super) fn conversation_batch<'p>(mode: &str, value: &Obj<'p>) -> PyResult<Obj<'p>> {
+pub(crate) fn conversation_batch<'p>(mode: &str, value: &Obj<'p>) -> PyResult<Obj<'p>> {
     let py = value.py();
     if mode == "retry" {
         let failed = get(value, "failures")?;

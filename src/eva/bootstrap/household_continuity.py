@@ -1,20 +1,15 @@
 """Bounded public household continuity from existing canonical journals only."""
 from datetime import timedelta
-from dataclasses import replace
 import logging
 import sqlalchemy as sa
 from eva.adapters.postgres.operational_timeline import operational_events as events
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
 from eva.adapters.postgres.scoped_delegated_work_actions import ScopedDelegatedWorkActions
-from eva.application.conversation import RecentConversationMessage
-from eva.contracts.canonical_json import canonical_sha256
+from eva.application.conversation import RecentConversationMessage  # noqa: F401 - native rendering
+from eva.application.task_runtime import engine
 from eva.contracts.timestamps import parse_utc_timestamp
 
 _LOG = logging.getLogger(__name__)
-
-
-def _valid(row):
-    return bytes(row["payload_sha256"]).hex() == canonical_sha256(row["payload"])
 
 
 class HouseholdConversationContext:
@@ -31,9 +26,7 @@ class HouseholdConversationContext:
         server, store = self.server, self.server.store
         service = ScopedDelegatedWorkActions(None, server)._select(turn)._service
         service.validate_authority(turn)
-        now = server.authority.clock()
-        if activity:
-            now = min(now, parse_utc_timestamp(turn.occurred_at))
+        now = min(server.authority.clock(), parse_utc_timestamp(turn.occurred_at))
         start, end, calendar_end = now - timedelta(hours=24), now, None
         metadata = {}
         if activity:
@@ -69,34 +62,13 @@ class HouseholdConversationContext:
                     "household_policy_sha256", "research_policy_sha256")}),
                 sa.or_(*devices) if devices else sa.false(),
             ).order_by(events.c.occurred_at.desc(), events.c.thread_id.desc()).limit(65)).mappings().all()
-            identity_threads = ["voice-identity:" + row["payload"]["data"]["binding"]["session_id"]
-                for row in sessions if _valid(row)]
+            identity_threads, trusted = engine().household_threads(sessions)
             confirmations = c.execute(sa.select(events).where(
                 events.c.tenant_id == store.scope.tenant_id,
                 events.c.installation_id == store.scope.installation_id,
                 events.c.thread_id.in_(identity_threads),
                 events.c.event_type == "VOICE_IDENTITY_CONFIRMED")).mappings().all() if identity_threads else []
-            by_identity = {}
-            for confirmation in confirmations:
-                by_identity.setdefault(confirmation["thread_id"], []).append(confirmation)
-            admitted = {}
-            from eva.adapters.postgres.household_work_sessions import session_thread
-            for row in sessions:
-                if not _valid(row):
-                    continue
-                source = row["payload"]["data"]["binding"]
-                if row["thread_id"] != session_thread(source["session_id"]):
-                    continue
-                boundary = end
-                for confirmation in by_identity.get("voice-identity:" + source["session_id"], ()):
-                    if not _valid(confirmation):
-                        boundary = None
-                        break
-                    stamp = confirmation["payload"]["data"].get("speaker_confirmed_at")
-                    boundary = min(boundary, parse_utc_timestamp(stamp) if stamp
-                                   else confirmation["occurred_at"])
-                if boundary is not None:
-                    admitted[source["conversation_id"]] = (source, boundary)
+            admitted = engine().household_sources(trusted, confirmations, end)
         if not admitted:
             service.validate_authority(turn)
             return {"records": [], "next_offset": None, "page_limit_reached": False,
@@ -177,8 +149,7 @@ class HouseholdConversationContext:
                 events.c.tenant_id == scope.tenant_id, events.c.installation_id == scope.installation_id,
                 events.c.event_type == "REPLY_COMMITTED",
                 events.c.thread_id.in_([row["thread_id"] for row in ingress]),
-            )).mappings().all() if ingress else []
-        replies = {row["thread_id"]: row for row in replies if _valid(row)}
+            )).mappings().all() if ingress and not activity else []
         # Fully verify only the bounded selected sources, rather than issuing
         # per-session queries across the complete candidate window.
         used = {row["payload"]["data"]["conversation_id"] for row in ingress}
@@ -188,60 +159,20 @@ class HouseholdConversationContext:
                 source["satellite_id"], source["device_id"])
             if verified != source:
                 raise ValueError("household conversation source binding changed")
-        result = []
-        activities = []
-        content_budget = [6000]
-        for row in reversed(ingress):
-            if not _valid(row):
-                continue
-            value = row["payload"]["data"]
-            source = admitted[value["conversation_id"]][0]
-            message_id = value.get("message_id", "")
-            if (row["thread_id"] != "conversation:" + message_id
-                    or not message_id.startswith(source["conversation_id"] + ":request:")):
-                continue
-            text = value.get("text")
-            if not isinstance(text, str) or not text.strip():
-                continue
-            if activity:
-                from eva.bootstrap.recent_activity import foreground_activity
-                activities.append({
-                    "occurred_at": row["occurred_at"].strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "activity_at": row["activity_at"].strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "request_fragment": text[:600],
-                    "request_truncated": len(text) > 600,
-                    "source_sha256": bytes(row["payload_sha256"]).hex(),
-                    "actions": foreground_activity(store._engine, turn, value,
-                        admitted[value["conversation_id"]][1], calendar_end=calendar_end,
-                        window_start=start, content_budget=content_budget),
-                })
-            digest = canonical_sha256({"conversation_id": value["conversation_id"], "message_id": message_id})
-            session_ref = canonical_sha256({"conversation_id": value["conversation_id"]})[:16]
-            session_origin = ("andere sessie " if value["conversation_id"] != turn.conversation_id
-                              else "huidige sessie ") + session_ref
-            provenance = ("Eerder openbaar huisgesprek via " + source["satellite_id"]
-                + "; " + session_origin
-                + "; identiteit van de huidige gesprekspartner niet vastgesteld voor deze bron; "
-                "geen nieuwe opdracht.\n")
-            result.append(RecentConversationMessage("Onbekende spreker", provenance + text[:1200],
-                row["occurred_at"].strftime("%Y-%m-%dT%H:%M:%SZ"), source_turn_sha256=digest))
-            reply = replies.get(row["thread_id"])
-            if reply is None:
-                continue
-            answer = reply["payload"]["data"]
-            if (answer.get("response_mode") == "silent"
-                    or any(answer.get(key) != value.get(key) for key in ("conversation_id", "principal_id", "message_id", "project_id"))
-                    or not isinstance(answer.get("text"), str) or not answer["text"].strip()):
-                continue
-            result.append(RecentConversationMessage("Eva", provenance + answer["text"][:1200],
-                reply["occurred_at"].strftime("%Y-%m-%dT%H:%M:%SZ"),
-                playback_status="unconfirmed", source_turn_sha256=digest))
+        records = engine().household_transcript(turn, admitted, ingress, replies, activity)
+        if activity:
+            from eva.bootstrap.recent_activity import foreground_activity
+            content_budget = [6000]
+            for record in records:
+                record["actions"] = foreground_activity(
+                    store._engine, turn, record.pop("source"), record.pop("boundary"),
+                    calendar_end=calendar_end, window_start=start, content_budget=content_budget)
         service.validate_authority(turn)
         if activity:
-            return {"records": activities, "next_offset": offset + limit if more and offset + limit <= 1000 else None,
-                "page_limit_reached": more and offset + limit > 1000,
-                "session_limit_reached": len(sessions) == 65, **metadata}
-        return tuple(result)
+            return {"records": records, "next_offset": offset + limit if more and offset + limit <= 1000 else None,
+                    "page_limit_reached": more and offset + limit > 1000,
+                    "session_limit_reached": len(sessions) == 65, **metadata}
+        return records
 
 
 def with_household_continuity(runtime, turn, recent):
@@ -253,16 +184,4 @@ def with_household_continuity(runtime, turn, recent):
     except Exception:
         _LOG.debug("Shared household conversation context unavailable")
         return recent
-    # Preserve actual current-session playback information over saved model
-    # output. A source-turn digest binds both sides of the exchange.
-    seen = {item.source_turn_sha256 for item in recent if item.source_turn_sha256}
-    additions = [item for item in stored if item.source_turn_sha256 not in seen]
-    budget = 6000
-    selected = []
-    for item in reversed(additions):
-        if budget <= 0:
-            break
-        text = item.text[:budget]
-        selected.append(replace(item, text=text))
-        budget -= len(text)
-    return tuple((*reversed(selected), *recent)[-24:])
+    return engine().household_merge(stored, recent)

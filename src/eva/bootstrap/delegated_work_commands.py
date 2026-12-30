@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from eva.application.work_result_presentation import readable_work_result as _readable_result
+from eva.application.task_runtime import engine as task_engine
 from collections.abc import Callable
 from datetime import datetime
 from uuid import UUID
@@ -18,11 +18,6 @@ _SPAWN = re.compile(
     r"^(?:laat|vraag)\s+(?:een\s+)?onderzoeker(?:\s+om)?\s+(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
-_STATUS = frozenset({"hoe staat mijn onderzoek", "hoe staat mijn onderzoek ervoor",
-                     "status van mijn onderzoek"})
-_LIST = frozenset({"toon mijn onderzoeken", "toon mijn onderzoekstaken"})
-_RESULT = frozenset({"toon het resultaat van mijn onderzoek",
-                     "wat is het resultaat van mijn onderzoek"})
 
 
 class DelegatedWorkConversationCommands:
@@ -49,76 +44,15 @@ class DelegatedWorkConversationCommands:
 
     def handle(self, turn: ConversationTurn, *,
                principal_binding_id: UUID | None) -> GroundedReply | None:
-        if not self.matches(turn, principal_binding_id=principal_binding_id):
-            return None
-        text = turn.text.strip()
-        normalized = text.casefold().rstrip(".?! ")
-        match = _SPAWN.fullmatch(text)
-        if match is not None:
-            task = match.group(1).strip()
-            if not task or len(task.encode("utf-8")) > 8_192:
-                return self._reply(turn, "Die onderzoeksopdracht is leeg of te lang. Geef één concrete taak.")
-            self._execute("start", turn, task=task)
-            return self._reply(turn, "Ik heb één afgeschermde onderzoeker ingepland. "
-                              "Je ziet de taak op het werkbord.")
-        if normalized in _LIST:
-            jobs = self._service.list_research(turn)
-            return self._reply(turn, "\n".join(
-                f"{job['work_id']}: {job['state']} — {job['task_preview']}\n{job['delivery']['description']}" for job in jobs
-            ) or "Er staat nog geen onderzoekstaak op je werkbord.")
-        work_id = self._service.research_id(turn)
-        if work_id is None:
-            return self._reply(turn, "Welk onderzoek bedoel je? Bij dit bericht vind ik geen eenduidige taak."
-                               if turn.reply_context else "Er staat nog geen onderzoekstaak op je werkbord.")
-        if normalized in _STATUS:
-            return self._status(turn, work_id)
-        if normalized in _RESULT:
-            work = self._execute("result", turn, work_id=work_id)["work"]
-            if work["result_available"]:
-                return self._reply(turn, _readable_result(work["result"]["output"])
-                                   + "\n\n" + work["delivery"]["description"])
-            return self._reply(turn, f"Er is nog geen afgerond resultaat. De status is {work['state']}.\n"
-                               + work["delivery"]["description"]
-                               + ("\n" + work["failure_description"] if work.get("failure_description") else ""))
+        text = task_engine().delegation_command(self._service, turn, principal_binding_id, _SPAWN)
+        return None if text is None else self._reply(turn, text)
+
     def matches(self, turn: ConversationTurn, *, principal_binding_id: UUID | None) -> bool:
-        if (principal_binding_id != self._service.principal_binding_id
-                or not self._service.available_for(turn)):
-            return False
-        text = turn.text.strip()
-        normalized = text.casefold().rstrip(".?! ")
-        return (_SPAWN.fullmatch(text) is not None
-                or normalized in _STATUS | _LIST | _RESULT)
+        return task_engine().delegation_matches(self._service, turn, principal_binding_id, _SPAWN)
 
     def validate_authority(self, turn: ConversationTurn) -> None:
         """Recheck current owner authority before releasing a saved command reply."""
         self._service.validate_authority(turn)
-
-    def _execute(self, operation: str, turn: ConversationTurn, **values) -> dict:
-        return self._service.execute(operation, turn,
-                                     request_key=self._service.command_key(turn), **values)
-
-    def _status(self, turn: ConversationTurn, work_id: str) -> GroundedReply:
-        work = self._execute("get", turn, work_id=work_id)["work"]
-        labels = {
-            "admitted": "ingepland",
-            "call_started": "gestart; er is nog geen bevestigde uitkomst",
-            "stopped": "gestopt; wordt alleen op jouw verzoek hervat",
-            "succeeded": "klaar; je kunt het resultaat opvragen",
-            "verified": "klaar en gecontroleerd; je kunt het resultaat opvragen",
-            "failed": "mislukt; er is geen geslaagd resultaat",
-            "needs_help": "vraagt aandacht; er is geen geslaagd resultaat",
-            "ambiguous": "uitkomst onzeker; wordt niet automatisch opnieuw uitgevoerd",
-            "expired": "verlopen; wordt niet automatisch opnieuw uitgevoerd",
-        }
-        state = labels.get(work["state"], work["state"])
-        if work["stop_requested"] and work["state"] == "call_started":
-            state = "stopopdracht bewaard; het resultaat wordt niet geleverd"
-        subject = "Dit onderzoek" if turn.reply_context else "Je laatste onderzoek"
-        return self._reply(turn, f"{subject} is {state}.\n"
-                           f"Opdracht: {work['task'][:240]}\n"
-                           f"Taaknummer: {work['work_id']} (poging {work['generation']}).\n"
-                           + work["delivery"]["description"]
-                           + ("\n" + work["failure_description"] if work.get("failure_description") else ""))
 
     def _reply(self, turn: ConversationTurn, text: str) -> GroundedReply:
         return GroundedReply(conversation_id=turn.conversation_id, message_id=turn.message_id,

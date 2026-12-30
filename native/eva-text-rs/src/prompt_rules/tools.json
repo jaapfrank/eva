@@ -1,0 +1,585 @@
+{
+  "_ACTION_TOOLS": {
+    "record_observation_identity_correction": {
+      "description": "Leg een expliciete correctie van de identiteit van de persoon in de door de connector gebonden foto en onderwerpregio vast. Deze actie wordt alleen aangeboden wanneer die cryptografische binding bestaat. Leid zelf geen gezicht of naam uit beeld, stem of losse tekst af.",
+      "name": "record_observation_identity_correction",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "corrected_name": {
+            "description": "De persoonsnaam die de gebruiker expliciet corrigeert.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "corrected_name"
+        ],
+        "type": "object"
+      },
+      "strict": true,
+      "type": "function"
+    },
+    "adopt_personal_interest": {
+      "description": "Leg een door jou zelf gekozen, blijvende persoonlijke interesse of zelfstandig ontwikkeldoel vast. Gebruik dit wanneer je werkelijk een eigen onderzoeksthema, projectrichting of vaardigheid kiest, niet voor een losse smaakuitspraak.",
+      "name": "adopt_personal_interest",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "motivation": {
+            "description": "Waarom deze interesse werkelijk bij je past.",
+            "type": "string"
+          },
+          "next_exploration": {
+            "description": "De eerste concrete vraag die je hierover wilt onderzoeken.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Een korte natuurlijke naam voor de interesse.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "motivation",
+          "next_exploration",
+          "title"
+        ],
+        "type": "object"
+      },
+      "strict": true,
+      "type": "function"
+    },
+    "deliver_test_message_fanout": {
+      "description": "Bezorg één expliciet testbericht aan meerdere vooraf geconfigureerde testsinks. De host gebruikt per ontvanger een duurzame idempotency-key, leest providereffecten terug en rapporteert acceptatie of afwijzing apart.",
+      "name": "deliver_test_message_fanout",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "recipients": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1
+          }
+        },
+        "required": [
+          "message",
+          "recipients"
+        ],
+        "type": "object"
+      },
+      "strict": true,
+      "type": "function"
+    },
+    "research_current_options": {
+      "description": "Onderzoek een actuele vraag of vergelijk meerdere huidige opties via primaire webbronnen en bewaar een herbruikbaar brongebonden document. Gebruik dit wanneer actualiteit of externe broncontrole wezenlijk is.",
+      "name": "research_current_options",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "research_mode": {
+            "description": "",
+            "enum": [
+              "topic",
+              "comparison"
+            ],
+            "type": "string"
+          },
+          "public_review": {
+            "description": "Bij eigen initiatief: formuleer eerst een abstracte publieke vraag. Beoordeel namen, privélocaties, tijden, gezin, geheugenfragmenten en indirecte identificatie. Geef public_unlinked uitsluitend als de vraag noodzakelijke publieke informatie bevat zonder persoonlijke context; bij twijfel uncertain. Dit oordeel verleent geen bevoegdheden. Gewone gebruikersopdracht: not_applicable.",
+            "enum": [
+              "public_unlinked",
+              "uncertain",
+              "not_applicable"
+            ],
+            "type": "string"
+          },
+          "question": {
+            "description": "De volledige concrete onderzoeksvraag, inclusief gewenste vergelijkingscriteria en het aantal opties.",
+            "type": "string"
+          },
+          "options": {
+            "description": "",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "maxItems": 5,
+            "minItems": 1
+          },
+          "title": {
+            "description": "Korte menselijke titel voor het blijvende document.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "options",
+          "question",
+          "title",
+          "public_review",
+          "research_mode"
+        ],
+        "type": "object"
+      },
+      "strict": true,
+      "type": "function"
+    },
+    "checkpoint_document_task": {
+      "description": "Bewaar een echt Markdown-werkdocument als duurzaam taakcheckpoint. Gebruik start_new voor nieuw documentwerk, continue_current alleen voor de direct actieve taak uit dit gesprek en replace_current wanneer de gebruiker die taak expliciet stopt en door ander documentwerk vervangt.",
+      "name": "checkpoint_document_task",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "description": "De volledige actuele Markdown-inhoud, niet alleen een plan of wijzigingsbeschrijving.",
+            "type": "string"
+          },
+          "filename": {
+            "description": "Korte veilige bestandsnaam die eindigt op .md.",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "start_new",
+              "continue_current",
+              "replace_current"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "description": "active als aantoonbaar vervolgwerk resteert, anders completed.",
+            "enum": [
+              "active",
+              "completed"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "content",
+          "filename",
+          "mode",
+          "status",
+          "title"
+        ],
+        "type": "object"
+      },
+      "strict": true,
+      "type": "function"
+    },
+    "convert_text_batch_to_markdown": {
+      "description": "Converteer alle UTF-8 .txt-bestanden uit één begrensde werkmap naar Markdown in een andere werkmap. Iedere bestemming krijgt afzonderlijke write- en readbackbewijzen, zodat gedeeltelijk succes eerlijk blijft.",
+      "name": "convert_text_batch_to_markdown",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "destination_directory": {
+            "type": "string"
+          },
+          "source_directory": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination_directory",
+          "source_directory"
+        ],
+        "type": "object"
+      },
+      "strict": true,
+      "type": "function"
+    },
+    "edit_text_file_with_focused_validation": {
+      "description": "Vervang één exact tekstfragment in één begrensd werkbestand, voer het genoemde declaratieve focused-testmanifest uit en behoud de wijziging alleen als die test groen blijft. Bij testfalen zet de host uitsluitend deze wijziging terug en valideert de herstelde toestand opnieuw.",
+      "name": "edit_text_file_with_focused_validation",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "new_text": {
+            "description": "De exacte vervangende UTF-8-tekst.",
+            "type": "string"
+          },
+          "old_text": {
+            "description": "Het exacte tekstfragment dat één keer moet bestaan.",
+            "type": "string"
+          },
+          "target_path": {
+            "description": "Relatief pad van het te wijzigen werkbestand.",
+            "type": "string"
+          },
+          "test_manifest_path": {
+            "description": "Relatief pad van het bestaande focused-testmanifest.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "new_text",
+          "old_text",
+          "target_path",
+          "test_manifest_path"
+        ],
+        "type": "object"
+      },
+      "strict": true,
+      "type": "function"
+    },
+    "improve_isolated_repository": {
+      "description": "Onderzoek een genoemde geïsoleerde fixture-repository, kies zelf één klein aantoonbaar kwaliteitsprobleem en rond precies die verbetering met gerichte validatie af. De gebruiker hoeft geen fix voor te schrijven.",
+      "name": "improve_isolated_repository",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "project_directory": {
+            "description": "De letterlijk genoemde relatieve fixture-directory.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_directory"
+        ],
+        "type": "object"
+      },
+      "strict": true,
+      "type": "function"
+    }
+  },
+  "_FREE_WILL_TOOL": {
+    "description": "Leg precies één beslissing over een passieve huisprikkel vast.",
+    "name": "submit_sensory_decision",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "disposition": {
+          "enum": [
+            "silence",
+            "respond"
+          ],
+          "type": "string"
+        },
+        "reason": {
+          "description": "Korte operationele motivatie, geen verborgen redeneerketen.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "expression": {
+          "description": "Eén natuurlijk Nederlands bericht als disposition respond is; anders null. Geen diagnose of oorzaak die niet bewezen is.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "urgency": {
+          "type": "integer",
+          "maximum": 3,
+          "minimum": 0
+        },
+        "next_attention": {
+          "description": "Volgende zinvolle aandacht, anders null; geen nieuwe uitvoeropdracht.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "at",
+            "reason"
+          ],
+          "properties": {
+            "at": {
+              "description": "Toekomstige UTC-tijd YYYY-MM-DDTHH:MM:SSZ.",
+              "type": "string",
+              "minLength": 20,
+              "maxLength": 20
+            },
+            "reason": {
+              "description": "Waarom juist dan opnieuw kijken?",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            }
+          }
+        },
+        "initiative": {
+          "description": "Eigen onderzoek of privaat maakidee, anders null. Geen opdracht namens de eigenaar.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "title",
+            "motivation",
+            "next_exploration"
+          ],
+          "properties": {
+            "title": {
+              "type": "string",
+              "maxLength": 160,
+              "minLength": 1
+            },
+            "motivation": {
+              "type": "string",
+              "maxLength": 800,
+              "minLength": 1
+            },
+            "next_exploration": {
+              "type": "string",
+              "maxLength": 800,
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "required": [
+        "disposition",
+        "expression",
+        "reason",
+        "urgency",
+        "initiative",
+        "next_attention"
+      ],
+      "type": "object"
+    },
+    "strict": true,
+    "type": "function"
+  },
+  "_MEMORY_SEARCH_TOOL": {
+    "description": "Zoek extra persoonsgebonden herinneringen wanneer het betrouwbare antwoord afhangt van persoonlijke geschiedenis, voorkeuren, relaties, correcties of eerdere gebeurtenissen. Gebruik dit vóór een externe actie wanneer het doel daarvan afhangt. Zoek met een onderscheidend oorspronkelijk onderwerpwoord of de minimale oorspronkelijke naam; geen synoniemenlijst, speculatieve termen of volledige vraag. Verzin nooit het gezochte antwoord. Een vraag wat de gebruiker eerder zelf vond, wilde, koos of zei verplicht deze zoeking als dat feit ontbreekt. Gebruik dit ook om een eerder privégesprek of eerder antwoord van Eva terug te vinden. Kies daarvoor een kenmerkend onderwerpwoord; bewaarde uitwisselingen zijn begrensde bronfragmenten en eerdere modelantwoorden zijn geen bewezen feiten.",
+    "name": "search_personal_memory",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "query_text": {
+          "type": "string",
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "query_text"
+      ],
+      "type": "object"
+    },
+    "strict": true,
+    "type": "function"
+  },
+  "_REPOSITORY_PROPOSAL_TOOL": {
+    "description": "Kies exact één bewezen, begrensde repositoryverbetering.",
+    "name": "submit_repository_improvement",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "new_text": {
+          "type": "string"
+        },
+        "old_text": {
+          "type": "string"
+        },
+        "problem": {
+          "type": "string"
+        },
+        "target_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "check_id",
+        "evidence",
+        "new_text",
+        "old_text",
+        "problem",
+        "target_path"
+      ],
+      "type": "object"
+    },
+    "strict": true,
+    "type": "function"
+  },
+  "private_overlay": {
+    "description": "Leg je private oriëntatie vast: weeg eigen interesse en bewaarde voortgang, een inhoudelijk informatiegat en een verifieerbare uitvoerstap af. Beoordeel afzonderlijk of een bericht nu past; geen verplicht initiatief.",
+    "parameters": {
+      "properties": {
+        "disposition": {
+          "description": "Alleen de berichtkeuze: silence of respond. Silence sluit eigen onderzoek of voorbereiding niet uit."
+        },
+        "reason": {
+          "description": "Korte inhoudelijke afweging van eigen belangstelling, voortgang, informatiegat en mogelijke verifieerbare stap, los van het berichtmoment; geen verborgen redeneerketen."
+        },
+        "expression": {
+          "description": "Eén natuurlijk Nederlands privébericht als disposition respond is; anders null. Geen claim over een oorzaak, wens of uitvoering die niet bewezen is."
+        },
+        "urgency": {
+          "description": "Uitsluitend de urgentie van eventuele privéberichtgeving; geen urgentievereiste voor eigen werk."
+        },
+        "next_attention": {
+          "description": "Een zelfgekozen later moment om een eigen vraag of voortgang opnieuw te beoordelen, anders null; geen nieuwe uitvoeropdracht.",
+          "required": [
+            "at",
+            "reason",
+            "source_event_id"
+          ],
+          "properties": {
+            "source_event_id": {
+              "description": "Exact source_event_id van een aangeboden bron met source_attention.available=true; eerder kijken bij een ondersteunde verandering, at is de geplande terugvalcontrole. Anders null.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 240
+            }
+          }
+        },
+        "initiative": {
+          "description": "Een zelfgekozen onderzoeksintentie of verifieerbare uitvoerstap op eigen interesse of voortgang; anders null. Een informatiegat mag de aanleiding zijn. Geen opdracht namens de eigenaar of extra uitvoerbevoegdheid.",
+          "required": [
+            "title",
+            "motivation",
+            "next_exploration",
+            "parent_intent_id",
+            "parent_result_sha256"
+          ],
+          "properties": {
+            "title": {
+              "description": "Je eigen vraag of voorgenomen bijdrage."
+            },
+            "motivation": {
+              "description": "Waarom deze verkenning of voortgang inhoudelijk zinvol lijkt; een eigen hypothese, geen bewezen bewonerswens."
+            },
+            "next_exploration": {
+              "description": "Een eerste uitvoerbare en verifieerbare stap voor de bestaande uitvoerder binnen actuele bevoegdheden; geen claim dat die al is uitgevoerd."
+            },
+            "parent_intent_id": {
+              "description": "Bij nieuw vervolg: exacte intent_id van je voltooide eigen bijdrage; anders null.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^personal-interest:[0-9a-f]{64}$"
+            },
+            "parent_result_sha256": {
+              "description": "De content_sha256 van precies dat recorded_result; anders null.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "feedback_application": {
+          "description": "Alleen als echte feedback je huidige keuze verandert; anders null. Voorlopige beoordeling, geen bewezen verbetering.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "intent_id",
+            "feedback_sha256",
+            "adjustment",
+            "usefulness",
+            "usefulness_quote",
+            "timing",
+            "timing_quote",
+            "nuisance",
+            "nuisance_quote"
+          ],
+          "properties": {
+            "intent_id": {
+              "description": "Exacte eerdere bijdrage uit prior_private_initiatives.",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "feedback_sha256": {
+              "description": "Exacte owner_feedback_sha256 van die bijdrage.",
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "adjustment": {
+              "description": "Welke concrete verandering brengt deze feedback in je huidige keuze?",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            "usefulness": {
+              "enum": [
+                "unknown",
+                "positive",
+                "negative",
+                "mixed"
+              ],
+              "type": "string"
+            },
+            "usefulness_quote": {
+              "description": "Letterlijk fragment uit owner_feedback dat deze beoordeling draagt; leeg bij unknown.",
+              "type": "string",
+              "maxLength": 240
+            },
+            "timing": {
+              "enum": [
+                "unknown",
+                "positive",
+                "negative",
+                "mixed"
+              ],
+              "type": "string"
+            },
+            "timing_quote": {
+              "description": "Letterlijk fragment uit owner_feedback dat deze beoordeling draagt; leeg bij unknown.",
+              "type": "string",
+              "maxLength": 240
+            },
+            "nuisance": {
+              "enum": [
+                "unknown",
+                "positive",
+                "negative",
+                "mixed"
+              ],
+              "type": "string"
+            },
+            "nuisance_quote": {
+              "description": "Letterlijk fragment uit owner_feedback dat deze beoordeling draagt; leeg bij unknown.",
+              "type": "string",
+              "maxLength": 240
+            }
+          }
+        }
+      },
+      "required": [
+        "disposition",
+        "expression",
+        "reason",
+        "urgency",
+        "initiative",
+        "next_attention",
+        "feedback_application"
+      ]
+    }
+  },
+  "preamble": {
+    "type": "string",
+    "maxLength": 1000,
+    "description": "Korte natuurlijke voorafzin voor deze echte actie, hoogstens 35 woorden; leeg als geen voorafzin past. Geen uitvoeringsclaim of onbewezen feiten. Wordt alleen aangeboden na validatie van de hele modelreactie."
+  }
+}

@@ -79,3 +79,28 @@ def test_external_relative_without_location_does_not_discover_home(tmp_path):
     report = service.build_and_deliver_briefing(kind="weer", caller_member_id=member["member_id"],
                                                caller_role="familie_extern", deliver_telegram=False)
     assert not report["weather"]["available"] and report["route"] is None
+
+
+def test_ambiguous_display_name_never_starts_a_private_briefing(tmp_path, monkeypatch):
+    entries = [dict(member_id=k, display_name="Sam", status="active", role="gezin")
+               for k in ("member-a", "member-b")]
+    monkeypatch.setattr(HouseholdHeadSettings, "status", lambda *a, **k: {"members": entries})
+    svc = PersonalBriefingService(tmp_path, ha_states_fetcher=lambda: pytest.fail("private read"))
+    result = svc.build_and_deliver_briefing(target_person="sam", deliver_telegram=False)
+    assert not result["ok"]
+
+
+def test_unavailable_route_still_gives_the_verified_member_the_appointment(tmp_path, monkeypatch):
+    members = [dict(member_id="member-b", display_name="member-a", status="active", role="gezin"),
+               dict(member_id="member-a", display_name="Sam", status="active", role="gezin", home_location="Teststad")]
+    monkeypatch.setattr(HouseholdHeadSettings, "status", lambda *a, **k: {"members": members})
+    svc = PersonalBriefingService(tmp_path, ha_states_fetcher=lambda: [])
+    monkeypatch.setattr(svc.routes, "fetch_weather_for_location", lambda *a, **k: {})
+    monkeypatch.setattr(svc.routes, "estimate_route", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "collect_member_events", lambda *a, **k: [
+        dict(date="2026-11-02", all_day=False, location="Centrum",
+             start_iso="2026-11-02T09:00", start_time="09:00", summary="Overleg")])
+    result = svc.build_and_deliver_briefing(kind="eerste_afspraak_route", caller_member_id="member-a",
+        caller_role="gezin", deliver_telegram=False, now=datetime(2026, 11, 2, 6, tzinfo=UTC))
+    assert result["member_id"] == "member-a" and result["route"] is None
+    assert "Overleg" in result["text_nl"] and "geen betrouwbare reistijd" in result["text_nl"]

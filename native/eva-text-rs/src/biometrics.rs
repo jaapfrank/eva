@@ -201,6 +201,10 @@ fn normalize(value: &Bound<'_, PyAny>, ledger: bool) -> PyResult<[f64; 512]> {
     if iter.next().is_some() {
         return Err(bad());
     }
+    normalize_array(out, ledger)
+}
+
+pub(super) fn normalize_array(mut out: [f64;512], ledger:bool)->PyResult<[f64;512]>{
     let norm = dot(&out, &out).sqrt();
     if !norm.is_finite() || norm <= if ledger { 1e-9 } else { 0.0 } {
         return Err(PyValueError::new_err("invalid face vector norm"));
@@ -219,8 +223,11 @@ fn face_vector<'p>(value: &Bound<'p, PyAny>) -> PyResult<Bound<'p, PyTuple>> {
 // Keep the full normalized precision without keeping 512 Python floats per profile.
 #[pyfunction]
 fn face_packed<'p>(value: &Bound<'p, PyAny>) -> PyResult<Bound<'p, PyBytes>> {
-    let v = normalize(value, false)?;
-    PyBytes::new_with(value.py(), 512 * 8, |out| {
+    packed_face(value.py(), normalize(value,false)?)
+}
+
+pub(super) fn packed_face(py:Python<'_>, v:[f64;512])->PyResult<Bound<'_,PyBytes>>{
+    PyBytes::new_with(py,512*8,|out|{
         for (chunk, n) in out.as_chunks_mut::<8>().0.iter_mut().zip(v) {
             *chunk = n.to_le_bytes();
         }
@@ -229,7 +236,7 @@ fn face_packed<'p>(value: &Bound<'p, PyAny>) -> PyResult<Bound<'p, PyBytes>> {
 }
 
 #[pyfunction]
-fn face_unit<'p>(value: &Bound<'p, PyAny>) -> PyResult<Option<Bound<'p, PyTuple>>> {
+pub(super) fn face_unit<'p>(value: &Bound<'p, PyAny>) -> PyResult<Option<Bound<'p, PyTuple>>> {
     normalize(value, true)
         .ok()
         .map(|v| PyTuple::new(value.py(), v))
@@ -237,12 +244,12 @@ fn face_unit<'p>(value: &Bound<'p, PyAny>) -> PyResult<Option<Bound<'p, PyTuple>
 }
 
 #[pyfunction]
-fn face_cosine(a: [f64; 512], b: [f64; 512]) -> f64 {
+pub(super) fn face_cosine(a: [f64; 512], b: [f64; 512]) -> f64 {
     dot(&a, &b)
 }
 
 #[pyfunction]
-fn face_cluster<'p>(
+pub(super) fn face_cluster<'p>(
     query: [f64; 512],
     clusters: &Bound<'p, PyList>,
     threshold: f64,
@@ -274,7 +281,7 @@ struct Candidate {
 // Retain the best two distinct people in arrival order for ties. Never
 // return the name of an unknown or rejected person to the caller.
 #[pyfunction(signature=(vector,profiles,*,area,require_unique=false))]
-fn face_candidate(
+pub(super) fn face_candidate(
     vector: &Bound<'_, PyAny>,
     profiles: &Bound<'_, PyAny>,
     area: &Bound<'_, PyAny>,
@@ -407,12 +414,12 @@ fn measured(face: &Bound<'_, PyDict>, correction: bool) -> Option<f64> {
 }
 
 #[pyfunction]
-fn face_correction_quality(face: &Bound<'_, PyDict>) -> Option<f64> {
+pub(super) fn face_correction_quality(face: &Bound<'_, PyDict>) -> Option<f64> {
     measured(face, true)
 }
 
 #[pyfunction]
-fn face_quality(face: &Bound<'_, PyAny>) -> f64 {
+pub(super) fn face_quality(face: &Bound<'_, PyAny>) -> f64 {
     face.cast::<PyDict>()
         .ok()
         .and_then(|d| measured(d, false))
@@ -444,16 +451,16 @@ fn evidence(face: &Bound<'_, PyAny>) -> Option<u8> {
     })
 }
 #[pyfunction]
-fn face_plausible(face: &Bound<'_, PyAny>) -> bool {
+pub(super) fn face_plausible(face: &Bound<'_, PyAny>) -> bool {
     evidence(face).is_some()
 }
 #[pyfunction]
-fn face_clear_match(face: &Bound<'_, PyAny>) -> bool {
+pub(super) fn face_clear_match(face: &Bound<'_, PyAny>) -> bool {
     evidence(face).unwrap_or_default() >= 2
 }
 
 #[pyfunction]
-fn face_confirmed<'p>(
+pub(super) fn face_confirmed<'p>(
     faces: &Bound<'p, PyAny>,
     previous: &Bound<'p, PyAny>,
 ) -> PyResult<Option<Bound<'p, PyAny>>> {

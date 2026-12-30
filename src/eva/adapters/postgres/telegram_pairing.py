@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 from datetime import UTC, datetime
 from typing import Callable
 from uuid import UUID
@@ -12,7 +14,8 @@ from eva.adapters.postgres.current_catalog import metadata
 
 from eva.adapters.postgres.operational_timeline import (
     CheckpointConflict,
-    CheckpointState,
+    operational_checkpoints,
+    operational_events,
     PostgresOperationalTimeline,
     TimelineScope,
 )
@@ -84,72 +87,15 @@ class PostgresTelegramPairingStore:
         self._bindings_reader = bindings_reader
 
     @staticmethod
-    def _request_thread(update_id: int) -> str:
-        if update_id < 0:
-            raise ValueError("Telegram pairing update is invalid")
-        return f"telegram-pairing-request:{update_id}"
-
-    @staticmethod
     def _binding_thread(telegram_user_id: int) -> str:
         if telegram_user_id < 1:
             raise ValueError("Telegram pairing user is invalid")
         return f"telegram-dynamic-binding:{telegram_user_id}"
 
-    @staticmethod
-    def _challenge_data(
-        challenge: TelegramPairingChallenge, *, update_id: int
-    ) -> dict[str, JsonValue]:
-        return {
-            "code_sha256": challenge.code_sha256,
-            "expires_at": challenge.expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "requested_chat_id": challenge.requested_chat_id,
-            "requested_user_id": challenge.requested_user_id,
-            "update_id": update_id,
-        }
-
     def start(
         self, challenge: TelegramPairingChallenge, *, update_id: int, now: datetime
     ) -> TelegramPairingChallenge:
-        thread_id = self._request_thread(update_id)
-        data = self._challenge_data(challenge, update_id=update_id)
-        try:
-            created = self._timeline.create_thread(
-                thread_id=thread_id,
-                checkpoint_id=f"{thread_id}:requested",
-                operation_id=f"telegram-pairing-request:{update_id}",
-                occurred_at=now,
-                data=data,
-                event_type="TELEGRAM_PAIRING_REQUESTED",
-                phase="pairing_requested",
-                status="active",
-            )
-            self._await_confirmation(
-                thread_id=thread_id,
-                state=created,
-                challenge=challenge,
-                update_id=update_id,
-                now=now,
-            )
-            return challenge
-        except CheckpointConflict:
-            events = self._timeline.events(thread_id)
-            if not events or events[0].event_type != "TELEGRAM_PAIRING_REQUESTED":
-                raise RuntimeError("Telegram pairing request identity collision") from None
-            stored = events[0].payload.get("data")
-            if not isinstance(stored, dict):
-                raise RuntimeError("Telegram pairing request payload is invalid")
-            if not self._matches_request(stored, challenge=challenge, update_id=update_id):
-                raise RuntimeError("Telegram pairing request identity collision")
-            state = self._timeline.load(thread_id)
-            rehydrated = self._challenge_from_data(stored, code=challenge.code)
-            self._await_confirmation(
-                thread_id=thread_id,
-                state=state,
-                challenge=rehydrated,
-                update_id=update_id,
-                now=now,
-            )
-            return rehydrated
+        return engine().telegram_pair_start(globals(), self, challenge, update_id, now)
 
     def confirm(
         self,
@@ -159,57 +105,8 @@ class PostgresTelegramPairingStore:
         confirmer_chat_id: str,
         now: datetime,
     ) -> TelegramDynamicBinding | None:
-        principal_id = self._trusted_bindings.resolve(
-            confirmer_user_id, confirmer_chat_id
-        )
-        if principal_id is None:
-            return None
-        challenge_thread = self._find_challenge_thread(code)
-        if challenge_thread is None:
-            return None
-        state = self._timeline.load(challenge_thread)
-        events = self._timeline.events(challenge_thread)
-        if not events:
-            raise RuntimeError("Telegram pairing challenge disappeared")
-        data = events[0].payload.get("data")
-        if not isinstance(data, dict):
-            raise RuntimeError("Telegram pairing challenge payload is invalid")
-        challenge = self._challenge_from_data(data, code=code)
-        if state.status == "completed":
-            return self._binding_for(challenge.requested_user_id)
-        if state.status != "waiting_for_proof" or not challenge.may_confirm(
-            user_id=confirmer_user_id, chat_id=confirmer_chat_id, now=now
-        ):
-            return None
-        if self._bindings_reader is not None:
-            current = self._bindings_reader()
-            if (current.resolve(confirmer_user_id, confirmer_chat_id) != principal_id
-                    or current.resolve_binding_id(confirmer_user_id, confirmer_chat_id)
-                    != self._trusted_bindings.resolve_binding_id(confirmer_user_id, confirmer_chat_id)):
-                return None
-        binding = TelegramDynamicBinding(challenge.requested_user_id, principal_id)
-        self._create_binding(binding, now=now)
-        try:
-            self._timeline.transition(
-                thread_id=challenge_thread,
-                expected_revision=state.revision,
-                checkpoint_id=f"{challenge_thread}:confirmed",
-                operation_id=state.operation_id,
-                occurred_at=now,
-                data={
-                    "confirmer_user_id": confirmer_user_id,
-                    "principal_id": principal_id,
-                    "requested_user_id": challenge.requested_user_id,
-                },
-                event_type="TELEGRAM_PAIRING_CONFIRMED",
-                phase="pairing_confirmed",
-                status="completed",
-            )
-        except CheckpointConflict:
-            current = self._timeline.load(challenge_thread)
-            if current.status != "completed":
-                raise
-        return binding
+        return engine().telegram_pair_confirm(
+            globals(), self, code, confirmer_user_id, confirmer_chat_id, now)
 
     def resolve(self, *, telegram_user_id: int, chat_id: str) -> str | None:
         if telegram_user_id < 1 or chat_id != str(telegram_user_id):
@@ -224,16 +121,22 @@ class PostgresTelegramPairingStore:
             requested_chat_id="1",
             expires_at=datetime(2000, 1, 1, tzinfo=UTC),
         ).code_sha256
-        for state in self._timeline.list_checkpoints(
-            thread_prefix="telegram-pairing-request:", limit=256
-        ):
-            events = self._timeline.events(state.thread_id)
-            if not events:
-                continue
-            data = events[0].payload.get("data")
-            if isinstance(data, dict) and data.get("code_sha256") == code_sha256:
-                return state.thread_id
-        return None
+        # Preserve the latest-256 window and order while fetching only the
+        # matching first event. Avoid up to 256 additional SQL transactions.
+        scope = self._timeline._scope_value
+        c, e = operational_checkpoints.c, operational_events.c
+        recent = sa.select(c.thread_id, c.updated_at).where(
+            c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
+            c.thread_id.startswith("telegram-pairing-request:"),
+        ).order_by(c.updated_at.desc(), c.thread_id).limit(256).subquery()
+        query = sa.select(recent.c.thread_id).join(operational_events, sa.and_(
+            e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
+            e.thread_id == recent.c.thread_id, e.sequence == 1,
+        )).where(e.payload["data"]["code_sha256"].astext == code_sha256).order_by(
+            recent.c.updated_at.desc(), recent.c.thread_id).limit(1)
+        with self._timeline._engine.begin() as conn:
+            self._timeline.apply_scope(conn)
+            return conn.scalar(query)
 
     def _create_binding(self, binding: TelegramDynamicBinding, *, now: datetime) -> None:
         thread_id = self._binding_thread(binding.telegram_user_id)
@@ -259,87 +162,7 @@ class PostgresTelegramPairingStore:
 
     def _binding_for(self, telegram_user_id: int) -> TelegramDynamicBinding | None:
         events = self._timeline.events(self._binding_thread(telegram_user_id))
-        if not events:
-            return None
-        data = events[0].payload.get("data")
-        if not isinstance(data, dict):
-            raise RuntimeError("Telegram dynamic binding payload is invalid")
-        principal_id = data.get("principal_id")
-        user_id = data.get("telegram_user_id")
-        if not isinstance(principal_id, str) or user_id != telegram_user_id:
-            raise RuntimeError("Telegram dynamic binding data is invalid")
-        return TelegramDynamicBinding(telegram_user_id, principal_id)
-
-    @staticmethod
-    def _challenge_from_data(
-        data: dict[str, JsonValue], *, code: str
-    ) -> TelegramPairingChallenge:
-        # A code is deliberately absent from the append-only timeline. This
-        # placeholder only carries the non-secret data needed to validate the
-        # confirmer; code lookup always compares its SHA-256.
-        expires_raw = data.get("expires_at")
-        user_id = data.get("requested_user_id")
-        chat_id = data.get("requested_chat_id")
-        if (
-            not isinstance(expires_raw, str)
-            or not isinstance(user_id, int)
-            or not isinstance(chat_id, str)
-        ):
-            raise RuntimeError("Telegram pairing challenge data is invalid")
-        try:
-            expires_at = datetime.strptime(expires_raw, "%Y-%m-%dT%H:%M:%SZ").replace(
-                tzinfo=UTC
-            )
-        except ValueError as error:
-            raise RuntimeError("Telegram pairing challenge expiry is invalid") from error
-        return TelegramPairingChallenge(code, user_id, chat_id, expires_at)
-
-    @staticmethod
-    def _matches_request(
-        data: dict[str, JsonValue], *, challenge: TelegramPairingChallenge, update_id: int
-    ) -> bool:
-        return (
-            data.get("code_sha256") == challenge.code_sha256
-            and data.get("requested_chat_id") == challenge.requested_chat_id
-            and data.get("requested_user_id") == challenge.requested_user_id
-            and data.get("update_id") == update_id
-        )
-
-    def _await_confirmation(
-        self,
-        *,
-        thread_id: str,
-        state: CheckpointState,
-        challenge: TelegramPairingChallenge,
-        update_id: int,
-        now: datetime,
-    ) -> None:
-        if state.status == "waiting_for_proof":
-            if state.deadline != challenge.expires_at:
-                raise RuntimeError("Telegram pairing challenge expiry collision")
-            return
-        if state.status != "active":
-            raise RuntimeError("Telegram pairing request cannot be resumed")
-        try:
-            self._timeline.transition(
-                thread_id=thread_id,
-                expected_revision=state.revision,
-                checkpoint_id=f"{thread_id}:awaiting-confirmation",
-                operation_id=state.operation_id,
-                occurred_at=now,
-                deadline=challenge.expires_at,
-                data={"code_sha256": challenge.code_sha256, "update_id": update_id},
-                event_type="TELEGRAM_PAIRING_AWAITING_CONFIRMATION",
-                phase="awaiting_confirmation",
-                status="waiting_for_proof",
-            )
-        except CheckpointConflict:
-            recovered = self._timeline.load(thread_id)
-            if (
-                recovered.status != "waiting_for_proof"
-                or recovered.deadline != challenge.expires_at
-            ):
-                raise
+        return engine().telegram_dynamic(events, telegram_user_id, TelegramDynamicBinding)
 
 
 __all__ = ["PostgresTelegramPairingStore"]

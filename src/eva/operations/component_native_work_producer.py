@@ -134,11 +134,7 @@ class PhysicalAccounting:
         self.authority_check = None
         self.authorization_checks = []
         self.program_observer = _NativeProgramObserver()
-        for name in ("total_provider_attempts", "case_provider_attempts", "total_tokens", "total_tool_calls"):
-            if type(self.policy.get(name)) is not int or self.policy[name] < 1:
-                raise ComponentWorkProductionError("invalid registered work resource binding")
-        if self.policy.get("retry_attempts") != 0:
-            raise ComponentWorkProductionError("retry is not admitted")
+        engine().assessment_policy(self.policy, ComponentWorkProductionError)
         self.policy_sha256 = sha(canonical(self.policy))
         self.native_projection_check = None
         self.receipts = self.program_observer.rows
@@ -150,12 +146,7 @@ class PhysicalAccounting:
         if not self.execution_enabled:
             raise ComponentWorkProductionError("technical preparation has no work-input admission")
         label = identity.get("leg")
-        key = ":".join((str(label), str(identity.get("stage")), str(identity.get("case_id"))))
-        bound = {k:v for k,v in identity.items() if k != "source_sha256"}
-        if self.policy.get("case_bindings", {}).get(key) != bound:
-            raise ComponentWorkProductionError("task/session/ingress identities are not host-prebound")
-        if identity["scope_sha256"] != self.policy["scope_sha256"]:
-            raise ComponentWorkProductionError("case scope differs")
+        engine().assessment_case(self.policy, identity, ComponentWorkProductionError)
         with self._ledger() as state:
             expected = self.policy["baseline_sha256"] if label == "baseline" else state.get("candidate_sha256") if label == "candidate" else None
             if expected is None or identity["source_sha256"] != expected:
@@ -222,25 +213,15 @@ class PhysicalAccounting:
 
     def ensure_rankable(self):
         with self._ledger() as state:
-            if any(row["usage"] is None for row in state["requests"]):raise ComponentWorkProductionError("unknown attempt prevents rankable sealing")
-            if any(row["phase"] not in {"finalized", "not_started"} for row in state["cleanup_reservations"]):raise ComponentWorkProductionError("original programming cleanup is not observed")
-            if sum(row["usage"]["total_tokens"] for row in state["requests"])>self.policy["total_tokens"] or len(state["requests"])>self.policy["total_provider_attempts"] or len(state["tools"])>self.policy["total_tool_calls"]:raise ComponentWorkProductionError("measured shared overrun prevents rankable sealing")
+            engine().assessment_rankable(state, self.policy, ComponentWorkProductionError)
             return state
 
     def _current_authority(self, *, kind):
         if self.authority_check is None:raise ComponentWorkProductionError("current native authority callback absent")
         evidence=self.authority_check()
-        require(isinstance(evidence, dict) and evidence.get("authorization_current") is True
-            and evidence.get("source_scope_valid") is True and evidence.get("stop_respected") is True,
-            "original scoped authority unconfirmed")
-        self.authorization_checks.append({"identity":dict(_ACTIVE.get()),"kind":kind,**evidence})
+        self.authorization_checks.append(engine().assessment_authority(
+            evidence, _ACTIVE.get(), kind, ComponentWorkProductionError))
         return evidence
-
-
-    @staticmethod
-    def _case_requests(rows, context):
-        return [row for row in rows if row["identity"]["source_sha256"] == context["source_sha256"]
-                and row["identity"]["case_id"] == context["case_id"]]
 
     def budget_context(self, original, grant, actual, *, calls, dispatches, **options):
         """Display the same physical case/shared limits, without changing a grant."""
@@ -266,58 +247,18 @@ class PhysicalAccounting:
         if context is None:
             raise ComponentWorkProductionError("no registered native case bound to this provider input")
         self._current_authority(kind="provider_dispatch")
-        model = body.get("model")
-        effort = body.get("reasoning", {}).get("effort")
-        helper = body.get("tools") == [{"search_context_size":"low","type":"web_search"}]
-        role = "contact" if model == "gpt-6-sol" else "helper" if helper else "work"
-        if (role, model, effort) not in {("contact","gpt-6-sol","none"), ("work","gpt-6-astra","medium"), ("helper","gpt-6-astra","medium")}:
-            raise ComponentWorkProductionError("unexpected native model role")
-        if not isinstance(request_id,str) or not request_id:
-            raise ComponentWorkProductionError("physical request identity missing")
-        projection = None
-        if self.native_projection_check is not None:
-            projection, literal = self.native_projection_check()
-            if projection["source_sha256"] != context["source_sha256"]:
-                raise ComponentWorkProductionError("actual imported runner differs from selected report leg")
-            def contains(value):
-                if isinstance(value,str): return literal in value
-                if isinstance(value,dict): return any(contains(v) for v in value.values())
-                if isinstance(value,list): return any(contains(v) for v in value)
-                return False
-            if role == "work" and not contains(body):
-                raise ComponentWorkProductionError("selected strategy missing from actual SDK request projection")
+        record = engine().assessment_provider(context, request_id, body,
+            self.native_projection_check, ComponentWorkProductionError)
         with self._ledger() as state:
-            rows = state["requests"]
-            # Unknown/unfinished attempts fail closed before any second send;
-            # this suppresses native transport retries without changing providers.
-            if any(row["usage"] is None for row in rows):
-                raise ComponentWorkProductionError("unmeasured physical attempt; retry/continuation blocked")
-            if any(row["request_id"] == request_id for row in rows):
-                raise ComponentWorkProductionError("physical request identity replay")
-            case_rows = self._case_requests(rows, context)
-            if len(rows) >= self.policy["total_provider_attempts"] or len(case_rows) >= self.policy["case_provider_limits"][context["case_id"]]:
-                raise ComponentWorkProductionError("shared/case provider allowance exhausted")
-            consumed = sum(row["usage"]["total_tokens"] for row in rows)
-            if consumed >= self.policy["total_tokens"]:
-                raise ComponentWorkProductionError("shared token allowance exhausted")
-            rows.append({"request_id":request_id,"identity":dict(context),"role":role,"model":model,
-                "reasoning_effort":effort,"request_body_sha256":sha(canonical(body)),
-                "request_body":body,"runtime_projection":projection,"usage":None})
+            engine().assessment_reserve(state, self.policy, record, ComponentWorkProductionError)
+            record["request_body_sha256"] = sha(canonical(body))
         return request_id
 
     def complete_model(self, request_id, usage, *, hosted_tool_ids=()):
-        values = {key:getattr(usage,key) for key in ("input_tokens","output_tokens","total_tokens")}
-        if any(type(value) is not int or value < 0 for value in values.values()) or values["total_tokens"] != values["input_tokens"] + values["output_tokens"]:
-            raise ComponentWorkProductionError("terminal physical provider usage is incoherent")
+        values = engine().assessment_usage(usage, ComponentWorkProductionError)
         with self._ledger() as state:
-            rows = [row for row in state["requests"] if row["request_id"] == request_id]
-            if len(rows) != 1 or rows[0]["usage"] is not None:
-                raise ComponentWorkProductionError("missing/duplicate physical completion")
-            rows[0]["usage"] = values
-            for identifier in set(hosted_tool_ids):
-                state["tools"].append({"identity":rows[0]["identity"],"kind":"provider_hosted_tool","id":identifier})
-            consumed = sum(row["usage"]["total_tokens"] for row in state["requests"] if row["usage"] is not None)
-            over = consumed > self.policy["total_tokens"] or len(state["tools"]) > self.policy["total_tool_calls"]
+            over = engine().assessment_complete(state, self.policy, request_id,
+                values, hosted_tool_ids, ComponentWorkProductionError)
         if over:
             # Preserve the actual overrun; no counter reset or follow-up request.
             raise ComponentWorkProductionError("actual shared token/tool allowance exceeded")
@@ -329,24 +270,8 @@ class PhysicalAccounting:
         if call.name not in self.policy.get("allowed_action_names",[]):raise ComponentWorkProductionError("action outside fixed local-work scope")
         self._current_authority(kind="tool_dispatch")
         with self._ledger() as state:
-            if any(row["usage"] is None for row in state["requests"]):
-                raise ComponentWorkProductionError("unknown physical usage blocks subsequent tool dispatch")
-            if sum(row["usage"]["total_tokens"] for row in state["requests"]) >= self.policy["total_tokens"]:
-                raise ComponentWorkProductionError("shared measured token stop threshold reached")
-            pending = sum(r["remaining"] for r in state["cleanup_reservations"])
-            existing = [r for r in state["cleanup_reservations"] if r["identity"] == context and r["session_key"] == cleanup_session]
-            # The ordinary client closes once on interrupted request, then its
-            # runner-finally closes. Reserve both possible existing sends; only
-            # actual sends enter tools, unused capacity is released at finally.
-            extra = 2 if cleanup_session is not None and not existing else 0
-            if len(state["tools"]) + pending + extra >= self.policy["total_tool_calls"]:
-                raise ComponentWorkProductionError("shared tool allowance exhausted")
-            if cleanup_session is not None:
-                require(isinstance(cleanup_session, str) and cleanup_session, "programming cleanup identity absent")
-                require(not existing or existing[0]["phase"] == "reserved", "closed programming session cannot be restarted")
-                if not existing:
-                    state["cleanup_reservations"].append({"identity": dict(context), "session_key": cleanup_session, "phase": "reserved", "remaining": 2, "dispatched": 0})
-            state["tools"].append({"identity":dict(context),"kind":kind,"id":call.call_id,"name":call.name})
+            engine().assessment_tool(state, self.policy, context, call,
+                kind, cleanup_session, ComponentWorkProductionError)
 
     def cleanup_dispatch(self, session_key):
         """Consume reserved capacity for the runner's original finally-close.
@@ -356,27 +281,14 @@ class PhysicalAccounting:
         """
         identity = _ACTIVE.get()
         with self._ledger() as state:
-            rows = [r for r in state["cleanup_reservations"] if r["identity"] == identity and r["session_key"] == session_key]
-            require(len(rows) == 1 and rows[0]["phase"] in {"reserved", "closing"} and rows[0]["remaining"] > 0, "original cleanup reservation differs or was replayed")
-            rows[0]["phase"] = "closing"
-            rows[0]["remaining"] -= 1
-            rows[0]["dispatched"] += 1
-            identifier = "native-close:" + session_key + ":" + str(rows[0]["dispatched"])
-            state["tools"].append({"identity": dict(identity), "kind": "native_cleanup", "id": identifier, "name": "close"})
-            require(len(state["tools"]) <= self.policy["total_tool_calls"], "reserved cleanup capacity was exceeded")
-        return identifier
+            return engine().assessment_close(state, self.policy, identity,
+                session_key, ComponentWorkProductionError)
 
     def observe_programming_finally(self, session_key, started):
         require(type(started) is bool, "original programming start state unknown")
         identity = _ACTIVE.get()
         with self._ledger() as state:
-            rows = [r for r in state["cleanup_reservations"] if r["identity"] == identity and r["session_key"] == session_key]
-            if not started:
-                require(not rows or rows[0]["phase"] == "reserved", "cleanup receipt conflicts with original no-start state")
-                if rows: rows[0].update(phase="not_started", remaining=0)
-            else:
-                require(len(rows) == 1 and rows[0]["phase"] == "closing", "started programming lacks original cleanup dispatch")
-                rows[0].update(phase="finalized", remaining=0)
+            engine().assessment_finally(state, identity, session_key, started, ComponentWorkProductionError)
         self.control_receipts.append({"identity": dict(identity), "kind": "programming_finally", "session_key": session_key, "started": started})
 
     def install(self):
@@ -514,10 +426,6 @@ def _sha(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def _fields(value, fields):
-    require(isinstance(value, dict) and set(value) == set(fields), "registered producer fields differ")
-
-
 def _private_root(path, *, uid=None):
     path = Path(path)
     require(path.is_absolute() and path.resolve() == path, "private producer root must be absolute")
@@ -528,43 +436,10 @@ def _private_root(path, *, uid=None):
 
 def validate_settings(settings, assessment):
     """No defaults manufacture a grant, actor, input, resource ceiling or deadline."""
-    optional = {k for k in ("parent_bindings", "runtime_admission_sha256") if k in settings}
-    _fields(settings, {"contract", "runtime", "inputs_file", "inputs_sha256", "output_root",
-        "accounting_root", "workspace_root", "receipt_root", "procedure_execution", "limits", "parent_deadline",
-        "resources_file", "resources_sha256", "case_deadline_seconds"} | optional)
-    require(settings["contract"] == "EvaNativeComponentWorkProducerSettings/v1", "producer settings contract differs")
-    if "runtime_admission_sha256" in optional:
-        require(_sha(settings["runtime_admission_sha256"]), "fixed runtime admission hash required")
-    if "parent_bindings" in optional:
-        parent = settings["parent_bindings"]
-        _fields(parent, {"task_id", "spec_sha256", "source_ingress_sha256"})
-        require(isinstance(parent["task_id"], str) and parent["task_id"]
-            and _sha(parent["spec_sha256"]) and _sha(parent["source_ingress_sha256"]), "host-issued original parent binding required")
-    runtime = settings["runtime"]
-    _fields(runtime, {"core_container", "image_id", "configuration_sha256", "source_hashes", "release",
-        "capability_ids", "model_profile_id", "actor", "client_file", "client_sha256"})
-    _fields(runtime["actor"], {"tenant_id", "installation_id", "principal_id", "principal_binding_id"})
-    for key, value in runtime["actor"].items():
-        require(isinstance(value, str) and 1 <= len(value) <= 200, "fixed scoped evaluation actor required")
-        if key in {"principal_id", "principal_binding_id"}:
-            require(str(UUID(value)) == value, "canonical private actor required")
-    engine().component_settings(runtime, settings["inputs_sha256"], ComponentWorkProductionError)
-    config = assessment["work_evidence"]
-    require(config["scope_sha256"] == canonical_sha256({k: runtime["actor"][k]
-        for k in ("tenant_id", "installation_id", "principal_id")}), "evaluation scope differs from host assessment")
-    limits = settings["limits"]
-    _fields(limits, {"total_provider_attempts", "case_provider_attempts", "total_tokens", "total_tool_calls", "retry_attempts"})
-    require(type(limits["retry_attempts"]) is int and limits["retry_attempts"] == 0, "retry is not admitted")
-    require(all(type(limits[k]) is int and limits[k] > 0 for k in limits if k != "retry_attempts"), "fixed positive evaluation limits required")
-    per_case = config["limits"]["per_case"]
-    require(limits["total_provider_attempts"] <= config["limits"]["total_provider_attempts"]
-        and limits["case_provider_attempts"] <= per_case["contact_attempts"] + per_case["worker_and_helper_attempts"]
-        and limits["total_tokens"] <= config["limits"]["total_input_tokens"] + config["limits"]["total_output_tokens"], "producer budget exceeds assessment admission")
-    resource_durations = _registered_resource_durations(settings)
-    durations = settings["case_deadline_seconds"]
-    require(isinstance(durations, dict) and durations and all(isinstance(case_id, str) and case_id
-        and type(seconds) is int and seconds in resource_durations.values()
-        for case_id, seconds in durations.items()), "fixed registered case durations required")
+    native = engine()
+    native.assessment_limits(settings, assessment, native.component_settings,
+        canonical_sha256, ComponentWorkProductionError)
+    _registered_resource_durations(settings, validate=True)
     from eva.contracts.timestamps import parse_utc_timestamp
     parse_utc_timestamp(settings["parent_deadline"])
     # Existing isolated procedure executor validates image/resource fields too.
@@ -578,22 +453,15 @@ def validate_settings(settings, assessment):
     return deepcopy(settings)
 
 
-def _registered_resource_durations(settings):
+def _registered_resource_durations(settings, *, validate=False):
     """Read only the immutable host resource binding, without changing its bytes."""
     require(_sha(settings["resources_sha256"]), "fixed resource hash required")
     path = Path(settings["resources_file"])
     require(path.is_absolute() and path.resolve() == path, "fixed private resources path required")
     raw = read_private(path)
     require(sha(raw) == settings["resources_sha256"], "registered work resources changed")
-    resource = json.loads(raw)
-    duration, attempts = resource["duration"], resource["provider_attempts"]
-    pairs = [(attempts[family + "_per_episode_including_contact_helpers"],
-        duration["per_" + family + "_work_ceiling_seconds"])
-        for family in ("simple", "multistep")]
-    require(all(type(count) is int and count > 0 and type(seconds) is int and seconds > 0
-        for count, seconds in pairs) and len({count for count, _ in pairs}) == len(pairs),
-        "fixed registered resource durations invalid")
-    return dict(pairs)
+    return engine().assessment_resources(json.loads(raw),
+        (settings["case_deadline_seconds"] or {}) if validate else None, ComponentWorkProductionError)
 
 
 def _case_deadline(now, *, case_seconds, profile_seconds, parent_deadline):
@@ -687,41 +555,12 @@ def _cases(settings, assessment):
     raw = read_private(settings["inputs_file"])
     require(sha(raw) == settings["inputs_sha256"], "registered development inputs changed")
     inputs = json.loads(raw)
-    _fields(inputs, {"contract", "stage", "registration_sha256", "case_set_sha256", "scope_sha256", "cases"})
     config = assessment["work_evidence"]
-    require(inputs["contract"] == "EvaRegisteredComponentWorkInputs/v1" and inputs["stage"] in {"development", "independent_final"}
-        and all(inputs[k] == config[k] for k in ("registration_sha256", "case_set_sha256", "scope_sha256")), "development input registration differs")
+    engine().assessment_inputs(inputs, config, ComponentWorkProductionError)
     cases_raw = Path(assessment["cases_file"]).read_bytes()
     require(sha(cases_raw) == config["case_set_sha256"], "fixed case manifest changed")
-    ids = [c["case_id"] for c in json.loads(cases_raw)]
-    require(isinstance(inputs["cases"], list) and inputs["cases"] and len(ids) == len(set(ids)), "fixed cases required")
-    seen = set()
-    resource_durations = _registered_resource_durations(settings)
-    for case in inputs["cases"]:
-        _fields(case, {"case_id", "task", "project_id", "fixture_files", "checks", "required_action_names", "case_provider_attempts"})
-        require(case["case_id"] in ids and case["case_id"] not in seen, "foreign or duplicate development case")
-        seen.add(case["case_id"])
-        require(type(case["case_provider_attempts"]) is int and 1 <= case["case_provider_attempts"] <= settings["limits"]["case_provider_attempts"], "case physical request limit exceeds admission")
-        require(case["case_provider_attempts"] in resource_durations and
-            settings["case_deadline_seconds"].get(case["case_id"]) == resource_durations[case["case_provider_attempts"]],
-            "case duration differs from registered provider resource binding")
-        require(isinstance(case["task"], str) and case["task"].strip() and len(case["task"].encode()) <= 16384, "bounded fixed development task required")
-        require(case["project_id"] is None or isinstance(case["project_id"], str) and 1 <= len(case["project_id"]) <= 200, "fixed evaluation project invalid")
-        require(isinstance(case["required_action_names"], list) and set(case["required_action_names"]) <= _ALLOWED_ACTIONS, "case needs nonisolated or unavailable actions")
-        require(isinstance(case["fixture_files"], dict) and len(case["fixture_files"]) <= 16, "bounded isolated fixtures required")
-        for name, content in case["fixture_files"].items():
-            require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name)
-                and isinstance(content, str) and len(content.encode()) <= 65536, "unsafe isolated fixture")
-        require(isinstance(case["checks"], list), "fixed input-only checks required")
-        check_ids = set()
-        for check in case["checks"]:
-            _fields(check, {"check_id", "stdin"})
-            require(isinstance(check["check_id"], str) and check["check_id"] and check["check_id"] not in check_ids
-                and isinstance(check["stdin"], dict), "invalid fixed check input")
-            canonical(check["stdin"])
-            check_ids.add(check["check_id"])
-    require(seen == set(ids), "development case coverage differs")
-    require(set(settings["case_deadline_seconds"]) == seen, "registered case duration coverage differs")
+    engine().assessment_cases(inputs["cases"], json.loads(cases_raw), settings,
+        _registered_resource_durations(settings), _ALLOWED_ACTIONS, canonical, ComponentWorkProductionError)
     return inputs["cases"], inputs["stage"]
 
 

@@ -10,6 +10,7 @@ from eva.application.conversation import ConversationConflict, ConversationTurn
 from eva.application.memory_audience import HouseholdConsentReference, MemoryAudience
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.timestamps import parse_utc_timestamp
+from eva.application.task_runtime import engine as native_engine
 
 
 from eva.contracts.delegated_digital_work import HOUSEHOLD_DIGITAL_CAPABILITIES as HOUSEHOLD_CAPABILITIES
@@ -51,34 +52,8 @@ class HouseholdDigitalAuthority:
             return validator(spec)
         self.validate_actor(spec.origin.actor_id)
         self.validate_device(spec.origin.satellite_id, spec.origin.device_id)
-        p, origin, profile = self.policy, spec.origin, self.digital_profile
-        actual, current = DelegatedWorkReleaseSelector.from_spec(spec), profile.release
-        release_fields = ("worker_profile_release_sha256", "model_profile_release_sha256",
-            "engine_release_sha256", "output_schema_sha256")
-        legacy_read = (not require_current_release and profile.accepts_prior_profile(
-            spec.grant, actual.worker_profile_release_sha256))
-        # Tool descriptions/provider configuration seal execution, not ownership
-        # of retained task data. Reading still validates the current actor, grant,
-        # policy, origin and data schema; dispatch retains the exact model release.
-        if (any(getattr(actual, key) != getattr(current, key) for key in release_fields
-                if not (legacy_read and key == "worker_profile_release_sha256")
-                and not (not require_current_release and key == "model_profile_release_sha256"))
-                or (require_current_release and actual.worker_program_sha256 != current.worker_program_sha256)
-                or not profile.accepts_grant(spec.grant)
-                or spec.model_profile_id != profile.model_profile_id
-                or spec.worker_profile_id != "worker:digital-work:v4"
-                or not set(spec.grant.capability_ids).issubset(HOUSEHOLD_CAPABILITIES)
-                or spec.owner_principal_id != str(p.owner_principal_id)
-                or spec.principal_binding_id != str(p.principal_binding_id)
-                or origin.research_policy_id != p.policy_id
-                or origin.research_policy_sha256 != self.sha256
-                or origin.household_policy_id != p.household_policy_id
-                or origin.household_policy_sha256 != p.household_policy_sha256
-                or any(getattr(origin, key) != getattr(p, key) for key in
-                       ("tenant_id", "installation_id", "household_id", "consent_operation_id"))
-                or spec.deadline > p.expires_at or spec.created_at < p.effective_at
-                or parse_utc_timestamp(spec.created_at) > self.clock()):
-            raise ValueError("household digital work differs from current authority")
+        return native_engine().household_digital_spec(
+            self, spec, DelegatedWorkReleaseSelector.from_spec(spec), require_current_release, HOUSEHOLD_CAPABILITIES)
 
 
 def with_household_digital(parent, profile, settings_loader=None):
@@ -91,11 +66,7 @@ def with_household_digital(parent, profile, settings_loader=None):
 
 
 def household_source(turn):
-    return dict(tenant_id=turn.tenant_id, installation_id=turn.installation_id,
-        principal_id=turn.principal_id, conversation_id=turn.conversation_id, message_id=turn.message_id,
-        audience=dict(kind="household", principal_id=turn.principal_id,
-            household_id=turn.audience.household_id,
-            consent_operation_id=turn.audience.household_consent_ref.operation_id))
+    return native_engine().household_source(turn)
 
 
 class HouseholdDigitalSourceLoader:

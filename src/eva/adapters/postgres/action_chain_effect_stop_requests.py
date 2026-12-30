@@ -23,6 +23,8 @@ from eva.adapters.postgres.action_chain_validation_common import latest_event, s
 
 from eva.adapters.postgres.action_chain_effect_cancellations import (
     ActionChainEffectOwner,
+    effect_intent,
+    effect_owner_binding,
     lock_effect_step,
     validate_action_chain_effect_owner,
 )
@@ -39,14 +41,14 @@ from eva.adapters.postgres.operational_timeline import (
     operational_events,
 )
 from eva.application.action_chain import action_chain_step_operation_id
-from eva.contracts.canonical_json import canonical_sha256, is_hex_sha256 as _is_sha256
+from eva.contracts.canonical_json import canonical_sha256
+from eva.application.task_runtime import engine
 from eva.contracts.execution import EffectAttempt, EffectIntent
 
 
 effect_attempts = metadata.tables["eva_effects.effect_attempts"]
 episodes = metadata.tables["eva_core.episodes"]
 ingress_requests = metadata.tables["eva_core.ingress_requests"]
-principal_bindings = metadata.tables["eva_core.principal_bindings"]
 
 
 class ActionChainEffectStopRequestConflict(ActionChainEffectConflict):
@@ -95,7 +97,7 @@ class PostgresActionChainEffectStopRequester(PostgresActionChainStore):
                     "effect provider call has not started"
                 )
             chain = self._ledger.load_in_transaction(connection, step_row.plan_id)
-            intent = _intent(intent_row)
+            intent = effect_intent(intent_row, ActionChainEffectStopRequestConflict)
             attempt = _attempt(attempt_row)
             thread_id = _stop_thread_id(attempt)
             existing = connection.execute(
@@ -190,20 +192,7 @@ def _call_start_event(
     event = connection.execute(
         latest_event(scope, operation_id)
     ).one_or_none()
-    data = None if event is None else event.payload.get("data")
-    if (
-        event is None
-        or event.event_type != "ACTION_CHAIN_EFFECT_PROVIDER_CALL_STARTED"
-        or not isinstance(data, dict)
-        or data.get("effect_intent_id") != intent.effect_intent_id
-        or data.get("effect_intent_payload_sha256") != canonical_sha256(intent)
-        or data.get("effect_attempt_id") != attempt.effect_attempt_id
-        or data.get("effect_attempt_payload_sha256") != canonical_sha256(attempt)
-        or data.get("dispatch_permit_sha256") != attempt.dispatch_permit_sha256
-        or data.get("request_sha256") != attempt.request_sha256
-        or data.get("provider_call_started_at") != _format_timestamp(event.occurred_at)
-        or canonical_sha256(event.payload) != bytes(event.payload_sha256).hex()
-    ):
+    if not engine().storage_call_started(event, intent, attempt):
         raise ActionChainEffectStopRequestConflict(
             "effect provider call has not started"
         )
@@ -260,71 +249,11 @@ def _require_existing_request(
         latest_event(scope, thread_id)
     ).one()
     data = event.payload.get("data")
-    required_keys = {
-        "binding_verification_evidence_id",
-        "binding_subject_sha256",
-        "binding_revision",
-        "binding_verified_at",
-        "call_start_event_id",
-        "call_start_payload_sha256",
-        "call_start_sequence",
-        "contract",
-        "dispatch_permit_sha256",
-        "effect_attempt_id",
-        "effect_attempt_payload_sha256",
-        "effect_intent_id",
-        "effect_intent_payload_sha256",
-        "owner_principal_id",
-        "plan_id",
-        "plan_step_id",
-        "principal_binding_id",
-        "request_sha256",
-        "requested_at",
-    }
-    base_valid = not (
-        event.sequence != 1
-        or event.thread_id != thread_id
-        or event.checkpoint_id != checkpoint.checkpoint_id
-        or event.operation_id != checkpoint.operation_id
-        or event.event_type != "ACTION_CHAIN_EFFECT_STOP_REQUESTED"
-        or not isinstance(data, dict)
-        or set(data) != required_keys
-        or data.get("contract") != "ActionChainEffectStopRequest/v1"
-        or data.get("effect_intent_id") != str(effect_intent_id)
-        or data.get("effect_attempt_id") != str(effect_attempt_id)
-        or data.get("owner_principal_id") != str(owner_principal_id)
-        or data.get("principal_binding_id") != str(principal_binding_id)
-        or data.get("plan_id") != str(chain.plan_id)
-        or data.get("plan_step_id") != str(step_row.plan_step_id)
-        or data.get("requested_at") != _format_timestamp(event.occurred_at)
-        or not isinstance(data.get("call_start_sequence"), int)
-        or not isinstance(data.get("binding_revision"), int)
-        or int(data["binding_revision"]) < 1
-        or any(
-            not _is_sha256(data.get(key))
-            for key in (
-                "binding_subject_sha256",
-                "call_start_payload_sha256",
-                "dispatch_permit_sha256",
-                "effect_attempt_payload_sha256",
-                "effect_intent_payload_sha256",
-                "request_sha256",
-            )
-        )
-        or canonical_sha256(event.payload) != bytes(event.payload_sha256).hex()
-        or checkpoint.thread_id != thread_id
-        or checkpoint.checkpoint_id != _stop_checkpoint_id(thread_id, data)
-        or checkpoint.operation_id != thread_id
-        or checkpoint.phase != "action_chain_effect_stop_requested"
-        or checkpoint.status != "waiting_for_proof"
-        or int(checkpoint.retry_count) != 0
-        or checkpoint.last_error_fingerprint is not None
-        or checkpoint.deadline is not None
-        or int(checkpoint.revision) != 1
-        or checkpoint.updated_at != event.occurred_at
-        or event.payload != _checkpoint_payload(checkpoint, data)
-    )
-    if not base_valid:
+    runtime = engine()
+    if not runtime.storage_stop_header(
+        event, checkpoint, thread_id, data, effect_intent_id, effect_attempt_id,
+        owner_principal_id, principal_binding_id, chain.plan_id, step_row.plan_step_id,
+    ):
         raise ActionChainEffectStopRequestConflict("stored stop request differs")
     assert isinstance(data, dict)
     try:
@@ -338,7 +267,6 @@ def _require_existing_request(
             operational_events.c.event_id == call_start_event_id,
         )
     ).one_or_none()
-    call_data = None if call_start is None else call_start.payload.get("data")
     historical_owner = connection.execute(
         sa.select(
             episodes.c.principal_id.label("episode_principal_id"),
@@ -360,51 +288,10 @@ def _require_existing_request(
             episodes.c.current_generation == chain.plan.generation,
         )
     ).one_or_none()
-    binding = connection.execute(
-        sa.select(
-            principal_bindings.c.principal_id,
-            principal_bindings.c.verification_evidence_id,
-            principal_bindings.c.external_subject_sha256,
-            principal_bindings.c.verified_at,
-            principal_bindings.c.revision,
-        ).where(
-            principal_bindings.c.tenant_id == scope.tenant_id,
-            principal_bindings.c.principal_binding_id == principal_binding_id,
-        )
-    ).one_or_none()
-    if (
-        call_start is None
-        or call_start.event_type != "ACTION_CHAIN_EFFECT_PROVIDER_CALL_STARTED"
-        or not isinstance(call_data, dict)
-        or int(data["call_start_sequence"]) != int(call_start.sequence)
-        or data["call_start_payload_sha256"] != bytes(call_start.payload_sha256).hex()
-        or data["effect_intent_id"] != call_data.get("effect_intent_id")
-        or data["effect_attempt_id"] != call_data.get("effect_attempt_id")
-        or data["dispatch_permit_sha256"] != call_data.get("dispatch_permit_sha256")
-        or data["request_sha256"] != call_data.get("request_sha256")
-        or data["effect_intent_payload_sha256"]
-        != call_data.get("effect_intent_payload_sha256")
-        or data["effect_attempt_payload_sha256"]
-        != call_data.get("effect_attempt_payload_sha256")
-        or canonical_sha256(call_start.payload)
-        != bytes(call_start.payload_sha256).hex()
-        or call_start.thread_id
-        != action_chain_step_operation_id(chain.plan, step_row.logical_step_key)
-        or historical_owner is None
-        or historical_owner.episode_principal_id != owner_principal_id
-        or historical_owner.ingress_principal_id != owner_principal_id
-        or historical_owner.principal_binding_id != principal_binding_id
-        or binding is None
-        or binding.principal_id != owner_principal_id
-        or binding.verification_evidence_id is None
-        or binding.external_subject_sha256 is None
-        or binding.verified_at is None
-        or data["binding_verification_evidence_id"]
-        != str(binding.verification_evidence_id)
-        or data["binding_subject_sha256"]
-        != bytes(binding.external_subject_sha256).hex()
-        or data["binding_verified_at"] != _format_timestamp(binding.verified_at)
-        or int(data["binding_revision"]) > int(binding.revision)
+    binding = effect_owner_binding(connection, scope, principal_binding_id, owner_principal_id, current=False)
+    if not runtime.storage_stop_matches(
+        data, call_start, action_chain_step_operation_id(chain.plan, step_row.logical_step_key),
+        historical_owner, owner_principal_id, principal_binding_id, binding,
     ):
         raise ActionChainEffectStopRequestConflict("stored stop request differs")
 
@@ -460,15 +347,6 @@ def has_valid_post_call_stop_request(
         principal_binding_id=principal_binding_id,
     )
     return True
-
-
-def _intent(row: sa.Row) -> EffectIntent:
-    try:
-        return EffectIntent.model_validate(row.payload)
-    except ValueError as error:
-        raise ActionChainEffectStopRequestConflict(
-            "effect intent payload is invalid"
-        ) from error
 
 
 def _attempt(row: sa.Row) -> EffectAttempt:

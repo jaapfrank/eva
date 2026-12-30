@@ -39,7 +39,7 @@ fn dispatch_private(chat: &Obj<'_>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn dispatch_proof(chat: &str, receipt: &Obj<'_>) -> bool {
+pub(super) fn dispatch_proof(chat: &str, receipt: &Obj<'_>) -> bool {
     receipt.extract::<&str>().ok().is_some_and(|id| id.len() <= 160 &&
         id.strip_prefix(&format!("telegram:{chat}:")).is_some_and(digits))
 }
@@ -145,16 +145,20 @@ fn dispatch_payload<'p>(host:&Obj<'p>, message:&Obj<'p>, principal:&Obj<'p>, aud
     let conversation = format!("telegram:{chat}");
     let id = format!("{conversation}:{}",message.getattr("message_id")?);
     let payload = PyDict::new(host.py());
-    payload.set_item("audience",wire.call1((audience,))?)?;
+    let local=wire.is_none();
+    if local {payload.set_item("audience",audience)?;}
+    else {payload.set_item("audience",wire.call1((audience,))?)?;}
     payload.set_item("conversation_id",&conversation)?;
     payload.set_item("message_id",&id)?;
     payload.set_item("installation_id",host.getattr("_installation_id")?)?;
     payload.set_item("tenant_id",host.getattr("_tenant_id")?)?;
     payload.set_item("principal_id",principal)?;
-    payload.set_item("text",message.getattr("text")?)?;
+    let text=message.getattr("text")?;
+    if local && text.is_none() {payload.set_item("text","")?;} else {payload.set_item("text",text)?;}
     payload.set_item("occurred_at",stamp(message,"occurred_at")?)?;
     let context = message.getattr("reply_context")?;
-    if context.is_truthy()? {payload.set_item("reply_context",context.call_method0("to_wire")?)?;}
+    if local {payload.set_item("reply_context",context)?;}
+    else if context.is_truthy()? {payload.set_item("reply_context",context.call_method0("to_wire")?)?;}
     Ok((payload,conversation,id))
 }
 fn stamp<'p>(obj:&Obj<'p>,key:&str) -> PyResult<Obj<'p>> {

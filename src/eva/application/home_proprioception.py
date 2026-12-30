@@ -17,15 +17,14 @@ import base64
 from contextlib import contextmanager
 from datetime import datetime
 import fcntl
-import hashlib
 import http.client
 import ipaddress
 import json
-import math
 import os
 from pathlib import Path
 
 from eva.application import restricted_steps
+from eva.application.task_runtime import engine
 from eva.application.household_head_settings import _iso, _parse_iso as _parse_iso, _utc_now  # Rust rooms.rs calls _parse_iso by name.
 from eva.data_paths import core_model_provider_dir
 import re
@@ -47,69 +46,10 @@ DeviceConsentStatus = Literal["pending_consent", "approved", "ignored"]
 AuthRequirementKind = Literal["none", "pairing_button", "password_or_token", "rtsp_credentials"]
 
 DEVICE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
-ROOM_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
 _RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
     ipaddress.IPv4Network("10.0.0.0/8"),
     ipaddress.IPv4Network("172.16.0.0/12"),
     ipaddress.IPv4Network("192.168.0.0/16"),
-)
-
-# Safe stdlib modules allowed inside synthesized custom Python micro-organs (no I/O, no network, no OS).
-SAFE_ORGAN_IMPORTS = frozenset({"json", "math", "re", "base64", "hashlib", "hmac", "datetime"})
-FORBIDDEN_AST_NAMES = frozenset(
-    {
-        "eval",
-        "exec",
-        "compile",
-        "open",
-        "__import__",
-        "input",
-        "breakpoint",
-        "globals",
-        "locals",
-        "vars",
-        "dir",
-        "getattr",
-        "setattr",
-        "delattr",
-        "hasattr",
-        "memoryview",
-        "type",
-        "object",
-        "super",
-        "classmethod",
-        "staticmethod",
-        "property",
-        "help",
-        "credits",
-        "license",
-    }
-)
-FORBIDDEN_AST_ATTRS = frozenset(
-    {
-        "format",
-        "format_map",
-        "gi_frame",
-        "gi_code",
-        "gi_yieldfrom",
-        "cr_frame",
-        "cr_code",
-        "ag_frame",
-        "ag_code",
-        "tb_frame",
-        "tb_next",
-        "f_globals",
-        "f_locals",
-        "f_back",
-        "f_builtins",
-        "f_code",
-        "codecs",
-        "sys",
-        "os",
-        "builtins",
-        "subclasses",
-        "mro",
-    }
 )
 
 ROOM_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -125,16 +65,12 @@ ROOM_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 
 def _slugify(value: str, *, max_len: int = 40) -> str:
-    cleaned = re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
-    return (cleaned or "apparaat")[:max_len]
+    return engine().home_slug(value, max_len)
 
 
 def _sanitize_lan_label(raw: Any, *, fallback: str = "Apparaat", max_len: int = 56) -> str:
     """Strip control characters, quotes, and prompt-injection delimiters from untrusted LAN broadcast labels."""
-    txt = str(raw or "")
-    cleaned = re.sub(r"[^A-Za-z0-9 _.():/-]+", " ", txt)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .:-")
-    return (cleaned or fallback)[:max_len]
+    return engine().home_label(str(raw or ""), fallback, max_len)
 
 
 def _local_interface_ips() -> set[str]:
@@ -389,14 +325,7 @@ class PreLlmCredentialVault(_PrivateFileStore):
             }
             _atomic_write_private_json(self.vault_file, store)
 
-        return {
-            "device_id": dev_id,
-            "has_credential": True,
-            "credential_kind": clean_kind,
-            "has_username": bool(clean_user),
-            "require_tls": bool(require_tls),
-            "updated_at": ts,
-        }
+        return engine().home_metadata({dev_id: store["entries"][dev_id]})[dev_id]
 
     def delete_secret(self, device_id: str) -> bool:
         dev_id = device_id.strip().lower()
@@ -411,19 +340,8 @@ class PreLlmCredentialVault(_PrivateFileStore):
         if not self.vault_file.exists():
             return {}
         with self._locked():
-            store = self._read_unlocked()
-            return {
-                dev_id: {
-                    "device_id": dev_id,
-                    "has_credential": True,
-                    "credential_kind": str(entry.get("credential_kind") or "password_or_token"),
-                    "has_username": bool(entry.get("has_username", False)),
-                    "require_tls": bool(entry.get("require_tls", False)),
-                    "updated_at": str(entry.get("updated_at") or ""),
-                }
-                for dev_id, entry in store["entries"].items()
-                if isinstance(entry, dict)
-            }
+            entries = self._read_unlocked()["entries"]
+        return engine().home_metadata(entries)
 
     def use_secret_for_approved_device(
         self,
@@ -452,52 +370,7 @@ class PreLlmCredentialVault(_PrivateFileStore):
 
 def validate_custom_organ_ast(source_code: str) -> ast.Module:
     """Strict AST verifier for synthesized Python micro-organs: pure logic + capability-pinned `channel` only."""
-    if not isinstance(source_code, str) or not source_code.strip():
-        raise ValueError("Orgaan-code mag niet leeg zijn")
-    if len(source_code) > 24_576:
-        raise ValueError("Orgaan-code overschrijdt de maximale grootte (24 KB)")
-    tree = ast.parse(source_code, filename="<digital_organ>")
-    has_probe = False
-    disallowed_nodes = (
-        ast.GeneratorExp,
-        ast.Yield,
-        ast.YieldFrom,
-        ast.AsyncFunctionDef,
-        ast.Await,
-        ast.AsyncFor,
-        ast.AsyncWith,
-        ast.ClassDef,
-        ast.Global,
-        ast.Nonlocal,
-    )
-    for node in ast.walk(tree):
-        if isinstance(node, disallowed_nodes):
-            raise ValueError(f"Niet-toegestane Python-constructie in digitaal orgaan: {type(node).__name__}")
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if "." in alias.name or alias.name not in SAFE_ORGAN_IMPORTS:
-                    raise ValueError(f"Niet-toegestane import in digitaal orgaan: '{alias.name}'")
-        elif isinstance(node, ast.ImportFrom):
-            if node.level != 0 or not node.module or "." in node.module or node.module not in SAFE_ORGAN_IMPORTS:
-                raise ValueError(f"Niet-toegestane from-import in digitaal orgaan: '{node.module}'")
-            for alias in node.names:
-                if alias.name == "*" or alias.name.startswith("_") or alias.name in FORBIDDEN_AST_ATTRS:
-                    raise ValueError(f"Niet-toegestane symbool-import in digitaal orgaan: '{alias.name}'")
-        elif isinstance(node, ast.Name):
-            if node.id in FORBIDDEN_AST_NAMES or node.id.startswith("__"):
-                raise ValueError(f"Verboden identifier in digitaal orgaan: '{node.id}'")
-        elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("_") or node.attr in FORBIDDEN_AST_ATTRS:
-                raise ValueError(f"Verboden attribuut in digitaal orgaan: '{node.attr}'")
-        elif isinstance(node, ast.FunctionDef):
-            if node.decorator_list:
-                raise ValueError("Decorators zijn niet toegestaan in digitale organen")
-            if node.name == "organ_probe":
-                has_probe = True
-    restricted_steps.validate_steps(tree, "organ_probe")
-    if not has_probe:
-        raise ValueError("Digitaal orgaan moet een functie `organ_probe(channel)` definiëren")
-    return tree
+    return engine().home_driver_ast(source_code)
 
 
 class PinnedDeviceChannel:
@@ -1019,16 +892,6 @@ class LanProprioceptionScanner:
         return found
 
 
-def _finite_float(val: Any, default: float = 0.0, *, lo: float = -1e6, hi: float = 1e6) -> float:
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(f):
-        return default
-    return min(hi, max(lo, f))
-
-
 class HomeProprioceptionManager(_PrivateFileStore):
     """Unified Fase 2 manager: LAN discovery state, Pre-LLM Vault, Spatial Presence Field & Digital Organs."""
 
@@ -1050,60 +913,17 @@ class HomeProprioceptionManager(_PrivateFileStore):
             cls._instance = cls()
         return cls._instance
 
-    def _default_state(self, now: datetime) -> dict[str, Any]:
-        return {
-            "contract": "EvaHomeProprioceptionState/v1",
-            "revision": 1,
-            "updated_at": _iso(now),
-            "last_scan_at": None,
-            "scanned_subnets": [],
-            "devices": {},
-            "rooms": {},
-            "organs": {},
-        }
-
     def _read_unlocked(self, now: datetime) -> dict[str, Any]:
-        if not self.state_file.exists():
-            return self._default_state(now)
         try:
-            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+            raw = json.loads(self.state_file.read_bytes())
         except (OSError, json.JSONDecodeError):
-            return self._default_state(now)
-        if not isinstance(raw, dict) or raw.get("contract") != "EvaHomeProprioceptionState/v1":
-            return self._default_state(now)
-        for key in ("devices", "rooms", "organs"):
-            if not isinstance(raw.get(key), dict):
-                raw[key] = {}
-        # Sanitize any legacy non-finite floats in rooms
-        for r in raw["rooms"].values():
-            if isinstance(r, dict):
-                r["motion_energy"] = _finite_float(r.get("motion_energy", 0.0), 0.0, lo=0.0, hi=1.0)
-                r["occupancy_probability"] = _finite_float(r.get("occupancy_probability", 0.0), 0.0, lo=0.0, hi=1.0)
-                r["signal_variance"] = _finite_float(r.get("signal_variance", 0.0), 0.0, lo=0.0, hi=1_000_000.0)
-        return raw
+            raw = None
+        return engine().home_state(raw, now)
 
     def _write_unlocked(self, state: dict[str, Any], now: datetime) -> None:
         state["revision"] = int(state.get("revision", 0)) + 1
         state["updated_at"] = _iso(now)
         _atomic_write_private_json(self.state_file, state)
-
-    @staticmethod
-    def _match_device_in_map(devices: dict[str, Any], needle_raw: str) -> dict[str, Any] | None:
-        needle = (needle_raw or "").strip().lower()
-        if not needle:
-            return None
-        exact = devices.get(needle)
-        if isinstance(exact, dict):
-            return exact
-        matches = [
-            d
-            for k, d in devices.items()
-            if isinstance(d, dict)
-            and (k.endswith(needle) or str(d.get("ip") or "").lower() == needle or needle in k)
-        ]
-        if len(matches) == 1:
-            return matches[0]
-        return None
 
     # ------------------------------------------------------------------
     # 1. LAN Discovery & Consent Lifecycle
@@ -1159,101 +979,10 @@ class HomeProprioceptionManager(_PrivateFileStore):
 
         with self._locked():
             state = self._read_unlocked(current)
-            devices = state["devices"]
-            now_str = _iso(current)
-
-            for item in found:
-                ip_val = str(item.get("ip") or "").strip()
-                if not is_safe_lan_ipv4(ip_val, allow_docker_bridge=False):
-                    continue
-                port_val = int(item.get("port") or 80)
-                if not 1 <= port_val <= 65535:
-                    continue
-                dev_id = _slugify(str(item.get("device_id") or ip_val), max_len=60)
-                if not DEVICE_ID_PATTERN.fullmatch(dev_id):
-                    continue
-
-                existing = devices.get(dev_id)
-                room_id = (
-                    existing.get("room_id")
-                    if isinstance(existing, dict) and existing.get("room_id")
-                    else infer_room_from_label(str(item.get("display_name") or ""))
-                )
-                protocols = [str(p) for p in (item.get("protocols") or [])[:8]]
-                item_has_tls = "https" in protocols or port_val in (443, 8443)
-
-                consent_status: DeviceConsentStatus = (
-                    existing["consent_status"]
-                    if isinstance(existing, dict)
-                    and existing.get("consent_status") in ("pending_consent", "approved", "ignored")
-                    else "pending_consent"
-                )
-                approved_ip = existing.get("approved_ip") if isinstance(existing, dict) else None
-                approved_port = existing.get("approved_port") if isinstance(existing, dict) else None
-                approved_tls = bool(existing.get("approved_tls", False)) if isinstance(existing, dict) else False
-
-                # C-02 Anti-Spoofing & Anti-Downgrade: if an approved device ID suddenly responds from a different
-                # IP, different port, or drops TLS -> plaintext HTTP, DO NOT carry over approval or overwrite the
-                # pinned endpoint silently; demote to pending_consent and deactivate the organ until owner re-approves.
-                if consent_status == "approved" and isinstance(existing, dict):
-                    pinned_ip = approved_ip or existing.get("ip")
-                    pinned_port = approved_port or existing.get("port")
-                    if (
-                        ip_val != pinned_ip
-                        or port_val != pinned_port
-                        or (approved_tls and not item_has_tls)
-                    ):
-                        consent_status = "pending_consent"
-                        approved_ip = None
-                        approved_port = None
-                        approved_tls = False
-                        state["organs"].pop(dev_id, None)
-
-                prev_rtt = _finite_float(
-                    existing.get("rtt_ms", item.get("rtt_ms", 1.0)) if isinstance(existing, dict) else item.get("rtt_ms", 1.0),
-                    1.0,
-                    lo=0.0,
-                    hi=30_000.0,
-                )
-                new_rtt = _finite_float(item.get("rtt_ms", 1.0), 1.0, lo=0.0, hi=30_000.0)
-
-                devices[dev_id] = {
-                    "device_id": dev_id,
-                    "kind": _slugify(str(item.get("kind") or "generic_lan_device"), max_len=36),
-                    "display_name": _sanitize_lan_label(item.get("display_name"), fallback=dev_id, max_len=64),
-                    "manufacturer": _sanitize_lan_label(item.get("manufacturer"), fallback="Onbekend", max_len=40),
-                    "model": _sanitize_lan_label(item.get("model"), fallback="", max_len=40) if item.get("model") else "",
-                    "ip": ip_val,
-                    "port": port_val,
-                    "protocols": protocols,
-                    "capabilities": [str(c) for c in (item.get("capabilities") or [])[:12]],
-                    "auth_requirement": str(item.get("auth_requirement") or "none"),
-                    "room_id": room_id,
-                    "consent_status": consent_status,
-                    "approved_ip": approved_ip,
-                    "approved_port": approved_port,
-                    "approved_tls": approved_tls,
-                    "rtt_ms": round(new_rtt, 2),
-                    "rtt_jitter_ms": round(abs(new_rtt - prev_rtt), 3),
-                    "owner_prompt_nl": str(item.get("owner_prompt_nl") or "")[:320],
-                    "first_seen_at": existing.get("first_seen_at", now_str) if isinstance(existing, dict) else now_str,
-                    "last_seen_at": now_str,
-                }
-                if consent_status == "approved":
-                    self._ingest_signal_unlocked(
-                        state,
-                        room_id=room_id,
-                        source_id=dev_id,
-                        metric_kind="wifi_rtt_ms",
-                        value=new_rtt,
-                        now=current,
-                    )
-
-            state["last_scan_at"] = now_str
-            state["scanned_subnets"] = list(used_subnets)
+            engine().home_merge(state, found, used_subnets, current)
             self._write_unlocked(state, current)
 
-        self._sync_pulse_from_presence(state["rooms"], now=current)
+        self._sync_pulse_from_presence((engine().home_motion(state["rooms"], current),), now=current)
         return self.status(now=current)
 
     def set_device_consent(
@@ -1265,32 +994,9 @@ class HomeProprioceptionManager(_PrivateFileStore):
         now: datetime | None = None,
     ) -> dict[str, Any]:
         current = _utc_now(now)
-        if consent_status not in ("pending_consent", "approved", "ignored"):
-            raise ValueError("Ongeldige toestemmingsstatus")
-        clean_room = _slugify(room_id, max_len=36) if room_id else None
-
         with self._locked():
             state = self._read_unlocked(current)
-            target = self._match_device_in_map(state["devices"], device_id)
-            if target is None:
-                raise ValueError(f"Apparaat '{device_id}' niet gevonden. Gebruik eerst /netwerk om te scannen.")
-            dev_id = target["device_id"]
-            target["consent_status"] = consent_status
-            if clean_room:
-                target["room_id"] = clean_room
-            if consent_status == "approved":
-                target["approved_ip"] = target["ip"]
-                target["approved_port"] = int(target["port"])
-                target["approved_tls"] = (
-                    "https" in (target.get("protocols") or []) or int(target["port"]) in (443, 8443)
-                )
-                self._ensure_builtin_organ_unlocked(state, target, now=current)
-            else:
-                target["approved_ip"] = None
-                target["approved_port"] = None
-                target["approved_tls"] = False
-                if consent_status == "ignored":
-                    state["organs"].pop(dev_id, None)
+            dev_id = engine().home_edit(state, device_id, consent_status, room_id, current, None)
             self._write_unlocked(state, current)
 
         st = self.status(now=current)
@@ -1310,23 +1016,8 @@ class HomeProprioceptionManager(_PrivateFileStore):
         current = _utc_now(now)
         with self._locked():
             state = self._read_unlocked(current)
-            matched = self._match_device_in_map(state["devices"], device_ref)
-
-        if matched is not None:
-            resolved_id = str(matched["device_id"])
-            is_rtsp = matched.get("auth_requirement") == "rtsp_credentials" or matched.get("kind") == "ip_camera_rtsp_onvif"
-            require_tls = "https" in (matched.get("protocols") or []) or int(matched.get("port") or 80) in (443, 8443)
-            eff_kind = "rtsp_credentials" if is_rtsp and credential_kind == "password_or_token" else credential_kind
-        else:
-            cand = (device_ref or "").strip().lower()
-            if not DEVICE_ID_PATTERN.fullmatch(cand):
-                raise ValueError(
-                    f"Onbekend apparaat '{device_ref}'. Scan eerst met /netwerk of geef een geldig apparaat-ID op."
-                )
-            resolved_id = cand
-            is_rtsp = resolved_id.startswith("cam_")
-            require_tls = False
-            eff_kind = credential_kind
+            resolved_id, is_rtsp, require_tls, eff_kind = engine().home_credentials_target(
+                state["devices"], device_ref, credential_kind)
 
         user_out = username
         secret_out = raw_secret
@@ -1349,15 +1040,9 @@ class HomeProprioceptionManager(_PrivateFileStore):
 
     def assign_device_room(self, *, device_id: str, room_id: str, now: datetime | None = None) -> dict[str, Any]:
         current = _utc_now(now)
-        clean_room = _slugify(room_id, max_len=36)
-        if not ROOM_ID_PATTERN.fullmatch(clean_room):
-            raise ValueError("Ongeldige kamernaam")
         with self._locked():
             state = self._read_unlocked(current)
-            target = self._match_device_in_map(state["devices"], device_id)
-            if target is None:
-                raise ValueError(f"Apparaat '{device_id}' niet gevonden")
-            target["room_id"] = clean_room
+            engine().home_edit(state, device_id, None, room_id, current, None)
             self._write_unlocked(state, current)
         return self.status(now=current)
 
@@ -1373,32 +1058,17 @@ class HomeProprioceptionManager(_PrivateFileStore):
         value: float,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
-            raise ValueError("Signaalwaarde moet een eindig getal zijn")
-        f_val = float(value)
-        if not -500.0 <= f_val <= 100_000.0:
-            raise ValueError("Signaalwaarde valt buiten het toegestane sensorbereik (-500..100000)")
         current = _utc_now(now)
-        clean_room = _slugify(room_id, max_len=36)
-        clean_source = _slugify(source_id, max_len=48)
+        native = engine()
         with self._locked():
             state = self._read_unlocked(current)
-            room_snap = self._ingest_signal_unlocked(
-                state,
-                room_id=clean_room,
-                source_id=clean_source,
-                metric_kind=metric_kind,
-                value=f_val,
-                now=current,
-            )
+            room_snap = native.home_sample(state, room_id, source_id, metric_kind, value, current)
             self._write_unlocked(state, current)
-        self._sync_pulse_from_presence(state["rooms"], now=current)
+        self._sync_pulse_from_presence((native.home_motion(state["rooms"], current),), now=current)
         return room_snap
 
     def _decay_room_unlocked(self, room: dict[str, Any], now: datetime) -> dict[str, Any]:
-        from eva.application import task_runtime
-
-        return task_runtime.engine().room_decay(room, now)
+        return engine().room_decay(room, now)
 
     def _ingest_signal_unlocked(
         self,
@@ -1410,56 +1080,29 @@ class HomeProprioceptionManager(_PrivateFileStore):
         value: float,
         now: datetime,
     ) -> dict[str, Any]:
-        from eva.application import task_runtime
+        return engine().room_ingest(state, room_id, source_id, metric_kind, value, now)
 
-        return task_runtime.engine().room_ingest(state, room_id, source_id, metric_kind, value, now)
-
-    def _sync_pulse_from_presence(self, rooms: dict[str, Any], *, now: datetime) -> None:
-        """Use the just-committed sample without rebuilding the dashboard or opening the vault."""
+    @staticmethod
+    def _sync_pulse_from_presence(peaks, *, now: datetime) -> None:
+        """Publish the ordered motion values only after the state commit."""
         try:
             from eva.application.living_entity_pulse import LivingEntityPulseEngine
 
-            peak = max(
-                (self._decay_room_unlocked(r, now)["motion_energy"] for r in rooms.values() if isinstance(r, dict)),
-                default=0.0,
-            )
-            LivingEntityPulseEngine.get().evolve(now=now, sensory_input={"arousal": 0.30 + 0.55 * peak})
+            pulse = LivingEntityPulseEngine.get()
+            for peak in peaks:
+                pulse.evolve(now=now, sensory_input={"arousal": 0.30 + 0.55 * peak})
         except Exception:
             pass
 
     # ------------------------------------------------------------------
     # 3. Digital Organogenesis (Built-in & Sandboxed Custom Micro-Drivers)
     # ------------------------------------------------------------------
-    def _ensure_builtin_organ_unlocked(
-        self,
-        state: dict[str, Any],
-        device: dict[str, Any],
-        *,
-        now: datetime,
-    ) -> dict[str, Any]:
-        dev_id = device["device_id"]
-        existing = state["organs"].get(dev_id)
-        if isinstance(existing, dict) and existing.get("organ_type") == "custom_sandbox":
-            return existing
-        organ = {
-            "organ_id": f"organ_{dev_id}",
-            "device_id": dev_id,
-            "organ_type": "native_builtin",
-            "driver_kind": device["kind"],
-            "status": "ready",
-            "code_sha256": hashlib.sha256(f"native:{device['kind']}:v1".encode("utf-8")).hexdigest(),
-            "last_checked_at": _iso(now),
-            "last_result_summary": f"Native micro-driver gereed voor {device['display_name']}",
-        }
-        state["organs"][dev_id] = organ
-        return organ
-
     def pair_philips_hue_bridge(self, device_id: str, *, now: datetime | None = None) -> dict[str, Any]:
         """One-click Hue Bridge link-button pairing: obtains client key and stores it directly in Pre-LLM Vault."""
         current = _utc_now(now)
         with self._locked():
             state = self._read_unlocked(current)
-            dev = self._match_device_in_map(state["devices"], device_id)
+            dev = engine().home_match(state["devices"], device_id)
             if not isinstance(dev, dict) or dev.get("kind") != "philips_hue_bridge":
                 raise ValueError("Geen Philips Hue Bridge gevonden met dit apparaat-ID")
             if dev.get("consent_status") == "ignored":
@@ -1488,14 +1131,8 @@ class HomeProprioceptionManager(_PrivateFileStore):
                 if app_key:
                     with self._locked():
                         state = self._read_unlocked(current)
-                        cur_dev = state["devices"].get(dev_id)
-                        if isinstance(cur_dev, dict):
-                            cur_dev["consent_status"] = "approved"
-                            cur_dev["approved_ip"] = ip
-                            cur_dev["approved_port"] = port
-                            cur_dev["approved_tls"] = use_tls
-                            self._ensure_builtin_organ_unlocked(state, cur_dev, now=current)
-                            self._write_unlocked(state, current)
+                        engine().home_edit(state, dev_id, "approved", None, current, dev)
+                        self._write_unlocked(state, current)
                     self.vault.store_secret(
                         device_id=dev_id,
                         secret_value=app_key,
@@ -1518,16 +1155,9 @@ class HomeProprioceptionManager(_PrivateFileStore):
         current = _utc_now(now)
         dev_id = device_id.strip().lower()
         validate_custom_organ_ast(source_code)
-        code_sha256 = hashlib.sha256(source_code.encode("utf-8")).hexdigest()
-
+        native = engine()
         with self._locked():
-            state = self._read_unlocked(current)
-            dev = state["devices"].get(dev_id)
-            if not isinstance(dev, dict):
-                raise ValueError(f"Apparaat '{dev_id}' niet gevonden")
-            if dev.get("consent_status") != "approved":
-                raise PermissionError("Kan geen digitaal orgaan activeren zonder toestemming van het gezinshoofd")
-            dev_snapshot = dict(dev)
+            dev_snapshot = native.home_approved(self._read_unlocked(current), dev_id)
 
         summary = "AST-veiligheidspoort geslaagd en SHA-256 vastgelegd"
         if run_live_probe:
@@ -1536,35 +1166,13 @@ class HomeProprioceptionManager(_PrivateFileStore):
 
         with self._locked():
             state = self._read_unlocked(current)
-            dev_recheck = state["devices"].get(dev_id)
-            if not isinstance(dev_recheck, dict) or dev_recheck.get("consent_status") != "approved":
-                raise PermissionError("Toestemming voor apparaat is ingetrokken tijdens orgaanregistratie")
-            organ = {
-                "organ_id": f"organ_{dev_id}",
-                "device_id": dev_id,
-                "organ_type": "custom_sandbox",
-                "driver_kind": dev_recheck["kind"],
-                "status": "ready",
-                "source_code": source_code,
-                "code_sha256": code_sha256,
-                "last_checked_at": _iso(current),
-                "last_result_summary": summary,
-            }
-            state["organs"][dev_id] = organ
+            organ = native.home_register_driver(state, dev_snapshot, source_code, summary, current)
             self._write_unlocked(state, current)
         return organ
 
     def _build_pinned_channel_for_device(self, dev: dict[str, Any]) -> PinnedDeviceChannel:
         dev_id = str(dev["device_id"])
-        ip = str(dev["ip"])
-        port = int(dev.get("port") or 80)
-        use_tls = "https" in (dev.get("protocols") or []) or port in (443, 8443)
-        approved_ip = dev.get("approved_ip")
-        if approved_ip and ip != approved_ip:
-            raise PermissionError("Apparaat-IP wijkt af van het goedgekeurde IP-adres; herkoppel vereist.")
-        approved_tls = bool(dev.get("approved_tls", False))
-        if approved_tls and not use_tls:
-            raise PermissionError("TLS-verplichting voor dit apparaat geschonden; herkoppel vereist.")
+        ip, port, use_tls = engine().home_endpoint(dev)
 
         auth_header: str | None = None
         hue_key: str | None = None
@@ -1705,45 +1313,20 @@ class HomeProprioceptionManager(_PrivateFileStore):
         """Run a fast health & telemetry pulse on one approved device organ and feed Spatial Presence Field."""
         current = _utc_now(now)
         dev_id = device_id.strip().lower()
+        native = engine()
         with self._locked():
-            state = self._read_unlocked(current)
-            dev = state["devices"].get(dev_id)
-            if not isinstance(dev, dict):
-                raise ValueError(f"Apparaat '{dev_id}' niet gevonden")
-            if dev.get("consent_status") != "approved":
-                raise PermissionError(f"Apparaat '{dev_id}' is nog niet goedgekeurd door het gezinshoofd")
-            organ = state["organs"].get(dev_id)
-            if not isinstance(organ, dict):
-                organ = self._ensure_builtin_organ_unlocked(state, dev, now=current)
-                self._write_unlocked(state, current)
-            dev_snapshot = dict(dev)
-            organ_snapshot = dict(organ)
+            dev_snapshot, driver, src = native.home_poll_start(self._read_unlocked(current), dev_id, current)
 
         ip_str = str(dev_snapshot.get("ip") or "")
         if not is_safe_lan_ipv4(ip_str, allow_docker_bridge=False):
             raise ValueError(f"Onveilig apparaat-IP '{ip_str}' geweigerd tijdens orgaan-puls")
 
         t0 = time.perf_counter()
-        room_id = str(dev_snapshot.get("room_id") or "algemeen")
-        signals_ingested = 0
-
-        if organ_snapshot.get("organ_type") == "custom_sandbox":
-            src = str(organ_snapshot.get("source_code") or "")
-            if hashlib.sha256(src.encode("utf-8")).hexdigest() != organ_snapshot.get("code_sha256"):
-                raise RuntimeError("SHA-256 integriteitscontrole van digitaal orgaan gefaald")
+        samples = []
+        if src is not None:
             result = self._execute_custom_organ_source(dev_snapshot, src)
             summary = _sanitize_lan_label(str(result.get("summary") or "Custom orgaan OK"), max_len=160)
-            lqi_samples = result.get("zigbee_lqi_samples") or []
-            for sample in lqi_samples[:32]:
-                if isinstance(sample, dict) and isinstance(sample.get("lqi"), (int, float)) and not isinstance(sample.get("lqi"), bool):
-                    self.ingest_signal_sample(
-                        room_id=str(sample.get("room_id") or room_id),
-                        source_id=str(sample.get("id") or dev_id),
-                        metric_kind="zigbee_lqi",
-                        value=float(sample["lqi"]),
-                        now=current,
-                    )
-                    signals_ingested += 1
+            samples = native.home_samples(result.get("zigbee_lqi_samples"), dev_snapshot, True)
         else:
             channel = self._build_pinned_channel_for_device(dev_snapshot)
             kind = dev_snapshot.get("kind")
@@ -1752,23 +1335,7 @@ class HomeProprioceptionManager(_PrivateFileStore):
                     try:
                         zigbee = channel.request_json("GET", "/clip/v2/resource/zigbee_connectivity")
                         nodes = zigbee.get("data") or []
-                        for item in nodes[:64]:
-                            if not isinstance(item, dict):
-                                continue
-                            sig = item.get("signal_strength")
-                            if sig is None:
-                                sig = item.get("lqi")
-                            if sig is None:
-                                sig = item.get("rssi")
-                            if isinstance(sig, (int, float)) and not isinstance(sig, bool):
-                                self.ingest_signal_sample(
-                                    room_id=room_id,
-                                    source_id=str(item.get("id") or dev_id)[:36],
-                                    metric_kind="zigbee_lqi",
-                                    value=float(sig),
-                                    now=current,
-                                )
-                                signals_ingested += 1
+                        samples = native.home_samples(nodes, dev_snapshot, False)
                         summary = f"Hue Bridge v2 actief ({len(nodes)} Zigbee-knooppunten)"
                     except Exception:
                         cfg = channel.request_json("GET", "/api/config")
@@ -1792,156 +1359,35 @@ class HomeProprioceptionManager(_PrivateFileStore):
                     f"Apparaat '{dev_id}' op {ip_str} reageert momenteel niet ({type(exc).__name__})"
                 ) from exc
 
-        summary = _sanitize_lan_label(summary, max_len=160)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        self.ingest_signal_sample(
-            room_id=room_id,
-            source_id=dev_id,
-            metric_kind="wifi_rtt_ms",
-            value=elapsed_ms,
-            now=current,
-        )
-        signals_ingested += 1
-
+        # Recheck the device, consent and driver in the latest snapshot. Never
+        # commit partial readings if the household revoked or changed a binding.
         with self._locked():
             state = self._read_unlocked(current)
-            cur_dev = state["devices"].get(dev_id)
-            if isinstance(cur_dev, dict) and cur_dev.get("consent_status") == "approved":
-                if dev_id not in state["organs"]:
-                    self._ensure_builtin_organ_unlocked(state, cur_dev, now=current)
-                state["organs"][dev_id]["status"] = "ready"
-                state["organs"][dev_id]["last_checked_at"] = _iso(current)
-                state["organs"][dev_id]["last_latency_ms"] = elapsed_ms
-                state["organs"][dev_id]["last_result_summary"] = summary
-                self._write_unlocked(state, current)
-
-        return {
-            "device_id": dev_id,
-            "status": "ready",
-            "latency_ms": elapsed_ms,
-            "signals_ingested": signals_ingested,
-            "summary": summary,
-        }
+            receipt, peaks = native.home_poll_finish(
+                state, dev_snapshot, driver, samples, summary, elapsed_ms, current)
+            self._write_unlocked(state, current)
+        self._sync_pulse_from_presence(peaks, now=current)
+        return receipt
 
     # ------------------------------------------------------------------
     # 4. Safe Read-Only Snapshots & Household Turn Awareness (0 Secrets!)
     # ------------------------------------------------------------------
     def status(self, *, now: datetime | None = None) -> dict[str, Any]:
         current = _utc_now(now)
-        if not self.state_file.exists():
-            vault_meta = self.vault.list_metadata()
-            return {
-                "contract": "EvaHomeProprioceptionStatus/v1",
-                "revision": 1,
-                "last_scan_at": None,
-                "scanned_subnets": detect_default_lan_subnets(),
-                "devices": [],
-                "rooms": [],
-                "organs": [],
-                "vault_entries_count": len(vault_meta),
-            }
 
-        with self._locked():
-            state = self._read_unlocked(current)
-        vault_meta = self.vault.list_metadata()
-
-        devices_out: list[dict[str, Any]] = []
-        for dev_id, dev in sorted(state["devices"].items()):
-            if not isinstance(dev, dict):
-                continue
-            v_info = vault_meta.get(dev_id)
-            organ_info = state["organs"].get(dev_id)
-            devices_out.append(
-                {
-                    **dev,
-                    "has_credential": bool(v_info),
-                    "credential_kind": v_info["credential_kind"] if v_info else None,
-                    "organ_status": organ_info.get("status") if isinstance(organ_info, dict) else None,
-                    "organ_type": organ_info.get("organ_type") if isinstance(organ_info, dict) else None,
-                    "organ_summary": organ_info.get("last_result_summary") if isinstance(organ_info, dict) else None,
-                }
-            )
-
-        rooms_out: list[dict[str, Any]] = []
-        for room_id, raw_room in sorted(state["rooms"].items()):
-            if not isinstance(raw_room, dict):
-                continue
-            decayed = self._decay_room_unlocked(raw_room, current)
-            rooms_out.append(
-                {
-                    "room_id": room_id,
-                    "occupancy_probability": decayed["occupancy_probability"],
-                    "motion_energy": decayed["motion_energy"],
-                    "signal_variance": round(float(decayed.get("signal_variance", 0.0)), 4),
-                    "active_modalities": list(decayed.get("active_modalities") or []),
-                    "sensor_count": len(decayed.get("sources") or {}),
-                    "last_motion_at": decayed.get("last_motion_at"),
-                }
-            )
-
-        organs_out: list[dict[str, Any]] = []
-        for dev_id, org in sorted(state["organs"].items()):
-            if not isinstance(org, dict):
-                continue
-            organs_out.append(
-                {
-                    "organ_id": org.get("organ_id", f"organ_{dev_id}"),
-                    "device_id": dev_id,
-                    "organ_type": org.get("organ_type", "native_builtin"),
-                    "driver_kind": org.get("driver_kind", ""),
-                    "status": org.get("status", "ready"),
-                    "code_sha256": org.get("code_sha256", ""),
-                    "last_checked_at": org.get("last_checked_at"),
-                    "last_latency_ms": org.get("last_latency_ms"),
-                    "last_result_summary": org.get("last_result_summary", ""),
-                }
-            )
-
-        return {
-            "contract": "EvaHomeProprioceptionStatus/v1",
-            "revision": int(state.get("revision", 1)),
-            "last_scan_at": state.get("last_scan_at"),
-            "scanned_subnets": state.get("scanned_subnets") or detect_default_lan_subnets(),
-            "devices": devices_out,
-            "rooms": rooms_out,
-            "organs": organs_out,
-            "vault_entries_count": len(vault_meta),
-        }
+        if self.state_file.exists():
+            with self._locked():
+                state = self._read_unlocked(current)
+        else:
+            state = {"devices": {}, "rooms": {}, "organs": {}}
+        subnets = state.get("scanned_subnets") or detect_default_lan_subnets()
+        return engine().household_home_status(self, state, self.vault.list_metadata(), current, subnets)
 
     def build_household_awareness_note(self, *, now: datetime | None = None) -> str:
-        """Compact, zero-secret proprioception summary for household turns ONLY (never guests).
+        """Household-only summary. Never include a pending device's untrusted label."""
 
-        Security (H-04): unapproved (`pending_consent`) LAN banners/names are NEVER interpolated
-        into `self_context`, eliminating unauthenticated LAN SSDP/HTTP prompt-injection vectors.
-        """
-        st = self.status(now=now)
-        devices = st["devices"]
-        approved = [
-            _sanitize_lan_label(str(d.get("display_name") or d.get("device_id") or ""), max_len=48)
-            for d in devices
-            if d.get("consent_status") == "approved"
-        ]
-        pending = [d for d in devices if d.get("consent_status") == "pending_consent"]
-        active_rooms = [
-            f"{r['room_id']} ({int(round(r['occupancy_probability'] * 100))}%)"
-            for r in st["rooms"]
-            if float(r.get("occupancy_probability", 0.0)) >= 0.15
-        ]
-        parts: list[str] = []
-        if approved:
-            parts.append(f"Gekoppelde huisapparaten ({len(approved)}): {', '.join(approved[:6])}.")
-        if pending:
-            pending_tokens = [
-                f"{_slugify(str(d.get('kind') or 'device'), max_len=24)}@{d.get('ip', '?')}"
-                for d in pending[:4]
-            ]
-            parts.append(
-                f"Nieuw op het thuisnetwerk ontdekt ({len(pending)}, wacht op toestemming van gezinshoofd via /koppel of dashboard): "
-                f"{', '.join(pending_tokens)}."
-            )
-        if active_rooms:
-            parts.append(f"Ruimtelijk aanwezigheidsveld: {', '.join(active_rooms[:5])}.")
-        return " ".join(parts)
+        return engine().household_awareness(self.status(now=now))
 
 
 __all__ = [

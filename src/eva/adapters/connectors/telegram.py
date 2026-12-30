@@ -6,7 +6,7 @@ from eva.application.task_runtime import engine
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime  # noqa: F401 - native quote timestamps
 import hashlib
 import ipaddress
 import json
@@ -27,10 +27,10 @@ from eva.application.memory_audience import (
     memory_audience_to_wire,
 )
 from eva.application.conversation_reply import ConversationReplyContext
-from eva.adapters.connectors.printed_photo import MAX_BYTES, RETRY, printed_text, private_print
+from eva.adapters.connectors.printed_photo import MAX_BYTES, RETRY, printed_text, private_print  # noqa: F401 - native print rules
 from eva.application.telegram_ingress import (
-    safe_quotation,
-    STOP_COMMANDS,
+    safe_quotation,  # noqa: F401 - native quoting rules
+    STOP_COMMANDS,  # noqa: F401 - native quoting rules
     TELEGRAM_MAXIMUM_TEXT_CHARACTERS,
     TelegramCoreReply,
     TelegramInboundMessage,
@@ -265,26 +265,8 @@ class TelegramProactiveDelivery:
         expected_chat_id: str | None = None,
         reply_to_message_id: int | None = None,
     ) -> str:
-        if not isinstance(text, str) or not text.strip() or len(text) > 4096:
-            raise ValueError("Telegram proactive text is invalid")
-        chat_id = self._chat_id if self._recipient_resolver is None else self._recipient_resolver()
-        self._validate_private_chat(chat_id)
-        if self._chat_id is not None and self._chat_id != chat_id:
-            raise RuntimeError("configured Telegram recipient differs from verified owner")
-        if expected_chat_id is not None and expected_chat_id != chat_id:
-            raise RuntimeError("saved Telegram destination differs from verified owner")
-        payload: dict[str, object] = {
-            "chat_id": chat_id,
-            "disable_notification": silent,
-            "text": text,
-        }
-        if reply_to_message_id is not None:
-            if type(reply_to_message_id) is not int or reply_to_message_id < 1:
-                raise ValueError("Telegram reply message identity is invalid")
-            payload["reply_parameters"] = {
-                "message_id": reply_to_message_id,
-                "allow_sending_without_reply": False,
-            }
+        payload = engine().telegram_proactive(self, text, silent, expected_chat_id, reply_to_message_id)
+        chat_id = payload["chat_id"]
         result = self._api._call(
             "sendMessage",
             payload,
@@ -305,26 +287,12 @@ class TelegramProactiveDelivery:
         raw = text.encode("utf-8")
         if not text.strip() or len(raw) > 65_536:
             raise ValueError("Telegram saved document is invalid")
-        self._validate_private_chat(expected_chat_id)
-        chat_id = self._chat_id if self._recipient_resolver is None else self._recipient_resolver()
-        self._validate_private_chat(chat_id)
-        if chat_id != expected_chat_id or (self._chat_id is not None and self._chat_id != chat_id):
-            raise RuntimeError("saved Telegram destination differs from verified owner")
-        if type(reply_to_message_id) is not int or reply_to_message_id < 1:
-            raise ValueError("Telegram reply message identity is invalid")
         filename = "eva-volledig-resultaat.md"
         caption = "Het volledige opgeslagen resultaat, inclusief bronnen."
+        payload = engine().telegram_document(self, expected_chat_id, reply_to_message_id, caption)
+        chat_id = payload["chat_id"]
         result = self._api._call(
-            "sendDocument",
-            {
-                "chat_id": chat_id,
-                "disable_notification": True,
-                "caption": caption,
-                "reply_parameters": {
-                    "message_id": reply_to_message_id,
-                    "allow_sending_without_reply": False,
-                },
-            },
+            "sendDocument", payload,
             timeout_seconds=self._timeout,
             maximum_response_bytes=65_536,
             document=(filename, raw),
@@ -340,55 +308,18 @@ class TelegramProactiveDelivery:
 def _private_quotation(message: dict, bot_id: str | None) -> ConversationReplyContext | None:
     """Read plain, same-dialogue replies only. A quote never provides an identity."""
     source = native_text().telegram_reply_source(message, bot_id)
-    if source is None:
-        return None
-    sender, author = message["from"]["id"], source["from"]
-    number, date, text = source["message_id"], source["date"], source.get("text")
-    if source.get("photo"):
-        if not author["is_bot"] or not bot_id or not isinstance(source["photo"], list) or message.get("quote"):
-            return None
-        from eva.operations.camera_photo_receipts import photo_reference
-        text = photo_reference(source, bot_id)
-    if not isinstance(text, str) or not text.strip() or len(text) > 4096 or not safe_quotation(text):
-        return None
-    quote = message.get("quote")
-    if quote is not None and (not isinstance(quote, dict) or not isinstance(quote.get("text"), str)
-                              or not quote["text"].strip() or quote["text"] not in text):
-        return None
     try:
-        # A manually selected passage is the only content requested.
-        selected = quote["text"] if quote else None
-        if author["is_bot"] and text.startswith("Somtoday  ·  "):
-            # A normal reply never forwards a full school report. Only a
-            # deliberate quotation from the non-results section is eligible.
-            if not selected or selected not in text.partition("RESULTATEN PER VAK")[0]:
-                return None
-        if selected and not safe_quotation(selected):
-            return None
-        return ConversationReplyContext(f"telegram:{sender}:{number}", selected or text,
-            datetime.fromtimestamp(date, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            selection=selected)
+        return engine().telegram_quote(globals(), message, source, bot_id)
     except (ValueError, OverflowError, OSError):
         return None
 
 
+_CODEX_EXPLICIT = re.compile(r"^\s*/codex(?:\s|@|$)", re.I)
+_CODEX_MENTION = re.compile(r"\bcodex(?:sessies?|gesprek(?:ken)?|chats?|project(?:en)?)?\b", re.I)
+
+
 def _telegram_content(message: dict, bot_id: str | None, plain: bool):
-    ref = private_print(message)
-    text = message["caption"].strip() if ref else message.get("text")
-    quote = _private_quotation(message, bot_id)
-    if (isinstance(text, str) and not plain
-            and (re.match(r"^\s*/codex(?:\s|@|$)", text, re.I) or
-                 (quote is None and re.search(
-                     r"\bcodex(?:sessies?|gesprek(?:ken)?|chats?|project(?:en)?)?\b", text, re.I)))):
-        # Metadata lost on a forward must never turn it into a new owner instruction.
-        # A retained quotation disqualifies a conversational turn at the tool boundary.
-        text, quote = "/codex", None
-    # If privacy checks removed the quote, remember only that this
-    # control had a target. It must not turn into a general stop.
-    unresolved_stop = (quote is None and isinstance(text, str)
-        and text.strip().casefold() in STOP_COMMANDS
-        and any(message.get(key) is not None for key in ("reply_to_message", "external_reply", "quote")))
-    return text if isinstance(text, str) else None, quote, ref, unresolved_stop
+    return engine().telegram_content(globals(), message, bot_id, plain)
 
 
 class TelegramPollingSession:
@@ -705,24 +636,7 @@ class TelegramBotApiAdapter:
     ) -> str | None:
         """Send a private Telegram message with inline keyboard buttons and return verified receipt."""
         clean_chat = str(chat_id or "").strip()
-        if not clean_chat or not (clean_chat.isascii() and clean_chat.isdigit() and int(clean_chat) > 0) or not text.strip():
-            raise ValueError("Telegram inline message requires a positive private chat_id and text")
-        keyboard = [
-            [
-                {"text": str(btn["text"])[:64], "callback_data": str(btn["callback_data"])[:64]}
-                for btn in row
-                if isinstance(btn, dict) and btn.get("text") and btn.get("callback_data")
-            ]
-            for row in buttons
-        ]
-        keyboard = [row for row in keyboard if row]
-        payload: dict[str, object] = {
-            "chat_id": clean_chat,
-            "text": text[:TELEGRAM_MAXIMUM_TEXT_CHARACTERS],
-            "disable_notification": bool(disable_notification),
-        }
-        if keyboard:
-            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        payload = engine().telegram_inline(clean_chat, text, buttons, bool(disable_notification))
         result = self._call("sendMessage", payload, maximum_response_bytes=65_536)
         if not isinstance(result, dict):
             return None
@@ -866,15 +780,9 @@ class LivingCoreTurnHttpAdapter:
         principal_id: str,
         audience: MemoryAudience,
     ) -> None:
-        payload, conversation_id, _ = self._turn_request(
-            message, principal_id=principal_id, audience=audience
-        )
-        if stop_message.chat_id != message.chat_id or stop_message.sender_id != message.sender_id:
-            raise ValueError("stop sender differs")
-        _, _, stop_id = self._turn_request(stop_message, principal_id=principal_id, audience=audience)
-        decoded_payload = json.loads(payload)
-        decoded_payload["stop_request_message_id"] = stop_id
-        payload = json.dumps(decoded_payload).encode()
+        native = engine()
+        payload, conversation_id, stop_id = native.telegram_stop_payload(
+            native, self, message, stop_message, principal_id, audience, memory_audience_to_wire)
         request = urllib_request.Request(
             self._url.removesuffix("/respond") + "/stop",
             data=payload,
@@ -884,20 +792,7 @@ class LivingCoreTurnHttpAdapter:
         try:
             with urllib_request.urlopen(request, timeout=self._timeout) as response:
                 raw = response.read(2049)
-            decoded = json.loads(raw)
-            if (
-                len(raw) > 2048
-                or not isinstance(decoded, dict)
-                or set(decoded)
-                != {"contract", "conversation_id", "message_id", "stop_request_message_id"}
-                or decoded["contract"] != "EvaTurnStop/v1"
-                or decoded["conversation_id"] != conversation_id
-                or decoded["stop_request_message_id"] != stop_id
-                or not isinstance(decoded["message_id"], str)
-                or not decoded["message_id"].startswith(conversation_id + ":")
-                or len(decoded["message_id"]) > 240
-            ):
-                raise ValueError("stop receipt differs")
+            native.telegram_stop_proof(raw, conversation_id, stop_id)
         except (TimeoutError, error.URLError, ValueError, UnicodeDecodeError) as exc:
             raise RuntimeError("Living Core stop was not confirmed") from exc
 
@@ -921,72 +816,15 @@ class LivingCoreTurnHttpAdapter:
             },
             method="POST",
         )
-        final: TelegramCoreReply | None = None
-        raw_visible = ""
-        visible = ""
-        total_bytes = 0
-        event_count = 0
+        stream = engine().TelegramStream(strict=True)
         try:
             with urllib_request.urlopen(request, timeout=self._timeout) as response:
-                if response.headers.get_content_type() != "application/x-ndjson":
-                    raise RuntimeError("Living Core conversation stream type differs")
-                while raw := response.readline(65_537):
-                    total_bytes += len(raw)
-                    event_count += 1
-                    if len(raw) > 65_536 or total_bytes > 131_072 or event_count > 1_024:
-                        raise RuntimeError("Living Core conversation stream is too large")
-                    try:
-                        decoded = json.loads(raw)
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        raise RuntimeError("Living Core conversation stream is invalid") from exc
-                    if not isinstance(decoded, dict):
-                        raise RuntimeError("Living Core conversation stream is invalid")
-                    contract = decoded.get("contract")
-                    if contract == "EvaTextDelta/v1":
-                        delta = decoded.get("text")
-                        if (
-                            set(decoded) != {"contract", "text"}
-                            or not isinstance(delta, str)
-                            or not delta
-                            or final is not None
-                        ):
-                            raise RuntimeError("Living Core conversation delta is invalid")
-                        raw_visible += delta
-                        unbounded = raw_visible.strip()
-                        telegram_text = (
-                            unbounded[:-1]
-                            if len(unbounded) == TELEGRAM_MAXIMUM_TEXT_CHARACTERS
-                            else _fit_telegram_text(unbounded)
-                        )
-                        if not telegram_text.startswith(visible):
-                            raise RuntimeError("Living Core conversation stream is not append-only")
-                        safe_delta = telegram_text[len(visible) :]
-                        if safe_delta:
-                            on_delta(safe_delta)
-                            visible = telegram_text
-                    elif contract == "EvaInternalGroundedReply/v1":
-                        if final is not None:
-                            raise RuntimeError("Living Core conversation stream has two finals")
-                        final = self._decode_reply(decoded, conversation_id, message_id)
-                    elif contract == "EvaTextStreamError/v1":
-                        raise RuntimeError("Living Core conversation stream failed")
-                    else:
-                        raise RuntimeError("Living Core conversation stream contract differs")
+                final = stream.consume(self, response, conversation_id, message_id, on_delta)
         except (TimeoutError, error.URLError) as exc:
             raise RuntimeError("Living Core conversation stream failed") from exc
-        if final is None:
-            raise RuntimeError("Living Core conversation stream has no final reply")
         telegram_final = self._telegram_reply(final)
-        if raw_visible:
-            raw_final = raw_visible.strip()
-            expected = _fit_telegram_text(raw_final)
-            if final.text != raw_final or not expected.startswith(visible):
-                raise RuntimeError("Living Core conversation stream final differs")
-            if telegram_final.text != expected:
-                raise RuntimeError("Living Core Telegram rendering differs")
-            final_delta = expected[len(visible) :]
-            if final_delta:
-                on_delta(final_delta)
+        if tail := stream.verify(final.text, telegram_final.text):
+            on_delta(tail)
         return telegram_final
 
     def _turn_request(
@@ -1015,20 +853,11 @@ class LivingCoreTurnHttpAdapter:
 
     @staticmethod
     def _telegram_reply(reply: TelegramCoreReply) -> TelegramCoreReply:
-        text = _fit_telegram_text(reply.text)
-        return TelegramCoreReply(
-            reply.conversation_id,
-            reply.message_id,
-            text,
-            hashlib.sha256(text.encode()).hexdigest(),
-        )
+        return engine().telegram_fitted(globals(), reply, reply.text, {})
 
 
 def _fit_telegram_text(text: str) -> str:
-    canonical = text.strip()
-    if len(canonical) <= TELEGRAM_MAXIMUM_TEXT_CHARACTERS:
-        return canonical
-    return canonical[: TELEGRAM_MAXIMUM_TEXT_CHARACTERS - 1] + "…"
+    return engine().telegram_fit(text)
 
 
 __all__ = [

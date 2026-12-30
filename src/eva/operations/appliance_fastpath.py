@@ -18,6 +18,7 @@ from typing import Any, Mapping
 import urllib.request
 import zipfile
 
+from eva.adapters.local_tokenizer import native_text
 from eva.adapters.connectors.home_assistant_rooms import (
     ROOM_SYNONYMS as _ROOM_SYNONYMS,
     detect_room_in_text,
@@ -48,84 +49,16 @@ _WEATHER_STATE_NL: dict[str, str] = {
 }
 
 _WAKE_CONTEXT_NL = "zet de opties op een rij, ik wil ermee verder"
-_WAKE_ECHO_NL = ("luister naar mijn vraag of opdracht", "zet de opties op een rij", "ik wil ermee verder")
-
-
-def _wake_prompt_echo(text: str) -> bool:
-    folded = re.sub(r"[^a-z]+", " ", text.casefold())
-    return any(part in folded for part in _WAKE_ECHO_NL)
-
-
-_WAKE_CONFLICT = re.compile(r"\b(?:even|geven|leven|zeven|emma|evert|heet|zei|zeg|zei[dt]|zeggen|roep|noem)\b"
-                 r"|.+\b(?:hey|hé|hee|hoi|hallo|hej|he|hei)\s+eva\b", re.I)
-
-
-def _wake_retry_audio(pcm: bytes, text: str, reason: str, pair: bool) -> str:
-    """Remove only a quiet lead-in. Never fish for a name later in a sentence."""
-    if len(pcm) < 32000 or len(pcm) > (160000 if pair else 96000):
-        return ""
-    if _WAKE_CONFLICT.search(text):
-        return ""
-    if reason == "greeting-miss":
-        # The lead-in itself can obscure both the first syllable and the
-        # independent phonetic match. Require corroboration after the retry.
-        if not re.match(r"^(?:(?:hier|wie)[ ,.-]+)?(?:eva|ewa|hee?va|heyeva|héva)\b", text, re.I):
-            return ""
-    elif reason == "name-miss":
-        # No retry for a different name, a quote or 'even'.
-        if not re.fullmatch(r"(?:h[eéè]+y?|hei|hoi|hallo|hai|hij|hi|ey)[\s,.:;!?-]+(?:[eé]+|ef|ev|e-v|éva|efa|eeva)?[\s,.:;!?-]*", text, re.I):
-            return ""
-    else:
-        return ""
-    from eva.operations.native_rust_bridge import peak_s16le
-    # UniFi retains 400 ms before onset. Keep a 10 ms margin and recheck
-    # the complete utterance, never a partial command.
-    lead = 390 * 16 * 2
-    peak = peak_s16le(pcm[lead:])
-    if peak < 900 or peak_s16le(pcm[:lead]) * 4 > peak:
-        return ""
-    return base64.b64encode(pcm[lead:] + bytes(9600)).decode("ascii")
-
-
-def _dutch_opening(text: str, acoustic_pair: bool) -> tuple[bool, str, str]:
-    """Only a sentence-initial greeting. Never add a guessed device command."""
-    if _SLEEP_RE.search(text):
-        return False, "", "sleep"
-    text = text.lstrip(" ….,!?«“\"-")
-    start = re.match(r"^(?:h[eéè]+y?|hei|hoi|hallo|hai|hij|hi|ey)[\s,.:;!?-]+", text, re.I)
-    rest = text[start.end():] if start else ""
-    if start and (name := re.match(r"^(?:eva|ewa|e[ -]va)\b[\s,!.:?-]*(.*)$", rest, re.I)):
-        return True, name.group(1).strip(), "confirmed"
-    if acoustic_pair:
-        # Constrained recognition alone can turn unrelated names into Eva.
-        regional = re.match(r"^(?:hej|hèj|héj|ei)[\s,.:;!?-]+(?:eva|ewa)\b[\s,!.:?-]*(.*)$", text, re.I)
-        phonetic = re.match(r"^(?:efa|efer|eeva|ava|iva|éva)\b[\s,!.:?-]*(.*)$", rest, re.I)
-        fused = re.match(r"^(?:heyeva|heva|heeva|heyva|héva)\b[\s,!.:?-]*(.*)$", text, re.I)
-        clipped = re.match(r"^(?:eva|ewa|éva)\b[\s,!.:?-]*(.*)$", text, re.I)
-        if hit := regional or phonetic or fused or clipped:
-            return True, hit.group(1).strip(), "corroborated"
-    return False, "", "empty" if not text else "name-miss" if start else "greeting-miss"
-
-
-_WAKE_RE = re.compile(
-    r"(?:^|\b)(?:h[eéè]y?|hee|hei|hij|hi|ey|ei|hoi|hallo|dag|lieve|luister|ok[eé])[\s,.:;-]+(?:eva|efa)\b[\s,!.:?-]*(.*)$",
-    re.IGNORECASE,
-)
-_SLEEP_RE = re.compile(
-    r"\b(?:stop\s+eva|slaap\s+lekker(?:\s+eva)?|tot\s+zo(?:\s+eva)?|pauzeer\s+eva|welterusten\s+eva)\b",
-    re.IGNORECASE,
-)
 
 # Isolated persistent subprocess script preferring local `faster-whisper` (base int8, 0 cloud tokens)
 # with clean fallback to `vosk` when `faster_whisper` is not installed.
 _VOSK_WORKER_SCRIPT = r"""
-import base64
 import json
 import os
 import sys
 
 from eva.operations.native_rust_bridge import native_whisper_input
-from eva_text_rs import pcm_wake
+from eva_text_rs import pcm_wake, decoder_input, whisper_text, vosk_result
 
 
 vosk_model_path = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -162,10 +95,13 @@ try:
         except Exception:
             whisper_model = None
     if whisper_model is None:
-        whisper_model = WhisperModel(
-            "base", device="cpu", compute_type="int8", cpu_threads=threads,
-            download_root=whisper_dir or None,
-        )
+        # No network metadata lookup on each restart. A missing or incomplete
+        # model still uses the normal installer/download path once.
+        cpu = dict(device="cpu", compute_type="int8", cpu_threads=threads, download_root=whisper_dir or None)
+        try:
+            whisper_model = WhisperModel("base", local_files_only=True, **cpu)
+        except (OSError, ValueError, RuntimeError):
+            whisper_model = WhisperModel("base", **cpu)
         engine_name = "faster-whisper-base"
     np_mod = _np
 except Exception:
@@ -194,18 +130,11 @@ def acoustic_pair(pcm):
         return False
     try:
         from vosk import KaldiRecognizer
-        greetings = ("he", "hee", "hey", "hoi", "hallo", "hé", "hè", "hei", "hi", "ey")
-        grammar = [word + " eva" for word in greetings] + [
-            "hey emma", "ik heet eva", "even wachten", "geven", "leven", "zeven", "[unk]",
-            "hey evert", "hey ever", "hey even", "zei eva", "zeg eva",
-        ]
-        pair = KaldiRecognizer(pair_model, 16000, json.dumps(grammar, ensure_ascii=False))
+        from eva_text_rs import pronunciation_grammar, pronunciation_pair
+        pair = KaldiRecognizer(pair_model, 16000, pronunciation_grammar())
         pair.SetWords(True)
         pair.AcceptWaveform(pcm[:72000])
-        words = json.loads(pair.FinalResult()).get("result") or []
-        return (len(words) >= 2 and words[0]["word"] in greetings
-                and words[1]["word"] == "eva" and words[1]["conf"] >= 0.8
-                and words[0]["start"] < 0.85 and words[1]["end"] <= 2.0)
+        return pronunciation_pair(pair.FinalResult())
     except Exception:
         return False
 
@@ -237,131 +166,52 @@ if whisper_model is None:
 sys.stdout.write(json.dumps({"ready": True, "engine": engine_name}) + "\n")
 sys.stdout.flush()
 
-for raw_line in sys.stdin:
-    line = raw_line.strip()
-    if not line:
-        continue
-    try:
-        req = json.loads(line)
-        pcm = base64.b64decode(req.get("pcm_b64") or "")
-        direct = None
-        if whisper_model is not None and not req.get("check_pair"):
-            direct = native_whisper_input(pcm)
-        if direct is not None:
-            raw_peak = direct[1]
-        else:
-            pcm, raw_peak = _normalize_far_field_pcm16(pcm)
-        if whisper_model is not None and np_mod is not None:
-            # Guard against Whisper prompt-echo hallucinations on pure silence/hum
-            # Only a neutral wake probe following Rust speech detection may
-            # use normalized quiet audio. Never relax normal transcription.
-            quiet_wake = (req.get("check_pair") is True and engine_name == "faster-whisper-cuda"
-                          and raw_peak >= 320)
-            if raw_peak < 900 and not quiet_wake:
-                sys.stdout.write(
-                    json.dumps(
-                        {"ok": True, "engine": engine_name, "grammar_text": "", "eva_conf": 0.0, "full_text": ""}
-                    )
-                    + "\n"
-                )
-                sys.stdout.flush()
-                continue
-            if direct is not None:
-                audio_f32 = np_mod.frombuffer(direct[0], dtype=np_mod.float32)
-            else:
-                n_b = len(pcm) - (len(pcm) % 2)
-                audio_f32 = np_mod.frombuffer(pcm[:n_b], dtype=np_mod.int16).astype(np_mod.float32) / 32768.0
-            is_full_transcribe = req.get("mode") == "transcribe"
-            req_lang = str(req.get("language") or "nl").strip().lower()[:4] or "nl"
-            req_prompt = str(
-                req.get("initial_prompt")
-                or ("Nederlands gesprek met Eva." if is_full_transcribe else "Nederlands gesprek met Eva, niet even.")
-            ).strip()
-            segs, _ = whisper_model.transcribe(
-                audio_f32,
-                language=req_lang,
-                beam_size=2 if is_full_transcribe else 1,
-                best_of=1,
-                temperature=0.0,
-                without_timestamps=True,
-                max_new_tokens=160 if is_full_transcribe else 32,
-                vad_filter=False,
-                condition_on_previous_text=False,
-                initial_prompt=None if engine_name == "faster-whisper-cuda" else req_prompt,
-            )
-            parts = []
-            for seg in segs:
-                if float(getattr(seg, "no_speech_prob", 0.0)) > 0.72:
-                    continue
-                if float(getattr(seg, "avg_logprob", 0.0)) < -1.45:
-                    continue
-                t = (getattr(seg, "text", "") or "").strip()
-                if t:
-                    parts.append(t)
-            full_text = " ".join(parts).strip()
-            has_eva = "eva" in full_text.lower()
-            sys.stdout.write(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "engine": engine_name,
-                        "grammar_text": "",
-                        "eva_conf": 0.95 if has_eva else 0.0,
-                        "acoustic_pair": bool(req.get("check_pair")) and acoustic_pair(pcm),
-                        "quiet_wake": quiet_wake and raw_peak < 900,
-                        "full_text": full_text,
-                    }
-                )
-                + "\n"
-            )
-            sys.stdout.flush()
-            continue
-
-        assert rec_full is not None and rec_gram is not None
-        if req.get("mode") == "transcribe":
-            rec_full.Reset()
-            rec_full.AcceptWaveform(pcm)
-            full_res = json.loads(rec_full.FinalResult() or "{}")
-            full_text = (full_res.get("text") or "").strip()
-            sys.stdout.write(json.dumps({"ok": True, "engine": engine_name, "full_text": full_text}) + "\n")
-            sys.stdout.flush()
-            continue
-
-        rec_gram.Reset()
-        rec_gram.AcceptWaveform(pcm)
-        gram_res = json.loads(rec_gram.FinalResult() or "{}")
-        gram_text = (gram_res.get("text") or "").strip()
-        words = gram_res.get("result") or []
-        eva_confs = [float(w.get("conf", 0.0)) for w in words if w.get("word") == "eva"]
-        best_eva_conf = max(eva_confs) if eva_confs else 0.0
-
-        full_text = ""
-        if (best_eva_conf >= 0.35 and "eva" in gram_text.split()) or raw_peak >= 3500:
-            rec_full.Reset()
-            rec_full.AcceptWaveform(pcm)
-            full_res = json.loads(rec_full.FinalResult() or "{}")
-            full_text = (full_res.get("text") or "").strip()
-
-        sys.stdout.write(
-            json.dumps(
-                {
-                    "ok": True,
-                    "engine": engine_name,
-                    "grammar_text": gram_text,
-                    "eva_conf": round(best_eva_conf, 3),
-                    "full_text": full_text,
-                }
-            )
-            + "\n"
+def process(line):
+    pcm, full, check_pair, language, prompt = decoder_input(line)
+    direct = native_whisper_input(pcm) if whisper_model is not None and not check_pair else None
+    if direct is not None:
+        raw_peak = direct[1]
+    else:
+        pcm, raw_peak = _normalize_far_field_pcm16(pcm)
+    result = {"ok": True, "engine": engine_name, "full_text": ""}
+    if whisper_model is not None:
+        cuda = engine_name == "faster-whisper-cuda"
+        # Only a neutral check after native VAD can pass quiet audio.
+        quiet = check_pair and cuda and 320 <= raw_peak < 900
+        result.update(grammar_text="", eva_conf=0.0)
+        if raw_peak < 900 and not quiet:
+            return result
+        samples = (np_mod.frombuffer(direct[0], dtype=np_mod.float32) if direct is not None else
+                   np_mod.frombuffer(pcm, dtype="<i2", count=len(pcm)//2).astype(np_mod.float32) / 32768.0)
+        segments, _ = whisper_model.transcribe(
+            samples, language=language, beam_size=2 if full else 1, best_of=1, temperature=0.0,
+            without_timestamps=True, max_new_tokens=160 if full else 32, vad_filter=False,
+            condition_on_previous_text=False, initial_prompt=None if cuda else prompt,
         )
-        sys.stdout.flush()
+        text = whisper_text(segments)
+        result.update(full_text=text, eva_conf=0.95 if "eva" in text.lower() else 0.0,
+                      acoustic_pair=check_pair and acoustic_pair(pcm), quiet_wake=quiet)
+    else:
+        if not full:
+            rec_gram.Reset()
+            rec_gram.AcceptWaveform(pcm)
+            grammar, score, full = vosk_result(rec_gram.FinalResult() or "{}", raw_peak)
+            result.update(grammar_text=grammar, eva_conf=round(score, 3))
+        if full:
+            rec_full.Reset()
+            rec_full.AcceptWaveform(pcm)
+            result["full_text"] = (json.loads(rec_full.FinalResult() or "{}").get("text") or "").strip()
+    return result
+
+
+for line in sys.stdin:
+    try:
+        if line.strip():
+            print(json.dumps(process(line)), flush=True)
     except Exception as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
-        sys.stdout.flush()
+        print(json.dumps({"ok": False, "error": str(exc)}), flush=True)
     finally:
-        # The input loop blocks between requests. Even a silent request can
-        # own a full-size float buffer or an exhausted decoder generator.
-        audio_f32 = direct = segs = seg = pcm = req = raw_line = line = None
+        line = None
 """
 
 
@@ -401,9 +251,18 @@ class LocalDutchWakeWordDaemon:
         self._last_used_mono = 0.0
         self._stt_last_used_mono = 0.0
         self._stt_engine = ""
-        self._keep_stt_ready = auto_warm and bool(
+        self._prewarm_stt = auto_warm and bool(
             os.environ.get("EVA_WALL_WHISPER_MODEL") or os.environ.get("EVA_WARM_LOCAL_STT") == "1"
         )
+        # Keep explicit always-warm installations compatible. A positive
+        # site-specific limit retains the initial warm-up but bounds idle RAM.
+        try:
+            idle = int(os.environ.get("EVA_LOCAL_STT_IDLE_SECONDS", "0"))
+        except ValueError:
+            idle = 0
+        if 1 <= idle <= 86400:
+            self.STT_IDLE_REAP_SECONDS = float(idle)
+        self._keep_stt_ready = self._prewarm_stt and not 1 <= idle <= 86400
         self._reaper_running = False
         self._closed = False
         if auto_warm and os.name != "nt":
@@ -429,9 +288,9 @@ class LocalDutchWakeWordDaemon:
         with self._lock:
             if self._closed:
                 return
-            if not self._keep_stt_ready or self._rust_assets_ready():
+            if not self._prewarm_stt or self._rust_assets_ready():
                 self._ensure_worker_locked()
-            if self._keep_stt_ready:
+            if self._prewarm_stt:
                 self._ensure_stt_worker_locked()
 
     def close(self) -> None:
@@ -595,6 +454,7 @@ class LocalDutchWakeWordDaemon:
             proc, engine = self._start_worker(cmd, "rust-sherpa-kws-3.3m")
             if proc is not None:
                 self._proc = proc
+                self._last_used_mono = time.monotonic()
                 self._available = True
                 self._engine_name = engine
                 self._ensure_reaper_locked()
@@ -616,11 +476,13 @@ class LocalDutchWakeWordDaemon:
             if self._stt_proc.poll() is None:
                 return self._stt_proc
             self._terminate_proc(self._stt_proc)
+            self._stt_proc = None
             self._wake_uses_stt = False
         proc, self._stt_engine = self._spawn_python_worker_locked()
         self._stt_proc = proc
         if proc is not None:
-            if self._keep_stt_ready:
+            self._stt_last_used_mono = time.monotonic()
+            if self._prewarm_stt:
                 print(f"Eva local speech ready engine={self._stt_engine}", flush=True)
             self._ensure_reaper_locked()
         return proc
@@ -702,7 +564,7 @@ class LocalDutchWakeWordDaemon:
                 "engine": "silero-vad-gate",
                 "latency_ms": round((time.monotonic() - t0) * 1000),
             }
-        send_b64 = base64.b64encode(trimmed_pcm).decode("ascii") if trimmed_pcm and trimmed_pcm != raw_pcm else clean_b64
+        send_b64 = base64.b64encode(trimmed_pcm or raw_pcm).decode("ascii")
 
         with self._lock:
             proc = self._ensure_worker_locked()
@@ -721,145 +583,16 @@ class LocalDutchWakeWordDaemon:
             if res is None:
                 return {"ok": False, "detected": False, "latency_ms": round((time.monotonic() - t0) * 1000)}
 
-        latency_ms = round((time.monotonic() - t0) * 1000)
-        if "detected" in res:
-            detected = bool(res.get("detected"))
-            remainder = str(res.get("remainder_nl") or "").strip()
-            # Match the original Rust wake route. Only a literal name in an
-            # opening can skip the second decoder. Never use partial text as an action.
-            if prefix and res.get("ok") and detected and res.get("vad") and not res.get("sleep_requested") and (
-                res.get("keyword_id") in {"hey_eva", "he_eva", "hoi_eva", "hallo_eva"}
-            ):
-                return {"ok": True, "detected": True, "engine": "rust-prefix",
-                        "wake_phrase": "hé eva", "remainder_nl": "", "sleep_requested": False,
-                        "latency_ms": latency_ms}
-            buffer_opening = False
-            dutch_gpu = self._stt_engine == "faster-whisper-cuda"
-            if ((not detected or dutch_gpu) and res.get("ok") and res.get("vad") is True
-                    and not res.get("sleep_requested") and (language or "nl").split("-")[0].lower() == "nl"):
-                # The English keyword spotter can miss a clearly spoken Dutch greeting.
-                # Never prime this independent decoder with the name it must verify.
-                probe = self.transcribe_pcm16_b64(clean_b64, neutral=True)
-                text = str(probe.get("transcript") or "").strip()
-                pair = bool(probe.get("acoustic_pair"))
-                found, words, reason = _dutch_opening(text, pair or detected)
-                if dutch_gpu and not prefix and not found and probe.get("ok"):
-                    retry = _wake_retry_audio(raw_pcm, text, reason, pair)
-                    if retry:
-                        second = self.transcribe_pcm16_b64(retry, neutral=True)
-                        exact, _, _ = _dutch_opening(str(second.get("transcript") or ""), False)
-                        if exact and second.get("ok") and (pair or second.get("acoustic_pair")):
-                            # Only the activation is confirmed. Never act on a retry transcript.
-                            found, words, reason, buffer_opening = True, "", "corroborated", True
-                # Keep the original keyword hit when a second acoustic check agrees,
-                # even if free-form transcription omitted the greeting. A quoted
-                # wake, another name, sleep or an explicit near miss never qualifies.
-                literal = res.get("keyword_id") in {"hey_eva", "he_eva", "hoi_eva", "hallo_eva"}
-                conflict = _WAKE_CONFLICT.search(text)
-                if (dutch_gpu and not prefix and not found and detected and (pair or literal)
-                        and reason in {"empty", "greeting-miss"} and not conflict):
-                    found, words, reason = True, "", "corroborated"
-                    buffer_opening = True
-                # The English spotter also fires on "even" or a quoted greeting.
-                # A full Dutch decode can veto those without triggering a turn.
-                if probe.get("quiet_wake") and not (pair or (detected and literal)):
-                    found, reason = False, "quiet-unconfirmed"
-                if dutch_gpu:
-                    detected, remainder = False, ""
-                backend = "gpu" if dutch_gpu else "local"
-                if probe.get("ok") and found:
-                    res = dict(res, engine=f"nl-{backend}-{reason}", wake_phrase="hé eva")
-                    detected, remainder = True, words
-                else:
-                    res = dict(res, engine=f"nl-{backend}-{reason}" + ("-pair" if pair else ""))
-                latency_ms = round((time.monotonic() - t0) * 1000)
-            elif detected and not remainder:
-                kw_end_ms = int(res.get("keyword_end_ms") or 0)
-                dur_ms = int(res.get("audio_duration_ms") or (len(raw_pcm) * 1000 // 32000))
-                if dur_ms - kw_end_ms >= 420:
-                    start_ms = max(0, kw_end_ms - 120)
-                    start_byte = (start_ms * 32) & ~1
-                    tail_pcm = raw_pcm[start_byte:]
-                    has_tail, _ = self._silero_vad_trim_pcm16(tail_pcm)
-                    if has_tail and len(tail_pcm) >= 6400:
-                        # A keyword timestamp is approximate. Keep the first verb intact by
-                        # decoding the whole local opening, stripping only a verified prefix.
-                        match = None
-                        if (language or "nl").split("-")[0].lower() == "nl" and 0 < kw_end_ms <= 2000:
-                            opening = self.transcribe_pcm16_b64(clean_b64, wake_context=True)
-                            if opening.get("ok"):
-                                match = _WAKE_RE.match(str(opening.get("transcript") or ""))
-                        cand = match.group(1).strip() if match else ""
-                        # If the contextual decoder heard only the greeting or echoed
-                        # its prompt, retry actual speech beyond the keyword locally.
-                        if len(cand) < 3 or _wake_prompt_echo(cand):
-                            cand = ""
-                            if not match or self._silero_vad_trim_pcm16(raw_pcm[kw_end_ms * 32:])[0]:
-                                stt = self.transcribe_pcm16_b64(base64.b64encode(tail_pcm).decode("ascii"))
-                                cand = str(stt.get("transcript") or "").strip() if stt.get("ok") else ""
-                                cand = re.sub(r"^(?:h[eé]y?|hoi|hallo|ok[eé])?\s*(?:eva|efa)\b[\s,!.:?-]*", "", cand, flags=re.IGNORECASE).strip()
-                        if len(cand) >= 3 and not _wake_prompt_echo(cand):
-                            remainder = cand
-                            latency_ms = round((time.monotonic() - t0) * 1000)
-            return {
-                "ok": bool(res.get("ok", True)),
-                "detected": detected,
-                **({"buffer_opening": True} if buffer_opening and detected else {}),
-                "engine": str(res.get("engine") or getattr(self, "_engine_name", "rust-sherpa-kws-3.3m")),
-                "wake_phrase": str(res.get("wake_phrase") or "") if detected else "",
-                "remainder_nl": remainder,
-                "sleep_requested": bool(res.get("sleep_requested")),
-                "latency_ms": latency_ms,
-            }
-
-        gram_text = str(res.get("grammar_text") or "").replace("[unk]", "").strip()
-        gram_text = re.sub(r"\s+", " ", gram_text)
-        eva_conf = float(res.get("eva_conf") or 0.0)
-        full_text = str(res.get("full_text") or "").strip()
-
-        if eva_conf >= 0.58 and (_SLEEP_RE.search(gram_text) or _SLEEP_RE.search(full_text)):
-            return {
-                "ok": True,
-                "detected": False,
-                "sleep_requested": True,
-                "transcript": full_text or gram_text,
-                "latency_ms": latency_ms,
-            }
-
-        # Match Dutch wake phrase in either grammar decode OR full Dutch decode (handles "hij eva", "hee eva",
-        # one-breath "Hey Eva, doe dit of dat", and utterance-initial "Eva ..."), while vetoing "even" false positives!
-        gram_has_wake = bool(_WAKE_RE.search(gram_text)) and eva_conf >= 0.45
-        full_has_wake = bool(_WAKE_RE.search(full_text)) or bool(
-            re.match(r"^eva\b", full_text, re.IGNORECASE)
+        # Decode complete Dutch openings only when required. Never submit the
+        # prefix or the words from a pronunciation retry as a command.
+        result = native_text().wake_result(
+            res, raw_pcm, clean_b64, self.transcribe_pcm16_b64,
+            (language or "nl").split("-", 1)[0].lower() == "nl",
+            self._stt_engine == "faster-whisper-cuda", prefix,
+            getattr(self, "_engine_name", "rust-sherpa-kws-3.3m" if "detected" in res else "local"),
         )
-        words = re.findall(r"[a-z]+", full_text.lower()) if full_text else []
-        full_veto = bool(
-            words
-            and "eva" not in words
-            and "efa" not in words
-            and "even" in words
-        )
-        detected = (gram_has_wake or full_has_wake) and not full_veto
-        wake_phrase_matched = (
-            gram_text if gram_has_wake else ("eva" if full_has_wake else "")
-        )
-        remainder = ""
-        if detected and full_text:
-            m = re.search(r"\b(?:eva|efa)\b[\s,!.:?-]*(.*)$", full_text, re.IGNORECASE)
-            if m:
-                cand_rem = m.group(1).strip()
-                if len(cand_rem) >= 3:
-                    remainder = cand_rem
-
-        return {
-            "ok": True,
-            "detected": detected,
-            "engine": str(res.get("engine") or getattr(self, "_engine_name", "local")),
-            "wake_phrase": wake_phrase_matched if detected else "",
-            "remainder_nl": remainder,
-            "sleep_requested": False,
-            "latency_ms": latency_ms,
-        }
+        result["latency_ms"] = round((time.monotonic() - t0) * 1000)
+        return result
 
     def transcribe_pcm16_b64(self, audio_pcm_b64: str, *, wake_context: bool = False, neutral: bool = False) -> dict[str, Any]:
         """Transcribe a Dutch 16 kHz mono PCM16 utterance locally via offline Vosk NL (`<60ms`)."""
@@ -871,7 +604,7 @@ class LocalDutchWakeWordDaemon:
             raw_pcm = base64.b64decode(clean_b64, validate=False)
         except Exception:
             return {"ok": False, "transcript": "", "latency_ms": 0}
-        if len(raw_pcm) < 3200 or len(raw_pcm) > 640_000:
+        if not 3200 <= len(raw_pcm) <= 640_000 or not raw_pcm.strip(b"\0"):
             return {"ok": True, "transcript": "", "latency_ms": 0}
 
         with self._lock:
@@ -883,7 +616,7 @@ class LocalDutchWakeWordDaemon:
                     "warming_up": not (self.model_dir / "conf").is_dir(),
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
-            request: dict[str, str | bool] = {"mode": "transcribe", "pcm_b64": clean_b64}
+            request: dict[str, str | bool] = {"mode": "transcribe", "pcm_b64": base64.b64encode(raw_pcm).decode("ascii")}
             if neutral:
                 request["initial_prompt"] = " "  # stripped inside the offline worker
                 request["check_pair"] = True
@@ -1008,64 +741,10 @@ class ApplianceFastPathEngine:
         waarde = str(args.get("waarde") or "").strip()
         states = self._fetch_ha_states(url, token, force_fresh=not actie.startswith("lees_"))
 
-        if actie == "lees_weer":
-            weathers = self._rank_entities(states, "weather.", "")
-            if not weathers:
-                return {"ok": False, "fout_nl": "Geen weersensor gevonden in Home Assistant."}
-            w = weathers[0]
-            attrs = w.get("attributes") or {}
-            cond = _WEATHER_STATE_NL.get(str(w.get("state") or ""), str(w.get("state") or ""))
-            return {
-                "ok": True,
-                "samenvatting_nl": f"Buiten is het {cond} en {_fmt_nl_num(attrs.get('temperature'))} °C.",
-                "conditie": cond,
-                "temperatuur_c": attrs.get("temperature"),
-                "luchtvochtigheid_pct": attrs.get("humidity"),
-            }
-
-        if actie == "lees_klimaat":
-            climates = self._rank_entities(states, "climate.", target)
-            temp_sensors = [
-                r
-                for r in self._rank_entities(states, "sensor.", target)
-                if (r.get("attributes") or {}).get("device_class") == "temperature"
-                or (r.get("attributes") or {}).get("unit_of_measurement") in {"°C", "°F"}
-            ]
-            items = []
-            for c in climates[:5]:
-                a = c.get("attributes") or {}
-                items.append(
-                    {
-                        "naam": a.get("friendly_name") or c["entity_id"],
-                        "status": c.get("state"),
-                        "huidige_temp_c": a.get("current_temperature"),
-                        "ingestelde_temp_c": a.get("temperature"),
-                    }
-                )
-            for s in temp_sensors[:6]:
-                a = s.get("attributes") or {}
-                items.append(
-                    {
-                        "naam": a.get("friendly_name") or s["entity_id"],
-                        "temperatuur_c": s.get("state"),
-                    }
-                )
-            return {"ok": True, "gevonden": items[:8]}
-
-        if actie == "lees_status":
-            lights = self._rank_entities(states, "light.", target)
-            on_lights = [
-                str((r.get("attributes") or {}).get("friendly_name") or r["entity_id"])
-                for r in lights
-                if r.get("state") == "on"
-            ]
-            off_count = sum(1 for r in lights if r.get("state") == "off")
-            return {
-                "ok": True,
-                "lampen_aan": on_lights,
-                "aantal_lampen_aan": len(on_lights),
-                "aantal_lampen_uit": off_count,
-            }
+        if actie in {"lees_weer", "lees_klimaat", "lees_status"}:
+            return native_text().voice_home_read(
+                actie, target, states, self._rank_entities, _fmt_nl_num, _WEATHER_STATE_NL, None,
+            )
 
         if actie in {"lampen_aan", "lampen_uit", "dim_lampen"}:
             if not allow_effects:
@@ -1075,14 +754,11 @@ class ApplianceFastPathEngine:
             lights = self._resolve_ha_light_targets(states, target)
             if not lights:
                 return {"ok": False, "fout_nl": "Ik kon niet alle gevraagde lampen vinden of bereiken. Ik heb niets gewijzigd."}
-            eids = list(lights)
-            svc = "turn_off" if actie == "lampen_uit" else "turn_on"
-            body: dict[str, Any] = {"entity_id": eids}
-            if actie == "dim_lampen":
-                pct = re.fullmatch(r"([1-9]\d?|100)\s*(?:%|procent)?", waarde.lower())
-                if not pct:
-                    return {"ok": False, "fout_nl": "Welke helderheid tussen 1 en 100 procent bedoel je?"}
-                body["brightness_pct"] = int(pct[1])
+            request = native_text().voice_light_body(actie, list(lights), waarde)
+            if request is None:
+                return {"ok": False, "fout_nl": "Welke helderheid tussen 1 en 100 procent bedoel je?"}
+            svc, body = request
+            eids = body["entity_id"]
             uncertain = "Ik kan de stand van de lampen niet bevestigen. Controleer die eerst, ik herhaal de opdracht niet."
             self._states_cache = None
             try:
@@ -1092,23 +768,7 @@ class ApplianceFastPathEngine:
                 rows = self._readback_entity_states(url, token, eids)
             except (OSError, ValueError):
                 return {"ok": False, "verified": False, "fout_nl": uncertain}
-            expected = "off" if svc == "turn_off" else "on"
-            complete = len(rows) == len(eids) and {r.get("entity_id") for r in rows} == set(eids)
-            verified = complete and all(r.get("state") == expected for r in rows)
-            if verified and "brightness_pct" in body:
-                level = round(body["brightness_pct"] * 255 / 100)
-                for row in rows:
-                    attrs = row.get("attributes")
-                    value = attrs.get("brightness") if isinstance(attrs, dict) else None
-                    if type(value) is not int or not 1 <= value <= 255 or abs(level - value) > 1:
-                        verified = False
-                        break
-            return {
-                "ok": complete, "verified": verified, "aantal": len(eids),
-                "lampen": list(lights.values()),
-                "readback_states": [{"entity_id": r["entity_id"], "state": r.get("state")} for r in rows],
-                **({"uitgevoerd": svc} if verified else {"fout_nl": uncertain}),
-            }
+            return native_text().voice_light_proof(lights, svc, body, rows, uncertain)
 
         if actie == "stel_thermostaat_in":
             if not allow_effects:
@@ -1173,16 +833,18 @@ class ApplianceFastPathEngine:
                 "kennisbank_items": hub.list_knowledge_bank_items(),
             }
 
+        if soort not in {"knowledge_bank", "vault_service", "family_board", "spatial_card"}:
+            return hub.handle_capability_tool({"action": "run", "capability_id": naam, "params_json": raw_params})
+
+        try:
+            parsed = json.loads(raw_params)
+        except ValueError:
+            parsed = None
+        p_dict = parsed if isinstance(parsed, dict) else {}
         if soort == "knowledge_bank":
             op = str(args.get("operatie") or "zoeken").strip().lower()
             if op not in {"opslaan", "zoeken", "overzicht", "verwijder"}:
                 op = "zoeken"
-            try:
-                p_dict = json.loads(raw_params)
-                if not isinstance(p_dict, dict):
-                    p_dict = {}
-            except ValueError:
-                p_dict = {}
             return hub.handle_knowledge_bank_tool(
                 {
                     "action": op,
@@ -1199,21 +861,9 @@ class ApplianceFastPathEngine:
 
         if soort == "vault_service":
             op = str(args.get("operatie") or "summary").strip()
-            try:
-                p_dict = json.loads(raw_params)
-                if not isinstance(p_dict, dict):
-                    p_dict = {}
-            except ValueError:
-                p_dict = {}
             return hub.execute_service(naam, op, p_dict)
 
         if soort == "family_board":
-            try:
-                p_dict = json.loads(raw_params)
-                if not isinstance(p_dict, dict):
-                    p_dict = {}
-            except ValueError:
-                p_dict = {}
             return hub.handle_family_board_tool(
                 {
                     "actie": str(args.get("operatie") or p_dict.get("actie") or "overzicht"),
@@ -1223,22 +873,7 @@ class ApplianceFastPathEngine:
                 }
             )
 
-        if soort == "spatial_card":
-            try:
-                p_dict = json.loads(raw_params)
-                if not isinstance(p_dict, dict):
-                    p_dict = {}
-            except ValueError:
-                p_dict = {}
-            return hub.handle_spatial_card_tool(p_dict)
-
-        return hub.handle_capability_tool(
-            {
-                "action": "run",
-                "capability_id": naam,
-                "params_json": raw_params,
-            }
-        )
+        return hub.handle_spatial_card_tool(p_dict)
 
     # ------------------------------------------------------------------
     # 2. Conversational Stage Fast-Path (`<250ms` for unambiguous turns)
@@ -1284,90 +919,16 @@ class ApplianceFastPathEngine:
             return {"reply_text": answer, "fastpath_kind": "local_number",
                     "latency_ms": round((time.monotonic() - started) * 1000)}
 
-        if re.search(r"\b(?:geen|niet|nooit|zonder|behalve|waarom|stel dat|wat als|hoe werkt|bedoelde)\b", low):
+        route = native_text().fast_voice_route(low, owner_name, guest_mode)
+        if "reply_text" in route:
+            return {**route, "latency_ms": round((time.monotonic() - started) * 1000)}
+        if not route or guest_mode:
             return None
-
-        # 0. Instant goodbye / close-session handling + capability confirmation (<15ms!)
-        if re.fullmatch(
-            r"[\s,!.:?-]*(?:ok[eé]\s*,?\s*)?(?:doei(?:\s+doei)?|doeg|daag|houdoe|tot\s+(?:zo|straks|ziens|later|morgen)|slaap\s+lekker|welterusten|(?:we\s+)?sluiten\s+(?:nu\s+)?(?:het\s+|dit\s+|ons\s+|de\s+)?(?:gesprek|sessie)(?:\s+af)?|(?:sluit|stop|be[eë]indig|verlaat)\s+(?:nu\s+)?(?:het\s+|dit\s+|ons\s+|de\s+)?(?:gesprek|sessie|verbinding)|gesprek\s+(?:af)?sluiten|sessie\s+(?:af)?sluiten|hang\s+(?:maar\s+)?op|ophangen)(?:\s+eva)?[\s,!.:?-]*",
-            low,
-        ):
-            return {
-                "reply_text": f"Doei {owner_name}, tot straks!",
-                "fastpath_kind": "session_goodbye_close",
-                "close_live_session": True,
-                "latency_ms": 2,
-            }
-        if re.search(r"\b(?:doei|sluiten\s+het\s+gesprek|gesprek\s+sluiten)\b", low) and re.search(
-            r"\b(?:kun\s+je|kan\s+je|wil\s+je|kun\s+jij|kan\s+jij)\b.*\b(?:sessie|gesprek|verbinding)\b.*\b(?:sluiten|afsluiten|stoppen|be[eë]indigen)\b",
-            low,
-        ):
-            return {
-                "reply_text": (
-                    f"Ja zeker, {owner_name}! Dat zit direct in mij ingebouwd: zodra je 'doei', 'tot zo', "
-                    "'we sluiten het gesprek' of 'sluit de sessie' zegt of typt, sluit ik ons gesprek en de live spraakverbinding meteen netjes af."
-                ),
-                "fastpath_kind": "session_close_capability_confirm",
-                "latency_ms": 3,
-            }
-
-        screen = re.sub(r"^eva[,\s]+", "", " ".join(low.split())).strip(" .!?")
-        if re.fullmatch(
-            r"(?:laat|toon|open|ga naar|schakel (?:over )?naar|zet) (?:me |mij )?(?:het |de )?"
-            r"(?:wandscherm|wand ?dashboard|gezinsdashboard|hoofdscherm dashboard|dashboard|skylight)"
-            r"(?: zien| aan)?", screen,
-        ):
-            return {
-                "reply_text": "Ik schakel het scherm nu direct naar het Wandscherm!",
-                "fastpath_kind": "screen_navigate_wall",
-                "navigate_url": "/wand",
-                "stage_refresh": False,
-                "latency_ms": 2,
-            }
-        if re.fullmatch(
-            r"(?:laat|toon|open|ga (?:terug )?naar|schakel (?:terug )?naar|terug naar) (?:me |mij )?"
-            r"(?:het |de )?(?:3d ?eva|3d[ -]?scherm|3d[ -]?podium|avatar[ -]?scherm)(?: zien)?", screen,
-        ):
-            return {
-                "reply_text": "Ik schakel het scherm terug naar 3D Eva!",
-                "fastpath_kind": "screen_navigate_stage",
-                "navigate_url": "/?kiosk=1&stage=1",
-                "stage_refresh": False,
-                "latency_ms": 2,
-            }
-
-        # Never hijack creation/modification/connection/research/engineering requests
-        if re.search(
-            r"\b(?:schrijf|programmeer|bouw\w*|maak\s+(?:een\s+)?(?:nieuw\w*|eigen|interactie\w*|live|mooi\w*)?\s*(?:dashboard|bord|scherm|webapp|app|creatie|overzicht|skill|vaardigheid)|maak\s+een\s+nieuwe|ontwerp\w*|cre[eë]er\w*|pas\s+aan|koppel|verbind|waarom|leg\s+uit|herinner|weet\s+je\s+nog|zoek\s+op\s+internet|samenvoeg\w*|voeg\s+samen|firmware|flash|compileer|evolueer|aide2|update\s+jezelf)\b",
-            low,
-        ):
-            return None
-
-        # Only a complete, single briefing request may use this shortcut.
-        # Explanations, recipients, corrections and compound requests belong to Core.
-        simple = re.sub(r"^eva[,\s]+", "", " ".join(low.split())).strip(" .!?")
-        briefing = re.fullmatch(
-            r"(?:(?P<verb>stuur|verstuur|toon|geef|laat|lees) (?:me )?)?"
-            r"(?:het |de |mijn )?(?:weekoverzicht|ochtendbriefing|dagoverzicht|vertrekroute|"
-            r"vertrekadvies|route naar (?:mijn )?eerste afspraak|weerbericht)"
-            r"(?: zien| voor)?(?P<telegram> (?:naar|via|op) (?:mijn )?telegram)?", simple,
-        )
-        if briefing and not guest_mode:
-            wants_tg = briefing["verb"] in ("stuur", "verstuur")
-            if wants_tg != bool(briefing["telegram"]):
-                return None
+        if b_kind := route.get("briefing"):
             from eva.operations.personal_briefing_daemon import PersonalBriefingService
 
             t0_b = time.monotonic()
-            b_kind = (
-                "weekoverzicht"
-                if "weekoverzicht" in low
-                else (
-                    "eerste_afspraak_route"
-                    if ("route" in low or "vertrek" in low)
-                    else ("weer" if "weer" in low else "dagoverzicht")
-                )
-            )
+            wants_tg = route["telegram"]
             c_mem = self._active_speaker(owner_name, speaker_member_id)
             if c_mem is None or str(c_mem.get("role") or "") not in {"gezinshoofd", "gezin", "familie_extern"}:
                 return None
@@ -1392,46 +953,25 @@ class ApplianceFastPathEngine:
                     "latency_ms": max(1, round((time.monotonic() - t0_b) * 1000)),
                 }
 
-        if re.search(r"\b(?:weekoverzicht|ochtendbriefing|dagoverzicht|vertrekroute|vertrekadvies)\b", low):
+        if not route.get("continue"):
             return None
-        # Never hijack general future-day questions unless handled above
-        if re.search(r"\b(?:morgen|maandag|dinsdag|woensdag|donderdag|vrijdag|weekend)\b", low):
-            return None
-
-        # A. Check if the turn invokes an already-saved verified Python skill!
-        if not guest_mode and re.match(
-            r"^(?:gebruik|start|voer|draai|bereken|reken)\s", simple,
-        ) and not re.search(r"\b(?:en dan|en daarna|maar|als|tenzij)\b", low):
-            skill_hit = self._try_fast_saved_capability(text, low)
-            if skill_hit is not None:
-                return skill_hit
-
-        # B. Check unambiguous Gezinsbord / Boodschappenlijstje turns (<10ms!)
-        if not guest_mode:
-            fb_hit = self._try_fast_family_board_turn(text, low, owner_name=owner_name)
-            if fb_hit is not None:
-                return fb_hit
-
-        # B2. Zero-UI Headless Home Assistant Discovery & 1-Voice Pairing (#195 — gezinshoofd only)
-        if not guest_mode and allow_home_assistant:
-            ha_pair_hit = self._try_fast_headless_ha_pairing_turn(
+        if route["skill"] and (hit := self._try_fast_saved_capability(text, low)) is not None:
+            return hit
+        if (hit := self._try_fast_family_board_turn(text, low, owner_name=owner_name)) is not None:
+            return hit
+        if allow_home_assistant:
+            hit = self._try_fast_headless_ha_pairing_turn(
                 low, owner_name=owner_name, speaker_member_id=speaker_member_id,
             )
-            if ha_pair_hit is not None:
-                return ha_pair_hit
-
-        # C. Instant local checks (<85ms): hardware/services, skills/kluis/netwerk, and active opdrachten!
-        if not guest_mode:
-            sys_hit = self._try_fast_system_and_status_turn(text, low, owner_name=owner_name, current_task_id=current_task_id)
-            if sys_hit is not None:
-                return sys_hit
-
-        # D. Check unambiguous local LAN Home Assistant reads & controls
-        if not guest_mode and allow_home_assistant:
-            ha_hit = self._try_fast_home_assistant_turn(text, low, owner_name=owner_name)
-            if ha_hit is not None and not ha_hit.get("needs_model"):
-                return ha_hit
-
+            if hit is not None:
+                return hit
+        hit = self._try_fast_system_and_status_turn(text, low, owner_name=owner_name, current_task_id=current_task_id)
+        if hit is not None:
+            return hit
+        if allow_home_assistant:
+            hit = self._try_fast_home_assistant_turn(text, low, owner_name=owner_name)
+            if hit is not None and not hit.get("needs_model"):
+                return hit
         return None
 
     def _try_fast_headless_ha_pairing_turn(
@@ -1491,274 +1031,71 @@ class ApplianceFastPathEngine:
     def _try_fast_system_and_status_turn(
         self, text: str, low: str, *, owner_name: str, current_task_id: str = "",
     ) -> dict[str, Any] | None:
-        """Execute pure status/check queries locally in <90ms instead of a 15-30s cloud round-trip."""
+        """Load the hub only for a matching, read-only status request."""
         t0 = time.monotonic()
+        native = native_text()
+        query = native.voice_status_query(low)
+        if not query:
+            return None
+        kind, expanded = query
         hub = self._hub()
-
-        # Status on this screen is not a personal activity history.
-        query = re.sub(r"^eva[,\s]+", "", " ".join(low.split())).strip(" .!?")
-        if re.fullmatch(
-            r"waar ben je (?:nu )?mee bezig|wat ben je aan het doen|"
-            r"(?:(?:laat|toon|bekijk|open) )?(?:(?:de|alle|openstaande|recente) )?"
-            r"(?:takenkaart|opdrachtenkaart|opdrachten|taken)(?: zien)?", query
-        ):
+        tab = ""
+        if kind in {"tasks", "screen"}:
             items = hub.get_task_ledger(stage_only=True, exclude_task_id=current_task_id).get("items") or []
-            running = [t for t in items if t.get("status") == "running"]
-            done = [t for t in items if t.get("status") != "running"]
-            wants_all = bool(re.search(r"\b(?:alle|overzicht|laat|toon|gedaan|uitgevoerd)\b", low))
-            if running and not wants_all:
-                cur = running[0]
-                steps = cur.get("steps") or []
-                step_bit = f" (laatste stap: {steps[-1].get('label')})" if steps else ""
-                reply = f"Op dit scherm loopt een opdracht{step_bit}."
-            elif items:
-                failed = sum(t.get("status") == "failed" for t in done)
-                ready = sum(t.get("status") == "completed" for t in done)
-                parts_t = [f"{n} {label}" for n, label in
-                           ((len(running), "bezig"), (ready, "afgerond"), (failed, "niet gelukt"),
-                            (len(done) - ready - failed, "onbekende status")) if n]
-                reply = f"Op dit scherm staan {len(items)} opdrachten: " + "; ".join(parts_t) + "."
-            else:
-                reply = "Op dit scherm staat nu geen lopende taak."
-            return {
-                "reply_text": reply,
-                "fastpath_kind": "tasks_status_check",
-                "open_spatial_tab": "opdrachten",
-                "stage_refresh": True,
-                "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
-            }
-
-        if re.fullmatch(
-            r"(?:er staat (?:niks|niets) (?:in|op) (?:mijn |het )?scherm|"
-            r"ik zie geen (?:opdrachten|kaarten)|(?:mijn |het )?scherm is leeg|"
-            r"waar (?:staat|staan|zie ik) (?:mijn |de |alle )?(?:opdrachten|taken|creaties|kaarten)|"
-            r"open (?:het |mijn )?(?:opdrachtenpaneel|podium|overzicht|rechterpaneel|atelier))", query,
-        ):
-            target_tab = "atelier" if ("atelier" in low or "creatie" in low) else "opdrachten"
-            items_cnt = len(hub.get_task_ledger(stage_only=True, exclude_task_id=current_task_id).get("items") or [])
-            cr_cnt = len(hub.list_creations(include_hidden=False))
-            if target_tab == "atelier":
-                reply = f"Ik heb het Atelier met je {cr_cnt} creatie(s) direct rechts op je scherm geopend!"
-            else:
-                reply = (
-                    f"Ik heb het paneel 📋 Opdrachten & Uitkomsten ({items_cnt} opdrachten, {cr_cnt} creaties) nu direct rechts op je scherm geopend!"
-                )
-            return {
-                "reply_text": reply,
-                "fastpath_kind": "screen_ui_open",
-                "open_spatial_tab": target_tab,
-                "stage_refresh": True,
-                "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
-            }
-
-        # 2. Hardware / CPU / RAM / disk / services / Home Assistant / errors health check
-        if (
-            re.search(
-                r"\b(?:check|controleer|hoe\s+(?:staat|gaat)|wat\s+is\s+de\s+status(?:\s+van)?|zijn\s+er)\b.*\b(?:systeem|hardware|geheugen|ram|cpu|processor|schijfruimte|services|poorten|home\s*assistant|fouten|storingen|problemen)\b",
-                low,
-            )
-            or re.search(r"\b(?:systeemstatus|hardwarestatus|systeemcheck|ben\s+je\s+vastgelopen)\b", low)
-        ) and not re.search(r"\b(?:maak|bouw|installeer|koppel|wijzig|pas\s+aan|schakel|zet)\b", low):
+            screen = kind == "screen"
+            count = len(hub.list_creations(include_hidden=False)) if screen else 0
+            reply, tab = native.voice_screen_reply(items, screen, expanded, count)
+            tag = "screen_ui_open" if screen else "tasks_status_check"
+            ms = max(1, round((time.monotonic() - t0) * 1000))
+        elif kind == "health":
             diag = hub.aide2.diagnose_and_self_heal(auto_repair=False)
-            hw = diag["checks"].get("hardware") or {}
-            svcs = diag["checks"].get("services_and_ports") or {}
-            up_cnt = sum(1 for v in svcs.values() if v)
-            sh_b = diag["checks"].get("smart_home_bridge") or {}
-            open_inc = len(diag.get("open_incidents") or [])
-            ha_bit = ""
-            if sh_b.get("configured"):
-                ha_bit = (
-                    f" Home Assistant ({sh_b.get('url', 'lokaal')}) is online en geautoriseerd."
-                    if sh_b.get("token_status") == "ok"
-                    else f" Let op: Home Assistant ({sh_b.get('url', 'lokaal')}) meldt {sh_b.get('token_status')}."
-                )
-            elif "home assistant" in low or "homeassistant" in low:
-                ha_bit = " Home Assistant heeft nog geen actief token gekoppeld."
-            inc_bit = f" Open incidenten: {open_inc}." if open_inc else " Geen openstaande fouten."
             ms = max(1, round((time.monotonic() - t0) * 1000))
-            reply = (
-                f"Systeemcheck klaar ({ms} ms): "
-                f"load {_fmt_nl_num(hw.get('load_1m', 0), 2)} op {hw.get('cpu_cores', '?')} kernen, "
-                f"{_fmt_nl_num(hw.get('ram_available_gib', 0), 1)} van {_fmt_nl_num(hw.get('ram_total_gib', 0), 1)} GiB RAM vrij, "
-                f"{_fmt_nl_num(hw.get('disk_free_gib', 0), 0)} GiB schijfruimte vrij en {up_cnt}/{len(svcs)} poorten actief.{ha_bit}{inc_bit}"
-            )
-            return {
-                "reply_text": reply,
-                "fastpath_kind": "system_health_check",
-                "stage_refresh": False,
-                "latency_ms": ms,
-            }
-
-        # 3. Quick overview of installed custom skills, Atelier creations, vault services & LAN/ESPHome discovery
-        if re.search(
-            r"\b(?:welke\s+(?:eigen\s+)?(?:vaardigheden|skills|creaties|apps)|scan\s+(?:mijn\s+|het\s+|ons\s+)?(?:thuis)?netwerk|wat\s+zit\s+er\s+in\s+(?:de\s+|mijn\s+)?kluis|welke\s+(?:koppelingen|apparaten)\s+(?:heb\s+je|staan\s+er|zie\s+je))\b",
-            low,
-        ) and not re.search(r"\b(?:maak|bouw|samenvoeg|voeg\s+samen|compileer|download)\b", low):
-            wants_lan = any(w in low for w in ("netwerk", "scan", "apparaten"))
-            ov = hub.discover_overview(scan_lan=wants_lan)
-            caps = ov.get("custom_capabilities") or []
-            svcs = [s for s in (ov.get("configured_vault_services") or ov.get("configured_services") or []) if s.get("has_credential")]
+            reply = native.voice_health(diag, expanded, ms, _fmt_nl_num)
+            tag = "system_health_check"
+        else:
+            overview = hub.discover_overview(scan_lan=expanded)
             creations = hub.list_creations(include_hidden=True)
-            cap_names = [str(c.get("capability_id") or "") for c in caps if c.get("capability_id")]
-            svc_names = [str(s.get("title") or s.get("service_id") or "") for s in svcs]
-            parts: list[str] = []
-            if "creatie" in low or "apps" in low:
-                cr_titles = [f"{c.get('titel')} (/creaties/{c.get('slug')})" for c in creations[:5] if c.get("slug")]
-                parts.append(f"{len(creations)} creaties in mijn Atelier ({', '.join(cr_titles)})" if cr_titles else "nog geen creaties in mijn Atelier")
-            else:
-                parts.append(
-                    f"{len(cap_names)} eigen Python-vaardigheden actief ({', '.join(cap_names[:5])})"
-                    if cap_names
-                    else "nog geen eigen Python-vaardigheden opgeslagen"
-                )
-                if creations:
-                    parts.append(f"{len(creations)} Atelier-creaties klaar")
-            if svc_names:
-                parts.append(f"gekoppelde kluisdiensten: {', '.join(svc_names[:5])}")
-            if wants_lan:
-                lan_bits = []
-                if (ov.get("unifi_console_detected") or {}).get("reachable"):
-                    lan_bits.append(f"UniFi op {ov['unifi_console_detected'].get('ip')}")
-                if (ov.get("home_assistant_detected") or {}).get("reachable"):
-                    lan_bits.append(f"Home Assistant op {ov['home_assistant_detected'].get('ip') or 'poort 8123'}")
-                disc_devs = ov.get("discovered_lan_devices") or []
-                if disc_devs:
-                    lan_bits.append(f"{len(disc_devs)} ontdekte LAN-apparaten")
-                if lan_bits:
-                    parts.append("op je netwerk: " + ", ".join(lan_bits))
             ms = max(1, round((time.monotonic() - t0) * 1000))
-            return {
-                "reply_text": f"Direct gecheckt ({ms} ms): " + "; ".join(parts) + ".",
-                "fastpath_kind": "overview_fast_check",
-                "stage_refresh": False,
-                "latency_ms": ms,
-            }
-
-        return None
+            reply = native.voice_overview(overview, creations, low, expanded, ms)
+            tag = "overview_fast_check"
+        return {
+            "reply_text": reply, "fastpath_kind": tag, "stage_refresh": bool(tab), "latency_ms": ms,
+            **({"open_spatial_tab": tab} if tab else {}),
+        }
 
     def _try_fast_family_board_turn(
         self, text: str, low: str, *, owner_name: str
     ) -> dict[str, Any] | None:
-        if "boodschap" not in low and "gezinsbord" not in low:
+        plan = native_text().voice_groceries(text, low)
+        if not plan:
             return None
         t0 = time.monotonic()
         hub = self._hub()
-        who = owner_name if owner_name in {"Jaap", "Lola"} else "Gezin"
-
-        if re.search(r"\b(?:geen|niet|nooit|zonder|behalve|als|maar|straks|morgen|later)\b", low):
-            return None
-        command = re.sub(r"^eva[,\s]+", "", text.strip(" .!"), flags=re.IGNORECASE)
-        m_add = re.fullmatch(
-            r"\b(?:zet|voeg|plaats|schrijf)\s+(.{1,120}?)\s+(?:toe\s+)?(?:op|aan|bij)\s+(?:het\s+|de\s+|ons\s+|onze\s+)?boodschappen(?:lijst(?:je)?)?(?:\s+toe)?",
-            command,
-            re.IGNORECASE,
-        )
-        if m_add and "?" not in text:
-            raw_items = re.split(r"\s*(?:,|\ben\b)\s*", m_add.group(1))
-            items = [re.sub(r"^(?:een|wat|nog|ook|graag|even)\s+", "", part.strip(),
-                            flags=re.IGNORECASE).strip(" .!?\"'") for part in raw_items]
-            if len(items) > 8 or any(not 1 < len(item) <= 80 for item in items):
-                return None
-            added: list[str] = []
-            for item in items:
-                lbl = item[0].upper() + item[1:]
-                result = hub.handle_family_board_tool(
-                    {
-                        "actie": "boodschap_toevoegen",
-                        "tekst": lbl,
-                        "voor_wie": who,
-                        "detail": "",
-                    }
-                )
-                if not result.get("ok"):
-                    done = f"{', '.join(added)} staat al op de lijst. " if added else ""
-                    rest = ", ".join(items[len(added):])
-                    return {"reply_text": f"{done}Voor {rest} heb ik geen bevestiging.",
-                            "stage_refresh": bool(added)}
-                added.append(lbl)
-            if added:
-                joined = ", ".join(added)
-                verb = "staan" if len(added) > 1 or added[0].lower().endswith("s") else "staat"
-                return {
-                    "reply_text": f"Geregeld! {joined} {verb} nu op jullie boodschappenlijstje.",
-                    "fastpath_kind": "family_board_grocery_add",
-                    "open_spatial_tab": "gezin",
-                    "stage_refresh": True,
-                    "applied_changes": [
-                        {
-                            "change_id": "",
-                            "kind": "family_board",
-                            "title": "🛒 Op het boodschappenlijstje gezet",
-                            "summary": joined,
-                            "undoable": False,
-                        }
-                    ],
-                    "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
-                }
-
-        m_rem = re.fullmatch(
-            r"\b(?:haal|verwijder|streep|vink)\s+(.{1,120}?)\s+(?:af\s+)?(?:van|uit|op|door\s+op)\s+(?:het\s+|de\s+|ons\s+|onze\s+)?boodschappen(?:lijst(?:je)?)?(?:\s+af)?",
-            command,
-            re.IGNORECASE,
-        )
-        if m_rem and "?" not in text:
-            target_lbl = m_rem.group(1).strip(" .!?\"'")
-            if 1 < len(target_lbl) <= 80:
-                result = hub.handle_family_board_tool(
-                    {
-                        "actie": "boodschap_afvinken",
-                        "tekst": target_lbl,
-                        "voor_wie": who,
-                        "detail": "",
-                    }
-                )
-                if not result.get("ok"):
-                    return {"reply_text": result.get("message_nl") or "Boodschap niet afgevinkt.", "stage_refresh": False}
-                return {
-                    "reply_text": f"Afgevinkt! Ik heb {target_lbl} doorgestreept op het boodschappenlijstje.",
-                    "fastpath_kind": "family_board_grocery_check",
-                    "open_spatial_tab": "gezin",
-                    "stage_refresh": True,
-                    "applied_changes": [
-                        {
-                            "change_id": "",
-                            "kind": "family_board",
-                            "title": "✓ Afgevinkt op boodschappenlijst",
-                            "summary": target_lbl,
-                            "undoable": False,
-                        }
-                    ],
-                    "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
-                }
-
-        if re.search(
-            r"\b(?:wat\s+staat\s+er|welke\s+boodschappen(?:\s+staan\s+er)?|lees\s+(?:de\s+|het\s+|ons\s+)?boodschappen|"
-            r"(?:laat|toon|open|bekijk|geef|zie)\b.{0,40}\b(?:boodschappen(?:lijst(?:je)?)?|gezinsbord)|"
-            r"(?:boodschappen(?:lijst(?:je)?)?|gezinsbord)\b.{0,24}\b(?:zien|tonen|openen|weergeven))\b",
-            low,
-        ):
+        action, items = plan
+        labels = []
+        error = ""
+        if action == "read":
             board = hub.get_family_board()
-            open_items = [
-                str(g.get("label") or "")
-                for g in board.get("groceries") or []
-                if not g.get("done") and g.get("label")
-            ]
-            if open_items:
-                reply_nl = f"Ik heb jullie boodschappenlijstje op het scherm geopend! Er staat nu op: {', '.join(open_items)}."
-            elif board.get("grocery_error"):
-                reply_nl = str(board["grocery_error"])
-            else:
-                reply_nl = "Ik heb het boodschappenlijstje op het scherm geopend — hij is op dit moment helemaal leeg!"
-            return {
-                "reply_text": reply_nl,
-                "fastpath_kind": "family_board_grocery_read",
-                "open_spatial_tab": "gezin",
-                "stage_refresh": True,
-                "applied_changes": [],
-                "latency_ms": max(1, round((time.monotonic() - t0) * 1000)),
-            }
-
-        return None
+            labels = [str(g["label"]) for g in board.get("groceries") or [] if not g.get("done") and g.get("label")]
+            error = str(board.get("grocery_error") or "")
+        else:
+            who = owner_name if owner_name in {"Jaap", "Lola"} else "Gezin"
+            for item in items:
+                label = item[0].upper() + item[1:] if action == "add" else item
+                result = hub.handle_family_board_tool({
+                    "actie": "boodschap_toevoegen" if action == "add" else "boodschap_afvinken",
+                    "tekst": label, "voor_wie": who, "detail": "",
+                })
+                if not result.get("ok"):
+                    if action == "check":
+                        return {"reply_text": result.get("message_nl") or "Boodschap niet afgevinkt.", "stage_refresh": False}
+                    done = f"{', '.join(labels)} staat al op de lijst. " if labels else ""
+                    rest = ", ".join(items[len(labels):])
+                    return {"reply_text": f"{done}Voor {rest} heb ik geen bevestiging.", "stage_refresh": bool(labels)}
+                labels.append(label)
+        result = native_text().grocery_reply(action, labels, error)
+        result["latency_ms"] = max(1, round((time.monotonic() - t0) * 1000))
+        return result
 
     @staticmethod
     def _extract_expected_param_keys(python_code: str) -> list[str]:
@@ -1795,29 +1132,7 @@ class ApplianceFastPathEngine:
 
     def _try_fast_saved_capability(self, text: str, low: str) -> dict[str, Any] | None:
         hub = self._hub()
-        caps = hub.list_capabilities()
-        if not caps:
-            return None
-
-        matched_cap: dict[str, Any] | None = None
-        for c in caps:
-            cid = str(c.get("capability_id") or "").lower()
-            title = str(c.get("title") or "").lower()
-            cid_words = [w for w in cid.split("_") if len(w) >= 4]
-            if (cid and cid in low) or (title and title in low):
-                matched_cap = c
-                break
-            if (
-                "stroomkosten" in cid
-                and re.search(r"\b\d+(?:[.,]\d+)?\s*(?:w|watt)\b", low)
-                and re.search(r"\b(?:kwh|stroom|kost)\b", low)
-            ):
-                matched_cap = c
-                break
-            if len(cid_words) >= 2 and all(w in low for w in cid_words):
-                matched_cap = c
-                break
-
+        matched_cap = native_text().voice_skill(hub.list_capabilities() or (), low)
         if matched_cap is None:
             return None
 
@@ -1832,45 +1147,9 @@ class ApplianceFastPathEngine:
         code = str(rec.get("python_code") or "")
         param_keys = self._extract_expected_param_keys(code)
 
-        # 1. Check inline JSON object if present
-        params: dict[str, Any] = {}
-        m_json = re.search(r"\{[^{}]+\}", text)
-        if m_json:
-            try:
-                parsed_j = json.loads(m_json.group(0))
-                if isinstance(parsed_j, dict):
-                    params.update(parsed_j)
-            except ValueError:
-                pass
-
-        # 2. Smart unit-aware Dutch number binding for parameter keys
-        if not params and param_keys:
-            watt_m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:watt|w)\b", low)
-            kwh_m = re.search(r"(?:€\s*)?(\d+(?:[.,]\d+)?)\s*(?:euro|eur|€)?\s*(?:per|/)\s*kwh\b", low)
-            if not kwh_m:
-                kwh_m = re.search(r"€\s*(\d+(?:[.,]\d+)?)", low)
-            all_nums = [float(x.replace(",", ".")) for x in re.findall(r"\d+(?:[.,]\d+)?", low)]
-
-            used_vals: list[float] = []
-            for key in param_keys:
-                kl = key.lower()
-                if any(t in kl for t in ("watt", "vermogen", "power")) and watt_m:
-                    val = float(watt_m.group(1).replace(",", "."))
-                    params[key] = int(val) if val.is_integer() else val
-                    used_vals.append(val)
-                elif any(t in kl for t in ("kwh", "prijs", "tarief", "price", "euro")) and kwh_m:
-                    val = float(kwh_m.group(1).replace(",", "."))
-                    params[key] = val
-                    used_vals.append(val)
-
-            remaining = [n for n in all_nums if n not in used_vals]
-            for key in param_keys:
-                if key not in params and remaining:
-                    val = remaining.pop(0)
-                    params[key] = int(val) if val.is_integer() else val
-
-            if any(k not in params for k in param_keys):
-                return None
+        params = native_text().voice_skill_inputs(text, low, param_keys)
+        if params is None:
+            return None
 
         t0 = time.monotonic()
         res = hub.handle_capability_tool(
@@ -1888,15 +1167,7 @@ class ApplianceFastPathEngine:
 
         # Emit a live Generative Spatial Card for the verified skill execution!
         try:
-            card_metrics = []
-            for k, v in list(out.items())[:6]:
-                if isinstance(v, (dict, list)) or str(k) in {"samenvatting_nl", "message_nl", "summary_nl"}:
-                    continue
-                lbl = str(k).replace("_", " ").capitalize()
-                val_s = _fmt_nl_num(v, 2) if isinstance(v, (int, float)) else str(v)
-                if "euro" in str(k).lower() or "prijs" in str(k).lower() or "kost" in str(k).lower():
-                    val_s = f"€ {val_s}"
-                card_metrics.append({"label": lbl[:40], "waarde": val_s[:48], "hint": ""})
+            card_metrics = native_text().voice_metrics(out, _fmt_nl_num)
             if card_metrics:
                 hub.handle_spatial_card_tool(
                     {
@@ -1924,41 +1195,7 @@ class ApplianceFastPathEngine:
 
     @staticmethod
     def _format_capability_output_nl(cid: str, params: Mapping[str, Any], out: Mapping[str, Any]) -> str:
-        # Check if skill already returned a direct Dutch summary field
-        for msg_key in ("samenvatting_nl", "message_nl", "summary_nl", "antwoord"):
-            if isinstance(out.get(msg_key), str) and out[msg_key].strip():
-                return str(out[msg_key]).strip()
-
-        # Special crisp formatting for cost/energy calculators (day / month / year)
-        lower_out = {str(k).lower(): v for k, v in out.items()}
-        day_val = next((v for k, v in lower_out.items() if "dag" in k and ("euro" in k or "kost" in k or "prijs" in k)), None)
-        year_val = next((v for k, v in lower_out.items() if "jaar" in k and ("euro" in k or "kost" in k or "prijs" in k)), None)
-        month_val = next((v for k, v in lower_out.items() if "maand" in k and ("euro" in k or "kost" in k or "prijs" in k)), None)
-
-        if day_val is not None and year_val is not None:
-            watt_in = next((v for k, v in params.items() if "watt" in k.lower() or "vermogen" in k.lower()), None)
-            price_in = next((v for k, v in params.items() if "kwh" in k.lower() or "prijs" in k.lower()), None)
-            intro = (
-                f"Volgens mijn `{cid}` kost {_fmt_nl_num(watt_in, 1)} watt bij € {_fmt_nl_num(price_in, 2)} per kWh "
-                if (watt_in is not None and price_in is not None)
-                else f"Ik heb `{cid}` meteen gedraaid: dat kost "
-            )
-            month_bit = f", ongeveer € {_fmt_nl_num(month_val, 2)} per maand" if month_val is not None else ""
-            return (
-                f"{intro}ongeveer € {_fmt_nl_num(day_val, 2)} per dag{month_bit} "
-                f"en € {_fmt_nl_num(year_val, 2)} per jaar bij continu gebruik."
-            ).replace("`", "")
-
-        pairs = []
-        for k, v in list(out.items())[:5]:
-            if isinstance(v, (dict, list)):
-                continue
-            label = str(k).replace("_", " ")
-            val_s = _fmt_nl_num(v, 2) if isinstance(v, (int, float)) or re.fullmatch(r"-?\d+\.\d+", str(v)) else str(v)
-            pairs.append(f"{label}: {val_s}")
-        if pairs:
-            return f"Uitgerekend met {cid.replace('_', ' ')}: " + ", ".join(pairs) + "."
-        return f"Ik heb {cid.replace('_', ' ')} uitgevoerd: {json.dumps(dict(out), ensure_ascii=False)}."
+        return native_text().voice_skill_reply(cid, dict(params), dict(out), _fmt_nl_num)
 
     def _try_fast_home_assistant_turn(
         self, text: str, low: str, *, owner_name: str
@@ -1969,85 +1206,18 @@ class ApplianceFastPathEngine:
         url, token, allow_effects = ha
         t0 = time.monotonic()
 
-        # Detect target room if mentioned (shared canonical synonyms across Core & FastPath)
-        detected_room = detect_room_in_text(low)
-
-        # 1. Direct outdoor weather / temperature question
-        if re.search(r"\b(?:hoe\s+(?:koud|warm)\s+is\s+het\s+buiten|wat\s+is\s+de\s+buitentemperatuur|hoe\s+is\s+het\s+weer\s+(?:nu|buiten|thuis))\b", low):
+        room = detect_room_in_text(low) or ""
+        native = native_text()
+        plan = native.voice_read_plan(low, room)
+        if plan:
             states = self._fetch_ha_states(url, token)
-            weathers = self._rank_entities(states, "weather.", "")
-            if weathers:
-                attrs = weathers[0].get("attributes") or {}
-                cond = _WEATHER_STATE_NL.get(str(weathers[0].get("state") or ""), str(weathers[0].get("state") or ""))
-                temp_s = _fmt_nl_num(attrs.get("temperature"), 1)
-                return {
-                    "reply_text": f"Buiten is het op dit moment {cond} en {temp_s} graden, {owner_name}.",
-                    "fastpath_kind": "ha_weather",
-                    "latency_ms": round((time.monotonic() - t0) * 1000),
-                }
-
-        # 2. Direct indoor temperature / thermostat read
-        if (
-            re.search(r"\b(?:hoe\s+(?:warm|koud)\s+is\s+het|wat\s+is\s+de\s+temperatuur|waar\s+staat\s+de\s+(?:thermostaat|verwarming)\s+op)\b", low)
-            and detected_room != "buiten"
-        ):
-            states = self._fetch_ha_states(url, token)
-            climates = self._rank_entities(states, "climate.", detected_room)
-            if climates:
-                c = climates[0]
-                a = c.get("attributes") or {}
-                name = str(a.get("friendly_name") or detected_room or "binnen")
-                cur = a.get("current_temperature")
-                tgt = a.get("temperature")
-                if cur is not None and tgt is not None:
-                    reply = f"Bij {name} is het nu {_fmt_nl_num(cur, 1)} graden (ingesteld op {_fmt_nl_num(tgt, 1)} graden)."
-                elif cur is not None:
-                    reply = f"Bij {name} is het nu {_fmt_nl_num(cur, 1)} graden."
-                else:
-                    reply = None
-                if reply:
-                    return {
-                        "reply_text": reply,
-                        "fastpath_kind": "ha_climate_read",
-                        "latency_ms": round((time.monotonic() - t0) * 1000),
-                    }
-            temp_sensors = [
-                r
-                for r in self._rank_entities(states, "sensor.", detected_room)
-                if (r.get("attributes") or {}).get("device_class") == "temperature"
-                or (r.get("attributes") or {}).get("unit_of_measurement") == "°C"
-            ]
-            if temp_sensors:
-                s = temp_sensors[0]
-                name = str((s.get("attributes") or {}).get("friendly_name") or detected_room or "binnen")
-                return {
-                    "reply_text": f"{name} meet nu {_fmt_nl_num(s.get('state'), 1)} graden.",
-                    "fastpath_kind": "ha_sensor_read",
-                    "latency_ms": round((time.monotonic() - t0) * 1000),
-                }
-
-        # 3. Direct lights status question ("Welke lampen staan aan?" / "Staat het licht in de keuken aan?")
-        if re.search(r"\b(?:welke\s+lampen\s+staan\s+(?:er\s+)?aan|staat\s+(?:het\s+licht|de\s+lamp|er\s+licht)\b.*\baan)\b", low):
-            states = self._fetch_ha_states(url, token)
-            lights = self._rank_entities(states, "light.", detected_room)
-            if lights:
-                on_names = [
-                    str((r.get("attributes") or {}).get("friendly_name") or r["entity_id"])
-                    for r in lights
-                    if r.get("state") == "on"
-                ]
-                scope_nl = f" in de {detected_room}" if detected_room else " in huis"
-                if not on_names:
-                    reply = f"Er staan op dit moment geen lampen aan{scope_nl}."
-                elif len(on_names) <= 4:
-                    reply = f"Op dit moment staan{scope_nl} aan: {', '.join(on_names)}."
-                else:
-                    reply = f"Er staan nu {len(on_names)} lampen aan{scope_nl}, waaronder {', '.join(on_names[:3])}."
-                return {
-                    "reply_text": reply,
-                    "fastpath_kind": "ha_lights_read",
-                    "latency_ms": round((time.monotonic() - t0) * 1000),
-                }
+            for action in plan:
+                reply = native.voice_home_read(
+                    action, room, states, self._rank_entities, _fmt_nl_num, _WEATHER_STATE_NL, owner_name,
+                )
+                if reply is not None:
+                    reply["latency_ms"] = round((time.monotonic() - t0) * 1000)
+                    return reply
 
         # Let Core bind the current principal and resolve the exact registered
         # room before acting. A name match here could include other rooms.
@@ -2061,102 +1231,13 @@ class ApplianceFastPathEngine:
         if not target or target in {"huis", "alles", "all", "thuis"}:
             return None
         result = self._exec_fast_smart_home_tool({"actie": actie, "kamer_of_apparaat": target, "waarde": dim_val})
-        verified = bool(result.get("verified"))
-        if verified:
-            desired = {"lampen_aan": "aan", "lampen_uit": "uit"}.get(actie, f"op {dim_val}")
-            names = result["lampen"]
-            reply = f"{names[0]} staat {desired}." if len(names) == 1 else f"Alle {len(names)} lampen staan {desired}."
-        else:
-            reply = result["fout_nl"]
-        return {
-            "reply_text": reply, "fastpath_kind": "ha_lights_control", "verified": verified,
-            "needs_model": "verified" not in result,
-            "latency_ms": round((time.monotonic() - t0) * 1000),
-        }
+        reply = native.voice_light_reply(actie, dim_val, result)
+        reply["latency_ms"] = round((time.monotonic() - t0) * 1000)
+        return reply
 
     @staticmethod
-    def _parse_light_clause(clause: str) -> tuple[str, str, str] | None:
-        """Parse a single natural Dutch/English light command clause into `(actie, target_hint, dim_val)`."""
-        if not clause:
-            return None
-        # Reject status questions, explanations, schedules, automations, or multi-step reasoning
-        if re.search(
-            r"\b(?:waarom|hoeveel|welke|wanneer|wat\s+is|staat\s+.{0,32}\b(?:aan|uit)|is\s+.{0,24}\b(?:aan|uit)|"
-            r"herinner|maak|bouw|zoek|verander|uitleg|vertel|automatisering|schema|timer|over\s+\d+\s*(?:min|sec|uur)|"
-            r"en\s+dan|daarna|gesprek|sessie|verbinding|waker|wakeword|wandscherm|dashboard|boodschap|nagaan|duurde)\b",
-            clause,
-        ):
-            return None
-
-        dim_m = re.search(r"\b(?:dim(?:men)?|zet\s+.*?\bop)\b.*?\b(\d{1,3})\s*(?:%|procent\b)", clause)
-        has_on = bool(re.search(r"\b(?:aan|on|aanzet(?:ten)?|aandoen?|inschakel(?:en)?)\b", clause))
-        has_off = bool(re.search(r"\b(?:uit|off|uitzet(?:ten)?|uitdoen?|uitschakel(?:en)?)\b", clause))
-        if dim_m:
-            if has_off or has_on or not 1 <= int(dim_m[1]) <= 100:
-                return None
-            actie = "dim_lampen"
-            dim_val = f"{int(dim_m[1])}%"
-            clause = clause[:dim_m.start(1)] + clause[dim_m.end():]
-        elif re.search(r"\b(?:dim|dimmen|procent)\b|%", clause):
-            return None
-        elif has_on and not has_off:
-            actie = "lampen_aan"
-            dim_val = ""
-        elif has_off and not has_on:
-            actie = "lampen_uit"
-            dim_val = ""
-        else:
-            return None
-
-        # Strip conversational & modal filler words to isolate the target room/device phrase
-        cleaned = re.sub(
-            r"\b(?:eva|hey|h[eé]|hoi|hallo|nou|ok[eé]|ja|ik|wil|willen|kunnen|mogen|graag|dat|je|jij|kun|kan|zou|mag|"
-            r"even|maar|weer|ook|nog|nu|wel|alle|het|de|in|op|bij|van|voor|naar|is|opdracht|geven|"
-            r"zet|zetten|doe|doen|aanzet(?:ten)?|uitzet(?:ten)?|aandoen?|uitdoen?|inschakel(?:en)?|uitschakel(?:en)?|"
-            r"aan|uit|dim(?:men)?|licht(?:en|je)?|lamp(?:en|je)?|verlichting|alsjeblieft|aub|procent|"
-            r"please|turn|switch|the|lights?|lamps?|on|off)\b",
-            " ",
-            clause,
-        )
-        cleaned = re.sub(r"[^a-z0-9à-ÿ\s_-]+", " ", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
-        # Handle Dutch compound words like "keukenlamp" / "douchelamp" / "badkamerlicht"
-        if not cleaned:
-            comp_m = re.search(r"\b([a-zà-ÿ]{3,20})(?:lamp(?:en|je)?|licht(?:en|je)?|verlichting)\b", clause)
-            if comp_m:
-                cleaned = comp_m.group(1)
-        if not cleaned and not re.search(r"\b(?:lamp(?:en)?|licht(?:en)?|verlichting|lights?|lamps?)\b", clause):
-            return None
-        return actie, cleaned, dim_val
-
-    @classmethod
-    def _parse_natural_light_command(cls, low: str) -> tuple[str, str, str] | None:
-        """Parse natural Dutch/English light/switch on/off/dim commands (including polite prefixes & modal verbs)."""
-        if not low or len(low) > 280:
-            return None
-        if re.search(
-            r"\b(?:niet|geen|nooit|nee|niets|niks|behalve|zonder|tenzij|als|straks|later|morgen|over|waarom|hoe|"
-            r"nagaan|duurde|automatisering|schema|timer|don['\u2019]t|not|never|except|unless|if|instead|no)\b"
-            r"|[;:\u2018\u2019\u201c\u201d\"]|\d[.,]\d|[-+]\s*\d", low,
-        ):
-            return None
-        # A spoken introduction may precede the request, never discard an earlier light target/action.
-        low = low.strip().rstrip(".!")
-        chunks = re.split(r"[.!]+|,\s*(?=(?:zou|kun|kan|wil|zet|doe|dim|please|turn|switch)\b)", low)
-        prefix, clause = " ".join(chunks[:-1]), chunks[-1].strip()
-        if re.search(r"\b(?:aan|uit|zet|doe|dim|on|off|turn|switch)\b|licht|lamp|[?]", prefix) or detect_room_in_text(prefix):
-            return None
-        clause = re.sub(r"^(?:(?:eva|hey|h[eé]|hoi|hallo|nou|ja|ok[eé]|please|graag)[,\s]+)+", "", clause)
-        modal = re.match(r"(?:kun|kan|wil|zou)\s+(?:je|jij)\b", clause)
-        if modal and not re.search(r"\b(?:(?:aan|uit)?(?:zet(?:ten)?|doen?)|(?:in|uit)schakelen|dimmen)\b", clause):
-            return None
-        if not modal and (not re.match(r"(?:zet|doe|dim|turn|switch|ik wil dat je|maar weer)\b", clause) or "?" in clause):
-            return None
-        if "?" in clause.rstrip("?") or re.search(r"\b(?:staat|staan|is|zijn|blijft|controleren|kijken|checken)\b", clause):
-            return None
-        if len(re.findall(r"\b(?:aan|uit|on|off)\b", clause)) > 1:
-            return None
-        return cls._parse_light_clause(clause.replace(",", " en "))
+    def _parse_natural_light_command(low: str) -> tuple[str, str, str] | None:
+        return native_text().voice_light(low or "", detect_room_in_text)
 
     @staticmethod
     def _resolve_ha_light_targets(states: list[dict[str, Any]], target: str) -> dict[str, str]:

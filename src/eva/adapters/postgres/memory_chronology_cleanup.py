@@ -7,21 +7,19 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
 import re
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
-from eva.application.memory_source_lifecycle import NON_PRIVATE_DAY_PREFIXES
+from eva.application.task_runtime import engine as retention_engine
 from eva.adapters.postgres.memory_outbox import (
     DurableMemoryRetentionJob,
     PostgresMemoryOutbox,
     conversation_memory_document_from_outbox_data,
-    validate_historical_retain_prefix,
 )
 from eva.adapters.postgres.operational_timeline import (
     CheckpointState,
-    OperationalTimelineError,
     PostgresOperationalTimeline,
     TimelineEvent,
     TimelineScope,
@@ -30,7 +28,6 @@ from eva.adapters.postgres.operational_timeline import (
 )
 from eva.adapters.postgres.people_memory_overview import PostgresPeopleMemoryOverview
 from eva.application.memory import ConversationMemoryDocument, MemoryRetentionReceipt
-from eva.application.people_memory_overview import PeopleMemoryOverviewError
 from eva.contracts.canonical_json import canonical_sha256
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -157,7 +154,7 @@ def _read_all_scoped_threads_raw(
     scope: TimelineScope,
     *,
     prefix: str,
-) -> list[tuple[CheckpointState, tuple[TimelineEvent, ...]]]:
+) -> Iterator[tuple[CheckpointState, tuple[TimelineEvent, ...]]]:
     """Read scoped checkpoints and events in one read-only snapshot, including backwards clocks."""
     timeline = PostgresOperationalTimeline(engine, scope)
     c = operational_checkpoints.c
@@ -167,57 +164,29 @@ def _read_all_scoped_threads_raw(
         try:
             connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             timeline.apply_scope(connection)
-            cp_rows = connection.execute(
-                sa.select(operational_checkpoints)
-                .where(
-                    c.tenant_id == scope.tenant_id,
-                    c.installation_id == scope.installation_id,
+            # Two ordered server cursors share a snapshot. Do not retain all
+            # raw conversations just to inspect one possibly damaged history.
+            runtime = retention_engine()
+            checkpoints = connection.execute(
+                sa.select(operational_checkpoints).where(
+                    c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
                     c.thread_id.startswith(prefix),
-                )
-                .order_by(c.thread_id)
-            ).all()
-            if not cp_rows:
-                return []
-            ev_rows = connection.execute(
-                sa.select(operational_events)
-                .where(
-                    e.tenant_id == scope.tenant_id,
-                    e.installation_id == scope.installation_id,
+                ).order_by(c.thread_id).execution_options(yield_per=64)
+            )
+            history = connection.execute(
+                sa.select(operational_events).where(
+                    e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
                     e.thread_id.startswith(prefix),
-                )
-                .order_by(e.thread_id, e.sequence)
-            ).all()
-            by_thread: dict[str, list[TimelineEvent]] = {}
-            for row in ev_rows:
-                event = TimelineEvent(
-                    event_id=row.event_id,
-                    thread_id=str(row.thread_id),
-                    sequence=int(row.sequence),
-                    checkpoint_id=str(row.checkpoint_id),
-                    operation_id=None if row.operation_id is None else str(row.operation_id),
-                    event_type=str(row.event_type),
-                    payload=row.payload,
-                    payload_sha256=bytes(row.payload_sha256).hex(),
-                    occurred_at=row.occurred_at,
-                )
-                by_thread.setdefault(event.thread_id, []).append(event)
-            results: list[tuple[CheckpointState, tuple[TimelineEvent, ...]]] = []
-            for row in cp_rows:
-                raw_fp = row.last_error_fingerprint
-                state = CheckpointState(
-                    thread_id=str(row.thread_id),
-                    checkpoint_id=str(row.checkpoint_id),
-                    operation_id=None if row.operation_id is None else str(row.operation_id),
-                    phase=str(row.phase),
-                    status=str(row.status),  # type: ignore[arg-type]
-                    retry_count=int(row.retry_count),
-                    last_error_fingerprint=None if raw_fp is None else bytes(raw_fp).hex(),
-                    deadline=row.deadline,
-                    revision=int(row.revision),
-                    updated_at=row.updated_at,
-                )
-                results.append((state, tuple(by_thread.get(state.thread_id, ()))))
-            return results
+                ).order_by(e.thread_id, e.sequence).execution_options(yield_per=16)
+            )
+            event = next(history, None)
+            for row in checkpoints:
+                events = []
+                while event is not None and event.thread_id <= row.thread_id:
+                    if event.thread_id == row.thread_id:
+                        events.append(runtime.timeline_event(event))
+                    event = next(history, None)
+                yield runtime.timeline_state(row), tuple(events)
         finally:
             tx.rollback()
 
@@ -241,43 +210,27 @@ def _conversation_exchange_ready_set(
             timeline.apply_scope(connection)
             for offset in range(0, len(thread_ids), 256):
                 chunk = thread_ids[offset:offset + 256]
-                cp_status = {
-                    str(row.thread_id): (str(row.phase), str(row.status))
-                    for row in connection.execute(
-                        sa.select(c.thread_id, c.phase, c.status).where(
-                            c.tenant_id == scope.tenant_id,
-                            c.installation_id == scope.installation_id,
-                            c.thread_id.in_(chunk),
-                        )
-                    ).all()
-                }
-                ev_map: dict[str, list[tuple[str, dict[str, Any]]]] = {}
-                for row in connection.execute(
-                    sa.select(e.thread_id, e.event_type, e.payload)
-                    .where(
-                        e.tenant_id == scope.tenant_id,
-                        e.installation_id == scope.installation_id,
-                        e.thread_id.in_(chunk),
-                        e.event_type.in_(("INGRESS_COMMITTED", "REPLY_COMMITTED")),
-                    )
-                    .order_by(e.thread_id, e.sequence)
-                ).all():
-                    data = row.payload.get("data") if isinstance(row.payload, dict) else {}
-                    ev_map.setdefault(str(row.thread_id), []).append(
-                        (str(row.event_type), data if isinstance(data, dict) else {})
-                    )
-                for tid, items in ev_map.items():
-                    phase_status = cp_status.get(tid)
-                    if phase_status is None or phase_status[1] != "completed":
-                        continue
-                    if phase_status[0] not in {"reply_committed", "memory_queued"}:
-                        continue
-                    if (
-                        len(items) == 2
-                        and [it[0] for it in items] == ["INGRESS_COMMITTED", "REPLY_COMMITTED"]
-                        and all("content_erasure" not in it[1] and "text" in it[1] for it in items)
-                    ):
-                        ready.add(tid.removeprefix("conversation:"))
+                # Metadata only. Require exactly one ingress followed by one
+                # committed reply, with both unredacted source fields present.
+                data = e.payload["data"]
+                query = sa.select(c.thread_id).select_from(operational_checkpoints.join(
+                    operational_events, sa.and_(c.tenant_id == e.tenant_id,
+                        c.installation_id == e.installation_id, c.thread_id == e.thread_id)
+                )).where(
+                    c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
+                    c.thread_id.in_(chunk), c.status == "completed",
+                    c.phase.in_(("reply_committed", "memory_queued")),
+                    e.event_type.in_(("INGRESS_COMMITTED", "REPLY_COMMITTED")),
+                ).group_by(c.thread_id).having(
+                    sa.func.count() == 2,
+                    sa.func.min(e.sequence).filter(e.event_type == "INGRESS_COMMITTED")
+                    < sa.func.min(e.sequence).filter(e.event_type == "REPLY_COMMITTED"),
+                    sa.func.count().filter(sa.and_(
+                        sa.func.jsonb_typeof(data) == "object", data.has_key("text"),
+                        ~data.has_key("content_erasure"),
+                    )) == 2,
+                )
+                ready.update(tid.removeprefix("conversation:") for tid in connection.scalars(query))
             return ready
         finally:
             tx.rollback()
@@ -292,8 +245,6 @@ def _inspect_native_hindsight(
     """Read-only inspection of Hindsight async_operations and problem-source unit/receipt state."""
     if not _SAFE_IDENT_RE.fullmatch(schema):
         raise ValueError("hindsight schema identifier is invalid")
-    payload_counts: Counter[str] = Counter()
-    payload_bytes: Counter[str] = Counter()
     verified_zero_proofs: dict[str, VerifiedZeroSelectionProof] = {}
     problem_indexed_docs = 0
     problem_indexed_units = 0
@@ -342,135 +293,17 @@ def _inspect_native_hindsight(
                     doc_unit_counts[str(row.document_id)] = int(row.cnt)
                 problem_indexed_units = sum(doc_unit_counts.values())
 
-            op_rows = connection.execute(
-                sa.text(
-                    f"SELECT operation_id::text AS operation_id, bank_id, operation_type, "
-                    f"status, task_payload, result_metadata "
-                    f"FROM {schema}.async_operations"
-                )
-            ).mappings().all()
+            # Keep raw provider task bodies inside a small PostgreSQL cursor.
+            # The Rust reducer resolves parents even when children arrive first.
+            rows = connection.execute(sa.text(
+                f"SELECT operation_id::text AS operation_id, bank_id, operation_type, "
+                f"status, task_payload, result_metadata FROM {schema}.async_operations"
+            ).execution_options(yield_per=8)).mappings()
+            total_ops, payload_counts, payload_bytes, candidate_zero_matches = (
+                retention_engine().retention_operations(rows, problem_sources, doc_unit_counts, has_units)
+            )
         finally:
             tx.rollback()
-
-    by_id = {str(r["operation_id"]): r for r in op_rows}
-    children_by_parent: dict[str, list[Mapping[str, Any]]] = {}
-    for row in op_rows:
-        meta = row["result_metadata"]
-        parent_id = meta.get("parent_operation_id") if isinstance(meta, dict) else None
-        if isinstance(parent_id, str) and parent_id:
-            children_by_parent.setdefault(parent_id, []).append(row)
-
-    def _family_closed_error_free(row: Mapping[str, Any]) -> tuple[bool, str | None]:
-        op_id = str(row["operation_id"])
-        meta = row["result_metadata"] if isinstance(row["result_metadata"], dict) else {}
-        parent_id = meta.get("parent_operation_id")
-        root_id = str(parent_id) if isinstance(parent_id, str) and parent_id else op_id
-        root = by_id.get(root_id)
-        if root is None or root["status"] != "completed":
-            return False, None
-        siblings = children_by_parent.get(root_id, [row] if root_id == op_id else [])
-        if not siblings:
-            return False, None
-        for child in siblings:
-            cmeta = child["result_metadata"] if isinstance(child["result_metadata"], dict) else {}
-            err_cnt = cmeta.get("extraction_errors_count")
-            if child["status"] != "completed" or type(err_cnt) is not int or err_cnt != 0:
-                return False, None
-        return True, root_id
-
-    candidate_zero_matches: dict[str, list[tuple[str, str, str]]] = {}
-
-    for row in op_rows:
-        tp = row["task_payload"]
-        if not isinstance(tp, dict):
-            continue
-        contents = tp.get("contents")
-        if not isinstance(contents, list):
-            if row["operation_type"] in {"retain", "batch_retain"}:
-                payload_counts["insufficiently_bound_or_error_preserved"] += 1
-            continue
-        payload_type_ok = tp.get("type") in {"batch_retain", "retain"}
-        bank_matches = tp.get("bank_id") == row["bank_id"] and isinstance(row["bank_id"], str) and bool(row["bank_id"])
-        family_ok, root_op_id = _family_closed_error_free(row)
-
-        for item in contents:
-            if not isinstance(item, dict):
-                payload_counts["insufficiently_bound_or_error_preserved"] += 1
-                continue
-            doc_id = item.get("document_id")
-            if "content_sha256" in item and "content" not in item:
-                payload_counts["already_compacted_sha256"] += 1
-                if (
-                    family_ok
-                    and root_op_id is not None
-                    and bank_matches
-                    and isinstance(doc_id, str)
-                    and doc_id in problem_sources
-                    and doc_unit_counts.get(doc_id, 0) == 0
-                    and item.get("content_sha256") == problem_sources[doc_id]
-                    and has_units
-                ):
-                    rmeta = row["result_metadata"] if isinstance(row["result_metadata"], dict) else {}
-                    unit_cnt = rmeta.get("unit_ids_count")
-                    if type(unit_cnt) is int and unit_cnt == 0:
-                        candidate_zero_matches.setdefault(doc_id, []).append(
-                            (str(row["bank_id"]), root_op_id, str(item["content_sha256"]))
-                        )
-                continue
-            content = item.get("content")
-            if not isinstance(content, str):
-                payload_counts["insufficiently_bound_or_error_preserved"] += 1
-                continue
-            raw_len = len(content.encode("utf-8"))
-            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-            policy = meta.get("selection_policy")
-            trust = meta.get("trust")
-            has_source_binding = isinstance(doc_id, str) and bool(doc_id) and isinstance(meta.get("principal_id"), str)
-            rmeta = row["result_metadata"] if isinstance(row["result_metadata"], dict) else {}
-            is_batch_child = (
-                row["operation_type"] == "retain"
-                and isinstance(rmeta.get("parent_operation_id"), str)
-                and bool(rmeta.get("parent_operation_id"))
-                and tp.get("operation_id") == str(row["operation_id"])
-                and type(rmeta.get("unit_ids_count")) is int
-            )
-            has_eva_memory_tag = (
-                item.get("context") == "Eva conversation and experience memory"
-                and isinstance(item.get("tags"), list)
-                and "eva-memory" in item["tags"]
-            )
-
-            if not payload_type_ok or not bank_matches or not family_ok or not has_source_binding:
-                payload_counts["insufficiently_bound_or_error_preserved"] += 1
-                payload_bytes["insufficiently_bound_or_error_preserved"] += raw_len
-            elif policy != "later-useful-knowledge-v2" or trust != "direct_user":
-                payload_counts["non_direct_user_or_policy_preserved"] += 1
-                payload_bytes["non_direct_user_or_policy_preserved"] += raw_len
-            elif raw_len <= 96:
-                payload_counts["inline_small_direct_user_le96b"] += 1
-                payload_bytes["inline_small_direct_user_le96b"] += raw_len
-            elif is_batch_child and has_eva_memory_tag:
-                payload_counts["eligible_closed_family_direct_user_gt96b"] += 1
-                payload_bytes["eligible_closed_family_direct_user_gt96b"] += raw_len
-            else:
-                payload_counts["non_direct_user_or_policy_preserved"] += 1
-                payload_bytes["non_direct_user_or_policy_preserved"] += raw_len
-
-            if (
-                family_ok
-                and root_op_id is not None
-                and bank_matches
-                and isinstance(doc_id, str)
-                and doc_id in problem_sources
-                and doc_unit_counts.get(doc_id, 0) == 0
-            ):
-                content_digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-                if content_digest == problem_sources[doc_id]:
-                    unit_cnt = rmeta.get("unit_ids_count")
-                    if type(unit_cnt) is int and unit_cnt == 0 and has_units:
-                        candidate_zero_matches.setdefault(doc_id, []).append(
-                            (str(row["bank_id"]), root_op_id, content_digest)
-                        )
 
     for doc_id, matches in candidate_zero_matches.items():
         unique = sorted(set(matches))
@@ -495,7 +328,7 @@ def _inspect_native_hindsight(
             verified_zero_proofs[doc_id] = VerifiedZeroSelectionProof(receipt=receipt, proof_sha256=proof_sha)
 
     summary: dict[str, object] = {
-        "total_async_operations": len(op_rows),
+        "total_async_operations": total_ops,
         "payload_item_counts": dict(sorted(payload_counts.items())),
         "payload_item_raw_bytes": dict(sorted(payload_bytes.items())),
         "problem_sources_in_hindsight_documents": problem_indexed_docs,
@@ -532,225 +365,67 @@ def classify_memory_remnants(
         else frozenset(work_source_retention.protected_sources(tenant_id, installation_id, now))
     )
 
-    dream_threads = _read_all_scoped_threads_raw(engine, scope, prefix="memory-dream:")
+    runtime = retention_engine()
+    audit = runtime.RetentionAudit(
+        (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        now.strftime("%Y-%m-%dT00:00:00Z"),
+    )
     dream_summary: Counter[str] = Counter()
-    acknowledged_dream_members: dict[str, str] = {}
-    cohort_members_by_batch: dict[str, list[str]] = {}
-    for d_state, d_events in dream_threads:
-        dream_summary[f"{d_state.phase}:{d_state.status}"] += 1
-        if not d_events or d_events[0].event_type != "MEMORY_DREAM_BATCH_ASSIGNED":
-            continue
-        first_data = d_events[0].payload.get("data") if isinstance(d_events[0].payload, dict) else None
-        try:
-            members = PostgresMemoryOutbox._dream_members(first_data, d_state.thread_id)
-        except Exception:
+    for state, events in _read_all_scoped_threads_raw(engine, scope, prefix="memory-dream:"):
+        dream_summary[f"{state.phase}:{state.status}"] += 1
+        if not audit.dream(state, events, runtime.memory_dream_members):
             dream_summary["malformed_manifest"] += 1
-            continue
-        doc_ids = [str(m["document_id"]) for m in members]
-        cohort_members_by_batch[d_state.thread_id] = doc_ids
-        has_ack = any(ev.event_type == "MEMORY_DREAM_RECEIPTS_BOUND" for ev in d_events)
-        has_dispatch = sum(1 for ev in d_events if ev.event_type == "MEMORY_DREAM_DISPATCH_BOUND") == 1
-        if d_state.phase == "memory_dream_completed" and d_state.status == "completed" and has_ack and has_dispatch:
-            for doc_id in doc_ids:
-                acknowledged_dream_members[doc_id] = d_state.thread_id
-
-    retain_threads = _read_all_scoped_threads_raw(engine, scope, prefix="memory-retain:")
-
-    doc_state_by_id: dict[str, tuple[CheckpointState, dict[str, Any]]] = {}
-    candidate_exchange_refs: set[str] = set()
-    for r_state, r_events in retain_threads:
-        if r_events and isinstance(r_events[0].payload, dict):
-            qdata = r_events[0].payload.get("data")
-            if isinstance(qdata, dict) and isinstance(qdata.get("document_id"), str):
-                doc_state_by_id[qdata["document_id"]] = (r_state, qdata)
-                if (
-                    "content" in qdata
-                    and "content_erasure" not in qdata
-                    and "content_compaction" not in qdata
-                    and qdata.get("retention_mode") == "dream"
-                    and isinstance(qdata.get("source_ref"), str)
-                ):
-                    candidate_exchange_refs.add(str(qdata["source_ref"]))
-
-    ready_exchanges = _conversation_exchange_ready_set(engine, scope, candidate_exchange_refs)
-
-    eligible_dream_batches: set[str] = set()
-    day_cutoff_str = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    midnight_str = now.replace(hour=0, minute=0, second=0).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for batch_tid, member_doc_ids in cohort_members_by_batch.items():
-        if not member_doc_ids or any(acknowledged_dream_members.get(did) != batch_tid for did in member_doc_ids):
-            continue
-        batch_ok = True
-        for did in member_doc_ids:
-            entry = doc_state_by_id.get(did)
-            if entry is None:
-                batch_ok = False
-                break
-            m_state, m_qdata = entry
-            occ = str(m_qdata.get("occurred_at", ""))
-            if (
-                "content_erasure" in m_qdata
-                or m_state.status != "completed"
-                or m_state.phase not in {"memory_retained", "memory_not_selected"}
-                or not occ
-                or occ >= day_cutoff_str
-                or occ >= midnight_str
-            ):
-                batch_ok = False
-                break
-        if batch_ok:
-            eligible_dream_batches.add(batch_tid)
 
     timeline_categories: Counter[str] = Counter()
     defects_by_reason: Counter[str] = Counter()
     defects_by_disposition: Counter[str] = Counter()
     isolated_by_disposition: Counter[str] = Counter()
-    raw_categories: Counter[str] = Counter()
-    raw_bytes: Counter[str] = Counter()
     isolatable_prefixes: list[str] = []
     unresolved_problem_prefixes: list[str] = []
     corrupt_prefixes: list[str] = []
     problem_source_hashes: dict[str, str] = {}
     problem_thread_by_doc: dict[str, str] = {}
 
-    for state, events in retain_threads:
+    total_retain_threads = 0
+    for state, events in _read_all_scoped_threads_raw(engine, scope, prefix="memory-retain:"):
+        total_retain_threads += 1
         t_prefix = _thread_prefix(state.thread_id)
-        payload_hashes_valid = bool(events) and len(events) == state.revision and all(
-            canonical_sha256(ev.payload) == ev.payload_sha256
-            and ev.sequence == idx
-            for idx, ev in enumerate(events, 1)
-        )
-        if not payload_hashes_valid:
+        source = audit.retain(state, events, protected_sources)
+        if source is None:
             timeline_categories["corrupt_or_unisolatable"] += 1
             corrupt_prefixes.append(t_prefix)
             continue
-        last_cp = events[-1].payload.get("checkpoint") if isinstance(events[-1].payload, dict) else None
-        if not isinstance(last_cp, dict) or (
-            last_cp.get("checkpoint_id") != state.checkpoint_id
-            or last_cp.get("phase") != state.phase
-            or last_cp.get("status") != state.status
-            or last_cp.get("revision") != state.revision
-        ):
-            timeline_categories["corrupt_or_unisolatable"] += 1
-            corrupt_prefixes.append(t_prefix)
-            continue
+        doc_id, raw_content = source
 
-        qdata = events[0].payload.get("data") if isinstance(events[0].payload, dict) else {}
-        if not isinstance(qdata, dict):
-            qdata = {}
-        doc_id = qdata.get("document_id") if isinstance(qdata.get("document_id"), str) else None
-        raw_content = qdata.get("content") if isinstance(qdata.get("content"), str) else None
-        content_len = len(raw_content.encode("utf-8")) if raw_content is not None else 0
-
-        if "content_erasure" in qdata and raw_content is None:
-            raw_categories["erased_tombstone"] += 1
-        elif "content_compaction" in qdata and raw_content is None:
-            raw_categories["already_compacted_day_source"] += 1
-        elif raw_content is not None:
-            source_tuple = (
-                str(qdata.get("principal_id", "")),
-                str(qdata.get("conversation_id", "")),
-                str(qdata.get("source_ref", "")),
-            )
-            occ = str(qdata.get("occurred_at", ""))
-            batch_tid = acknowledged_dream_members.get(doc_id or "")
-            if source_tuple in protected_sources:
-                raw_categories["protected_by_active_work"] += 1
-                raw_bytes["protected_by_active_work"] += content_len
-            elif qdata.get("retention_mode") == "dream" and qdata.get("trust") == "direct_user":
-                if source_tuple[1].startswith(NON_PRIVATE_DAY_PREFIXES):
-                    raw_categories["outside_private_day_scope"] += 1
-                    raw_bytes["outside_private_day_scope"] += content_len
-                elif occ >= day_cutoff_str:
-                    raw_categories["within_24h_day_window"] += 1
-                    raw_bytes["within_24h_day_window"] += content_len
-                elif (
-                    batch_tid in eligible_dream_batches
-                    and str(qdata.get("source_ref", "")) in ready_exchanges
-                ):
-                    raw_categories["eligible_for_day_compaction"] += 1
-                    raw_bytes["eligible_for_day_compaction"] += content_len
-                else:
-                    raw_categories["unacknowledged_or_unresolved_preserved"] += 1
-                    raw_bytes["unacknowledged_or_unresolved_preserved"] += content_len
-            elif qdata.get("trust") == "model_inference_unconfirmed" or qdata.get("retention_mode", "immediate") == "immediate":
-                raw_categories["typed_learning_or_immediate_retained"] += 1
-                raw_bytes["typed_learning_or_immediate_retained"] += content_len
-            else:
-                raw_categories["unacknowledged_or_unresolved_preserved"] += 1
-                raw_bytes["unacknowledged_or_unresolved_preserved"] += content_len
-
-        has_backwards = any(
-            later.occurred_at < earlier.occurred_at
-            for earlier, later in zip(events, events[1:])
-        )
-        isolated_flow = overview._isolated_historical_chronology(state, events)
-        if isolated_flow is not None:
-            timeline_categories[f"isolated_historical:{isolated_flow}"] += 1
-            iso_ev = next(ev for ev in events if ev.event_type == "MEMORY_RETAIN_CHRONOLOGY_ISOLATED")
-            disp = str(iso_ev.payload["data"]["terminal_disposition"])
-            isolated_by_disposition[disp] += 1
-            if isolated_flow == "needs_help" and doc_id is not None and raw_content is not None:
-                problem_source_hashes[doc_id] = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
-                problem_thread_by_doc[doc_id] = t_prefix
-            continue
-
-        if not has_backwards:
-            try:
-                flow = overview._validate_memory_timeline(state, events)
-                timeline_categories[f"valid:{flow}"] += 1
-                if flow == "needs_help" and doc_id is not None and raw_content is not None:
-                    problem_source_hashes[doc_id] = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
-                    problem_thread_by_doc[doc_id] = t_prefix
-                continue
-            except (PeopleMemoryOverviewError, OperationalTimelineError):
-                pass
-
-        try:
-            validated = validate_historical_retain_prefix(
-                timeline,
-                tenant_id=tenant_id,
-                installation_id=installation_id,
-                thread_id=state.thread_id,
-                prefix=events,
-            )
-        except Exception:
-            timeline_categories["corrupt_or_unisolatable"] += 1
-            corrupt_prefixes.append(t_prefix)
-            continue
-
-        if validated.defect_code is None or validated.terminal_disposition is None:
-            timeline_categories["corrupt_or_unisolatable"] += 1
-            corrupt_prefixes.append(t_prefix)
-            continue
-
-        defects_by_reason[validated.defect_code] += 1
-        defects_by_disposition[validated.terminal_disposition] += 1
-        if validated.terminal_disposition == "needs_help" and doc_id is not None and raw_content is not None:
+        category, flow, validated = runtime.retention_evaluate(overview, timeline, state, events)
+        if flow == "needs_help" and doc_id is not None and raw_content is not None:
             problem_source_hashes[doc_id] = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
             problem_thread_by_doc[doc_id] = t_prefix
-
-        if cutoff_utc is not None and events[0].occurred_at > cutoff_utc:
-            timeline_categories["chronology_defect_post_cutoff_excluded"] += 1
+        if category in {"corrupt_or_unisolatable", "unresolved"}:
+            timeline_categories["corrupt_or_unisolatable"] += 1
+            corrupt_prefixes.append(t_prefix)
+        elif category == "defect":
+            defects_by_reason[validated.defect_code] += 1
+            defects_by_disposition[flow] += 1
+            if cutoff_utc is not None and events[0].occurred_at > cutoff_utc:
+                timeline_categories["chronology_defect_post_cutoff_excluded"] += 1
+            else:
+                timeline_categories["chronology_defect_isolatable"] += 1
+                isolatable_prefixes.append(t_prefix)
         else:
-            timeline_categories["chronology_defect_isolatable"] += 1
-            isolatable_prefixes.append(t_prefix)
+            timeline_categories[f"{category}:{flow}"] += 1
+            if category == "isolated_historical":
+                isolated = next(ev for ev in events if ev.event_type == "MEMORY_RETAIN_CHRONOLOGY_ISOLATED")
+                isolation = isolated.payload["data"]
+                if not isinstance(isolation, dict):
+                    raise ValueError("isolated chronology receipt is malformed")
+                isolated_by_disposition[str(isolation["terminal_disposition"])] += 1
 
-    explicit_zero_ids: set[str] = set()
-    for z_doc_id, z_proof in (verified_zero_receipts or {}).items():
-        if (
-            isinstance(z_proof, VerifiedZeroSelectionProof)
-            and z_doc_id in problem_source_hashes
-            and z_proof.receipt.document_id == z_doc_id
-            and z_proof.receipt.content_sha256 == problem_source_hashes[z_doc_id]
-            and z_proof.receipt.disposition == "not_selected"
-            and z_proof.receipt.selected_fact_count == 0
-            and isinstance(z_proof.receipt.operation_id, str)
-            and bool(z_proof.receipt.operation_id.strip())
-            and isinstance(z_proof.proof_sha256, str)
-            and _SHA256_RE.fullmatch(z_proof.proof_sha256)
-        ):
-            explicit_zero_ids.add(z_doc_id)
+    ready_exchanges = _conversation_exchange_ready_set(engine, scope, audit.exchanges())
+    raw_categories, raw_bytes = audit.finish(ready_exchanges)
+    explicit_zero_ids = runtime.retention_zero_proofs(
+        verified_zero_receipts or {}, problem_source_hashes, VerifiedZeroSelectionProof,
+    )
     native_summary: dict[str, object] | None = None
     hindsight_zero_proofs: dict[str, VerifiedZeroSelectionProof] = {}
     if hindsight_engine is not None:
@@ -775,7 +450,7 @@ def classify_memory_remnants(
         cutoff_utc=None if cutoff_utc is None else cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         overview_flow=overview_flow,
         overview_diagnostic=overview_diagnostic,
-        total_retain_threads=len(retain_threads),
+        total_retain_threads=total_retain_threads,
         timeline_categories=dict(sorted(timeline_categories.items())),
         chronology_defects_by_reason=dict(sorted(defects_by_reason.items())),
         chronology_defects_by_disposition=dict(sorted(defects_by_disposition.items())),
@@ -894,52 +569,34 @@ def apply_verified_memory_cleanup(
     isolated_dispositions: Counter[str] = Counter()
     compacted_count = 0
 
+    runtime = retention_engine()
     with outbox.retention_guard():
         raw_threads = _read_all_scoped_threads_raw(engine, scope, prefix="memory-retain:")
         for state, events in raw_threads:
             if not events or events[0].occurred_at > cutoff_utc:
                 continue
-            has_backwards = any(
-                later.occurred_at < earlier.occurred_at
-                for earlier, later in zip(events, events[1:])
+            category, disposition, validated = runtime.retention_evaluate(
+                overview, outbox._timeline, state, events,
             )
-            if overview._isolated_historical_chronology(state, events) is not None:
+            if category in {"isolated_historical", "corrupt_or_unisolatable"}:
                 continue
-            is_valid = False
-            if not has_backwards:
-                try:
-                    overview._validate_memory_timeline(state, events)
-                    is_valid = True
-                except (PeopleMemoryOverviewError, OperationalTimelineError):
-                    is_valid = False
-            if not is_valid:
-                try:
-                    validated = validate_historical_retain_prefix(
-                        outbox._timeline,
-                        tenant_id=tenant_id,
-                        installation_id=installation_id,
-                        thread_id=state.thread_id,
-                        prefix=events,
-                    )
-                except Exception:
-                    continue
-                if validated.defect_code is not None and validated.terminal_disposition is not None:
-                    proof_sha = build_chronology_isolation_proof_sha256(
-                        thread_id=state.thread_id,
-                        defect_code=validated.defect_code,
-                        terminal_disposition=validated.terminal_disposition,
-                        source_history_sha256=validated.source_history_sha256,
-                        cutoff_utc=cutoff_utc,
-                    )
-                    state = outbox.isolate_historical_chronology(
-                        state.thread_id,
-                        proof_sha256=proof_sha,
-                        now=now,
-                        cutoff_utc=cutoff_utc,
-                    )
-                    events = outbox._timeline.events(state.thread_id)
-                    isolated_count += 1
-                    isolated_dispositions[validated.terminal_disposition] += 1
+            if category == "defect":
+                proof_sha = build_chronology_isolation_proof_sha256(
+                    thread_id=state.thread_id,
+                    defect_code=validated.defect_code,
+                    terminal_disposition=validated.terminal_disposition,
+                    source_history_sha256=validated.source_history_sha256,
+                    cutoff_utc=cutoff_utc,
+                )
+                state = outbox.isolate_historical_chronology(
+                    state.thread_id,
+                    proof_sha256=proof_sha,
+                    now=now,
+                    cutoff_utc=cutoff_utc,
+                )
+                events = outbox._timeline.events(state.thread_id)
+                isolated_count += 1
+                isolated_dispositions[disposition] += 1
 
             if (state.phase, state.status) in {
                 ("memory_needs_help", "needs_help"),

@@ -438,7 +438,7 @@ pub(super) fn conversation_receipt<'p>(kind: &str, turn: &Obj<'p>, events: &Obj<
 }
 
 #[pyfunction]
-pub(super) fn conversation_checkpoint<'p>(
+pub(crate) fn conversation_checkpoint<'p>(
     host: &Obj<'p>,
     turn: &Obj<'p>,
     call: &Obj<'p>,

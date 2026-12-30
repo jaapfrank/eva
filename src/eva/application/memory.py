@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-import re
 from typing import Literal, Protocol
 
 from eva.contracts.base import JsonValue, validate_json_value
@@ -97,16 +96,7 @@ class RecallCurrentFacts:
     )
 
     def __post_init__(self) -> None:
-        if self.audience.principal_id != self.principal_id:
-            raise ValueError("memory recall audience principal differs")
-        if self.audience.kind == "household":
-            prefix = f"household:{self.audience.household_id}:conversation:"
-            if (self.scope != {"kind": "household", "household_id": self.audience.household_id}
-                    or not isinstance(self.conversation_id, str)
-                    or not self.conversation_id.startswith(prefix)
-                    or not self.conversation_id.removeprefix(prefix)
-                    or self.project_id is not None):
-                raise ValueError("household recall is not bound to its audience")
+        engine().retention_query(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,77 +146,7 @@ class ConversationMemoryDocument:
     retention_mode: Literal["immediate", "dream"] = "immediate"
 
     def __post_init__(self) -> None:
-        required = (
-            self.tenant_id,
-            self.installation_id,
-            self.principal_id,
-            self.conversation_id,
-            self.document_id,
-            self.source_ref,
-            self.evidence_ref,
-        )
-        if not all(required):
-            raise ValueError("memory document identifiers are required")
-        if self.audience.principal_id != self.principal_id:
-            raise ValueError("memory document audience author differs")
-        if self.retention_mode not in {"immediate", "dream"}:
-            raise ValueError("memory document retention mode is invalid")
-        if self.retention_mode == "dream" and (
-            self.audience.kind != "private_person" or self.trust != "direct_user"
-            or self.project_id is not None
-            or self.document_id != f"{self.conversation_id}:exchange:{self.source_ref}"
-        ):
-            raise ValueError("dream memory requires an ordinary private source exchange")
-        if self.audience.kind == "household":
-            prefix = f"household:{self.audience.household_id}:conversation:"
-            if (not self.conversation_id.startswith(prefix)
-                    or not self.conversation_id.removeprefix(prefix)
-                    or not all(ref.startswith(self.conversation_id + ":")
-                               for ref in (self.document_id, self.source_ref, self.evidence_ref))
-                    or self.project_id is not None):
-                raise ValueError("household memory document has cross-scope provenance")
-        if not self.content.strip():
-            raise ValueError("memory document content is required")
-        if self.project_id is not None and (
-            not self.project_id.strip() or len(self.project_id) > 200
-        ):
-            raise ValueError("memory document project ID is invalid")
-        if len(self.content.encode("utf-8")) > 1_048_576:
-            raise ValueError("memory document exceeds one MiB")
-        if self.privacy_class not in {
-            "public",
-            "internal",
-            "confidential",
-            "restricted",
-        }:
-            raise ValueError("memory document privacy class is invalid")
-        if self.trust not in {
-            "direct_user",
-            "verified_external",
-            "host_policy",
-            "model_inference_unconfirmed",
-            "legacy_unverified",
-        }:
-            raise ValueError("memory document trust is invalid")
-        try:
-            occurred_at = datetime.strptime(self.occurred_at, "%Y-%m-%dT%H:%M:%SZ")
-        except ValueError as error:
-            raise ValueError(
-                "memory document timestamp must be canonical UTC"
-            ) from error
-        if self.retention_until is not None:
-            try:
-                retention_until = datetime.strptime(
-                    self.retention_until, "%Y-%m-%dT%H:%M:%SZ"
-                )
-            except ValueError as error:
-                raise ValueError(
-                    "memory document retention deadline must be canonical UTC"
-                ) from error
-            if retention_until < occurred_at:
-                raise ValueError(
-                    "memory document retention deadline precedes its source"
-                )
+        engine().retention_document(self, False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,28 +159,7 @@ class MemoryRetentionReceipt:
     operation_id: str | None = None
 
     def __post_init__(self) -> None:
-        if any(
-            not isinstance(value, str) or not value.strip() or len(value) > 512
-            for value in (self.bank_id, self.document_id)
-        ):
-            raise ValueError("memory retention receipt identifiers are invalid")
-        if not re.fullmatch(r"[0-9a-f]{64}", self.content_sha256):
-            raise ValueError("memory retention receipt content hash is invalid")
-        if self.disposition not in {"retained", "not_selected"}:
-            raise ValueError("memory retention receipt disposition is invalid")
-        if self.selected_fact_count is not None and (
-            type(self.selected_fact_count) is not int or self.selected_fact_count < 0
-        ):
-            raise ValueError("memory retention selected fact count is invalid")
-        if self.operation_id is not None and (
-            not isinstance(self.operation_id, str) or not self.operation_id.strip()
-            or len(self.operation_id) > 512
-        ):
-            raise ValueError("memory retention operation identity is invalid")
-        if self.disposition == "not_selected" and (
-            self.selected_fact_count != 0 or self.operation_id is None
-        ):
-            raise ValueError("unselected memory requires an exact zero selection operation")
+        engine().retention_receipt(self)
 
 
 class SemanticMemoryProviderError(RuntimeError):

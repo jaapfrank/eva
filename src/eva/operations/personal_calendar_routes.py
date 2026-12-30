@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from datetime import datetime
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -17,6 +16,7 @@ from typing import Any
 from urllib import parse as urllib_parse, request as urllib_request
 from zoneinfo import ZoneInfo
 
+from eva.application.task_runtime import engine
 from eva.operations.ics_rrule_parser import DEFAULT_TZ_NAME, _safe_zone, parse_ics_events
 
 _ALLOWED_PUBLIC_HOSTS = frozenset(
@@ -27,38 +27,6 @@ _ALLOWED_PUBLIC_HOSTS = frozenset(
         "geocoding-api.open-meteo.com",
     }
 )
-_MODE_PROFILES = {
-    "auto": ("driving", "met de auto", 65.0, 1.28),
-    "driving": ("driving", "met de auto", 65.0, 1.28),
-    "car": ("driving", "met de auto", 65.0, 1.28),
-    "fiets": ("cycling", "op de fiets", 17.5, 1.20),
-    "cycling": ("cycling", "op de fiets", 17.5, 1.20),
-    "bike": ("cycling", "op de fiets", 17.5, 1.20),
-    "lopen": ("foot", "lopend", 4.8, 1.18),
-    "wandelen": ("foot", "lopend", 4.8, 1.18),
-    "foot": ("foot", "lopend", 4.8, 1.18),
-}
-_WMO_NL: dict[int, str] = {
-    0: "onbewolkt",
-    1: "vrijwel onbewolkt",
-    2: "half bewolkt",
-    3: "bewolkt",
-    45: "mistig",
-    48: "rijpmist",
-    51: "lichte motregen",
-    53: "motregen",
-    55: "stevige motregen",
-    61: "lichte regen",
-    63: "regen",
-    65: "stevige regen",
-    71: "lichte sneeuw",
-    73: "sneeuw",
-    75: "zware sneeuwval",
-    80: "lichte regenbuien",
-    81: "regenbuien",
-    82: "fikse buien",
-    95: "onweer",
-}
 
 
 def _default_public_https_json(url: str, *, timeout: float = 4.5) -> Any:
@@ -75,13 +43,6 @@ def _default_public_https_json(url: str, *, timeout: float = 4.5) -> Any:
     return json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
 
 
-def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 12742.0 * math.asin(min(1.0, math.sqrt(a)))
-
-
 def _fresh_geocode(bucket: Mapping[str, Any], location: str, now_ts: float) -> dict[str, Any] | None:
     if len(location) < 2:
         return None
@@ -89,51 +50,6 @@ def _fresh_geocode(bucket: Mapping[str, Any], location: str, now_ts: float) -> d
     if isinstance(hit, dict) and (now_ts - float(hit.get("ts", 0))) < 30 * 86400:
         return dict(hit)
     return None
-
-
-def _weather_number(value: object) -> float | None:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return None
-    try:
-        return float(value) if math.isfinite(value) else None
-    except OverflowError:
-        return None
-
-
-def _current_weather(data: Any, location: str, now_ts: float) -> tuple[dict[str, Any], dict[str, Any]]:
-    current = data.get("current") if isinstance(data, Mapping) else None
-    if not isinstance(current, Mapping):
-        raise ValueError("missing weather observation")
-    temperature = _weather_number(current.get("temperature_2m"))
-    code = current.get("weather_code")
-    condition = _WMO_NL.get(code, "") if type(code) is int else ""
-    if temperature is None and not condition:
-        raise ValueError("missing weather observation")
-
-    daily = data.get("daily") if isinstance(data, Mapping) else None
-
-    def first(key: str) -> float | None:
-        values = daily.get(key) if isinstance(daily, Mapping) else None
-        return _weather_number(values[0]) if isinstance(values, list) and values else None
-
-    maximum = first("temperature_2m_max")
-    rain = first("precipitation_probability_max")
-    probability = round(rain) if rain is not None and 0 <= rain <= 100 else None
-    temp = round(temperature, 1) if temperature is not None else None
-    parts = [f"{temp}°C"] if temp is not None else []
-    if condition:
-        parts.append(condition)
-    if maximum is not None:
-        parts.append(f"max {round(maximum)}°C")
-    if probability is not None:
-        parts.append(f"regenkans {probability}%")
-    report = {"available": True, "location": location, "temperature_c": temp, "condition_nl": condition,
-              "rain_prob_pct": probability, "summary_nl": ", ".join(parts), "source": "open_meteo", "ts": now_ts}
-    # Rebuild summaries from validated measurements even when using a cached forecast.
-    record = {"location": location, "ts": now_ts,
-              "current": {"temperature_2m": temp, "weather_code": code if condition else None},
-              "daily": {"temperature_2m_max": [maximum], "precipitation_probability_max": [probability]}}
-    return report, record
 
 
 class TravelRouteProvider:
@@ -212,15 +128,11 @@ class TravelRouteProvider:
         return result
 
     def estimate_route(self, origin: str, destination: str, *, mode: str = "auto") -> dict[str, Any] | None:
-        orig_clean = re.sub(r"\s+", " ", (origin or "")).strip()[:160]
-        dest_clean = re.sub(r"\s+", " ", (destination or "")).strip()[:160]
-        if not orig_clean or not dest_clean:
-            return None
-        profile, mode_nl, fallback_kmh, detour_factor = _MODE_PROFILES.get((mode or "auto").strip().lower(), _MODE_PROFILES["auto"])
-        if orig_clean.casefold() == dest_clean.casefold():
-            return {"ok": True, "origin": orig_clean, "destination": dest_clean, "mode": profile, "mode_nl": mode_nl, "duration_min": 0, "distance_km": 0.0, "via_summary": "zelfde locatie", "estimated_offline": False}
-
-        r_key, now_ts = f"{profile}:{orig_clean.casefold()}->{dest_clean.casefold()}", time_mod.time()
+        trip = engine().household_trip(origin or "", destination or "", mode or "auto")
+        if not trip or trip.get("ok"):
+            return trip
+        orig_clean, dest_clean = trip["origin"], trip["destination"]
+        profile, r_key, now_ts = trip["mode"], trip["key"], time_mod.time()
         with self._LOCK:
             cache = self._load_cache()
             hit = cache["routes"].get(r_key)
@@ -239,32 +151,11 @@ class TravelRouteProvider:
             return None
 
         coords = f"{g_orig['lon']},{g_orig['lat']};{g_dest['lon']},{g_dest['lat']}"
-        out: dict[str, Any] | None = None
         try:
             payload = self._http_get_json(f"https://router.project-osrm.org/route/v1/{profile}/{coords}?overview=false&steps=true")
-            routes = payload.get("routes") if isinstance(payload, Mapping) else None
-            if isinstance(routes, list) and routes and isinstance(routes[0], Mapping):
-                rt = routes[0]
-                dur_min = max(1, int(math.ceil(float(rt.get("duration") or 60.0) / 60.0)))
-                dist_km = round(float(rt.get("distance") or 0.0) / 1000.0, 1)
-                roads: list[str] = []
-                for leg in rt.get("legs") or []:
-                    if not isinstance(leg, Mapping):
-                        continue
-                    for st in sorted((s for s in (leg.get("steps") or []) if isinstance(s, Mapping)), key=lambda s: float(s.get("distance") or 0.0), reverse=True):
-                        nm = str(st.get("ref") or st.get("name") or "").strip()
-                        if nm and nm not in roads and len(nm) <= 36:
-                            roads.append(nm)
-                        if len(roads) >= 2:
-                            break
-                out = {"ok": True, "origin": g_orig.get("label") or orig_clean, "destination": g_dest.get("label") or dest_clean, "mode": profile, "mode_nl": mode_nl, "duration_min": dur_min, "distance_km": dist_km, "via_summary": f"via {', '.join(roads)}" if roads else "", "estimated_offline": False, "ts": now_ts}
         except Exception:
-            out = None
-
-        if out is None:
-            road_km = max(0.3, round(_haversine_km(g_orig["lat"], g_orig["lon"], g_dest["lat"], g_dest["lon"]) * detour_factor, 1))
-            dur_min = max(2, int(math.ceil((road_km / fallback_kmh) * 60.0)))
-            out = {"ok": True, "origin": g_orig.get("label") or orig_clean, "destination": g_dest.get("label") or dest_clean, "mode": profile, "mode_nl": mode_nl, "duration_min": dur_min, "distance_km": road_km, "via_summary": "", "estimated_offline": True, "ts": now_ts}
+            payload = None
+        out = engine().household_route(trip, g_orig, g_dest, payload, now_ts)
 
         with self._LOCK:
             cache = self._load_cache()
@@ -283,14 +174,9 @@ class TravelRouteProvider:
         w_key, now_ts = clean_loc.casefold(), time_mod.time()
         with self._LOCK:
             cache = self._load_cache()
-            hit = cache["weather"].get(w_key)
-            if isinstance(hit, dict):
-                stamp = _weather_number(hit.get("ts"))
-                if stamp is not None and 0 <= now_ts - stamp < 1200:
-                    try:
-                        return _current_weather(hit, str(hit.get("location") or clean_loc), stamp)[0]
-                    except ValueError:
-                        pass  # Legacy summaries cannot distinguish missing data from weather code 0.
+            cached = engine().household_cached_weather(cache["weather"].get(w_key), clean_loc, now_ts)
+            if cached:
+                return cached
             geo = _fresh_geocode(cache["geocode"], clean_loc, time_mod.time())
         del cache
 
@@ -302,7 +188,7 @@ class TravelRouteProvider:
         q = urllib_parse.urlencode({"latitude": str(geo["lat"]), "longitude": str(geo["lon"]), "current": "temperature_2m,precipitation,weather_code,wind_speed_10m", "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max", "forecast_days": "2", "timezone": DEFAULT_TZ_NAME})
         try:
             data = self._http_get_json(f"https://api.open-meteo.com/v1/forecast?{q}")
-            res, record = _current_weather(data, str(geo.get("label") or clean_loc), now_ts)
+            res, record = engine().household_weather(data, str(geo.get("label") or clean_loc), now_ts)
             with self._LOCK:
                 cache = self._load_cache()
                 cache["weather"][w_key] = record
@@ -324,20 +210,7 @@ def _parse_iso_in_zone(iso_str: str, zone: ZoneInfo) -> datetime | None:
 
 
 def _slot_due_within_window(now_local: datetime, slot_cfg: str, *, is_weekly: bool) -> bool:
-    s = slot_cfg.strip().upper()
-    if not s:
-        return False
-    if is_weekly:
-        parts = s.split()
-        if len(parts) != 2 or parts[0] != ("MO", "TU", "WE", "TH", "FR", "SA", "SU")[now_local.weekday()]:
-            return False
-        hhmm = parts[1]
-    else:
-        hhmm = s
-    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", hhmm)
-    if not m:
-        return False
-    return 0 <= ((now_local.hour * 60 + now_local.minute) - (int(m.group(1)) * 60 + int(m.group(2)))) <= 15
+    return engine().household_slot_due(now_local, slot_cfg, is_weekly)
 
 
 def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:

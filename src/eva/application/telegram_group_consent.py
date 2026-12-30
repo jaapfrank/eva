@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta  # noqa: F401 - native consent expiry
 import re
 from typing import Protocol
 
@@ -29,28 +31,10 @@ class TelegramGroupConsent:
     expires_at: datetime
 
     def __post_init__(self) -> None:
-        if not _GROUP.fullmatch(self.group_chat_id):
-            raise ValueError("Telegram group consent requires a group chat")
-        if not _PRINCIPAL.fullmatch(self.principal_id):
-            raise ValueError("Telegram group consent principal is invalid")
-        for value in (self.granted_at, self.expires_at):
-            if value.tzinfo is None or value.utcoffset() != UTC.utcoffset(value):
-                raise ValueError("Telegram group consent time must be UTC")
-            if value.microsecond:
-                raise ValueError("Telegram group consent time must use whole seconds")
-        duration = (self.expires_at - self.granted_at).total_seconds()
-        if not 0 < duration <= _MAXIMUM_DURATION_SECONDS:
-            raise ValueError("Telegram group consent duration is outside 0..31 days")
+        engine().telegram_consent(globals(), self)
 
     def permits(self, *, principal_id: str, group_chat_id: str, now: datetime) -> bool:
-        return (
-            principal_id == self.principal_id
-            and group_chat_id == self.group_chat_id
-            and now.tzinfo is not None
-            and now.utcoffset() == UTC.utcoffset(now)
-            and now.microsecond == 0
-            and self.granted_at <= now <= self.expires_at
-        )
+        return engine().telegram_permits(self, principal_id, group_chat_id, now, UTC)
 
 
 class TelegramGroupConsentStorePort(Protocol):
@@ -93,40 +77,8 @@ class TelegramGroupConsentResponder:
         operation_id: str,
         now: datetime,
     ) -> str | None:
-        match = _CONSENT_COMMAND.fullmatch(text.strip())
-        if match is not None:
-            group_chat_id, days_raw = match.groups()
-            if group_chat_id not in allowed_group_chat_ids:
-                return "Die groep hoort niet bij jouw gekoppelde Telegram-account."
-            days = 7 if days_raw is None else int(days_raw)
-            consent = self._store.grant(
-                TelegramGroupConsent(
-                    group_chat_id,
-                    principal_id,
-                    now,
-                    now + timedelta(days=days),
-                ),
-                operation_id=operation_id,
-            )
-            return (
-                f"Ik gebruik jouw bijdragen in die groep tot "
-                f"{consent.expires_at.strftime('%Y-%m-%d %H:%M UTC')}. "
-                "Stoppen kan met /stop-sharing gevolgd door het groepsnummer."
-            )
-        match = _REVOKE_COMMAND.fullmatch(text.strip())
-        if match is not None:
-            group_chat_id = match.group(1)
-            if group_chat_id not in allowed_group_chat_ids:
-                return "Die groep hoort niet bij jouw gekoppelde Telegram-account."
-            if self._store.revoke(
-                principal_id=principal_id,
-                group_chat_id=group_chat_id,
-                operation_id=operation_id,
-                now=now,
-            ):
-                return "Delen met die groep is gestopt."
-            return "Voor die groep staat geen actieve deeltoestemming aan."
-        return None
+        return engine().telegram_consent_command(
+            globals(), self._store, text, principal_id, allowed_group_chat_ids, operation_id, now)
 
     def permits(self, *, principal_id: str, group_chat_id: str, now: datetime) -> bool:
         return self._store.permits(

@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.action_chain_validation_common import (
     connector_envelope,
-    latest_event,
+    chain_head,
     select_scoped,
     parse_provider_result,
 )
@@ -25,16 +25,15 @@ from eva.adapters.postgres.action_chain_effect_advance_validation import (
 )
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
-    operational_checkpoints,
     operational_events,
 )
-from eva.contracts.canonical_json import canonical_sha256
+from eva.application.task_runtime import engine as _native
 from eva.contracts.connector import ConnectorManifest
 from eva.contracts.connector_rpc import (
     ConnectorInitializeRequest,
     ConnectorInvokeRequest,
 )
-from eva.contracts.evidence import EvidenceEnvelopeV2
+from eva.contracts.evidence import EvidenceEnvelopeV2 as EvidenceEnvelopeV2
 from eva.contracts.execution import (
     CapabilityGrant,
     CapabilityManifest,
@@ -42,7 +41,7 @@ from eva.contracts.execution import (
     CredentialGrant,
     EffectAttempt,
     EffectIntent,
-    EffectReceipt,
+    EffectReceipt as EffectReceipt,
 )
 from eva.contracts.planning import ValidatedPlan
 from eva.application.effect_verification import EffectVerificationProjection
@@ -56,38 +55,6 @@ effect_receipts = metadata.tables["eva_effects.effect_receipts"]
 effect_readbacks = metadata.tables["eva_effects.effect_readbacks"]
 evidence_envelopes = metadata.tables["eva_evidence.evidence_envelopes"]
 
-_TERMINAL_TIMELINE = {
-    "provider_accepted": (
-        "ACTION_CHAIN_EFFECT_PROVIDER_ACCEPTED",
-        "action_chain_effect_provider_accepted",
-        "waiting_for_proof",
-    ),
-    "definitive_reject": (
-        "ACTION_CHAIN_EFFECT_REJECTED",
-        "action_chain_effect_rejected",
-        "failed",
-    ),
-    "ambiguous_transport": (
-        "ACTION_CHAIN_EFFECT_AMBIGUOUS",
-        "action_chain_effect_ambiguous",
-        "needs_help",
-    ),
-    "rate_limited": (
-        "ACTION_CHAIN_EFFECT_RATE_LIMITED",
-        "action_chain_effect_rate_limited",
-        "active",
-    ),
-    "policy_denied": (
-        "ACTION_CHAIN_EFFECT_BLOCKED",
-        "action_chain_effect_blocked",
-        "failed",
-    ),
-    "internal_failure": (
-        "ACTION_CHAIN_EFFECT_BLOCKED",
-        "action_chain_effect_blocked",
-        "failed",
-    ),
-}
 _RESULT_KEYS = {
     "connector_manifest",
     "effect_attempt_terminal_payload_sha256",
@@ -115,6 +82,17 @@ class ReconstructedActionChainEffectState:
     cancelled_before_call: bool = False
 
 
+def _previous_event(
+    connection: sa.Connection, scope: TimelineScope, thread: str | UUID, sequence: int,
+) -> sa.Row | None:
+    return connection.execute(
+        select_scoped(operational_events, scope).where(
+            operational_events.c.thread_id == thread,
+            operational_events.c.sequence == int(sequence) - 1,
+        )
+    ).one_or_none()
+
+
 def validate_action_chain_effect_history(
     connection: sa.Connection,
     scope: TimelineScope,
@@ -140,29 +118,17 @@ def validate_action_chain_effect_history(
 ) -> None:
     """Validate authorization, call claim and any terminal provider result."""
 
-    latest = connection.execute(
-        latest_event(scope, operation_id)
-    ).one()
-    checkpoint = connection.execute(
-        select_scoped(operational_checkpoints, scope).where(
-            operational_checkpoints.c.thread_id == operation_id,
-        )
-    ).one()
+    latest, checkpoint = chain_head(connection, scope, operation_id)
     verification_latest = None
     terminal_latest = latest
     terminal_checkpoint = checkpoint
     if state.verified:
         verification_latest = latest
-        terminal_latest = connection.execute(
-            select_scoped(operational_events, scope).where(
-                operational_events.c.thread_id == operation_id,
-                operational_events.c.sequence == int(latest.sequence) - 1,
-            )
-        ).one_or_none()
+        terminal_latest = _previous_event(connection, scope, operation_id, latest.sequence)
         terminal_payload = (
             None if terminal_latest is None else terminal_latest.payload.get("checkpoint")
         )
-        if not isinstance(terminal_payload, dict):
+        if terminal_latest is None or not isinstance(terminal_payload, dict):
             raise corrupt("verified effect provider checkpoint is absent")
         try:
             terminal_checkpoint = SimpleNamespace(
@@ -237,112 +203,14 @@ def validate_action_chain_effect_history(
                 observation=observation,
                 released_step_ids=released,
             )
-            if (
-                verification_latest.event_type != "STATE_VERIFIED"
-                or verification_latest.occurred_at != intent_row.updated_at
-                or data != expected
-                or checkpoint.phase != "action_chain_effect_state_verified"
-                or checkpoint.status != "completed"
-                or checkpoint.updated_at != intent_row.updated_at
-            ):
-                raise corrupt("verified effect timeline binding differs")
+            _native().journal_effect_verified(verification_latest, checkpoint, intent_row, expected, corrupt)
         return
-    if state.cancelled_before_call:
-        _validate_cancelled_before_call_history(
-            connection,
-            scope,
-            operation_id=operation_id,
-            authorized_intent=state.intent,
-            intent_row=intent_row,
-            attempt_row=attempt_row,
-            expected_authorization_data=expected_authorization_data,
-            latest=latest,
-            checkpoint=checkpoint,
-            corrupt=corrupt,
-        )
-        return
-    current_event_data = latest.payload.get("data")
-    if not isinstance(current_event_data, dict):
-        raise corrupt("authorized effect timeline data is invalid")
-    if latest.event_type == "ACTION_CHAIN_EFFECT_DISPATCH_AUTHORIZED":
-        valid_timeline = (
-            current_event_data == expected_authorization_data
-            and checkpoint.phase == "action_chain_effect_dispatch_authorized"
-            and checkpoint.status == "waiting_for_proof"
-            and checkpoint.updated_at == attempt_row.created_at
-        )
-    elif latest.event_type == "ACTION_CHAIN_EFFECT_PROVIDER_CALL_STARTED":
-        call_data = dict(current_event_data)
-        started_at = call_data.pop("provider_call_started_at", None)
-        previous = connection.execute(
-            select_scoped(operational_events, scope).where(
-                operational_events.c.thread_id == operation_id,
-                operational_events.c.sequence == int(latest.sequence) - 1,
-            )
-        ).one_or_none()
-        started = _try_timestamp(started_at)
-        valid_timeline = (
-            call_data == expected_authorization_data
-            and started is not None
-            and started == latest.occurred_at
-            and attempt_row.created_at
-            <= started
-            < _parse_timestamp(state.intent.deadline)
-            and checkpoint.phase == "action_chain_effect_provider_call_started"
-            and checkpoint.status == "waiting_for_proof"
-            and checkpoint.updated_at == started
-            and previous is not None
-            and previous.event_type == "ACTION_CHAIN_EFFECT_DISPATCH_AUTHORIZED"
-            and previous.occurred_at == attempt_row.created_at
-            and previous.payload.get("data") == expected_authorization_data
-        )
-    else:
-        valid_timeline = False
-    if not valid_timeline:
-        raise corrupt("authorized effect timeline binding differs")
-
-
-def _validate_cancelled_before_call_history(
-    connection: sa.Connection,
-    scope: TimelineScope,
-    *,
-    operation_id: str | UUID,
-    authorized_intent: EffectIntent,
-    intent_row: sa.Row,
-    attempt_row: sa.Row,
-    expected_authorization_data: dict[str, object],
-    latest: sa.Row,
-    checkpoint: sa.Row,
-    corrupt: type[RuntimeError],
-) -> None:
-    """Prove owner cancellation happened after permit, before provider I/O."""
-
-    previous = connection.execute(
-        select_scoped(operational_events, scope).where(
-            operational_events.c.thread_id == operation_id,
-            operational_events.c.sequence == int(latest.sequence) - 1,
-        )
-    ).one_or_none()
-    try:
-        cancelled_intent = EffectIntent.model_validate(intent_row.payload)
-    except ValueError as error:
-        raise corrupt("cancelled effect intent is invalid") from error
-    if (
-        cancelled_intent
-        != authorized_intent.model_copy(update={"state": "cancelled"})
-        or intent_row.state != "cancelled"
-        or int(intent_row.revision) != 3
-        or intent_row.updated_at != latest.occurred_at
-        or previous is None
-        or previous.event_type != "ACTION_CHAIN_EFFECT_DISPATCH_AUTHORIZED"
-        or previous.occurred_at != attempt_row.created_at
-        or previous.payload.get("data") != expected_authorization_data
-        or latest.event_type != "ACTION_CHAIN_EFFECT_CANCELLED"
-        or checkpoint.phase != "action_chain_effect_cancelled"
-        or checkpoint.status != "completed"
-        or checkpoint.updated_at != latest.occurred_at
-    ):
-        raise corrupt("cancelled-before-call effect history differs")
+    previous = None
+    if state.cancelled_before_call or latest.event_type == "ACTION_CHAIN_EFFECT_PROVIDER_CALL_STARTED":
+        previous = _previous_event(connection, scope, operation_id, latest.sequence)
+    _native().journal_effect_history(
+        state, intent_row, attempt_row, expected_authorization_data, latest, checkpoint, previous, corrupt,
+    )
 
 
 def validate_action_chain_effect_terminal(
@@ -413,89 +281,12 @@ def validate_action_chain_effect_terminal(
     except (TypeError, ValueError) as error:
         raise corrupt("terminal effect provider projection is invalid") from error
 
-    expected_event, expected_phase, expected_status = _timeline(
-        projected.attempt.state, corrupt
+    previous = _previous_event(connection, scope, latest.thread_id, latest.sequence)
+    _native().journal_effect_terminal(
+        projected, result, current_event_data, expected_authorization_data, latest, checkpoint,
+        previous, observed_at, recorded_at, verified, verified_at, intent_row, attempt_row,
+        stored_intent, stored_attempt, corrupt,
     )
-    authorization_data = {
-        key: value
-        for key, value in current_event_data.items()
-        if key not in _RESULT_KEYS and key != "provider_call_started_at"
-    }
-    previous = connection.execute(
-        select_scoped(operational_events, scope).where(
-            operational_events.c.thread_id == latest.thread_id,
-            operational_events.c.sequence == int(latest.sequence) - 1,
-        )
-    ).one_or_none()
-    previous_data = (
-        None
-        if previous is None or not isinstance(previous.payload.get("data"), dict)
-        else previous.payload["data"]
-    )
-    started_at = (
-        None
-        if previous_data is None
-        else _try_timestamp(previous_data.get("provider_call_started_at"))
-    )
-    if (
-        latest.event_type != expected_event
-        or latest.occurred_at != recorded_at
-        or checkpoint.phase != expected_phase
-        or checkpoint.status != expected_status
-        or checkpoint.updated_at != recorded_at
-        or authorization_data != expected_authorization_data
-        or previous is None
-        or previous.event_type != "ACTION_CHAIN_EFFECT_PROVIDER_CALL_STARTED"
-        or previous_data is None
-        or started_at is None
-        or not started_at <= observed_at <= recorded_at
-        or {
-            key: value
-            for key, value in previous_data.items()
-            if key != "provider_call_started_at"
-        }
-        != expected_authorization_data
-        or canonical_sha256(result)
-        != current_event_data.get("provider_result_sha256")
-        or current_event_data.get("effect_terminal_state")
-        != projected.attempt.state
-        or current_event_data.get("effect_intent_terminal_payload_sha256")
-        != canonical_sha256(projected.intent)
-        or current_event_data.get("effect_attempt_terminal_payload_sha256")
-        != canonical_sha256(projected.attempt)
-    ):
-        raise corrupt("terminal effect timeline binding differs")
-
-    expected_intent = (
-        EffectIntent.model_validate(
-            {**projected.intent.model_dump(mode="json"), "state": "verified"}
-        )
-        if verified
-        else projected.intent
-    )
-    expected_intent_revision = 4 if verified else 3
-    expected_intent_updated_at = verified_at if verified else recorded_at
-    if (
-        stored_intent != expected_intent
-        or stored_attempt != projected.attempt
-        or intent_row.state != expected_intent.state
-        or attempt_row.state != projected.attempt.state
-        or bytes(intent_row.payload_sha256).hex() != canonical_sha256(expected_intent)
-        or bytes(attempt_row.payload_sha256).hex()
-        != canonical_sha256(projected.attempt)
-        or int(intent_row.revision) != expected_intent_revision
-        or int(attempt_row.revision) != 2
-        or intent_row.updated_at != expected_intent_updated_at
-        or attempt_row.updated_at != recorded_at
-        or attempt_row.error_class != projected.attempt.error_class
-        or _optional_hash(attempt_row.dispatch_permit_sha256)
-        != projected.attempt.dispatch_permit_sha256
-        or _optional_hash(attempt_row.response_sha256)
-        != projected.attempt.response_sha256
-        or str(attempt_row.transport_evidence_id)
-        != projected.evidence.evidence_id
-    ):
-        raise corrupt("terminal effect rows differ from provider result")
     _validate_evidence_and_receipt(
         connection,
         scope,
@@ -541,41 +332,10 @@ def _validate_evidence_and_receipt(
             == UUID(projected.intent.effect_intent_id),
         )
     )
-    if (
-        evidence_row is None
-        or EvidenceEnvelopeV2.model_validate(evidence_row.payload) != evidence
-        or bytes(evidence_row.payload_sha256).hex() != canonical_sha256(evidence)
-        or evidence_row.retention_policy_id != retention_policy_id
-        or evidence_row.retention_until != retention_until
-        or current_event_data.get("provider_evidence_id") != evidence.evidence_id
-        or current_event_data.get("provider_evidence_payload_sha256")
-        != canonical_sha256(evidence)
-    ):
-        raise corrupt("terminal effect evidence differs")
-    receipt = projected.receipt
-    if receipt is None:
-        if receipt_rows or readback_count != 0 or any(
-            current_event_data.get(key) is not None
-            for key in ("effect_receipt_id", "effect_receipt_payload_sha256")
-        ):
-            raise corrupt("terminal effect unexpectedly has a receipt")
-        return
-    if len(receipt_rows) != 1:
-        raise corrupt("terminal effect receipt cardinality differs")
-    if readback_count not in {0, 1}:
-        raise corrupt("terminal effect readback cardinality differs")
-    row = receipt_rows[0]
-    if (
-        EffectReceipt.model_validate(row.payload) != receipt
-        or bytes(row.payload_sha256).hex() != canonical_sha256(receipt)
-        or row.retention_policy_id != retention_policy_id
-        or row.retention_until != retention_until
-        or row.created_at != recorded_at
-        or current_event_data.get("effect_receipt_id") != receipt.receipt_id
-        or current_event_data.get("effect_receipt_payload_sha256")
-        != canonical_sha256(receipt)
-    ):
-        raise corrupt("terminal effect receipt differs")
+    _native().journal_effect_evidence(
+        projected, current_event_data, evidence_row, receipt_rows, readback_count,
+        retention_policy_id, retention_until, recorded_at, corrupt,
+    )
 
 
 def _build_exchange(
@@ -591,65 +351,18 @@ def _build_exchange(
     capability_grant: CapabilityGrant,
     credential_grant: CredentialGrant,
 ) -> tuple[ConnectorInitializeRequest, ConnectorInvokeRequest]:
-    initialize_id = str(
-        uuid5(UUID(attempt.effect_attempt_id), "connector-initialize:v1")
-    )
-    correlation_id = str(uuid5(UUID(attempt.effect_attempt_id), "correlation:v1"))
-    initialize = ConnectorInitializeRequest.model_validate(
-        {
-            "schema_version": 1,
-            "contract": "ConnectorInitializeRequest/v1",
-            "jsonrpc": "2.0",
-            "id": initialize_id,
-            "method": "connector.initialize",
-            "params": {
-                "protocol_version": "EvaConnectorProtocol/v1",
-                "request_id": initialize_id,
-                "correlation_id": correlation_id,
-                "connector_id": binding.provider_id,
-                "connector_manifest_sha256": attempt.connector_manifest_sha256,
-                "worker_id": credential_grant.worker_id,
-                "worker_executable_sha256": capability_manifest.executable_sha256,
-                "connector_binding": binding.model_dump(mode="json"),
-                "capability_manifest": capability_manifest.model_dump(mode="json"),
-                "capability_grant": capability_grant.model_dump(mode="json"),
-                "credential_grant": credential_grant.model_dump(mode="json"),
-                "deadline": intent.deadline,
-            },
-        }
-    )
+    attempt_id = UUID(attempt.effect_attempt_id)
+    correlation_id = str(uuid5(attempt_id, "correlation:v1"))
     envelope = connector_envelope(
         scope, plan, intent, binding, capability_grant, credential_grant, action_arguments,
         request_id=intent.idempotency_key,
         correlation_id=correlation_id,
         manifest_sha256=attempt.connector_manifest_sha256,
     )
-    invoke = ConnectorInvokeRequest.model_validate(
-        {
-            "schema_version": 1,
-            "contract": "ConnectorInvokeRequest/v1",
-            "jsonrpc": "2.0",
-            "id": intent.idempotency_key,
-            "method": "effect.execute",
-            "params": envelope.model_dump(mode="json"),
-        }
+    return _native().journal_exchange(
+        attempt_id, intent, attempt, capability_manifest, binding, capability_grant,
+        credential_grant, envelope, connector_manifest,
     )
-    initialize.validate_against_manifest(connector_manifest)
-    invoke.validate_against_initialize(initialize, connector_manifest)
-    return initialize, invoke
-
-
-def _timeline(
-    state: str, corrupt: type[RuntimeError]
-) -> tuple[str, str, str]:
-    try:
-        return _TERMINAL_TIMELINE[state]
-    except KeyError as error:
-        raise corrupt("terminal effect state is unsupported") from error
-
-
-def _optional_hash(value: object) -> str | None:
-    return None if value is None else bytes(value).hex()
 
 
 def _try_timestamp(value: object) -> datetime | None:

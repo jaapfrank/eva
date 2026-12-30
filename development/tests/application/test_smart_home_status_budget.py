@@ -34,13 +34,23 @@ def test_status_read_formats_only_visible_results(monkeypatch):
             self.end_headers()
             self.wfile.write(raw)
 
-    original = smart_home._safe_summary
+    # The Rust status route calls its formatter directly. A brightness value
+    # is converted to a percentage only when that light's summary is built.
+    class TracedBrightness(int):
+        def __float__(self):
+            summaries.append(int(self))
+            return float(int(self))
 
-    def counted(row):
-        summaries.append(row["entity_id"])
-        return original(row)
+    fetch = smart_home.SmartHomeFastActions._fetch_states
 
-    monkeypatch.setattr(smart_home, "_safe_summary", counted)
+    def traced_fetch(self):
+        states = fetch(self)
+        for row in states:
+            attrs = row["attributes"]
+            attrs["brightness"] = TracedBrightness(attrs["brightness"])
+        return states
+
+    monkeypatch.setattr(smart_home.SmartHomeFastActions, "_fetch_states", traced_fetch)
     with ThreadingHTTPServer(("127.0.0.1", 0), Source) as server:
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -66,5 +76,4 @@ def test_status_read_formats_only_visible_results(monkeypatch):
     expected = [{"entity_id": f"light.fixture_{i:04d}", "name": f"Lamp {i}",
                  "state": "on", "brightness_pct": 50} for i in range(0, 40, 2)]
     assert output["entities"] == expected
-    print("Status response visible rows / built summaries:", len(expected), len(summaries))
-    assert len(summaries) == 20
+    assert summaries == [128] * 20

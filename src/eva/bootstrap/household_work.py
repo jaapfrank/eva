@@ -25,7 +25,7 @@ from eva.adapters.postgres.operational_timeline import (
     transition_timeline_thread,
     operational_checkpoints,
 )
-from eva.application.work_result_presentation import work_failure_description
+from eva.application.task_runtime import engine as native_engine
 from eva.application.conversation import ConversationTurn
 from eva.application.memory_audience import HouseholdConsentReference, MemoryAudience
 from eva.contracts.canonical_json import canonical_sha256
@@ -202,20 +202,7 @@ class HouseholdWorkService:
             "household-work-control:" + self.binding["session_id"])), "Werkresultaat")
 
     def available_for(self, turn):
-        b = self.binding
-        return (
-            turn.tenant_id == b["tenant_id"]
-            and turn.installation_id == b["installation_id"]
-            and turn.principal_id == b["actor_id"]
-            and turn.audience.kind == "household"
-            and turn.audience.household_id == b["household_id"]
-            and turn.audience.household_consent_ref.operation_id
-            == b["consent_operation_id"]
-            and turn.conversation_id == b["conversation_id"]
-            and turn.message_id.startswith(b["conversation_id"] + ":request:")
-            and turn.project_id is None
-            and turn.observation_binding is None
-        )
+        return native_engine().household_work_allowed(turn, self.binding)
 
     def validate_authority(self, turn):
         self.current()
@@ -312,24 +299,7 @@ class HouseholdWorkService:
                     destination["delivery_status"] = status
                 except ValueError:
                     destination = {"transport": "home_assistant_announce", "available": False, "delivery_status": status}
-        return dict(
-            delivery_destination=destination,
-            work_id=work.spec.work_id,
-            title=work.title,
-            created_at=work.spec.created_at,
-            updated_at=work.updated_at.isoformat(),
-            completed_at=None if work.result is None else work.result.completed_at,
-            question=work.spec.task,
-            generation=work.spec.generation,
-            parent_work_id=work.spec.parent_task_id if work.spec.parent_task_id.startswith("work:") else None,
-            state=work.state,
-            error_code=work.error_code,
-            failure_description=work_failure_description(work.error_code, getattr(work, "failure_report", None)),
-            stop_requested=work.stop_requested_at is not None,
-            result=None if work.result is None else work.result.output,
-            result_sha256=None if work.result is None else work.result.output_sha256,
-            usage=None if work.usage is None else work.usage.to_payload(),
-        )
+        return native_engine().household_work_view(work, destination)
 
     def active_work_metadata(self, turn):
         """Project retained shared task status within the current household authority."""
@@ -347,34 +317,16 @@ class HouseholdWorkService:
         if self._delivery_only:
             raise ValueError("stored household output cannot execute user work")
         self.validate_authority(turn)
-        if (task is not None and operation != "digital") or operation not in {
-            "digital",
-            "household_destination",
-            "revise_digital",
-            "research",
-            "list",
-            "related",
-            "stop_related",
-            "get",
-            "result",
-            "stop",
-            "resume",
-        }:
-            raise ValueError("household work operation unavailable")
-        if not isinstance(request_key, str) or not 1 <= len(request_key) <= 2048:
-            raise ValueError("household action key required")
+        native = native_engine()
+        native.household_work_operation(operation, task, request_key)
         turn = PostgresConversationJournal(
             self.store._engine, self.server.conversation_scope
         ).admit_household_ingress(turn, validate_current=self.validate_authority)
         origin = self.origin(turn)
-        if destination_satellite_id is not None and (operation not in {"research", "digital"}
-                or not isinstance(destination_satellite_id, str)
-                or destination_satellite_id not in self.server.authority.policy.devices):
-            raise ValueError("household start destination is not admitted")
+        native.household_work_arguments(operation, dict(research=research, work_id=work_id, prior_work_id=prior_work_id,
+            revision=revision, destination=destination, destination_satellite_id=destination_satellite_id),
+            self.server.authority)
         if operation == "household_destination":
-            if (not isinstance(destination, dict) or set(destination) != {"work_id", "satellite_id"}
-                    or any(value is not None for value in (research, work_id, task, prior_work_id, revision, destination_satellite_id))):
-                raise ValueError("household destination arguments differ")
             work = self._load(destination["work_id"], origin, read_only=True)
             if work.stop_requested_at is not None:
                 raise ValueError("stopped work cannot be routed")
@@ -387,27 +339,13 @@ class HouseholdWorkService:
             return {"status": "destination_saved", "work": self.view(work),
                 "destination": {key: data[key] for key in ("satellite_id", "transport")},
                 "voice": "configured_home_assistant_announcement_voice", "delivered": False}
-        if destination is not None:
-            raise ValueError("destination requires its own operation")
         if operation == "revise_digital":
-            if (any(value is not None for value in (task, research, work_id, prior_work_id))
-                    or not isinstance(revision, dict) or set(revision) != {"work_id", "instruction"}
-                    or not isinstance(revision["work_id"], str) or not revision["work_id"]
-                    or not isinstance(revision["instruction"], str)
-                    or not 1 <= len(revision["instruction"].strip()) <= 2000):
-                raise ValueError("household correction requires a work ID and instruction")
             from eva.bootstrap.household_work_corrections import revise_household_work
             return revise_household_work(self, turn, request_key, revision)
-        if revision is not None:
-            raise ValueError("correction arguments require their own operation")
         if operation == "digital":
-            if research is not None or work_id is not None or prior_work_id is not None:
-                raise ValueError("household digital admission cannot select another destination")
             from eva.bootstrap.household_digital_work import admit_household_digital
             return admit_household_digital(self, turn, request_key, task, destination_satellite_id=destination_satellite_id)
         if operation == "stop_related":
-            if research is not None or prior_work_id is not None or not isinstance(work_id, str) or not work_id:
-                raise ValueError("related stop requires one work ID")
             from eva.application.related_work import stop_related_work
             from eva.bootstrap.household_work_corrections import HouseholdScheduledWork
             return stop_related_work(work_id,
@@ -418,8 +356,6 @@ class HouseholdWorkService:
                 cancel_schedule=(None if self.digital_profile is None else
                     HouseholdScheduledWork(self.server).cancel_chain))
         if operation == "related":
-            if research is not None or prior_work_id is not None or not isinstance(work_id, str) or not work_id:
-                raise ValueError("related household work requires one work ID")
             from eva.application.related_work import related_work
             result = related_work(work_id,
                 load=lambda identifier: self._load(identifier, origin),
@@ -436,16 +372,8 @@ class HouseholdWorkService:
                 result["truncated"] = result["truncated"] or planning["truncated"]
             return result
         if operation == "list":
-            if research is not None or work_id is not None or prior_work_id is not None:
-                raise ValueError("household listing cannot select another destination")
-            rows = self._native_work(self.origin(turn), limit=21, read_only=True)
-            # Listing supplies selection context, not all completed research text.
-            return {"jobs": [{key: view[key] for key in
-                    ("work_id", "title", "question", "state", "generation", "stop_requested", "delivery_destination", "created_at", "updated_at", "completed_at")}
-                    for view in (self.view(work) for work in rows[:20])], "truncated": len(rows) > 20}
+            return native.household_work_list(self, self._native_work(origin, limit=21, read_only=True))
         if prior_work_id is not None:
-            if operation != "research" or not isinstance(prior_work_id, str) or not 1 <= len(prior_work_id) <= 240:
-                raise ValueError("prior work is only valid for research follow-up")
             prior = self._load(prior_work_id, origin)
             if (prior.state in {"admitted", "call_started"}
                     and prior.stop_requested_at is None):
@@ -453,8 +381,6 @@ class HouseholdWorkService:
         created = parse_utc_timestamp(turn.occurred_at)
         previous = None
         if operation == "research":
-            if work_id is not None:
-                raise ValueError("household admission cannot choose a work destination")
             public = PublicResearchRequest.model_validate(research)
             key = canonical_sha256(
                 {"origin": origin.model_dump(mode="json"), "request_key": request_key}
@@ -462,8 +388,6 @@ class HouseholdWorkService:
             work_id = "work:household:" + str(uuid5(NAMESPACE_URL, key))
             generation, parent = 1, prior_work_id or "household:" + key
         else:
-            if research is not None or not isinstance(work_id, str):
-                raise ValueError("household work identity required")
             previous = self._load(work_id, origin, read_only=operation in {"get", "result"})
             if operation in {"get", "result"}:
                 return {"work": self.view(previous)}
@@ -574,14 +498,7 @@ class HouseholdWorkService:
         result = delivery_outcome(work)
         if result is None:
             return None
-        binding = dict(
-            work_id=work_id,
-            generation=work.spec.generation,
-            result_sha256=result.output_sha256,
-            origin_message_id=work.spec.origin.message_id,
-            session_generation=work.spec.origin.session_generation,
-            destination_sha256=work.spec.destination_sha256,
-        )
+        binding = native_engine().household_delivery_binding(work, work_id, result)
         thread = "household-work-delivery:" + canonical_sha256(binding)
         with self.store._engine.begin() as c:
             self.store._scope(c)
@@ -644,47 +561,11 @@ class HouseholdWorkService:
                 first["payload_sha256"]
             ).hex() != canonical_sha256(first["payload"]):
                 raise ValueError("household result claim corrupt")
-            if operation in {"claim", "defer"}:
-                # Only the native adapter may defer before any announce request.
-                # Revisions make repeated busy cycles distinct durable transitions.
-                expected_phase = "deferred" if operation == "claim" else "claimed"
-                if row["phase"] != expected_phase:
-                    raise ValueError("household result cannot be deferred or reclaimed")
-                phase = "claimed" if operation == "claim" else "deferred"
-                transition_timeline_thread(c, self.store.scope, thread_id=thread,
-                    expected_revision=row["revision"],
-                    checkpoint_id=thread + ":" + phase + ":" + str(row["revision"] + 1),
-                    occurred_at=self.server.authority.clock(),
-                    event_type="HOUSEHOLD_WORK_RESULT_RECLAIMED" if operation == "claim"
-                        else "HOUSEHOLD_WORK_RESULT_DEFERRED",
-                    phase=phase, status="active", data=binding)
-                return {**binding, "result": result.output} if operation == "claim" else binding
-            if operation == "authorize":
-                return binding
-            if operation != "ack" or disposition not in {
-                "offered",
-                "completed",
-                "interrupted",
-                "ambiguous",
-            }:
-                raise ValueError("household delivery acknowledgement invalid")
-            if row["phase"] == disposition:
-                return binding
-            if row["phase"] not in {"claimed", "offered"}:
-                raise ValueError("household delivery already terminal")
-            transition_timeline_thread(
-                c,
-                self.store.scope,
-                thread_id=thread,
-                expected_revision=row["revision"],
-                checkpoint_id=thread + ":" + disposition,
-                occurred_at=self.server.authority.clock(),
-                event_type="HOUSEHOLD_WORK_RESULT_ACKNOWLEDGED",
-                phase=disposition,
-                status="active" if disposition == "offered" else "completed",
-                data=binding,
-            )
-            return binding
+            step = native_engine().household_delivery_step(row, thread, operation, disposition)
+            if step is not None:
+                transition_timeline_thread(c, self.store.scope, **step,
+                    occurred_at=self.server.authority.clock(), data=binding)
+            return {**binding, "result": result.output} if operation == "claim" else binding
 
 
 class HouseholdWorkActions(PostgresDelegatedWorkActions):
@@ -692,70 +573,22 @@ class HouseholdWorkActions(PostgresDelegatedWorkActions):
 
     @property
     def action_names(self):
-        return (() if self._service.digital_profile is None else ("start_digital_work", "revise_digital_work")) + (
-            "start_background_research",
-            "set_household_work_destination",
-            "list_delegated_work",
-            "get_related_work",
-            "stop_related_work",
-            "get_delegated_work",
-            "stop_delegated_work",
-            "resume_delegated_work",
-        )
+        return native_engine().household_action_names(self._service.digital_profile is not None)
 
     def conversation_tools(self: "HouseholdWorkActions | None" = None, *, include_digital: bool = False, **kwargs):
         if self is not None:
             include_digital = self._service.digital_profile is not None
-        allowed = {
-            "start_digital_work",
-            "revise_digital_work",
-            "start_background_research",
-            "list_delegated_work",
-            "get_related_work",
-            "stop_related_work",
-            "get_delegated_work",
-            "stop_delegated_work",
-            "resume_delegated_work",
-        }
-        from dataclasses import replace
-        tools = tuple(
-            replace(tool, description="Bekijk de toegankelijke taken binnen de huidige persoons- "
-                    "of nog geldige openbare spraaksessies binnen hetzelfde huishouden, met titel, work_id en status.")
-            if tool.name == "list_delegated_work" else
-            replace(tool, description=tool.description +
-                    " In een openbaar huisgesprek heeft deze taak uitsluitend de bestaande "
-                    "Home Assistant-koppeling, geen webzoekfunctie. Gebruik start_background_research "
-                    "voor openbare actuele informatie buiten die gekoppelde huisgegevens, "
-                    "zoals een weersverwachting voor een opgegeven stad. Een thuisweerbron "
-                    "bewijst geen verwachting voor een andere locatie.")
-            if tool.name == "start_digital_work" else tool
-            for tool in PostgresDelegatedWorkActions.conversation_tools(
-                include_research=True, include_digital=True
-            )
-            if tool.name in allowed and (include_digital or tool.name not in {"start_digital_work", "revise_digital_work"})
-        )
         from eva.application.conversation import ConversationToolDescriptor
-        routed = []
-        for tool in tools:
-            if tool.name in {"start_background_research", "start_digital_work"}:
-                schema = dict(tool.input_schema)
-                properties, required = schema["properties"], schema["required"]
-                if not isinstance(properties, dict) or not isinstance(required, list):
-                    raise ValueError("invalid household work descriptor")
-                schema["properties"] = {**properties, "destination_satellite_id": {
-                    "type": ["string", "null"], "description": "Alleen bij expliciet gevraagde andere afleverplek: toegelaten assist_satellite entity uit de HA-inventaris; anders null. Aflevering gebruikt HA announce en diens ingestelde stem, niet gegarandeerd de Codexstem."}}
-                schema["required"] = [*required, "destination_satellite_id"]
-                tool = replace(tool, input_schema=schema)
-            routed.append(tool)
-        routed.append(ConversationToolDescriptor("set_household_work_destination",
+        tools = PostgresDelegatedWorkActions.conversation_tools(include_research=True, include_digital=True)
+        destination = ConversationToolDescriptor("set_household_work_destination",
             "Bewaar op expliciet verzoek de afleverplek van één nog niet aangeboden openbare huishoudtaak. Gebruik een work_id en een toegelaten assist_satellite uit HA-inventaris; raad geen kamer-ID. Dit gebruikt HA announce met diens ingestelde stem, niet gegarandeerd de Codexstem. Geen privéresultaten. Na een eerdere afleverclaim is wijzigen niet toegestaan.",
             {"type": "object", "additionalProperties": False, "required": ["destination"], "properties": {
                 "destination": {"type": "object", "additionalProperties": False,
                     "required": ["work_id", "satellite_id"], "properties": {
                         "work_id": {"type": "string", "minLength": 1, "maxLength": 240},
                         "satellite_id": {"type": "string", "minLength": 1, "maxLength": 200}}}}},
-            "Destination_saved bevestigt alleen de opgeslagen HA-aankondigingsplek, niet aflevering of horen."))
-        return tuple(routed)
+            "Destination_saved bevestigt alleen de opgeslagen HA-aankondigingsplek, niet aflevering of horen.")
+        return native_engine().household_tools(tools, include_digital, destination)
 
     def operation_spec(self, name):
         return ("household_destination", "destination") if name == "set_household_work_destination" else super().operation_spec(name)
@@ -765,28 +598,19 @@ class HouseholdWorkActions(PostgresDelegatedWorkActions):
 
     def _validate_saved(self, turn, receipt):
         if receipt is not None:
-            result = receipt.output.get("operation_result", {})
             self._service.validate_authority(turn)
-            saved_work = [result.get(field) for field in ("work", "previous")]
-            if receipt.call.name == "revise_digital_work" and result.get("work_id") is not None:
-                saved_work.append({"work_id": result["work_id"]})
-            saved_work.extend(result.get("jobs", ()))
-            for work in saved_work:
-                if work is not None:
-                    loaded = self._service._load(work["work_id"], self._service.origin(turn),
-                        read_only=receipt.call.name in {"list_delegated_work", "get_delegated_work"})
-                    if receipt.call.name == "set_household_work_destination" or receipt.call.arguments.get("destination_satellite_id"):
-                        from eva.adapters.postgres.household_work_destination import read_destination, validate_destination
-                        store = self._service.store
-                        with store._engine.begin() as c:
-                            store._scope(c)
-                            selected = validate_destination(c, store.scope, self._service.server.authority,
-                                loaded.spec, read_destination(c, store.scope, loaded.spec.work_id))
-                            requested = (receipt.call.arguments["destination"]["satellite_id"]
-                                if receipt.call.name == "set_household_work_destination"
-                                else receipt.call.arguments["destination_satellite_id"])
-                            if selected["satellite_id"] != requested:
-                                raise ValueError("household destination receipt has been superseded")
+            identifiers, read_only, requested = native_engine().household_saved(receipt)
+            for work_id in identifiers:
+                loaded = self._service._load(work_id, self._service.origin(turn), read_only=read_only)
+                if requested:
+                    from eva.adapters.postgres.household_work_destination import read_destination, validate_destination
+                    store = self._service.store
+                    with store._engine.begin() as c:
+                        store._scope(c)
+                        selected = validate_destination(c, store.scope, self._service.server.authority,
+                            loaded.spec, read_destination(c, store.scope, loaded.spec.work_id))
+                        if selected["satellite_id"] != requested:
+                            raise ValueError("household destination receipt has been superseded")
         return receipt
 
     def pending(self, turn, *, step_index=0):

@@ -8,6 +8,7 @@ import threading
 import time
 
 from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
+from eva.adapters.local_tokenizer import native_text
 from eva.operations.camera_frames import PERSON_OFFSETS, capture_person
 from eva.operations.protect_highres_capture import capture_protect_highres_frame, fit_jpeg_within_limit
 
@@ -17,18 +18,7 @@ _SLOTS = threading.BoundedSemaphore(3)
 
 def _jpegs(data: bytes):
     """ffmpeg emits complete JPEGs without a multipart envelope."""
-    pos = 0
-    frames = []
-    while len(frames) < _LIMIT and data.startswith(b"\xff\xd8\xff", pos):
-        end = data.find(b"\xff\xd9", pos + 3)
-        if end < 0:
-            break
-        if 512 <= end + 2 - pos <= 4_194_304:
-            image = fit_jpeg_within_limit(data[pos:end + 2])
-            if image and len(image) <= 2_000_000 and image not in frames:
-                frames.append(image)
-        pos = end + 2
-    return frames
+    return native_text().camera_jpegs(data, _LIMIT, fit_jpeg_within_limit)
 
 
 def _sample(url: str, deadline: float):

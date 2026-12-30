@@ -1,8 +1,9 @@
 """A quoted message is reference material, separate from the current request."""
 from dataclasses import dataclass
-from datetime import datetime
 import hashlib
 import json
+
+from eva.application.task_runtime import engine as _native
 
 
 @dataclass(frozen=True, slots=True)
@@ -13,17 +14,7 @@ class ConversationReplyContext:
     selection: str | None = None
 
     def __post_init__(self):
-        if not isinstance(self.source_ref, str) or not self.source_ref.strip() or len(self.source_ref) > 500:
-            raise ValueError('quoted message source is invalid')
-        if not isinstance(self.text, str) or not self.text.strip() or len(self.text.encode('utf-8')) > 16384:
-            raise ValueError('quoted message text is empty or too large')
-        if (self.selection is not None and (not isinstance(self.selection, str)
-                or not self.selection.strip() or self.selection not in self.text)):
-            raise ValueError('quoted selection is not part of the referenced message')
-        try:
-            datetime.strptime(self.occurred_at, '%Y-%m-%dT%H:%M:%SZ')
-        except (TypeError, ValueError) as error:
-            raise ValueError('quoted message timestamp is invalid') from error
+        _native().journal_validate(self, "ConversationReplyContext")
 
     @classmethod
     def from_wire(cls, value):

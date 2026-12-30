@@ -102,29 +102,37 @@ class WorkWatchSource:
             raise ValueError("Source ingress differs")
         journal.ensure_running(turn)
 
-    def _receipt(self, turn, name, origin=None) -> tuple[str, dict, dict]:
+    def _admitted_threads(self, turn, *filters, limit=2, newest=False):
+        """Match the original private turn only, excluding background executions."""
         e = operational_events.c
         data = e.payload["data"]
         scope = self.authority.scope
+        statement = sa.select(e.thread_id).where(
+            e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
+            e.event_type == "TOOL_REQUEST_ADMITTED", e.sequence == 1,
+            data["principal_id"].astext == turn.principal_id,
+            data["conversation_id"].astext == turn.conversation_id,
+            data["source_message_id"].astext == turn.message_id,
+            ~data.has_key("execution_namespace"), *filters,
+        )
+        if newest:
+            statement = statement.order_by(data["step_index"].as_integer().desc().nulls_last())
         with self.engine.connect() as conn:
             self.timeline._scope(conn)
-            filters = []
-            if origin is not None:
-                filters.append(e.thread_id == origin)
-            if name == "use_vault_service":
-                # Local discovery is not a second candidate for the observation.
-                args = data["action_arguments"]
-                filters.append(args["operation"].astext.in_(("connect_public", "repair_public", "request")))
-                filters.append(args["service_id"].astext.startswith("public_", autoescape=True))
-            ids = conn.scalars(sa.select(e.thread_id).where(
-                e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
-                e.event_type == "TOOL_REQUEST_ADMITTED", e.sequence == 1,
-                data["principal_id"].astext == turn.principal_id,
-                data["conversation_id"].astext == turn.conversation_id,
-                data["source_message_id"].astext == turn.message_id,
-                data["action_name"].astext == name, ~data.has_key("execution_namespace"), *filters,
-            ).order_by(data["step_index"].as_integer().desc().nulls_last())
-              .limit(9 if name == "use_vault_service" else 2)).all()
+            return conn.scalars(statement.limit(limit)).all()
+
+    def _receipt(self, turn, name, origin=None) -> tuple[str, dict, dict]:
+        e = operational_events.c
+        data = e.payload["data"]
+        filters = [data["action_name"].astext == name]
+        if origin is not None:
+            filters.append(e.thread_id == origin)
+        if name == "use_vault_service":
+            # Local discovery is not a second candidate for the observation.
+            args = data["action_arguments"]
+            filters.append(args["operation"].astext.in_(("connect_public", "repair_public", "request")))
+            filters.append(args["service_id"].astext.startswith("public_", autoescape=True))
+        ids = self._admitted_threads(turn, *filters, limit=9 if name == "use_vault_service" else 2, newest=True)
         if not ids or len(ids) > 8 or (len(ids) > 1 and name != "use_vault_service"):
             raise ValueError("Watch source is absent or ambiguous")
         candidate = self._verified(ids[0])

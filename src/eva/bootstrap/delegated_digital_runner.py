@@ -1,13 +1,14 @@
 """Execute admitted private digital work with Eva's existing conversation loop."""
 from __future__ import annotations
 
+from eva.application.task_runtime import engine as task_engine
 from eva.application.action_rejection import _BACKGROUND_REJECTION as _INTERNAL_TOOL_REJECTION_MARKER
 from eva.bootstrap import background_research
 from eva.application.skill_guidance import background_guidance, recovery_guidance
-from eva.application.skill_evidence import skill_followup_allowed, skill_gap
+from eva.application.skill_evidence import skill_gap
 from eva.application.tool_discovery import (
     DISCOVERY_GUIDANCE, DISCOVERY_INCOMPLETE, INVENTORY_MARKER,
-    archive_receipt, catalog_receipt, discovery_only, inventory_answer,
+    discovery_only, inventory_answer,
 )
 from dataclasses import replace
 
@@ -17,11 +18,11 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 import hashlib
 import json
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from eva.data_paths import runtime_data_dir
 from eva.adapters.connectors.delegated_completion import (
-    catalog_after_failed_read, completed_tool_evidence, interrupted_program_notice, recoverable_completion_context, recoverable_read_error,
+    catalog_after_failed_read, completed_tool_evidence, interrupted_program_notice, recoverable_completion_context,
     failed_catalog_read_notice, unresolved_state_read,
 )
 from eva.adapters.connectors.mcp_gateway import McpGatewayToolUnreachable, McpGatewayUnavailable
@@ -36,10 +37,10 @@ from eva.adapters.postgres.conversation_journal import PostgresConversationJourn
 from eva.adapters.postgres.delegated_work import DelegatedWorkCall, DelegatedWorkReleaseSelector
 from eva.adapters.postgres.operational_timeline import external_timeline_scope
 from eva.adapters.subagents.tool_free_child import ToolFreeChildOutcome
-from eva.application.background_execution import BackgroundExecutionScope, background_execution, independent_task
+from eva.application.background_execution import background_execution
 from eva.application.initiative_execution import initiative_execution
 from eva.application.cancellation import CancellationSignal, await_owned_thread, cancellation_scope
-from eva.application.conversation import ConversationActionReceipt, ConversationConflict, ConversationExecutionLimitReached, ConversationModelUsage, ConversationTurn, LivingConversation
+from eva.application.conversation import ConversationConflict, ConversationExecutionLimitReached, ConversationModelUsage, ConversationTurn, LivingConversation
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.delegated_work import DelegatedWorkUsage
 from eva.contracts.timestamps import parse_utc_timestamp
@@ -68,41 +69,7 @@ class _BlockedWorkPlan(_UnfinishedWorkPlan):
 
 def _remaining_budget_context(grant, actual, *, calls, dispatches, response_output_tokens=None, response_input_tokens=None, remaining_wall_seconds=None, observed_at=None, receipts=()):
     """Report known counters; incomplete measurement cannot imply free capacity."""
-    limits = {"model_runs": grant.maximum_model_runs, "input_tokens": grant.maximum_input_tokens,
-              "output_tokens": grant.maximum_output_tokens, "tool_calls": grant.maximum_tool_calls,
-              "output_tokens_per_response": response_output_tokens,
-              "input_tokens_per_response": response_input_tokens}
-    used = {"model_runs": actual.model_attempts, "input_tokens": actual.input_tokens,
-            "output_tokens": actual.output_tokens, "tool_calls": calls, "tool_dispatches": dispatches}
-    remaining = {name: (max(0, limits[name] - used[name]) if actual.measurement == "measured" else None)
-                 for name in ("model_runs", "input_tokens", "output_tokens")}
-    remaining["tool_calls"] = max(0, grant.maximum_tool_calls - max(calls, dispatches))
-    if "run_tool_program" in getattr(grant, "capability_ids", ()):
-        # N service calls require N+1 local rounds and one outer tool admission.
-        remaining["program_external_calls"] = max(0, min(
-            grant.maximum_tool_calls - calls - 1, (grant.maximum_tool_calls - dispatches - 1) // 2))
-    remaining["wall_seconds"] = remaining_wall_seconds
-    from eva.adapters.connectors.delegated_completion import completion_capacity
-    clock_context, guidance = completion_capacity(remaining, receipts, None if actual.measurement != "measured"
-        else grant.maximum_completed_model_responses - actual.model_attempts)
-    if observed_at is not None:
-        if observed_at.tzinfo is None or observed_at.utcoffset() is None:
-            raise ValueError("execution observation requires an aware host clock")
-        clock_context = {**clock_context,
-            "execution_observed_at_utc": observed_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "source_message_timestamp_is_historical": True}
-    return ("Resterend budget van deze poging (null = onbekend; gemelde deelmetingen zijn geen volledige meting): "
-            + json.dumps({"measurement": actual.measurement, "limits": limits,
-                          "used": used, "remaining": remaining, **clock_context}, separators=(",", ":"))
-            + " " + guidance + "Input telt opnieuw mee bij elke modelcall, inclusief eerdere context en toolresultaten. "
-              "Ook een eindantwoord verbruikt een modelcall. Houd daarvoor ruimte naast uitvoering en controle; haal alleen relevante gegevens op. "
-              "Sla geen vereiste controle over en claim geen afronding om budget te sparen. "
-              "Bewaar bij een echte blokkade de voortgang; verruim het mandaat of budget niet. "
-              "The remaining wall_seconds is measured at the start of this model response and includes "
-              "model thinking, tool execution, saving, readback and the final reply. Reserve time for "
-              "all required completion steps. Once the question is supported by the gathered evidence, "
-              "finish the result instead of collecting optional additional material. If essential work "
-              "cannot fit, save an honest continuation point; the deadline is not extended.")
+    return task_engine().delegation_budget(grant, actual, locals())
 
 
 class _TaskMemory:
@@ -110,40 +77,11 @@ class _TaskMemory:
 
     def __init__(self, memory, source, task, corrections):
         self._memory, self._source, self._task = memory, source, task
-        audience = source.audience
-        if audience.kind == "private_person":
-            self._scope = {"kind": "person", "principal_id": source.principal_id}
-            if source.project_id is not None:
-                self._scope.update(kind="person_project", project_id=source.project_id)
-            if source.observation_binding is not None:
-                self._scope["observation_binding_sha256"] = source.observation_binding.binding_sha256
-        elif audience.kind == "household":
-            self._scope = {"kind": "household", "household_id": audience.household_id}
-        elif audience.kind == "telegram_group":
-            self._scope = {"kind": "telegram_group", "group_chat_id": audience.group_chat_id}
-        else:
-            raise ConversationConflict("background memory audience is unsupported")
-        # Full corrections already reach the task model; the newest one helps
-        # retrieval find the current topic without copying a long correction log.
+        self._scope = task_engine().delegation_memory_scope(source)
         self._latest_correction = corrections[-1]["instruction"] if corrections else None
 
     def _query(self, query):
-        source = self._source
-        if (query.tenant_id != source.tenant_id
-                or query.installation_id != source.installation_id
-                or query.principal_id != source.principal_id
-                or query.audience != source.audience
-                or query.conversation_id != source.conversation_id
-                or query.project_id != source.project_id
-                or query.subject_ids != (source.principal_id,)
-                or query.scope != self._scope
-                or query.query_purpose != "conversation_reply"):
-            raise ConversationConflict("background memory query differs from its source")
-        text = query.query_text.replace(source.text, independent_task(source) or source.text)
-        text += "\nGebonden achtergrondopdracht: " + self._task
-        if self._latest_correction:
-            text += "\nMeest recente bijsturing van de eigenaar: " + self._latest_correction
-        return replace(query, query_text=text)
+        return replace(query, query_text=task_engine().delegation_query(self, query))
 
     def recall_for_presence(self, query):
         return self._memory.recall_for_presence(self._query(query))
@@ -228,16 +166,7 @@ class _TaskModel:
         self.draft_only = draft_only
         self.repair_context, self.report_context = tuple(repair_context), tuple(report_context)
         self.model, self.task = model, task
-        # Keep the last occurrence: A, B, A must still present B before A.
-        # Durable correction records remain unchanged; only repeated instruction
-        # text is omitted from the model input.
-        latest_instruction = {
-            item["instruction"]: index for index, item in enumerate(corrections)
-        }
-        self.owner_corrections = tuple(
-            "Bewaarde bijsturing van de eigenaar, in volgorde; latere correcties vervangen eerdere alleen waar ze botsen: "
-            + item["instruction"] for index, item in enumerate(corrections)
-            if latest_instruction[item["instruction"]] == index)
+        self.owner_corrections = task_engine().delegation_corrections(corrections)
         self.continuation_feedback: tuple[str, ...] = ()
         self.browser_context = browser_context
         self.budget_context = budget_context
@@ -329,45 +258,13 @@ class _TaskModel:
 def _recorded_action_slots(engine, spec, source, *, connection=None):
     """Read existing execution journals once; retain sparse and colliding old slots."""
     import sqlalchemy as sa
-    from eva.adapters.postgres.connector_results import check_selection_slot, selection_owner
-    from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
-    from eva.application.connector_receipts import CONNECTOR_ACTION_NAME
     from eva.adapters.postgres.operational_timeline import (
         PostgresOperationalTimeline, operational_events, operational_checkpoints,
     )
 
-    if any(getattr(source, key) != getattr(spec.source, key) for key in (
-            "tenant_id", "installation_id", "principal_id", "conversation_id", "message_id")):
-        raise ConversationConflict("background recovery original source differs")
-    identity = {"execution_id": spec.execution_id,
-                "source": spec.source.model_dump(mode="json"),
-                "source_ingress_sha256": spec.source_ingress_sha256}
-    namespace = BackgroundExecutionScope(source, spec.execution_id).namespace
-    progress_thread = "work-progress:" + canonical_sha256(identity)
-    local_actions = {progress_thread: ("save_work_progress", "WORK_PROGRESS_SAVED")}
-    if "save_private_draft" in spec.grant.capability_ids:
-        from eva.adapters.postgres.private_work_draft import _thread as draft_thread
-        local_actions[draft_thread(spec)] = ("save_private_draft", "PRIVATE_WORK_DRAFT_SAVED")
-    # Tool-program subcalls use a disjoint range from the main granted slots.
-    bound = (spec.generation + 1) * spec.grant.maximum_tool_calls
-    # Local page reads have no source_message_id or execution_namespace on the
-    # wire. Their original owner digest includes both, plus the exact audience.
-    reader_owner = selection_owner(source, namespace)
-    selections = {}
-    opaque = {}
-    for step in range(bound):
-        operation = PostgresExternalConversationTools._historical_operation_id(
-            source, CONNECTOR_ACTION_NAME, {"execution_namespace": namespace}, step)
-        selections["tool:" + operation] = step
-        opaque["programming-action:" + canonical_sha256({
-            "workspace": canonical_sha256(identity), "step": step})] = step
-        opaque["component-draft:" + canonical_sha256({
-            "execution": spec.execution_id, "source": identity["source"], "step": step})] = step
-        opaque["tool-program:" + canonical_sha256({**identity, "step": step})] = step
-        opaque["procedure-action:" + canonical_sha256({
-            "principal_id": source.principal_id, "conversation_id": source.conversation_id,
-            "message_id": source.message_id, "step_index": step,
-            "execution_namespace": namespace})] = step
+    keys = task_engine().delegation_history_keys(spec, source)
+    namespace, reader_owner = keys["namespace"], keys["reader_owner"]
+    local_actions, selections, opaque = keys["local_actions"], keys["selections"], keys["opaque"]
     scope = external_timeline_scope(source.tenant_id, source.installation_id,
                                     "background action recovery requires its original scope")
     timeline = PostgresOperationalTimeline(engine, scope)
@@ -404,48 +301,7 @@ def _recorded_action_slots(engine, spec, source, *, connection=None):
                            data["message_id"].astext == source.message_id)),
             ))),
         )).mappings().all()
-    slots = []
-    has_selection = False
-    for row in rows:
-        payload = row["payload"]
-        if canonical_sha256(payload) != bytes(row["payload_sha256"]).hex():
-            raise ConversationConflict("background recovery journal hash differs")
-        value = payload["data"]
-        if row["event_type"] == "CONNECTOR_SELECTION_ADMITTED":
-            if type(value.get("step_index")) is int and value["step_index"] >= 2**40:
-                continue  # Tool-program subcalls belong to the parent provider.
-            check_selection_slot(row, reader_owner, selections)
-            has_selection = True
-        if row["thread_id"] in local_actions:
-            name, event_type = local_actions[row["thread_id"]]
-            if value.get("identity") != identity or row["event_type"] != event_type:
-                raise ConversationConflict("background recovery progress identity differs")
-            call_id = value.get("call_id")
-            step = value.get("step_index")
-            order = row["occurred_at"]
-        else:
-            # External action slot zero predates the optional step_index field.
-            step = opaque.get(row["thread_id"], value.get("step_index", 0))
-            # Nested tool-program calls are recovered by their parent provider.
-            if type(step) is int and step >= 2**40:
-                continue
-            name = value.get("action_name", value.get("name"))
-            if value.get("execution_mode") == "completed_contribution":
-                name = "register_own_contribution"
-            call_id = value.get("action_call_id", value.get("call_id"))
-            order = row["terminal_at"]
-        if (type(step) is not int or not 0 <= step < bound
-                or not isinstance(name, str) or not name
-                or not isinstance(call_id, str) or not call_id):
-            raise ConversationConflict("background recovery action binding differs")
-        slots.append((order, row["thread_id"], row["sequence"], step, name, call_id))
-    # The local selection journal uses ingress time even on later pages.
-    # Physical indices order unique slots. Keep historical collisions intact.
-    if has_selection and len({slot[3] for slot in slots}) == len(slots):
-        slots.sort(key=lambda slot: slot[3])
-    else:
-        slots.sort()
-    return tuple((step, name, call_id) for _, _, _, step, name, call_id in slots)
+    return task_engine().delegation_slots(rows, keys)
 
 
 class _WorkerTaskLedgerBridge:
@@ -521,84 +377,21 @@ class BackgroundConnectorActions:
         self.dispatches = 0
         self._receipt_slots: dict[int, tuple[int, int, str, str, str]] = {}
         self.receipts = []
-        names = [name for tool in self._tools for name in tool.action_names]
-        if len(names) != len(set(names)) or not self._allowed.issubset(names):
-            raise ValueError("background connector catalog differs from admitted capabilities")
-        self._by_name = {name: tool for tool in self._tools for name in tool.action_names}
+        self._by_name = task_engine().delegation_catalog(self)
 
     def start_final_checks(self, turn, progress):
-        """Keep verified history intact. Only permit an independent check on an existing source."""
-        if not any(step["state"] in {"working", "pending"} for step in progress["steps"]):
-            return False
-        if any(r.output.get("status") != "verified" and not recoverable_completion_context(r)
-               for r in self.receipts):
-            return False
-        from eva.adapters.connectors.independent_checks import IndependentChecks
-        available = set(self._admitted_names(turn))
-        self._independent = IndependentChecks(self.receipts, available)
-        if "save_work_progress" not in available or not self._independent.names:
-            return False
-        self._final_checks = self._independent.names
-        self._preserved_steps = {step["id"]: step for step in progress["steps"]}
-        return True
-
-    def _require_new_evidence(self, call):
-        """A renamed step or a second note cannot resolve a recorded blocker."""
-        from eva.application.conversation import ConversationActionInputRejected
-        terminal = {s["id"] for s in call.arguments.get("steps", ())
-                    if s.get("state") in {"done", "skipped"}}
-        if not terminal:
-            return
-        # Preserve the first-seen order across journal replays.
-        ordered = list({r.call.call_id: r for r in self.receipts}.values())
-        evidence = []
-        for index in reversed(range(len(ordered))):
-            receipt = ordered[index]
-            if receipt.call.name == "save_work_progress":
-                blocked = {s["id"] for s in receipt.call.arguments.get("steps", ())
-                           if s.get("state") == "blocked"}
-                if blocked & terminal:
-                    if not _has_completed_tool_evidence(list(reversed(evidence))):
-                        raise ConversationActionInputRejected(("steps",), prompt=(
-                            "Voor die geblokkeerde stap ontbreekt nog een nieuwe controle. "
-                            "Controleer eerst het resultaat via een toegestane bron of behoud de blokkade."))
-                    terminal.difference_update(blocked)
-                    if not terminal:
-                        return
-            elif (receipt.call.name != "manage_connected_services" and not archive_receipt(receipt)
-                  and not catalog_receipt(receipt, ordered[:index])):
-                evidence.append(receipt)
-
-    def _check_partial_progress(self, call):
-        from eva.adapters.connectors.independent_checks import progress_advances
-        if not progress_advances(self._preserved_steps, call.arguments["steps"], self._independent.blocked_only):
-            raise _BlockedWorkPlan("final check must preserve blockers and prior results")
+        """Keep verified history intact and check only an existing source."""
+        return task_engine().delegation_checks(self, turn, progress)
 
     def require_advance(self, progress, work_id):
-        from eva.adapters.connectors.independent_checks import progress_advances
-        last = self.receipts[-1]
-        if (last.call.name != "save_work_progress" or last.output.get("status") != "verified"
-                or not progress or progress.get("work_id") != work_id or progress["steps"] != last.call.arguments["steps"]
-                or not progress_advances(self._preserved_steps, progress["steps"])):
-            raise _BlockedWorkPlan("no independently confirmed progress")
+        task_engine().delegation_advance(self, progress, work_id)
 
     @property
     def action_names(self):
         return tuple(name for name in self._by_name if name in self._allowed)
 
-    def _admitted_names(self, turn):
-        self._authorize(turn)
-        available = set()
-        for tool in self._tools:
-            if not tool.available_for(turn):
-                continue
-            current_names: Callable[[ConversationTurn], Iterable[str]] | None = getattr(tool, "available_action_names", None)
-            names = current_names(turn) if callable(current_names) else tool.action_names
-            available.update(name for name in names if name in tool.action_names)
-        return tuple(name for name in self.action_names if name in available)
-
     def available_action_names(self, turn):
-        return tuple(n for n in self._admitted_names(turn) if self._final_checks is None or n in self._final_checks)
+        return task_engine().delegation_names(self, turn, True)
 
     continuation_action_names = available_action_names
 
@@ -607,26 +400,10 @@ class BackgroundConnectorActions:
         return recoverable_completion_context(receipt)
 
     def archive_model_context(self, turn, index):
-        # Recheck the running task grant/cancellation before this host-only copy.
-        self._authorize(turn)
-        route = self._by_name.get("use_connector_tool")
-        archive = getattr(route, "archive_model_context", None)
-        if ("use_connector_tool" not in self._allowed or route is None or archive is None
-                or not route.available_for(turn)):
-            raise ConversationConflict("historical context reader is not admitted")
-        manifest = archive(turn, index)
-        self._authorize(turn)
-        return manifest
+        return task_engine().delegation_archive(self, turn, index)
 
     def conversation_instructions(self, turn, available_names):
-        self._authorize(turn)
-        names = tuple(name for name in available_names if name in self._allowed)
-        values = list(self._skill_hints(turn, names)) if self._skill_hints else []
-        for provider in self._tools:
-            guidance: Callable[[ConversationTurn, tuple[str, ...]], Iterable[str]] | None = getattr(provider, "conversation_instructions", None)
-            if callable(guidance):
-                values.extend(guidance(turn, names))
-        return tuple(dict.fromkeys(values))
+        return task_engine().delegation_guidance(self, turn, available_names)
 
     def memory_query_hints(self, turn: ConversationTurn) -> tuple[str, ...]:
         return ()  # _TaskMemory already adds the admitted task and latest correction.
@@ -638,112 +415,23 @@ class BackgroundConnectorActions:
 
     @staticmethod
     def _receipt(receipt):
-        # The existing loop continues only after a verified host step. Keep the
-        # procedure status intact inside the result; discovery is not task success.
-        if receipt.call.name in {"list_reusable_procedures", "resolve_reusable_procedure", "designate_reusable_procedure", "run_reusable_procedure"}:
-            return ConversationActionReceipt(receipt.call, {"status": "verified",
-                "operation_result": receipt.output})
-        return receipt
+        return task_engine().delegation_receipt(receipt)
 
     def pending(self, turn):
         return self.pending_step(turn, step_index=0)
 
     def _physical_step(self, step_index):
-        if type(step_index) is not int or step_index < 0:
-            raise ConversationConflict("background action index differs")
-        if self.recorded_action_slots is None or step_index >= 2**40:
-            return step_index, None
-        if self._recovered_slots is None:
-            self._recovered_slots = tuple(self.recorded_action_slots())
-        if step_index < len(self._recovered_slots):
-            binding = self._recovered_slots[step_index]
-            return binding[0], binding
-        high = max((slot[0] for slot in self._recovered_slots), default=-1)
-        return high + 1 + step_index - len(self._recovered_slots), None
-
-    def _remember_receipt(self, logical, physical, receipt):
-        # Historical physical slots may collide. Pin the call, including mutable
-        # arguments, but refresh the provider's latest result in its original place.
-        call = receipt.call
-        identity = (physical, call.name, call.call_id, canonical_sha256(call.arguments))
-        previous = self._receipt_slots.get(logical)
-        if previous is None:
-            self._receipt_slots[logical] = (len(self.receipts), *identity)
-            self.receipts.append(receipt)
-        elif previous[1:] != identity:
-            raise ConversationConflict("background action changed during recovery")
-        else:
-            self.receipts[previous[0]] = receipt
-        return receipt
+        return task_engine().delegation_physical(self, step_index)
 
     def pending_step(self, turn, *, step_index):
-        self._authorize(turn)
-        physical, binding = self._physical_step(step_index)
-        if binding is not None:
-            _, name, call_id = binding
-            provider = self._by_name.get(name)
-            if provider is None or name not in self._allowed:
-                raise ConversationConflict("recorded background action is no longer admitted")
-            found = provider.pending(turn, step_index=physical)
-            if found is None or found.call.name != name or found.call.call_id != call_id:
-                raise ConversationConflict("recorded background action requires reconciliation")
-        else:
-            found = None
-            for tool in self._tools:
-                if not self._allowed.intersection(tool.action_names):
-                    continue
-                receipt = tool.pending(turn, step_index=physical)
-                if receipt is not None:
-                    if receipt.call.name not in self._allowed or found is not None:
-                        raise ConversationConflict("background action admission differs")
-                    found = receipt
-        if found is None:
-            return None
-        # Recovery never consumes this attempt's call or dispatch budget.
-        receipt = self._remember_receipt(step_index, physical, self._receipt(found))
-        self.recovered_call_ids.add(receipt.call.call_id)
-        return receipt
+        return task_engine().delegation_pending(self, turn, step_index)
 
     def execute(self, turn, call):
         return self.execute_step(turn, call, step_index=0)
 
     def execute_step(self, turn, call, *, step_index):
-        self._authorize(turn)
         logical = step_index
-        step_index, binding = self._physical_step(logical)
-        if binding is not None or logical in self._receipt_slots:
-            raise ConversationConflict("recorded background action must be recovered before new work")
-        if call.name not in self.available_action_names(turn):
-            if self._final_checks is not None:
-                raise _BlockedWorkPlan("final check cannot dispatch this action")
-            raise ConversationConflict("background action was not admitted")
-        if self.connector_repair is not None:
-            slot, rejected = self.connector_repair
-            if slot != step_index or not rejected.accepts(call, self.receipts):
-                raise _BlockedWorkPlan("connector correction must preserve the slot and avoid repeated effects")
-        # Only failures dispatched in this attempt enter the guard. An owner
-        # resuming an old journal is still free to authorize a fresh read.
-        if self._failed_reads and (call.name, canonical_sha256(call.arguments)) in self._failed_reads:
-            from eva.application.conversation import ConversationReadAlreadyFailed
-            self.duplicate_read_declined = True
-            raise ConversationReadAlreadyFailed("Ik kon de informatie niet uitlezen en heb dezelfde stap niet herhaald.")
-        if not skill_followup_allowed(self.receipts, call, recovering=self.recovering_skill):
-            raise _BlockedWorkPlan("skill recovery cannot repeat or substitute this action")
-        if call.name == "save_work_progress":
-            self._require_new_evidence(call)
-        if self._final_checks is not None:
-            if call.name == "save_work_progress":
-                self._check_partial_progress(call)
-            elif not self._independent.permits(call):
-                raise _BlockedWorkPlan("final check must stay on an existing source")
-            elif self._independent.duplicate(call, self.receipts):
-                raise _BlockedWorkPlan("final check already present in the task journal")
-        # A refusal inside the provider would be journalled as an uncertain effect.
-        if max(self.calls, self.dispatches) >= self._maximum_calls:
-            raise _StepNotStarted()
-        self.calls += 1
-        if self._activity_observer is not None:
-            self._activity_observer()
+        step_index = task_engine().delegation_begin(self, turn, call, logical)
         dispatched = self.dispatches
         try:
             receipt = self._receipt(self._by_name[call.name].execute(turn, call, step_index=step_index))
@@ -759,36 +447,11 @@ class BackgroundConnectorActions:
             self._connector_repair_used.add(step_index)
             self.connector_repair = (step_index, rejected.with_traceback(None))
             raise ConversationActionInputRejected(rejected.fields, prompt=rejected.prompt) from None
-        self.connector_repair = None
-        if self._activity_observer is not None:
-            self._activity_observer()
-        self._remember_receipt(logical, step_index, receipt)
-        result = receipt.output.get("program_result") if call.name == "run_tool_program" else None
-        failure = result.get("error") if isinstance(result, dict) else None
-        if isinstance(failure, dict) and failure.get("code") == "step_limit":
-            count = result.get("subcalls") if isinstance(result, dict) else None
-            raise _StepNotStarted(count if type(count) is int and count > 0 else 0)
-        self.duplicate_read_declined = False
-        if recoverable_read_error(receipt):
-            self._failed_reads.add((call.name, canonical_sha256(call.arguments)))
-        if self._final_checks is not None:
-            self._final_checks = self._independent.after_check(receipt, _has_completed_tool_evidence)
-        self._authorize(turn)
-        return receipt
+        return task_engine().delegation_end(self, turn, call, logical, step_index, receipt)
 
 
 def _proposal_submitted(receipts) -> bool:
-    for receipt in receipts:
-        if receipt.call.name != "manage_own_runtime_repair" or receipt.call.arguments.get("action") != "submit":
-            continue
-        result = receipt.output.get("operation_result")
-        if (receipt.output.get("status") == "verified" and isinstance(result, dict)
-                and result.get("state") == "awaiting_independent_review"
-                and result.get("accepted") is True and result.get("installed") is False
-                and result.get("requires_independent_review") is True
-                and isinstance(result.get("candidate_sha256"), str) and len(result["candidate_sha256"]) == 64):
-            return True
-    return False
+    return task_engine().delegation_proposal(receipts)
 
 
 def _has_completed_tool_evidence(receipts):
@@ -852,28 +515,13 @@ class DelegatedDigitalRunner:
             latest_usage = actual
             if getattr(actual, "model_attempts", None):
                 ledger.heartbeat()
-            for value, maximum in ((actual.model_attempts, spec.grant.maximum_model_runs),
-                    (actual.input_tokens, spec.grant.maximum_input_tokens),
-                    (actual.output_tokens, spec.grant.maximum_output_tokens)):
-                if value is not None and value > maximum:
-                    raise _DigitalBudgetExceeded("background model budget exceeded")
+            task_engine().delegation_limits(spec.grant, actual, False)
 
         def remaining_model_output(turn):
             authorize(turn)
             if journal is None:
                 raise ConversationConflict("background model journal unavailable")
-            actual = journal.model_usage(turn)
-            # An empty durable journal is unmeasured. Admitted requests without
-            # known usage become partial totals, so they cannot renew allowance.
-            consumed = actual.output_tokens if actual.measurement == "measured" else 0
-            if actual.measurement == "partial" or consumed is None:
-                raise ConversationModelUsageError("background model output usage is incomplete", model_usage=actual)
-            if actual.input_tokens is not None and actual.input_tokens >= spec.grant.maximum_input_tokens:
-                raise _DigitalBudgetExceeded("background model input budget exhausted")
-            remaining = spec.grant.maximum_output_tokens - consumed
-            if remaining <= 0:
-                raise _DigitalBudgetExceeded("background model output budget exhausted")
-            return remaining
+            return task_engine().delegation_limits(spec.grant, journal.model_usage(turn), True)
 
         def remaining_model_time(turn):
             authorize(turn)
@@ -1405,9 +1053,4 @@ class DelegatedDigitalRunner:
 
     @staticmethod
     def _usage(actual, tool_calls):
-        if actual.measurement == "unmeasured":
-            return DelegatedWorkUsage.unmeasured()
-        return DelegatedWorkUsage(contract="DelegatedWorkUsage/v1", schema_version=1,
-            measurement="partial", completed_model_responses=actual.model_attempts,
-            tool_calls=tool_calls, input_tokens=actual.input_tokens, output_tokens=actual.output_tokens,
-            total_tokens=actual.input_tokens + actual.output_tokens, cost_usd_micros=None)
+        return task_engine().delegation_usage(actual, tool_calls)

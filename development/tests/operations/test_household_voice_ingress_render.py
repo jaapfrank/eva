@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-TOOLS_DIR = Path(__file__).resolve().parents[3] / "src" / "tools"
+TOOLS_DIR = Path(__file__).resolve().parents[3] / "deploy" / "home-assistant"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 

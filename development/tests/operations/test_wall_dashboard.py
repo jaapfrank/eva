@@ -438,11 +438,11 @@ def test_wall_reload_service_restart_and_stt_wake_fixes(tmp_path: Path) -> None:
     )
 
     # Dutch Vosk phonetic wake-phrase matching ("hij eva", "hee eva", "hey eva") + anti-'even' guard
-    from eva.operations.appliance_fastpath import _WAKE_RE
+    from eva.adapters.local_tokenizer import native_text
 
     for ok_phrase in ("hey eva", "hé eva", "hij eva doe het licht aan", "hee eva", "ey eva", "hoi eva", "oké eva"):
-        assert _WAKE_RE.search(ok_phrase), f"Expected wake match for: {ok_phrase}"
-    assert _WAKE_RE.search("wacht even ik kom zo") is None
+        assert native_text().legacy_wake({"grammar_text": ok_phrase, "eva_conf": 1.0}, "vosk")["detected"], f"Expected wake match for: {ok_phrase}"
+    assert not native_text().legacy_wake({"full_text": "wacht even ik kom zo"}, "vosk")["detected"]
 
     # Natural Dutch Home Assistant light fastpath matches real spoken phrasings (<200ms, no 8s Core trip!)
     from eva.operations.appliance_fastpath import ApplianceFastPathEngine

@@ -1,4 +1,5 @@
 """One durable, non-replayable AgentMail submission per private owner task."""
+from eva.application.task_runtime import engine
 from datetime import timedelta
 import re
 from uuid import NAMESPACE_URL, uuid5
@@ -107,12 +108,8 @@ class OwnerResultMail:
             work = self.store.load_delivery_work(conn, row.operation_id)
         except (DelegatedWorkStoreError, ValueError):
             return None
-        if (type(work.spec) is not DelegatedDigitalWorkSpec or work.spec.audience != "private"
-                or work.spec.owner_principal_id != str(self.service.owner_principal_id)
-                or work.spec.principal_binding_id != str(self.service.principal_binding_id)
-                or work.state not in ("succeeded", "verified") or work.result is None
-                or work.stop_requested_at is not None or work.retention_until <= self.service.now()
-                or row.thread_id != _thread(work.spec) or not _authorized(conn, self.scope, work.spec, mailbox)):
+        if (not engine().owner_mail_ready(globals(), self.service, row, work)
+                or not _authorized(conn, self.scope, work.spec, mailbox)):
             return None
         return work
 
@@ -139,10 +136,9 @@ class OwnerResultMail:
                 with self.store.delivery_transaction() as conn:
                     claim = conn.execute(self._query().where(checkpoints.c.thread_id == row.thread_id)
                                          .with_for_update()).one()
-                    if (claim.phase != _PREFIX + "submitting" or claim.operation_id != row.operation_id
-                            or claim.revision != row.revision + 1
-                            or claim.deadline <= self.service.now()):
-                        return "uncertain" if claim.phase != _PREFIX + "submitting" else self._move(conn, claim, "uncertain")
+                    state_check = engine().owner_mail_claim(claim, row, self.service.now())
+                    if state_check != "current":
+                        return "uncertain" if state_check == "lost" else self._move(conn, claim, "uncertain")
                     fresh = self._ready(conn, row, mailbox)
                 if (mailbox is not None and fresh is not None and fresh.result == work.result
                         and provider.requested(turn, work.spec.task)):

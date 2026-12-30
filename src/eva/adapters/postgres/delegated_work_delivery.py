@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid4
+from eva.application.task_runtime import engine as task_engine
 import re
 import logging
 import threading
@@ -11,7 +12,6 @@ import threading
 import sqlalchemy as sa
 from eva.application.work_failure_notice import DELIVERY_STATES, delivery_outcome, WorkFailureNotice
 from eva.adapters.postgres.work_failure_notice import failure_notice_cutoff, deliverable_states
-from eva.adapters.postgres.work_execution_check import acknowledged_id
 
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope, insert_initial_timeline_thread, operational_events,
@@ -36,11 +36,7 @@ def _thread_id(work_id: str) -> str:
 
 
 def _payload(spec, destination: PrivateWorkDestination) -> dict:
-    if (spec.audience != "private" or str(destination.owner_principal_id) != spec.owner_principal_id
-            or str(destination.principal_binding_id) != spec.principal_binding_id):
-        raise ValueError("private destination differs from work owner")
-    return {"contract": "EvaDelegatedWorkDestinationBinding/v1", "work_id": spec.work_id,
-            "spec_sha256": spec.sha256, "destination": destination.to_payload()}
+    return task_engine().delegation_binding(spec, destination)
 
 
 def _read(connection, scope, spec) -> PrivateWorkDestination | None:
@@ -49,60 +45,12 @@ def _read(connection, scope, spec) -> PrivateWorkDestination | None:
         operational_events.c.installation_id == scope.installation_id,
         operational_events.c.thread_id == _thread_id(spec.work_id),
     )).mappings().all()
-    if not rows:
-        return None
-    if len(rows) != 1:
-        raise ValueError("private destination history is invalid")
-    row = rows[0]
-    payload = row["payload"]
-    if (row["event_type"] != _EVENT or row["sequence"] != 1
-            or canonical_sha256(payload) != bytes(row["payload_sha256"]).hex()):
-        raise ValueError("private destination event integrity differs")
-    data = payload.get("data")
-    if not isinstance(data, dict):
-        raise ValueError("private destination data is invalid")
-    destination = PrivateWorkDestination.from_payload(data.get("destination"))
-    if data != _payload(spec, destination):
-        raise ValueError("private destination work binding differs")
-    return destination
-
-
-def _original_destination(spec, destination):
-    source = spec.source
-    return all(getattr(destination, "origin_" + key) == getattr(source, key)
-               for key in ("tenant_id", "installation_id", "principal_id",
-                           "conversation_id", "message_id"))
+    return task_engine().delegation_bound(rows, spec)
 
 
 def _effective_destination(connection, store, work, now):
     """Read a trusted return route without changing old admission sidecars."""
-    destination = _read(connection, store.scope, work.spec)
-    if destination is not None:
-        return destination
-    if work.spec.contract != "DelegatedDigitalWork/v4" or work.spec.audience != "private":
-        return None
-    current = work
-    while current.spec.generation > 1:
-        parent = store.load_delivery_work(connection, current.spec.parent_task_id)
-        child, prior = current.spec, parent.spec
-        expected_id = "work:eva-resume:" + str(uuid5(
-            store.scope.installation_id, f"{prior.work_id}:{prior.generation + 1}"))
-        if (prior.contract != child.contract or prior.audience != "private"
-                or child.work_id != expected_id or child.parent_task_id != prior.work_id
-                or child.generation != prior.generation + 1
-                or any(getattr(child, key) != getattr(prior, key) for key in (
-                    "owner_principal_id", "principal_binding_id", "episode_id",
-                    "execution_id", "source", "source_ingress_sha256", "grant", "task"))
-                or parent.retention_until <= now or parent.created_at > current.created_at
-                or parent.state not in {"failed", "ambiguous", "needs_help", "stopped"}):
-            raise ValueError("private return ancestry differs from its original work")
-        destination = _read(connection, store.scope, prior)
-        # A later Telegram turn can have its own direct destination. Inheritance
-        # uses only a destination bound to this task's exact original ingress.
-        if destination is not None and _original_destination(prior, destination):
-            return destination
-        current = parent
-    return None
+    return task_engine().delegation_return(connection, store, work, now, _read)
 
 
 def _destination_candidates(scope, now):
@@ -240,14 +188,15 @@ class PostgresDelegatedWorkDeliveryStore:
             destination.origin_tenant_id, destination.origin_installation_id,
             'delivered result requires its source scope')).events(
                 'conversation:' + destination.origin_message_id)
-        if not source or source[0].event_type != 'INGRESS_COMMITTED':
-            return False
-        data = source[0].payload.get('data', {})
-        return (isinstance(data, dict) and 'content_erasure' not in data
-                and data.get('project_id') is None
-                and canonical_sha256(source[0].payload) == source[0].payload_sha256
-                and all(data.get(key) == getattr(destination, 'origin_' + key)
-                        for key in ('principal_id', 'conversation_id', 'message_id')))
+        return task_engine().delegation_ingress(source, destination)
+
+    def _delivery_events(self, work_id):
+        with self._work.delivery_transaction() as connection:
+            return connection.execute(sa.select(operational_events).where(
+                operational_events.c.tenant_id == self._work.scope.tenant_id,
+                operational_events.c.installation_id == self._work.scope.installation_id,
+                operational_events.c.thread_id == self._delivery_thread(work_id),
+            ).order_by(operational_events.c.sequence)).mappings().all()
 
     def recent_acknowledged_context(self, *, owner_principal_id: UUID,
                                     principal_binding_id: UUID, conversation_id: str,
@@ -270,15 +219,9 @@ class PostgresDelegatedWorkDeliveryStore:
                           conversation_id: str, before: datetime, now: datetime,
                           turn=None, receipt: str | None = None):
         """At most three recent summaries or one exact retained reply target, newest first."""
-        if turn is not None and (turn.conversation_id != conversation_id or turn.project_id is not None
-                or turn.audience.kind != 'private_person' or turn.audience.principal_id != turn.principal_id):
+        before = task_engine().delegation_cutoff(turn, conversation_id, receipt, before, now)
+        if before is None:
             return ()
-        if receipt is not None and (turn is None or turn.reply_context is None
-                or receipt != turn.reply_context.source_ref):
-            return ()
-        before = min(before, now)
-        if turn is not None:
-            before = min(before, datetime.fromisoformat(turn.occurred_at))
         with self._work.delivery_transaction() as connection:
             self._work.validate_delivery_authority(connection,
                 owner_principal_id=owner_principal_id, principal_binding_id=principal_binding_id)
@@ -305,55 +248,8 @@ class PostgresDelegatedWorkDeliveryStore:
                 runs.c.retention_until > now,
                 runs.c.stop_requested_at.is_(None),
             ).order_by(a.c.occurred_at.desc(), runs.c.work_id).limit(16)).all()
-        if receipt is not None and len(rows) != 1:
-            return ()  # Duplicate receipts are ambiguous even if one row is newer.
-        from collections import Counter
-        counts = Counter(row.receipt for row in rows)
-        # Multiple results can land within one second. A provider ID orders
-        # only messages in the same chat, never tasks from different chats.
-        found = []
-        for work_id, delivered_at, thread, reference_id in sorted(
-                rows, key=lambda row: (row.occurred_at, len(row.receipt or ''), row.receipt or ''), reverse=True):
-            if (not reference_id or counts[reference_id] != 1 or thread != self._delivery_thread(work_id)
-                    or not re.fullmatch(re.escape(conversation_id) + r':[1-9][0-9]{0,15}', reference_id)):
-                continue
-            try:
-                work, destination = self._current(work_id, owner_principal_id=owner_principal_id,
-                    principal_binding_id=principal_binding_id)
-                if (destination is None or destination.origin_conversation_id != conversation_id
-                        or (turn is not None and not all(getattr(destination, 'origin_' + key) == getattr(turn, key)
-                            for key in ('tenant_id', 'installation_id', 'principal_id')))
-                        or not self._context_source_available(destination)):
-                    continue
-                result = self.authorize_delivery(work_id, owner_principal_id=owner_principal_id,
-                    principal_binding_id=principal_binding_id)
-                with self._work.delivery_transaction() as connection:
-                    events = connection.execute(sa.select(operational_events).where(
-                        operational_events.c.tenant_id == self._work.scope.tenant_id,
-                        operational_events.c.installation_id == self._work.scope.installation_id,
-                        operational_events.c.thread_id == self._delivery_thread(work_id),
-                    ).order_by(operational_events.c.sequence)).mappings().all()
-                outcome = delivery_outcome(work)
-                if (result is None or outcome is None or [e['event_type'] for e in events] != [
-                        'DELEGATED_DELIVERY_CLAIMED', 'DELEGATED_DELIVERY_ACKNOWLEDGED']
-                        or any(canonical_sha256(e['payload']) != bytes(e['payload_sha256']).hex() for e in events)
-                        or result.destination != destination or result.output != outcome.output
-                        or not acknowledged_id(work, result, events[0]['payload']['data'].get('operation_id'))
-                        or events[1]['occurred_at'] != delivered_at
-                        or events[1]['payload']['data'].get('receipt') != reference_id
-                        or not self._destination_authority.receipt_matches(reference_id, destination)):
-                    continue
-                if self.authorize_delivery(work_id, owner_principal_id=owner_principal_id,
-                        principal_binding_id=principal_binding_id) != result:
-                    continue
-                if not self._context_source_available(destination):
-                    continue
-                found.append((work, delivered_at))
-                if turn is None or len(found) == 3:
-                    break
-            except (ValueError, RuntimeError, OSError) as error:
-                self._record_rejection("acknowledged_context", work_id, error)
-        return tuple(found)
+        return task_engine().delegation_acknowledged(
+            self, rows, turn, conversation_id, receipt, owner_principal_id, principal_binding_id)
 
     def load(self, work_id: str, *, owner_principal_id: UUID,
              principal_binding_id: UUID) -> PrivateWorkDestination | None:
@@ -743,13 +639,7 @@ class PostgresDelegatedWorkDeliveryStore:
     def _finish(self, claim: PrivateWorkDeliveryClaim, *, now: datetime,
                 receipt: str | None, error_code: str | None) -> str:
         require_utc_second(now, "delivery finish time")
-        if receipt is not None and (not isinstance(receipt, str) or not receipt.strip() or len(receipt) > 256):
-            raise ValueError("delivery receipt is invalid")
-        if error_code is not None and (not isinstance(error_code, str)
-                or re.fullmatch(r"[A-Za-z0-9_:-]{1,80}", error_code) is None):
-            raise ValueError("delivery error code is invalid")
-        if (receipt is None) == (error_code is None):
-            raise ValueError("delivery finish requires one disposition")
+        disposition = task_engine().delegation_disposition(receipt, error_code)
         thread = self._delivery_thread(claim.work_id, claim.artifact_sha256)
         with self._work.delivery_transaction() as connection:
             state = connection.execute(sa.select(operational_checkpoints).where(
@@ -762,22 +652,10 @@ class PostgresDelegatedWorkDeliveryStore:
                 operational_events.c.installation_id == self._work.scope.installation_id,
                 operational_events.c.thread_id == thread,
             ).order_by(operational_events.c.sequence)).mappings().all()
-            if (state is None or not events or events[0]["payload"].get("data") != claim.to_payload()
-                    or events[0]["event_type"] != "DELEGATED_DELIVERY_CLAIMED"):
-                raise ValueError("delivery claim differs from durable authority")
-            for event in events:
-                if canonical_sha256(event["payload"]) != bytes(event["payload_sha256"]).hex():
-                    raise ValueError("delivery event integrity differs")
-            if now < events[0]["occurred_at"]:
-                raise ValueError("delivery finish predates its claim")
-            data = {"receipt": receipt} if receipt is not None else {"error_code": error_code}
-            phase = "delivery_acknowledged" if receipt is not None else "delivery_ambiguous"
-            if state["phase"] != "delivery_claimed":
-                if state["phase"] == phase and events[-1]["payload"].get("data") == data:
-                    return "already_recorded"
-                raise ValueError("delivery already has a different terminal disposition")
-            if now >= claim.deadline:
-                phase, data = "delivery_ambiguous", {"error_code": "claim_expired"}
+            transition = task_engine().delegation_finish(state, events, claim, now, disposition)
+            if transition is None:
+                return "already_recorded"
+            phase, data = transition
             transition_timeline_thread(connection, self._work.scope, thread_id=thread,
                 expected_revision=claim.revision, checkpoint_id="checkpoint:"+thread+":terminal",
                 phase=phase, status="completed" if phase == "delivery_acknowledged" else "needs_help",

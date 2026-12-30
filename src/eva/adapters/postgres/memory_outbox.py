@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, replace, asdict
+from itertools import groupby
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
 from importlib import import_module
@@ -15,6 +16,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.operational_timeline import (
+    CHECKPOINT_EVENT_JOIN,
     locked_checkpoint,
     redact_event,
     thread_filter,
@@ -38,7 +40,6 @@ from eva.application.memory_source_lifecycle import (
 from eva.application.memory_audience import (
     MemoryAudience,
     memory_audience_from_wire,
-    memory_audience_to_wire,
 )
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
@@ -134,28 +135,7 @@ class PostgresMemoryOutbox(PostgresScopedRole):
 
     @staticmethod
     def _document_data(document: ConversationMemoryDocument) -> dict[str, object]:
-        data = {
-            "content": document.content,
-            "conversation_id": document.conversation_id,
-            "document_id": document.document_id,
-            "evidence_ref": document.evidence_ref,
-            "installation_id": document.installation_id,
-            "kind": "hindsight_memory_document",
-            "occurred_at": document.occurred_at,
-            "principal_id": document.principal_id,
-            "privacy_class": document.privacy_class,
-            "source_ref": document.source_ref,
-            "tenant_id": document.tenant_id,
-            "trust": document.trust,
-            "audience": memory_audience_to_wire(document.audience),
-        }
-        if document.project_id is not None:
-            data["project_id"] = document.project_id
-        if document.retention_until is not None:
-            data["retention_until"] = document.retention_until
-        if document.retention_mode != "immediate":
-            data["retention_mode"] = document.retention_mode
-        return data
+        return engine().retention_data(document)
 
     @staticmethod
     def _document_from_data(data: object) -> ConversationMemoryDocument | CompactedPrivateMemorySource:
@@ -411,6 +391,50 @@ class PostgresMemoryOutbox(PostgresScopedRole):
     def _dream_members(data, thread_id):
         return engine().memory_dream_members(data, thread_id)
 
+    def _thread_snapshots(self, connection, ids):
+        """Read a bounded page of checked projections and events in one statement."""
+        if not ids:
+            return {}
+        c, e = operational_checkpoints.c, operational_events.c
+        rows = connection.execute(sa.select(
+            operational_checkpoints,
+            *(column.label("history_" + column.name) for column in e),
+        ).select_from(operational_checkpoints.outerjoin(
+            operational_events, CHECKPOINT_EVENT_JOIN,
+        )).where(
+            c.tenant_id == self._scope_value.tenant_id,
+            c.installation_id == self._scope_value.installation_id,
+            c.thread_id.in_(ids),
+        ).order_by(c.thread_id, e.sequence))
+        runtime = engine()
+        result = {}
+        for thread_id, group in groupby(rows, key=lambda row: row.thread_id):
+            history = tuple(group)
+            state = runtime.timeline_state(history[0])
+            events = runtime.timeline_history(history, True)
+            runtime.timeline_verify(state, events)
+            result[thread_id] = (state, events)
+        return result
+
+    def _available_sources(self, connection, candidates, held):
+        # The buffered job is only a hint. Bind every source to a fresh scoped
+        # snapshot before assigning a manifest, without keeping all histories.
+        for start in range(0, len(candidates), 32):
+            page = [job for job in candidates[start:start + 32]
+                    if job.document.document_id not in held]
+            snapshots = self._thread_snapshots(connection, [job.state.thread_id for job in page])
+            for job in page:
+                state, events = snapshots[job.state.thread_id]
+                if state.status in {"completed", "needs_help"}:
+                    continue
+                source = events[0].payload.get("data") if events else None
+                if not isinstance(source, dict) or source.get("content_erasure"):
+                    continue
+                doc = self._document_from_data(source)
+                if self._document_data(job.document) != source:
+                    raise RuntimeError("dream source changed before assignment")
+                yield doc
+
     def prepare_dream_batch(self, candidates: tuple[DurableMemoryRetentionJob, ...], *, now: datetime):
         """Pin a bounded, immutable private cohort; blocked cohorts hold only their members."""
         c, e = operational_checkpoints.c, operational_events.c
@@ -434,47 +458,10 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                 if row["status"] != "needs_help" and thread_id is None:
                     thread_id = row["thread_id"]
             if thread_id is None:
-                available = []
-                # Queue entries can outlive an erasure or another process's acknowledgement.
-                # Re-read the authoritative source before making it part of a new manifest.
-                for job in candidates:
-                    if job.document.document_id in held:
-                        continue
-                    state = self._timeline.load(job.state.thread_id)
-                    if state.status in {"completed", "needs_help"}:
-                        continue
-                    events = self._timeline.events(state.thread_id)
-                    source = events[0].payload.get("data") if events else None
-                    if not isinstance(source, dict) or source.get("content_erasure"):
-                        continue
-                    doc = self._document_from_data(source)
-                    if self._document_data(job.document) != source:
-                        raise RuntimeError("dream source changed before assignment")
-                    if doc.retention_mode != "dream":
-                        raise ValueError("dream batch contains an immediate record")
-                    available.append(DurableMemoryRetentionJob(doc, state))
-                if not available:
+                cohort = engine().retention_cohort(self._available_sources(connection, candidates, held))
+                if cohort is None:
                     return None
-                ordered = sorted(available, key=lambda job: (job.document.occurred_at, job.document.document_id))
-                first = ordered[0].document
-                def cohort_key(doc):
-                    return (doc.tenant_id, doc.installation_id, doc.principal_id,
-                            doc.audience.audience_id, doc.privacy_class, doc.occurred_at[:10])
-                key = cohort_key(first)
-                members = []
-                size = 0
-                for job in ordered:
-                    doc = job.document
-                    if cohort_key(doc) != key:
-                        continue
-                    payload = self._document_data(doc)
-                    length = len(canonical_json_bytes(payload))
-                    if members and (len(members) >= 32 or size + length > 131072):
-                        break
-                    size += length
-                    members.append({"document_id": doc.document_id, "source_payload_sha256": canonical_sha256(payload)})
-                manifest = {"contract": "EvaDreamMemoryBatch/v1", "members": members}
-                thread_id = "memory-dream:" + canonical_sha256(manifest)
+                thread_id, manifest = cohort
                 insert_initial_timeline_thread(connection, self._scope_value,
                     thread_id=thread_id, checkpoint_id=thread_id+":assigned",
                     operation_id=thread_id, phase="memory_dream_assigned", status="active",
@@ -616,43 +603,40 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                   "bank_id": bank_id, "operation_id": operation_id})
 
     def read_dream_batch(self, thread_id: str) -> DurableDreamMemoryBatch:
-        if not re.fullmatch('memory-dream:[0-9a-f]{64}', thread_id):
-            raise ValueError('dream batch identity is invalid')
-        events = self._timeline.events(thread_id)
-        first = events[0] if events else None
-        if first is None or first.event_type != "MEMORY_DREAM_BATCH_ASSIGNED":
-            raise RuntimeError("dream batch manifest differs")
+        return self._dream_snapshot(thread_id)[0]
+
+    def _dream_snapshot(self, thread_id: str):
+        if not re.fullmatch("memory-dream:[0-9a-f]{64}", thread_id):
+            raise ValueError("dream batch identity is invalid")
+        with self._engine.begin() as connection:
+            connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            self._scope(connection)
+            manifest = self._thread_snapshots(connection, [thread_id]).get(thread_id)
+            if not manifest or not manifest[1] or manifest[1][0].event_type != "MEMORY_DREAM_BATCH_ASSIGNED":
+                raise RuntimeError("dream batch manifest differs")
+            state, events = manifest
+            members = self._dream_members(events[0].payload.get("data"), thread_id)
+            threads = [self._thread_id(m["document_id"]) for m in members]
+            sources = self._thread_snapshots(connection, threads)
         jobs = []
-        for member in self._dream_members(first.payload.get("data"), thread_id):
-            source_thread = self._thread_id(member['document_id'])
-            original = self._timeline.events(source_thread)
-            source = original[0].payload.get('data') if original else None
-            if not isinstance(source, dict) or source.get('content_erasure'):
-                raise RuntimeError('dream batch source was erased or changed; do not redispatch')
-            document = self._document_from_data(source)
-            source_state = self._timeline.load(source_thread)
-            if isinstance(document, CompactedPrivateMemorySource):
-                proof = document.content_compaction
-                if (self._timeline.load(thread_id).status != "completed"
-                        or source_state.status != "completed"
-                        or proof.source_payload_sha256 != member['source_payload_sha256']
-                        or proof.cohort_manifest_sha256 != thread_id.removeprefix("memory-dream:")):
-                    raise RuntimeError("compacted dream source binding differs")
-            elif canonical_sha256(source) != member['source_payload_sha256']:
-                raise RuntimeError('dream batch source was erased or changed; do not redispatch')
-            if document.retention_mode != 'dream':
-                raise RuntimeError('dream batch source scheduling differs')
-            jobs.append(DurableMemoryRetentionJob(document, source_state))
+        runtime = engine()
+        for member, source_id in zip(members, threads, strict=True):
+            if source_id not in sources:
+                raise RuntimeError("dream batch source was erased or changed; do not redispatch")
+            source_state, history = sources[source_id]
+            jobs.append(runtime.retention_member(
+                state, member, source_state, history[0].payload.get("data") if history else None
+            ))
         if len({job.document.document_id for job in jobs}) != len(jobs):
-            raise RuntimeError('dream batch contains duplicate sources')
-        return DurableDreamMemoryBatch(self._timeline.load(thread_id), tuple(jobs))
+            raise RuntimeError("dream batch contains duplicate sources")
+        return DurableDreamMemoryBatch(state, tuple(jobs)), events
 
     def reconcile_dream_receipt(self, batch: DurableDreamMemoryBatch,
                                 receipt: MemoryRetentionReceipt, *, now: datetime):
         """Acknowledge GET-only completion without inventing another extraction attempt."""
-        current_batch = self.read_dream_batch(batch.state.thread_id)
+        current_batch, events = self._dream_snapshot(batch.state.thread_id)
         matches = [job for job in current_batch.jobs if job.document.document_id == receipt.document_id]
-        bindings = _dispatch_bindings(self._timeline.events(batch.state.thread_id))
+        bindings = _dispatch_bindings(events)
         binding = {"bank_id": receipt.bank_id, "operation_id": receipt.operation_id}
         if (len(matches) != 1 or bindings != [binding]
                 or receipt.selected_fact_count is None
@@ -677,36 +661,10 @@ class PostgresMemoryOutbox(PostgresScopedRole):
 
     def bind_dream_receipts(self, batch, receipts, *, now):
         """Persist exact per-document native acknowledgements, separately from old receipts."""
-        current = self.read_dream_batch(batch.state.thread_id)
-        bindings = _dispatch_bindings(self._timeline.events(current.state.thread_id))
-        if len(bindings) != 1 or not isinstance(receipts, tuple):
-            raise RuntimeError("dream receipts lack one immutable dispatch binding")
-        binding = bindings[0]
-        expected = {job.document.document_id: job.document for job in current.jobs}
-        records = []
-        for receipt in receipts:
-            if not isinstance(receipt, MemoryRetentionReceipt) or receipt.document_id not in expected:
-                raise RuntimeError("dream receipt source differs")
-            document = expected[receipt.document_id]
-            digest = _source_digest(document)
-            if (receipt.content_sha256 != digest or receipt.bank_id != binding.get("bank_id")
-                    or receipt.operation_id != binding.get("operation_id")
-                    or type(receipt.selected_fact_count) is not int or receipt.selected_fact_count < 0
-                    or receipt.disposition != ("not_selected" if receipt.selected_fact_count == 0 else "retained")):
-                raise RuntimeError("dream receipt acknowledgement differs")
-            records.append(asdict(receipt))
-        if len(records) != len(expected) or {v["document_id"] for v in records} != set(expected):
-            raise RuntimeError("dream receipt membership differs")
-        records.sort(key=lambda value: value["document_id"])
-        data = {"contract": "EvaDreamReceipts/v1",
-                "source_manifest_sha256": current.state.thread_id.removeprefix("memory-dream:"),
-                "receipts": records}
-        previous = [event for event in self._timeline.events(current.state.thread_id)
-                    if event.event_type == "MEMORY_DREAM_RECEIPTS_BOUND"]
-        if previous:
-            if len(previous) != 1 or previous[0].payload.get("data") != data:
-                raise RuntimeError("dream acknowledgement replay differs")
-            return self._timeline.load(current.state.thread_id)
+        current, events = self._dream_snapshot(batch.state.thread_id)
+        data = engine().retention_ack(current, events, receipts)
+        if data is None:
+            return current.state
         return self._timeline.transition(thread_id=current.state.thread_id,
             expected_revision=current.state.revision, checkpoint_id=current.state.thread_id+":receipts",
             operation_id=current.state.operation_id, occurred_at=max(current.state.updated_at, now),
@@ -772,26 +730,11 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                     ~has_blocked_member,
                 ).order_by(c.updated_at, c.thread_id).limit(limit)))
                 for thread_id in cohorts:
-                    batch = self.read_dream_batch(thread_id)
-                    if any(job.document.occurred_at >= cutoff for job in batch.jobs):
+                    batch, ledger = self._dream_snapshot(thread_id)
+                    evidence = engine().retention_compact(batch, ledger, cutoff)
+                    if evidence is None:
                         continue
-                    ledger = self._timeline.events(thread_id)
-                    ack = [event.payload.get("data") for event in ledger
-                           if event.event_type == "MEMORY_DREAM_RECEIPTS_BOUND"]
-                    binding = _dispatch_bindings(ledger)
-                    if not ack:
-                        continue  # Legacy completion has no measured per-source acknowledgement.
-                    if (len(ack) != 1 or len(binding) != 1
-                            or ack[0].get("contract") != "EvaDreamReceipts/v1"
-                            or ack[0].get("source_manifest_sha256") != thread_id.removeprefix("memory-dream:")):
-                        raise RuntimeError("compaction cohort acknowledgement differs")
-                    records = {v["document_id"]: v for v in ack[0]["receipts"]}
-                    if (len(ack[0]["receipts"]) != len(batch.jobs) or len(records) != len(batch.jobs)
-                            or set(records) != {j.document.document_id for j in batch.jobs}):
-                        raise RuntimeError("compaction receipt membership differs")
-                    if any(j.state.status != "completed" or j.state.phase not in {"memory_retained", "memory_not_selected"}
-                           for j in batch.jobs):
-                        continue
+                    records, binding = evidence
                     for job in batch.jobs:
                         if len(results) >= limit:
                             return tuple(results)
@@ -804,8 +747,8 @@ class PostgresMemoryOutbox(PostgresScopedRole):
                         receipt = records[document.document_id]
                         if (document.audience.kind != "private_person" or document.project_id is not None
                                 or document.trust != "direct_user" or document.retention_mode != "dream"
-                                or receipt["bank_id"] != binding[0]["bank_id"]
-                                or receipt["operation_id"] != binding[0]["operation_id"]):
+                                or receipt["bank_id"] != binding["bank_id"]
+                                or receipt["operation_id"] != binding["operation_id"]):
                             raise RuntimeError("compaction source is outside its acknowledgement")
                         queue = connection.execute(sa.select(operational_events).where(
                             e.tenant_id == self._scope_value.tenant_id, e.installation_id == self._scope_value.installation_id,
@@ -1017,38 +960,19 @@ class PostgresMemoryOutbox(PostgresScopedRole):
         *,
         now: datetime | None = None,
     ) -> CheckpointState:
-        if receipt.document_id != job.document.document_id:
-            raise RuntimeError("Hindsight receipt belongs to another document")
-        expected_hash = _source_digest(job.document)
-        if isinstance(job.document, CompactedPrivateMemorySource):
-            if canonical_sha256(asdict(receipt)) != job.document.content_compaction.receipt_sha256:
-                raise RuntimeError("compacted acknowledgement replay differs")
-        if receipt.content_sha256 != expected_hash:
-            raise RuntimeError("Hindsight receipt content hash differs")
-        disposition = getattr(receipt, "disposition", "retained")
-        if disposition not in {"retained", "not_selected"}:
-            raise RuntimeError("Hindsight receipt disposition differs")
-        not_selected = disposition == "not_selected"
-        selected = getattr(receipt, "selected_fact_count", None)
-        operation = getattr(receipt, "operation_id", None)
-        if not_selected and (type(selected) is not int or selected != 0
-                or not isinstance(operation, str) or not operation.strip()):
-            raise RuntimeError("Hindsight zero selection evidence is incomplete")
-        data = {"bank_id": receipt.bank_id, "content_sha256": receipt.content_sha256,
-                "document_id": receipt.document_id}
-        if not_selected:
-            data["selected_fact_count"] = selected
-            data["operation_id"] = operation
+        not_selected, data = engine().retention_success(job.document, receipt)
         event_type = "MEMORY_RETAIN_NOT_SELECTED" if not_selected else "MEMORY_RETAIN_SUCCEEDED"
-        current = self._timeline.load(job.state.thread_id)
         if not_selected:
-            original = self._timeline.events(current.thread_id)
+            current, original = self._timeline.load_with_events(job.state.thread_id)
+        else:
+            current, original = self._timeline.load(job.state.thread_id), ()
+        if not_selected:
             if (not original or original[0].event_type != "MEMORY_RETAIN_QUEUED"
                     or (not isinstance(job.document, CompactedPrivateMemorySource)
                         and original[0].payload.get("data") != self._document_data(job.document))):
                 raise RuntimeError("Hindsight zero selection source differs")
         if current.status == "completed":
-            completed = next((event for event in reversed(self._timeline.events(current.thread_id))
+            completed = next((event for event in reversed(original or self._timeline.events(current.thread_id))
                 if event.event_type in {"MEMORY_RETAIN_SUCCEEDED", "MEMORY_RETAIN_NOT_SELECTED"}), None)
             if (completed is None or completed.event_type != event_type
                     or completed.payload.get("data") != data):
@@ -1527,22 +1451,8 @@ def _validate_erased_queued_data(
 
 def memory_retain_records(prefix: tuple[TimelineEvent, ...], queued_data: dict):
     """Use the original queue hash when source compaction rewrote the first payload."""
-    compaction = queued_data.get("content_compaction")
-    first_hash = (
-        compaction.get("queued_payload_sha256")
-        if isinstance(compaction, dict) and isinstance(compaction.get("queued_payload_sha256"), str)
-        else prefix[0].payload_sha256
-    )
-    return [
-        {
-            "event_id": str(item.event_id),
-            "sequence": item.sequence,
-            "event_type": item.event_type,
-            "occurred_at": item.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "payload_sha256": first_hash if idx == 0 else item.payload_sha256,
-        }
-        for idx, item in enumerate(prefix)
-    ]
+    return engine().retention_history(prefix, queued_data)
+
 
 def validate_historical_retain_prefix(
     timeline: PostgresOperationalTimeline,

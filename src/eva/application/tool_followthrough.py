@@ -9,10 +9,10 @@ from dataclasses import dataclass, replace
 from eva.application.action_claims import CHANGE_LEADS, PROMISE_LEADS, change_claim, commitment
 from eva.application.background_execution import background_execution_namespace
 from eva.application.conversation import ConversationActionReceipt, ConversationModelResult, MEMORY_SEARCH_ACTION
+from eva.application.task_runtime import engine
 from eva.application.tool_discovery import (
     DISCOVERY_GUIDANCE,
     INVENTORY_MARKER,
-    catalog_receipt,
     discovery_only,
     inventory_answer,
     missing_tool_guidance,
@@ -45,64 +45,6 @@ _QUESTION = re.compile(r"(?:welk[e]?|waar(?:mee|voor|van|op|in)?|wie|wat|wanneer
 _LEADS = ("ik mag ", "dat mag ik ", "dit mag ik ", "ik kan ", "ik heb ", "dat kan ik ", "dit kan ik ", "sorry", "helaas", "nee", "i can", "i don", "i do ")
 
 
-_ADMIT = frozenset({"start_delegated_work", "start_background_research", "start_digital_work",
-                    "schedule_digital_work", "schedule_work_resume", "resume_delegated_work"})
-_READS = frozenset({"search_public_info", "read_recent_activity", "list_delegated_work",
-                    "list_scheduled_work", "search_delegated_work", "get_delegated_work", "get_related_work"})
-
-
-def _rejected_admission(completed):
-    if completed is None or completed.call.name not in _ADMIT:
-        return False
-    result = completed.output.get("operation_result")
-    return (completed.output.get("action_admitted") is False
-            or completed.output.get("status") == "invalid_input"
-            or isinstance(result, dict) and result.get("status") in ("not_found", "not_resumable"))
-
-
-def _possible_change(row: ConversationActionReceipt) -> bool:
-    from eva.application.outcome_learning import receipt_failures
-    data = row.output
-    return (data.get("verification_conflict") is True or data.get("operation_kind") in ("invoke", "write")
-            and (data.get("status") != "verified" or data.get("external_state_verified") is False
-                 or bool(receipt_failures(row))))
-
-
-def _only_reads(completed, receipts):
-    """Only explicit host evidence. Never re-open a decision after a possible effect."""
-    from eva.application.outcome_learning import receipt_failures
-    if completed is None:
-        return not receipts
-    if completed.call.name != MEMORY_SEARCH_ACTION and (not receipts or completed is not receipts[-1]):
-        return False
-    for row in receipts:
-        if (row.call.name in _ADMIT or row.output.get("status") != "verified"
-                or row.output.get("verification_conflict") is True or receipt_failures(row)):
-            return False
-        # A current task can legitimately be described as still in progress.
-        # Do not offer a fresh admission on the basis of its live status.
-        if row.call.name == "get_delegated_work":
-            result = row.output.get("operation_result")
-            work = result.get("work") if isinstance(result, dict) else None
-            if isinstance(work, dict) and work.get("state") in ("admitted", "call_started"):
-                return False
-        proof = row.output.get("proof")
-        evidence = proof.get("evidence") if isinstance(proof, dict) else None
-        kinds = [data["operation_kind"] for data in (row.output, evidence)
-                 if isinstance(data, dict) and "operation_kind" in data]
-        if kinds:
-            if all(kind == "invoke" for kind in kinds):
-                from eva.providers.receipt_policies import receipt_policy
-                read = getattr(receipt_policy(row.call.name), "checkpoint_source_read", None)
-                if callable(read) and read(row) is not None:
-                    continue
-            if any(kind != "read" for kind in kinds):
-                return False
-        elif row.call.name not in _READS and not catalog_receipt(row):
-            return False
-    return True
-
-
 _ELSE = re.compile(r"\b(?:anders|zo niet|otherwise)[,:\s]+$", re.I)
 _CONDITION = re.compile(r"\b(?:als|indien|zodra|wanneer|alleen bij|if|when)\b", re.I)
 
@@ -125,8 +67,8 @@ def _hold_draft(sink_var, parts_var, *, denials, promises, after_read, changes):
     if changes:
         leads += CHANGE_LEADS + PROMISE_LEADS
     sink, parts = sink_var.get(), parts_var.get()
-    buffered = []
-    released = False
+    pending = engine().DraftStream(leads, after_read, changes)
+    denial = _DENIAL.match if denials else None
 
     def publish(chunk):
         if parts is not None:
@@ -134,38 +76,17 @@ def _hold_draft(sink_var, parts_var, *, denials, promises, after_read, changes):
         sink(chunk)
 
     def emit(chunk):
-        nonlocal released
-        if after_read:
-            buffered.append(chunk)
-            return
-        # Review each new sentence prefix, even when a harmless opener and
-        # the next assertion arrive in one delta. Stream ordinary text now.
-        while chunk:
-            if not released:
-                buffered.append(chunk)
-                chunk = "".join(buffered)
-                prefix = " ".join(chunk.casefold().split())
-                if any(lead.startswith(prefix) or prefix.startswith(lead) for lead in leads):
-                    return
-                if denials and _DENIAL.match(prefix[:200]):
-                    return
-                released = True
-                buffered.clear()
-            boundary = re.search(r"[.!?](?=\s|$)", chunk) if changes else None
-            if boundary is None:
-                publish(chunk)
-                return
-            publish(chunk[:boundary.end()])
-            released = False
-            chunk = chunk[boundary.end():]
+        for part in pending.feed(chunk, denial):
+            publish(part)
 
     from eva.application.conversation import stream_conversation_text
     with stream_conversation_text(emit):
         yield
-    text = "".join(buffered).strip()
+    buffered = pending.finish()
+    text = buffered.strip()
     if buffered and not (denials and _DENIAL.match(text[:200]) or changes and change_claim(text)
                          or promises and commitment(text, after_read=after_read)):
-        publish("".join(buffered))
+        publish(buffered)
 
 
 _RECHECK = (
@@ -239,7 +160,7 @@ class ToolReview:
 
     def stream(self, sink_var, parts_var, completed, names):
         denials = completed is None and not self.denied and not self.promised and "discover_tools" in names
-        check_reply = self.read_context or self.failed_change or _rejected_admission(completed)
+        check_reply = self.read_context or self.failed_change or engine().tool_admission_failed(completed)
         if (self.check_changes or self.enabled and (denials or not self.explain)) and (
                 completed is None or check_reply) and sink_var.get() is not None:
             return _hold_draft(sink_var, parts_var, denials=self.enabled and denials,
@@ -318,9 +239,9 @@ class ToolReview:
         self.failed_change = bool(self.check_changes and completed is not None and (
             completed.output.get("status") in ("conflict", "timed_out", "failed", "rejected")
             or completed.output.get("verification_conflict") is True or receipt_failures(completed)
-            or any(_possible_change(row) for row in receipts)))
+            or any(engine().tool_change(row) for row in receipts)))
         self.read_context = bool((self.check_changes or self.enabled and not self.explain) and completed is not None
-                                 and _only_reads(completed, receipts))
+                                 and engine().tool_read_context(completed, receipts))
         if self.read_context:
             self.failed_change = False
         if self.enabled and not self.explain and receipts and completed is receipts[-1]:
@@ -393,13 +314,7 @@ class ToolReview:
         return self.retry_options(tuple(name for name in offered if name in current))
 
     def retry_options(self, names: tuple[str, ...]) -> tuple[str, ...]:
-        if self.change_claim:
-            return () if self.block_retry else tuple(name for name in names if name not in _ADMIT)
-        # Start at discovery when possible. After a read or without a catalog,
-        # the model may request admission. Never re-run the read here.
-        if self.promised and (self.promise_source is not None or "discover_tools" not in names):
-            return tuple(name for name in names if name in _ADMIT or name == "discover_tools")
-        return ("discover_tools",) if "discover_tools" in names else ()
+        return engine().tool_retry(self, names)
 
     def unavailable(self, draft):
         if self.change_claim:
@@ -414,7 +329,7 @@ class ToolReview:
                published: int) -> ConversationModelResult | None:
         """Return None only for a bounded new decision, never to repeat an effect."""
         text = (draft.text or "").strip()
-        if (self.enabled and not self.explain and _rejected_admission(completed)
+        if (self.enabled and not self.explain and engine().tool_admission_failed(completed)
                 and commitment(text, after_read=True)):
             return replace(draft, text="Die vervolgopdracht is niet gestart.")
         change = self.check_changes and change_claim(text)
@@ -422,7 +337,7 @@ class ToolReview:
             if completed.output.get("status") == "verified":
                 from eva.application.outcome_learning import receipt_failures
                 from eva.providers.receipt_policies import receipt_policy
-                uncertain = [row for row in receipts if _possible_change(row)]
+                uncertain = [row for row in receipts if engine().tool_change(row)]
                 policies = {receipt_policy(row.call.name) for row in uncertain}
                 if len(policies) == 1 and not receipt_failures(completed):
                     verify = getattr(policies.pop(), "rest_change_verified", None)

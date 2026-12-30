@@ -23,6 +23,7 @@ from eva.adapters.connectors.agentmail_send import (
     AgentMailSubmissionUncertain,
     OutboundEmail,
 )
+from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
 from eva.adapters.projection.hindsight import ActiveHouseholdConsentResolver
 from eva.application.conversation import ConversationStopped, ConversationTurn
 from eva.application.memory_audience import (
@@ -152,7 +153,7 @@ def test_saved_group_turn_cannot_reuse_another_consent(change):
 
 @pytest.mark.parametrize("changed", ["dispatch", "source", "observation"])
 def test_stopped_read_rechecks_entire_chain_after_reload(stopped_case, changed, monkeypatch):
-    monkeypatch.setattr(read_resume.checks.PostgresExternalConversationTools, "pending",
+    monkeypatch.setattr(PostgresExternalConversationTools, "pending",
                         lambda *_args, **_kwargs: pytest.fail("reassessment must not dispatch"))
     case = stopped_case
     case.work.usage.tool_calls = 2

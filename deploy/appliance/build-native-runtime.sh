@@ -37,6 +37,9 @@ assert eva_text_rs.ProviderStream and eva_text_rs.SELECTION_VERSION == 3 and eva
 assert hasattr(eva_text_rs.Vocabulary, "bound_recall")
 assert Path(backend.__file__).samefile(Path(sys.argv[1]) / "eva_dialogue_rs.so")
 assert backend.INTERFACE_VERSION == 2
+for extension in (backend, eva_text_rs):
+    if len(extension.__all__) != len(set(extension.__all__)):
+        raise RuntimeError(f"duplicate native exports in {extension.__name__}")
 assert backend.RECEIPT_INDEX_VERSION == 1 and backend.ReceiptIndex and backend.literal_view
 from eva.application import task_runtime
 task_runtime.require_runtime()
@@ -69,12 +72,12 @@ test "$("$2" --version)" = "eva-worker-rs dispatch/2"
 
 # Only reuse builds for the identical native source tree. Cargo's mtime
 # checks alone cannot distinguish multiple worktrees of the same version.
-shopt -s globstar
+shopt -s globstar nullglob
 native_sources=(
     native/eva-native-rs/src/{inventory,schedule,wyoming,voiceprint,speaker,enroll,neural,speech_pcm}.rs
-    native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/**/*.rs}
+    native/eva-{dialogue,text,worker}-rs/{Cargo.toml,Cargo.lock,src/**/*.rs,src/**/*.json}
 )
-shopt -u globstar
+shopt -u globstar nullglob
 source_key=$(sha256sum "${native_sources[@]}" | sha256sum | cut -d' ' -f1)
 case "${1:?Geef een uitvoermap of controleoptie op}" in
   --key) echo "$source_key"; exit ;;

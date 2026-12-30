@@ -29,13 +29,13 @@ macro_rules! invoke {
         obj.call_method(stringify!($method),(),Some(&kwargs))?
     }}
 }
-fn get<'p>(d: &Map<'p>, key: &str) -> PyResult<Obj<'p>> {
+pub(super) fn get<'p>(d: &Map<'p>, key: &str) -> PyResult<Obj<'p>> {
     Ok(d.get_item(key)?.unwrap_or_else(|| d.py().None().into_bound(d.py())))
 }
-fn truth(d: &Map, key: &str) -> PyResult<bool> {
+pub(super) fn truth(d: &Map, key: &str) -> PyResult<bool> {
     get(d, key)?.is_truthy()
 }
-fn text(d: &Map, key: &str, default: &str) -> PyResult<String> {
+pub(super) fn text(d: &Map, key: &str, default: &str) -> PyResult<String> {
     let x = get(d, key)?;
     if x.is_truthy()? {
         x.str()?.extract()
@@ -43,7 +43,7 @@ fn text(d: &Map, key: &str, default: &str) -> PyResult<String> {
         Ok(default.to_owned())
     }
 }
-fn folded(s: &Obj) -> PyResult<String> {
+pub(super) fn folded(s: &Obj) -> PyResult<String> {
     s.str()?.call_method0("casefold")?.extract()
 }
 fn labels(d: &Map) -> PyResult<Vec<String>> {
@@ -51,7 +51,7 @@ fn labels(d: &Map) -> PyResult<Vec<String>> {
     let Ok(items) = raw.cast::<PyList>() else { return Ok(vec![]) };
     items.iter().take(16).map(|v| v.str()?.extract()).collect()
 }
-fn any(text: &str, words: &[&str]) -> bool {
+pub(super) fn any(text: &str, words: &[&str]) -> bool {
     words.iter().any(|w| text.contains(w))
 }
 fn privacy(private: bool) -> &'static str {
@@ -61,7 +61,7 @@ fn privacy(private: bool) -> &'static str {
         SHARED
     }
 }
-fn as_json<'p>(item: &Obj<'p>) -> PyResult<Obj<'p>> {
+pub(super) fn as_json<'p>(item: &Obj<'p>) -> PyResult<Obj<'p>> {
     Ok(invoke!(item, model_dump, mode = "json"))
 }
 fn shield(mgr: &Obj, now: &Obj) -> PyResult<bool> {

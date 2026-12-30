@@ -7,22 +7,20 @@ perception organ (`V1/V4`) — never persisting raw frames and never acting as a
 
 from __future__ import annotations
 
-import base64
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
-import ipaddress
 import json
 import os
 from pathlib import Path
 import re
-import time
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx2
 
 from eva.adapters.credentials.runtime_files import read_shared_runtime_file_bytes
+from eva.adapters.local_tokenizer import native_text
 from eva.adapters.model.openai_endpoint import responses_base_url
 
 MAX_VISION_IMAGE_BYTES = 1_250_000
@@ -92,20 +90,7 @@ def sanitize_visual_frame_bytes(raw_bytes: bytes, media_type: str) -> tuple[byte
 
 
 def _is_local_http_endpoint(raw_url: str) -> bool:
-    parsed = urlsplit(raw_url.strip())
-    if parsed.scheme != "http" or parsed.username or parsed.password or parsed.query or parsed.fragment:
-        return False
-    host = parsed.hostname or ""
-    if host == "localhost":
-        return True
-    try:
-        addr = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return any(
-        addr in ipaddress.ip_network(net)
-        for net in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7")
-    )
+    return native_text().vision_origin(raw_url.strip(), False, False)
 
 
 def _load_lease_credentials(auth_file: Path) -> tuple[str, str]:
@@ -206,66 +191,12 @@ class HoloStageVisionBridge:
     ) -> VisualPerceptionReceipt:
         """Sanitize an in-memory camera frame and return a bounded Dutch visual observation."""
         clean_bytes, clean_mime, sha256_hex = sanitize_visual_frame_bytes(raw_bytes, media_type)
-        b64_data = base64.b64encode(clean_bytes).decode("ascii")
-        data_uri = f"data:{clean_mime};base64,{b64_data}"
-
-        safe_hint = re.sub(r"\s+", " ", (focus_hint or "")).strip()[:280]
-        prompt_nl = (
-            f"Beschrijf wat je op dit beeld ziet (let extra op: {safe_hint})."
-            if safe_hint
-            else "Beschrijf feitelijk wat je op dit camerabeeld ziet."
-        )
-
-        t0 = time.monotonic()
-        if self._local_url and self._local_model:
-            local_obs = self._try_local_vision(data_uri, prompt_nl)
-            if local_obs is not None:
-                return VisualPerceptionReceipt(
-                    summary_nl=local_obs,
-                    image_sha256=sha256_hex,
-                    media_type=clean_mime,
-                    sanitized_bytes=len(clean_bytes),
-                    backend="local_vision",
-                    model=self._local_model,
-                    latency_ms=round((time.monotonic() - t0) * 1000.0, 1),
-                )
-
-        if self._credential_loader is None:
-            raise HoloStageVisionError(
-                "unavailable",
-                "Visuele camerawaarneming is momenteel niet beschikbaar op deze installatie.",
-            )
-
-        summary_nl, in_tok, out_tok, tot_tok = self._analyze_via_stateless_codex(data_uri, prompt_nl)
-        return VisualPerceptionReceipt(
-            summary_nl=summary_nl,
-            image_sha256=sha256_hex,
-            media_type=clean_mime,
-            sanitized_bytes=len(clean_bytes),
-            backend="codex_stateless_vision",
-            model=self._codex_model,
-            latency_ms=round((time.monotonic() - t0) * 1000.0, 1),
-            input_tokens=in_tok,
-            output_tokens=out_tok,
-            total_tokens=tot_tok,
+        return native_text().vision_analyze(
+            self, clean_bytes, clean_mime, sha256_hex, focus_hint or "", sys.modules[__name__],
         )
 
     def _try_local_vision(self, data_uri: str, prompt_nl: str) -> str | None:
-        body = {
-            "model": self._local_model,
-            "messages": [
-                {"role": "system", "content": _VISUAL_PERCEPTION_INSTRUCTIONS},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt_nl},
-                        {"type": "image_url", "image_url": {"url": data_uri}},
-                    ],
-                },
-            ],
-            "max_tokens": 280,
-            "temperature": 0,
-        }
+        body = native_text().vision_body(data_uri, self._local_model, prompt_nl, _VISUAL_PERCEPTION_INSTRUCTIONS, False)
         if self._local_url.endswith("/chat/completions"):
             target_url = self._local_url
         elif self._local_url.endswith("/v1"):
@@ -300,32 +231,7 @@ class HoloStageVisionBridge:
         prompt_nl: str,
     ) -> tuple[str, int | None, int | None, int | None]:
         assert self._credential_loader is not None
-        req_body: dict[str, Any] = {
-            "model": self._codex_model,
-            "instructions": _VISUAL_PERCEPTION_INSTRUCTIONS,
-            "store": False,
-            "stream": True,
-            "parallel_tool_calls": False,
-            "tool_choice": "none",
-            "tools": [],
-            "reasoning": {"effort": "low"},
-            "prompt_cache_key": "eva-holostage-vision-v2",
-            "input": [
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": prompt_nl},
-                        {"type": "input_image", "image_url": data_uri},
-                    ],
-                }
-            ],
-        }
-        deltas: list[str] = []
-        in_tok: int | None = None
-        out_tok: int | None = None
-        tot_tok: int | None = None
-
+        req_body = native_text().vision_body(data_uri, self._codex_model, prompt_nl, _VISUAL_PERCEPTION_INSTRUCTIONS, True)
         try:
             access_token, account_id = self._credential_loader()
             headers = {
@@ -363,53 +269,7 @@ class HoloStageVisionBridge:
                             f"Beeldanalyse mislukt (HTTP {resp.status_code}).",
                         )
 
-                    pending = bytearray()
-                    total_read = 0
-                    for chunk in resp.iter_bytes():
-                        total_read += len(chunk)
-                        if total_read > MAX_VISION_SSE_BYTES:
-                            raise HoloStageVisionError(
-                                "response_too_large",
-                                "Het antwoord van de beeldanalyse overschreed de veiligheidsgrens.",
-                            )
-                        pending.extend(chunk)
-                        while True:
-                            nl = pending.find(b"\n")
-                            if nl < 0:
-                                break
-                            line = bytes(pending[:nl]).rstrip(b"\r")
-                            del pending[: nl + 1]
-                            if not line.startswith(b"data: "):
-                                continue
-                            raw_ev = line[6:]
-                            if raw_ev == b"[DONE]":
-                                continue
-                            ev = json.loads(raw_ev.decode("utf-8"))
-                            if not isinstance(ev, dict):
-                                continue
-                            ev_type = ev.get("type")
-                            if ev_type == "response.output_text.delta":
-                                delta = ev.get("delta")
-                                if isinstance(delta, str) and delta:
-                                    deltas.append(delta)
-                            elif ev_type == "response.completed":
-                                resp_obj = ev.get("response")
-                                usage = resp_obj.get("usage") if isinstance(resp_obj, dict) else None
-                                if isinstance(usage, dict):
-                                    it = usage.get("input_tokens")
-                                    ot = usage.get("output_tokens")
-                                    tt = usage.get("total_tokens")
-                                    if isinstance(it, int) and not isinstance(it, bool):
-                                        in_tok = it
-                                    if isinstance(ot, int) and not isinstance(ot, bool):
-                                        out_tok = ot
-                                    if isinstance(tt, int) and not isinstance(tt, bool):
-                                        tot_tok = tt
-                            elif ev_type in ("error", "response.failed"):
-                                raise HoloStageVisionError(
-                                    "upstream",
-                                    "De beeldanalyse kon niet worden voltooid.",
-                                )
+                    return native_text().vision_read(resp.iter_bytes(), MAX_VISION_SSE_BYTES, HoloStageVisionError)
         except HoloStageVisionError:
             raise
         except httpx2.TimeoutException:
@@ -422,15 +282,6 @@ class HoloStageVisionBridge:
                 "unavailable",
                 "Beeldanalyse is tijdelijk niet bereikbaar.",
             ) from None
-
-        summary = re.sub(r"\s+", " ", "".join(deltas)).strip()[:950]
-        if not summary:
-            raise HoloStageVisionError(
-                "empty",
-                "Eva kon geen duidelijk beeld afleiden uit deze opname.",
-            )
-        return summary, in_tok, out_tok, tot_tok
-
 
 __all__ = [
     "HoloStageVisionBridge",

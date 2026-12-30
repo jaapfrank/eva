@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine as message_engine
+
 import asyncio
-import hashlib
 import os
 from pathlib import Path
 import re
@@ -40,7 +41,6 @@ from eva.application.conversation import (
 from eva.application.memory_audience import MemoryAudience
 from eva.application.telegram_group_consent import TelegramGroupConsentResponder
 from eva.application.telegram_ingress import (
-    TELEGRAM_MAXIMUM_TEXT_CHARACTERS,
     PocketDecision,
     TelegramCoreReply,
     TelegramInboundMessage,
@@ -55,10 +55,7 @@ from eva.bootstrap.telegram_local_context import LocalTelegramContext, PhotoOffe
 
 
 def _fit_text(text: str) -> str:
-    canonical = text.strip()
-    if len(canonical) <= TELEGRAM_MAXIMUM_TEXT_CHARACTERS:
-        return canonical
-    return canonical[: TELEGRAM_MAXIMUM_TEXT_CHARACTERS - 1] + "…"
+    return message_engine().telegram_fit(text)
 
 
 class InProcessLivingCoreTurnAdapter:
@@ -88,13 +85,10 @@ class InProcessLivingCoreTurnAdapter:
             return
         context = HouseholdHeadSettings().build_turn_context(
             principal_id=principal_id, conversation_id=f"telegram:{chat_id}")
-        if (context.get("allowed") is not True or context.get("person_principal_id") != principal_id
-                or context.get("speaker_role") not in {"gezinshoofd", "gezin"}):
-            return
         owner = str(getattr(self._runtime, "_dashboard_owner_principal_id", ""))
-        # A display name is not a stable identity. Attribute other verified
-        # family turns to the household without guessing an individual.
-        member = "owner" if principal_id == owner else "household-shared"
+        member = message_engine().telegram_member(context, principal_id, owner)
+        if member is None:
+            return
         ledger.record_turn(principal_id=member, channel="telegram", used_model=None,
                            elapsed_ms=elapsed_ms, model_usage=usage)
 
@@ -105,51 +99,19 @@ class InProcessLivingCoreTurnAdapter:
         principal_id: str,
         audience: MemoryAudience,
     ) -> ConversationTurn:
-        if audience.principal_id != principal_id:
-            raise ValueError("Telegram turn audience principal differs")
-        if message.chat_id.startswith("-") != (audience.kind == "telegram_group"):
-            raise ValueError("Telegram turn audience differs from chat")
-        if audience.kind == "telegram_group" and audience.group_chat_id != message.chat_id:
-            raise ValueError("Telegram group audience differs from chat")
-        conversation_id = f"telegram:{message.chat_id}"
-        message_id = f"telegram:{message.chat_id}:{message.message_id}"
-        return ConversationTurn(
-            tenant_id=self._tenant_id,
-            installation_id=self._installation_id,
-            principal_id=principal_id,
-            conversation_id=conversation_id,
-            message_id=message_id,
-            text=message.text or "",
-            occurred_at=message.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            audience=audience,
-            reply_context=message.reply_context,
-        )
+        body, _, _ = message_engine().dispatch_payload(self, message, principal_id, audience, None)
+        return ConversationTurn(**body)
 
     def _local_report(self, turn: ConversationTurn, last=None) -> TelegramCoreReply | None:
-        from eva.bootstrap.school_day import private_report
+        return message_engine().telegram_local_report(globals(), self, turn, last)
+
+    def _camera_correction(self, turn, approved):
         from eva.bootstrap.camera_correction import correction
-        report = private_report(self._runtime, turn)
-        topic = "Ik gaf een privéoverzicht over school. De gegevens zijn hier afgeschermd."
-        offers = []
-        if report is None:
-            topic = "Ik reageerde op een naam of correctie bij een camerafoto."
-            pending = last.offer if last is not None else None
-            answer = " ".join(turn.text.casefold().split()).strip(" .!,")
-            if pending and answer in {"nee", "nee bedankt", "liever niet"}:
-                report = "Prima, ik laat het bij de naam op die foto."
-            else:
-                approved = pending if answer in {"ja", "ja graag", "ja doe maar", "ja, doe maar"} else None
-                report = correction(self._runtime, turn, confirmation=approved,
-                                    offer=lambda *args: offers.append(PhotoOffer(*args)))
-            if offers:
-                topic = "Ik vroeg of ik iemand op een camerafoto lokaal als bekende mag leren herkennen."
-        if report is not None:
-            fitted = _fit_text(report)
-            return TelegramCoreReply(turn.conversation_id, turn.message_id, fitted,
-                                     hashlib.sha256(fitted.encode()).hexdigest(), ephemeral=True,
-                                     on_delivered=self._local_context.after_delivery(
-                                         turn, topic, offers[0] if offers else None))
-        return None
+
+        offers: list[PhotoOffer] = []
+        report = correction(self._runtime, turn, confirmation=approved,
+                            offer=lambda *args: offers.append(PhotoOffer(*args)))
+        return report, offers[0] if offers else None
 
     def _finish_reply(
         self,
@@ -181,14 +143,10 @@ class InProcessLivingCoreTurnAdapter:
                 daemon=True,
                 name="eva-tg-after-response",
             ).start()
-        fitted = _fit_text(reply.text)
-        return TelegramCoreReply(
-            turn.conversation_id,
-            turn.message_id,
-            fitted,
-            hashlib.sha256(fitted.encode("utf-8")).hexdigest(),
-            vault_request_id=_verified_card_id(self._runtime, turn), model_usage=getattr(reply, "model_usage", None),
-        )
+        return message_engine().telegram_fitted(globals(), turn, reply.text, {
+            "vault_request_id": _verified_card_id(self._runtime, turn),
+            "model_usage": getattr(reply, "model_usage", None),
+        })
 
     def _core_reply(self, turn: ConversationTurn, message: TelegramInboundMessage, last: Any) -> TelegramCoreReply:
         from eva.adapters.model.contracts import ConversationModelRateLimited
@@ -200,8 +158,7 @@ class InProcessLivingCoreTurnAdapter:
             # earlier action. Deliver a notice through the normal recipient fence.
             text = ("Mijn antwoord is onderbroken doordat de modeldienst tijdelijk te veel "
                     "verzoeken krijgt. Ik kan de uitkomst van je opdracht nog niet bevestigen.")
-            return TelegramCoreReply(turn.conversation_id, turn.message_id, text,
-                                     hashlib.sha256(text.encode("utf-8")).hexdigest())
+            return message_engine().telegram_fitted(globals(), turn, text, {})
         return self._finish_reply(turn, reply, run_after=True, message=message)
 
     def respond(
@@ -211,23 +168,8 @@ class InProcessLivingCoreTurnAdapter:
         principal_id: str,
         audience: MemoryAudience,
     ) -> TelegramCoreReply:
-        turn = self._build_turn(message, principal_id=principal_id, audience=audience)
-        self._runtime.admit_turn_audience(turn)
-        last = self._local_context.take(turn)
-        report = self._local_report(turn, last)
-        if report is not None:
-            return report
-        if message.chat_id.isdigit() and int(message.chat_id) > 0:
-            delegated = getattr(self._runtime, "respond_telegram_delegated_work", None)
-            if callable(delegated):
-                d_reply = delegated(
-                    turn,
-                    telegram_user_id=int(message.chat_id),
-                    chat_id=message.chat_id,
-                )
-                if d_reply is not None:
-                    return self._finish_reply(turn, d_reply, run_after=False)
-        return self._core_reply(turn, message, last)
+        turn, last, ready = message_engine().telegram_admit(self, message, principal_id, audience)
+        return ready if ready is not None else self._core_reply(turn, message, last)
 
     def respond_stream(
         self,
@@ -237,48 +179,21 @@ class InProcessLivingCoreTurnAdapter:
         audience: MemoryAudience,
         on_delta: Callable[[str], None],
     ) -> TelegramCoreReply:
-        turn = self._build_turn(message, principal_id=principal_id, audience=audience)
-        self._runtime.admit_turn_audience(turn)
-        last = self._local_context.take(turn)
-        report = self._local_report(turn, last)
-        if report is not None:
-            return report
-        if message.chat_id.isdigit() and int(message.chat_id) > 0:
-            delegated = getattr(self._runtime, "respond_telegram_delegated_work", None)
-            if callable(delegated):
-                d_reply = delegated(
-                    turn,
-                    telegram_user_id=int(message.chat_id),
-                    chat_id=message.chat_id,
-                )
-                if d_reply is not None:
-                    return self._finish_reply(turn, d_reply, run_after=False)
-        raw_visible = visible = ""
+        native = message_engine()
+        turn, last, ready = native.telegram_admit(self, message, principal_id, audience)
+        if ready is not None:
+            return ready
+        stream = native.TelegramStream()
 
         def _emit(chunk: str) -> None:
-            nonlocal raw_visible, visible
-            if not chunk:
-                return
-            raw_visible += chunk
-            unbounded = raw_visible.strip()
-            tg_text = (
-                unbounded[:-1]
-                if len(unbounded) == TELEGRAM_MAXIMUM_TEXT_CHARACTERS
-                else _fit_text(unbounded)
-            )
-            if tg_text.startswith(visible):
-                safe = tg_text[len(visible) :]
-                if safe:
-                    on_delta(safe)
-                    visible = tg_text
+            if chunk and (delta := stream.push(chunk)):
+                on_delta(delta)
 
         with stream_conversation_text(_emit):
-            final_reply = self._core_reply(turn, message, last)
-        if raw_visible and final_reply.text.startswith(visible):
-            tail = final_reply.text[len(visible) :]
-            if tail:
-                on_delta(tail)
-        return final_reply
+            reply = self._core_reply(turn, message, last)
+        if tail := stream.finish(reply.text):
+            on_delta(tail)
+        return reply
 
     def stop_pending(
         self,
@@ -533,39 +448,8 @@ def _compose_worker(
 def _proactive_callback_handler(
     *, engine: sa.Engine, tenant_id: str, installation_id: str
 ):
-    from eva.adapters.postgres.proactive_feedback import (
-        FeedbackScope,
-        PostgresProactiveFeedbackStore,
-    )
-    from eva.application.calm_escalation import parse_callback_data
-    from eva.bootstrap.calm_escalation_runtime import get_active_escalation_dispatcher
-
     def _handle(principal_id: str, message: Any) -> str:
-        parsed = parse_callback_data(getattr(message, "callback_data", None))
-        if parsed and parsed[0] == "snooze" and parsed[1].startswith("pft_"):
-            from eva.bootstrap.personal_day import postpone_telegram
-            return postpone_telegram(engine, FeedbackScope(tenant_id=tenant_id, installation_id=installation_id),
-                                     principal_id, message, parsed[1])
-        active = get_active_escalation_dispatcher()
-        if active is not None:
-            return active.make_telegram_callback_handler()(principal_id, message)
-        parsed = parse_callback_data(getattr(message, "callback_data", None))
-        if parsed is None:
-            return "Onbekende knop."
-        action, nid = parsed
-        store = PostgresProactiveFeedbackStore(
-            engine,
-            scope=FeedbackScope(tenant_id=tenant_id, installation_id=installation_id),
-        )
-        updated = store.record_action(nid, principal_id=principal_id, action=action)
-        if updated is None:
-            return "Melding niet gevonden of behoort toe aan iemand anders."
-        return {
-            "execute": "Uitgevoerd.",
-            "snooze": "Prima, ik stel dit even uit.",
-            "dismiss": "Melding weggehaald.",
-            "mute": "Begrepen, ik meld dit niet meer.",
-        }.get(action, "Opgeslagen.")
+        return message_engine().telegram_feedback(engine, tenant_id, installation_id, principal_id, message)
 
     return _handle
 

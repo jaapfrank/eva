@@ -1,8 +1,6 @@
 """Temporary speaker identity confirmed through the existing private Telegram route."""
 
-from datetime import datetime, timedelta
 import hashlib
-import re
 import secrets
 import sqlalchemy as sa
 from eva.adapters.postgres.operational_timeline import (
@@ -10,7 +8,8 @@ from eva.adapters.postgres.operational_timeline import (
     operational_events,
     CheckpointConflict,
 )
-from eva.application.conversation import ConversationTurn, GroundedReply
+from eva.application.conversation import GroundedReply
+from eva.application.task_runtime import engine
 
 
 class VoiceIdentity:
@@ -44,13 +43,7 @@ class VoiceIdentity:
         actual = self.server.sessions.read(
             binding["session_id"], binding["satellite_id"], binding["device_id"]
         )
-        if (
-            actual != binding
-            or data["owner"] != self.owner
-            or self.recipient() != data["chat_id"]
-        ):
-            raise ValueError("Voice identity authority changed")
-        return binding
+        return engine().household_speaker_current(self, data, actual)
 
     def request(self, session_binding):
         session_id = session_binding["session_id"]
@@ -60,7 +53,7 @@ class VoiceIdentity:
             self.current(existing)
             state = self.timeline.load(thread)
             return {
-                "status": state.phase if self.now() < state.deadline else "expired",
+                "status": engine().household_speaker_status(state, self.now()),
                 "new_message_sent": False,
             }
         chat_id = self.recipient()
@@ -72,28 +65,13 @@ class VoiceIdentity:
             "code_sha256": hashlib.sha256(code.encode()).hexdigest(),
         }
         self.current(data)
-        now = self.now()
+        request, question = engine().household_speaker_request(thread, data, self.now(), code)
         try:
-            state = self.timeline.create_thread(
-                thread_id=thread,
-                checkpoint_id=thread + ":requested",
-                occurred_at=now,
-                event_type="VOICE_IDENTITY_REQUESTED",
-                phase="delivery_started",
-                deadline=now + timedelta(minutes=3),
-                data=data,
-            )
+            state = self.timeline.create_thread(**request)
         except CheckpointConflict:
             return {"status": "pending", "new_message_sent": False}
         # One external attempt. A delivery exception remains uncertain and is not retried.
-        self.delivery.deliver_text(
-            "Praat jij nu met Eva via de huisspeaker? Bevestig alleen als jij dit gesprek voert. "
-            "Na bevestiging mag Eva jouw persoonlijke geheugen, agenda en functies in dit "
-            "spraakgesprek gebruiken en uitspreken. De koppeling eindigt met dit gesprek.\n\n"
-            f"Antwoord binnen drie minuten met: STEM JA {code}\n"
-            f"Of wijs af met: STEM NEE {code}",
-            expected_chat_id=chat_id,
-        )
+        self.delivery.deliver_text(question, expected_chat_id=chat_id)
         try:
             self.timeline.transition(
                 thread_id=thread,
@@ -112,22 +90,11 @@ class VoiceIdentity:
         return {"status": "awaiting_confirmation", "new_message_sent": True}
 
     def confirm_message(self, turn, sender_id, chat_id):
-        match = re.fullmatch(
-            r"(?:/stem|stem)\s+(ja|nee)\s+([A-F0-9]{10})", turn.text.strip(), re.I
-        )
-        if match is None:
+        command = engine().household_speaker_command(self, turn, sender_id, chat_id)
+        if command is None:
             return None
-        if turn.audience.kind != "private_person" or chat_id != str(sender_id):
-            raise ValueError("Voice identity needs private Telegram confirmation")
-        bindings = self.runtime._telegram_principal_bindings_loader()
-        if (
-            bindings.resolve(sender_id, chat_id) != self.owner
-            or bindings.resolve_binding_id(sender_id, chat_id) != self.owner_binding
-            or turn.principal_id != "telegram:" + str(sender_id)
-            or chat_id != self.recipient()
-        ):
-            raise ValueError("Voice confirmation belongs to another person")
-        digest = hashlib.sha256(match[2].upper().encode()).hexdigest()
+        accepted, code = command
+        digest = hashlib.sha256(code.encode()).hexdigest()
         store = self.server.store
         with store._engine.begin() as connection:
             store._scope(connection)
@@ -140,81 +107,31 @@ class VoiceIdentity:
                         operational_events.c.event_type == "VOICE_IDENTITY_REQUESTED",
                         operational_events.c.payload["data"]["code_sha256"].astext
                         == digest,
-                    )
+                    ).limit(2)
                 )
             )
         thread = threads[0] if len(threads) == 1 else None
-        message = (
-            "Deze spraakbevestiging is niet meer geldig. Begin een nieuw spraakgesprek."
-        )
+        state = None
         if thread:
             state = self.timeline.load(thread)
             data = self.data(thread.removeprefix("voice-identity:"))
             try:
                 self.current(data)
             except (ValueError, RuntimeError, OSError):
-                return GroundedReply(
-                    turn.conversation_id,
-                    turn.message_id,
-                    message,
-                    (),
-                    turn.occurred_at,
-                    "voice-identity-local",
-                )
-            if state.phase == "confirmed" and self.now() < state.deadline:
-                message = "Dit spraakgesprek is al persoonlijk gekoppeld."
-            elif (
-                state.phase in {"delivery_started", "awaiting_confirmation"}
-                and self.now() < state.deadline
-            ):
-                accepted = match[1].casefold() == "ja"
-                try:
-                    self.timeline.transition(
-                        thread_id=thread,
-                        expected_revision=state.revision,
-                        checkpoint_id=thread + ":decision",
-                        phase="confirmed" if accepted else "denied",
-                        status="completed",
-                        event_type=(
-                            "VOICE_IDENTITY_CONFIRMED"
-                            if accepted
-                            else "VOICE_IDENTITY_DENIED"
-                        ),
-                        occurred_at=self.now(),
-                        data={
-                            "telegram_message_id": turn.message_id,
-                            "speaker_confirmed_at": self.server.authority.clock().strftime(
-                                "%Y-%m-%dT%H:%M:%SZ"
-                            ),
-                        },
-                        deadline=self.now() + timedelta(minutes=30),
-                        require_unexpired=True,
-                    )
-                except CheckpointConflict:
-                    latest = self.timeline.load(thread)
-                    if latest.phase == "confirmed" and self.now() < latest.deadline:
-                        message = "Dit spraakgesprek is al persoonlijk gekoppeld."
-                    return GroundedReply(
-                        turn.conversation_id,
-                        turn.message_id,
-                        message,
-                        (),
-                        turn.occurred_at,
-                        "voice-identity-local",
-                    )
-                message = (
-                    "Bevestigd. Je kunt nu verder praten met Eva via die speaker; dit gesprek gebruikt jouw persoonlijke context."
-                    if accepted
-                    else "Afgewezen. Het spraakgesprek blijft gedeeld."
-                )
-        return GroundedReply(
-            turn.conversation_id,
-            turn.message_id,
-            message,
-            (),
-            turn.occurred_at,
-            "voice-identity-local",
-        )
+                state = None
+
+        def decide(current, conflict=False):
+            return engine().household_speaker_decision(
+                thread, current, self.now(), turn.message_id, accepted, conflict)
+
+        message, transition = decide(state)
+        if transition and thread is not None:
+            try:
+                self.timeline.transition(**transition)
+            except CheckpointConflict:
+                message, _ = decide(self.timeline.load(thread), conflict=True)
+        return GroundedReply(turn.conversation_id, turn.message_id, message, (),
+                             turn.occurred_at, "voice-identity-local")
 
     def principal(self, session_binding):
         data = self.data(session_binding["session_id"])
@@ -223,16 +140,13 @@ class VoiceIdentity:
         if self.current(data) != session_binding:
             raise ValueError("Personal voice session binding differs")
         state = self.timeline.load(self.thread(session_binding["session_id"]))
-        if state.phase != "confirmed":
-            return None
-        if self.now() >= state.deadline:
-            raise ValueError("Personal voice session expired")
-        return self.owner
+        return self.owner if engine().household_speaker_personal(state, self.now()) else None
 
     def private_turn(self, session_binding, request_id, text, *, source_turn=None):
         principal = self.principal(session_binding)
         if principal is None:
             return None
+        confirmation = None
         if source_turn is not None:
             confirmation = next(
                 event
@@ -241,26 +155,8 @@ class VoiceIdentity:
                 )
                 if event.event_type == "VOICE_IDENTITY_CONFIRMED"
             )
-            stamp = confirmation.payload["data"].get(
-                "speaker_confirmed_at", confirmation.occurred_at.isoformat()
-            )
-            boundary = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-            # Durable receive time survives transport retries. Same-second input
-            # is conservatively shared because its ordering cannot be proven.
-            received = datetime.fromisoformat(
-                source_turn.occurred_at.replace("Z", "+00:00")
-            )
-            if received <= boundary:
-                return None
-        return ConversationTurn.private(
-            session_binding["tenant_id"],
-            session_binding["installation_id"],
-            principal,
-            "voice:" + session_binding["session_id"],
-            "voice:" + session_binding["session_id"] + ":" + str(request_id),
-            text,
-            self.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        )
+        return engine().household_speaker_turn(
+            session_binding, principal, request_id, text, self.now(), source_turn, confirmation)
 
     def work_return(self, binding, operation, **identity):
         turn = self.private_turn(
@@ -314,23 +210,5 @@ class VoiceIdentity:
                         )
                     )
                 )
-        return payload.model_copy(
-            update={
-                "recent": [
-                    item
-                    for item in payload.recent
-                    if datetime.fromisoformat(item.occurred_at.replace("Z", "+00:00"))
-                    > confirmed
-                ],
-                "active_work": [
-                    item
-                    for item in payload.active_work
-                    if prefix + str(item.message_id) in known
-                ],
-                "work_results": [
-                    item
-                    for item in payload.work_results
-                    if prefix + str(item.message_id) in known
-                ],
-            }
-        )
+        update = engine().household_speaker_context(payload, prefix, known, confirmed)
+        return payload.model_copy(update=update)

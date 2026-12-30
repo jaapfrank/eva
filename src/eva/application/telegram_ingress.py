@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from eva.application.task_runtime import engine
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from threading import Event, Lock
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, replace  # noqa: F401 - native redaction
 from datetime import UTC, datetime
 import re
 import logging
@@ -43,8 +43,6 @@ def is_pocket_confirmation(text: str) -> bool:
 
 
 _LINK_CONFIRM = re.compile(r"^/link\s+(EVA-[A-Z2-9]{12})$")
-_DRAFT_CHUNK_CHARACTERS = 256
-_DRAFT_MINIMUM_INTERVAL_SECONDS = 1.0
 TELEGRAM_MAXIMUM_TEXT_CHARACTERS = 4096
 _DIRECTORY_MUTATIONS = frozenset({
     "/uitnodigen", "/intrekken", "/heractiveren", "/rol", "/woonplaats", "/eva",
@@ -411,20 +409,8 @@ class TelegramIngressWorker:
             else provider.poll(offset=offset)
         )
         for message in sorted(updates, key=lambda item: item.update_id):
-            if not engine().dispatch_stop(current, message, STOP_COMMANDS):
-                continue
-            if audience.kind == "telegram_group":
-                live = self._bindings_reader() if self._bindings_reader is not None else self._bindings
-                resolved, conflict = self._resolve_principal(message, bindings=live)
-                if conflict or resolved != principal_id:
-                    continue
-                consent = (None if self._group_consent is None else self._group_consent.active_reference(
-                    principal_id=principal_id, group_chat_id=message.chat_id, now=self._now(),
-                ))
-                if consent != audience.consent_ref:
-                    continue
-            elif not self._private_recipient_current(message, principal_id, self._bindings):
-                # The control poll can outlive the private grant of the active turn.
+            native = engine()
+            if not native.telegram_control_authorized(globals(), native, self, active, message):
                 continue
             # Prevent moving on to another ordinary message during this control
             # call. The current provider request itself may still finish.
@@ -449,368 +435,33 @@ class TelegramIngressWorker:
             return self._process_updates(updates)
 
     def _process_updates(self, updates: tuple[TelegramInboundMessage, ...]) -> str:
-        deferred: dict[str, int] = {}
-        finished = getattr(self._store, "update_finished", None)
-        for message in sorted(updates, key=lambda item: item.update_id):
-            if callable(finished) and finished(message) is True:
-                continue
-            if (message.chat_id in deferred and message.callback_query_id is None
-                    and (message.text or "").strip().lower() not in STOP_COMMANDS):
-                hold = getattr(self._store, "hold_offset", None)
-                if not callable(hold):
-                    break
-                hold(message.update_id, now=self._now())
-                continue
-            # The long poll or a previous turn in the batch can outlive a grant.
-            if self._bindings_reader is not None:
-                self._bindings = self._bindings_reader()
-            if message.callback_query_id is not None:
-                # A pending earlier update can hold the poll offset back.
-                seen = getattr(self._store, "callback_handled", None)
-                if callable(seen) and seen(message) is True:
-                    continue
-                principal_id, identity_conflict = self._resolve_principal(message)
-                answer_fn = getattr(self._provider, "answer_callback_query", None)
-                clear_fn = getattr(self._provider, "clear_inline_keyboard", None)
-                if (
-                    identity_conflict
-                    or principal_id is None
-                    or message.chat_id != str(message.sender_id)
-                ):
-                    self._store.reject(message, reason="callback_not_authorized")
-                    if callable(answer_fn):
-                        answer_fn(message.callback_query_id, "Niet toegestaan.")
-                    continue
-                ack = "Opgeslagen."
-                handled_ok = False
-                if self._callback_handler is not None:
-                    try:
-                        res_ack = self._callback_handler(principal_id, message)
-                        if res_ack:
-                            ack = res_ack
-                        low = ack.lower()
-                        handled_ok = not any(
-                            w in low for w in ("niet gevonden", "toegestaan", "mislukt", "onbekende", "ongeldig")
-                        )
-                    except Exception:
-                        ack = "Actie mislukt."
-                        handled_ok = False
-                # The button action is complete even if Telegram rejects
-                # its transient confirmation or keyboard update.
-                self._store.reject(message, reason="callback_query_handled")
-                if callable(answer_fn):
-                    answer_fn(message.callback_query_id, ack)
-                if callable(clear_fn) and handled_ok:
-                    clear_fn(message.chat_id, message.message_id)
-                continue
-            if message.text is None:
-                self._store.reject(message, reason="unsupported_non_text_message")
-                continue
-            raw_message = message
-            kind, scrubbed = engine().dispatch_redact(globals(), message.text)
-            confirmation = message if kind == "pocket" else None
-            is_invite_text = kind == "invite"
-            invite_attempt = (message if is_invite_text and self._person_directory is not None
-                              and message.chat_id == str(message.sender_id) else None)
-            if scrubbed != message.text:
-                message = replace(message, text=scrubbed)
+        native = engine()
+        ordered = sorted(updates, key=lambda message: message.update_id)
+        return native.telegram_process(native, globals(), self, ordered)
 
-            command = (message.text or "").strip()
-            principal_id, identity_conflict = self._resolve_principal(message)
-            if confirmation is not None and (
-                message.chat_id != str(message.sender_id)
-                or self._bindings.resolve_binding_id(message.sender_id, message.chat_id) is None
-            ):
-                self._store.reject(message, reason="sender_or_chat_not_authorized")
-                continue
-            if identity_conflict:
-                self._store.reject(message, reason="sender_or_chat_not_authorized")
-                continue
-            pairing_started = False
-            if invite_attempt is not None and self._person_directory is not None:
-                redeemed = self._person_directory.try_redeem_invite(
-                    invite_attempt, now=self._now()
-                )
-                if redeemed is not None:
-                    new_pid, welcome_text, updated_bindings = redeemed
-                    if updated_bindings is not None:
-                        self._bindings = updated_bindings
-                    principal_id = new_pid
-                    audience = MemoryAudience.private_person(principal_id=principal_id)
-                    reply = self._local_reply(message, welcome_text)
-                elif principal_id is None:
-                    self._store.reject(message, reason="sender_or_chat_not_authorized")
-                    continue
-                else:
-                    audience = MemoryAudience.private_person(principal_id=principal_id)
-                    reply = self._local_reply(
-                        message,
-                        "Deze uitnodigingslink is ongeldig, verlopen of al gebruikt.",
-                    )
-            elif principal_id is None:
-                if self._pairing is None or command != "/link":
-                    self._store.reject(message, reason="sender_or_chat_not_authorized")
-                    continue
-                text = self._pairing.begin(
-                    update_id=message.update_id,
-                    sender_id=message.sender_id,
-                    chat_id=message.chat_id,
-                    now=self._now(),
-                )
-                if text is None:
-                    self._store.reject(message, reason="sender_or_chat_not_authorized")
-                    continue
-                pairing_started = True
-                principal_id = f"pairing:{message.sender_id}"
-                audience = MemoryAudience.private_person(principal_id=principal_id)
-                reply = self._local_reply(message, text)
-            else:
-                audience = MemoryAudience.private_person(principal_id=principal_id)
-                reply = None
-            admitted_bindings = self._bindings
-            # Pin the authority before any work. A crash can precede the first
-            # prepared reply, and the same person can acquire a different grant.
-            private_grant = None
-            if message.chat_id == str(message.sender_id) and not pairing_started:
-                private_grant = admitted_bindings.private_grant(message.sender_id)
-            job = self._store.admit(message, principal_id=principal_id, private_grant=private_grant)
-            if job is None:
-                continue
-            elapsed_ms = usage = None
-            outgoing_text: str | None = None
-            on_delivered = None
-            if job.reply is None:
-                started = monotonic()
-                if job.phase == "command_claimed":
-                    if job.command_deadline is not None and job.command_deadline > self._now():
-                        deferred[message.chat_id] = 3
-                        continue
-                    reply = self._local_reply(
-                        message, "Ik kan niet controleren of de wijziging is gelukt. "
-                        "Ik voer de opdracht niet opnieuw uit. Controleer de huidige instelling.",
-                    )
-                elif (reply is None and self._person_directory is not None
-                      and message.chat_id == str(message.sender_id) and command
-                      and command.split(maxsplit=1)[0].split("@", 1)[0].lower() in _DIRECTORY_MUTATIONS):
-                    claim_command = getattr(self._store, "claim_command", None)
-                    if callable(claim_command):
-                        claimed_command = claim_command(job, now=self._now())
-                        if not isinstance(claimed_command, TelegramIngressJob):
-                            raise RuntimeError("Telegram command admission is unavailable")
-                        job = claimed_command
-                try:
-                    if message.chat_id.startswith("-"):
-                        consent_ref = self._group_reference(message, principal_id)
-                        if consent_ref is None:
-                            self._store.reject_admitted(job, reason="group_consent_required", now=self._now())
-                            continue
-                        audience = MemoryAudience.telegram_group(
-                            principal_id=principal_id, group_chat_id=message.chat_id, consent_ref=consent_ref,
-                        )
-                    if reply is None and audience.kind == "private_person":
-                        reply = self._private_command_reply(raw_message, message, command, admitted_bindings)
-                    if message.print_photo is not None:
-                        # Keep OCR out of commands, tools and memory until the person replies.
-                        read = getattr(self._provider, "read_print", None)
-                        reply = self._local_reply(message, str(read(message)) if callable(read) else
-                                                  "Plak de tekst van de foto hier, dan kijk ik mee.")
-                    elif confirmation is not None:
-                        reply = self._pocket_confirmation_reply(confirmation, principal_id)
-                    if reply is None and message.unresolved_stop_target:
-                        reply = self._local_reply(message,
-                            "Welke opdracht wil je stoppen? Ik kan dit bericht niet aan één taak koppelen.")
-                    reply = (
-                        reply
-                        if reply is not None
-                        else self._private_group_consent_reply(
-                            message, principal_id=principal_id
-                        )
-                    )
-                    reply = (
-                        reply
-                        if reply is not None
-                        else self._delegated_work_reply(
-                            message,
-                            principal_id=principal_id,
-                            audience=audience,
-                        )
-                    )
-                    v_before = (
-                        self._pending_vault_marker_reader()
-                        if (
-                            reply is None
-                            and audience.kind == "private_person"
-                            and self._pending_vault_marker_reader is not None
-                        )
-                        else ""
-                    )
-                    had_reply_before_core = reply is not None
-                    reply = (
-                        reply
-                        if reply is not None
-                        else self._core_reply_with_optional_draft(
-                            message, principal_id=principal_id, audience=audience
-                        )
-                    )
-                except Exception as error:
-                    if job.phase == "command_claimed":
-                        # Preserve the durable fence, including when a local
-                        # command raised after applying its change.
-                        deferred[message.chat_id] = 3
-                        continue
-                    self._store.fail_processing(job, error, now=self._now())
-                    return "processing_failed"
-                elapsed_ms, usage = (monotonic() - started) * 1000, getattr(reply, "model_usage", None)
-                outgoing_text = reply.text
-                if (
-                    not had_reply_before_core
-                    and audience.kind == "private_person"
-                    and self._pending_vault_link_provider is not None
-                ):
-                    try:
-                        bound = getattr(reply, "vault_request_id", None)
-                        v_link = self._pending_vault_link_provider(principal_id, f"bound:{bound}" if bound else v_before)
-                        if v_link:
-                            suffix = f"\n\n🔐 Vul de gegevens veilig in via deze eenmalige thuislink (10 min geldig):\n{v_link}"
-                            if len(outgoing_text) + len(suffix) <= TELEGRAM_MAXIMUM_TEXT_CHARACTERS:
-                                outgoing_text = outgoing_text + suffix
-                    except Exception:
-                        pass
-                stored_reply, on_delivered = engine().dispatch_saved(
-                    globals(), message, reply, audience, admitted_bindings)
-                job = self._store.prepare_reply(job, stored_reply, now=self._now())
+    def _after_delivery(self, claimed, provider_message_id, private_text, elapsed_ms, usage, on_delivered):
+        if private_text:
             try:
-                claimed = self._claim_current_reply(job, message, admitted_bindings, pairing_started)
-            except TelegramProviderRateLimited as error:
-                deferred[message.chat_id] = error.retry_after_seconds
-                continue
-            if claimed is None:
-                continue
-            deliver_text = (
-                outgoing_text
-                if outgoing_text is not None
-                else (claimed.reply.text if claimed.reply is not None else "")
-            )
-            private_text = (message.chat_id == str(message.sender_id) and bool(command)
-                            and not command.startswith("/") and confirmation is None
-                            and not is_invite_text and message.print_photo is None)
-            try:
-                provider_message_id = self._provider.send_reply(
-                    message, deliver_text
-                )
+                if self._on_private_measurement is not None:
+                    self._on_private_measurement(claimed.principal_id, claimed.message.chat_id, elapsed_ms, usage)
+                elif self._on_private_delivery is not None:
+                    self._on_private_delivery(claimed.principal_id, claimed.message.chat_id)
             except Exception as error:
-                # A confirmed refusal permits another attempt at just the
-                # saved private reply. Never retain one-time or group content.
-                defer = getattr(self._store, "defer_delivery", None)
-                if (isinstance(error, TelegramProviderRateLimited) and callable(defer)
-                        and private_text
-                        and on_delivered is None and claimed.reply is not None
-                        and claimed.reply.text == deliver_text):
-                    defer(claimed, error, now=self._now())
-                    deferred[message.chat_id] = error.retry_after_seconds
-                    continue
-                self._store.mark_delivery_ambiguous(claimed, error, now=self._now())
-                return "delivery_ambiguous"
-            self._store.acknowledge_delivery(
-                claimed, provider_message_id, now=self._now()
-            )
-            if private_text:
-                try:
-                    if self._on_private_measurement is not None:
-                        self._on_private_measurement(claimed.principal_id, claimed.message.chat_id, elapsed_ms, usage)
-                    elif self._on_private_delivery is not None:
-                        self._on_private_delivery(claimed.principal_id, claimed.message.chat_id)
-                except Exception as error:
-                    logging.getLogger(__name__).warning("Turn observation failed: %s", type(error).__name__)
-            if on_delivered is not None:
-                try:
-                    on_delivered(provider_message_id)
-                except Exception:
-                    # Delivery is final. A missing local context must never resend a reply.
-                    pass
-            with self._active_lock:
-                self._observed_stops.discard(message.update_id)
-        if deferred:
-            raise _ReplyDeferred(min(deferred.values()))
-        return "processed"
+                logging.getLogger(__name__).warning("Turn observation failed: %s", type(error).__name__)
+        if on_delivered is not None:
+            try:
+                on_delivered(provider_message_id)
+            except Exception:
+                # Delivery is final. A missing local context must never resend a reply.
+                pass
+        with self._active_lock:
+            self._observed_stops.discard(claimed.message.update_id)
 
     def _claim_current_reply(
         self, job: TelegramIngressJob, message: TelegramInboundMessage,
         admitted_bindings: TelegramPrincipalBindings, pairing_started: bool,
     ) -> TelegramIngressJob | None:
-        # Recheck after slow work and after restart. A new grant cannot
-        # authorize an old reply. Never relabel a possibly sent message.
-        group = message.chat_id.startswith("-")
-        operation = job.reply.group_consent_operation if job.reply else None
-        if group and job.phase != "delivery_claimed":
-            live = self._group_reference(message, job.principal_id)
-            if live is None or live.operation_id != operation:
-                self._store.reject_admitted(job, reason="group_consent_required", now=self._now())
-                return None
-        if (message.chat_id == str(message.sender_id) and not pairing_started
-                and job.phase != "delivery_claimed"):
-            if job.reply is None or not self._private_recipient_current(
-                message, job.principal_id, admitted_bindings, prepared=job.reply,
-            ):
-                self._store.reject(message, reason="sender_or_chat_not_authorized")
-                return None
-        claimed = self._store.claim_delivery(job, now=self._now())
-        if claimed is None:
-            return None
-        if group or (message.chat_id == str(message.sender_id) and not pairing_started):
-            # A database wait may outlive either grant. Only release a fresh,
-            # unsent claim, never a possibly delivered one recovered after restart.
-            try:
-                if group:
-                    bindings = self._bindings_reader() if self._bindings_reader else self._bindings
-                    principal, conflict = self._resolve_principal(message, bindings=bindings)
-                    live = self._group_reference(message, claimed.principal_id)
-                    current = (not conflict and principal == claimed.principal_id == job.principal_id
-                               and claimed.reply is not None and operation is not None and live is not None
-                               and live.principal_id == principal and live.group_chat_id == message.chat_id
-                               and live.operation_id == operation == claimed.reply.group_consent_operation)
-                else:
-                    current = self._private_recipient_current(
-                        message, claimed.principal_id, admitted_bindings, prepared=claimed.reply)
-            except Exception:
-                release = getattr(self._store, "finish_unsent", None)
-                if callable(release):
-                    release(claimed, retry=True, now=self._now())
-                raise
-            if not current:
-                finish = getattr(self._store, "finish_unsent", None)
-                if not callable(finish):
-                    raise PermissionError("Telegram recipient changed before sending")
-                finish(claimed, retry=False, now=self._now())
-                return None
-        return claimed
-
-    def _private_command_reply(
-        self, raw: TelegramInboundMessage, message: TelegramInboundMessage, command: str,
-        admitted: TelegramPrincipalBindings,
-    ) -> TelegramCoreReply | None:
-        # A previous update can hold the poll offset back. Execute commands
-        # only after admission, never when replaying a prepared reply.
-        match = _LINK_CONFIRM.fullmatch(command)
-        if self._pairing is not None and match is not None:
-            # The pairing store was constructed from the startup grant. Match
-            # admission too, even if the file changed twice during a single poll.
-            sender, chat = message.sender_id, message.chat_id
-            if (admitted.resolve(sender, chat) != self._pairing_bindings.resolve(sender, chat)
-                    or admitted.private_grant(sender) != self._pairing_bindings.private_grant(sender)):
-                return self._local_reply(message, "Je koppeling is gewijzigd. Vraag een nieuwe code aan.")
-            return self._local_reply(message, self._pairing.confirm(
-                code=match.group(1), sender_id=message.sender_id,
-                chat_id=message.chat_id, now=self._now(),
-            ))
-        if self._person_directory is not None and (raw.text or "").strip().startswith("/"):
-            result = self._person_directory.handle_command(raw, now=self._now())
-            if result is not None:
-                text, bindings = result
-                if bindings is not None:
-                    self._bindings = bindings
-                return self._local_reply(message, text)
-        return None
+        return engine().telegram_claim(self, job, message, admitted_bindings, pairing_started)
 
     def _group_reference(self, message: TelegramInboundMessage, principal_id: str):
         if self._group_consent is None:
@@ -818,27 +469,6 @@ class TelegramIngressWorker:
         return self._group_consent.active_reference(
             principal_id=principal_id, group_chat_id=message.chat_id, now=self._now(),
         )
-
-    def _pocket_confirmation_reply(
-        self, message: TelegramInboundMessage, principal_id: str,
-    ) -> TelegramCoreReply:
-        handler = self._pocket_confirmation
-        if handler is None:
-            return self._local_reply(message, "Privé-Pocket bevestigen is nog niet beschikbaar.")
-        try:
-            decision = handler(message, principal_id)
-        except Exception:
-            # The handler sees the code; its exception must not reach logs or storage.
-            return self._local_reply(
-                message, "De Pocket-bevestiging is tijdelijk niet te controleren.",
-            )
-        if decision == "approved":
-            text = "Dit Pocket-toestel is als privé bevestigd."
-        elif decision == "denied":
-            text = "De Pocket-aanvraag is afgewezen."
-        else:
-            text = "Deze Pocket-code is ongeldig, verlopen of al verwerkt. Controleer de status in Pocket."
-        return self._local_reply(message, text)
 
     def _core_reply_with_optional_draft(
         self, message: TelegramInboundMessage, *, principal_id: str, audience: MemoryAudience,
@@ -878,27 +508,6 @@ class TelegramIngressWorker:
         # Only the ephemeral draft runs off-thread. The core stays on its
         # original thread with its identity, cancellation and streaming scopes.
         with lane as worker:
-            pending: Future[None] | None = None
-            disabled = False
-            accumulated = ""
-            last_draft_length = 0
-
-            def settle(*, wait=False) -> bool:
-                nonlocal pending, disabled
-                if pending is None:
-                    return not disabled
-                if not wait and not pending.done():
-                    return False
-                try:
-                    pending.result()
-                except TelegramProviderRateLimited as error:
-                    self._next_draft_at = max(self._next_draft_at, self._draft_clock() + error.retry_after_seconds)
-                    disabled = True
-                except Exception:
-                    disabled = True
-                pending = None
-                return not disabled
-
             admitted_bindings = self._bindings
 
             def send_draft(text: str) -> None:
@@ -907,37 +516,8 @@ class TelegramIngressWorker:
                     raise PermissionError("Telegram draft recipient changed")
                 drafts.send_reply_draft(message, text)
 
-            def submit(text: str, now: float) -> bool:
-                nonlocal pending
-                self._next_draft_at = now + _DRAFT_MINIMUM_INTERVAL_SECONDS
-                try:
-                    if worker is not None:
-                        pending = worker.submit(send_draft, text)
-                    else:
-                        send_draft(text)
-                    return True
-                except TelegramProviderRateLimited as error:
-                    self._next_draft_at = max(self._next_draft_at, self._draft_clock() + error.retry_after_seconds)
-                except Exception:
-                    pass
-                return False
-
-            def publish(delta: str) -> None:
-                nonlocal accumulated, disabled, last_draft_length
-                accumulated += delta
-                if (disabled or len(accumulated) > TELEGRAM_MAXIMUM_TEXT_CHARACTERS
-                        or not accumulated.strip() or (last_draft_length
-                        and len(accumulated) - last_draft_length < _DRAFT_CHUNK_CHARACTERS)):
-                    return
-                current = self._draft_clock()
-                if current < self._next_draft_at or not settle():
-                    return
-                if submit(accumulated, current):
-                    last_draft_length = len(accumulated)
-                else:
-                    disabled = True
-
-            if not submit("", draft_now):
+            publish = engine().TelegramDraft(self, worker, send_draft, TelegramProviderRateLimited)
+            if not publish.begin(draft_now):
                 return self._core.respond(message, principal_id=principal_id, audience=audience)
             try:
                 return self._streaming_core.respond_stream(
@@ -945,46 +525,7 @@ class TelegramIngressWorker:
             finally:
                 # A slow draft must never arrive after the final answer. A
                 # late rate limit applies to the next turn, never a core retry.
-                settle(wait=True)
-
-    def _delegated_work_reply(
-        self,
-        message: TelegramInboundMessage,
-        *,
-        principal_id: str,
-        audience: MemoryAudience,
-    ) -> TelegramCoreReply | None:
-        if (
-            self._delegated_work_commands is None
-            or self._tenant_id is None
-            or self._installation_id is None
-            or message.text is None
-            or audience.kind != "private_person"
-        ):
-            return None
-        reply = self._delegated_work_commands.handle(
-            ConversationTurn.private(
-                tenant_id=self._tenant_id,
-                installation_id=self._installation_id,
-                principal_id=principal_id,
-                conversation_id=f"telegram:{message.chat_id}",
-                message_id=f"telegram:{message.chat_id}:{message.message_id}",
-                text=message.text,
-                reply_context=message.reply_context,
-                occurred_at=message.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            ),
-            principal_binding_id=self._bindings.resolve_binding_id(
-                message.sender_id, message.chat_id
-            ),
-        )
-        if reply is None:
-            return None
-        return TelegramCoreReply(
-            reply.conversation_id,
-            reply.message_id,
-            reply.text,
-            reply.text_sha256, model_usage=getattr(reply, "model_usage", None),
-        )
+                publish.finish()
 
     def _private_recipient_current(
         self, message: TelegramInboundMessage, principal_id: str,
