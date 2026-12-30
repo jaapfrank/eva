@@ -67,6 +67,18 @@ def presentation_rules():
     }
 
 
+def catalog_question(turn, recent, completed, prior):
+    """Expand only a closed reference for ranking, never for execution or journaling."""
+    from dataclasses import replace
+    from eva.adapters.local_tokenizer import native_text
+    from eva.application.voice_context import current_voice_context
+
+    if completed is not None or prior or current_voice_context() is not None:
+        return turn
+    question = native_text().knowledge_reference(turn, recent[-12:])
+    return replace(turn, text=question) if question else turn
+
+
 def preference_for_turn(turn, memory, descriptors, available, completed, prior, history, deferred):
     from eva.adapters.local_tokenizer import native_text
     from eva.application.voice_context import current_voice_context

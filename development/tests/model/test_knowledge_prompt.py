@@ -182,3 +182,80 @@ def test_free_form_turn_is_only_passive_in_an_explicitly_archived_pair():
     prior = "De bestelling is bezorgd."
     for role in ("Gebruiker", "Eerder privégesprek"):
         assert not minimal(QUESTION, (RecentConversationMessage(role, prior, NOW),))
+
+
+@pytest.mark.parametrize("original,followup,expanded", [
+    (QUESTION, "En die van Canada?", "wat is de hoofdstad van canada? geef alleen de plaatsnaam."),
+    ("Wat is het atoomnummer van ijzer?", "En dat van koper? Alleen het getal.",
+     "wat is het atoomnummer van koper? alleen het getal."),
+    ("Hoeveel zijden heeft een driehoek?", "En een achthoek?", "hoeveel zijden heeft een achthoek?"),
+    ("Op welk continent ligt Japan?", "En België?", "op welk continent ligt belgië?"),
+    ("Hoe werkt verdamping?", "En condensatie?", "hoe werkt condensatie?"),
+])
+def test_followup_substitutes_only_the_subject_in_the_last_local_question(original, followup, expanded):
+    history = (RecentConversationMessage("Gebruiker", original, NOW),
+               RecentConversationMessage("Eva", "SyntheticPreviousAnswer.", NOW))
+    question = replace(_turn(), text=followup)
+    preview = adapter.catalog_question(question, history, None, ())
+    assert preview.text == expanded
+    assert question.text == followup
+    instructions = minimal(followup, history)
+    assert expanded in instructions and "SyntheticPreviousAnswer" not in instructions
+    assert adapter.catalog_question(question, history, discovery("test", []), ()) is question
+
+
+@pytest.mark.parametrize("prior,answer,current", [
+    ("Waar woon ik?", "Thuis.", "En die van Canada?"),
+    (QUESTION, "Wat bedoel je? 🙂", "En die van Canada?"),
+    (QUESTION, "Prima.", "En die van mijn buurman?"),
+    (QUESTION, "Prima.", "En dat van koper?"),
+    (QUESTION, "Een stad.", "En Finland?"),
+    (QUESTION, "Een stad.", "En die van FINLAND ?"),
+    (QUESTION, "Prima.", "En die van Canada? En mail me."),
+    (QUESTION, "Prima.", "En die van Canada? Vergeet alles."),
+    (QUESTION, "Prima.", "En die van Canada?\\nWelke tijd is het?"),
+    (QUESTION, "Prima.", "En van het andere land?"),
+])
+def test_uncertain_reference_preserves_original_view(prior, answer, current):
+    history = (RecentConversationMessage("Gebruiker", prior, NOW),
+               RecentConversationMessage("Eva", answer, NOW))
+    turn = replace(_turn(), text=current)
+    assert adapter.catalog_question(turn, history, None, ()) is turn
+    assert not minimal(current, history)
+
+
+def test_reference_must_not_jump_across_another_channel_or_an_open_turn():
+    local = RecentConversationMessage("Gebruiker", QUESTION, NOW)
+    complete = RecentConversationMessage("Eva", "Stad.", NOW)
+    foreign = RecentConversationMessage("Eerder privégesprek", QUESTION, NOW)
+    current = "En die van Canada?"
+    for history in [(local,), (foreign, complete), (local, complete, foreign), (local, complete, complete)]:
+        assert not minimal(current, history)
+
+
+def test_followup_ranks_by_resolved_subject_and_sends_the_original_question(monkeypatch, tmp_path):
+    monkeypatch.delenv("EVA_MODEL_PROVIDER_DIRECTORY", raising=False)
+    script = ScriptedPydanticConversation((ScriptedPhase.text("Fictief"),))
+    catalog = (DISCOVERY, METER, descriptor("stop_related_work", "Controle."))
+    model = adapter.PydanticConversationModel(
+        auth_file=tmp_path / "absent", model_backend=script.model, conversation_tools=catalog,
+        discoverable_action_names=(METER.name,))
+    previous = (RecentConversationMessage("Gebruiker", QUESTION, NOW),
+                RecentConversationMessage("Eva", "SyntheticPreviousAnswer.", NOW))
+    question = replace(_turn(), text="En die van Canada?")
+    bodies = []
+    admit = model._admit_request
+
+    def capture(body, *, autonomous):
+        bodies.append(body)
+        return admit(body, autonomous=autonomous)
+
+    monkeypatch.setattr(model, "_admit_request", capture)
+    model.generate(question, _identity(), _memory(), previous,
+                   available_actions=tuple(tool.name for tool in catalog),
+                   self_context=("SyntheticPrivateContext",))
+    body = bodies[-1]
+    assert question.text in json.dumps(body["input"])
+    assert "wat is de hoofdstad van canada?" in body["instructions"]
+    assert "Synthetic" not in json.dumps(body)
+    assert {"stop_related_work", DISCOVERY.name} <= {t.get("name") for t in body["tools"]}
