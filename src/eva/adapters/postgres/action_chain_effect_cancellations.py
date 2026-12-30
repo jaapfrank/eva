@@ -213,6 +213,8 @@ class PostgresActionChainEffectCanceller(PostgresActionChainStore):
             )
             attention_row = _locked_attention(connection, self._scope_value, UUID(chain.attention.attention_id),
                                               required=True)
+            if attention_row is None:
+                raise ActionChainEffectCancellationConflict("missing chain attention")
             write_action_chain_attention(
                 connection, self._scope_value, chain, attention_row, state="completed",
                 now=now,

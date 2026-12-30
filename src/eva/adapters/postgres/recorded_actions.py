@@ -1,5 +1,11 @@
 """Indexed private task receipts. Each adapter validates its own journal before replay."""
 
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from eva.adapters.postgres.operational_timeline import PostgresOperationalTimeline
+
 from eva.application.conversation import ConversationActionCall, ConversationActionReceipt, ConversationConflict
 
 
@@ -9,6 +15,12 @@ def action_record(call, output):
 
 class RecordedStepActions:
     supports_indexed_steps = True
+    authorize: Callable
+    if TYPE_CHECKING:
+        timeline: PostgresOperationalTimeline
+
+        def _thread(self, index, /) -> str: ...
+        def _recorded_data(self, events) -> dict: ...
 
     def active_context(self, turn):
         self.authorize(turn)

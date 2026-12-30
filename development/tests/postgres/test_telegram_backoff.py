@@ -700,7 +700,7 @@ def test_observation_waits_for_confirmed_private_receipt(timeline_engine, monkey
 
 def test_finished_batch_checks_once_and_duplicate_ids_still_recheck(timeline_engine, monkeypatch):
     from dataclasses import replace
-    import sqlalchemy as sa
+    from sqlalchemy import event
 
     store = PostgresTelegramIngressStore(timeline_engine, tenant_id="test", installation_id="batch-positions")
     first = TelegramInboundMessage(51, "101", 41, 101, NOW, "Controleer dit")
@@ -729,11 +729,11 @@ def test_finished_batch_checks_once_and_duplicate_ids_still_recheck(timeline_eng
             queries.append(statement)
 
     monkeypatch.setattr(store, "update_finished", lambda _: pytest.fail("individual lookup"))
-    sa.event.listen(timeline_engine, "before_cursor_execute", observe)
+    event.listen(timeline_engine, "before_cursor_execute", observe)
     try:
         assert worker.run_once() == "processed"
     finally:
-        sa.event.remove(timeline_engine, "before_cursor_execute", observe)
+        event.remove(timeline_engine, "before_cursor_execute", observe)
     assert len(queries) == 1
     provider.send_reply.assert_called_once()
     core.respond.assert_called_once()
@@ -743,6 +743,7 @@ def test_legacy_grant_and_prepared_reply_share_one_checked_snapshot(timeline_eng
     store = PostgresTelegramIngressStore(timeline_engine, tenant_id="test", installation_id="legacy-proof")
     msg = TelegramInboundMessage(411, "101", 41, 101, NOW, "Controleer dit")
     job = store.admit(msg, principal_id="first")
+    assert job is not None
     reply = TelegramCoreReply("telegram:101", "telegram:101:41", "Klaar", hashlib.sha256(b"Klaar").hexdigest(),
                               private_binding_id=_PRIVATE_BINDING)
     prepared = store.prepare_reply(job, reply, now=NOW)
@@ -761,6 +762,7 @@ def test_rejection_only_replays_the_same_group_decision(timeline_engine):
     store = PostgresTelegramIngressStore(timeline_engine, tenant_id="test", installation_id="reject-proof")
     group = TelegramInboundMessage(421, "-101", 41, 101, NOW, "Controleer dit")
     job = store.admit(group, principal_id="first")
+    assert job is not None
 
     def reject(item):
         return store.reject_admitted(item, reason="group_consent_required", now=NOW)

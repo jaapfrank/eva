@@ -3,9 +3,11 @@ import asyncio
 from contextlib import asynccontextmanager
 from hmac import compare_digest
 from types import MappingProxyType
+from typing import cast
 from urllib.parse import urlsplit
 
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.settings import ModelSettings
 
 from eva.adapters.model.contracts import ConversationModelError
 from eva.adapters.model.openai_codex_provider import CodexProviderError
@@ -37,13 +39,13 @@ class OptionalBackend(WrapperModel):
         self.transport = transport
         self.admission_check = admission_check
         self.used = False
-        self.row = None
+        self.row = MappingProxyType({})
         backend = self._make_backend()
         super().__init__(backend)
 
     def _checked_key(self, client=None):
         row, key = self.registry.connection(self.identifier, selected=self.selected)
-        if self.row is None:
+        if not self.row:
             self.row = MappingProxyType({k: row[k] for k in ("model", "endpoint", "kind", "workspace_id")})
         elif any(row.get(k) != value for k, value in self.row.items()):
             raise RuntimeError("model connection changed")
@@ -94,7 +96,7 @@ class OptionalBackend(WrapperModel):
         if not self._openai_settings:
             values = {key: value for key, value in values.items() if not key.startswith("openai_")}
         values["max_tokens"] = self.max_tokens
-        return values
+        return cast(ModelSettings, values)
 
     @asynccontextmanager
     async def _request_scope(self, model_settings):

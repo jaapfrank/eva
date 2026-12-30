@@ -424,6 +424,7 @@ class PostgresActionChainStore(PostgresScopedRole):
     """Share PostgreSQL, scope, role, and ledger setup across chain stores."""
 
     _postgres_error: str
+    _scope_value: TimelineScope
 
     def __init__(
         self,

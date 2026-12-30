@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 import stat
 from tempfile import mkstemp
-from typing import BinaryIO, Iterator, Literal
+from io import BufferedReader
+from typing import Iterator, Literal
 
 try:
     import fcntl
@@ -64,7 +65,7 @@ def private_lock(path: Path, *, shared: bool = False, tighten: bool = True) -> I
 
 
 @contextmanager
-def private_reader(path: Path, maximum: int) -> Iterator[BinaryIO]:
+def private_reader(path: Path, maximum: int) -> Iterator[BufferedReader]:
     """Bound reads to a regular owner-only file, even if a path is replaced."""
     if path.is_symlink():
         raise PermissionError("refusing symlinked private file")
