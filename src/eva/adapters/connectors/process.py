@@ -30,7 +30,7 @@ from eva.contracts.connector_rpc import (
     ConnectorProtocolPhase,
     ConnectorProtocolViolation,
     classify_connector_protocol_failure,
-    decode_connector_rpc_frame_prefix,
+    decode_connector_rpc_frame_at,
     encode_connector_rpc_frame,
 )
 
@@ -479,7 +479,7 @@ def run_connector_process(
         )
 
     try:
-        first, remainder = decode_connector_rpc_frame_prefix(stdout)
+        first, offset = decode_connector_rpc_frame_at(stdout, 0)
     except ValueError as exc:
         return response_failure(
             phase="initialize",
@@ -488,7 +488,7 @@ def run_connector_process(
         )
 
     if isinstance(first, ConnectorErrorResponse):
-        if remainder:
+        if offset != len(stdout):
             return response_failure(
                 phase="initialize",
                 violation="extra_frame",
@@ -531,7 +531,7 @@ def run_connector_process(
             violation="invalid_message",
             detail=str(exc),
         )
-    if not remainder:
+    if offset == len(stdout):
         return response_failure(
             phase=spec.invoke_failure_phase,
             violation="unexpected_eof",
@@ -539,14 +539,14 @@ def run_connector_process(
         )
 
     try:
-        second, trailing = decode_connector_rpc_frame_prefix(remainder)
+        second, offset = decode_connector_rpc_frame_at(stdout, offset)
     except ValueError as exc:
         return response_failure(
             phase=spec.invoke_failure_phase,
             violation=_decode_violation(exc, spec.invoke_failure_phase),
             detail=str(exc),
         )
-    if trailing:
+    if offset != len(stdout):
         return response_failure(
             phase=spec.invoke_failure_phase,
             violation="extra_frame",

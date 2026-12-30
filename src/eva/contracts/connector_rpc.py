@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import re
+from types import MappingProxyType
+import unicodedata
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import Field, model_validator
 
 from .base import (
+    _CHECKED_JSON,
+    JSON_SAFE_INTEGER_MAX,
+    MAX_COLLECTION_ITEMS,
+    MAX_NESTING_DEPTH,
     ContractModel,
     Identifier,
     Sha256,
@@ -27,6 +33,10 @@ from .execution import (
     ConnectorBinding,
     CredentialGrant,
 )
+
+# Standalone schema and worker tools can run without native extensions.
+_NATIVE_ENCODE = getattr(_CHECKED_JSON, "connector_rpc_encode", None)
+_NATIVE_DECODE = getattr(_CHECKED_JSON, "connector_rpc_decode", None)
 
 CONNECTOR_PROTOCOL_VERSION = "EvaConnectorProtocol/v1"
 MAX_CONNECTOR_FRAME_BYTES = 1_048_576
@@ -646,38 +656,36 @@ ConnectorRpcMessage: TypeAlias = Annotated[
     Field(discriminator="contract"),
 ]
 
-_RPC_CONTRACT_TYPES: dict[str, type[ContractModel]] = {
+RPC_CONTRACT_TYPES: MappingProxyType[str, type[ContractModel]] = MappingProxyType({
     "ConnectorErrorResponse/v1": ConnectorErrorResponse,
     "ConnectorInitializeRequest/v1": ConnectorInitializeRequest,
     "ConnectorInitializeSuccess/v1": ConnectorInitializeSuccess,
     "ConnectorInvokeRequest/v1": ConnectorInvokeRequest,
     "ConnectorInvokeSuccess/v1": ConnectorInvokeSuccess,
-}
+})
 
 
 def encode_connector_rpc_frame(message: ContractModel) -> bytes:
     """Encode one canonical RPC body with the only allowed framing header."""
 
-    if type(message) not in _RPC_CONTRACT_TYPES.values():
+    if type(message) not in RPC_CONTRACT_TYPES.values():
         raise TypeError("only a registered connector RPC message can be framed")
-    body = canonical_json_bytes(message)
+    payload = message.model_dump(mode="json")
+    if _NATIVE_ENCODE is not None:
+        frame = _NATIVE_ENCODE(payload, MAX_CONNECTOR_FRAME_BYTES, MAX_NESTING_DEPTH)
+        if frame is not None:
+            return frame
+    body = canonical_json_bytes(payload)
     if len(body) > MAX_CONNECTOR_FRAME_BYTES:
         raise ValueError("connector RPC body exceeds the 1 MiB frame budget")
     return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
 
 
-def decode_connector_rpc_frame_prefix(
-    stream: bytes,
-) -> tuple[ContractModel, bytes]:
-    """Decode exactly the first frame and return untouched subsequent bytes."""
-
-    if not isinstance(stream, bytes):
-        raise TypeError("connector protocol input must be bytes")
-    marker = stream.find(b"\r\n\r\n")
+def _frame_bounds(stream: bytes, offset: int) -> tuple[int, int]:
+    marker = stream.find(b"\r\n\r\n", offset)
     if marker < 0:
         raise ValueError("incomplete connector Content-Length header")
-    header = stream[:marker]
-    match = _CONTENT_LENGTH_HEADER.fullmatch(header)
+    match = _CONTENT_LENGTH_HEADER.fullmatch(stream, offset, marker)
     if match is None:
         raise ValueError("connector frame must have one exact Content-Length header")
     content_length = int(match.group(1))
@@ -687,24 +695,47 @@ def decode_connector_rpc_frame_prefix(
     body_end = body_start + content_length
     if len(stream) < body_end:
         raise ValueError("incomplete connector RPC body")
-    body = stream[body_start:body_end]
-    decoded = require_canonical_bytes(body, maximum_bytes=MAX_CONNECTOR_FRAME_BYTES)
+    return body_start, body_end
+
+
+def decode_connector_rpc_frame_at(stream: bytes, offset: int) -> tuple[ContractModel, int]:
+    """Read one frame at a byte boundary without copying the rest of the exchange."""
+    if not isinstance(stream, bytes):
+        raise TypeError("connector protocol input must be bytes")
+    if type(offset) is not int or not 0 <= offset <= len(stream):
+        raise ValueError("invalid connector frame offset")
+    decoded = None
+    if _NATIVE_DECODE is not None and type(stream) is bytes:
+        decoded, body_start, body_end = _NATIVE_DECODE(
+            stream, offset, MAX_CONNECTOR_FRAME_BYTES, unicodedata.is_normalized,
+            MAX_NESTING_DEPTH, MAX_COLLECTION_ITEMS, JSON_SAFE_INTEGER_MAX,
+        )
+    else:
+        body_start, body_end = _frame_bounds(stream, offset)
+    if decoded is None:
+        decoded = require_canonical_bytes(stream[body_start:body_end], maximum_bytes=MAX_CONNECTOR_FRAME_BYTES)
     contract_name = decoded.get("contract")
     model = (
-        _RPC_CONTRACT_TYPES.get(contract_name)
+        RPC_CONTRACT_TYPES.get(contract_name)
         if isinstance(contract_name, str)
         else None
     )
     if model is None:
         raise ValueError("connector frame contains an unknown RPC contract")
-    return model.model_validate(decoded), stream[body_end:]
+    return model.model_validate(decoded), body_end
+
+
+def decode_connector_rpc_frame_prefix(stream: bytes) -> tuple[ContractModel, bytes]:
+    """Decode exactly the first frame and return untouched subsequent bytes."""
+    message, offset = decode_connector_rpc_frame_at(stream, 0)
+    return message, stream[offset:]
 
 
 def decode_connector_rpc_frame(frame: bytes) -> ContractModel:
     """Decode one frame and reject logs, another frame, or any trailing byte."""
 
-    message, remainder = decode_connector_rpc_frame_prefix(frame)
-    if remainder:
+    message, offset = decode_connector_rpc_frame_at(frame, 0)
+    if offset != len(frame):
         raise ValueError("single connector frame contains trailing bytes")
     return message
 
@@ -718,19 +749,19 @@ def decode_connector_rpc_exchange(
 
     if len(stream) > MAX_CONNECTOR_EXCHANGE_BYTES:
         raise ValueError("connector exchange exceeds the stdout byte budget")
-    first, remainder = decode_connector_rpc_frame_prefix(stream)
+    first, offset = decode_connector_rpc_frame_at(stream, 0)
     if isinstance(first, ConnectorErrorResponse):
         if first.request_contract != "ConnectorInitializeRequest/v1":
             raise ValueError("first connector response must close initialize")
-        if remainder:
+        if offset != len(stream):
             raise ValueError("initialize error must be the only stdout frame")
         return (first,)
     if not isinstance(first, ConnectorInitializeSuccess):
         raise ValueError("first connector response must be initialize success or error")
-    if not remainder:
+    if offset == len(stream):
         raise ValueError("initialize success requires one operation response")
-    second, remainder = decode_connector_rpc_frame_prefix(remainder)
-    if remainder:
+    second, offset = decode_connector_rpc_frame_at(stream, offset)
+    if offset != len(stream):
         raise ValueError("connector exchange contains more than two frames")
     if isinstance(second, ConnectorErrorResponse):
         if second.request_contract != "ConnectorInvokeRequest/v1":

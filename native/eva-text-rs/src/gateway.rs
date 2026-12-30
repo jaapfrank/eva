@@ -114,7 +114,10 @@ fn gateway_field_hint(expected: HashSet<String>, missing: HashSet<String>) -> (V
     (fields, hint)
 }
 
+mod connector_rpc;
+
 pub(super) fn register(m: &Bound<'_,PyModule>) -> PyResult<()> {
+    connector_rpc::register(m)?;
     m.add_function(wrap_pyfunction!(gateway_catalog,m)?)?;
     m.add_function(wrap_pyfunction!(gateway_field_hint,m)?)
 }

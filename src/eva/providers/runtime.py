@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from importlib import metadata
 import os
 import re
+from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
 
-from eva.application.conversation import (
-    ConversationExternalToolPort,
-    ConversationToolDescriptor,
-)
-from eva.application.module_registry import ModuleRegistry, ProviderModuleAdapter
-from eva.application.sensory import SensoryEventSourcePort
+from eva.application.conversation import ConversationExternalToolPort, ConversationToolDescriptor
 from eva.providers.contracts import (
     ExternalProviderBundle,
     ExternalProviderSettings,
@@ -24,19 +21,12 @@ from eva.providers.contracts import (
 )
 
 
-def _value(name: str, default: str = "") -> str:
-    return os.environ.get(name, default).strip()
+if TYPE_CHECKING:
+    from eva.application.module_registry import ModuleRegistry
 
 
-def _items(name: str, default: str = "") -> tuple[str, ...]:
-    return tuple(sorted({item.strip() for item in _value(name, default).split(",") if item.strip()}))
-
-
-def _boolean(name: str, default: bool = False) -> bool:
-    raw = _value(name, str(default).lower()).casefold()
-    if raw not in {"false", "true"}:
-        raise RuntimeError(f"{name} is invalid")
-    return raw == "true"
+def _items(name: str) -> tuple[str, ...]:
+    return tuple(sorted({item.strip() for item in os.environ.get(name, "").split(",") if item.strip()}))
 
 
 _PROVIDER_ID = re.compile(r"^[a-z][a-z0-9_.-]{1,63}$")
@@ -62,51 +52,50 @@ def build_external_provider_bundle(
 ) -> ExternalProviderBundle | None:
     if settings is None:
         return None
-    conversation_tools: list[ConversationToolDescriptor] = []
-    external_tools: list[ConversationExternalToolPort] = []
-    event_sources: list[SensoryEventSourcePort] = []
-    provider_ids: set[str] = set()
-    digital_action_names: list[str] = []
-    for loaded in settings.providers:
-        if loaded.provider_id in provider_ids:
-            raise RuntimeError("external provider ID is duplicated")
-        contribution = loaded.factory.build(loaded.settings, engine)
-        if contribution.provider_id != loaded.provider_id:
+
+    def contributions(providers: tuple[LoadedProvider, ...]):
+        seen = set()
+        for loaded in providers:
+            if loaded.provider_id in seen:
+                raise RuntimeError("external provider ID is duplicated")
+            seen.add(loaded.provider_id)
+            yield loaded.provider_id, loaded.factory.build(loaded.settings, engine)
+
+    return compose_provider_bundle(contributions(settings.providers))
+
+
+def compose_provider_bundle(contributions: Iterable[tuple[str, ProviderContribution]]) -> ExternalProviderBundle:
+    """Preserve factory order and bind each digital capability to its own catalog."""
+    tools: list[ConversationToolDescriptor] = []
+    routes: list[ConversationExternalToolPort] = []
+    digital: list[str] = []
+    events = []
+    for expected_id, contribution in contributions:
+        if contribution.provider_id != expected_id:
             raise RuntimeError("external provider contribution identity differs")
-        provider_ids.add(loaded.provider_id)
-        conversation_tools.extend(contribution.conversation_tools)
-        external_tools.extend(contribution.external_tools)
-        if not set(contribution.digital_action_names).issubset(
-                tool.name for tool in contribution.conversation_tools):
+        names = {tool.name for tool in contribution.conversation_tools}
+        if not names.issuperset(contribution.digital_action_names):
             raise RuntimeError("provider digital catalog differs")
-        digital_action_names.extend(contribution.digital_action_names)
+        tools.extend(contribution.conversation_tools)
+        routes.extend(contribution.external_tools)
+        digital.extend(contribution.digital_action_names)
         if contribution.event_source is not None:
-            event_sources.append(contribution.event_source)
-    _require_unique_tool_names(conversation_tools, external_tools)
-    if len(event_sources) > 1:
+            events.append(contribution.event_source)
+    descriptors = {tool.name for tool in tools}
+    if len(descriptors) != len(tools):
+        raise RuntimeError("external provider tool descriptor is duplicated")
+    actions = [name for route in routes for name in route.action_names]
+    action_names = set(actions)
+    if len(actions) != len(action_names):
+        raise RuntimeError("external provider action route is duplicated")
+    if descriptors != action_names:
+        raise RuntimeError("external provider catalog and action routes differ")
+    if len(events) > 1:
         raise RuntimeError("multiple external sensory providers require a sidecar fan-in")
     return ExternalProviderBundle(
-        conversation_tools=tuple(conversation_tools),
-        external_tools=tuple(external_tools),
-        event_source=None if not event_sources else event_sources[0],
-        digital_action_names=tuple(digital_action_names),
+        conversation_tools=tuple(tools), external_tools=tuple(routes),
+        event_source=events[0] if events else None, digital_action_names=tuple(digital),
     )
-
-
-def _require_unique_tool_names(
-    descriptors: list[ConversationToolDescriptor],
-    external_tools: list[ConversationExternalToolPort],
-) -> None:
-    descriptor_names = [descriptor.name for descriptor in descriptors]
-    action_names = [
-        name for external_tool in external_tools for name in external_tool.action_names
-    ]
-    if len(descriptor_names) != len(set(descriptor_names)):
-        raise RuntimeError("external provider tool descriptor is duplicated")
-    if len(action_names) != len(set(action_names)):
-        raise RuntimeError("external provider action route is duplicated")
-    if set(descriptor_names) != set(action_names):
-        raise RuntimeError("external provider catalog and action routes differ")
 
 
 def _provider_factories() -> tuple[RuntimeProviderFactory, ...]:
@@ -170,6 +159,7 @@ __all__ = [
     "LoadedProvider",
     "ProviderContribution",
     "RuntimeProviderFactory",
+    "compose_provider_bundle",
     "build_external_module_registry",
     "build_external_provider_bundle",
     "load_external_provider_settings",
@@ -184,6 +174,8 @@ def build_external_module_registry(
 
     if settings is None:
         return None
+    from eva.application.module_registry import ModuleRegistry, ProviderModuleAdapter
+
     registry = ModuleRegistry()
     for loaded in settings.providers:
         registry.register(

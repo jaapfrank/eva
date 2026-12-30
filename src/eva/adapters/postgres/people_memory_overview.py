@@ -153,19 +153,7 @@ class PostgresOwnerMemorySources:
         """Validate the destination before reading any retained channel."""
         alias = None if self._bindings is None else self._bindings.private_bridge_principal(
             principal_id=str(self._owner), principal_binding_id=self._binding)
-        owner = str(self._owner)
-        dashboard = f"dashboard:{self._binding}"
-        admitted = ((turn.principal_id == owner and
-                     (turn.conversation_id == dashboard
-                      or turn.conversation_id.startswith("voice:")
-                      or (alias is not None and turn.conversation_id == alias)))
-                    or (alias is not None and turn.principal_id == alias
-                        and turn.conversation_id == alias))
-        if (turn.tenant_id != self._tenant or turn.installation_id != self._installation
-                or turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
-                or not admitted or turn.project_id is not None):
-            return ()
-        return (dashboard,) if alias is None else (dashboard, alias)
+        return memory_engine().retention_private_channels(self, turn, alias)
 
     def recent_other_channel(self, turn, *, now, after=None):
         """Read one retained private exchange across the verified owner bridge."""
@@ -357,13 +345,16 @@ class PostgresOwnerMemorySources:
             references.add(reference)
         return tuple(sorted(references))
 
-    def _reference_ids(self, conn, owners, now):
-        """Narrow nested lookups in this snapshot. Never cache content or grants."""
+    def _reference_ids(self, conn, owners, now, edges):
+        """Use a bounded tuple filter for revisions visible in this snapshot."""
+        keys = memory_engine().retention_reference_keys(edges)
+        if not keys:
+            return None
         e = operational_events.c
         data = e.payload["data"]
-        refs = {}
-        # Bound work for large archives. An incomplete index must never hide
-        # duplicate sources or corrections, so fall back to the full query.
+        refs = {key: [] for key in keys}
+        # Never narrow a lookup using incomplete results. A duplicate beyond
+        # this bound must still invalidate the full document lookup.
         rows = conn.execute(sa.select(
             e.event_id, data["principal_id"].astext, data["source_ref"].astext,
             data["evidence_ref"].astext,
@@ -371,11 +362,13 @@ class PostgresOwnerMemorySources:
             e.tenant_id == self._scope.tenant_id, e.installation_id == self._scope.installation_id,
             e.event_type == "MEMORY_RETAIN_QUEUED", e.sequence == 1, e.occurred_at <= now,
             data["principal_id"].astext.in_(owners),
+            sa.tuple_(data["principal_id"].astext, data["source_ref"].astext,
+                      data["evidence_ref"].astext).in_(keys),
         ).limit(4097))
         for index, (event_id, principal, source, evidence) in enumerate(rows):
             if index == 4096:
                 return None
-            refs.setdefault((principal, source, evidence), []).append(event_id)
+            refs[(principal, source, evidence)].append(event_id)
         return refs
 
     def _read(self, *, now: datetime, limit: int, before: str | None = None,
@@ -449,23 +442,22 @@ class PostgresOwnerMemorySources:
                     sa.or_(data["retention_until"].astext.is_(None),
                            data["retention_until"].astext > stamp),
                 )
-                if _recent_private_exchanges:
-                    # The canonical owner and its current private bridge are the
-                    # only admitted channels. Shared devices never become aliases.
+                if _recent_private_exchanges or history_query is not None:
+                    # Only the canonical owner may use dashboard and voice.
+                    # Its verified bridge is always tied to its exact private chat.
                     owner_convs = [
                         data["conversation_id"].astext == f"dashboard:{self._binding}",
                         data["conversation_id"].astext.startswith("voice:"),
                     ]
                     if alias:
                         owner_convs.append(data["conversation_id"].astext == alias)
-                    channels = sa.and_(
-                        data["principal_id"].astext == str(self._owner),
-                        sa.or_(*owner_convs),
-                    )
+                    channels = sa.and_(data["principal_id"].astext == str(self._owner), sa.or_(*owner_convs))
                     if alias is not None:
                         channels = sa.or_(channels, sa.and_(
                             data["principal_id"].astext == alias,
                             data["conversation_id"].astext == alias))
+                    query = query.where(channels)
+                if _recent_private_exchanges:
                     day_ingress = operational_events.alias("recent_private_ingress")
                     original = day_ingress.c.payload["data"]
                     query = query.join(day_ingress, sa.and_(
@@ -487,7 +479,7 @@ class PostgresOwnerMemorySources:
                         day_ingress.c.payload.label("day_ingress_payload"),
                         day_ingress.c.payload_sha256.label("day_ingress_payload_sha256"),
                     ).where(
-                        channels, audience["kind"].astext == "private_person",
+                        audience["kind"].astext == "private_person",
                         e.occurred_at >= now - timedelta(hours=24),
                         data["occurred_at"].astext <= min(stamp, _channel_through or stamp),
                         data["project_id"].astext.is_(None),
@@ -518,22 +510,6 @@ class PostgresOwnerMemorySources:
                     if after is not None:
                         query = query.where(e.occurred_at > after)
                 if history_query is not None:
-                    # A canonical private owner may use dashboard/voice; its
-                    # Telegram alias must remain bound to the exact private chat.
-                    hist_convs = [
-                        data["conversation_id"].astext == f"dashboard:{self._binding}",
-                        data["conversation_id"].astext.startswith("voice:"),
-                    ]
-                    if alias is not None:
-                        hist_convs.append(data["conversation_id"].astext == alias)
-                    history_channels = sa.and_(
-                        data["principal_id"].astext == str(self._owner),
-                        sa.or_(*hist_convs),
-                    )
-                    if alias is not None:
-                        history_channels = sa.or_(history_channels, sa.and_(
-                            data["principal_id"].astext == alias,
-                            data["conversation_id"].astext == alias))
                     dictionary = sa.literal_column("'dutch'::regconfig")
                     # Bound source exchanges before LIMIT. A delayed projection
                     # must not move a conversation into the next local day.
@@ -562,7 +538,7 @@ class PostgresOwnerMemorySources:
                             sa.func.coalesce(data["content"].astext, "") + sa.literal(" ")
                             + sa.func.coalesce(reply_data["text"].astext, "")).op("@@")(terms),
                     ).correlate(operational_events))
-                    query = query.where(history_channels, sa.or_(
+                    query = query.where(sa.or_(
                         sa.func.to_tsvector(dictionary, sa.func.coalesce(data["content"].astext, "")).op("@@")(terms),
                         reply_match))
                 ingress = None
@@ -589,7 +565,6 @@ class PostgresOwnerMemorySources:
                             sa.and_(data.has_key("content_compaction"),
                                 original["content_compaction"] == data["content_compaction"])),
                     )).add_columns(
-                        ingress.c.event_id.label("ingress_event_id"),
                         ingress.c.payload.label("ingress_payload"),
                         ingress.c.payload_sha256.label("ingress_payload_sha256"),
                         ingress.c.occurred_at.label("ingress_occurred_at"),
@@ -624,11 +599,11 @@ class PostgresOwnerMemorySources:
                         query = query.ext(distinct_on(ingress.c.event_id)).order_by(
                             ingress.c.event_id, e.occurred_at.desc(), e.event_id.desc())
                 if reference_ids is not None:
-                    if _reference_lookup is not None:
-                        query = query.where(e.event_id.in_(reference_ids.get(_reference_lookup, ())))
-                    elif _learning_document:
+                    if _reference_lookup in reference_ids:
+                        query = query.where(e.event_id.in_(reference_ids[_reference_lookup]))
+                    elif _learning_document and selected_refs is not None and all(ref in reference_ids for ref in selected_refs):
                         query = query.where(e.event_id.in_(
-                            [eid for ref in selected_refs for eid in reference_ids.get(ref, ())]))
+                            [eid for ref in selected_refs for eid in reference_ids[ref]]))
                 if _reference_lookup is not None:
                     query = query.where(data["principal_id"].astext == _reference_lookup[0],
                         data["source_ref"].astext == _reference_lookup[1],
@@ -675,9 +650,10 @@ class PostgresOwnerMemorySources:
                     query = query.where(e.event_id.in_(cand_ids))
                 if selected_refs is None:
                     query = query.order_by(e.occurred_at.desc(), e.event_id.desc())
-                # Day and history windows never paginate. Avoid fetching an extra
-                # retained document and its original ingress just to discard them.
-                count = limit if _recent_private_exchanges or history_query is not None else limit + 1
+                # Only pagination and duplicate detection need a look-ahead row.
+                paged = (not _recent_private_exchanges and selected_refs is None and source_id is None
+                         and context_conversations is None and _reference_lookup is None and history_query is None)
+                count = limit + int(_learning_document or paged)
                 rows = conn.execute(query.limit(count)).all()
                 if _learning_document and len(rows) != 1:
                     return None
@@ -688,51 +664,26 @@ class PostgresOwnerMemorySources:
                         conn, selected_query, owners=owners, now=now
                     )
                     learning_doc_cache = {}
-                    if len(rows) > 1:
-                        _verified_auth = (authority, alias, owners, self._reference_ids(conn, owners, now))
+                    if len(rows) > 1 and learning_successor_map:
+                        refs = self._reference_ids(conn, owners, now, learning_successor_map)
+                        _verified_auth = (authority, alias, owners, refs)
                 sources = []
+                native = memory_engine()
                 for row in rows[:limit]:
-                    if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
-                        raise PeopleMemoryOverviewError("memory source hash differs")
-                    doc = conversation_memory_document_from_outbox_data(row.payload["data"])
-                    if (doc.principal_id not in owners or doc.audience.kind != "private_person"
-                            or doc.audience.principal_id != doc.principal_id
-                            or doc.tenant_id != self._tenant or doc.installation_id != self._installation
-                            or (doc.retention_until is not None and doc.retention_until <= stamp)):
-                        raise PeopleMemoryOverviewError("memory source scope differs")
-                    state = ("retained" if row.phase == "memory_retained" else
-                             "not_selected" if row.phase == "memory_not_selected" else
-                             "needs_help" if row.phase == "memory_needs_help" else
-                             "day_context" if doc.retention_mode == "dream" and row.phase == "memory_queued" else
-                             "dream_processing" if doc.retention_mode == "dream" else "pending")
+                    doc, state, original = native.retention_source_row(
+                        self, row, owners, alias, stamp, _recent_private_exchanges, bool(_day_terms),
+                        selected_query, selected_refs, _recent_learning,
+                    )
                     if _recent_private_exchanges:
-                        if canonical_sha256(row.day_ingress_payload) != bytes(row.day_ingress_payload_sha256).hex():
-                            raise PeopleMemoryOverviewError("recent private ingress hash differs")
-                        original = row.day_ingress_payload["data"]
-                        if not isinstance(original.get("text"), str) or not original["text"].strip():
-                            raise PeopleMemoryOverviewError("recent private ingress text is unavailable")
-                        if _day_terms and (isinstance(doc, CompactedPrivateMemorySource)
-                                or doc.content != "Gebruiker (directe bron): " + original["text"]):
-                            raise PeopleMemoryOverviewError("private topic source differs")
                         if _reference_lookup is not None:
                             return str(row.event_id), doc, state
                         sources.append((doc, state))
                         continue
                     if selected_refs is not None:
                         assert selected_query is not None
-                        if (doc.project_id != selected_query.project_id
-                                or doc.privacy_class not in selected_query.allowed_privacy_classes
-                                or doc.occurred_at > stamp
-                                or (doc.principal_id == alias and doc.conversation_id != alias)
-                                or (not _recent_learning and
-                                    (doc.principal_id, doc.source_ref, doc.evidence_ref) not in selected_refs)):
-                            raise PeopleMemoryOverviewError("selected private source scope differs")
-                        if canonical_sha256(row.ingress_payload) != bytes(row.ingress_payload_sha256).hex():
-                            raise PeopleMemoryOverviewError("selected private ingress hash differs")
-                        original = row.ingress_payload.get("data")
-                        learning_proof = None
-                        if (is_human_understanding_reference(doc.evidence_ref)
-                                and isinstance(original, dict) and "content_compaction" in original):
+                        typed = is_human_understanding_reference(doc.evidence_ref)
+                        ordinary = None
+                        if typed and isinstance(original, dict) and "content_compaction" in original:
                             # The ordinary exchange and learning record share an ingress.
                             # Revalidate its still-authorized compacted source, not a
                             # model-supplied hash or a copy of expired day text.
@@ -745,70 +696,20 @@ class PostgresOwnerMemorySources:
                                     return None
                                 continue
                             ordinary = found[1]
-                            proof = ordinary.content_compaction
-                            if (ordinary.conversation_id != doc.conversation_id
-                                    or ordinary.project_id != doc.project_id
-                                    or ordinary.occurred_at != doc.occurred_at
-                                    or original.get("content_compaction") != proof.to_wire()
-                                    or "text" in original or "text_sha256" in original):
-                                raise PeopleMemoryOverviewError("learning compacted source differs")
-                            learning_proof = proof
-                        if (not isinstance(original, dict) or original.get("kind") != "conversation_ingress"
-                                or original.get("principal_id") != doc.principal_id
-                                or original.get("conversation_id") != doc.conversation_id
-                                or original.get("message_id") != doc.source_ref
-                                or original.get("project_id") != doc.project_id
-                                or "content_erasure" in original
-                                or (not isinstance(doc, CompactedPrivateMemorySource) and learning_proof is None and
-                                    (not isinstance(original.get("text"), str) or not original["text"].strip()))
-                                or (isinstance(doc, CompactedPrivateMemorySource) and
-                                    ("text" in original or original.get("content_compaction") != doc.content_compaction.to_wire()
-                                     or "text_sha256" in original))
-                                or row.ingress_occurred_at > now):
-                            raise PeopleMemoryOverviewError("selected private ingress scope differs")
-                        binding = selected_query.scope.get("observation_binding_sha256")
-                        if binding is not None:
-                            original_binding = original.get("observation_binding")
-                            if (doc.evidence_ref != f"observation-binding:{binding}"
-                                    or not isinstance(original_binding, dict)
-                                    or original_binding.get("binding_sha256") != binding):
-                                raise PeopleMemoryOverviewError("selected private source observation binding differs")
-                        source_time = row.ingress_occurred_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                        if isinstance(doc, CompactedPrivateMemorySource):
-                            if _learning_document or _recent_learning:
-                                raise PeopleMemoryOverviewError("typed learning cannot use expired day text")
-                            sources.append({"source_ref": doc.source_ref, "evidence_ref": doc.evidence_ref,
-                                "principal_id": doc.principal_id, "project_id": doc.project_id,
-                                "occurred_at": source_time, "text": None, "truncated": False,
-                                "raw_state": "compacted", "compacted_at": doc.content_compaction.compacted_at,
-                                "content_sha256": doc.content_compaction.content_sha256})
-                            continue
-                        text = original.get("text")
+                        source, initial = native.retention_source_excerpt(
+                            doc, original, ordinary, binding, row.ingress_occurred_at, now,
+                            _learning_document, _recent_learning, typed,
+                        )
                         if _learning_document:
-                            digest = (learning_proof.ingress_text_sha256 if learning_proof else
-                                      hashlib.sha256(text.encode("utf-8")).hexdigest())
-                            return doc, digest, source_time, text
-                        truncated = text is not None and len(text) > 4096
-                        if truncated:
-                            suffix = "\n[Fragment; overige oorspronkelijke tekst niet opgenomen.]"
-                            text = text[:4096 - len(suffix)] + suffix
-                        source = {"source_ref": doc.source_ref, "evidence_ref": doc.evidence_ref,
-                            "principal_id": doc.principal_id, "project_id": doc.project_id,
-                            "occurred_at": source_time, "text": text, "truncated": truncated}
-                        if learning_proof is not None:
-                            source.update(raw_state="compacted", compacted_at=learning_proof.compacted_at,
-                                content_sha256=learning_proof.ingress_text_sha256)
-                        if is_human_understanding_reference(doc.evidence_ref):
-                            raw_orig_text = original.get("text")
-                            digest = (learning_proof.ingress_text_sha256 if learning_proof else
-                                      hashlib.sha256((raw_orig_text or "").encode("utf-8")).hexdigest())
+                            return initial
+                        if initial is not None:
                             context = self._learning_context(conn, selected_query,
                                 principal_id=doc.principal_id, source_ref=doc.source_ref,
                                 evidence_ref=doc.evidence_ref, now=now,
                                 follow_revisions=_follow_learning_revisions,
                                 _verified_auth=_verified_auth,
                                 _learning_successor_map=learning_successor_map,
-                                _initial_doc=(doc, digest, source_time, raw_orig_text),
+                                _initial_doc=initial,
                                 _learning_doc_cache=learning_doc_cache)
                             if context is not None:
                                 source["learning_context"] = context
@@ -823,12 +724,13 @@ class PostgresOwnerMemorySources:
                         continue
                     if source_id is not None or context_conversations is not None:
                         return doc, state
+                    compacted = isinstance(doc, CompactedPrivateMemorySource)
                     sources.append(MemorySource(str(row.event_id),
                         row.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         ("Dagtekst vervallen na droomverwerking; herkomst blijft bewaard."
-                         if isinstance(doc, CompactedPrivateMemorySource) else doc.content[:2048]),
-                        False if isinstance(doc, CompactedPrivateMemorySource) else len(doc.content) > 2048,
-                        state, "compacted" if isinstance(doc, CompactedPrivateMemorySource) else "available"))
+                         if compacted else doc.content[:2048]),
+                        not compacted and len(doc.content) > 2048,
+                        state, "compacted" if compacted else "available"))
                 if _recent_learning:
                     return tuple(sources)
                 if selected_refs is not None:

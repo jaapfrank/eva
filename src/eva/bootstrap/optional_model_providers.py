@@ -4,6 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from eva.application.task_runtime import engine
 from eva.data_paths import core_model_provider_dir
 from eva.contracts.living_cortex import subscription_fallback_allowed
 from eva.domain.lean_policy_gate import CloudFailoverRequest, decide_cloud_failover
@@ -11,7 +12,6 @@ from time import monotonic
 import asyncio
 import importlib.util
 import json
-import threading
 
 from eva.operations.model_provider_settings import LOCAL_MODEL_HOSTS, MODEL_PROVIDER_PRESETS, ModelProviderSettings
 from eva.adapters.model.contracts import (
@@ -55,31 +55,7 @@ _DEFAULT_UNAVAILABLE_COOLDOWN_SECONDS = 30.0
 
 
 def _extract_retry_after_seconds(error: BaseException, *, default: float) -> float:
-    pending: list[BaseException] = [error]
-    seen: set[int] = set()
-    while pending and len(seen) < 6:
-        cur = pending.pop(0)
-        if id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        if isinstance(cur, CodexProviderError):
-            diag = cur.diagnostic
-            if isinstance(diag, dict):
-                retry_val = diag.get("retry_after_seconds")
-                if isinstance(retry_val, (int, float)) and not isinstance(retry_val, bool):
-                    return max(5.0, min(300.0, float(retry_val)))
-        cause = cur.__cause__ or cur.__context__
-        if cause is not None:
-            pending.append(cause)
-    return default
-
-
-_FAILOVER_CODEX_CATEGORIES = frozenset({
-    "rate_limited",
-    "unavailable",
-    "deadline",
-    "credentials_rejected",
-})
+    return engine().ProviderCooldowns.retry_after(error, CodexProviderError, default)
 
 
 def _is_failover_eligible_error(error: BaseException) -> bool:
@@ -97,50 +73,13 @@ def _is_failover_eligible_error(error: BaseException) -> bool:
     ):
         return True
     if isinstance(error, CodexProviderError):
-        return error.category in _FAILOVER_CODEX_CATEGORIES
-    if isinstance(error, ConversationModelError):
-        cause = error.__cause__
-        if isinstance(cause, CodexProviderError):
-            return cause.category in _FAILOVER_CODEX_CATEGORIES
-        if type(cause).__name__ == "UnexpectedModelBehavior":
-            return True
-        msg = str(error).lower()
-        if any(
-            marker in msg
-            for marker in (
-                "pauze",
-                "gepauzeerd",
-                "attestation",
-                "invalid response",
-                "mixed an answer",
-                "ended without a final answer",
-                "streamed text phase",
-                "deferred action",
-                "archive binding",
-                "event loop",
-            )
-        ):
-            return False
-        if any(
-            marker in msg
-            for marker in (
-                "credentials were rejected",
-                "429",
-                "502",
-                "503",
-                "504",
-                "usage_limit",
-                "rate limit",
-                "rate_limit",
-                "unavailable",
-                "overloaded",
-                "timeout",
-                "deadline",
-            )
-        ):
-            return True
+        return engine().provider_failure_policy(error.category, "")
+    if not isinstance(error, ConversationModelError):
         return False
-    return False
+    cause = error.__cause__
+    if isinstance(cause, CodexProviderError):
+        return engine().provider_failure_policy(cause.category, "")
+    return type(cause).__name__ == "UnexpectedModelBehavior" or engine().provider_failure_policy(None, str(error))
 
 
 def _record_provider_causal_event(event_key: str, *, intensity: float = 0.8) -> None:
@@ -240,27 +179,13 @@ class OptionalConversationModel:
         preferred_kind: str | None = None,
         exclude_id: str | None = None,
     ) -> list[str]:
-        preferred_ready: list[str] = []
-        others_ready: list[str] = []
-        cooling_down_fallback: list[tuple[float, str]] = []
-        for conn_id, row in (state.get("connections") or {}).items():
-            if conn_id == exclude_id or self.control.budget_blocked(row):
-                continue
-            if not row.get("enabled") or row.get("check_state") != "ready":
-                continue
-            rem = self.control.cooldown_remaining(conn_id)
-            if rem > 0.0:
-                cooling_down_fallback.append((rem, conn_id))
-                continue
-            if preferred_kind and row.get("kind") == preferred_kind:
-                preferred_ready.append(conn_id)
-            else:
-                others_ready.append(conn_id)
-        active = preferred_ready + others_ready
-        if active:
-            return active
-        cooling_down_fallback.sort(key=lambda item: item[0])
-        return [cid for _, cid in cooling_down_fallback]
+        return engine().provider_ready_order([
+            (conn_id, bool(preferred_kind and row.get("kind") == preferred_kind),
+             self.control.cooldown_remaining(conn_id))
+            for conn_id, row in (state.get("connections") or {}).items()
+            if conn_id != exclude_id and not self.control.budget_blocked(row)
+            and row.get("enabled") and row.get("check_state") == "ready"
+        ])
 
     def _prepare_household_and_pulse(self, turn, args, kwargs):
         from eva.application.household_head_settings import HouseholdHeadSettings
@@ -604,40 +529,16 @@ class OptionalModelProviders:
         self.baseline = baseline
         self.settings = ModelProviderSettings(Path(directory))
         self.transport = transport
-        self._cooldown_lock = threading.Lock()
-        self._cooldowns: dict[str, tuple[float, str]] = {}
+        self._cooldowns = engine().ProviderCooldowns()
 
     def mark_cooldown(self, identifier: str, *, seconds: float, reason: str = "unavailable") -> None:
-        duration = max(1.0, min(300.0, float(seconds)))
-        now_m = monotonic()
-        until = now_m + duration
-        with self._cooldown_lock:
-            if len(self._cooldowns) >= 64 and identifier not in self._cooldowns:
-                expired = [k for k, (exp, _) in self._cooldowns.items() if exp <= now_m]
-                for k in expired:
-                    self._cooldowns.pop(k, None)
-                if len(self._cooldowns) >= 64:
-                    oldest_key = min(self._cooldowns.items(), key=lambda kv: kv[1][0])[0]
-                    self._cooldowns.pop(oldest_key, None)
-            existing = self._cooldowns.get(identifier)
-            if existing is None or until > existing[0]:
-                self._cooldowns[identifier] = (until, reason)
+        self._cooldowns.mark(identifier, float(seconds), reason, monotonic())
 
     def clear_cooldown(self, identifier: str) -> None:
-        with self._cooldown_lock:
-            self._cooldowns.pop(identifier, None)
+        self._cooldowns.clear(identifier)
 
     def cooldown_remaining(self, identifier: str) -> float:
-        now_m = monotonic()
-        with self._cooldown_lock:
-            entry = self._cooldowns.get(identifier)
-            if entry is None:
-                return 0.0
-            rem = entry[0] - now_m
-            if rem <= 0.0:
-                self._cooldowns.pop(identifier, None)
-                return 0.0
-            return round(rem, 2)
+        return round(self._cooldowns.remaining(identifier, monotonic()), 2)
 
     @property
     def external_spend_disabled(self) -> bool:

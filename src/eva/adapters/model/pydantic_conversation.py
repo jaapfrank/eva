@@ -817,20 +817,20 @@ class PydanticConversationModel:
         pydantic_catalog, offer_memory = native_text().model_tools(
             available_actions, action_tools, receipts, not guest and not social,
             SPEAK_DESCRIPTOR.name, _registry()["_MEMORY_SEARCH_TOOL"])
-        if current_voice_context() is not None and SPEAK_DESCRIPTOR.name in available_actions:
+        voice = current_voice_context()
+        if voice is not None and SPEAK_DESCRIPTOR.name in available_actions:
             pydantic_catalog = tuple(_voice_preamble_tool(tool) for tool in pydantic_catalog)
         prompt, window = conversation_prompt(turn), recent_messages[-12:]
         starts = native_text().model_history(window)
         compact, first = native_text().prompt_window(
             turn, window, starts,
-            preferred is not None and not receipts and offer_memory and current_voice_context() is None
-            and "discover_tools" in available_actions)
+            preferred is not None and not receipts and offer_memory and "discover_tools" in available_actions, voice)
         selected_recent, omitted, local_reads_deferred = window[first:], bool(first), False
         shorter_windows = (offset for offset in starts if offset > first)
         sizes = {} if os.getenv("EVA_PROMPT_METRICS") == "1" else None
         scene = conversation_scene(turn, guest=guest, social=social, after_action=bool(receipts))
         knowledge = (native_text().prompt_knowledge(turn, prompt, window, identity, available_actions, sizes)
-                     if compact and scene == "ordinary" else None)
+                     if compact and voice is None and scene == "ordinary" else None)
         if knowledge:
             pydantic_catalog = knowledge_tools(self, pydantic_catalog)
         while True:
@@ -1609,7 +1609,7 @@ class PydanticConversationModel:
         from eva.application.human_understanding import person_projection
         person_context, projected_ids = person_projection(memory)
         person_context.pop("contract", None)  # Internal schema identity is not the configured speaker's name.
-        remembered, person = native_text().prompt_recall(memory, projected_ids, person_context, compact)
+        remembered, person = native_text().prompt_recall(memory, projected_ids, person_context, compact, recent_messages)
         style_mirror_section = (
             f"Duurzame stijlspiegel (afgeleid; verse correcties gaan voor):\n{memory.style_mirror.strip()}\n\n"
             if memory.style_mirror is not None and memory.style_mirror.strip()
