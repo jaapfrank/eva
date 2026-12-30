@@ -28,6 +28,8 @@ def _thermostat(provider: Any, room: str, humidity: bool, inventory=None) -> flo
         data = None
     if data is None:
         areas, rows = [], provider._fetch_states()
+    elif not isinstance(data, dict):
+        return None
     else:
         aliases = data.get("_search_aliases", {}).get("areas", {})
         areas = [{**a, "aliases": aliases.get(a["area_id"], [])} for a in data["areas"]]

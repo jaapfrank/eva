@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from eva.application.conversation import ConversationActionCall, ConversationTurn
+from eva.application.conversation import ConversationActionCall, ConversationTurn, ConversationModelUsage
 from eva.bootstrap.room_facts import room_answer
 from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
 from eva.providers.home_assistant import HomeAssistantProviderSettings
@@ -53,6 +53,8 @@ def test_run_turn_uses_live_reading_before_model_and_checks_stop(home, channel):
     journal = runtime._journal.return_value
     journal.execution.return_value = nullcontext()
     journal.committed_reply.return_value = None
+    journal.recent.return_value = ()
+    journal.model_usage.return_value = ConversationModelUsage.unmeasured()
     journal.commit_reply.side_effect = lambda t, reply: reply
     socket.delta({"c": {"sensor.t": {"+": {"s": "0"}}}})
     request = turn("Hoe warm is het op de werkplek?", channel=channel)
@@ -197,6 +199,8 @@ def test_climate_receipts_do_not_label_fahrenheit_as_celsius(home):
 
 _CELSIUS = {"temperature_unit": "°C"}
 _FAHRENHEIT = {"temperature_unit": "°F"}
+_TENTHS = _FAHRENHEIT | {"target_temp_step": 0.1, "temperature": 69.0}
+_WHOLE = _FAHRENHEIT | {"target_temp_step": 1}
 _CONFLICT = {"temperature_unit": "°F", "unit_of_measurement": "°C"}
 
 
@@ -204,6 +208,11 @@ _CONFLICT = {"temperature_unit": "°F", "unit_of_measurement": "°C"}
     (_CELSIUS, 20.5, _CELSIUS, 20.5, "verified"),
     ({}, 20.5, {}, 20.5, "verified"),
     (_FAHRENHEIT, 68.9, _FAHRENHEIT, 69, "verified"),
+    (_WHOLE, 68.9, _WHOLE, 69, "verified"),
+    (_TENTHS, 68.9, _TENTHS, 68.9, "verified"),
+    (_TENTHS, 68.9, _TENTHS, 69.0, "effect_unconfirmed"),
+    (_TENTHS, 68.9, _FAHRENHEIT, 69.0, "effect_unconfirmed"),
+    (_WHOLE, 68.9, _TENTHS, 69.0, "effect_unconfirmed"),
     ({"unit_of_measurement": "°F"}, 68.9, _FAHRENHEIT, 68.9, "verified"),
     (_FAHRENHEIT, 68.9, _CELSIUS, 20.5, "verified"),
     (_CELSIUS, 20.5, _FAHRENHEIT, 68.9, "verified"),
@@ -246,5 +255,5 @@ def test_climate_write_and_independent_readback_units(home, monkeypatch, source,
         assert posts == [("/api/services/climate/set_temperature", {"entity_id": "climate.zone", "temperature": wire})]
         assert reads[:2] == ["/api/states", "/api/states/climate.zone"]
     if status == "verified":
-        celsius = (value - 32) / 1.8 if readback == _FAHRENHEIT else value
+        celsius = (value - 32) / 1.8 if readback.get("temperature_unit") == "°F" else value
         assert float(output["climate"]["target_temperature_c"]) == pytest.approx(celsius, abs=0.0001)

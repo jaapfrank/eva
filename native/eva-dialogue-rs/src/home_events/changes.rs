@@ -12,7 +12,8 @@ fn near(attrs: &Obj<'_>, key: &str, target: &Obj<'_>, factor: f64, tolerance: f6
 }
 fn temperature_matches(before: &Obj<'_>, attrs: &Obj<'_>, target: &Obj<'_>) -> PyResult<bool> {
     use super::controls::fahrenheit;
-    let Some(sent_f) = fahrenheit(&get(before, "attributes")?)? else { return Ok(false) };
+    let source = get(before, "attributes")?;
+    let Some(sent_f) = fahrenheit(&source)? else { return Ok(false) };
     let Some(read_f) = fahrenheit(attrs)? else { return Ok(false) };
     if sent_f && !attrs.contains("temperature_unit")? && !attrs.contains("unit_of_measurement")? {
         return Ok(false);
@@ -28,8 +29,22 @@ fn temperature_matches(before: &Obj<'_>, attrs: &Obj<'_>, target: &Obj<'_>) -> P
         return Ok(false);
     }
     let actual = actual.extract::<f64>()?;
-    // Whole-degree Fahrenheit thermostats report the nearest integer.
-    Ok(expected.is_finite() && ((actual - expected).abs() <= 0.01 || read_f && actual == expected.round()))
+    if (actual - expected).abs() <= 0.01 {
+        return Ok(true);
+    }
+    // A precise setpoint must not be confirmed by an unchanged nearby integer.
+    if !read_f || !expected.is_finite() || actual != expected.round() {
+        return Ok(false);
+    }
+    for state in [&source, attrs] {
+        if state.contains("target_temp_step")? {
+            let step = field(state, "target_temp_step")?;
+            if step.is_instance_of::<PyBool>() || step.extract::<f64>().ok() != Some(1.0) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 fn changed(old: &Obj<'_>, new: &Obj<'_>) -> PyResult<bool> {
     if !new.is_truthy()? || new.eq("unknown")? || new.eq("unavailable")? || new.eq(old)? {

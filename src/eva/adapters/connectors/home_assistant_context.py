@@ -131,7 +131,7 @@ class HomeAssistantDeviceContext:
         finally:
             self.disconnect()
 
-    def _read(self, project, *, timeout=2):
+    def _read(self, project, *, timeout: float = 2):
         waiter = threading.Event()
         with self._lock:
             if not self._ready():

@@ -263,7 +263,8 @@ class SmartHomeFastActions:
         catalog = getattr(self._device_context, "catalog", None)
         if callable(catalog):
             try:
-                return catalog(domains, timeout=0.15)
+                rows = catalog(domains, timeout=0.15)
+                return rows if isinstance(rows, list) else None
             except (ConversationConflict, WorkInterrupted):
                 raise
             except (OSError, RuntimeError, ValueError):
