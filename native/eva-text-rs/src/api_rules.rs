@@ -176,7 +176,7 @@ fn fields<'p>(source: &Obj<'p>, names: &[&str]) -> PyResult<Map<'p>> {
 
 #[pyfunction]
 fn api_effect_receipt<'p>(result: &Obj<'p>, expected: &str) -> PyResult<Map<'p>> {
-    if !result.getattr("effect_intent_id")?.str()?.eq(expected)? {
+    if !result.getattr("effect_intent_id")?.str()?.eq(expected) {
         return Err(invalid("effect stop result crossed the requested intent"));
     }
     let out = fields(result, &["disposition", "message", "readback_required"])?;
