@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, native_text, ordinary_length
-from eva.adapters.model.tool_namespaces import direct_tool_hints, phase_catalog, preference_for_turn, presentation_rules
+from eva.adapters.model.tool_namespaces import catalog_question, direct_tool_hints, phase_catalog, preference_for_turn, presentation_rules
 from eva.adapters.model.conditional_goals import goal_tools
 from eva.application.character_style import PRIVATE_FILE, profile_reader, dialogue_direction, has_selected_style, personal_style, resolve_character
 from eva.adapters.model.private_contact import conversation_prompt, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
@@ -755,13 +755,14 @@ class PydanticConversationModel:
         self_context: tuple[str, ...] = (),
         context_archive=None,
     ) -> ConversationModelResult:
-        preferred = preference_for_turn(turn, memory, self._conversation_tool_descriptors, available_actions,
+        view = catalog_question(turn, recent_messages, completed_action, prior_actions)
+        preferred = preference_for_turn(view, memory, self._conversation_tool_descriptors, available_actions,
                                         completed_action, prior_actions, self_context, self._discoverable_action_names)
         token = _PROMPT_COUNT.set(native_text().PromptCount())
         try:
             with direct_tool_hints(preferred or frozenset()):
                 return self._generate_with_catalog(turn, identity, memory, recent_messages, available_actions,
-                    completed_action, prior_actions, self_context, context_archive, preferred)
+                    completed_action, prior_actions, self_context, context_archive, preferred, view)
         finally:
             _PROMPT_COUNT.reset(token)
 
@@ -769,13 +770,12 @@ class PydanticConversationModel:
         self, turn: ConversationTurn, identity: IdentityProfile, memory: PresenceMemory,
         recent_messages: tuple[RecentConversationMessage, ...], available_actions: tuple[str, ...],
         completed_action: ConversationActionReceipt | None, prior_actions: tuple[ConversationActionReceipt, ...],
-        self_context: tuple[str, ...], context_archive, preferred: frozenset[str] | None,
+        self_context: tuple[str, ...], context_archive, preferred: frozenset[str] | None, view: ConversationTurn,
     ) -> ConversationModelResult:
         from eva.application.model_routing import for_request
         self = for_request(self, turn, completed_action, prior_actions)
         local_time = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(self._conversation_timezone)
-        self_context = (*self_context,
-            f"Tijdstip van dit actuele bericht (UTC): {turn.occurred_at}. "
+        self_context = (*self_context, f"Tijdstip van dit actuele bericht (UTC): {turn.occurred_at}. "
             f"Lokale tijd in de ingestelde tijdzone {self._conversation_timezone.key}: {local_time.isoformat()}. "
             f"Vandaag: {local_time.date()}; morgen: {local_time.date() + timedelta(days=1)}; "
             f"overmorgen: {local_time.date() + timedelta(days=2)}. "
@@ -812,7 +812,7 @@ class PydanticConversationModel:
             receipts, available_actions, archived_job=background and archive is not None)
         original_actions = available_actions
         available_actions, discovery_guidance, self_context = phase_catalog(
-            available_actions, self._discoverable_action_names, receipts, preferred, background, self_context, turn)
+            available_actions, self._discoverable_action_names, receipts, preferred, background, self_context, view)
         social = not available_actions and not receipts and self.prefers_tool_free_contact(turn) and memory.recall.projection_version == DEFERRED_MEMORY_PROJECTION
         pydantic_catalog, offer_memory = native_text().model_tools(
             available_actions, action_tools, receipts, not guest and not social,
