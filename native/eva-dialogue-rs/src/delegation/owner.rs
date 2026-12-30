@@ -452,7 +452,100 @@ fn delegation_view<'p>(
     d.set_item("new_model_run_on_resume", true)?;
     Ok(d)
 }
+
+// Database state is read again by the caller after reconciliation. No proof
+// from an earlier generation may authorize a second successor.
+#[pyfunction]
+fn delegation_resume_plan(service:&Obj<'_>,work:&Obj<'_>,operation:&str,corrected:bool,scheduled:bool)
+    ->PyResult<(String,bool,bool,bool)>{
+    let py=work.py();
+    let spec=work.getattr("spec")?;
+    let store=service.getattr("store")?;
+    let id=spec.getattr("work_id")?;
+    let generation=spec.getattr("generation")?.add(1)?;
+    let next=py.import("uuid")?.call_method1("uuid5",(store.getattr("scope")?.getattr("installation_id")?,
+        format!("{id}:{generation}")))?;
+    let next=format!("work:eva-resume:{next}");
+    if !spec.get_type().is(&py.import(CONTRACT)?.getattr("DelegatedDigitalWorkSpec")?){
+        return Ok((next,false,false,false))
+    }
+    let stopped=work.getattr("state")?.eq("stopped")?;
+    let mut confirmed=false;
+    if corrected&&operation=="resume"&&stopped&&!work.getattr("stop_requested_at")?.is_none()
+        &&work.getattr("lease_owner")?.is_none()&&work.getattr("lease_expires_at")?.is_none(){
+        let notes=py.import("eva.adapters.postgres.work_corrections")?.call_method1(
+            "work_corrections",(store.getattr("_engine")?,&spec))?;
+        for note in notes.try_iter()?{
+            if get(&note?,"work_id")?.eq(&id)?{confirmed=true;break}
+        }
+    }
+    let needs_proof=!confirmed&&(uncertain(work)?||(stopped&&!work.getattr("call_id")?.is_none()));
+    let reads=needs_proof&&operation=="resume"&&stopped&&!scheduled&&!corrected;
+    Ok((next,confirmed,needs_proof,reads))
+}
+
+#[pyfunction]
+fn delegation_successor<'p>(service:&Obj<'p>,previous:&Obj<'p>,next:&Obj<'p>,created:&Obj<'p>)->PyResult<Obj<'p>>{
+    let py=service.py();
+    let spec=previous.getattr("spec")?;
+    let research=spec.is_instance(&py.import("eva.contracts.delegated_work")?.getattr("DelegatedResearchSpec")?)?;
+    let digital=spec.is_instance(&py.import(CONTRACT)?.getattr("DelegatedDigitalWorkSpec")?)?;
+    let args=attrs(&spec,&["episode_id","task"])?;
+    args.set_item("work_id",next)?;
+    args.set_item("generation",spec.getattr("generation")?.add(1)?)?;
+    args.set_item("parent_task_id",spec.getattr("work_id")?)?;
+    for key in ["owner_principal_id","principal_binding_id"]{
+        args.set_item(key,service.getattr(key)?.str()?)?
+    }
+    let mut timeout=300;
+    let builder=if digital{
+        let profile=service.getattr("digital_profile")?;
+        if profile.is_none(){return owner_error(py,"digital work resume requires its configured profile")}
+        args.set_item("source",wire(&spec.getattr("source")?)?)?;
+        for key in ["source_ingress_sha256","execution_id","grant"]{
+            args.set_item(key,spec.getattr(key)?)?
+        }
+        timeout=profile.getattr("timeout_seconds")?.extract::<i64>()?;
+        profile.getattr("build_spec")?
+    }else if research{
+        let profile=service.getattr("research_profile")?;
+        if profile.is_none(){return owner_error(py,"research resume requires its configured profile")}
+        args.set_item("research",spec.getattr("research")?.call_method0("to_payload")?)?;
+        profile.getattr("build_spec")?
+    }else{
+        py.import("eva.bootstrap.delegated_work_owner_service")?.getattr("build_unadmitted_delegated_work_spec")?
+    };
+    args.set_item("created_at",created)?;
+    let duration=py.import("datetime")?.call_method("timedelta",(),Some(&dict!(py,"seconds"=>timeout)))?;
+    args.set_item("deadline",created.add(duration)?)?;
+    builder.call((),Some(&args))
+}
+
+#[pyfunction]
+fn delegation_resume_outcome<'p>(work:&Obj<'p>,corrected:bool,evidence:&Obj<'p>,disposition:&Obj<'p>)->PyResult<Dict<'p>>{
+    let unknown=if !evidence.is_none(){false}
+        else if uncertain(work)?{true}
+        else if work.getattr("state")?.eq("stopped")?&&!work.getattr("call_id")?.is_none(){
+            let usage=work.getattr("usage")?;
+            corrected||usage.is_none()||usage.getattr("measurement")?.ne("measured")?
+                ||usage.getattr("completed_model_responses")?.ne(1)?
+        }else{false};
+    let msg=if disposition.eq("already_present")?{
+        "Gebruik de voortgang van de bestaande hervatting. Er is geen extra poging gestart."
+    }else if evidence.is_truthy()?&&get(evidence,"kind")?.eq("verified_reads_before_stop")?{
+        "Ga verder met de gecontroleerde leesresultaten van vóór de stop. Controleer of ze nog actueel zijn."
+    }else{
+        "Een nieuwe begrensde poging. De eerdere uitvoering en het verbruik blijven bewaard."
+    };
+    let out=dict!(work.py(),"prior_outcome_unknown"=>unknown,"guidance"=>msg);
+    if !evidence.is_none(){out.set_item("recovery",evidence)?}
+    Ok(out)
+}
+
 register!(
+    delegation_resume_plan,
+    delegation_successor,
+    delegation_resume_outcome,
     delegation_available,
     delegation_identity,
     delegation_active,

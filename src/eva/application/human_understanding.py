@@ -1,21 +1,17 @@
 """Typed provisional learning records carried by existing conversation memory."""
 from __future__ import annotations
 
-import hashlib
-import json
+import hashlib as hashlib
 from typing import Any
 
 from eva.application.memory import ConversationMemoryDocument
 from eva.application.task_runtime import engine
-from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+# Native person projection uses both hashlib and the canonical encoder here.
+from eva.contracts.canonical_json import canonical_json_bytes as canonical_json_bytes, canonical_sha256
 
 CONTENT_PREFIX = "Eva human understanding v1\n"
 EVIDENCE_PREFIX = "human-understanding:"
 MAX_LEARNING_RECORDS = 8
-_ARGUMENT_FIELDS = frozenset({
-    "kind", "interpretation", "uncertainty_reason", "review_at", "outcome",
-    "previous_source_ref", "previous_evidence_ref",
-})
 
 
 def validate_feedback_application(value, *, source=None):
@@ -36,19 +32,7 @@ def _record(payload: object) -> dict[str, Any]:
 
 def parse_human_understanding_record(content: str, *, evidence_ref: str) -> dict[str, Any]:
     """Parse exact canonical source bytes; extraction text is never a record."""
-    if (not isinstance(content, str) or not content.startswith(CONTENT_PREFIX)
-            or len(content.encode("utf-8")) > 16384
-            or not is_human_understanding_reference(evidence_ref)):
-        raise ValueError("learning source envelope differs")
-    try:
-        payload = _record(json.loads(content[len(CONTENT_PREFIX):]))
-    except (TypeError, json.JSONDecodeError):
-        raise ValueError("learning source JSON differs") from None
-    encoded = canonical_json_bytes(payload)
-    if (content != CONTENT_PREFIX + encoded.decode("utf-8")
-            or evidence_ref != EVIDENCE_PREFIX + hashlib.sha256(encoded).hexdigest()):
-        raise ValueError("learning source bytes or evidence hash differ")
-    return payload
+    return engine().learning_parse(content, evidence_ref, CONTENT_PREFIX)
 
 
 def human_understanding_document_id(*, tenant_id: str, installation_id: str,
@@ -63,33 +47,31 @@ def build_human_understanding_document(turn, arguments: dict[str, Any], *,
                                       retention_until: str | None = None,
                                       replay_version: int | None = None) -> ConversationMemoryDocument:
     """Bind model meaning to the current real private ingress and host-owned scope."""
-    if (turn.audience.kind != "private_person"
-            or turn.audience.principal_id != turn.principal_id
-            or turn.observation_binding is not None
-            or not isinstance(arguments, dict) or arguments.keys() != _ARGUMENT_FIELDS):
-        raise ValueError("learning arguments or private source scope differ")
-    from eva.application.preference_feedback import local_preference
+    return prepare_human_understanding_document(
+        turn, arguments, retention_until=retention_until, replay_version=replay_version,
+    )[0]
+
+
+def prepare_human_understanding_document(
+    turn, arguments: dict[str, Any], *, retention_until: str | None = None,
+    replay_version: int | None = None,
+) -> tuple[ConversationMemoryDocument, dict[str, Any]]:
+    """Return the validated record with the document so admission need not parse its own output."""
     version = 2 if replay_version is None else replay_version
-    if version == 2 and local_preference(turn.text, arguments["kind"]):
-        raise ValueError("one-off adjustment is outside lasting person context")
-    payload = _record({
-        **arguments, "version": version, "recorded_at": _timestamp(turn.occurred_at),
-        "source_text_sha256": hashlib.sha256(turn.text.encode("utf-8")).hexdigest(),
-    })
-    encoded = canonical_json_bytes(payload)
-    evidence_ref = EVIDENCE_PREFIX + hashlib.sha256(encoded).hexdigest()
-    return ConversationMemoryDocument(
+    record, content, evidence_ref = engine().learning_document(turn, arguments, version, CONTENT_PREFIX)
+    document = ConversationMemoryDocument(
         tenant_id=turn.tenant_id, installation_id=turn.installation_id,
         principal_id=turn.principal_id, conversation_id=turn.conversation_id,
         document_id=human_understanding_document_id(
             tenant_id=turn.tenant_id, installation_id=turn.installation_id,
             principal_id=turn.principal_id, conversation_id=turn.conversation_id,
             source_ref=turn.message_id, evidence_ref=evidence_ref),
-        content=CONTENT_PREFIX + encoded.decode("utf-8"),
+        content=content,
         occurred_at=turn.occurred_at, source_ref=turn.message_id, evidence_ref=evidence_ref,
         privacy_class="confidential", trust="model_inference_unconfirmed",
         audience=turn.audience, project_id=turn.project_id, retention_until=retention_until,
     )
+    return document, record
 
 
 def validate_human_understanding_context(context: object, *, source_ref: str,

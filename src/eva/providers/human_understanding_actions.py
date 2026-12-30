@@ -10,7 +10,10 @@ from eva.application.background_execution import authorize_background_dispatch, 
 from eva.application.conversation import ConversationActionCall, ConversationActionReceipt, ConversationActionInputRejected, ConversationConflict, ConversationToolDescriptor
 from eva.application.guest_conversation import guest_turn
 from eva.application.preference_feedback import local_preference
-from eva.application.human_understanding import build_human_understanding_document, parse_human_understanding_record, MAX_LEARNING_RECORDS
+from eva.application.human_understanding import (
+    MAX_LEARNING_RECORDS, build_human_understanding_document, parse_human_understanding_record,
+    prepare_human_understanding_document,
+)
 from eva.application.memory import RecallCurrentFacts
 from eva.contracts.canonical_json import canonical_sha256
 
@@ -111,13 +114,14 @@ class HumanUnderstandingActions:
     def _validate(self, turn, call, reader, query, now, *, replay_version=None):
         if call.name != ACTION:
             raise ConversationConflict("learning action differs")
-        if replay_version is None and local_preference(turn.text, call.arguments.get("kind")):
-            raise ConversationActionInputRejected(("learning_record",),
-                prompt="Pas dit direct toe binnen de bedoelde situatie. Bewaar geen vaste persoonsvoorkeur.")
         try:
-            doc = build_human_understanding_document(turn, call.arguments, replay_version=replay_version)
-            record = parse_human_understanding_record(doc.content, evidence_ref=doc.evidence_ref)
+            doc, record = prepare_human_understanding_document(turn, call.arguments, replay_version=replay_version)
+            if len(doc.content.encode("utf-8")) > 16384:
+                raise ValueError("learning source envelope differs")
         except ValueError:
+            if replay_version is None and local_preference(turn.text, call.arguments.get("kind")):
+                raise ConversationActionInputRejected(("learning_record",),
+                    prompt="Pas dit direct toe binnen de bedoelde situatie. Bewaar geen vaste persoonsvoorkeur.") from None
             raise ConversationActionInputRejected(("learning_record",),
                 prompt="Gebruik geldige voorlopige leerrecordvelden en de echte bronverwijzingen.") from None
         if record["previous_source_ref"] is not None:

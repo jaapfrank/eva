@@ -1,5 +1,6 @@
 //! Private school projection and Telegram reports. Keep portal order for full
 //! reports. Unknown dates remain available but never outrank a verified date.
+mod recurrence;
 use super::Obj;
 use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
@@ -17,6 +18,7 @@ const TEST: &str = r"(?i)\b(toets|proefwerk|overhoring|so|pw|tentamen|examen)\b"
 const CLOCK: &str = r"\s([01]?[0-9]|2[0-3])[:.]([0-5][0-9])(?:\s*[-–]\s*(?:[01]?[0-9]|2[0-3])[:.][0-5][0-9])?$";
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    recurrence::register(m)?;
     m.add_function(wrap_pyfunction!(school_active_student, m)?)?;
     m.add_function(wrap_pyfunction!(school_grades, m)?)?;
     m.add_function(wrap_pyfunction!(school_facts, m)?)?;
@@ -144,14 +146,21 @@ impl<'p> Calendar<'p> {
 
     fn upcoming(&self, rows: &[Obj<'p>], limit: usize, work: bool) -> PyResult<Vec<Obj<'p>>> {
         let (mut dated, mut unknown) = (Vec::new(), Vec::new());
+        let mut dates = BTreeMap::new();
         for row in rows {
-            match self.parse(&row.get_item("when")?)? {
-                Some(key) if key >= (self.today, self.minute) => dated.push((key, row.clone())),
-                None if unknown.len() < limit => {
-                    let copy = row.call_method0("copy")?;
-                    copy.set_item("date_unverified", true)?;
-                    unknown.push(copy);
+            let when = row.get_item("when")?;
+            let label = when.extract::<String>()?;
+            let parsed = match dates.get(&label) {
+                Some(parsed) => *parsed,
+                None => {
+                    let parsed = self.parse(&when)?;
+                    dates.insert(label, parsed);
+                    parsed
                 }
+            };
+            match parsed {
+                Some(key) if key >= (self.today, self.minute) => dated.push((key, row.clone())),
+                None if unknown.len() < limit => unknown.push(row),
                 _ => {}
             }
         }
@@ -164,7 +173,13 @@ impl<'p> Calendar<'p> {
                 }
             }
         }
-        Ok(dated.into_iter().map(|r| r.1).chain(unknown).take(limit).collect())
+        let mut shown: Vec<_> = dated.into_iter().take(limit).map(|r| r.1).collect();
+        for row in unknown.into_iter().take(limit.saturating_sub(shown.len())) {
+            let copy = row.call_method0("copy")?;
+            copy.set_item("date_unverified", true)?;
+            shown.push(copy);
+        }
+        Ok(shown)
     }
 
     fn line(&self, row: &Obj<'_>, work: bool, short: bool) -> PyResult<String> {

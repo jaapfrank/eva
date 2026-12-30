@@ -6,9 +6,8 @@ from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-import hashlib
 import re
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import distinct_on
@@ -16,8 +15,8 @@ from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.memory_outbox import (
-    PostgresMemoryOutbox, memory_event_parts, memory_retain_records,
-    conversation_memory_document_from_outbox_data,
+    conversation_memory_document_from_outbox_data as conversation_memory_document_from_outbox_data,
+    memory_event_parts, memory_retain_records,
 )
 from eva.adapters.postgres.operational_timeline import (
     CheckpointState,
@@ -138,6 +137,16 @@ class PostgresOwnerMemorySources:
         self._check_reference(values)
         return self._read(now=now, limit=1, _reference_lookup=values,
                           _recent_private_exchanges=recent_private_exchange)
+
+    def document_references(self, references, *, now):
+        """One current owner snapshot, same newest proof per triple as document_reference."""
+        if not isinstance(references, tuple) or not 1 <= len(references) <= 50:
+            raise ValueError("private memory reference limit is invalid")
+        for ref in references:
+            self._check_reference(ref)
+        keys = tuple(dict.fromkeys(references))
+        by_key = self._read(now=now, limit=len(keys), _reference_batch=keys)
+        return tuple(by_key.get(ref) for ref in references)
 
     def current_day_documents(self, references, *, now):
         """Recheck up to three exact sources together, in the caller's order."""
@@ -424,7 +433,7 @@ class PostgresOwnerMemorySources:
               selected_refs=None, selected_query: RecallCurrentFacts | None = None,
               _connection=None, _learning_document: bool = False,
               _follow_learning_revisions: bool = True, _recent_learning: bool = False,
-              _reference_lookup=None, _day_references=None, _recent_private_exchanges: bool = False,
+              _reference_lookup=None, _reference_batch=None, _day_references=None, _recent_private_exchanges: bool = False,
               _verified_auth=None, _channel_through: str | None = None, _day_terms=()):
         cursor = memory_source_page_request(limit, before)
         if now.tzinfo is None or now.utcoffset() != timedelta(0) or now.microsecond:
@@ -699,12 +708,13 @@ class PostgresOwnerMemorySources:
                     if not cand_ids:
                         return ()
                     query = query.where(e.event_id.in_(cand_ids))
-                if _day_references is not None:
-                    query = self._latest_reference_rows(query, _day_references)
+                keys = _reference_batch or _day_references
+                if keys is not None:
+                    query = self._latest_reference_rows(query, keys)
                 elif selected_refs is None:
                     query = query.order_by(e.occurred_at.desc(), e.event_id.desc())
                 # Only pagination and duplicate detection need a look-ahead row.
-                paged = (not _recent_private_exchanges and selected_refs is None and source_id is None
+                paged = (_reference_batch is None and not _recent_private_exchanges and selected_refs is None and source_id is None
                          and context_conversations is None and _reference_lookup is None and history_query is None)
                 count = limit + int(_learning_document or paged)
                 rows = conn.execute(query.limit(count)).all()
@@ -716,6 +726,9 @@ class PostgresOwnerMemorySources:
                     self, row, owners, alias, stamp, _recent_private_exchanges, bool(_day_terms),
                     selected_query, selected_refs, _recent_learning,
                 )) for row in rows[:limit]]
+                if _reference_batch is not None:
+                    return {(doc.principal_id, doc.source_ref, doc.evidence_ref): (str(row.event_id), doc, state)
+                            for row, doc, state, _ in checked}
                 # Limit lookups to actual compacted ingresses. Both positive and
                 # negative results are valid only inside this REPEATABLE READ.
                 needed = {(doc.principal_id, doc.source_ref, "conversation-reply:" + doc.source_ref)
@@ -852,11 +865,11 @@ def _erased_memory_status_source(data: dict):
         raise PeopleMemoryOverviewError(str(error)) from error
     # The status projection additionally requires canonical UTC spellings.
     occurred = _memory_status_timestamp(data["occurred_at"])
-    _memory_status_timestamp(proof["erased_at"])
+    erased_at = _memory_status_timestamp(proof["erased_at"])
     if "content_compaction" in data:
         # The compaction identity hash predates the later erasure marker.
         return compacted_private_memory_source_from_data({key: value for key, value in data.items()
-                                                         if key != "content_erasure"})
+                                                         if key != "content_erasure"}), erased_at
     if "audience" in data:
         audience = memory_audience_from_wire(data["audience"])
     elif data["conversation_id"].startswith("telegram:-"):
@@ -873,7 +886,7 @@ def _erased_memory_status_source(data: dict):
     if data.get("retention_until") is not None:
         _memory_status_timestamp(data["retention_until"])
     return _ErasedMemoryStatusSource(data["tenant_id"], data["installation_id"], data["document_id"], mode,
-                                     data["principal_id"], audience)
+                                     data["principal_id"], audience), erased_at
 
 
 class PostgresPeopleMemoryOverview:
@@ -1108,17 +1121,7 @@ class PostgresPeopleMemoryOverview:
         if len(events) < 2 or events[-1].event_type != "MEMORY_RETAIN_RESULT_RECONCILED":
             return False
         try:
-            for event in events:
-                self._event_data(event)
-            document = conversation_memory_document_from_outbox_data(self._event_data(events[0]))
-            digest = (document.content_compaction.content_sha256 if isinstance(document, CompactedPrivateMemorySource)
-                      else hashlib.sha256(document.content.encode()).hexdigest())
-            operation_id = str(uuid5(NAMESPACE_URL, document.document_id))
-            if (events[0].event_type != "MEMORY_RETAIN_QUEUED"
-                    or document.tenant_id != self._tenant_id or document.installation_id != self._installation_id
-                    or state.thread_id != PostgresMemoryOutbox._thread_id(document.document_id)
-                    or any(event.operation_id != operation_id for event in events)):
-                return False
+            document, _, digest, _, _, _ = memory_engine().retention_status_source(self, state, events, True)
             self._validate_closed_reconciliation(document, digest, events)
             return True
         except Exception:
@@ -1128,38 +1131,17 @@ class PostgresPeopleMemoryOverview:
         self, state: CheckpointState, events: tuple[TimelineEvent, ...]
     ) -> MemoryFlowState:
         first = events[0]
-        queued_data = self._event_data(first)
+        document, queued_data, source_content_sha256, source_payload_sha256, erased_at, has_closed = (
+            memory_engine().retention_status_source(self, state, events, False)
+        )
         erasure = queued_data.get("content_erasure")
-        if erasure is not None and not isinstance(erasure, dict):
-            raise PeopleMemoryOverviewError("erased memory source proof differs")
-        document = (_erased_memory_status_source(queued_data) if erasure is not None
-                    else conversation_memory_document_from_outbox_data(queued_data))
-        source_content_sha256 = (None if isinstance(document, _ErasedMemoryStatusSource) else
-            document.content_compaction.content_sha256
-            if isinstance(document, CompactedPrivateMemorySource)
-            else hashlib.sha256(document.content.encode()).hexdigest())
-        source_payload_sha256 = (None if isinstance(document, _ErasedMemoryStatusSource) else
-            document.content_compaction.source_payload_sha256
-            if isinstance(document, CompactedPrivateMemorySource) else canonical_sha256(queued_data))
-        operation_id = str(uuid5(NAMESPACE_URL, document.document_id))
-        if (
-            first.event_type != "MEMORY_RETAIN_QUEUED"
-            or document.tenant_id != self._tenant_id
-            or document.installation_id != self._installation_id
-            or state.thread_id
-            != f"memory-retain:{hashlib.sha256(document.document_id.encode()).hexdigest()}"
-            or any(event.operation_id != operation_id for event in events)
-        ):
-            raise PeopleMemoryOverviewError("memory retention admission is malformed")
         self._require_event_state(
             first, phase="memory_queued", status="active", retry_count=0
         )
 
         # Reuse the outbox proof validator. Unlike the repair tool, the live
         # overview may never accept an ordering defect as evidence of success.
-        has_closed = any(event.event_type == "MEMORY_RETAIN_RESULT_RECONCILED" for event in events)
         records = memory_retain_records(events, queued_data) if has_closed else []
-        erased_at = _memory_status_timestamp(erasure["erased_at"]) if erasure is not None else None
         try:
             proof = memory_engine().memory_prefix(
                 self._timeline, events, first.payload["checkpoint"], records,

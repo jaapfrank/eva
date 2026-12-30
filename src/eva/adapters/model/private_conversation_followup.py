@@ -36,10 +36,37 @@ def allowed_followup(arguments: dict[str, Any], contact_allowed: bool, *, contex
     return native_text().review_allowed(arguments, contact_allowed, context, revisit)
 
 
+def _limit_followup_tools(body, *, may_schedule: bool) -> None:
+    """Describe only choices accepted by allowed_followup. Keep all required keys."""
+    tools = body.get("tools", ())
+    if len(tools) != 1 or tools[0].get("name") != "submit_sensory_decision":
+        return  # Standalone context previews carry no decision tool.
+    tool = tools[0]
+    params = tool["parameters"]
+    fields = params["properties"].copy()
+    fields["initiative"] = {"type": "null"}
+    fields["feedback_application"] = {"type": "null"}
+    fields["disposition"] = dict(fields["disposition"], description="Volg de contactgrens voor deze afweging.")
+    fields["reason"] = dict(fields["reason"], description="Korte afweging zonder privégegevens of verborgen redeneerketen.")
+    fields["urgency"] = dict(fields["urgency"], description="0 bij silence, 1 bij respond.")
+    if may_schedule:
+        attention = fields["next_attention"]
+        fields["next_attention"] = dict(
+            attention, description="Alleen bij silence een passend moment vóór review_until, anders null.",
+            properties=dict(attention["properties"], source_event_id={"type": "null"}),
+        )
+    else:
+        fields["next_attention"] = {"type": "null"}
+    body["tools"] = [dict(tool, description="Beslis of één kort privébericht past. Geen nieuw werk.",
+                          parameters=dict(params, properties=fields))]
+
+
 def prepare_followup(body: dict[str, Any], name: str, character: str, contact_allowed: bool,
                      context: dict | None, *, revisit=False) -> None:
     native_text().review_prepare(body, name, character, contact_allowed, context, revisit, False)
+    _limit_followup_tools(body, may_schedule=contact_allowed and not revisit)
 
 
 def prepare_family_contact(body, name, character, context, *, revisit=False):
     native_text().review_prepare(body, name, character, False, context, revisit, True)
+    _limit_followup_tools(body, may_schedule=not revisit and "review_until" in context["family_moment"])

@@ -84,7 +84,7 @@ fn retention_reference_keys(edges: &Bound<'_, PyDict>) -> PyResult<Vec<Ref>> {
     Ok(keys.into_iter().collect())
 }
 
-fn verify<'p>(
+pub(in crate::retention) fn verify<'p>(
     api: &Obj<'p>,
     row: &Obj<'p>,
     payload: &str,

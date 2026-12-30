@@ -6,6 +6,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from eva.application.task_runtime import engine
+
 if TYPE_CHECKING:
     from eva.adapters.connectors.telegram import TelegramProactiveDelivery
     from eva.adapters.postgres.delegated_work_delivery import PostgresDelegatedWorkDeliveryStore
@@ -13,27 +15,7 @@ if TYPE_CHECKING:
 
 def result_messages(work_id: str, output: str, outcome: str = "completed") -> tuple[str, ...]:
     """Keep the complete saved result, including sources, within transport bounds."""
-    if not output.strip() or len(output.encode('utf-8')) > 65_536:
-        raise ValueError('saved result is outside its contract')
-    if not work_id.strip() or len(work_id) > 240:
-        raise ValueError('work identity is outside its contract')
-    # Telegram counts UTF-16 units. Reserving 1096 units covers the bounded
-    # identity, part label and non-BMP characters without cutting code points.
-    pieces: list[str] = []
-    part: list[str] = []
-    units = 0
-    for character in output:
-        size = 2 if ord(character) > 0xFFFF else 1
-        if units + size > 3000:
-            pieces.append(''.join(part))
-            part, units = [], 0
-        part.append(character)
-        units += size
-    if part:
-        pieces.append(''.join(part))
-    # Recipient, work identity, outcome and receipt remain bound internally.
-    # A chat message is Eva's saved answer, not an operations envelope.
-    return tuple(pieces)
+    return engine().delegation_messages(work_id, output)
 
 
 class DelegatedWorkDeliveryWorker:
@@ -76,26 +58,22 @@ class DelegatedWorkDeliveryWorker:
             result = authorize()
             if result is None or result.operation_id != claim.operation_id:
                 raise RuntimeError('delivery authorization changed')
-            if artifact is not None:
-                current = authorize()
-                if current != result or self._clock() >= claim.deadline:
-                    raise RuntimeError('delivery authorization expired or changed')
-                receipt = self._delivery.deliver_document(
-                    result.output, expected_chat_id=result.destination.chat_id,
-                    reply_to_message_id=result.destination.telegram_message_id,
-                )
-                return self._record_receipt(claim, receipt)
-            messages = result_messages(claim.work_id, result.output, result.outcome)
-            for message in messages:
-                # Every part rechecks authority; a changed pairing cannot receive
-                # the remainder of a result belonging to the previous person.
-                current = authorize()
-                if (current is None or current != result or self._clock() >= claim.deadline):
-                    raise RuntimeError('delivery authorization expired or changed')
-                receipt = self._delivery.deliver_text(
-                    message, expected_chat_id=result.destination.chat_id,
-                    reply_to_message_id=result.destination.telegram_message_id,
-                )
+            if artifact is None:
+                parts = result_messages(claim.work_id, result.output, result.outcome)
+                send = self._delivery.deliver_text
+            else:
+                parts = (result.output,)
+                send = self._delivery.deliver_document
+
+            receipt = None
+            for part in parts:
+                # The initial read binds the payload. Every individual send,
+                # including a document, requires a fresh route and lease.
+                engine().delegation_send_guard(claim, result, authorize(), self._clock)
+                receipt = send(part, expected_chat_id=result.destination.chat_id,
+                               reply_to_message_id=result.destination.telegram_message_id)
+            if receipt is None:
+                raise RuntimeError("delivery receipt missing")
             # All parts have verified provider receipts. The final receipt closes
             # this result; a crash before this commit stays ambiguous, never replayed.
             return self._record_receipt(claim, receipt)

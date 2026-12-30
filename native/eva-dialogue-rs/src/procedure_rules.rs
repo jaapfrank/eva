@@ -564,7 +564,18 @@ fn procedure_replay<'p>(data: &Obj<'p>, events: &Obj<'p>, phase: &Obj<'p>) -> Py
     Ok(None)
 }
 
+mod references;
+mod household;
+fn hex_str(value:&str)->bool{
+    value.len()==64&&value.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))
+}
+fn hex_digest(value:&Obj<'_>)->bool{value.extract::<&str>().is_ok_and(hex_str)}
+fn sha_bytes<'p>(value:&Obj<'p>)->PyResult<Obj<'p>>{
+    value.py().import("hashlib")?.call_method1("sha256",(value,))?.call_method0("hexdigest")
+}
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    references::register(m)?;
+    household::register(m)?;
     macro_rules! expose {
         ($($f:ident),* $(,)?)=>{$(m.add_function(wrap_pyfunction!($f,m)?)?;)*}
     }

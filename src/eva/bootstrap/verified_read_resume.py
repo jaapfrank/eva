@@ -7,10 +7,6 @@ from eva.application.conversation import ConversationConflict, ConversationStopp
 from eva.application.task_runtime import engine as task_engine
 
 
-def _verified_read(timeline, source, namespace, slot):
-    return task_engine().delegation_read(timeline, source, namespace, slot)
-
-
 def reconcile_stopped_reads(service, work):
     # Counters are per attempt, journals per execution. Never use a later
     # attempt's count to vouch for a whole chain of earlier attempts.

@@ -8,6 +8,7 @@ const PEOPLE: &str = "eva.adapters.postgres.people_memory_overview";
 type Ref = (String, String, String);
 type Edges = HashMap<Ref, Option<BTreeSet<(String, String)>>>;
 mod private;
+pub(super) use private::verify;
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     private::register(m)?;
     m.add_function(wrap_pyfunction!(retention_successors, m)?)?;

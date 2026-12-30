@@ -459,7 +459,107 @@ fn delegation_finish<'p>(
     }
     Ok(Some((phase, data.clone())))
 }
+
+// The owner binding row is locked before this check. Read the stored
+// destination only after rejecting foreign and expired work.
+#[pyfunction]
+fn delegation_retained(work:&Obj<'_>,owner:&Obj<'_>,binding:&Obj<'_>,now:&Obj<'_>)->PyResult<()>{
+    let spec=work.getattr("spec")?;
+    if spec.getattr("audience")?.ne("private")?
+        ||spec.getattr("owner_principal_id")?.ne(owner.str()?)?
+        ||spec.getattr("principal_binding_id")?.ne(binding.str()?)?{
+        return failure(work.py(),"eva.adapters.postgres.delegated_work","DelegatedWorkNotFound","delegated work is absent")
+    }
+    if work.getattr("retention_until")?.le(now)?{
+        return invalid("private completion result retention has expired")
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn delegation_delivery<'p>(work:&Obj<'p>,destination:&Obj<'p>,artifact_id:&Obj<'p>,artifact:&Obj<'p>)->PyResult<Option<Obj<'p>>>{
+    let py=work.py();
+    let module=py.import(MODULE)?;
+    let spec=work.getattr("spec")?;
+    let (result,output,outcome)=if artifact_id.is_none(){
+        let result=module.call_method1("delivery_outcome",(work,))?;
+        if destination.is_none()||result.is_none(){return Ok(None)}
+        let state=if result.is_instance(&module.getattr("WorkFailureNotice")?)?{
+            result.getattr("state")?
+        }else{PyString::new(py,"completed").into_any()};
+        let output=result.getattr("output")?;
+        (result,output,state)
+    }else{
+        let result=work.getattr("result")?;
+        if result.is_none()||!matches!(work.getattr("state")?.extract::<&str>().ok(),Some("succeeded"|"verified"))
+            ||!work.getattr("stop_requested_at")?.is_none()||destination.is_none()
+            ||artifact.is_none()||artifact.getattr("sha256")?.ne(artifact_id)?{
+            return invalid("saved result delivery binding changed")
+        }
+        (result,artifact.getattr("output")?,PyString::new(py,"completed").into_any())
+    };
+    let digest=canonical(&result.call_method0("to_payload")?)?;
+    Ok(Some(module.call_method1("AuthorizedWorkDelivery",
+        (destination,spec.getattr("work_id")?,spec.getattr("sha256")?,digest,output,outcome,artifact_id))?))
+}
+
+#[pyfunction]
+fn delegation_document<'p>(work_id:&Obj<'p>,result:&Obj<'p>,authority:&Obj<'p>,owner:&Obj<'p>,binding:&Obj<'p>,now:&Obj<'p>)->PyResult<Option<Obj<'p>>>{
+    if result.is_none(){return Ok(None)}
+    let py=result.py();
+    let route=result.getattr("binding")?;
+    if route.get_item("owner_principal_id")?.ne(owner.str()?)?
+        ||route.get_item("principal_binding_id")?.ne(binding.str()?)?{
+        return invalid("document completion owner differs")
+    }
+    if !authority.call_method1("accepts_route",(&route,))?.is_truthy()?{return Ok(None)}
+    let module=py.import(MODULE)?;
+    let destination=module.getattr("PrivateWorkDestination")?.call_method1("from_payload",(route.get_item("destination")?,))?;
+    if destination.getattr("owner_principal_id")?.ne(owner)?||destination.getattr("principal_binding_id")?.ne(binding)?{
+        return invalid("document completion destination owner differs")
+    }
+    authority.call_method("validate",(&destination,),Some(&dict!(py,"now"=>now)))?;
+    Ok(Some(module.call_method1("AuthorizedWorkDelivery",(destination,work_id,result.getattr("definition_sha256")?,
+        result.getattr("result_sha256")?,result.getattr("output")?,result.getattr("outcome")?))?))
+}
+
+// Split on Unicode scalar boundaries. The channel limit counts UTF-16 units,
+// while the immutable stored result contract bounds UTF-8 bytes.
+#[pyfunction]
+fn delegation_messages<'p>(py:Python<'p>,work_id:&str,output:&str)->PyResult<Bound<'p,PyTuple>>{
+    if output.trim().is_empty()||output.len()>65536{return invalid("saved result is outside its contract")}
+    if work_id.trim().is_empty()||work_id.chars().count()>240{return invalid("work identity is outside its contract")}
+    let mut pieces=Vec::new();
+    let mut start=0;
+    let mut units=0;
+    for (i,c) in output.char_indices(){
+        let size=c.len_utf16();
+        if units+size>3000{
+            pieces.push(&output[start..i]);
+            start=i;
+            units=0;
+        }
+        units+=size;
+    }
+    pieces.push(&output[start..]);
+    PyTuple::new(py,pieces)
+}
+
+#[pyfunction]
+fn delegation_send_guard(claim:&Obj<'_>,expected:&Obj<'_>,current:&Obj<'_>,clock:&Obj<'_>)->PyResult<()>{
+    if current.is_none()||current.ne(expected)?||current.getattr("operation_id")?.ne(claim.getattr("operation_id")?)?
+        ||clock.call0()?.ge(claim.getattr("deadline")?)?{
+        return Err(PyRuntimeError::new_err("delivery authorization expired or changed"))
+    }
+    Ok(())
+}
+
 register!(
+    delegation_retained,
+    delegation_delivery,
+    delegation_document,
+    delegation_messages,
+    delegation_send_guard,
     delegation_destination,
     delegation_message,
     delegation_current,

@@ -6,7 +6,7 @@ const RECORD:&[&str] = &["kind","interpretation","uncertainty_reason","review_at
     "previous_source_ref","previous_evidence_ref","version","source_text_sha256","recorded_at"];
 
 pub(super) fn register(m:&Bound<'_,PyModule>) -> PyResult<()> {
-    expose!(m, learning_feedback, learning_reference, learning_timestamp, learning_record,
+    expose!(m, learning_document, learning_parse, learning_feedback, learning_reference, learning_timestamp, learning_record,
         learning_context, learning_entry, current_learning_chain);
     Ok(())
 }
@@ -182,4 +182,49 @@ fn learning_entry<'p>(fact:&Obj<'p>, head:&Obj<'p>, now:&Obj<'p>) -> PyResult<Ob
     let review=r.get_item("review_at")?;
     out.set_item("review_due",!review.is_none() && matches!(string(&r.get_item("outcome")?).as_str(),"open"|"unknown") && review.le(now)?)?;
     Ok(out.into_any())
+}
+
+// The same canonical bytes are used for both newly constructed records and
+// verification of existing journal entries, including version-one replays.
+fn learning_bytes(record: &Obj<'_>) -> PyResult<(String, String)> {
+    let py = record.py();
+    let encoded = py.import("eva.contracts.canonical_json")?.call_method1("canonical_json_bytes", (record,))?;
+    let evidence = py.import("hashlib")?.call_method1("sha256", (&encoded,))?.call_method0("hexdigest")?;
+    Ok((encoded.call_method0("decode")?.extract()?, format!("{PREFIX}{evidence}")))
+}
+
+#[pyfunction]
+fn learning_parse<'p>(content: &Obj<'p>, evidence: &Obj<'p>, prefix: &str) -> PyResult<Obj<'p>> {
+    let raw = content.extract::<&str>().ok().filter(|s| s.len() <= 16384 && learning_reference(evidence))
+        .and_then(|s| s.strip_prefix(prefix))
+        .ok_or_else(|| PyValueError::new_err("learning source envelope differs"))?;
+    let value = content.py().import("json")?.call_method1("loads", (raw,))
+        .map_err(|_| PyValueError::new_err("learning source JSON differs"))?;
+    let record = learning_record(&value)?;
+    let (encoded, expected) = learning_bytes(&record)?;
+    require(raw == encoded && evidence.eq(expected)?, "learning source bytes or evidence hash differ")?;
+    Ok(record)
+}
+
+#[pyfunction]
+fn learning_document<'p>(
+    turn: &Obj<'p>, args: &Obj<'p>, version: &Obj<'p>, prefix: &str,
+) -> PyResult<(Obj<'p>, String, String)> {
+    let audience = turn.getattr("audience")?;
+    require(audience.getattr("kind")?.eq("private_person")?
+        && audience.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?
+        && turn.getattr("observation_binding")?.is_none() && fields(args, &RECORD[..7])?,
+        "learning arguments or private source scope differ")?;
+    let text = turn.getattr("text")?;
+    if version.eq(2)? && preference::local_preference(&text, &args.get_item("kind")?)? {
+        return Err(PyValueError::new_err("one-off adjustment is outside lasting person context"));
+    }
+    let payload = args.cast::<PyDict>()?.copy()?;
+    payload.set_item("version", version)?;
+    payload.set_item("recorded_at", turn.getattr("occurred_at")?)?;
+    let sha = turn.py().import("hashlib")?.call_method1("sha256", (text.call_method0("encode")?,))?;
+    payload.set_item("source_text_sha256", sha.call_method0("hexdigest")?)?;
+    let record = learning_record(payload.as_any())?;
+    let (encoded, evidence) = learning_bytes(&record)?;
+    Ok((record, format!("{prefix}{encoded}"), evidence))
 }

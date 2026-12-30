@@ -21,23 +21,28 @@ FIELDS = {
 }
 
 
+# Keep the publisher usable by the isolated browser without the Eva package.
+_UNSAFE_TEXT = re.compile(r"(?i)https?[:/]|@|www\.|\d{9,}|[a-z0-9_-]{40}")
+
+
 def valid_snapshot(doc):
     sections = doc.get("sections")
-    if not isinstance(sections, list) or not sections or not set(sections) <= FIELDS.keys():
+    if not isinstance(sections, list) or not sections or any(not isinstance(s, str) or s not in FIELDS for s in sections):
         return False
     for name, (required, optional) in FIELDS.items():
         rows = doc.get(name, [])
         if (name in sections and name not in doc) or not isinstance(rows, list) or len(rows) > (160 if name == "grades" else 80) or (rows and name not in sections):
             return False
+        allowed = required | optional
         for row in rows:
             if name == "grades" and isinstance(row, dict) and row.keys() == {"subject", "average"}:
                 pass
-            elif not isinstance(row, dict) or not required <= row.keys() <= required | optional:
+            elif not isinstance(row, dict) or not required <= row.keys() <= allowed:
                 return False
             for key, text in row.items():
                 if (not isinstance(text, str) or not text.strip() or not text.isprintable()
                         or len(text) > (1200 if key == "detail" else 60)
-                        or re.search(r"(?i)https?[:/]|@|www\.|\d{9,}|[a-z0-9_-]{40}", text)):
+                        or _UNSAFE_TEXT.search(text)):
                     return False
     return True
 
@@ -93,10 +98,9 @@ def _replace_json(path, data):
         raise
 
 
-def _grade_day(raw, checked):
+def _grade_day(raw, today):
     """Match Dutch display variants. A test date need not be its publication date."""
     text = " ".join(raw.casefold().split())
-    today = checked.astimezone(ZoneInfo("Europe/Amsterdam")).date()
     if text in ("vandaag", "gisteren"):
         return (today - timedelta(days=int(text == "gisteren"))).isoformat()
     match = re.fullmatch(r"(\d{1,2})[-/ ]([a-z]+\.?|\d{1,2})(?:[-/ ](\d{4}))?", text)
@@ -124,12 +128,18 @@ class _GradeIdentity(NamedTuple):
 
 
 def _individuals(rows, scope, checked):
+    today = checked.astimezone(ZoneInfo("Europe/Amsterdam")).date()
+    courses, dates = {}, {}
     for index, row in enumerate(rows):
         if row.get("result", "-").strip() in {"-", "–", "—"}:
             continue
         subject = " ".join(row["subject"].casefold().split())
-        day = _grade_day(row.get("when", ""), checked)
-        course = grade_digest(scope, subject)
+        raw = row.get("when", "")
+        if raw not in dates:
+            dates[raw] = _grade_day(raw, today)
+        if subject not in courses:
+            courses[subject] = grade_digest(scope, subject)
+        day, course = dates[raw], courses[subject]
         group = grade_digest(course, day) if day else course
         title = getattr(row, "title_digest", "")
         identity = grade_digest(group, title) if title else group
@@ -137,15 +147,27 @@ def _individuals(rows, scope, checked):
         yield _GradeIdentity(index, course, group, identity, score)
 
 
-def _observed(rows):
-    counts = Counter(item.group for item in rows)
+def _observed(rows, seen):
+    """Build the baseline and disambiguate new siblings in one pass over the rows."""
+    counts, identities = Counter(), Counter()
+    keys, dated, siblings, expanded = set(), {}, set(), set()
     for item in rows:
-        yield from (item.course, item.group, item.key)
-        if item.group != item.course:
-            yield grade_digest(item.course, "dated")
+        counts[item.group] += 1
+        identities[item.key] += 1
+        keys.update((item.course, item.group, item.key))
+        if item.group != item.course and item.course not in dated:
+            dated[item.course] = grade_digest(item.course, "dated")
+        if item.key != item.group and item.key in seen:
+            siblings.add(item.group)
+    keys.update(dated.values())
+    # A renamed test is not a new test. Require a known sibling and a larger group.
     for group, count in counts.items():
         for size in range(2, count + 1):
-            yield grade_digest(group, size)
+            marker = grade_digest(group, size)
+            keys.add(marker)
+            if size == count and group in siblings and marker not in seen:
+                expanded.add(group)
+    return keys, identities, dated, expanded
 
 
 def _grade_scope(directory, cfg):
@@ -213,14 +235,11 @@ def _grade_changes(directory, cfg, data, now):
         if _bound_snapshot(old, scope):
             checked = datetime.fromisoformat(old["checked_at"])
             if checked <= now:
-                seen.update(_observed(list(_individuals(old.get("grades", []), scope, checked))))
+                seen, *_ = _observed(_individuals(old.get("grades", []), scope, checked), seen)
     rows = list(_individuals(data.get("grades", []), scope, now))
-    identities = Counter(item.key for item in rows)
-    counts = Counter(item.group for item in rows)
-    # A changed title alone may be a correction. Only recognize an additional
-    # test when a known sibling is visible and the group exceeds its past size.
-    expanded = {item.group for item in rows if item.key != item.group and item.key in seen
-                and counts[item.group] > 1 and grade_digest(item.group, counts[item.group]) not in seen}
+    if not rows and state:
+        return []  # Partial reads, outages and averages cannot erase the last real baseline.
+    observed, identities, dated, expanded = _observed(rows, seen)
     active, indices = {}, []
     for index, course, group, key, score in rows:
         if identities[key] != 1:
@@ -231,18 +250,16 @@ def _grade_changes(directory, cfg, data, now):
                 continue
         elif seen and key not in seen and (group not in seen or group in expanded):
             # A previously undated grade becoming dated is not evidence of a new test.
-            if course in seen and group != course and grade_digest(course, "dated") not in seen:
+            if course in seen and group != course and dated[course] not in seen:
                 continue
             first = now.isoformat()
         else:
             continue
         active[key] = [score, first, grade_digest(scope, data["checked_at"], index, data["grades"][index])]
         indices.append(index)
-    seen.update(_observed(rows))
+    seen.update(observed)
     if not seen or len(seen) > _MAX_KEYS:
         return []
-    if not rows and state:
-        return []  # Partial reads, outages and averages cannot erase the last real baseline.
     _replace_json(path, {"owner": owner, "checked_at": now.isoformat(),
                          "seen": sorted(seen), "recent": active})
     return indices
@@ -250,7 +267,8 @@ def _grade_changes(directory, cfg, data, now):
 
 def publish(directory, cfg, result, now):
     """Replace even on failure. Never carry a grade or deadline into an unchecked snapshot."""
-    data = {"source": "Somtoday", "checked_at": now.astimezone(UTC).isoformat(),
+    now = now.astimezone(UTC)
+    data = {"source": "Somtoday", "checked_at": now.isoformat(),
             **{k: cfg[k] for k in ("principal", "binding", "student")}}
     if valid_snapshot(result):
         data.update(status="ok", sections=result["sections"], login=cfg.get("login"), selection=selection_digest(cfg))
@@ -258,7 +276,7 @@ def publish(directory, cfg, result, now):
     else:
         data["status"] = "unavailable"
     try:
-        indices = _grade_changes(directory, cfg, data, now.astimezone(UTC))
+        indices = _grade_changes(directory, cfg, data, now)
     except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
         indices = []  # A history fault must never prevent removal of a stale private snapshot.
     if "grades" in data:

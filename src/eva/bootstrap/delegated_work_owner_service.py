@@ -23,7 +23,7 @@ from eva.adapters.postgres.conversation_journal import PostgresConversationJourn
 from eva.application.conversation import ConversationTurn
 from eva.bootstrap.delegated_work_provider import build_unadmitted_delegated_work_spec
 from eva.contracts.canonical_json import canonical_sha256
-from eva.contracts.delegated_work import DelegatedResearchSpec, PublicResearchRequest
+from eva.contracts.delegated_work import PublicResearchRequest
 from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec, DelegatedInitiativeDigitalWorkSpec
 from eva.adapters.postgres.owner_result_mail import mail_options
 
@@ -248,66 +248,22 @@ class DelegatedWorkOwnerService:
         if CODEX_SESSION in previous.spec.grant.capability_ids:
             return {**response, "status": "not_resumable", "work": self._view(previous, turn=turn),
                     "guidance": "Vraag me privé in welk Codex-gesprek ik verder moet werken."}
-        next_id = "work:eva-resume:" + str(uuid5(
-            self.store.scope.installation_id,
-            f"{previous.spec.work_id}:{previous.spec.generation + 1}",
-        ))
+        native = task_engine()
+        next_id, corrected_stop, needs_proof, verify_reads = native.delegation_resume_plan(
+            self, previous, operation, corrected_stop_resume, admission_time is not None)
         reconciliation = None
-        corrected_stop = False
-        if (corrected_stop_resume and operation == "resume"
-                and type(previous.spec) is DelegatedDigitalWorkSpec
-                and previous.state == "stopped" and previous.stop_requested_at is not None
-                and previous.lease_owner is None and previous.lease_expires_at is None):
-            from eva.adapters.postgres.work_corrections import work_corrections
-            corrected_stop = any(item.get("work_id") == previous.spec.work_id
-                                 for item in work_corrections(self.store._engine, previous.spec))
-        # A private digital call can have external effects even when model usage
-        # was measured. Preserve uncertainty and report any existing generation.
-        # Native initiative and household continuations retain their own contracts.
-        if (type(previous.spec) is DelegatedDigitalWorkSpec
-                and not corrected_stop
-                and (previous.state in {"call_started", "ambiguous"}
-                     or (previous.state == "stopped" and previous.call_id is not None))):
+        if needs_proof:
             try:
                 existing = self.store.load(next_id, **self._owner)
             except DelegatedWorkNotFound:
                 existing = None
-            from eva.adapters.postgres.work_corrections import is_legacy_model_refusal
-            if existing is None and is_legacy_model_refusal(previous):
-                from eva.adapters.postgres.work_corrections import reconcile_legacy_model_refusal
-                from eva.adapters.connectors.programming_workspace import configured_programming_workspace
-                from eva.adapters.postgres.work_source_retention import retained_source_guard
-                with retained_source_guard(self, previous.spec) as original:
-                    pass
-                programming = configured_programming_workspace()
-                reconciliation = reconcile_legacy_model_refusal(self.store._engine, previous,
-                    original, now=self.now(), close_session=(programming.close if programming else lambda key: None))
-                self.validate_authority(turn)
-                if self.store.load(work_id, **self._owner) != previous:
-                    raise DelegatedWorkConflict("work changed during model refusal reconciliation")
-            from eva.adapters.postgres.work_corrections import is_local_host_rejection, reconcile_local_host_rejection
-            if existing is None and is_local_host_rejection(previous):
-                from eva.adapters.connectors.component_evaluation import configured_component_evaluator
-                from eva.adapters.connectors.programming_workspace import configured_programming_workspace
-                from eva.adapters.postgres.work_source_retention import retained_source_guard
-                with retained_source_guard(self, previous.spec) as original:
-                    pass
-                evaluator, programming = configured_component_evaluator(), configured_programming_workspace()
-                if callable(getattr(evaluator, 'owned_package_no_dispatch', None)) and programming is not None:
-                    reconciliation = reconcile_local_host_rejection(self.store._engine, previous, original,
-                        now=self.now(), close_session=programming.close,
-                        read_host_proof=evaluator.owned_package_no_dispatch, queue_scope=self.store.scope)
-                    self.validate_authority(turn)
-                    if self.store.load(work_id, **self._owner) != previous:
-                        raise DelegatedWorkConflict('work changed during host rejection reconciliation')
-            if (operation == "resume" and previous.state == "stopped"
-                    and admission_time is None and not corrected_stop_resume):
+            if existing is None:
+                reconciliation = self._reconcile_refusal(previous, turn)
+            if verify_reads:
                 from eva.bootstrap.verified_read_resume import reconcile_stopped_reads
                 reconciliation = reconcile_stopped_reads(self, previous)
                 if reconciliation is not None:
-                    self.validate_authority(turn)
-                    if self.store.load(work_id, **self._owner) != previous:
-                        raise DelegatedWorkConflict("work changed during read verification")
+                    self._recheck_previous(previous, turn, "read verification")
             if reconciliation is None:
                 return {**response, "status": "not_resumable", "created": False,
                         "prior_outcome_unknown": True, "previous": self._view(previous, turn=turn),
@@ -333,27 +289,7 @@ class DelegatedWorkOwnerService:
                     "original_work_id": previous.spec.execution_id,
                     "spontaneous_admission": False},
                 "guidance": "Hervat op uitdrukkelijk eigenaar- of operatorverzoek; het oorspronkelijke initiatief blijft van Eva. Eerdere mislukking en verbruik blijven bewaard."}
-        is_research = isinstance(previous.spec, DelegatedResearchSpec)
-        is_digital = isinstance(previous.spec, DelegatedDigitalWorkSpec)
-        if is_research and self.research_profile is None:
-            raise DelegatedWorkConflict("research resume requires its configured profile")
-        if is_digital and self.digital_profile is None:
-            raise DelegatedWorkConflict("digital work resume requires its configured profile")
-        builder = (self.digital_profile.build_spec if is_digital else
-                   self.research_profile.build_spec if is_research else build_unadmitted_delegated_work_spec)
-        spec = builder(
-            **({"research": previous.spec.research.to_payload()} if is_research else {}),
-            **({"source": previous.spec.source.model_dump(mode="json"),
-                "source_ingress_sha256": previous.spec.source_ingress_sha256,
-                "execution_id": previous.spec.execution_id,
-                "grant": previous.spec.grant} if is_digital else {}),
-            work_id=next_id, episode_id=previous.spec.episode_id,
-            generation=previous.spec.generation + 1, parent_task_id=previous.spec.work_id,
-            owner_principal_id=str(self.owner_principal_id),
-            principal_binding_id=str(self.principal_binding_id), task=previous.spec.task,
-            created_at=created, deadline=created + timedelta(
-                seconds=self.digital_profile.timeout_seconds if is_digital else 300),
-        )
+        spec = native.delegation_successor(self, previous, next_id, created)
         from contextlib import nullcontext
         from eva.adapters.postgres.work_source_retention import retained_source_guard
         with (retained_source_guard(self, spec) if type(spec) is DelegatedDigitalWorkSpec else nullcontext()):
@@ -366,16 +302,44 @@ class DelegatedWorkOwnerService:
             )
         return {**response, "created": admission.disposition == "inserted",
                 "previous": self._view(previous, turn=turn), "work": self._view(admission.work, turn=turn),
-                **({"recovery": reconciliation} if reconciliation is not None else {}),
-                "prior_outcome_unknown": (reconciliation is None and (previous.state in {"call_started", "ambiguous"}
-                    or (previous.state == "stopped" and previous.call_id is not None
-                        and (corrected_stop or previous.usage is None or previous.usage.measurement != "measured"
-                             or previous.usage.completed_model_responses != 1)))),
-                "guidance": ("Gebruik de voortgang van de bestaande hervatting. Er is geen extra poging gestart."
-                             if admission.disposition == "already_present" else
-                             "Ga verder met de gecontroleerde leesresultaten van vóór de stop. Controleer of ze nog actueel zijn."
-                             if reconciliation and reconciliation.get("kind") == "verified_reads_before_stop" else
-                             "Een nieuwe begrensde poging. De eerdere uitvoering en het verbruik blijven bewaard.")}
+                **native.delegation_resume_outcome(
+                    previous, corrected_stop, reconciliation, admission.disposition)}
+
+    def _recheck_previous(self, previous, turn, reason):
+        self.validate_authority(turn)
+        if self.store.load(previous.spec.work_id, **self._owner) != previous:
+            raise DelegatedWorkConflict(f"work changed during {reason}")
+
+    def _reconcile_refusal(self, previous, turn):
+        from eva.adapters.postgres.work_corrections import (
+            is_legacy_model_refusal, is_local_host_rejection,
+            reconcile_legacy_model_refusal, reconcile_local_host_rejection,
+        )
+        model = is_legacy_model_refusal(previous)
+        if not model and not is_local_host_rejection(previous):
+            return None
+        from eva.adapters.connectors.programming_workspace import configured_programming_workspace
+        from eva.adapters.postgres.work_source_retention import retained_source_guard
+
+        # Read the original ingress under its guard, without holding the
+        # source transaction across external workspace cleanup.
+        with retained_source_guard(self, previous.spec) as original:
+            pass
+        if model:
+            programming = configured_programming_workspace()
+            proof = reconcile_legacy_model_refusal(self.store._engine, previous,
+                original, now=self.now(), close_session=(programming.close if programming else lambda key: None))
+            self._recheck_previous(previous, turn, "model refusal reconciliation")
+        else:
+            from eva.adapters.connectors.component_evaluation import configured_component_evaluator
+            evaluator, programming = configured_component_evaluator(), configured_programming_workspace()
+            if not callable(getattr(evaluator, "owned_package_no_dispatch", None)) or programming is None:
+                return None
+            proof = reconcile_local_host_rejection(self.store._engine, previous, original,
+                now=self.now(), close_session=programming.close,
+                read_host_proof=evaluator.owned_package_no_dispatch, queue_scope=self.store.scope)
+            self._recheck_previous(previous, turn, "host rejection reconciliation")
+        return proof
 
     def _revise(self, turn, previous, instruction, request_key):
         from eva.adapters.postgres.scheduled_work import ScheduledOwnerWork
