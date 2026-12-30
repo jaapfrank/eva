@@ -4,11 +4,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-
 _DIRECT_HINTS: ContextVar[frozenset[str]] = ContextVar("direct_tool_hints", default=frozenset())
 
 
-_BRIEF_TOOLS: ContextVar[tuple[object, frozenset[str]] | None] = ContextVar("brief_tools", default=None)
+_BRIEF_TOOLS: ContextVar[tuple[object, frozenset[str], bool] | None] = ContextVar("brief_tools", default=None)
 
 
 @contextmanager
@@ -49,18 +48,13 @@ _GROUPS = (
      ("designate_reusable_procedure", "list_reusable_procedures", "resolve_reusable_procedure", "run_reusable_procedure")),
 
 )
+
+
 def _presentation():
+    from eva.adapters.local_tokenizer import native_text
     from eva.providers.bundled import bundled_presentations
-    modules = bundled_presentations()
-    groups = (*_GROUPS, *(group for module in modules for group in module.TOOL_GROUPS))
-    by_function = {}
-    for namespace, description, names in groups:
-        for name in names:
-            if name in by_function:
-                raise ValueError("provider presentation tool is duplicated")
-            by_function[name] = (namespace, description)
-    direct = frozenset(name for module in modules for name in module.DIRECT_ACTIONS)
-    return by_function, direct
+
+    return native_text().model_presentation(_GROUPS, bundled_presentations())
 
 
 def presentation_rules():
@@ -75,6 +69,7 @@ def presentation_rules():
 def catalog_question(turn, recent, completed, prior):
     """Expand only a closed reference for ranking, never for execution or journaling."""
     from dataclasses import replace
+
     from eva.adapters.local_tokenizer import native_text
     from eva.application.voice_context import current_voice_context
 
@@ -112,49 +107,22 @@ def phase_catalog(names, discoverable, receipts, preferred, background, context,
         names, discoverable, receipts, preferred, background, turn, current_voice_context() is not None, context)
 
 
-# Only substitute the exact built-in definition reviewed for this text.
-# A changed schema, warning, or extension under the same name stays verbatim.
-_KNOWLEDGE_DESCRIPTIONS = {
-    "stop_related_work": ("514f7be4710a4b409578377068afc3a62cfb243a6c0c363483c653a270712f1d",
-        "Explicit owner request only. Stop a whole work chain by verified work_id. Check partial_stop and residual effects."),
-    "revoke_website_permission": ("dfde64d8042fd3efaa2a0eeca656fcc0d765900d783f8dc745ededb725d47ab2",
-        "Only on explicit private owner request with exact HTTPS URL from that request. No scheduling."),
-    "cancel_work_chain": ("68b85a35859db55e13031bfe631a4988824496feccd11cbd8c30195bab0c0e08",
-        "Owner request only. Stop scheduling chain by verified root schedule_id. Started effects may finish."),
-    "cancel_scheduled_work": ("3cfa475b3f245ad2857a50e6b16d21101d3313ff44380d49211f5d78335d40d0",
-        "Owner request only. Cancel one schedule including repeats by verified schedule_id. Check started jobs separately."),
-    "stop_own_initiative": ("4ded357faff4a695d8d1924b3e7d78461fa901dccb9da5391f4cbe809f9662a8",
-        "Owner stop request only, verified intent_id. For corrections use give_initiative_feedback instead. No rollback."),
-    "stop_delegated_work": ("7151eeb21e192427c20e328f941125f70ce82884c53c1edeb54090d64937a98e",
-        "Owner request only. Stop one task. An active call may finish."),
-    "search_public_info": ("f78a54c5ad5c410b9a1c5459ac953e21669c15db7efc68e76360a78345354338",
-        "Check uncertain public facts. Third person, no private data. Set answer_directly=true for a standalone lookup."),
-}
+def brief_tools(model, catalog, *, knowledge):
+    """Project exact registered definitions for only this authenticated phase."""
+    from eva.adapters.local_tokenizer import native_text
 
-
-def _brief_tool(tool):
-    from hashlib import sha256
-    from eva.contracts.canonical_json import canonical_json_bytes
-
-    brief = _KNOWLEDGE_DESCRIPTIONS.get(tool["name"])
-    if brief and sha256(canonical_json_bytes(tool)).hexdigest() == brief[0]:
-        return dict(tool, description=brief[1])
-    return tool
-
-
-def knowledge_tools(model, catalog):
-    """Keep model credentials on the original instance. Only presentation is scoped."""
     registered = model._conversation_tools
-    names = frozenset(t["name"] for t in catalog if t["name"] in _KNOWLEDGE_DESCRIPTIONS
-                      and registered.get(t["name"]) == t)
-    _BRIEF_TOOLS.set((registered, names))
-    return tuple(_brief_tool(t) if t["name"] in names else t for t in catalog)
+    tools, names = native_text().model_brief_tools(registered, catalog, knowledge)
+    _BRIEF_TOOLS.set((registered, names, knowledge) if names else None)
+    return tools
 
 
 def admission_registry(model):
     """Independently project the current registered tools for this request only."""
+    from eva.adapters.local_tokenizer import native_text
+
     registered = getattr(model, "_conversation_tools", {})
     brief = _BRIEF_TOOLS.get()
     if brief is None or brief[0] is not registered:
         return registered
-    return {**registered, **{name: _brief_tool(registered[name]) for name in brief[1] if name in registered}}
+    return native_text().model_brief_registry(registered, brief[1], brief[2])

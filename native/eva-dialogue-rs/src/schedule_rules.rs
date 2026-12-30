@@ -18,6 +18,7 @@ macro_rules! expose {
         Ok(())
     }}
 }
+mod admission;
 mod budget;
 mod cronjob;
 mod evidence;
@@ -33,6 +34,7 @@ mod runner;
 mod will;
 mod work;
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    admission::register(m)?;
     budget::register(m)?;
     cronjob::register(m)?;
     outcome::register(m)?;

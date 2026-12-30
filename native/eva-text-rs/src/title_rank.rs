@@ -1,5 +1,6 @@
 //! Rank only the scoped title metadata already admitted by the host.
 //! Index query fragments once, instead of retaining every fragment of every title.
+mod github;
 use super::relevance::{folded, separator};
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -57,5 +58,6 @@ fn rank_titles(py: Python<'_>, text: &str, rows: Vec<(String, String)>, reply: O
     Ok(ranked.into_iter().map(|r| r.3).collect())
 }
 pub(super) fn register(m: &Bound<'_,PyModule>) -> PyResult<()> {
+    github::register(m)?;
     m.add_function(wrap_pyfunction!(rank_titles, m)?)
 }

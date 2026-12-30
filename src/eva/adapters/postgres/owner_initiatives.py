@@ -47,7 +47,7 @@ class PostgresOwnerInitiatives:
             raise RuntimeError("initiative owner binding is not current")
         PostgresOperationalTimeline(self._engine, self._scope)._scope(conn)
 
-    def _query(self):
+    def _query(self, *, thread_id: str | None = None):
         c, e = operational_checkpoints.c, operational_events.c
         # Select the exact authorized adoption set before joining checkpoints.
         # Otherwise PostgreSQL can probe the event index once for every unrelated
@@ -58,13 +58,18 @@ class PostgresOwnerInitiatives:
             e.event_type == "PERSONAL_INTENT_ADOPTED",
             e.payload["data"]["principal_id"].astext == str(self._owner),
             e.payload["data"]["origin"].astext == "eva_initiative",
-        ).cte("owner_adoptions").prefix_with("MATERIALIZED")
-        return sa.select(operational_checkpoints, adoptions.c.payload.label("adoption")).join(
-            adoptions, sa.and_(c.tenant_id == adoptions.c.tenant_id,
-                c.installation_id == adoptions.c.installation_id,
-                c.thread_id == adoptions.c.thread_id),
+        )
+        # Filter exact lookups before materializing the authorized adoption set.
+        if thread_id is not None:
+            adoptions = adoptions.where(e.thread_id == thread_id)
+        owned = adoptions.cte("owner_adoptions").prefix_with("MATERIALIZED")
+        query = sa.select(operational_checkpoints, owned.c.payload.label("adoption")).join(
+            owned, sa.and_(c.tenant_id == owned.c.tenant_id,
+                c.installation_id == owned.c.installation_id,
+                c.thread_id == owned.c.thread_id),
         ).where(c.tenant_id == self._scope.tenant_id,
                 c.installation_id == self._scope.installation_id)
+        return query if thread_id is None else query.where(c.thread_id == thread_id)
 
     @staticmethod
     def _intent_id(value):
@@ -397,9 +402,7 @@ class PostgresOwnerInitiatives:
         intent_id = self._intent_id(intent_id)
         with self._engine.begin() as conn:
             self._authorize(conn, now)
-            row = conn.execute(self._query().where(
-                operational_checkpoints.c.thread_id == "intent:" + intent_id
-            )).one_or_none()
+            row = conn.execute(self._query(thread_id="intent:" + intent_id)).one_or_none()
             if row is None:
                 raise LookupError("initiative unavailable")
             result = self._artifact(conn, row.thread_id)
@@ -412,9 +415,7 @@ class PostgresOwnerInitiatives:
         followup_stopped = True
         with self._engine.begin() as conn:
             self._authorize(conn, now)
-            row = conn.execute(self._query().where(
-                operational_checkpoints.c.thread_id == "intent:" + intent_id
-            ).with_for_update(of=operational_checkpoints)).one_or_none()
+            row = conn.execute(self._query(thread_id="intent:" + intent_id).with_for_update(of=operational_checkpoints)).one_or_none()
             if row is None:
                 raise LookupError("initiative unavailable")
             if row.phase in {"release_ready", "initiative_completed"}:
@@ -479,9 +480,7 @@ class PostgresOwnerInitiatives:
             raise ValueError("initiative feedback request key is invalid")
         with self._engine.begin() as conn:
             self._authorize(conn, now)
-            row = conn.execute(self._query().where(
-                operational_checkpoints.c.thread_id == "intent:" + intent_id
-            ).with_for_update(of=operational_checkpoints)).one_or_none()
+            row = conn.execute(self._query(thread_id="intent:" + intent_id).with_for_update(of=operational_checkpoints)).one_or_none()
             if row is None:
                 raise LookupError("initiative unavailable")
             previous = None

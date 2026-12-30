@@ -768,9 +768,9 @@ def test_personal_completed_work_uses_the_exact_shared_checkpoint_selection(
             captured.update(kwargs)
             return (SimpleNamespace(thread_id=events[0].thread_id, revision=8),)
 
-        def events(self, thread_id):  # type: ignore[no-untyped-def]
+        def load_with_events(self, thread_id):  # type: ignore[no-untyped-def]
             assert thread_id == events[0].thread_id
-            return events
+            return SimpleNamespace(thread_id=thread_id, revision=8), events
 
     class Actions:
         def _timeline_for(self, tenant_id, installation_id):  # type: ignore[no-untyped-def]
@@ -788,7 +788,7 @@ def test_personal_completed_work_uses_the_exact_shared_checkpoint_selection(
     assert captured["phases"] == (f"{stage}_completed",)
     assert captured["statuses"] == ("active",)
     assert captured["updated_before"] == NOW
-    assert "limit" not in captured
+    assert captured["limit"] == 1
 
 
 @pytest.mark.parametrize(

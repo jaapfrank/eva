@@ -93,7 +93,14 @@ def test_reopened_skill_runs_with_fresh_inputs_without_an_extra_list(tmp_path, c
     assert reply.text == "Je hebt acht dozen nodig."
     first, final = requests
     assert first.instructions is not None
-    assert REUSE_GUIDANCE in first.instructions and DEVELOPMENT_GUIDANCE not in first.instructions
+    # The first private phase condenses the host rule but must retain the
+    # trusted input hint and direct execution without a second library search.
+    assert first.instructions.count("action=run bij passend doel") == 1
+    assert "run build_and_run_capability directly" in first.instructions
+    assert "current params_json string in input_types order" in first.instructions
+    assert "repeat uncertain effects" in first.instructions
+    assert DEVELOPMENT_GUIDANCE not in first.instructions
+    assert "For unknown work discover_tools first" not in first.instructions
     assert CID in first.instructions and "input_types" in first.instructions and "action=run" in first.instructions
     assert BUILD in first.offered_tool_names and final.messages
     receipt, = actions.receipts

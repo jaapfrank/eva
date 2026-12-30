@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from eva.adapters.local_tokenizer import from_verified_bytes, idle_tokenizer, native_text, ordinary_length
-from eva.adapters.model.tool_namespaces import admission_registry, catalog_question, direct_tool_hints, knowledge_tools, phase_catalog, preference_for_turn, presentation_rules
+from eva.adapters.model.tool_namespaces import admission_registry, brief_tools, catalog_question, direct_tool_hints, phase_catalog, preference_for_turn, presentation_rules
 from eva.adapters.model.conditional_goals import goal_tools
 from eva.application.character_style import PRIVATE_FILE, profile_reader, dialogue_direction, has_selected_style, personal_style, resolve_character
 from eva.adapters.model.private_contact import conversation_prompt, render_memory, social_reply, conversation_scene, response_cue, tone_examples, reference_focus, shared_tone
@@ -831,8 +831,8 @@ class PydanticConversationModel:
         scene = conversation_scene(turn, guest=guest, social=social, after_action=bool(receipts))
         knowledge = (native_text().prompt_knowledge(turn, prompt, window, identity, available_actions, sizes)
                      if compact and voice is None and scene == "ordinary" else None)
-        if knowledge:
-            pydantic_catalog = knowledge_tools(self, pydantic_catalog)
+        if compact and voice is None:
+            pydantic_catalog = brief_tools(self, pydantic_catalog, knowledge=bool(knowledge))
         while True:
             instructions = (guest_reply(identity.maximum_reply_words) + shared_tone(_read_live_json_cached)) if guest else knowledge or self._instructions(
                 identity, memory, selected_recent,

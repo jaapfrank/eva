@@ -30,6 +30,7 @@ mod wake;
 mod alerts;
 mod assets;
 mod home;
+mod light_targets;
 mod skills;
 mod status;
 mod wire;
@@ -37,6 +38,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     alerts::register(m)?;
     skills::register(m)?;
     home::register(m)?;
+    light_targets::register(m)?;
     status::register(m)?;
     assets::register(m)?;
     wire::register(m)?;

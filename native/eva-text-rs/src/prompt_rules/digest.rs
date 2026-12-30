@@ -2,16 +2,34 @@
 //! scoped readers may lose detail. No task, result or message is modified.
 use serde_json::{json, Value};
 
-// Same-shaped host records can share a header. Keep the original order and
-// every value, including explicit nulls. Different field sets stay verbatim.
+// Keep order, all field names and all values, even explicit nulls. A mix
+// of host observation and learning records can share headers per contiguous
+// block. Avoid a sparse table where absence would be confused with null.
 pub(super) fn table(rows: &mut Value) {
     let Some(items) = rows.as_array().filter(|items| items.len() >= 3) else { return };
     let Some(first) = items[0].as_object() else { return };
-    if first.len() < 4 || !items.iter().all(|item| {
-        item.as_object().is_some_and(|row| row.keys().eq(first.keys()))
-    }) {
+    if !items.iter().all(|item| item.as_object().is_some_and(|row| row.keys().eq(first.keys()))) {
+        let mut blocks = Vec::new();
+        let mut offset = 0;
+        while offset < items.len() {
+            let Some(keys) = items[offset].as_object() else { return };
+            let count = items[offset..].iter().take_while(|row| {
+                row.as_object().is_some_and(|row| row.keys().eq(keys.keys()))
+            }).count();
+            let mut section = Value::Array(items[offset..offset+count].to_vec());
+            if count >= 3 {
+                table(&mut section);
+            }
+            blocks.push(section);
+            offset += count;
+        }
+        let packed = json!({"consecutive_row_groups":blocks});
+        if packed.to_string().len() + 64 < rows.to_string().len() {
+            *rows = packed;
+        }
         return;
     }
+    if first.len() < 4 { return; }
     let mut common = serde_json::Map::new();
     let mut columns = Vec::new();
     for (key, value) in first {

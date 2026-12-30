@@ -93,7 +93,7 @@ fn mandate_preparation<'p>(work: &Obj<'p>) -> PyResult<Option<Dict<'p>>> {
     Ok(certified(&proof)?.then_some(proof))
 }
 #[pyfunction]
-fn mandate_certificate(value: &Obj<'_>, work_id: &Obj<'_>, spec: &Obj<'_>) -> PyResult<bool> {
+pub(super) fn mandate_certificate(value: &Obj<'_>, work_id: &Obj<'_>, spec: &Obj<'_>) -> PyResult<bool> {
     let Ok(d) = value.cast::<PyDict>() else {
         return Ok(false);
     };

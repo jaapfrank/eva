@@ -49,6 +49,16 @@ def _select_household_observation_members(events, household_binding, *, truncate
 
 
 class PostgresSensoryEventStore:
+    @classmethod
+    def for_live_ingress(cls, engine: sa.Engine, *, tenant_id: str, installation_id: str,
+                         initiative_principal_id: str | None, initiative_authorizer):
+        """Keep bounded provider buffering separate from replay and review stores."""
+        return cls(engine, tenant_id=tenant_id, installation_id=installation_id,
+                   recovery_started_at=datetime.now(tz=UTC).replace(microsecond=0),
+                   historical_group_size=16, buffer_home_assistant=True,
+                   decision_lease_seconds=300, max_historical_batch_age_seconds=1800,
+                   initiative_principal_id=initiative_principal_id, initiative_authorizer=initiative_authorizer)
+
     def __init__(
         self,
         engine: sa.Engine,
