@@ -198,3 +198,16 @@ def test_full_memory_budget_keeps_other_facts_and_skips_optional_read():
 def test_restricted_recall_classes_cannot_widen_to_private_project_context():
     dev,_,_=projection();assert completed(dev)
     assert dev.read_current(query(allowed_privacy_classes=("public",))) is None
+
+
+def test_project_only_selection_needs_no_learning_projection_but_still_checks_authority(monkeypatch):
+    dev, data, store = projection()
+    data["sources"] = []
+    assert completed(dev)
+    assert store.current["selection"]["delta_refs"] == []
+    monkeypatch.setattr(dev, "_sources", lambda *args: pytest.fail("unselected learning read"))
+    state = dev.read_current(query())
+    assert state is not None
+    assert state["inner_state"]["current_curiosity"] == data["projects"][0]["question"]
+    data["authorized"] = False
+    assert dev.read_current(query()) is None

@@ -12,6 +12,7 @@ from eva.application.conversation import RecentConversationMessage
 from eva.contracts.timestamps import parse_utc_timestamp
 
 _LOG = logging.getLogger(__name__)
+_RECEIPT_AGE = timedelta(hours=4)
 REMINDER_ROLE = "Eva via persoonlijke herinnering"
 
 
@@ -69,7 +70,7 @@ def _receipt(feedback, rows, principal, alias, before, now):
     for note in feedback.list_recent(principal_id=principal, limit=8):
         if (note.principal_id != principal or note.channel != "telegram"
                 or note.outcome not in {"pending", "executed", "expired_ignored"} or note.created_at > before
-                or not timedelta() <= now - note.created_at <= timedelta(hours=4)):
+                or not timedelta() <= now - note.created_at <= _RECEIPT_AGE):
             continue
         if (note.tenant_id, note.installation_id, note.notification_id) in authorized:
             text = note.body if note.title.lower() in note.body.lower() else note.title + "\n" + note.body
@@ -87,17 +88,24 @@ def add_personal_day(runtime, member, turn, recent, facts, local):
     try:
         now = local.astimezone(UTC)
         before = min(now, parse_utc_timestamp(turn.occurred_at))
-        rows = [r for r in clock.store.list_triggers(principal_id=principal)
+        through = now + timedelta(days=2)
+        feedback = getattr(clock, "private_feedback", None) if alias else None
+        select_day = getattr(type(clock.store), "personal_day_triggers", None)
+        candidates = (select_day(clock.store, principal_id=principal, before=before, now=now,
+                                 through=through, since=now - _RECEIPT_AGE, feedback=feedback,
+                                 chat_id=(alias or "").removeprefix("telegram:"))
+                      if select_day else clock.store.list_triggers(principal_id=principal))
+        rows = [r for r in candidates
                 if r.principal_id == principal and r.execution_mode == "deterministic"
                 and r.created_at <= before]
         future = sorted((r for r in rows if r.trigger_kind in ("one_shot", "cron")
-                        and r.status == "active" and r.fire_at and now < r.fire_at <= now + timedelta(days=2)),
+                        and r.status == "active" and r.fire_at and now < r.fire_at <= through),
                         key=lambda r: r.fire_at)
         if future:
             facts["planned_reminders"] = [
                 {"time": r.fire_at.astimezone(local.tzinfo).isoformat(),
                  "text": str(r.action_payload.get("message") or r.name)[:180]} for r in future[:4]]
-        note = _receipt(getattr(clock, "private_feedback", None), rows, principal, alias, before, now)
+        note = _receipt(feedback, rows, principal, alias, before, now)
         if note and not any(m.occurred_at == note.occurred_at and m.text == note.text for m in recent):
             return tuple(sorted((*recent, note), key=lambda m: m.occurred_at))
     except Exception as exc:

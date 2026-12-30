@@ -247,7 +247,7 @@ def engine():
             "retention_query", "retention_receipt", "retention_references", "retention_reflect",
             "retention_reflection", "retention_remove", "retention_response", "retention_selection",
             "retention_send", "retention_sharing", "retention_source", "retention_style", "retention_submit",
-            "retention_private_channels", "retention_source_row", "retention_source_excerpt", "retention_reference_keys",
+            "retention_private_channels", "retention_source_row", "retention_compacted_sources", "retention_source_excerpt", "retention_reference_keys",
             "retention_success", "retention_successors", "retention_variants", "retention_wait",
             "retention_zero_proofs", "review_admit", "review_annotate", "review_binding", "review_change",
             "review_context", "review_history", "review_observations", "review_outcomes", "review_prepare",

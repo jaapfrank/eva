@@ -19,7 +19,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // current budget comparisons still run. No prompt or digest survives it.
 #[pyclass(module = "eva_text_rs")]
 struct PromptCount {
-    previous: Option<([u8; 32], usize)>,
+    previous: Option<([u8; 32], usize, usize)>,
 }
 #[pymethods]
 impl PromptCount {
@@ -29,14 +29,68 @@ impl PromptCount {
     }
     fn tokens(&mut self, raw: &Bound<'_, PyBytes>, tokenizer: &Obj<'_>, count: &Obj<'_>) -> PyResult<usize> {
         let digest: [u8; 32] = Sha256::digest(raw.as_bytes()).into();
-        if let Some((prior, size)) = self.previous {
+        if let Some((prior, size, _)) = self.previous {
             if prior == digest {
                 return Ok(size);
             }
         }
-        let size = count.call1((tokenizer.call0()?, raw.call_method0("decode")?))?.extract::<usize>()?;
-        self.previous = Some((digest, size));
+        let text = raw.call_method0("decode")?;
+        let size = count.call1((tokenizer.call0()?, &text))?.extract::<usize>()?;
+        self.previous = Some((digest, size, text.len()?));
         Ok(size)
+    }
+
+    // Measurements may read the last successful count, never seed admission.
+    // Label names come from this allowlist; no text or digest leaves this call.
+    fn sizes<'p>(
+        &self,
+        blocks: &Bound<'p, PyDict>,
+        envelope: &Obj<'p>,
+        tokenizer: &Obj<'p>,
+        count: &Obj<'p>,
+    ) -> PyResult<Bound<'p, PyDict>> {
+        let py = blocks.py();
+        let canonical = py.import(HOST)?.getattr("canonical_json_bytes")?;
+        let totals = PyDict::new(py);
+        let add = |name: &str, chars: usize, tokens: usize| -> PyResult<()> {
+            let item = PyDict::new(py);
+            item.set_item("chars", chars)?;
+            item.set_item("local_tokens", tokens)?;
+            totals.set_item(name, item)
+        };
+        let measure = |name: &str, text: Obj<'p>| -> PyResult<()> {
+            add(name, text.len()?, count.call1((tokenizer, text))?.extract()?)
+        };
+        for name in ["fixed", "identity", "working_memory", "history", "memory", "devices", "task_policy"] {
+            if let Some(value) = blocks.get_item(name)? {
+                measure(name, value)?;
+            }
+        }
+        measure("instructions", envelope.get_item("instructions")?)?;
+        let descriptions = PyList::empty(py);
+        let schemas = PyList::empty(py);
+        for tool in envelope.get_item("tools")?.try_iter()? {
+            let tool = tool?;
+            descriptions.append(tool.call_method1("get", ("description", ""))?)?;
+            schemas.append(tool.call_method1("get", ("parameters", PyDict::new(py)))?)?;
+        }
+        for (name, value) in [
+            ("tool_descriptions", descriptions.into_any()),
+            ("schemas", schemas.into_any()),
+            ("input", envelope.get_item("input")?),
+        ] {
+            measure(name, canonical.call1((value,))?.call_method0("decode")?)?;
+        }
+        let raw = canonical.call1((envelope,))?;
+        if let Some((prior, size, chars)) = self.previous {
+            let digest: [u8; 32] = Sha256::digest(raw.cast::<PyBytes>()?.as_bytes()).into();
+            if digest == prior {
+                add("envelope", chars, size)?;
+                return Ok(totals);
+            }
+        }
+        measure("envelope", raw.call_method0("decode")?)?;
+        Ok(totals)
     }
 }
 

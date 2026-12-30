@@ -5,6 +5,7 @@ import logging
 from typing import Any
 from eva.application.conversation import ConversationTurn, RecentConversationMessage  # noqa: F401 - native rendering
 from eva.application.task_runtime import engine
+from eva.contracts.timestamps import parse_utc_timestamp
 from eva.application.work_failure_notice import checked_explanation  # noqa: F401 - native rendering
 
 _LOG = logging.getLogger(__name__)
@@ -26,7 +27,17 @@ def with_private_continuity(runtime, turn, recent):
         recent = _with_delivered_work(runtime, turn, recent, now=now)
     try:
         read = getattr(_reader(runtime, turn), "recent_channel_exchanges", None)
-        found = read(turn, now=now) if callable(read) else ()
+        if not callable(read):
+            return recent
+        # The stable merge places external messages before local ties. Nothing
+        # at or before the oldest of twelve ordered messages can survive.
+        if len(recent) == 12 and all(a.occurred_at <= b.occurred_at for a, b in zip(recent, recent[1:])):
+            oldest = recent[0].occurred_at
+            if oldest == turn.occurred_at:
+                return recent
+            found = read(turn, now=now, after=parse_utc_timestamp(oldest))
+        else:
+            found = read(turn, now=now)
         return native.continuity_window(runtime, turn, recent, found, False)
     except Exception:
         _LOG.debug("Private channel continuity unavailable")

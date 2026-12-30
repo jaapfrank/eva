@@ -286,8 +286,15 @@ fn execute<'py>(
 ) -> PyResult<Obj<'py>> {
     let conversation = py.import(CONVERSATION)?;
     py.import(CANCEL)?.call_method0("check_cancellation")?;
-    journal.call_method1("admit", (turn,))?;
-    let replay = journal.call_method1("committed_reply", (turn,))?;
+    let postgres = py
+        .import("eva.adapters.postgres.conversation_journal")?
+        .getattr("PostgresConversationJournal")?;
+    let replay = if journal.get_type().is(&postgres) {
+        journal.call_method1("admit_or_replay", (turn,))?
+    } else {
+        journal.call_method1("admit", (turn,))?;
+        journal.call_method1("committed_reply", (turn,))?
+    };
     if !replay.is_none() {
         return Ok(replay);
     }

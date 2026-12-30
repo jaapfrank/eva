@@ -83,23 +83,26 @@ def _read(conn, reader, channels, message_id, now, cutoff, *, for_reuse, query_t
         private = sa.or_(private, sa.and_(principal == channels[1], channel == channels[1]))
     # Limit the original ingresses first. Filtering on outbox status before the
     # limit would splice a later acknowledgement onto the wrong question.
-    rows = conn.execute(sa.select(e.thread_id, e.occurred_at, e.payload, e.payload_sha256,
-                                  data["message_id"].astext.label("message_id"), channel.label("channel"),
-                                  principal.label("principal_id"))
+    window = (sa.select(e.thread_id, e.occurred_at, e.payload, e.payload_sha256,
+                         data["message_id"].astext.label("message_id"), channel.label("channel"),
+                         principal.label("principal_id"))
         .where(scoped, e.event_type == "INGRESS_COMMITTED", e.sequence == 1,
                e.occurred_at >= now - timedelta(days=14), e.occurred_at < cutoff,
                data["kind"].astext == "conversation_ingress", private,
                data["project_id"].astext.is_(None), data["message_id"].astext != message_id,
                e.thread_id == sa.literal("conversation:") + data["message_id"].astext)
-        .order_by(e.occurred_at.desc(), e.thread_id).limit(64)).all()
+        .order_by(e.occurred_at.desc(), e.thread_id).limit(64))
+    if for_reuse:
+        # Keep the exact window, including gaps. Most questions have no prior
+        # confirmed adjustment, so avoid decoding 64 full checkpoint payloads.
+        preview = conn.execute(window.with_only_columns(e.thread_id, data["text"])).all()
+        if not possible_reuse((text for _, text in reversed(preview)), query_text):
+            return ()
+        # A match is only a hint. Fetch every proof within the same snapshot.
+        window = window.where(e.thread_id.in_([thread for thread, _ in preview]))
+    rows = conn.execute(window).all()
     if not rows:
         return ()
-    if for_reuse:
-        # A negative prefilter can avoid two queries and decoding up to 128
-        # records. Positive matches must still pass every original proof check.
-        texts = (row.payload.get("data", {}).get("text") for row in reversed(rows))
-        if not possible_reuse(texts, query_text):
-            return ()
     # Resolve exact indexed thread keys in bulk, in the same authority snapshot.
     # Timestamps have second precision. Equal-time messages in one channel
     # cannot be ordered by their random thread identifiers.

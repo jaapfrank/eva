@@ -11,10 +11,11 @@ case "$(uname -m)" in
   *) echo "Onbekende architectuur voor de Eva-appliance." >&2; exit 1 ;;
 esac
 
-# Avoid touching an up-to-date installation, including on an offline host.
+# Probes are read-only. An up-to-date installation never needs the network.
+mode="${2:-}"
 # A managed wheel overlay must be replaced along with its signed receipt.
 check_versions() {
-  "$python_bin" -I - "${locks[@]}" <<'PY'
+  "$python_bin" -I -B - "$mode" "${locks[@]}" <<'PY'
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 import re
@@ -23,7 +24,7 @@ import sys
 if sys.prefix == sys.base_prefix or sys.version_info[:2] != (3, 12):
     sys.exit("De appliance vereist een eigen Python 3.12-omgeving.")
 expected = {}
-for path in sys.argv[1:]:
+for path in sys.argv[2:]:
     for row in Path(path).read_text(encoding="utf-8").splitlines():
         if not row or row.startswith("#"):
             continue
@@ -38,6 +39,41 @@ for name, pin in expected.items():
     except PackageNotFoundError:
         pass
     sys.exit(10)
+
+# These two lazy SDK modules can require tens of MiB just to compile on
+# first use. Prime only missing bytecode in the installed or staged venv.
+# Do not import provider code or write through links or into managed overlays.
+if sys.argv[1] == "--probe" or Path("/opt/eva/effective-dependency.json").exists():
+    sys.exit(0)
+
+import base64
+import hashlib
+from importlib.metadata import distribution
+from importlib.util import cache_from_source
+import py_compile
+import sysconfig
+
+site = Path(sysconfig.get_path("purelib"))
+for package, relative in (
+    ("genai-prices", "genai_prices/data.py"),
+    ("openai", "openai/resources/responses/responses.py"),
+):
+    if package not in expected or not site.is_relative_to(Path(sys.prefix).resolve()):
+        continue
+    source = site / relative
+    cache = Path(cache_from_source(str(source)))
+    try:
+        if (cache.exists() or cache.is_symlink() or cache.parent.resolve() != cache.parent
+                or not source.is_file() or source.resolve() != source):
+            continue
+        entry = next((f for f in distribution(package).files or () if str(f) == relative), None)
+        if not entry or not entry.hash or entry.hash.mode != "sha256" or entry.locate() != source:
+            continue
+        digest = hashlib.sha256(source.read_bytes()).digest()
+        if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() == entry.hash.value:
+            py_compile.compile(str(source), doraise=True)
+    except (OSError, RuntimeError, py_compile.PyCompileError):
+        continue  # Optional cache only. Leave the normal lazy import in charge.
 PY
 }
 

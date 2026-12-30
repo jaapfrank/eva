@@ -45,13 +45,19 @@ FailureCategory = Literal[
 
 
 
+def _codex_dependencies():
+    from openai import AsyncOpenAI
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.native_tools import NATIVE_TOOL_TYPES
+    from pydantic_ai.profiles.openai import openai_model_profile
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    return AsyncOpenAI, OpenAIResponsesModel, NATIVE_TOOL_TYPES, openai_model_profile, OpenAIProvider
+
+
 def warm_codex_dependencies() -> None:
-    """Load the existing SDK before voice readiness, without auth or network I/O."""
-    from importlib import import_module
-    for module in ("openai", "openai.resources.responses",
-                   "pydantic_ai.models.openai", "pydantic_ai.native_tools",
-                   "pydantic_ai.profiles.openai", "pydantic_ai.providers.openai"):
-        import_module(module)
+    """Prepare voice imports. Leave lazy resources untouched for local-only use."""
+    _codex_dependencies()
 
 
 class CodexProviderError(RuntimeError):
@@ -440,11 +446,8 @@ class OpenAICodexProvider:
             raise RuntimeError("Codex provider lifecycle is already open")
         _access_token, account_id = _load_credentials(self._credential_loader)
         try:
-            from openai import AsyncOpenAI
-            from pydantic_ai.models.openai import OpenAIResponsesModel
-            from pydantic_ai.native_tools import NATIVE_TOOL_TYPES
-            from pydantic_ai.profiles.openai import openai_model_profile
-            from pydantic_ai.providers.openai import OpenAIProvider
+            (AsyncOpenAI, OpenAIResponsesModel, NATIVE_TOOL_TYPES,
+             openai_model_profile, OpenAIProvider) = _codex_dependencies()
         except ImportError as error:
             raise CodexProviderError("configuration") from error
         deadline = monotonic() + self._settings.timeout_seconds

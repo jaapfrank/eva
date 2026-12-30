@@ -98,19 +98,33 @@ class PostgresConversationJournal(PostgresScopedRole):
                 yield
 
     def admit(self, turn: ConversationTurn) -> CheckpointState:
+        return self._admission(turn, replay=False)[0]
+
+    def admit_or_replay(self, turn: ConversationTurn) -> GroundedReply | None:
+        """Inside execution(turn), a newly inserted ingress cannot have a prior answer."""
+        return self._admission(turn, replay=True)[1]
+
+    def _admission(self, turn: ConversationTurn, *, replay: bool) -> tuple[CheckpointState, GroundedReply | None]:
         thread_id = self._thread_id(turn)
         data = self._ingress_data(turn)
+        at = self._timestamp(turn.occurred_at)
         try:
-            return self._timeline.create_thread(
+            state = self._timeline.create_thread(
                 thread_id=thread_id,
                 checkpoint_id=f"conversation:{turn.message_id}:ingress",
-                occurred_at=self._timestamp(turn.occurred_at),
+                occurred_at=at,
                 data=data,
             )
+            return state, None
         except CheckpointConflict:
+            if replay:
+                # The checkpoint, ingress and reply must all belong to one checked snapshot.
+                state, events = self._timeline.load_with_events(thread_id)
+                _actions().journal_ingress(self, events, data, at)
+                return state, _actions().conversation_committed(turn, events)
             events = self._timeline.events(thread_id)
-            _actions().journal_ingress(self, events, data, self._timestamp(turn.occurred_at))
-            return self._timeline.load(thread_id)
+            _actions().journal_ingress(self, events, data, at)
+            return self._timeline.load(thread_id), None
 
     def admit_household_ingress(self, turn: ConversationTurn, *, validate_current) -> ConversationTurn:
         """Canonical first receipt only for an already server-bound household turn."""
@@ -431,11 +445,11 @@ class PostgresConversationJournal(PostgresScopedRole):
     def commit_reply(
         self, turn: ConversationTurn, reply: GroundedReply
     ) -> GroundedReply:
-        existing = self.committed_reply(turn)
+        state, events = self._timeline.load_with_events(self._thread_id(turn))
+        existing = _actions().conversation_committed(turn, events)
         if existing is not None:
             self._require_same_reply(existing, reply)
             return existing
-        state = self._timeline.load(self._thread_id(turn))
         try:
             self._timeline.transition(
                 thread_id=state.thread_id,
