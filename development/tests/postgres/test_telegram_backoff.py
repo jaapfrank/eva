@@ -696,3 +696,81 @@ def test_observation_waits_for_confirmed_private_receipt(timeline_engine, monkey
         assert day["mean_reply_ms"] is day["model_attempts"] is day["input_tokens"] is None
         assert day["complete"] is False
     assert not any(word in path.read_text() for word in ("PrivateQuestion", "PrivateAnswer", "first"))
+
+
+def test_finished_batch_checks_once_and_duplicate_ids_still_recheck(timeline_engine, monkeypatch):
+    from dataclasses import replace
+    import sqlalchemy as sa
+
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id="test", installation_id="batch-positions")
+    first = TelegramInboundMessage(51, "101", 41, 101, NOW, "Controleer dit")
+    second = replace(first, update_id=52, message_id=42)
+    third = replace(first, update_id=53, message_id=43)
+    store.reject(first, reason="unsupported_non_text_message")
+    store.admit(second, principal_id="first")
+    assert store.finished_updates([first, second, third]) == {51}
+    assert store.finished_updates([third, third]) is None
+    other = PostgresTelegramIngressStore(timeline_engine, tenant_id="test", installation_id="other-batch")
+    assert other.finished_updates([first, second, third]) == set()
+
+    provider, core = Mock(), Mock()
+    provider.poll.return_value = (third, third)
+    provider.send_reply.return_value = "telegram:101:501"
+    core.respond.return_value = TelegramCoreReply(
+        "telegram:101", "telegram:101:43", "Klaar", hashlib.sha256(b"Klaar").hexdigest())
+    worker = TelegramIngressWorker(provider, core, store, _private_bindings())
+    assert worker.run_once() == "processed"
+    provider.send_reply.assert_called_once_with(third, "Klaar")
+    provider.poll.return_value = (first, third)
+    queries = []
+
+    def observe(conn, cursor, statement, params, context, many):
+        if "timeline_payload" in statement:
+            queries.append(statement)
+
+    monkeypatch.setattr(store, "update_finished", lambda _: pytest.fail("individual lookup"))
+    sa.event.listen(timeline_engine, "before_cursor_execute", observe)
+    try:
+        assert worker.run_once() == "processed"
+    finally:
+        sa.event.remove(timeline_engine, "before_cursor_execute", observe)
+    assert len(queries) == 1
+    provider.send_reply.assert_called_once()
+    core.respond.assert_called_once()
+
+
+def test_legacy_grant_and_prepared_reply_share_one_checked_snapshot(timeline_engine, monkeypatch):
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id="test", installation_id="legacy-proof")
+    msg = TelegramInboundMessage(411, "101", 41, 101, NOW, "Controleer dit")
+    job = store.admit(msg, principal_id="first")
+    reply = TelegramCoreReply("telegram:101", "telegram:101:41", "Klaar", hashlib.sha256(b"Klaar").hexdigest(),
+                              private_binding_id=_PRIVATE_BINDING)
+    prepared = store.prepare_reply(job, reply, now=NOW)
+    read = Mock(wraps=store._timeline.load_with_events)
+    monkeypatch.setattr(store._timeline, "load_with_events", read)
+    monkeypatch.setattr(store._timeline, "events", lambda *_: pytest.fail("duplicate history read"))
+    monkeypatch.setattr(store._timeline, "load", lambda *_: pytest.fail("duplicate checkpoint read"))
+    assert store.admit(msg, principal_id="first", private_grant="static:" + _PRIVATE_BINDING) == prepared
+    read.assert_called_once_with("telegram-inbound:411")
+    assert store.admit(msg, principal_id="first", private_grant="static:" + _RENEWED_BINDING) is None
+
+
+def test_rejection_only_replays_the_same_group_decision(timeline_engine):
+    from dataclasses import replace
+
+    store = PostgresTelegramIngressStore(timeline_engine, tenant_id="test", installation_id="reject-proof")
+    group = TelegramInboundMessage(421, "-101", 41, 101, NOW, "Controleer dit")
+    job = store.admit(group, principal_id="first")
+
+    def reject(item):
+        return store.reject_admitted(item, reason="group_consent_required", now=NOW)
+
+    with pytest.raises(RuntimeError, match="revision differs"):
+        reject(replace(job, revision=job.revision + 1))
+    assert reject(job) == "rejected"
+    assert reject(job) == "already_rejected"
+    with pytest.raises(RuntimeError, match="already completed"):
+        reject(replace(job, principal_id="other"))
+    private = store.admit(replace(group, update_id=422, chat_id="101"), principal_id="first")
+    with pytest.raises(RuntimeError, match="cannot be rejected"):
+        reject(private)

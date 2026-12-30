@@ -3493,6 +3493,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         let preRoll = [];
         let speechChunks = [];
         let speechSamples = 0;
+        let voicedSamples = 0;
         let inSpeech = false;
         let noiseFloor = 0.008;
         let sttBusy = false;
@@ -3515,6 +3516,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             touchConversationActivity();
             if (!inSpeech) {
               inSpeech = true;
+              voicedSamples = 0;
               speechChunks = [...preRoll];
               speechSamples = preRollSamples;
               preRoll = [];
@@ -3522,6 +3524,16 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               sess.lastUserTranscript = '';
               $('eva-subtitle').textContent = '🟢 Eva luistert…';
             }
+            // After 350 ms of actual speech, overlap the local recognizer's
+            // cold start with recording. No audio or partial turn in this hint.
+            if (!sttBusy && voicedSamples < 5600 && voicedSamples + int16.length >= 5600) {
+              fetch('/internal/v1/appliance/living/stt', {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ prepare: true })
+              }).catch(() => {});
+            }
+            voicedSamples += int16.length;
             silenceSamples = 0;
             speechChunks.push(int16);
             speechSamples += int16.length;

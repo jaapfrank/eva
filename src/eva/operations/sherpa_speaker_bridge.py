@@ -20,9 +20,10 @@ import math
 import os
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 import wave
+from weakref import WeakValueDictionary
 
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 from eva.adapters.local_tokenizer import native_text
@@ -345,6 +346,18 @@ class SherpaSpeakerExtractor:
         self._extractor = ctypes.c_void_p(handle)
         self.dim = dim
 
+    def close(self) -> None:
+        with self._lock:
+            handle, self._extractor = self._extractor, None
+            if handle is not None:
+                self._api.SherpaOnnxDestroySpeakerEmbeddingExtractor(handle)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def extract_pcm16(
         self, pcm_bytes: bytes, *, sample_rate: int = 16000
     ) -> tuple[float, ...] | None:
@@ -359,6 +372,8 @@ class SherpaSpeakerExtractor:
         with self._lock:
             api = self._api
             ext = self._extractor
+            if ext is None:
+                return None
             stream = api.SherpaOnnxSpeakerEmbeddingExtractorCreateStream(ext)
             if not stream:
                 return None
@@ -384,10 +399,6 @@ class SherpaSpeakerExtractor:
         return tuple(v / norm for v in raw)
 
 
-_EXTRACTOR_LOCK = threading.Lock()
-_EXTRACTOR_CACHE: dict[str, SherpaSpeakerExtractor | None] = {}
-
-
 def _sherpa_assets(biometric_dir: Path | None, *, speaker: bool) -> tuple[Path, Path] | None:
     model = "EVA_SPEAKER_ONNX_MODEL" if speaker else "EVA_SILERO_VAD_MODEL"
     resolved = root = None
@@ -408,8 +419,41 @@ def resolve_sherpa_speaker_assets(biometric_dir: Path | None = None) -> tuple[Pa
     return _sherpa_assets(biometric_dir, speaker=True)
 
 
-_VAD_LOCK = threading.Lock()
+_MODEL_LOCK = threading.Lock()
+_MODEL = TypeVar("_MODEL", SherpaSileroVadGate, SherpaSpeakerExtractor)
+_EXTRACTOR_CACHE: dict[str, SherpaSpeakerExtractor | None] = {}
 _VAD_CACHE: dict[str, SherpaSileroVadGate | None] = {}
+_LIVE_MODELS: WeakValueDictionary[tuple[type, str], Any] = WeakValueDictionary()
+
+
+def _model(
+    assets: tuple[Path, Path], factory: type[_MODEL], cache: dict[str, _MODEL | None],
+) -> _MODEL | None:
+    lib_dir, model_path = assets
+    key = f"{lib_dir}:{model_path}"
+    with _MODEL_LOCK:
+        if key in cache:
+            return cache[key]
+        # An active caller may still own the previous detector after idle
+        # eviction or an asset switch. Reuse it until the last call returns.
+        model = _LIVE_MODELS.get((factory, key))
+        if model is None:
+            try:
+                model = factory(lib_dir=lib_dir, model_path=model_path)
+            except Exception:
+                model = None
+            if model is not None:
+                _LIVE_MODELS[factory, key] = model
+        cache.clear()
+        cache[key] = model
+        return model
+
+
+def release_speech_models() -> None:
+    """Drop only the strong cache references. Never close another thread's model."""
+    with _MODEL_LOCK:
+        _EXTRACTOR_CACHE.clear()
+        _VAD_CACHE.clear()
 
 
 def resolve_sherpa_vad_assets(biometric_dir: Path | None = None) -> tuple[Path, Path] | None:
@@ -428,17 +472,7 @@ def extract_sherpa_vad_speech_pcm(
     assets = resolve_sherpa_vad_assets(biometric_dir)
     if assets is None:
         return None
-    lib_dir, model_path = assets
-    cache_key = f"{lib_dir}:{model_path}"
-    with _VAD_LOCK:
-        if cache_key not in _VAD_CACHE:
-            try:
-                _VAD_CACHE[cache_key] = SherpaSileroVadGate(
-                    lib_dir=lib_dir, model_path=model_path
-                )
-            except Exception:
-                _VAD_CACHE[cache_key] = None
-        gate = _VAD_CACHE.get(cache_key)
+    gate = _model(assets, SherpaSileroVadGate, _VAD_CACHE)
     if gate is None:
         return None
     speech = gate.extract_speech_pcm16(pcm_bytes, sample_rate=sample_rate)
@@ -465,17 +499,7 @@ def extract_sherpa_speaker_embedding(
     assets = resolve_sherpa_speaker_assets(biometric_dir)
     if assets is None:
         return None
-    lib_dir, model_path = assets
-    cache_key = f"{lib_dir}:{model_path}"
-    with _EXTRACTOR_LOCK:
-        if cache_key not in _EXTRACTOR_CACHE:
-            try:
-                _EXTRACTOR_CACHE[cache_key] = SherpaSpeakerExtractor(
-                    lib_dir=lib_dir, model_path=model_path
-                )
-            except Exception:
-                _EXTRACTOR_CACHE[cache_key] = None
-        extractor = _EXTRACTOR_CACHE.get(cache_key)
+    extractor = _model(assets, SherpaSpeakerExtractor, _EXTRACTOR_CACHE)
     if extractor is None or (enrolled_spaces is not None and f"sherpa{extractor.dim}" not in enrolled_spaces):
         return None
     vec = extractor.extract_pcm16(pcm_bytes, sample_rate=sample_rate)

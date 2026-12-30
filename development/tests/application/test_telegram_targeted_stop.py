@@ -80,3 +80,29 @@ def test_hidden_quote_is_never_an_unqualified_stop(redaction):
     worker._active_reply = None
     assert worker.run_once() == "processed"
     assert len(sent) == 1 and "Welke opdracht" in sent[0] and "privé" not in sent[0]
+
+
+def test_repeated_control_polls_keep_the_durable_gap_only_during_one_answer():
+    from unittest.mock import call
+
+    provider = create_autospec(TelegramProviderPort, instance=True)
+    provider.poll.return_value = ()
+    core = create_autospec(TelegramCorePort, instance=True)
+    store = create_autospec(TelegramIngressStorePort, instance=True)
+    store.next_offset.side_effect = [1, 4]
+    worker = TelegramIngressWorker(provider, core, store,
+        TelegramPrincipalBindings((TelegramPrincipalBinding(101, "owner", ("101",)),)))
+
+    def respond(message, **kwargs):
+        for _ in range(5):
+            worker._poll_pending_stop()
+        raise TimeoutError
+
+    core.respond.side_effect = respond
+    for number in (3, 5):
+        with pytest.raises(TimeoutError):
+            worker._core_reply_with_optional_draft(
+                _message(number, 101), principal_id="owner", audience=MemoryAudience.private_person(principal_id="owner"))
+        worker._poll_pending_stop()
+    assert provider.poll.call_args_list == [call(offset=1)] * 5 + [call(offset=4)] * 5
+    assert store.next_offset.call_count == 2

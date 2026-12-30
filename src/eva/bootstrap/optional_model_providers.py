@@ -152,15 +152,12 @@ class OptionalConversationModel:
         from eva.adapters.model.optional_backends import OptionalBackend
 
         check_cancellation()
-        row, _ = self.control.settings.connection(identifier, selected=selected)
-        if self.control.budget_blocked(row):
-            raise ConversationModelError("external model spend is disabled")
         configured_model = copy(self.baseline)
-        configured_model._model = row["model"]
         configured_model._model_backend = OptionalBackend(
             self.control.settings,
             identifier,
             selected=selected,
+            budget_blocked=self.control.budget_blocked,
             max_tokens=(
                 configured_model._resource_budget.max_output_tokens
                 if configured_model._resource_budget
@@ -168,6 +165,8 @@ class OptionalConversationModel:
             ),
             transport=self.control.transport,
         )
+        row = configured_model._model_backend.row
+        configured_model._model = row["model"]
         result = configured_model.generate(turn, *args, **kwargs)
         self.control.clear_cooldown(identifier)
         return replace(result, provider=row["kind"] + ":" + row["model"])
@@ -634,6 +633,7 @@ class OptionalModelProviders:
                 transport=self.transport,
                 max_tokens=256,
                 admission_check=admission_check,
+                budget_blocked=self.budget_blocked,
             )
 
             async def run():

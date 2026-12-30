@@ -334,13 +334,13 @@ def _sample_unavailable(service: Any, session_id: str | None, *, claim: bool = F
 
 def start_async_speaker_probe(
     service: Any,
-    pcm_b64: str,
+    pcm_b64: str | bytes,
     *,
     client_id: Any = None,
 ) -> None:
     """Run local ONNX speaker verification in a bounded background slot without adding wake latency."""
-    raw_b64 = (pcm_b64 or "").strip()
-    if not raw_b64 or getattr(service, "dry_run_apply", False):
+    audio = pcm_b64 if isinstance(pcm_b64, bytes) else (pcm_b64 or "").strip()
+    if not audio or getattr(service, "dry_run_apply", False):
         return
     if not _SPEAKER_PROBE_SEM.acquire(blocking=False):
         return
@@ -348,7 +348,8 @@ def start_async_speaker_probe(
 
     def _probe() -> None:
         try:
-            match = service._observe_speaker_pcm_if_valid(raw_b64)
+            match = (service._observe_verified_speaker_pcm(audio) if isinstance(audio, bytes)
+                     else service._observe_speaker_pcm_if_valid(audio))
             if isinstance(match, dict) and record_live_speaker_match(
                 service, match, started_at=probe_started, client_id=client_id
             ):

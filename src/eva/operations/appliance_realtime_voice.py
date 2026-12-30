@@ -150,38 +150,43 @@ def synthesize_neural_dutch_mp3(
     if not chunks_txt:
         return None
     cache_key = native_text().speech_clip_key(primary_voice, lang_profile.code, chunks_txt)
-    with _NEURAL_TTS_CACHE_LOCK:
-        cached = _NEURAL_TTS_CACHE.get(cache_key)
-        if cached is not None:
-            _NEURAL_TTS_CACHE.move_to_end(cache_key)
-            return cached
-        flight = _NEURAL_TTS_IN_FLIGHT.get(cache_key)
-        lead = flight is None
-        if flight is None:
-            flight = Future[tuple[bytes, str] | None]()
-            _NEURAL_TTS_IN_FLIGHT[cache_key] = flight
-
-    if not lead:
-        # Reuse a quick match without making a slow or failed request a dependency.
+    waited = None
+    for _ in range(2):
+        with _NEURAL_TTS_CACHE_LOCK:
+            cached = _NEURAL_TTS_CACHE.get(cache_key)
+            if cached is not None:
+                _NEURAL_TTS_CACHE.move_to_end(cache_key)
+                return cached
+            flight = _NEURAL_TTS_IN_FLIGHT.get(cache_key)
+            if flight is None or flight is waited:
+                # The first waiter may retry a failed or slow render. Other
+                # screens arriving at the same timeout share that new attempt.
+                flight = Future[tuple[bytes, str] | None]()
+                _NEURAL_TTS_IN_FLIGHT[cache_key] = flight
+                break
         try:
             shared = flight.result(timeout=_NEURAL_TTS_JOIN_TIMEOUT_S)
         except TimeoutError:
             shared = None
         if shared is not None:
             return shared
+        waited = flight
+    else:
+        # Never chain waits indefinitely if both the primary and retry stall.
+        return _render_neural_dutch_audio(chunks_txt, primary_voice, lang_profile)
 
     result = None
     try:
         result = _render_neural_dutch_audio(chunks_txt, primary_voice, lang_profile)
-        if result is not None:
-            with _NEURAL_TTS_CACHE_LOCK:
-                native_text().speech_store(_NEURAL_TTS_CACHE, cache_key, result)
         return result
     finally:
-        if lead:
-            with _NEURAL_TTS_CACHE_LOCK:
-                flight.set_result(result)
-                _NEURAL_TTS_IN_FLIGHT.pop(cache_key, None)
+        with _NEURAL_TTS_CACHE_LOCK:
+            # A late provider must never retire another render's waiters.
+            if _NEURAL_TTS_IN_FLIGHT.get(cache_key) is flight:
+                del _NEURAL_TTS_IN_FLIGHT[cache_key]
+            flight.set_result(result)
+            if result is not None and cache_key not in _NEURAL_TTS_CACHE:
+                native_text().speech_store(_NEURAL_TTS_CACHE, cache_key, result)
 
 
 def _render_neural_dutch_audio(

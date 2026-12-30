@@ -128,18 +128,6 @@ def peak_s16le(pcm: bytes) -> int:
     return _pcm().pcm_peak(pcm)
 
 
-def _floats(pcm: bytes, whisper: bool, detector: bool, margin: int):
-    data, status = _pcm().pcm_floats(pcm, whisper, detector, margin)
-    return (ctypes.c_float * (len(data) // 4)).from_buffer(data), status
-
-
-def native_whisper_input(pcm: bytes) -> tuple[ctypes.Array[ctypes.c_float], int] | None:
-    size = len(pcm) & ~1
-    if not 4 <= size <= 640_000:
-        return None
-    return _floats(pcm[:size], True, False, 0)
-
-
 def native_speech_level(pcm: bytes, target: float, upper: float, lower: float, ceiling: int) -> bytes:
     return _pcm().pcm_level(bytes(pcm), target, upper, lower, ceiling)
 
@@ -166,8 +154,10 @@ def native_silero_vad(pcm: bytes, functions: SileroFunctions, detector: ctypes.c
 def native_sherpa_input(pcm: bytes, *, detector: bool, margin: int) -> ctypes.Array[ctypes.c_float] | None:
     if len(pcm) < 6400 or len(pcm) % 2 or margin not in (0, 2560) or (margin and not detector):
         return None
-    out, present = _floats(bytes(pcm), False, detector, margin)
-    return out if present else (ctypes.c_float * 0)()
+    data, present = _pcm().pcm_floats(bytes(pcm), False, detector, margin)
+    if not present:
+        return (ctypes.c_float * 0)()
+    return (ctypes.c_float * (len(data) // 4)).from_buffer(data)
 
 
 def native_speaker_edges(pcm: bytes) -> bytes:

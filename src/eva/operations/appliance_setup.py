@@ -71,7 +71,7 @@ from eva.operations.character_examples import GROUNDING_RULE, build_example_resp
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_database_layout import database_layout
 from eva.operations.appliance_memory import hindsight_allocator_env, postgres_cache_mb
-from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
+from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon, SpeechClip
 from eva.operations.voice_speaker_routing import (
     begin_speaker_probe, bind_live_call_client, clear_live_speaker_match, finish_speaker_probe, prepare_shared_voice_core_turn,
     record_live_speaker_match, recent_live_speaker_match, live_codex_reply, start_async_speaker_probe,
@@ -3261,6 +3261,13 @@ class ApplianceSetupService:
     def _observe_speaker_pcm_if_valid(self, audio_pcm_b64: str) -> dict[str, Any] | None:
         try:
             pcm = base64.b64decode((audio_pcm_b64 or "").strip(), validate=True)
+        except ValueError:
+            return None
+        return self._observe_verified_speaker_pcm(pcm)
+
+    def _observe_verified_speaker_pcm(self, pcm: bytes) -> dict[str, Any] | None:
+        """Both strict decoders share the sample, platform and enrollment checks."""
+        try:
             if not 6400 <= len(pcm) <= 320_000 or len(pcm) % 2:
                 return None
             if os.name == "nt":
@@ -5534,24 +5541,20 @@ class ApplianceSetupService:
         lang_profile = resolve_language_profile(
             str(self._load_state().get("profile", {}).get("language") or "nl-NL")
         )
+        clip = SpeechClip(pcm_b64)
         res = self._wake_daemon.check_pcm16_b64(
-            pcm_b64,
+            clip,
             language=lang_profile.short_code,
             initial_prompt=lang_profile.wake_prompt,
             prefix=payload.get("prefix") is True,
         )
         client_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "", str(payload.get("client_id") or "anon"))[:32] or "anon"
         if not self.dry_run_apply:
-            try:
-                from eva.operations.native_rust_bridge import peak_s16le
-                peak_val = peak_s16le(base64.b64decode(pcm_b64, validate=False))
-            except Exception:
-                peak_val = 0
             sr_val = int(payload.get("src_sample_rate") or 0)
             eng = str(res.get("engine") or "local")
             print(
                 f"Eva wake-check engine={eng} client={client_tag} detected={bool(res.get('detected'))} "
-                f"peak={peak_val} sr={sr_val} latency_ms={res.get('latency_ms', 0)} b64_len={len(pcm_b64)}",
+                f"peak={clip.peak} sr={sr_val} latency_ms={res.get('latency_ms', 0)} b64_len={len(pcm_b64)}",
                 flush=True,
             )
         if res.get("detected"):
@@ -5568,19 +5571,21 @@ class ApplianceSetupService:
         return {"ok": True}
 
     def transcribe_speech_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Transcribe a short Dutch speech utterance offline via local Vosk NL (`0` cloud tokens)."""
+        """Decode a local turn once for transcription, peak and speaker verification."""
+        if len(payload) == 1 and payload.get("prepare") is True:
+            if not self.dry_run_apply:
+                self._wake_daemon.prepare_transcription()
+            return {"ok": True}
         pcm_b64 = str(payload.get("audio_pcm_b64") or "")
-        res = self._wake_daemon.transcribe_pcm16_b64(pcm_b64)
+        clip = SpeechClip(pcm_b64)
+        res = self._wake_daemon.transcribe_clip(clip)
         if not self.dry_run_apply:
             if res.get("transcript"):
-                start_async_speaker_probe(self, pcm_b64, client_id=payload.get("client_id"))
-            try:
-                from eva.operations.native_rust_bridge import peak_s16le
-                peak_val = peak_s16le(base64.b64decode(pcm_b64, validate=False))
-            except Exception:
-                peak_val = 0
+                start_async_speaker_probe(self, clip.speaker_input(), client_id=payload.get("client_id"))
             print(
-                f"Eva stt peak={peak_val} empty={not bool(res.get('transcript'))} "
+                f"Eva stt engine={res.get('engine', 'local')} peak={clip.peak} "
+                f"queue_ms={res.get('queue_ms', 0)} ready_ms={res.get('ready_ms', 0)} "
+                f"decode_ms={res.get('decode_ms', 0)} empty={not bool(res.get('transcript'))} "
                 f"latency_ms={res.get('latency_ms', 0)} b64_len={len(pcm_b64)}",
                 flush=True,
             )

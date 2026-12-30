@@ -79,13 +79,10 @@ def test_wake_gain_is_byte_identical_to_numpy_reference(monkeypatch):
 
 
 def test_whisper_inputs_match_scalar_normalization_at_every_boundary(monkeypatch):
-    from eva.operations.native_rust_bridge import native_whisper_input
-
-    if native_whisper_input(bytes(4)) is None:
-        pytest.skip("requires native Whisper conversion")
     monkeypatch.setattr("sys.argv", ["worker"])
     scope = {}
     exec(_VOSK_WORKER_SCRIPT.split("whisper_model = None", 1)[0], scope)
+    native_whisper_input = scope["_whisper_input"]
     for peak in (1, 319, 320, 899, 900, 3499, 3500, 3501, 12001, 17999, 18000, 32767, 32768):
         raw = struct.pack("<4h", -peak, -min(137, peak), min(79, peak), min(peak, 32767))
         for clip in (raw, raw + b"x"):
@@ -94,7 +91,8 @@ def test_whisper_inputs_match_scalar_normalization_at_every_boundary(monkeypatch
             assert converted is not None
             values, original = converted
             assert original == expected
-            assert list(values) == [v / 32768 for v in struct.unpack("<4h", reference[:8])]
+            assert isinstance(values, bytearray)
+            assert list(memoryview(values).cast("f")) == [v / 32768 for v in struct.unpack("<4h", reference[:8])]
     assert native_whisper_input(bytes(3)) is None
     assert native_whisper_input(bytes(640_002)) is None
 
@@ -389,7 +387,6 @@ def test_folded_pcm_uses_canonical_worker_frame(tmp_path, monkeypatch, method, f
     folded = "\r\n".join(canonical[i:i + 76] for i in range(0, len(canonical), 76))
     daemon = LocalDutchWakeWordDaemon(tmp_path)
     proc = SimpleNamespace(stdin=object(), stdout=object())
-    monkeypatch.setattr(daemon, "_silero_vad_trim_pcm16", lambda raw: (True, raw))
     monkeypatch.setattr(daemon, "_ensure_worker_locked", lambda: proc)
     monkeypatch.setattr(daemon, "_ensure_stt_worker_locked", lambda: proc)
     received = []
@@ -405,3 +402,67 @@ def test_folded_pcm_uses_canonical_worker_frame(tmp_path, monkeypatch, method, f
     result = getattr(daemon, method)(folded)
     assert result["ok"]
     assert received == [(pcm, full)]
+
+
+def test_speech_model_eviction_keeps_in_use_handle_and_releases_last_owner(monkeypatch, tmp_path):
+    import ctypes
+    import gc
+    from unittest.mock import Mock
+    from weakref import WeakValueDictionary
+    from eva.operations import sherpa_speaker_bridge as bridge
+
+    api = Mock()
+    def load(extractor):
+        extractor._api = api
+        extractor._extractor = ctypes.c_void_p(42)
+
+    monkeypatch.setattr(bridge.SherpaSpeakerExtractor, "_init_c_api", load)
+    monkeypatch.setattr(bridge, "_LIVE_MODELS", WeakValueDictionary())
+    monkeypatch.setattr(bridge, "_EXTRACTOR_CACHE", {})
+    monkeypatch.setattr(bridge, "_VAD_CACHE", {})
+    def acquire(name):
+        return bridge._model((tmp_path, tmp_path / name), bridge.SherpaSpeakerExtractor, bridge._EXTRACTOR_CACHE)
+
+    first = acquire("first")
+    assert first is not None
+    second = acquire("second")
+    assert second is not None and second is not first
+    assert len(bridge._EXTRACTOR_CACHE) == 1
+    assert acquire("first") is first
+    bridge.release_speech_models()
+    assert not bridge._EXTRACTOR_CACHE and acquire("first") is first
+    api.SherpaOnnxDestroySpeakerEmbeddingExtractor.assert_not_called()
+    second.close()
+    second.close()
+    assert second.extract_pcm16(bytes(6400)) is None
+    assert api.SherpaOnnxDestroySpeakerEmbeddingExtractor.call_count == 1
+    del first
+    gc.collect()
+    assert api.SherpaOnnxDestroySpeakerEmbeddingExtractor.call_count == 1
+    bridge.release_speech_models()
+    gc.collect()
+    assert api.SherpaOnnxDestroySpeakerEmbeddingExtractor.call_count == 2
+
+
+def test_speech_hint_cannot_create_or_download_missing_assets(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    daemon = LocalDutchWakeWordDaemon(tmp_path)
+    monkeypatch.delenv("EVA_WALL_WHISPER_MODEL", raising=False)
+    with patch.object(daemon, "_start_worker") as start, patch.object(daemon, "_ensure_model_async_if_missing") as install:
+        for whisper in (None, object()):
+            with patch("importlib.util.find_spec", return_value=whisper):
+                assert daemon._spawn_python_worker_locked(prepare=True) == (None, "")
+        start.assert_not_called()
+        install.assert_not_called()
+    assert not daemon.wake_dir.exists()
+    load = Mock(side_effect=FileNotFoundError())
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=load))
+    monkeypatch.setitem(sys.modules, "numpy", SimpleNamespace())
+    monkeypatch.setattr(sys, "argv", ["worker", "", str(tmp_path), "prepare"])
+    with pytest.raises(SystemExit):
+        exec(_VOSK_WORKER_SCRIPT.split("# Optional Dutch pronunciation check", 1)[0], {})
+    load.assert_called_once()
+    assert load.call_args.kwargs["local_files_only"] is True
