@@ -206,7 +206,7 @@ def test_project_only_selection_needs_no_learning_projection_but_still_checks_au
     assert completed(dev)
     assert store.current is not None
     selection = store.current["selection"]
-    assert isinstance(selection, dict) and selection["delta_refs"] == []
+    assert isinstance(selection, dict) and selection.get("delta_refs") == []
     monkeypatch.setattr(dev, "_sources", lambda *args: pytest.fail("unselected learning read"))
     state = dev.read_current(query())
     assert state is not None
