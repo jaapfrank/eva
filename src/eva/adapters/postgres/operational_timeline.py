@@ -320,21 +320,29 @@ class PostgresOperationalTimeline:
     def apply_scope(self, connection: sa.Connection) -> None:
         self._scope(connection)
 
+    def _matching_threads(self, thread_ids: tuple[str, ...]) -> sa.Select:
+        e = operational_events.c
+        return sa.select(e.thread_id).where(
+            e.tenant_id == self._scope_value.tenant_id,
+            e.installation_id == self._scope_value.installation_id,
+            e.thread_id.in_(thread_ids),
+        )
+
+    def has_thread_events(self, thread_ids: tuple[str, ...]) -> bool:
+        """A missing first event must not hide a damaged history from replay checks."""
+        with self._engine.begin() as connection:
+            self._scope(connection)
+            return connection.scalar(self._matching_threads(thread_ids).limit(1)) is not None
+
     def existing_threads(self, thread_ids: tuple[str, ...] | list[str]) -> frozenset[str]:
         """Batch-check which candidate thread_ids exist in one PK index lookup."""
         unique = tuple(dict.fromkeys(tid for tid in thread_ids if tid))
         if not unique:
             return frozenset()
-        e = operational_events.c
         with self._engine.begin() as connection:
             self._scope(connection)
             rows = connection.execute(
-                sa.select(e.thread_id).where(
-                    e.tenant_id == self._scope_value.tenant_id,
-                    e.installation_id == self._scope_value.installation_id,
-                    e.sequence == 1,
-                    e.thread_id.in_(unique),
-                )
+                self._matching_threads(unique).where(operational_events.c.sequence == 1)
             ).scalars().all()
         return frozenset(rows)
 

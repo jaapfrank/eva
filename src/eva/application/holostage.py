@@ -340,6 +340,15 @@ class HoloStageManager:
             native_text().stage_hide_spotlight(state, card_id, allow_private)
 
     # --- Scoped Stage Device Pairing Tokens (Chromecast / UniFi Screen / Eva Pocket) ---
+    def active_device_grants(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Read the same redacted owner grants without building cards or scanning devices."""
+        ts = _utc_now(now)
+        raw = self._read_readonly(ts)
+        if self.biometrics.is_privacy_shield_active(now=ts)[0]:
+            self.clear_ephemeral_visual_context()
+        grants = native_text().stage_grants(raw, MAX_DEVICE_GRANTS, StageDeviceGrantSummary)
+        return [dict(grant) for grant in grants if grant.get("status") == "active"]
+
     def issue_device_token(
         self,
         *,

@@ -125,21 +125,7 @@ class CameraPhotoConversationActions:
             return False
 
     def available_for(self, turn: Any) -> bool:
-        runtime = self._runtime_loader()
-        if runtime is None or getattr(turn, "project_id", None) is not None:
-            return False
-        if getattr(turn.audience, "kind", None) != "private_person":
-            return False
-        conv_id = str(getattr(turn, "conversation_id", ""))
-        if conv_id.startswith("household:guest:") or ":-" in conv_id:
-            return False
-        if self._is_verified_household_member(turn):
-            return True
-        service = getattr(runtime, "_delegated_work_owner_service", None)
-        if service is not None:
-            return bool(service.available_for(turn))
-        owner_id = getattr(runtime, "_dashboard_owner_principal_id", None)
-        return bool(owner_id and getattr(turn, "principal_id", None) == owner_id)
+        return native_text().display_available(self._runtime_loader(), turn, self._is_verified_household_member)
 
     def _is_privacy_shield_active(self, runtime: Any, now: datetime) -> bool:
         try:
@@ -214,25 +200,11 @@ class CameraPhotoConversationActions:
             _, sid, cam_uuid = eid.split(":", 2)
             mp_dir = os.environ.get("EVA_MODEL_PROVIDER_DIRECTORY", "").strip()
             rt_root = Path(mp_dir).parents[1] if mp_dir and len(Path(mp_dir).parents) >= 2 else runtime_data_dir()
-            hub = UniversalIntegrationHub(rt_root)
-            cfg = hub._load_service_cfg(sid)
-            if not cfg:
-                raise RuntimeError("UniFi Protect configuratie niet gevonden")
-            user, secret = hub._get_credentials(sid)
-            hdrs = hub._unifi_headers(cfg, user, secret)
-            hdrs["Accept"] = "image/jpeg, */*"
-            base_url = str(cfg["base_url"]).rstrip("/")
-            verify_tls = bool(cfg.get("verify_tls", False))
-            for p in (
-                f"/proxy/protect/integration/v1/cameras/{cam_uuid}/snapshot",
-                f"/proxy/protect/api/cameras/{cam_uuid}/snapshot?force=true",
-            ):
-                st, r_hdrs, raw = hub._http_request(base_url, "GET", p, headers=hdrs, verify_tls=verify_tls)
-                if st == 200 and len(raw) > 512:
-                    ct = (r_hdrs.get("content-type") or "image/jpeg").split(";", 1)[0].strip() or "image/jpeg"
-                    safe_eid = f"camera.protect_{re.sub(r'[^a-z0-9_]+', '_', cam_uuid.lower()).strip('_')}"
-                    lbl = str(matched.get("label") or cam_uuid)
-                    return CameraSnapshot(safe_eid, ct, raw, datetime.now(UTC)), lbl
+            raw, ct = native_text().camera_snapshot(UniversalIntegrationHub(rt_root), sid, cam_uuid, False)
+            if raw is not None:
+                safe_eid = f"camera.protect_{re.sub(r'[^a-z0-9_]+', '_', cam_uuid.lower()).strip('_')}"
+                lbl = str(matched.get("label") or cam_uuid)
+                return CameraSnapshot(safe_eid, ct, raw, datetime.now(UTC)), lbl
             raise RuntimeError("UniFi Protect snapshot mislukt")
 
         if matched is None:
@@ -330,9 +302,8 @@ class CameraPhotoConversationActions:
     def conversation_instructions(self, turn: Any, available_names: tuple[str, ...]) -> tuple[str, ...]:
         if SEND_CAMERA_PHOTO.name not in available_names or not self.available_for(turn):
             return ()
-        extra: list[str] = [
-            "Gebruik send_camera_photo voor cameravragen voordat je meldt dat beeld niet beschikbaar is.",
-        ]
+        from eva.application.conversation_guidance import CAMERA_PHOTO
+        extra = [CAMERA_PHOTO]
         if "maak_en_publiceer_creatie" in available_names:
             extra.append(
                 "Praktische uitvoering: voer duidelijke verzoeken direct uit met je beschikbare tools "

@@ -1632,11 +1632,11 @@ class PydanticConversationModel:
         descriptors = self._conversation_tool_descriptors if completed_action is not None else {}
         action = native_text().prompt_action(completed_action, descriptors,
                                              available_actions, private_dialogue, compact)
+        profile, working_memory = _live_eva_profile_instructions(memory, scene), _live_working_memory_instructions(memory)
         stable = []
         durable_self, devices, work = native_text().prompt_context(
-            self_context, available_actions, compact, sizes is not None, original_actions, stable)
+            self_context, available_actions, compact, sizes is not None, original_actions, stable, profile)
         fixed = "".join(rule + "\n" for rule in stable)
-        profile, working_memory = _live_eva_profile_instructions(memory, scene), _live_working_memory_instructions(memory)
         person = json.dumps(person_context, ensure_ascii=False, separators=(",", ":"))
         if sizes is not None:
             sizes.update(fixed=prefix.replace(identity_rules, "", 1), identity=identity_rules + profile,

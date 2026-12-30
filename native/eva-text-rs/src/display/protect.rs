@@ -199,6 +199,52 @@ fn request<'p>(
     .extract()
 }
 
+fn camera_id(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && !matches!(id, "." | "..")
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+fn camera_headers<'p>(hub: &Obj<'p>, sid: &str, cfg: &Map<'p>) -> PyResult<Obj<'p>> {
+    let auth = hub.call_method1("_get_credentials", (sid,))?;
+    hub.call_method1("_unifi_headers", (cfg, auth.get_item(0)?, auth.get_item(1)?))
+}
+
+// A selected camera is already bound to one controller. Never rediscover or
+// choose a different camera if either still endpoint is unavailable.
+#[pyfunction]
+fn camera_snapshot<'p>(hub: &Obj<'p>, sid: &str, id: &str, preview: bool) -> PyResult<(Option<Obj<'p>>, String)> {
+    let missing = || (None, "image/jpeg".to_owned());
+    if sid.is_empty() || !camera_id(id) {
+        return Ok(missing());
+    }
+    let cfg = hub.call_method1("_load_service_cfg", (sid,))?;
+    if !cfg.is_truthy()? {
+        if preview { return Ok(missing()); }
+        return Err(pyo3::exceptions::PyRuntimeError::new_err("UniFi Protect configuratie niet gevonden"));
+    }
+    let cfg = cfg.cast::<PyDict>()?;
+    let base = cfg.get_item("base_url")?.ok_or_else(|| val("missing camera endpoint"))?.extract::<String>()?;
+    let verify = truth(cfg, "verify_tls")?;
+    let auth = camera_headers(hub, sid, cfg)?;
+    let hdr = auth.cast::<PyDict>()?;
+    for path in [
+        format!("/proxy/protect/integration/v1/cameras/{id}/snapshot"),
+        format!("/proxy/protect/api/cameras/{id}/snapshot?force=true"),
+    ] {
+        let response = request(hub, base.trim_end_matches('/'), &path, hdr, verify, "image/jpeg, */*");
+        let (status, headers, raw) = match response {
+            Err(e) if preview && e.is_instance_of::<pyo3::exceptions::PyException>(hub.py()) => continue,
+            other => other?,
+        };
+        if status == 200 && raw.len()? > 512 {
+            let ct = headers.call_method1("get", ("content-type",))?;
+            let mime = ct.extract::<&str>().unwrap_or("").split(';').next().unwrap_or("").trim();
+            return Ok((Some(raw), if mime.is_empty() { "image/jpeg" } else { mime }.into()));
+        }
+    }
+    Ok(missing())
+}
+
 type Photo<'p> = (Obj<'p>, String, String);
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -228,12 +274,8 @@ fn camera_protect_capture<'p>(
             continue;
         }
         let verify = truth(&cfg, "verify_tls")?;
-        let Ok(auth) = hub.call_method1("_get_credentials", (&sid,)) else { continue };
-        let Ok(headers) = hub.call_method1("_unifi_headers", (&cfg, auth.get_item(0)?, auth.get_item(1)?))
-        else {
-            continue;
-        };
-        let headers = headers.cast::<PyDict>()?;
+        let Ok(auth) = camera_headers(hub, &sid, &cfg) else { continue };
+        let headers = auth.cast::<PyDict>()?;
         let accept = headers.copy()?;
         accept.set_item("Accept", "application/json")?;
         let cameras = api
@@ -261,10 +303,7 @@ fn camera_protect_capture<'p>(
         };
         let Some(cam) = selected else { continue };
         let id = text(&cam, "id", "")?.trim().to_owned();
-        if !(1..=128).contains(&id.len())
-            || matches!(id.as_str(), "." | "..")
-            || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-        {
+        if !camera_id(&id) {
             continue;
         }
         let label = text(&cam, "name", &id)?;
@@ -342,6 +381,7 @@ fn camera_jpegs<'p>(data: &[u8], limit: usize, fit: &Obj<'p>) -> PyResult<Bound<
     Ok(result)
 }
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(camera_snapshot, m)?)?;
     m.add_function(wrap_pyfunction!(camera_jpegs, m)?)?;
     m.add_function(wrap_pyfunction!(jpeg_dimensions, m)?)?;
     m.add_function(wrap_pyfunction!(camera_hint, m)?)?;

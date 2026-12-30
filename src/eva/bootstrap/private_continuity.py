@@ -78,15 +78,49 @@ def _fragment(text, maximum):
     return engine().continuity_fragment(text, maximum)
 
 
+def _source_turn(doc):
+    return ConversationTurn(
+        tenant_id=doc.tenant_id, installation_id=doc.installation_id,
+        principal_id=doc.principal_id, conversation_id=doc.conversation_id,
+        message_id=doc.source_ref, text=doc.content[:4096],
+        occurred_at=doc.occurred_at, audience=doc.audience, project_id=doc.project_id,
+    )
+
+
+def _committed_private_replies(runtime, docs):
+    """Read the selected two or three threads together, preserving document order."""
+    from types import SimpleNamespace
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+
+    if 2 <= len(docs) <= 3:
+        try:
+            turns = tuple(_source_turn(doc) for doc in docs)
+            journals = tuple(runtime._journal(turn) for turn in turns)
+            first = journals[0]
+            if all(type(journal) is PostgresConversationJournal
+                   and journal._engine is first._engine and journal._scope_value == first._scope_value
+                   for journal in journals):
+                keys = [SimpleNamespace(thread_id=first._thread_id(turn)) for turn in turns]
+                # The timeline validates every event digest in this scoped read.
+                groups = first._timeline.interest_events(keys)
+                replies = []
+                for turn, key in zip(turns, keys):
+                    try:
+                        replies.append(engine().conversation_committed(turn, groups[key.thread_id]))
+                    except Exception:
+                        # An erased or mismatched reply cannot displace another one.
+                        replies.append(None)
+                return tuple(replies)
+        except Exception:
+            # Isolate a malformed source or a failed digest check per thread.
+            _LOG.debug("Private replies require individual reads")
+    return tuple(_committed_private_reply(runtime, doc) for doc in docs)
+
+
 def _committed_private_reply(runtime, doc):
     """Read only the journal reply bound to this exact private document."""
     try:
-        source_turn = ConversationTurn(
-            tenant_id=doc.tenant_id, installation_id=doc.installation_id,
-            principal_id=doc.principal_id, conversation_id=doc.conversation_id,
-            message_id=doc.source_ref, text=doc.content[:4096],
-            occurred_at=doc.occurred_at, audience=doc.audience, project_id=doc.project_id,
-        )
+        source_turn = _source_turn(doc)
         return runtime._journal(source_turn).committed_reply(source_turn)
     except Exception:
         # Missing, erased or invalid replies must not obstruct ordinary speech.

@@ -328,7 +328,37 @@ fn camera_recipient(bindings: &Obj, pid: &str, owner: &str, fallback: &str) -> P
     Ok((!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id))
 }
 
+// A household member may qualify for a photo, never for stage management.
+// Keep the role lookup lazy and defer to the configured owner service first
+// for every other eligible principal, including on an explicit denial.
+#[pyfunction]
+fn display_available(runtime: &Obj, turn: &Obj, member: &Obj) -> PyResult<bool> {
+    if runtime.is_none() || turn.getattr_opt("project_id")?.is_some_and(|p| !p.is_none()) {
+        return Ok(false);
+    }
+    let audience = turn.getattr("audience")?;
+    if !audience.getattr_opt("kind")?.is_some_and(|v| v.eq("private_person").unwrap_or(false)) {
+        return Ok(false);
+    }
+    let id = turn.getattr_opt("conversation_id")?.map(|v| v.str().map(|s| s.to_string()))
+        .transpose()?.unwrap_or_default();
+    let forbidden = if member.is_none() { "household:" } else { "household:guest:" };
+    if id.starts_with(forbidden) || id.contains(":-") {
+        return Ok(false);
+    }
+    if !member.is_none() && member.call1((turn,))?.is_truthy()? {
+        return Ok(true);
+    }
+    if let Some(service) = runtime.getattr_opt("_delegated_work_owner_service")?.filter(|v| !v.is_none()) {
+        return service.call_method1("available_for", (turn,))?.is_truthy();
+    }
+    let Some(owner) = runtime.getattr_opt("_dashboard_owner_principal_id")? else { return Ok(false) };
+    let Some(principal) = turn.getattr_opt("principal_id")? else { return Ok(false) };
+    Ok(owner.is_truthy()? && principal.eq(owner)?)
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(display_available, m)?)?;
     m.add_function(wrap_pyfunction!(camera_upgrade, m)?)?;
     m.add_function(wrap_pyfunction!(camera_observe, m)?)?;
     m.add_function(wrap_pyfunction!(camera_merge, m)?)?;

@@ -18,7 +18,7 @@ struct Hit {
 }
 
 static GENERIC: LazyLock<HashSet<&str>> = LazyLock::new(|| {
-    "aan actie alle alles ander andere bekijk bekijken ben bij binnen deze doen door een eerst eigen even
+    "aan actie alle alleen alles ander andere bekijk bekijken ben bij binnen deze doen door een eerst eigen even
 geef geven graag gaat gedaan gebruik gebruiken geen hebben helpen het hier iets informatie kan kijken
 komen kunt kunnen laat laten lees lezen maken meer mijn moet morgen naar niet nieuwe over precies
 public request resultaat staan status taak taken tool tools toon van vandaag veel verder voor vraag
@@ -356,6 +356,35 @@ fn question_opening(text: &str) -> bool {
     })
 }
 
+// Keep the learning schema for personal questions, feedback and compound
+// requests. A short answer-format instruction can accompany a factual question.
+// This only changes presentation. A match or trusted hint always takes priority.
+fn standalone_question(text: &str) -> bool {
+    if text.split_whitespace().nth(20).is_some() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let line = lower.trim().trim_end_matches(['?', '.', '!']);
+    if let Some((_, tail)) = line.split_once('?') {
+        if !matches!(
+            tail.split_whitespace().next(),
+            Some("geef" | "noem" | "antwoord" | "alleen" | "answer" | "give" | "only")
+        ) || tail.contains('?')
+        {
+            return false;
+        }
+    }
+    !line.contains(['!', '.', ',', ':', ';', '\n'])
+        && !line.split(separator).any(|word| {
+            matches!(
+                word,
+                "ik" | "me" | "mij" | "mijn" | "we" | "wij" | "ons" | "onze" | "je" | "jij" | "jou"
+                    | "jouw" | "u" | "uw" | "i" | "my" | "our" | "you" | "your" | "en" | "and"
+                    | "voortaan" | "feedback" | "onthoud" | "remember" | "liever" | "prefer"
+            )
+        })
+}
+
 fn skill_match(history: &Any<'_>) -> PyResult<bool> {
     let hint = history.py().import("eva.application.skill_guidance")?.getattr("SkillInputHint")?;
     for entry in history.try_iter()? {
@@ -590,7 +619,11 @@ pub fn compact_catalog<'p>(
     let first = !background && search && preferred.is_some() && !receipts.is_truthy()?;
     // Only change the first presentation. Never remove ranked, unknown or stop tools.
     let concise = first && question.is_some_and(question_opening);
+    let standalone = concise && question.is_some_and(standalone_question);
     let extra = |n: &str| {
+        if n == "record_human_understanding" {
+            return standalone;
+        }
         concise
             && matches!(
                 n,

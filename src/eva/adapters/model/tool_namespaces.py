@@ -89,29 +89,7 @@ def direct_candidates(text, descriptors, available, completed, prior=(), *, conv
 def phase_catalog(names, discoverable, receipts, preferred, background, context, turn):
     """Match instructions to the tools visible in this phase without changing grants."""
     from eva.adapters.local_tokenizer import native_text
-    from eva.providers.home_assistant_policy import visible_guidance
-
     from eva.application.voice_context import current_voice_context
 
-    offered, guidance = native_text().model_catalog(
-        names, discoverable, receipts, preferred, background, turn, current_voice_context() is not None)
-    if guidance and not receipts and preferred is not None and not background:
-        from eva.application.conversation_guidance import RESEARCH, TELEGRAM
-        from eva.application.independent_work import DIGITAL_WORK_GUIDANCE
-        from eva.application import skill_guidance as skills
-
-        # Only exact built-in rules. Typed SkillInputHint/SkillSummary values
-        # and ordinary task state survive even when the builder is deferred.
-        rules = {
-            "start_digital_work": (DIGITAL_WORK_GUIDANCE,),
-            "start_background_research": (RESEARCH,),
-            "use_vault_service": (skills.PUBLIC_CONNECTION_GUIDANCE,),
-            "request_owner_connection": (skills.PRIVATE_LOGIN_GUIDANCE,),
-            "send_telegram_message": (TELEGRAM,),
-            "build_and_run_capability": (skills.SKILL_GUIDANCE, skills.REUSE_GUIDANCE, skills.DEVELOPMENT_GUIDANCE),
-        }
-        hidden = set(names).difference(offered)
-        skip = {rule for name in hidden for rule in rules.get(name, ())}
-        context = tuple(line for line in visible_guidance(context, offered)
-                        if type(line) is not str or line not in skip)
-    return offered, guidance, context
+    return native_text().model_catalog(
+        names, discoverable, receipts, preferred, background, turn, current_voice_context() is not None, context)

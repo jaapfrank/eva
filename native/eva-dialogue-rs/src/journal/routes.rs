@@ -132,6 +132,103 @@ pub(super) fn journal_search<'p>(
     Ok(if research { py.None().into_bound(py) } else { PyTuple::empty(py).into_any() })
 }
 
+fn append_threads<'p>(
+    host: &Obj<'p>,
+    turn: &Obj<'p>,
+    names: &Obj<'p>,
+    index: &Obj<'p>,
+    candidates: &Bound<'p, PyList>,
+) -> PyResult<()> {
+    let shared = index.is_truthy()?;
+    for name in names.try_iter()? {
+        candidates.append(host.call_method1("_thread_id", (turn, name?, index))?)?;
+        // Nonzero slots use one identity for every tool name.
+        if shared {
+            break;
+        }
+    }
+    Ok(())
+}
+
+// Only the unmodified PostgreSQL adapter shares a location, scope and thread scheme.
+// A provider override can have its own admission checks even on the same engine.
+fn batch_engine<'p>(tool: &Obj<'p>, adapter: &Obj<'p>) -> PyResult<Option<Obj<'p>>> {
+    if !tool.get_type().is(adapter) {
+        return Ok(None);
+    }
+    let fields = tool.getattr("__dict__")?;
+    for key in ["pending", "_thread_id", "_timeline", "supports_indexed_steps"] {
+        if fields.contains(key)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(tool.getattr("_engine")?))
+}
+
+pub(crate) fn pending_providers<'p>(
+    tools: &Bound<'p, PyTuple>,
+    turn: &Obj<'p>,
+    kw: Option<&Dict<'p>>,
+) -> PyResult<Obj<'p>> {
+    let py = turn.py();
+    let adapter = if tools.len() > 1 {
+        py.import("sys")?
+            .getattr("modules")?
+            .call_method1("get", (TOOLS,))?
+            .getattr_opt("PostgresExternalConversationTools")?
+    } else {
+        None
+    };
+    let mut start = 0;
+    while start < tools.len() {
+        let first = tools.get_item(start)?;
+        let mut end = start + 1;
+        if let Some(class) = &adapter {
+            if let Some(engine) = batch_engine(&first, class)? {
+                while end < tools.len()
+                    && batch_engine(&tools.get_item(end)?, class)?.is_some_and(|e| e.is(&engine))
+                {
+                    end += 1;
+                }
+            }
+        }
+        // A hit is never authority to resume. Keep the normal provider order, history
+        // validation, lock and fresh read. Only a definitive empty group is skipped.
+        if end > start + 1 {
+            let timeline = first.call_method1("_timeline", (turn,))?;
+            if let Some(probe) = timeline.getattr_opt("has_thread_events")?.filter(|f| f.is_callable()) {
+                let index = match kw {
+                    Some(args) => args.as_any().get_item("step_index")?,
+                    None => 0i32.into_pyobject(py)?.into_any(),
+                };
+                let ids = PyList::empty(py);
+                for i in start..end {
+                    let tool = tools.get_item(i)?;
+                    append_threads(&tool, turn, &tool.getattr("action_names")?, &index, &ids)?;
+                    if kw.is_some() {
+                        break;
+                    }
+                }
+                if probe.call1((ids.to_tuple(),))?.is(PyBool::new(py, false)) {
+                    start = end;
+                    continue;
+                }
+            }
+        }
+        for i in start..end {
+            let tool = tools.get_item(i)?;
+            if kw.is_none() || super::super::actions::indexed(&tool)? {
+                let receipt = tool.call_method("pending", (turn,), kw)?;
+                if !receipt.is_none() {
+                    return Ok(receipt);
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(py.None().into_bound(py))
+}
+
 #[pyfunction]
 pub(super) fn journal_pending<'p>(
     host: &Obj<'p>,
@@ -146,13 +243,7 @@ pub(super) fn journal_pending<'p>(
     }
     let timeline = host.call_method1("_timeline", (turn,))?;
     let candidates = PyList::empty(turn.py());
-    for name in names.try_iter()? {
-        candidates.append(host.call_method1("_thread_id", (turn, name?, index))?)?;
-        // Nonzero slots use one identity for every tool name.
-        if index.is_truthy()? {
-            break;
-        }
-    }
+    append_threads(host, turn, &names, index, &candidates)?;
     let existing = if candidates.len() > 1 {
         if let Some(batch) = timeline.getattr_opt("existing_threads")?.filter(|f| f.is_callable()) {
             let present = batch.call1((candidates.to_tuple(),))?;

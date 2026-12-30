@@ -676,7 +676,10 @@ class PostgresOwnerMemorySources:
                     query = query.where(e.event_id.in_(cand_ids))
                 if selected_refs is None:
                     query = query.order_by(e.occurred_at.desc(), e.event_id.desc())
-                rows = conn.execute(query.limit(limit + 1)).all()
+                # Day and history windows never paginate. Avoid fetching an extra
+                # retained document and its original ingress just to discard them.
+                count = limit if _recent_private_exchanges or history_query is not None else limit + 1
+                rows = conn.execute(query.limit(count)).all()
                 if _learning_document and len(rows) != 1:
                     return None
                 learning_successor_map = None

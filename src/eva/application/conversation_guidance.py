@@ -76,3 +76,5 @@ COMMENTARY = (
     "Dit antwoorddeel is al aan de spraakroute aangeboden, niet bewezen gehoord. "
     "Herhaal het niet; ga verder met de echte actie en het inhoudelijke vervolg: "
 )
+
+CAMERA_PHOTO = "Gebruik send_camera_photo voor cameravragen voordat je meldt dat beeld niet beschikbaar is."

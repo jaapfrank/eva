@@ -542,46 +542,52 @@ class PostgresConversationJournal(PostgresScopedRole):
     ) -> tuple[RecentConversationMessage, ...]:
         if not 1 <= limit <= 40:
             raise ValueError("recent conversation limit must be 1..40")
-        data = operational_events.c.payload["data"]
+        statement = self._recent_statement(turn, limit + 2)
         with self._engine.connect() as connection:
             transaction = connection.begin()
             try:
                 self._scope(connection)
-                statement = (
-                    sa.select(
-                        operational_events.c.event_type,
-                        operational_events.c.occurred_at,
-                        operational_events.c.payload,
-                    )
-                    .where(
-                        operational_events.c.tenant_id == self._scope_value.tenant_id,
-                        operational_events.c.installation_id
-                        == self._scope_value.installation_id,
-                        operational_events.c.event_type.in_(
-                            ["INGRESS_COMMITTED", "REPLY_COMMITTED"]
-                        ),
-                        data["conversation_id"].astext == turn.conversation_id,
-                        data["principal_id"].astext == turn.principal_id,
-                        sa.not_(data.has_key("content_compaction")),
-                        sa.not_(data.has_key("content_erasure")),
-                    )
-                    .order_by(
-                        operational_events.c.occurred_at.desc(),
-                        operational_events.c.thread_id.desc(),
-                        operational_events.c.sequence.desc(),
-                    )
-                    .limit(limit + 2)
-                )
-                if turn.project_id is None:
-                    statement = statement.where(data["project_id"].astext.is_(None))
-                else:
-                    statement = statement.where(
-                        data["project_id"].astext == turn.project_id
-                    )
                 rows = connection.execute(statement).all()
             finally:
                 transaction.rollback()
         return _actions().conversation_recent(self._engine, turn, rows, limit, exclude_message_id)
+
+    def _recent_statement(self, turn: ConversationTurn, count: int):
+        events = operational_events.c
+        kinds = ("INGRESS_COMMITTED", "REPLY_COMMITTED")
+        base = sa.select(
+            events.event_type, events.occurred_at, events.thread_id, events.sequence, events.payload,
+        ).where(
+            events.tenant_id == self._scope_value.tenant_id,
+            events.installation_id == self._scope_value.installation_id,
+        )
+        # Read each type in index order. Keep one global prefix including all
+        # timestamp ties, even when one event type is far newer than the other.
+        window = 128
+        newest = sa.union_all(*(
+            base.where(events.event_type == kind).order_by(events.occurred_at.desc())
+            .fetch(window, with_ties=True) for kind in kinds
+        )).order_by(sa.desc("occurred_at")).fetch(window, with_ties=True).subquery()
+
+        def scoped(statement, columns):
+            data = columns.payload["data"]
+            return statement.where(
+                data["conversation_id"].astext == turn.conversation_id,
+                data["principal_id"].astext == turn.principal_id,
+                data["project_id"].astext == turn.project_id,
+                sa.not_(data.has_key("content_compaction")),
+                sa.not_(data.has_key("content_erasure")),
+            ).order_by(columns.occurred_at.desc(), columns.thread_id.desc(), columns.sequence.desc())
+
+        # Only a full prefix proves the answer. Otherwise discard it and use
+        # the complete scoped selection in the same PostgreSQL snapshot.
+        hits = scoped(sa.select(newest), newest.c).limit(count).cte("recent_hits")
+        complete = sa.select(sa.func.count()).select_from(hits).scalar_subquery() == count
+        full = scoped(base.where(events.event_type.in_(kinds)), events)
+        return sa.union_all(
+            sa.select(hits).where(complete),
+            full.limit(sa.case((complete, 0), else_=count)),
+        ).order_by(sa.desc("occurred_at"), sa.desc("thread_id"), sa.desc("sequence"))
 
     def erase_message_content(
         self,

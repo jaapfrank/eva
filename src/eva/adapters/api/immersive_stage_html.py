@@ -7821,9 +7821,14 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
       c.onclick = () => openDrawer(c.dataset.panel);
     });
 
-    let passiveStageRefresh = null;
-    const pollStage = () => passiveStageRefresh || (passiveStageRefresh = refreshStage().finally(() => { passiveStageRefresh = null; }));
+    let pendingStage = null;
+    const pollStage = () => pendingStage || refreshStage();
     async function refreshStage() {
+      const current = pendingStage = readStage();
+      try { return await current; }
+      finally { if (pendingStage === current) pendingStage = null; }
+    }
+    async function readStage() {
       const revision = ++stageRevision, res = await fetch('/internal/v1/appliance/living/state');
       if (res.status === 401) { location.href = '/pair'; return null; }
       if (!res.ok) return null;
@@ -7886,22 +7891,19 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         const pollPayloads = [{ since_ms: pageBootMs, client_id: evaClientId }];
         for (const reqBody of pollPayloads) {
           const pRes = await fetch('/internal/v1/appliance/living/proactive/poll', {
-            method: 'POST',
-            credentials: 'same-origin',
-            cache: 'no-store',
+            method: 'POST', credentials: 'same-origin', cache: 'no-store',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(reqBody)
           });
           if (!pRes.ok) continue;
           const pData = await pRes.json();
-          if (typeof pData?.active_voice_client_id === 'string') {
-            lastKnownActiveVoiceClient = pData.active_voice_client_id;
-          }
+          if (typeof pData?.active_voice_client_id === 'string') lastKnownActiveVoiceClient = pData.active_voice_client_id;
           const current = stage?.realtime_voice;
           const changed = pData.live_model && (pData.live_model!==current?.selected_model || pData.live_voice!==current?.selected_voice);
           if (pData.guest_mode) { window.evaCloseDocument?.(); }
-          if (changed || (typeof pData.guest_mode==='boolean' && window.evaWallPrivate!==pData.guest_mode)) {
-            await pollStage();
+          const privacyChanged = typeof pData.guest_mode==='boolean' && window.evaWallPrivate!==pData.guest_mode;
+          const refreshed = (changed || privacyChanged) && await refreshStage();
+          if (refreshed) {
             if (changed && activeDrawer==='voice_engine' && !$('rt-key-in')?.value) renderDrawer('voice_engine');
           }
           if (window.evaWallPrivate || pData.guest_mode) continue;
@@ -7956,9 +7958,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
               }
             }
           }
-          if (needsStageRefresh) {
-            await refreshStage();
-          }
+          if (needsStageRefresh && !refreshed) await refreshStage();
         }
       } catch (_e) {
       } finally {

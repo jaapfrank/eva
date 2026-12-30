@@ -25,6 +25,7 @@ mod flow;
 mod ledger;
 mod routes;
 use flow::*;
+pub(crate) use routes::pending_providers;
 use routes::*;
 mod durable;
 use contracts::*;
