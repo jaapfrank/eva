@@ -145,6 +145,53 @@ def installed_profiles(container: str, role: str, *flags: str) -> dict:
     return json.loads(result.stdout)
 
 
+def systemd_profile(role: str) -> tuple[dict, dict]:
+    """Run the existing read-only probe as the local service account, using its active overlay."""
+    import os
+    import pwd
+
+    if role not in {"core", "worker"}:
+        raise ValueError("unknown service")
+    unit = f"eva2-local-{role}.service"
+    def pid():
+        value = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", unit],
+            capture_output=True, timeout=4, check=True, text=True).stdout.strip()
+        if not value.isdecimal() or int(value) <= 1:
+            raise RuntimeError("service unavailable")
+        return Path("/proc") / value
+
+    proc = pid()
+    uid = proc.stat().st_uid
+    if not uid or os.geteuid() not in (0, uid):
+        raise PermissionError("unexpected service user")
+    account = pwd.getpwuid(uid)
+    env = dict(item.split("=", 1) for item in (proc / "environ").read_text().split("\0") if item)
+    if env.get("EVA_CHARACTER_VOICE_OVERLAY", role) != role:
+        raise RuntimeError("unexpected role")
+    # Worker can be a native launcher. Both services share this installed virtual environment.
+    interpreter = Path(account.pw_dir) / ".venvs/eva/bin/python"
+    result = subprocess.run([interpreter, "-B", "-", role], input=PROBE, text=True,
+        cwd="/opt/eva2", env=env, capture_output=True, timeout=30, check=True,
+        user=uid if os.geteuid() == 0 else None, group=account.pw_gid if os.geteuid() == 0 else None,
+        extra_groups=os.getgrouplist(account.pw_name, account.pw_gid) if os.geteuid() == 0 else None)
+    report = json.loads(result.stdout)
+    if proc != pid() or not isinstance(report, dict) or not report.get("digital_work"):
+        raise RuntimeError("profile unavailable")
+    return report, {key: env.get(key) for key in (
+        "EVA_DELEGATED_WORK_ENABLED", "EVA_DELEGATED_RESULT_DELIVERY_ENABLED",
+        "EVA_TELEGRAM_BOT_TOKEN_FILE", "EVA_TELEGRAM_PRINCIPAL_BINDINGS_FILE",
+        "EVA_INITIATIVE_MANDATE_FILE", "EVA_MCP_AUTONOMY_MANDATE_FILE") if key in env}
+
+
+def profile_differences(core: dict, worker: dict) -> list[str]:
+    stale = "initiative_profile_mismatch"
+    mismatches = [name for name in sorted((core.keys() | worker.keys()) - {stale})
+                  if core.get(name) != worker.get(name)]
+    if core.get(stale) or worker.get(stale):
+        mismatches.append("initiative_worker_profile")
+    return mismatches
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", default="eva2-managed-b-slot3-core")
@@ -155,11 +202,7 @@ def main() -> int:
     args = parser.parse_args()
     flags = ["--require-self-repair"] if args.require_self_repair else []
     core, worker = installed_profiles(args.core, "core", *flags), installed_profiles(args.worker, "worker", *flags)
-    stale = [value.pop("initiative_profile_mismatch", False) for value in (core, worker)]
-    mismatches = [name for name in sorted(core.keys() | worker.keys())
-                  if core.get(name) != worker.get(name)]
-    if any(stale):
-        mismatches.append("initiative_worker_profile")
+    mismatches = profile_differences(core, worker)
     if args.require_self_repair:
         for role, value in (("core", core), ("worker", worker)):
             reason = value.get("repair_config")

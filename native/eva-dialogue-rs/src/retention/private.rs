@@ -7,9 +7,6 @@ const HS: &str = "eva.adapters.projection.hindsight";
 const HUMAN: &str = "eva.application.human_understanding";
 type Ref = (String, String, String);
 type Sources<'p> = HashMap<Ref, Obj<'p>>;
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(retention_private, m)?)
-}
 fn reference(row: &Obj<'_>) -> PyResult<Ref> {
     Ok((
         row.get_item("principal_id")?.extract()?,
@@ -164,8 +161,7 @@ fn updated<'p>(item: &Obj<'p>, fields: &Bound<'p, PyDict>) -> PyResult<Obj<'p>> 
     kwargs.set_item("update", fields)?;
     item.call_method("model_copy", (), Some(&kwargs))
 }
-#[pyfunction]
-fn retention_private<'p>(
+pub(super) fn current_sources<'p>(
     py: Python<'p>,
     owner: &Obj<'p>,
     query: &Obj<'p>,

@@ -15,7 +15,7 @@ const START: &str = "start_date_time";
 const END: &str = "end_date_time";
 const REQUEST: &str = "home_assistant_request";
 
-trait Fields<'p> {
+pub(super) trait Fields<'p> {
     fn field(&self, k: &str) -> PyResult<V<'p>>;
     fn text(&self, k: &str) -> PyResult<String> {
         Ok(self.field(k)?.extract().unwrap_or_default())

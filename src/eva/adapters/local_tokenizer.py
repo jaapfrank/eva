@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import ctypes
 from functools import wraps
-from threading import Lock, Timer
+from threading import Lock, RLock, Timer
 from time import monotonic
 from typing import Any, Callable
+from weakref import WeakValueDictionary
 
 IDLE_SECONDS = 60.0
-_LOAD_LOCK = Lock()
+_LOAD_LOCK = RLock()
 
 
 def idle_tokenizer(load: Callable[[], Any]) -> Callable[[], Any]:
@@ -133,11 +134,22 @@ def native_text() -> Any:
     return native
 
 
-def from_verified_bytes(data: bytes, *, name: str) -> _LocalEncoding:
+# Once the idle timer releases its strong reference, a long-running caller
+# may still own the table. Reuse it only after the loader rechecks the file.
+_LIVE_ENCODINGS: WeakValueDictionary[tuple[str, str], _LocalEncoding] = WeakValueDictionary()
+
+
+def from_verified_bytes(data: bytes, *, name: str, verified_sha256: str) -> _LocalEncoding:
     if name == "o200k_base":
         pattern, special, count = O200K_PATTERN, O200K_SPECIAL, 199998
     elif name == "cl100k_base":
         pattern, special, count = CL100K_PATTERN, CL100K_SPECIAL, 100256
     else:
         raise ValueError("unsupported local tokenizer")
-    return _LocalEncoding(native_text().Vocabulary(data, count, pattern), name, pattern, special)
+    key = name, verified_sha256
+    with _LOAD_LOCK:
+        encoding = _LIVE_ENCODINGS.get(key)
+        if encoding is None:
+            encoding = _LocalEncoding(native_text().Vocabulary(data, count, pattern), name, pattern, special)
+            _LIVE_ENCODINGS[key] = encoding
+        return encoding

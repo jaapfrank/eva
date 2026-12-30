@@ -152,6 +152,8 @@ pub(super) fn after_response(
 
 mod status;
 mod private;
+mod context;
+pub(crate) use context::retention_presence;
 mod learning;
 mod recall;
 pub(crate) use recall::append_recalled;
@@ -164,7 +166,7 @@ mod outbox;
 
 pub(super) fn register(m: &Bound<'_,PyModule>) -> PyResult<()> {
     status::register(m)?;
-    private::register(m)?;
+    context::register(m)?;
     learning::register(m)?;
     recall::register(m)?;
     audience::register(m)?;

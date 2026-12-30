@@ -301,6 +301,22 @@ class AuthenticatedFoundSameReadback:
     authenticated: Literal[True]
 
 
+def _content_comparisons(
+    actual: EncryptedObjectCandidate | PreparedCandidateBinding | ObjectEnvelopeMetadata,
+    expected: ObjectEnvelopeMetadata | EncryptedObjectCandidate | DatabaseSelectedObject,
+) -> tuple[tuple[object, object, str], ...]:
+    return (
+        (actual.ciphertext_sha256, expected.ciphertext_sha256, "ciphertext SHA-256"),
+        (actual.plaintext_sha256, expected.plaintext_sha256, "plaintext SHA-256"),
+        (actual.plaintext_byte_length, expected.plaintext_byte_length, "plaintext length"),
+        (
+            actual.stored_envelope_byte_length,
+            expected.stored_envelope_byte_length,
+            "stored envelope length",
+        ),
+    )
+
+
 def envelope_comparisons(
     candidate: EncryptedObjectCandidate, inspected: ObjectEnvelopeMetadata,
 ) -> tuple[tuple[object, object, str], ...]:
@@ -308,10 +324,7 @@ def envelope_comparisons(
     return (
         (candidate.binding, inspected.binding, "binding"),
         (candidate.canonical_aad, inspected.canonical_aad, "canonical AAD"),
-        (candidate.ciphertext_sha256, inspected.ciphertext_sha256, "ciphertext SHA-256"),
-        (candidate.plaintext_sha256, inspected.plaintext_sha256, "plaintext SHA-256"),
-        (candidate.plaintext_byte_length, inspected.plaintext_byte_length, "plaintext length"),
-        (candidate.stored_envelope_byte_length, inspected.stored_envelope_byte_length, "stored envelope length"),
+        *_content_comparisons(candidate, inspected),
     )
 
 
@@ -340,26 +353,7 @@ def _require_prepared_binding(
 ) -> None:
     comparisons = (
         (prepared.binding, candidate.binding, "binding"),
-        (
-            prepared.ciphertext_sha256,
-            candidate.ciphertext_sha256,
-            "ciphertext SHA-256",
-        ),
-        (
-            prepared.plaintext_sha256,
-            candidate.plaintext_sha256,
-            "plaintext SHA-256",
-        ),
-        (
-            prepared.plaintext_byte_length,
-            candidate.plaintext_byte_length,
-            "plaintext length",
-        ),
-        (
-            prepared.stored_envelope_byte_length,
-            candidate.stored_envelope_byte_length,
-            "stored envelope length",
-        ),
+        *_content_comparisons(prepared, candidate),
     )
     for actual, expected, label in comparisons:
         if actual != expected:
@@ -491,6 +485,34 @@ class ObjectApplicationService:
             key_resolver=key_resolver,
         )
 
+    def _authenticate_plaintext(
+        self,
+        envelope: bytes,
+        inspected: ObjectEnvelopeMetadata,
+        *,
+        expected_plaintext: bytes,
+        key_resolver: ObjectKeyResolver,
+        selected: bool,
+    ) -> tuple[str, int]:
+        plaintext = self._cipher.decrypt(
+            envelope, inspected.binding, key_resolver=key_resolver
+        )
+        if plaintext != expected_plaintext:
+            raise ObjectIntegrityError(
+                "selected object plaintext is not found_same"
+                if selected
+                else "authenticated readback plaintext differs"
+            )
+        digest = hashlib.sha256(plaintext).hexdigest()
+        length = len(plaintext)
+        if digest != inspected.plaintext_sha256 or length != inspected.plaintext_byte_length:
+            raise ObjectIntegrityError(
+                "selected authenticated plaintext metadata differs from AAD"
+                if selected
+                else "authenticated plaintext metadata differs from inspected AAD"
+            )
+        return digest, length
+
     def _authenticate_candidate_readback(
         self,
         candidate: EncryptedObjectCandidate,
@@ -503,29 +525,24 @@ class ObjectApplicationService:
             raise ObjectIntegrityError("CAS readback bytes differ from candidate")
         if readback.ciphertext_sha256 != candidate.ciphertext_sha256:
             raise ObjectIntegrityError("CAS readback digest differs from candidate")
-        if readback.ciphertext_sha256 != hashlib.sha256(readback.envelope).hexdigest():
+        ciphertext_sha256 = hashlib.sha256(readback.envelope).hexdigest()
+        if readback.ciphertext_sha256 != ciphertext_sha256:
             raise ObjectIntegrityError("CAS readback digest differs from its bytes")
         inspected = self._cipher.inspect(readback.envelope)
         _require_candidate_metadata(candidate, inspected, expected_plaintext)
-        plaintext = self._cipher.decrypt(
-            readback.envelope, inspected.binding, key_resolver=key_resolver
+        plaintext_sha256, plaintext_length = self._authenticate_plaintext(
+            readback.envelope,
+            inspected,
+            expected_plaintext=expected_plaintext,
+            key_resolver=key_resolver,
+            selected=False,
         )
-        plaintext_sha256 = hashlib.sha256(plaintext).hexdigest()
-        if plaintext != expected_plaintext:
-            raise ObjectIntegrityError("authenticated readback plaintext differs")
-        if (
-            plaintext_sha256 != inspected.plaintext_sha256
-            or len(plaintext) != inspected.plaintext_byte_length
-        ):
-            raise ObjectIntegrityError(
-                "authenticated plaintext metadata differs from inspected AAD"
-            )
         return AuthenticatedCandidateReadback(
             binding=inspected.binding,
             canonical_aad=inspected.canonical_aad,
-            ciphertext_sha256=hashlib.sha256(readback.envelope).hexdigest(),
+            ciphertext_sha256=ciphertext_sha256,
             plaintext_sha256=plaintext_sha256,
-            plaintext_byte_length=len(plaintext),
+            plaintext_byte_length=plaintext_length,
             stored_envelope_byte_length=len(readback.envelope),
             install_status=readback.status,
             cas_path=readback.path,
@@ -567,52 +584,27 @@ class ObjectApplicationService:
                 reserved_candidate.canonical_aad,
                 "canonical AAD",
             ),
-            (
-                inspected.ciphertext_sha256,
-                selected.ciphertext_sha256,
-                "ciphertext SHA-256",
-            ),
-            (
-                inspected.plaintext_sha256,
-                selected.plaintext_sha256,
-                "plaintext SHA-256",
-            ),
-            (
-                inspected.plaintext_byte_length,
-                selected.plaintext_byte_length,
-                "plaintext length",
-            ),
-            (
-                inspected.stored_envelope_byte_length,
-                selected.stored_envelope_byte_length,
-                "stored envelope length",
-            ),
+            *_content_comparisons(inspected, selected),
         )
         for actual, expected, label in selected_comparisons:
             if actual != expected:
                 raise ObjectIntegrityError(
                     f"selected object {label} differs from authenticated envelope"
                 )
-        plaintext = self._cipher.decrypt(
-            envelope, inspected.binding, key_resolver=key_resolver
+        plaintext_sha256, plaintext_length = self._authenticate_plaintext(
+            envelope,
+            inspected,
+            expected_plaintext=expected_plaintext,
+            key_resolver=key_resolver,
+            selected=True,
         )
-        plaintext_sha256 = hashlib.sha256(plaintext).hexdigest()
-        if plaintext != expected_plaintext:
-            raise ObjectIntegrityError("selected object plaintext is not found_same")
-        if (
-            plaintext_sha256 != inspected.plaintext_sha256
-            or len(plaintext) != inspected.plaintext_byte_length
-        ):
-            raise ObjectIntegrityError(
-                "selected authenticated plaintext metadata differs from AAD"
-            )
         return AuthenticatedFoundSameReadback(
             selected_authority=selected,
             binding=inspected.binding,
             canonical_aad=inspected.canonical_aad,
             ciphertext_sha256=hashlib.sha256(envelope).hexdigest(),
             plaintext_sha256=plaintext_sha256,
-            plaintext_byte_length=len(plaintext),
+            plaintext_byte_length=plaintext_length,
             stored_envelope_byte_length=len(envelope),
             authenticated=True,
         )

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(memory_observation_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(memory_recall_rows, m)?)
+    m.add_function(wrap_pyfunction!(memory_recall_presence, m)?)
 }
 
 fn strings(data: &Obj<'_>) -> PyResult<bool> {
@@ -227,14 +227,15 @@ fn allowed_subject(
 }
 
 #[pyfunction]
-fn memory_recall_rows<'p>(
+fn memory_recall_presence<'p>(
     py: Python<'p>,
     owner: &Obj<'p>,
     query: &Obj<'p>,
     batches: &Obj<'p>,
-    private: &Obj<'p>,
-    binding: &Obj<'p>,
+    plan: &Obj<'p>,
 ) -> PyResult<Obj<'p>> {
+    let private = &plan.get_item(0)?;
+    let binding = &plan.get_item(2)?;
     let config = owner.getattr("_config")?;
     let audience = query.getattr("audience")?;
     let kind = audience.getattr("kind")?.extract::<String>()?;
@@ -242,14 +243,12 @@ fn memory_recall_rows<'p>(
     let limit = config.getattr("recall_max_tokens")?.extract::<usize>()?.saturating_mul(4);
     let maximum = query.getattr("maximum_facts")?.extract::<usize>()?;
     let rows = ranked(batches)?;
-    let results = PyList::empty(py);
     let selected = PyList::empty(py);
     let confirmed = PyList::empty(py);
     let excluded = PyDict::new(py);
     // An observation missing its source must not consume the one low-score exception.
     let mut best = None;
     for row in &rows {
-        results.append(&row.raw)?;
         if best.is_none() {
             let authorized = if get(&row.raw, "type")?.eq("observation")? {
                 get(&row.raw, "_eva_source_metadata")?.is_instance_of::<PyDict>()
@@ -353,5 +352,28 @@ fn memory_recall_rows<'p>(
             break;
         }
     }
-    Ok((results, selected, confirmed, excluded).into_pyobject(py)?.into_any())
+    if kind == "household" && !owner.call_method1("_household_admitted", (&audience,))?.is_truthy()? {
+        return owner.call_method1("_empty_presence", (query,));
+    }
+    let api = py.import(HINDSIGHT)?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("projection_version", api.getattr("_PROJECTION_VERSION")?)?;
+    kwargs.set_item("selected", selected)?;
+    kwargs.set_item("excluded_reasons", excluded)?;
+    let recall = query.call_method("build_recall", (), Some(&kwargs))?;
+    // Journal-backed turns accept only current revisions with source proof.
+    let style = if shared || !owner.getattr("_private_source_resolver")?.is_none() {
+        py.None().into_bound(py)
+    } else {
+        owner.call_method1("_recall_style_mirror", (plan.get_item(3)?, query.getattr("principal_id")?))?
+    };
+    let memory = api.call_method1("PresenceMemory", (&recall, confirmed.to_tuple(), style))?;
+    if private.ne(owner.call_method1("_private_recall_principals", (query,))?)? {
+        return owner.call_method1("_empty_presence", (query,));
+    }
+    if api.getattr("_LOGGER")?.call_method1("isEnabledFor", (py.import("logging")?.getattr("INFO")?,))?.is_truthy()? {
+        let results = PyList::new(py, rows.iter().map(|row| &row.raw))?;
+        owner.call_method1("_log_selection", (query, results, recall))?;
+    }
+    crate::retention::retention_presence(py, owner, query, &memory)
 }

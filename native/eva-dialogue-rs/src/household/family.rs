@@ -1,10 +1,12 @@
 //! Project resolution and bounded personal board evidence.
+mod moments;
 use super::travel::fold;
 use super::*;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    moments::register(m)?;
     expose!(
         m,
         household_board_for,

@@ -7,6 +7,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 
 type Obj<'py> = Bound<'py, PyAny>;
 mod assessment_rules;
+mod causal;
 mod connector_rules;
 mod home_state;
 mod install_rules;
@@ -110,6 +111,7 @@ fn eva_dialogue_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     home_state::register(module)?;
     install_rules::register(module)?;
     presence_rules::register(module)?;
+    module.add_function(wrap_pyfunction!(causal::causal_edges, module)?)?;
     procedure_rules::register(module)?;
     provider_rules::register(module)?;
     speaker_rules::register(module)?;
