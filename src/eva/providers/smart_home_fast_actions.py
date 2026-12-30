@@ -7,8 +7,7 @@ or multi-round inventory discovery.
 
 from __future__ import annotations
 
-from datetime import date, datetime
-import hashlib
+from datetime import datetime
 import json
 import re
 import os
@@ -16,19 +15,21 @@ from typing import TYPE_CHECKING, Any
 from urllib import error, parse
 from zoneinfo import ZoneInfo
 
-from eva.application.guest_conversation import guest_turn
+from eva.application.guest_conversation import guest_turn as guest_turn
 from eva.application.cancellation import WorkInterrupted
-from eva.providers.home_effects import verify_changes
+from eva.providers.home_effects import verify_changes as verify_changes
 from eva.providers import house_lights, learned_controls, private_light_recovery
 from eva.adapters.connectors.home_assistant_family_calendar import (
-    CalendarScopeRequired, calendar_dates, calendar_sort_key, configured_family_calendar_entity,
+    CalendarScopeRequired as CalendarScopeRequired, calendar_sort_key as calendar_sort_key,
+    configured_family_calendar_entity,
     read_calendar_batch, read_family_calendar,
 )
-from eva.adapters.local_tokenizer import native_text
+from eva.adapters.local_tokenizer import native_text as native_text
+from eva.application.task_runtime import engine
 from eva.adapters.connectors.home_assistant_rooms import (
     AmbiguousHomeTarget, ROOM_SYNONYMS,
     ha_http_request,
-    normalize_room_tokens as _normalize_room_tokens,
+    normalize_room_tokens,
 )
 from eva.application.conversation import (
     ConversationActionCall, ConversationActionInputRejected,
@@ -36,15 +37,15 @@ from eva.application.conversation import (
     ConversationConflict,
     ConversationToolDescriptor,
 )
-from eva.application.initiative_execution import require_initiative_context
+from eva.application.initiative_execution import require_initiative_context as require_initiative_context
 from eva.domain.lean_policy_gate import is_forbidden_ha_domain
 
 if TYPE_CHECKING:
     from eva.providers.home_assistant import HomeAssistantProviderSettings
 
 
+_normalize_room_tokens = normalize_room_tokens
 _READABLE_DOMAINS = frozenset({"climate", "weather", "sensor", "binary_sensor", "light", "switch", "scene", "media_player", "automation", "fan"})
-_REDACTED_ATTR_SUBSTRINGS = ("token", "secret", "password", "latitude", "longitude", "gps", "entity_picture")
 
 SMART_HOME_LIVE = ConversationToolDescriptor(
     name="control_or_read_smart_home",
@@ -87,81 +88,12 @@ SMART_HOME_LIVE = ConversationToolDescriptor(
     ),
 )
 
-def _scalar(val: Any) -> Any:
-    if isinstance(val, bool) or val is None or isinstance(val, int):
-        return val
-    if isinstance(val, float):
-        return f"{val:g}"
-    return val if isinstance(val, str) else str(val)
-
-
 def _sanitize_source_label(raw_name: str, entity_id: str) -> str:
-    domain, _, slug = entity_id.partition(".")
-    fname = " ".join((raw_name or "").split())[:80]
-    if not fname or fname.casefold() == entity_id.casefold() or (domain and fname.casefold().startswith(f"{domain.casefold()}.")) or "." in fname and fname.casefold().startswith("calendar."):
-        fname = " ".join((slug or entity_id).replace("_", " ").split())[:80]
-    return fname or "onbekende bron"
-
-
-def _friendly_source_name(row: dict[str, Any]) -> str:
-    raw_attrs = row.get("attributes")
-    attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
-    return _sanitize_source_label(str(attrs.get("friendly_name") or ""), str(row.get("entity_id") or ""))
-
-
-def _completeness_level(checked_count: int, unavailable_count: int) -> str:
-    if checked_count <= 0:
-        return "unavailable"
-    return "partial" if unavailable_count > 0 else "complete"
+    return engine().ha_source_label(raw_name, entity_id)
 
 
 def _safe_summary(row: dict[str, Any]) -> dict[str, Any]:
-    eid = str(row.get("entity_id") or "")
-    domain = eid.partition(".")[0]
-    raw_attrs = row.get("attributes")
-    attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
-    out: dict[str, Any] = {"entity_id": eid, "name": str(attrs.get("friendly_name") or eid), "state": str(row.get("state") or "unknown")}
-    if domain == "climate":
-        out["current_temperature_c"] = _scalar(attrs.get("current_temperature"))
-        out["target_temperature_c"] = _scalar(attrs.get("temperature"))
-        if attrs.get("hvac_action") is not None:
-            out["hvac_action"] = str(attrs["hvac_action"])
-        if attrs.get("current_humidity") is not None:
-            out["humidity_pct"] = _scalar(attrs["current_humidity"])
-    elif domain == "weather":
-        out.update(temperature=_scalar(attrs.get("temperature")), humidity_pct=_scalar(attrs.get("humidity")),
-                   wind_speed=_scalar(attrs.get("wind_speed")))
-        if isinstance(attrs.get("temperature_unit"), str):
-            out["temperature_unit"] = attrs["temperature_unit"]
-        if attrs.get("temperature_unit") == "°C":
-            out["temperature_c"] = out["temperature"]
-    elif domain == "sensor":
-        if attrs.get("unit_of_measurement"):
-            out["unit"] = str(attrs["unit_of_measurement"])
-        if attrs.get("device_class"):
-            out["device_class"] = str(attrs["device_class"])
-    elif domain == "light":
-        if isinstance(attrs.get("brightness"), (int, float)) and not isinstance(attrs.get("brightness"), bool):
-            out["brightness_pct"] = int(round(float(attrs["brightness"]) * 100.0 / 255.0))
-        if attrs.get("color_temp_kelvin") is not None:
-            out["color_temp_kelvin"] = _scalar(attrs["color_temp_kelvin"])
-    elif domain == "media_player":
-        if isinstance(attrs.get("volume_level"), (int, float)) and not isinstance(attrs.get("volume_level"), bool):
-            out["volume_pct"] = int(round(float(attrs["volume_level"]) * 100))
-        if attrs.get("media_title"):
-            out["media_title"] = str(attrs["media_title"])[:80]
-        if attrs.get("media_artist"):
-            out["media_artist"] = str(attrs["media_artist"])[:80]
-        if attrs.get("media_album_name"):
-            out["media_album_name"] = str(attrs["media_album_name"])[:80]
-        if attrs.get("app_name"):
-            out["app_name"] = str(attrs["app_name"])[:48]
-    elif domain == "automation" and attrs.get("last_triggered"):
-        out["last_triggered"] = str(attrs["last_triggered"])[:32]
-    for k in list(out):
-        if any(sub in k.casefold() for sub in _REDACTED_ATTR_SUBSTRINGS):
-            out.pop(k, None)
-    return out
+    return engine().ha_summary(row)
 
 
 class SmartHomeFastActions:
@@ -179,45 +111,13 @@ class SmartHomeFastActions:
         self._effect_engine = effect_engine
 
     def _principal_in_allowlist(self, turn: Any) -> bool:
-        if self._ha is None:
-            return False
-        principal_id = str(getattr(turn, "principal_id", "") or "")
-        if not principal_id or getattr(turn.audience, "principal_id", None) != principal_id:
-            return False
-        return hashlib.sha256(principal_id.encode("utf-8")).hexdigest() in self._ha.effect_principal_sha256_allowlist
+        return engine().ha_authority(self, turn, "allowlist")
 
     def _private_calendar_owner(self, turn: Any) -> bool:
-        return (getattr(turn.audience, "kind", None) == "private_person"
-                and not str(getattr(turn, "conversation_id", "")).startswith("household:guest:")
-                and self._principal_in_allowlist(turn))
+        return engine().ha_authority(self, turn, "calendar")
 
     def _is_authorized(self, turn: Any, *, write_effect: bool = False) -> bool:
-        if guest_turn(turn) or self._ha is None or not self._ha.endpoint_url or not self._ha.credential:
-            return False
-        if require_initiative_context(turn) is not None or getattr(turn, "project_id", None) is not None:
-            return False
-        aud_kind = getattr(turn.audience, "kind", None)
-        principal_id = str(getattr(turn, "principal_id", "") or "")
-        if aud_kind not in {"private_person", "household"} or ":-" in str(getattr(turn, "conversation_id", "")) or not principal_id or getattr(turn.audience, "principal_id", None) != principal_id:
-            return False
-        in_allowlist = self._principal_in_allowlist(turn)
-        if write_effect:
-            return bool(self._ha.effects_enabled and in_allowlist)
-        if in_allowlist:
-            return True
-        if aud_kind != "private_person":
-            return False
-        conv_id = str(getattr(turn, "conversation_id", ""))
-        try:
-            from eva.application.household_head_settings import HouseholdHeadSettings
-
-            hh = HouseholdHeadSettings()
-            if hh.state_file.is_file():
-                ctx = hh.build_turn_context(principal_id=principal_id, conversation_id=conv_id)
-                return bool(ctx.get("allowed") and ctx.get("speaker_role") in ("gezinshoofd", "gezin"))
-        except Exception:
-            return False
-        return True
+        return engine().ha_authority(self, turn, "write" if write_effect else "read")
 
     def available_for(self, turn: Any) -> bool:
         return self._is_authorized(turn, write_effect=False)
@@ -310,49 +210,17 @@ class SmartHomeFastActions:
         )
 
     def contact_reply_allowed(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
-        return (
-            receipt.call.name == SMART_HOME_LIVE.name
-            and receipt.output.get("status") in {"verified", "partial"}
-            and self.available_for(turn)
-        )
+        return engine().ha_reply_status(self, turn, receipt, False)
 
     def can_continue_after(self, turn: Any, receipt: ConversationActionReceipt) -> bool:
-        return (
-            receipt.call.name == SMART_HOME_LIVE.name
-            and receipt.output.get("status") in {"verified", "partial", "authentication_failed", "target_not_found", "unavailable"}
-            and self.available_for(turn)
-        )
+        return engine().ha_reply_status(self, turn, receipt, True)
 
     def reply_guard(self, turn: Any, receipts: tuple[ConversationActionReceipt, ...]):
         if not any(r.call.name == SMART_HOME_LIVE.name for r in receipts):
             return None
 
         def _guard(text: str) -> str:
-            if not self.available_for(turn):
-                raise ConversationConflict("Smart home authority is unavailable")
-            for item in receipts:
-                if item.call.name == SMART_HOME_LIVE.name and item.output.get("status") == "effect_recovered":
-                    if not self._is_authorized(turn, write_effect=True):
-                        raise ConversationConflict("Light permission has changed")
-                    if item.output.get("external_state_verified") is True:
-                        return "Ik heb de verlichting opnieuw gecontroleerd. De gevraagde stand is nu bevestigd."
-                    return "De gevraagde stand is niet bevestigd. Ik heb de schakelopdracht niet herhaald."
-            if len(receipts) == 1 and receipts[0].call.call_id.startswith("eva_saved_"):
-                if receipts[0].output.get("action_admitted") is False:
-                    return text
-                if not self._may_reuse(turn, receipts[0].call):
-                    raise ConversationConflict("Device authority changed")
-                return learned_controls.result(receipts[0]) or "Ik heb nog geen bevestiging van het apparaat."
-            if len(receipts) == 1 and receipts[0].call.call_id.startswith("eva_lights_"):
-                if self.explicit_action(turn) != receipts[0].call:
-                    raise ConversationConflict("Light control permission has changed")
-                return house_lights.light_reply(turn, receipts[0])
-            if any(r.call.name == SMART_HOME_LIVE.name and r.output.get("status") == "effect_unconfirmed"
-                   for r in receipts):
-                return "Ik heb de stand opnieuw gecontroleerd. De gevraagde wijziging is nog niet bevestigd."
-            if self._ha is not None and self._may_reuse(turn, receipts[-1].call):
-                learned_controls.learn(turn, self._ha.endpoint_url, receipts, SMART_HOME_LIVE.name)
-            return text
+            return engine().ha_reply(self, turn, receipts, text)
 
         return _guard
 
@@ -413,105 +281,10 @@ class SmartHomeFastActions:
             raise ConversationConflict("Smart-home live control is unavailable for this turn")
         args = call.arguments if isinstance(call.arguments, dict) else {}
         properties = SMART_HOME_LIVE.input_schema["properties"]
-        if "operation" not in args or not isinstance(properties, dict) or not set(args).issubset(properties):
-            raise ConversationActionInputRejected(("operation",))
-
-        op = str(args.get("operation") or "")
-        if op not in {"read_local_fact", "read_climate", "set_climate", "read_status", "read_presence", "read_family_calendar",
-                      "read_calendars", "control_lights", "activate_scene", "control_media", "list_or_toggle_automation"}:
-            raise ConversationActionInputRejected(("operation",))
-        if args.get("calendar_query") is not None and op != "read_calendars":
-            raise ConversationActionInputRejected(("calendar_query",))
-        if op == "control_media" and (
-            args.get("media_action") not in {"play", "pause", "stop", "turn_on", "turn_off", "volume_set"}
-            or (args.get("volume_pct") is not None) != (args.get("media_action") == "volume_set")
-        ):
-            raise ConversationActionInputRejected(("media_action", "volume_pct"))
-        auto_act = str(args.get("automation_action") or "list")
-        if op == "read_presence" and (
-            getattr(turn.audience, "kind", None) != "private_person" or not self._principal_in_allowlist(turn)
-        ):
-            raise ConversationConflict("Presence requires private household authority")
-        if op == "read_calendars" and not self._private_calendar_owner(turn):
-            raise ConversationConflict("Reading all Home Assistant calendars requires verified owner/private household authority")
-        if op == "read_presence" and any(value is not None for key, value in args.items() if key != "operation"):
-            raise ConversationActionInputRejected(("operation",), prompt="Presence only supports aggregate household status.")
-        if op == "read_status" and (
-            (args.get("domain") is not None and
-             (not isinstance(args["domain"], str) or args["domain"] not in _READABLE_DOMAINS))
-            or args.get("state") not in (None, "on", "off")
-        ):
-            raise ConversationActionInputRejected(("domain", "state"))
-        if op == "list_or_toggle_automation" and not self._principal_in_allowlist(turn):
-            raise ConversationConflict("Automation inventory and control require an authorized household/owner principal")
-        if (op in {"set_climate", "control_lights", "activate_scene", "control_media"} or (op == "list_or_toggle_automation" and auto_act != "list")) and not self._is_authorized(turn, write_effect=True):
-            raise ConversationConflict("Smart-home write effects require authorized household/owner permission")
-        if (op in {"set_climate", "activate_scene", "control_media"} or (op == "list_or_toggle_automation" and auto_act != "list")) and not (self._ha is not None and self._ha.api_enabled):
-            raise ConversationConflict("General Home Assistant API is required for this smart-home domain write")
+        op = engine().ha_admit_control(self, turn, args, properties, _READABLE_DOMAINS)
 
         try:
-            if call.call_id.startswith("eva_source_"):
-                if not self._may_reuse(turn, call) or not learned_controls.is_read(call):
-                    return learned_controls.missed(call)
-                source = self._first_source(turn)
-                if not source or source[0] != call:
-                    return learned_controls.missed(call)
-                if op != "read_local_fact":
-                    return self._dispatch(call, args, turn=turn, step=step_index, op=op, current=source[1])
-            if op == "read_local_fact":
-                from eva.providers.local_fact_route import read_fact
-                saved = call.call_id.startswith("eva_saved_")
-                if saved and self.explicit_action(turn) != call:
-                    return learned_controls.missed(call)
-                receipt = read_fact(self, turn, call)
-                if saved and self._ha is not None and not learned_controls.result(receipt):
-                    learned_controls.invalidate(turn, self._ha.endpoint_url, call)
-                    return learned_controls.missed(call)
-                return receipt
-            if (op == "control_lights" and (call.call_id.startswith("eva_lights_")
-                    or str(args.get("target") or "").casefold().strip() in {
-                        "alle lampen", "alle lichten", "alle verlichting", "alle", "alles", "overal", "all"})):
-                # A broad label generated by a model is never sufficient authority.
-                if self._ha is None or self.explicit_action(turn) != call:
-                    return ConversationActionReceipt(call, {"status": "ambiguous_target", "action_admitted": False})
-                request = house_lights.light_request(turn.text)
-                assert request is not None
-                try:
-                    registered = house_lights.ordinary_lights(self._ha.endpoint_url, self._ha.credential, request.room)
-                    before = self._fetch_states()
-                except (ConversationConflict, WorkInterrupted, error.HTTPError):
-                    raise
-                except (OSError, RuntimeError, ValueError):
-                    return learned_controls.missed(call)
-                def switch(ids, state):
-                    if self.explicit_action(turn) != call:
-                        raise ConversationConflict("Light permission has changed before dispatch")
-                    private_light_recovery.reserve(self, turn, step_index, {}, state, simple=False)
-                    service = "turn_on" if state == "on" else "turn_off"
-                    return self._ha_request("POST", f"/api/services/light/{service}", {"entity_id": ids})
-                return house_lights.change_lights(
-                    call, registered, before, switch, self._fetch_states, self._fetch_entity_state)
-            if op == "read_family_calendar":
-                return self._read_family_calendar(turn, call, args)
-            if op == "read_calendars":
-                return self._read_owner_calendars(turn, call, args)
-            if call.call_id.startswith("eva_saved_"):
-                if self._ha is None or self.explicit_action(turn) != call:
-                    return learned_controls.missed(call)
-                try:
-                    rows = learned_controls.resolve_rows(turn, self._ha.endpoint_url, call, self._binding_states(call))
-                except (ConversationConflict, WorkInterrupted, error.HTTPError):
-                    raise
-                except (OSError, RuntimeError, ValueError):
-                    return learned_controls.missed(call)
-                if not rows or self.explicit_action(turn) != call:
-                    return learned_controls.missed(call)
-                receipt = self._dispatch(call, args, turn=turn, step=step_index, op=op, current=rows)
-                if learned_controls.is_read(call) and not learned_controls.result(receipt):
-                    learned_controls.invalidate(turn, self._ha.endpoint_url, call)
-                    return learned_controls.missed(call)
-                return receipt
-            return self._dispatch(call, args, turn=turn, step=step_index, op=op)
+            return engine().ha_route(self, turn, call, args, step_index, op)
         except AmbiguousHomeTarget:
             return ConversationActionReceipt(call, {"status": "ambiguous_target", "action_admitted": False})
         except (ConversationActionInputRejected, ConversationConflict, WorkInterrupted):
@@ -531,393 +304,59 @@ class SmartHomeFastActions:
         except Exception as exc:
             return ConversationActionReceipt(call, {"status": "unavailable", "completeness": "unavailable", "operation": op, "reason": type(exc).__name__})
 
-    def _read_family_calendar(self, turn: Any, call: Any, args: dict[str, Any]) -> ConversationActionReceipt:
-        if not self._principal_in_allowlist(turn):
+    def _calendar(self, turn, call, args, *, family: bool) -> ConversationActionReceipt:
+        if family and not self._principal_in_allowlist(turn):
             raise ConversationConflict("The family calendar requires an authorized household principal")
-        if any(value is not None for key, value in args.items()
-               if key not in {"operation", "calendar_date", "calendar_limit"}):
-            raise ConversationActionInputRejected(("operation", "calendar_date", "calendar_limit"))
-        label = args.get("calendar_date")
-        limit = args.get("calendar_limit")
-        if (label is not None and (not isinstance(label, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", label))
-                or limit is not None and (type(limit) is not int or not 1 <= limit <= 5)):
-            raise ConversationActionInputRejected(("calendar_date", "calendar_limit"))
-        try:
-            local_day = date.fromisoformat(label) if isinstance(label, str) else None
-        except ValueError:
-            raise ConversationActionInputRejected(("calendar_date",)) from None
+        if not family and not self._private_calendar_owner(turn):
+            raise ConversationConflict("Reading all Home Assistant calendars requires verified owner/private household authority")
         assert self._ha is not None
         settings = self._ha
-
-        def request(method: str, path: str, timeout: float) -> tuple[int, bytes]:
-            status, _, raw = ha_http_request(settings.endpoint_url, settings.credential, method, path,
-                                             timeout=timeout, max_bytes=256 * 1024 + 1)
-            return status, raw
-
-        now = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(
-            ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC")))
-        if local_day is not None and abs((local_day - now.date()).days) > 31:
-            raise ConversationActionInputRejected(("calendar_date",))
-        fam_entity = configured_family_calendar_entity()
-        result = read_family_calendar(request, entity_id=fam_entity, now=now,
-                                      local_day=local_day, limit=(1 if local_day is None else 5) if limit is None else limit)
-        fam_label = _sanitize_source_label("", fam_entity) if fam_entity else ""
-        fam_out: dict[str, Any] = {
-            "status": "verified" if result["ok"] else "unavailable",
-            "completeness": "complete" if result["ok"] else "unavailable",
-            "sources_checked": [fam_label] if result["ok"] and fam_label else [],
-            "sources_unavailable": [fam_label] if not result["ok"] and fam_label else [],
-            "operation": "read_family_calendar",
-            **result,
-        }
-        return ConversationActionReceipt(call, fam_out)
-
-    def _read_owner_calendars(self, turn: Any, call: Any, args: dict[str, Any]) -> ConversationActionReceipt:
-        if not self._private_calendar_owner(turn):
-            raise ConversationConflict("Reading all Home Assistant calendars requires verified owner/private household authority")
-        if any(value is not None for key, value in args.items()
-               if key not in {"operation", "calendar_date", "calendar_limit", "calendar_query", "target"}):
-            raise ConversationActionInputRejected(("operation", "calendar_date", "calendar_limit", "target"))
-        limit, raw_target = args.get("calendar_limit"), args.get("target")
-        if (limit is not None and (type(limit) is not int or not 1 <= limit <= 15)
-                or raw_target is not None and (not isinstance(raw_target, str) or len(raw_target) > 120)):
-            raise ConversationActionInputRejected(("calendar_date", "calendar_limit", "target"))
         zone = ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC"))
         now = datetime.fromisoformat(turn.occurred_at.replace("Z", "+00:00")).astimezone(zone)
-        raw_needle, _, _ = _normalize_room_tokens(raw_target)
-        query = args.get("calendar_query")
-        if query is not None and (not isinstance(query, str) or not query.strip() or len(query) > 80):
-            raise ConversationActionInputRejected(("calendar_query",))
-        try:
-            local_day, last_day = calendar_dates(args.get("calendar_date"), now.date(),
-                                                 targeted_owner=bool(raw_needle))
-            if query and not raw_needle:
-                raise CalendarScopeRequired()
-        except CalendarScopeRequired:
-            raise ConversationActionInputRejected(("target",), prompt=(
-                "Behoud de gevraagde periode. Kies één agenda als target en probeer opnieuw. "
-                "Gebruik family_calendar voor de ingestelde gezinsagenda. Vraag alleen bij twijfel welke agenda."
-            )) from None
-        except ValueError:
-            raise ConversationActionInputRejected(("calendar_date",), prompt=(
-                "Controleer de datums en de volgorde. Splits lange periodes in maximaal 731 dagen per agenda. "
-                "Zoeken kan tot 31 dagen terug en vijf jaar vooruit."
-            )) from None
-        period = ({"start_date": local_day.isoformat(), "end_date": last_day.isoformat(), "timezone": zone.key}
-                  if local_day and last_day else {"local_date": local_day.isoformat()} if local_day else {})
-        raw_cals = self._ha_request("GET", "/api/calendars")
-        if not isinstance(raw_cals, list):
-            return ConversationActionReceipt(call, {
-                "status": "unavailable", "completeness": "unavailable", "operation": "read_calendars",
-                "ok": False, "reason": "invalid_calendar_list", "sources_checked": [],
-                "sources_unavailable": [], "events": [], **period,
-            })
-        valid_cals: list[tuple[str, str]] = []
-        for row in raw_cals:
-            if not isinstance(row, dict):
-                continue
-            eid = configured_family_calendar_entity(str(row.get("entity_id") or ""))
-            if not eid:
-                continue
-            cname = _sanitize_source_label(str(row.get("name") or ""), eid)
-            valid_cals.append((eid, cname))
-        selected = valid_cals
-        if raw_needle:
-            if raw_needle == "family_calendar":
-                family = configured_family_calendar_entity()
-                selected = [entry for entry in valid_cals if entry[0] == family]
-            else:
-                selected = native_text().ha_calendar(valid_cals, raw_needle)
-            if len(selected) != 1:
-                return ConversationActionReceipt(call, {
-                    "status": "target_not_found",
-                    "completeness": "unavailable",
-                    "operation": "read_calendars",
-                    "ok": False,
-                    "reason": "ambiguous_target" if selected else "unknown_target", **period,
-                    "sources_checked": [],
-                    "sources_unavailable": [],
-                    "events": [],
-                })
-        not_checked_count = max(0, len(selected) - 12) + (0 if raw_needle else len(raw_cals) - len(valid_cals))
-        assert self._ha is not None
-        settings = self._ha
+        native = engine()
+        day, end, limit, needle, query = native.ha_agenda_plan(args, now.date(), family)
 
         def request(method: str, path: str, timeout: float) -> tuple[int, bytes]:
             status, _, raw = ha_http_request(settings.endpoint_url, settings.credential, method, path,
                                              timeout=timeout, max_bytes=256 * 1024 + 1)
             return status, raw
 
-        eff_limit = limit or (15 if last_day else 10 if local_day else 5)
-        combined: list[dict[str, Any]] = []
-        checked_names: list[str] = []
-        failed_names: list[str] = []
-        any_truncated = False
+        if family:
+            entity = configured_family_calendar_entity()
+            result = read_family_calendar(request, entity_id=entity, now=now, local_day=day, limit=limit)
+            return ConversationActionReceipt(call, native.ha_family_result(result, entity))
+        selected, missing, period = native.ha_agenda_sources(
+            self._ha_request("GET", "/api/calendars"), needle, day, end, zone)
+        if "reason" in period:
+            return ConversationActionReceipt(call, period)
+
         def read(eid: str):
-            return read_family_calendar(request, entity_id=eid, now=now, local_day=local_day,
-                                        local_end_day=last_day, limit=eff_limit, overview=True,
-                                        targeted_owner=bool(raw_needle), query=query or "")
-        for cname, res in read_calendar_batch(selected[:12], read):
-            any_truncated = any_truncated or bool(res.get("truncated"))
-            if res.get("ok"):
-                checked_names.append(cname)
-                for ev in res.get("events") or []:
-                    combined.append({**ev, "calendar": cname})
-            else:
-                failed_names.append(cname)
-        combined.sort(key=lambda item: calendar_sort_key(item, zone))
-        truncated = any_truncated or len(combined) > eff_limit
-        completeness = ("partial" if truncated else
-                        _completeness_level(len(checked_names), len(failed_names) + not_checked_count))
-        output: dict[str, Any] = {
-            "status": "verified" if completeness == "complete" else completeness,
-            "completeness": completeness, "ok": completeness == "complete",
-            "operation": "read_calendars", "operation_kind": "read", **period,
-            "calendars_checked": checked_names, "sources_checked": checked_names,
-            "sources_unavailable": failed_names, "sources_not_checked_count": not_checked_count,
-            "events": combined[:eff_limit], "truncated": truncated,
-        }
-        return ConversationActionReceipt(call, output)
+            return read_family_calendar(request, entity_id=eid, now=now, local_day=day,
+                                        local_end_day=end, limit=limit, overview=True,
+                                        targeted_owner=bool(needle), query=query)
 
-    def _dispatch(self, call: Any, args: dict[str, Any], *, turn, step, op: str, current=None) -> ConversationActionReceipt:
-        raw_needle, room, tokens = _normalize_room_tokens(args.get("target"))
-        exact = re.fullmatch(r"[a-z_]+\.[a-z0-9_]+", raw_needle)
-        if (current is None and exact and op in {"read_status", "read_climate"}
-                and raw_needle.partition(".")[0] in _READABLE_DOMAINS):
-            item = self._fetch_entity_state(raw_needle)
-            if (item and item.get("entity_id") == raw_needle and isinstance(item.get("state"), str)
-                    and isinstance(item.get("attributes"), dict)):
-                current = [item]
-        states = self._fetch_states() if current is None else current
-        if exact and op in {"read_status", "read_climate", "control_lights", "set_climate", "activate_scene",
-                            "control_media", "list_or_toggle_automation"}:
-            states = [r for r in states if r["entity_id"] == raw_needle]
+        batch = read_calendar_batch(selected, read)
+        return ConversationActionReceipt(call, native.ha_agenda_result(period, batch, limit, missing, zone))
 
-        def ranked(rows, prefix, *, exclude_unavailable=False, unique=True):
-            hits = native_text().ha_matches(rows, raw_needle, tokens, room=room, prefix=prefix, rank=True,
-                                           blocked=["unavailable"] if exclude_unavailable else [], home_last=True, unique=unique)
-            if hits is None:
-                raise AmbiguousHomeTarget(raw_needle)
-            return [row for _, row in hits]
-
-        if op == "read_climate":
-            climates, temp_sensors, weather_items, unavailable_sources = [], [], [], []
-            outdoor_overview = raw_needle in {"", "buiten", "weer", "het weer"}
-            for score, row in native_text().ha_matches(
-                    states, raw_needle, tokens, domains={"climate", "sensor", "weather"}, weather=outdoor_overview):
-                eid = str(row["entity_id"])
-                dom = eid.partition(".")[0]
-                is_unavail = str(row.get("state") or "") in {"unavailable", "unknown", ""}
-                if dom == "climate":
-                    if is_unavail:
-                        unavailable_sources.append(_friendly_source_name(row))
-                    else:
-                        climates.append((score, _safe_summary(row)))
-                elif dom == "weather":
-                    if is_unavail:
-                        unavailable_sources.append(_friendly_source_name(row))
-                    else:
-                        weather_items.append(_safe_summary(row))
-                elif dom == "sensor":
-                    attrs = row["attributes"] if isinstance(row.get("attributes"), dict) else {}
-                    unit, dcls = str(attrs.get("unit_of_measurement") or ""), str(attrs.get("device_class") or "")
-                    if (dcls in {"temperature", "humidity"} or "°c" in unit.casefold() or unit == "%") and "cpu" not in eid and "processor" not in eid and "battery" not in dcls:
-                        if is_unavail:
-                            unavailable_sources.append(_friendly_source_name(row))
-                        else:
-                            temp_sensors.append((score, _safe_summary(row)))
-            climates.sort(key=lambda x: (-x[0], x[1]["name"]))
-            temp_sensors.sort(key=lambda x: (-x[0], x[1]["name"]))
-            climate_zones = [x[1] for x in climates[:8]]
-            sensor_list = [x[1] for x in temp_sensors[:8]]
-            weather_list = weather_items[:2]
-            checked_sources = [
-                _sanitize_source_label(str(item.get("name") or ""), str(item.get("entity_id") or ""))
-                for item in (*climate_zones, *sensor_list, *weather_list)
-            ][:12]
-            readable_count = len(climate_zones) + len(sensor_list) + len(weather_list)
-            completeness = _completeness_level(readable_count, len(unavailable_sources))
-            status = (
-                "target_not_found"
-                if raw_needle and not readable_count and not unavailable_sources
-                else ("verified" if completeness == "complete" else completeness)
-            )
-            climate_out: dict[str, Any] = {
-                "status": status,
-                "completeness": completeness,
-                "operation": "read_climate",
-                "target": raw_needle or "huis",
-                "climate_zones": climate_zones,
-                "sensors": sensor_list,
-                "outdoor_weather": weather_list,
-                "sources_checked": checked_sources,
-                "unavailable_count": len(unavailable_sources),
-                "sources_unavailable": unavailable_sources[:12],
-            }
-            if len(temp_sensors) > len(sensor_list) or len(climates) > len(climate_zones) or len(weather_items) > len(weather_list):
-                climate_out["truncated"] = True
-            return ConversationActionReceipt(call, climate_out)
-
-        if op == "set_climate":
-            raw_temp, hvac_mode = args.get("temperature_c"), args.get("hvac_mode")
-            if raw_temp is None and hvac_mode is None:
-                raise ConversationActionInputRejected(("temperature_c",))
-            parsed_temp: float | None = None
-            if raw_temp is not None:
-                if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float, str)):
-                    raise ConversationActionInputRejected(("temperature_c",))
-                try:
-                    parsed_temp = float(str(raw_temp).strip().replace("°C", "").replace("°", "").replace(",", ".").strip())
-                except ValueError:
-                    raise ConversationActionInputRejected(("temperature_c",)) from None
-                if not 10.0 <= parsed_temp <= 26.0:
-                    raise ConversationActionInputRejected(("temperature_c",))
-            candidates = ranked(states, "climate.")
-            if not candidates:
-                return ConversationActionReceipt(call, {"status": "target_not_found", "available_climate_zones": [_safe_summary(r) for r in states if str(r["entity_id"]).startswith("climate.")]})
-            chosen_id = str(candidates[0]["entity_id"])
-            commands: list[tuple[str, dict[str, Any]]] = []
-            if hvac_mode is not None:
-                if hvac_mode not in {"heat", "off", "auto", "cool"}:
-                    raise ConversationActionInputRejected(("hvac_mode",))
-                commands.append(("/api/services/climate/set_hvac_mode", {"entity_id": chosen_id, "hvac_mode": hvac_mode}))
-            if parsed_temp is not None:
-                commands.append(("/api/services/climate/set_temperature", {"entity_id": chosen_id, "temperature": round(parsed_temp * 2.0) / 2.0}))
-            return verify_changes(self, call, candidates[:1], commands, _safe_summary, "climate")
-
-        if op == "read_presence":
-            # Never return a person's name, zone, coordinates or tracker attributes.
-            indications = [r.get("state") for r in states if str(r["entity_id"]).startswith("person.")]
-            at_home = indications.count("home")
-            unknown = sum(not isinstance(v, str) or v in {"unknown", "unavailable", ""} for v in indications)
-            known_count = len(indications) - unknown
-            completeness = "unavailable" if known_count <= 0 else ("partial" if unknown > 0 else "complete")
-            status = "unavailable" if known_count <= 0 else ("partial" if unknown > 0 else "verified")
-            return ConversationActionReceipt(call, {
-                "status": status,
-                "completeness": completeness,
-                "operation": op, "tracked_people": len(indications), "home_indications": at_home,
-                "unknown_indications": unknown, "coverage": "configured_person_entities_only",
-            })
-
-        if op == "read_status":
-            domain, state_filter = args.get("domain"), args.get("state")
-            domains = _READABLE_DOMAINS if domain is None else _READABLE_DOMAINS.intersection((domain,))
-            matched = native_text().ha_matches(states, raw_needle, tokens, domains=domains)
-            known = [(score, row) for score, row in matched
-                     if row.get("state") and row["state"] not in ("unknown", "unavailable")]
-            unavailable_rows = [row for _, row in matched if not row.get("state") or row["state"] in ("unknown", "unavailable")]
-            unavailable_names = [_friendly_source_name(row) for row in unavailable_rows[:12]]
-            selected = [(score, row) for score, row in known
-                        if state_filter is None or row["state"] == state_filter]
-            selected.sort(key=lambda item: (-item[0], item[1]["entity_id"]))
-            completeness = "unavailable" if not matched or not known else ("partial" if unavailable_rows else "complete")
-            status = "target_not_found" if not matched else ("verified" if completeness == "complete" else completeness)
-            status_out: dict[str, Any] = {
-                "status": status,
-                "completeness": completeness,
-                "operation": op, "target": raw_needle or "huis", "domain": domain,
-                "state_filter": state_filter, "matched_count": len(matched),
-                "unknown_count": len(unavailable_rows), "matching_state_count": len(selected),
-                "sources_checked": [_friendly_source_name(row) for _, row in known[:20]],
-                "sources_unavailable": unavailable_names,
-                "entities": [_safe_summary(row) for _, row in selected[:20]],
-            }
-            return ConversationActionReceipt(call, status_out)
-
-        if op == "control_lights":
-            if not raw_needle:
-                raise ConversationActionInputRejected(("target",))
-            desired = str(args.get("state") or "on")
-            bri, kelvin, rgb = args.get("brightness_pct"), args.get("color_temp_kelvin"), args.get("rgb_color")
-            dim = bri is not None or kelvin is not None or rgb is not None
-            if desired not in {"on", "off", "toggle"} or dim and desired != "on":
-                raise ConversationActionInputRejected(("state",))
-            if bri is not None and (type(bri) is not int or not 1 <= bri <= 100):
-                raise ConversationActionInputRejected(("brightness_pct",))
-            if kelvin is not None and (type(kelvin) is not int or not 2000 <= kelvin <= 6500):
-                raise ConversationActionInputRejected(("color_temp_kelvin",))
-            if rgb is not None and (kelvin is not None or not isinstance(rgb, list) or len(rgb) != 3
-                                    or not all(type(c) is int and 0 <= c <= 255 for c in rgb)):
-                raise ConversationActionInputRejected(("rgb_color",))
-            hits = native_text().ha_matches(states, raw_needle, tokens, domains={"light", "switch"},
-                                              lights=True, rank=True)
-            if not hits:
-                return ConversationActionReceipt(call, {"status": "target_not_found", "target": raw_needle})
-            exact = [r for sc, r in hits if sc >= 100]
-            selected = exact or [r for sc, r in hits if sc >= max(15, hits[0][0] - 15)]
-            if not selected or len(selected) > 8:
-                return ConversationActionReceipt(call, {"status": "ambiguous_target", "target": raw_needle})
-            if any(r.get("state") not in {"on", "off"} for r in selected):
-                return ConversationActionReceipt(call, {"status": "unavailable", "operation": op, "action_admitted": False})
-            entity_ids = [str(r["entity_id"]) for r in selected]
-            svc = {"on": "turn_on", "off": "turn_off", "toggle": "toggle"}.get(desired, "turn_on")
-            assert self._ha is not None
-            if not self._ha.api_enabled and (svc not in {"turn_on", "turn_off"} or bri is not None or kelvin is not None or rgb is not None or not all(f"{eid}:{svc}" in self._ha.effect_allowlist for eid in entity_ids)):
-                raise ConversationConflict("Target light/switch effect is outside the configured allowlist")
-            light_ids = [e for e in entity_ids if e.startswith("light.")]
-            switch_ids = [e for e in entity_ids if e.startswith("switch.")]
-            if dim and switch_ids:
-                raise ConversationActionInputRejected(("target",))
-            commands = []
-            if light_ids:
-                payload: dict[str, Any] = {"entity_id": light_ids}
-                for key in ("brightness_pct", "color_temp_kelvin", "rgb_color"):
-                    if args.get(key) is not None:
-                        payload[key] = args[key]
-                commands.append((f"/api/services/light/{svc}", payload))
-            if switch_ids:
-                commands.append((f"/api/services/switch/{svc}", {"entity_id": switch_ids}))
-            private_light_recovery.reserve(self, turn, step,
-                {row["entity_id"]: row["state"] for row in selected}, desired,
-                simple=bri is None and kelvin is None and rgb is None)
-            return verify_changes(self, call, selected, commands, _safe_summary, "entities", service=svc)
-
-        if op == "activate_scene":
-            if not raw_needle:
-                raise ConversationActionInputRejected(("target",))
-            scenes = ranked(states, "scene.")
-            if not scenes:
-                options: dict[str, Any] = {"status": "target_not_found",
-                    "available_scenes": [_safe_summary(r) for r in states if str(r["entity_id"]).startswith("scene.")][:12]}
-                return ConversationActionReceipt(call, options)
-            chosen = str(scenes[0]["entity_id"])
-            return verify_changes(self, call, scenes[:1], [
-                ("/api/services/scene/turn_on", {"entity_id": chosen})], _safe_summary, "scene")
-
-        if op == "control_media":
-            if not raw_needle:
-                raise ConversationActionInputRejected(("target",))
-            players = ranked(states, "media_player.", exclude_unavailable=True)
-            if not players:
-                return ConversationActionReceipt(call, {"status": "target_not_found", "target": raw_needle})
-            chosen_mp = str(players[0]["entity_id"])
-            svc_name = {"play": "media_play", "pause": "media_pause", "stop": "media_stop", "turn_on": "turn_on", "turn_off": "turn_off", "volume_set": "volume_set"}[str(args["media_action"])]
-            mp_payload: dict[str, Any] = {"entity_id": chosen_mp}
-            if svc_name == "volume_set":
-                vol = args.get("volume_pct")
-                if not isinstance(vol, int) or isinstance(vol, bool) or not 0 <= vol <= 100:
-                    raise ConversationActionInputRejected(("volume_pct",))
-                mp_payload["volume_level"] = round(vol / 100.0, 2)
-            return verify_changes(self, call, players[:1], [
-                (f"/api/services/media_player/{svc_name}", mp_payload)], _safe_summary, "media_player", action=svc_name)
-
-        auto_action = str(args.get("automation_action") or "list")
-        autos = [r for r in states if str(r["entity_id"]).startswith("automation.")]
-        if auto_action == "list":
-            filtered = ranked(autos, "automation.", unique=False) if raw_needle else autos
-            return ConversationActionReceipt(call, {"status": "verified", "operation": "list_or_toggle_automation", "automations": [_safe_summary(r) for r in filtered[:24]]})
-        if not raw_needle:
-            raise ConversationActionInputRejected(("target",))
-        matched_autos = ranked(autos, "automation.")
-        if not matched_autos:
-            return ConversationActionReceipt(call, {"status": "target_not_found", "available_automations": [_safe_summary(r) for r in autos[:16]]})
-        chosen_auto = str(matched_autos[0]["entity_id"])
-        if auto_action not in {"turn_on", "turn_off", "toggle", "trigger"}:
-            raise ConversationActionInputRejected(("automation_action",))
-        return verify_changes(self, call, matched_autos[:1], [
-            (f"/api/services/automation/{auto_action}", {"entity_id": chosen_auto})],
-            _safe_summary, "automation", automation_action=auto_action)
+    def _switch_lights(self, turn, call, step_index):
+        assert self._ha is not None
+        request = house_lights.light_request(turn.text)
+        assert request is not None
+        try:
+            registered = house_lights.ordinary_lights(self._ha.endpoint_url, self._ha.credential, request.room)
+            before = self._fetch_states()
+        except (ConversationConflict, WorkInterrupted, error.HTTPError):
+            raise
+        except (OSError, RuntimeError, ValueError):
+            return learned_controls.missed(call)
+        def switch(ids, state):
+            if self.explicit_action(turn) != call:
+                raise ConversationConflict("Light permission has changed before dispatch")
+            private_light_recovery.reserve(self, turn, step_index, {}, state, simple=False)
+            service = "turn_on" if state == "on" else "turn_off"
+            return self._ha_request("POST", f"/api/services/light/{service}", {"entity_id": ids})
+        return house_lights.change_lights(
+            call, registered, before, switch, self._fetch_states, self._fetch_entity_state)
 
 
 _ROOM_SYNONYMS = ROOM_SYNONYMS  # Existing room vocabulary for fast-path integrations.

@@ -49,25 +49,9 @@ from eva.operations.voice_character import (
 )
 
 
-CODEX_V3_SUPPORTED_VOICES: frozenset[str] = frozenset(
-    {"juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove"}
-)
-_CODEX_V3_VOICE_ALIASES: dict[str, str] = {
-    "marin": "juniper",
-    "coral": "breeze",
-    "cedar": "cove",
-    "sage": "spruce",
-    "alloy": "vale",
-    "shimmer": "maple",
-}
-
-
 def normalize_codex_v3_voice(voice: str | None) -> str:
-    """Map UI voice choices to a voice accepted by Codex `version='v3'` WebRTC."""
-    raw = (voice or "").strip().lower()
-    if raw in CODEX_V3_SUPPORTED_VOICES:
-        return raw
-    return _CODEX_V3_VOICE_ALIASES.get(raw, "juniper")
+    """Map UI voices to a voice accepted by the Codex WebRTC reader."""
+    return native_text().codex_voice(voice or "")
 
 
 REALTIME_MODEL_CATALOG: tuple[dict[str, Any], ...] = (
@@ -103,10 +87,9 @@ REALTIME_MODEL_CATALOG: tuple[dict[str, Any], ...] = (
 VALID_REALTIME_MODELS = {m["model_id"]: m for m in REALTIME_MODEL_CATALOG}
 
 _NEURAL_TTS_CACHE_LOCK = threading.Lock()
-_NEURAL_TTS_CACHE: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
-_NEURAL_TTS_IN_FLIGHT: dict[tuple[str, str], Future[tuple[bytes, str] | None]] = {}
+_NEURAL_TTS_CACHE: OrderedDict[bytes, tuple[bytes, str]] = OrderedDict()
+_NEURAL_TTS_IN_FLIGHT: dict[bytes, Future[tuple[bytes, str] | None]] = {}
 _NEURAL_TTS_JOIN_TIMEOUT_S = 1.0
-_MAX_TTS_CACHE_ITEMS = 72
 
 _read_voice_json_mtime_cached = profile_reader(24)
 
@@ -165,19 +148,17 @@ def synthesize_neural_dutch_mp3(
     chunks_txt = split_spoken_dutch_chunks(text, max_chunk_chars=650)
     if not chunks_txt:
         return None
-    full_key = " ".join(chunks_txt)
-    cache_key = f"{primary_voice}:{full_key}"
-    flight_key = (cache_key, lang_profile.code)
+    cache_key = native_text().speech_clip_key(primary_voice, lang_profile.code, chunks_txt)
     with _NEURAL_TTS_CACHE_LOCK:
         cached = _NEURAL_TTS_CACHE.get(cache_key)
         if cached is not None:
             _NEURAL_TTS_CACHE.move_to_end(cache_key)
             return cached
-        flight = _NEURAL_TTS_IN_FLIGHT.get(flight_key)
+        flight = _NEURAL_TTS_IN_FLIGHT.get(cache_key)
         lead = flight is None
         if flight is None:
             flight = Future[tuple[bytes, str] | None]()
-            _NEURAL_TTS_IN_FLIGHT[flight_key] = flight
+            _NEURAL_TTS_IN_FLIGHT[cache_key] = flight
 
     if not lead:
         # Reuse a quick match without making a slow or failed request a dependency.
@@ -191,17 +172,15 @@ def synthesize_neural_dutch_mp3(
     result = None
     try:
         result = _render_neural_dutch_audio(chunks_txt, primary_voice, lang_profile)
-        if result is not None and len(result[0]) <= 512_000:
+        if result is not None:
             with _NEURAL_TTS_CACHE_LOCK:
-                _NEURAL_TTS_CACHE[cache_key] = result
-                while len(_NEURAL_TTS_CACHE) > _MAX_TTS_CACHE_ITEMS:
-                    _NEURAL_TTS_CACHE.popitem(last=False)
+                native_text().speech_store(_NEURAL_TTS_CACHE, cache_key, result)
         return result
     finally:
         if lead:
             with _NEURAL_TTS_CACHE_LOCK:
                 flight.set_result(result)
-                _NEURAL_TTS_IN_FLIGHT.pop(flight_key, None)
+                _NEURAL_TTS_IN_FLIGHT.pop(cache_key, None)
 
 
 def _render_neural_dutch_audio(
@@ -404,15 +383,6 @@ SUPPORTED_LANGUAGE_PROFILES: tuple[LanguageProfile, ...] = (
     ),
 )
 
-_LANGUAGE_BY_CODE: dict[str, LanguageProfile] = {p.code.lower(): p for p in SUPPORTED_LANGUAGE_PROFILES}
-_LANGUAGE_BY_SHORT: dict[str, LanguageProfile] = {
-    "nl": SUPPORTED_LANGUAGE_PROFILES[0],
-    "en": SUPPORTED_LANGUAGE_PROFILES[1],
-    "de": SUPPORTED_LANGUAGE_PROFILES[3],
-    "fr": SUPPORTED_LANGUAGE_PROFILES[4],
-    "es": SUPPORTED_LANGUAGE_PROFILES[5],
-}
-
 SUPPORTED_LANGUAGES_PUBLIC: tuple[dict[str, str], ...] = tuple(
     {"code": p.code, "short_code": p.short_code, "label": p.label, "native_name": p.native_name}
     for p in SUPPORTED_LANGUAGE_PROFILES
@@ -421,18 +391,9 @@ SUPPORTED_LANGUAGES_PUBLIC: tuple[dict[str, str], ...] = tuple(
 
 def resolve_language_profile(language: str | None) -> LanguageProfile:
     """Resolve a BCP-47 locale (`nl-NL`, `en-US`, `de-DE`, ...) to its voice, TTS, and wake-word profile."""
-    raw = (language or "").strip().replace("_", "-")
-    if not raw:
-        return SUPPORTED_LANGUAGE_PROFILES[0]
-    exact = _LANGUAGE_BY_CODE.get(raw.lower())
-    if exact is not None:
-        return exact
-    short = raw.split("-", 1)[0].lower()
-    by_short = _LANGUAGE_BY_SHORT.get(short)
-    if by_short is not None:
-        return by_short
-    safe_short = re.sub(r"[^a-z]+", "", short)[:4] or "en"
-    safe_code = re.sub(r"[^a-zA-Z0-9-]+", "", raw)[:16] or "en-US"
+    index, safe_code, safe_short = native_text().voice_locale(language or "")
+    if index is not None:
+        return SUPPORTED_LANGUAGE_PROFILES[index]
     return LanguageProfile(
         code=safe_code,
         short_code=safe_short,
@@ -1177,6 +1138,7 @@ class RealtimeVoiceHub:
         self._codex_sessions: dict[str, _CodexWebrtcProcessSession] = {}
         self._standby_pool: list[_WarmCodexWorker] = []
         self._warming_count = 0
+        self._standby_generation = 0
         self._reaper_running = False
         self._warm_cond = threading.Condition(self._lock)
         self._delegation_bridge = (
@@ -1328,6 +1290,7 @@ class RealtimeVoiceHub:
         sessions_to_close: list[_CodexWebrtcProcessSession] = []
         workers_to_close: list[_WarmCodexWorker] = []
         with self._lock:
+            self._standby_generation += 1
             sessions_to_close.extend(self._codex_sessions.values())
             for sess in sessions_to_close:
                 sess.revoke_delegation()
@@ -1533,6 +1496,7 @@ class RealtimeVoiceHub:
         stale_to_close: list[_WarmCodexWorker] = []
         to_spawn = 0
         with self._lock:
+            generation = self._standby_generation
             usable: list[_WarmCodexWorker] = []
             for w in self._standby_pool:
                 if w.is_usable(tok_sha):
@@ -1556,30 +1520,29 @@ class RealtimeVoiceHub:
                         codex_lease_path=codex_lease_path,
                         codex_fallback_auth_path=codex_fallback_auth_path,
                     )
-                    overflow: _WarmCodexWorker | None = None
                     with self._lock:
-                        if len(self._standby_pool) < goal:
-                            self._standby_pool.append(new_worker)
+                        # Teardown can race the remote handshake. Never reinsert
+                        # a late worker into an already closed standby pool.
+                        if generation == self._standby_generation and len(self._standby_pool) < goal:
                             self._ensure_reaper_unlocked()
+                            self._standby_pool.append(new_worker)
                             new_worker = None
-                        else:
-                            overflow = new_worker
-                            new_worker = None
-                    if overflow is not None:
-                        overflow.close()
                 except Exception:
-                    if new_worker is not None:
-                        new_worker.close()
+                    pass
                 finally:
                     with self._warm_cond:
                         self._warming_count = max(0, self._warming_count - 1)
                         self._warm_cond.notify_all()
+                    if new_worker is not None:
+                        new_worker.close()
 
-            threading.Thread(
-                target=_bg,
-                daemon=True,
-                name=f"eva-rt-standby-warm-{slot_idx}",
-            ).start()
+            try:
+                threading.Thread(target=_bg, daemon=True, name=f"eva-rt-standby-warm-{slot_idx}").start()
+            except RuntimeError:
+                with self._warm_cond:
+                    self._warming_count -= to_spawn - slot_idx
+                    self._warm_cond.notify_all()
+                break
 
     def negotiate_openai_or_codex_webrtc(
         self,
@@ -1599,71 +1562,15 @@ class RealtimeVoiceHub:
         if not offer_sdp or not offer_sdp.lstrip().startswith("v=0") or len(offer_sdp) > 131_072:
             raise ValueError("Ongeldig WebRTC SDP-aanbod vanuit de browser")
 
-        target_model = model if model in {"gpt-realtime-2.1", "gpt-realtime-2.1-mini"} else "gpt-realtime-2.1"
-        allowed_all_voices = CODEX_V3_SUPPORTED_VOICES | {"marin", "cedar", "coral", "sage", "alloy", "shimmer"}
-        safe_voice = voice if voice in allowed_all_voices else "juniper"
-        instructions = media_instructions(media != "input", _snapshot_language(stage_snapshot).native_name) if media else build_realtime_eva_instructions(stage_snapshot)
-        tools = [] if media or guest_session(stage_snapshot) else build_openai_realtime_tools()
-        # Browser getUserMedia already applies WebRTC hardware AEC + NS + AGC; stacking server-side
-        # far_field NR on top clips soft laptop speech so utterances get dropped!
-        nr_cfg = (
-            {"type": noise_reduction}
-            if noise_reduction in {"far_field", "near_field"}
-            else None
-        )
-        fast_vad = {
-            "type": "server_vad",
-            "threshold": 0.46,
-            "prefix_padding_ms": 450,
-            "silence_duration_ms": 620,
-            "create_response": not media,
-            "interrupt_response": not media,
-        }
-
-        lang_short = _snapshot_language(stage_snapshot).short_code
-        # OpenAI Realtime GA schema (used by Codex `v3` WebRTC)
-        session_update_ga = {
-            "type": "session.update",
-            "session": {
-                "type": "realtime",
-                "instructions": instructions,
-                "audio": {
-                    "input": {
-                        "noise_reduction": nr_cfg,
-                        "transcription": {"model": "gpt-4o-mini-transcribe", "language": lang_short},
-                        "turn_detection": fast_vad,
-                    }
-                },
-                "tools": tools,
-                "tool_choice": "auto",
-            },
-        }
-        # OpenAI Realtime Beta schema (used by `/v1/realtime` with `OpenAI-Beta: realtime=v1`)
-        session_update_beta = {
-            "type": "session.update",
-            "session": {
-                "instructions": instructions,
-                "voice": safe_voice,
-                "input_audio_noise_reduction": nr_cfg,
-                "input_audio_transcription": {"model": "gpt-4o-mini-transcribe", "language": lang_short},
-                "turn_detection": fast_vad,
-                "tools": tools,
-                "tool_choice": "auto",
-            },
-        }
-        session_update_fallback = {
-            "type": "session.update",
-            "session": {
-                "type": "realtime",
-                "instructions": instructions,
-                "tools": tools,
-                "tool_choice": "auto",
-            },
-        }
-
-        # 1. Direct OpenAI Realtime WebRTC when an OpenAI Platform API key is stored in Eva's Vault/Settings
+        native = native_text()
+        target_model, safe_voice = native.realtime_choice(model or "", voice or "")
         clean_key = (openai_api_key or "").strip()
         if clean_key and clean_key != "eva-local-keyless-endpoint":
+            lang = _snapshot_language(stage_snapshot)
+            instructions = (media_instructions(media != "input", lang.native_name) if media
+                            else build_realtime_eva_instructions(stage_snapshot))
+            tools = [] if media or guest_session(stage_snapshot) else build_openai_realtime_tools()
+            updates = native.realtime_updates(tools, instructions, safe_voice, lang.short_code, bool(media), noise_reduction)
             answer_sdp, resolved_model = self._negotiate_direct_openai_webrtc(
                 offer_sdp=offer_sdp,
                 api_key=clean_key,
@@ -1682,24 +1589,29 @@ class RealtimeVoiceHub:
                 "model": resolved_model,
                 "voice": safe_voice,
                 "answer_sdp": answer_sdp,
-                "session_update": session_update_beta,
-                "session_update_ga": session_update_ga,
-                "session_update_beta": session_update_beta,
-                "session_update_fallback": session_update_fallback,
+                **updates,
             }
 
         # 2. Zero-extra-key ChatGPT / Codex OAuth WebRTC (`codex app-server` `thread/realtime/start` v3)
         acc_tok, acc_id = self._read_codex_tokens(codex_lease_path, codex_fallback_auth_path)
         if acc_tok and acc_id:
-            v3_instructions = instructions if media else build_codex_v3_eva_instructions(stage_snapshot)
+            # Codex never consumes the paid transport's schemas, tool catalogue
+            # or full system instructions. Build only the negotiated profile.
             v3_voice = normalize_codex_v3_voice(safe_voice)
-            v3_initial_items = [] if media else build_codex_v3_dutch_initial_items(stage_snapshot)
-            if media == "input":
+            if media:
                 lang = _snapshot_language(stage_snapshot)
-                cue = lang.lock_top + " Je bent Eva. Schrijf alles wat je hoort letterlijk uit in de gekozen taal."
-                if stage_snapshot.get("direct_dialogue") is True:
+                v3_initial_items = []
+                if media == "input" and stage_snapshot.get("direct_dialogue") is True:
                     cue, v3_instructions = live_dialogue(lang.native_name, stage_snapshot.get("voice_surface"))
-                v3_initial_items = [{"role": "developer", "text": cue}]
+                    v3_initial_items = [{"role": "developer", "text": cue}]
+                else:
+                    v3_instructions = media_instructions(media != "input", lang.native_name)
+                    if media == "input":
+                        cue = lang.lock_top + " Je bent Eva. Schrijf alles wat je hoort letterlijk uit in de gekozen taal."
+                        v3_initial_items = [{"role": "developer", "text": cue}]
+            else:
+                v3_instructions = build_codex_v3_eva_instructions(stage_snapshot)
+                v3_initial_items = build_codex_v3_dutch_initial_items(stage_snapshot)
             dial = Dial()
             dial.start_lookup()
             try:
@@ -1832,21 +1744,10 @@ class RealtimeVoiceHub:
             answer_sdp = ""
             resolved_model = requested_model
             for cand_model in model_candidates:
-                rt_start_params: dict[str, Any] = {
-                    "threadId": thread_id,
-                    "outputModality": "audio",
-                    "version": "v3",
-                    "transport": {"type": "webrtc", "sdp": offer_sdp},
-                    "clientManagedHandoffs": bool(media) or not use_loopback_delegation,
-                    "delegationAckFiller": False,
-                    "codexResponseHandoffMode": "commentary",
-                    "model": cand_model,
-                    "voice": v3_voice,
-                    "includeStartupContext": False,
-                    "prompt": instructions,
-                }
-                if initial_items:
-                    rt_start_params["initialItems"] = initial_items
+                rt_start_params = native_text().voice_handoff(
+                    thread_id, offer_sdp, cand_model, v3_voice, instructions, initial_items,
+                    bool(media), use_loopback_delegation,
+                )
                 answer_sdp = dial.answer(worker, rt_start_params)
                 if answer_sdp:
                     resolved_model = cand_model

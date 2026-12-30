@@ -41,7 +41,9 @@ class _Server:
                 outer.paths.append(self.path)
                 outer.auth.append(self.headers.get("Authorization"))
                 value: object
-                if self.path.endswith("/messages/message-001"):
+                if self.path.startswith("/v0/inboxes/") and "/messages" not in self.path:
+                    value = {"inbox_id": "eva@agentmail.to", "email": "eva@agentmail.to", "pod_id": "test"}
+                elif self.path.endswith("/messages/message-001"):
                     value = MESSAGE
                 else:
                     value = {
@@ -160,3 +162,46 @@ def test_agentmail_rejects_unbounded_reads_and_public_plain_http() -> None:
     adapter = AgentMailReadAdapter(AgentMailConfig("eva@agentmail.to", "secret"))
     with pytest.raises(ValueError, match="outside 1..20"):
         asyncio.run(adapter.list_messages(limit=21))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("subject", "é" * 10001),
+    ("labels", ["inbox", 5]),
+    ("to", "eva@example.invalid"),
+    ("message_id", False),
+])
+def test_agentmail_page_does_not_accept_oversized_or_malformed_summaries(field, value):
+    with pytest.raises(RuntimeError, match="summary"):
+        AgentMailReadAdapter._summary({**MESSAGE, field: value})
+
+
+def test_agentmail_summary_projection_owns_its_recipient_and_label_lists():
+    from eva.adapters.connectors.agentmail import MailInboxPage
+
+    row = AgentMailReadAdapter._summary(MESSAGE)
+    page = MailInboxPage("eva@example.invalid", (row,), None)
+    projected = page.to_payload()["messages"]
+    assert isinstance(projected, list) and isinstance(projected[0], dict)
+    labels, recipients = projected[0]["labels"], projected[0]["recipients"]
+    assert isinstance(labels, list) and isinstance(recipients, list)
+    labels.clear()
+    recipients.clear()
+    assert row.labels == ("inbox",) and row.recipients == ("eva@agentmail.to",)
+
+
+def test_setup_checks_only_the_requested_mailbox_identity():
+    from eva.adapters.connectors.installer_agentmail_probe import AgentMailInstallerReadOnlyProbe
+    from eva.application.installer import InstallerProviderProbeError
+
+    with _Server() as server:
+        def identity(address):
+            probe = AgentMailInstallerReadOnlyProbe(
+                inbox_id=address, api_base_url=server.url, allow_insecure_loopback_test=True)
+            return probe.read_only_probe(secret=memoryview(b"synthetic-agentmail-test"), timeout_seconds=3)
+
+        assert identity("eva@agentmail.to").outcome == "ready"
+        with pytest.raises(InstallerProviderProbeError):
+            identity("other@agentmail.to")
+        with pytest.raises(ValueError):
+            AgentMailInstallerReadOnlyProbe(inbox_id="eva@agentmail.to", api_base_url=server.url)
+        assert server.paths == ["/v0/inboxes/eva@agentmail.to", "/v0/inboxes/other@agentmail.to"]

@@ -1,109 +1,72 @@
-"""Saved document layouts produce complete existing restore callback settings."""
+"""An archived document layout cannot grant write access to the restored target."""
+import hashlib
 import json
-from copy import deepcopy
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
-from tools import installer_document_components as module
+
+from eva.contracts.canonical_json import canonical_sha256
+from eva.operations import portable_restore_authority, restore_activation as restore
 
 
-@pytest.fixture
-def inputs(tmp_path, monkeypatch):
-    root = tmp_path / "package"
-    root.mkdir(mode=0o700)
-    (root / "config").mkdir()
-    (root / "config/catalog.json").write_text("[]")
-    (root / "config/original.json").write_text(json.dumps({"version": 2, "journal_mode": "per_path_prefix_v1"}))
-    project = "c" * 64
-    entries = {"config/original.json": {"role": "provider_binding"},
-               "config/catalog.json": {"role": "provider_catalog"},
-               "documents/work/report.md": {"role": "document_artifact"},
-               f"documents/journal/{project}/journal": {"role": "document_journal"}}
-    monkeypatch.setattr(module, "read_installation_package", lambda root: {"manifest": {"files": entries}})
-    args = dict(package_root=root, layouts=[dict(original_binding="config/original.json",
-        catalog_path="config/catalog.json", document_directory="documents/work",
-        journal_directory="documents/journal", gateway_id="saved-provider", provider_alias="saved-documents")],
-        runtime_image="sha256:" + "a" * 64, runtime_uid=1000, runtime_gid=1000,
-        credentials={name: str(tmp_path / name) for name in
-                     ("jwt_secret_file", "encryption_secret_file", "admin_password_file")},
-        network_id="b" * 64, namespace="eva-fresh", workspace=tmp_path / "outputs",
-        gateway_database=tmp_path / "contextforge.sqlite")
-    return args, entries
+@pytest.mark.parametrize("change", ["omitted", "stale", "target", "unverified", "complete"])
+def test_verify_relocated_documents_before_releasing_hold(change, monkeypatch):
+    db = Mock()
+    db.in_nested_transaction.return_value = False
+    identity = {"tenant_id": "new-tenant", "installation_id": "new-install"}
+    components = {"memory": {}, "gateway": {}, "documents": {"providers": ["saved-documents"]}}
+    package = json.dumps({
+        "source_tenant_id": "old-tenant", "source_installation_id": "source",
+        "source_components": components, "runtime_identity": identity,
+    }).encode()
+    archive_hash = hashlib.sha256(package).hexdigest()
+    db.execute.return_value.mappings.return_value.one_or_none.return_value = {
+        "restore_id": "r", "held": True, "same_database": True, "target_database_oid": 12,
+        "archive_sha256": archive_hash, "tenant_id": "old-tenant", "installation_id": "source",
+        "runtime_tenant_id": identity["tenant_id"], "runtime_installation_id": identity["installation_id"],
+    }
+    db.execute.return_value.rowcount = 1
+    grant = SimpleNamespace(authority_sha256="b" * 64)
+    monkeypatch.setattr(portable_restore_authority, "authorize_installation_recovery",
+                        Mock(return_value=(grant, None)))
+    close = Mock(return_value=0)
+    monkeypatch.setattr(restore, "close_restored_voice_sessions", close)
+    requirements = list(restore._RELEASE_REQUIREMENTS)
+    assert "native_document_artifacts_and_journals_require_separate_verified_relocation" in requirements
+    verified = {k: canonical_sha256(v) for k, v in components.items()}
+    receipt = {
+        "contract": "EvaRestoreActivationComponents/v1", "restore_id": "r",
+        "archive_sha256": archive_hash, "target_database_oid": 12,
+        "verified_requirements": requirements.copy(), "verified_components": verified,
+    }
+    if change == "omitted":
+        del verified["documents"]
+    elif change == "stale":
+        verified["documents"] = canonical_sha256({"providers": ["different"]})
+    elif change == "target":
+        receipt["target_database_oid"] = 13
+    elif change == "unverified":
+        receipt["verified_requirements"] = requirements[1:]
+    check = Mock(return_value=receipt)
 
+    def release():
+        return restore.release_restored_database(
+            db, restore_id="r", package_manifest_raw=package,
+            core_manifest_raw=json.dumps({"external_requirements": requirements}).encode(),
+            authority_reader=Mock(return_value=b"current"), runtime_identity=identity,
+            runtime_guard=Mock(), verify_components=check, now=datetime.now(UTC),
+        )
 
-def test_preserves_provider_identity_and_builds_distinct_targets(inputs):
-    args, _ = inputs
-    original = deepcopy(args)
-    result = module.build_document_components(**args)
-    assert result["document_recovery"]["providers"][0]["project_keys"] == ["c" * 64]
-    assert result["document_gateway_binding"]["providers"][0]["provider_alias"] == "saved-documents"
-    assert result["document_connection"]["providers"][0]["container_name"] != result["document_write_access"]["providers"][0]["container_name"]
-    assert args == original
-    assert not args["workspace"].exists()
-
-
-def test_rejects_unmapped_retained_documents(inputs):
-    args, entries = inputs
-    entries["documents/other/lost.md"] = {"role": "document_artifact"}
-    with pytest.raises(ValueError, match="all retained documents"):
-        module.build_document_components(**args)
-
-
-def test_rejects_duplicate_provider_data(inputs):
-    args, _ = inputs
-    args["layouts"].append(deepcopy(args["layouts"][0]))
-    with pytest.raises(ValueError, match="coverage"):
-        module.build_document_components(**args)
-
-
-def test_layout_cannot_supply_runtime_authority(inputs):
-    args, _ = inputs
-    args["layouts"][0]["image"] = "untrusted:latest"
-    with pytest.raises(ValueError, match="layout differs"):
-        module.build_document_components(**args)
-
-
-def test_shared_documents_with_separate_empty_and_flat_journals(inputs):
-    args, entries = inputs
-    root = args["package_root"]
-    for key in list(entries):
-        if key.startswith("documents/journal/"):
-            del entries[key]
-    (root / "config/flat.json").write_text('{"version":1}')
-    entries["config/flat.json"] = {"role": "provider_binding"}
-    entries["documents/flat/workspace-writer.journal"] = {"role": "document_journal"}
-    second = {**args["layouts"][0], "original_binding": "config/flat.json",
-              "journal_directory": "documents/flat", "gateway_id": "second-provider",
-              "provider_alias": "second-documents"}
-    args["layouts"].append(second)
-    result = module.build_document_components(**args)
-    assert [p["project_keys"] for p in result["document_recovery"]["providers"]] == [[], []]
-    assert len(result["document_connection"]["providers"]) == 2
-
-
-def test_gateway_catalog_selection_reuses_saved_registration(inputs, monkeypatch):
-    args, entries = inputs
-    root = args["package_root"]
-    (root / "gateway").mkdir()
-    (root / "gateway/contextforge.sqlite").write_bytes(b"verified snapshot fixture")
-    args["layouts"][0]["catalog_path"] = "gateway/contextforge.sqlite"
-    entries["gateway/contextforge.sqlite"] = {"role": "gateway_database"}
-    selected = []
-    def extract(raw, identifier):
-        selected.append((raw, identifier))
-        return [{"name": "read", "inputSchema": {"type": "object"}}]
-    monkeypatch.setattr(module, "_preserved_gateway_catalog", extract)
-    result = module.build_document_components(**args)
-    assert selected == [(b"verified snapshot fixture", "saved-provider")]
-    assert result["document_recovery"]["providers"][0]["catalog_gateway_id"] == "saved-provider"
-
-
-@pytest.mark.parametrize("journal", ["documents/journal", "documents/journal/nested"])
-def test_empty_journals_cannot_overlap_across_different_document_roots(inputs, journal):
-    args, entries = inputs
-    for key in list(entries):
-        if key.startswith("documents/journal/"):
-            del entries[key]
-    entries["documents/other/report.md"] = {"role": "document_artifact"}
-    args["layouts"].append({**args["layouts"][0], "document_directory": "documents/other",
-        "journal_directory": journal, "gateway_id": "other-provider", "provider_alias": "other-documents"})
-    with pytest.raises(ValueError, match="journal directories overlap"):
-        module.build_document_components(**args)
+    if change == "complete":
+        result = release()
+        assert result["runtime_started"] is False
+        assert result["status"] == "released_pending_commit"
+        close.assert_called_once()
+    else:
+        with pytest.raises(restore.RestoreActivationRequired, match="component verification"):
+            release()
+        assert db.execute.call_count == 1
+        close.assert_not_called()
+    check.assert_called_once_with(db)

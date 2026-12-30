@@ -27,58 +27,14 @@ from eva.adapters.connectors.home_assistant_automation_config import (
     advanced_state_automation,
     state_action_automation,
 )
-from eva.contracts.base import JsonValue, validate_json_value
+from eva.application.task_runtime import engine
+from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
 
 _AUTOMATION_ID = re.compile(r"^eva2_[a-z0-9_]{1,58}$")
 _STATE_ACTION = "create_home_assistant_state_automation"
 _ADVANCED_ACTION = "create_home_assistant_advanced_state_automation"
-_STATE_ARGUMENT_KEYS = {
-    "action_entity_id",
-    "action_service",
-    "alias",
-    "trigger_entity_id",
-    "trigger_to",
-}
-_ADVANCED_ARGUMENT_KEYS = {
-    "actions",
-    "alias",
-    "condition_entity_id",
-    "condition_state",
-    "trigger_above",
-    "trigger_at",
-    "trigger_below",
-    "trigger_entity_id",
-    "trigger_from",
-    "trigger_kind",
-    "trigger_to",
-}
-_ADVANCED_LEGACY_ARGUMENT_KEYS = {
-    "actions",
-    "alias",
-    "condition_entity_id",
-    "condition_state",
-    "trigger_entity_id",
-    "trigger_from",
-    "trigger_to",
-}
-_TRIGGER_DOMAINS = (
-    "binary_sensor",
-    "input_boolean",
-    "light",
-    "person",
-    "sensor",
-    "switch",
-)
-_ACTION_DOMAINS = (
-    "automation",
-    "fan",
-    "input_boolean",
-    "light",
-    "scene",
-    "switch",
-)
 
 
 class _EntityResolver(Protocol):
@@ -228,90 +184,28 @@ class HomeAssistantConversationAutomationPlanner:
         self, turn: ConversationTurn, call: ConversationActionCall
     ) -> ConversationToolPreparation:
         automation_id = _automation_id(turn)
-        if call.name == _STATE_ACTION:
-            arguments = _validated_state_arguments(call.arguments)
-            resolved = await self._resolver.resolve_entities(
-                (
-                    (arguments["trigger_entity_id"], _TRIGGER_DOMAINS),
-                    (arguments["action_entity_id"], _ACTION_DOMAINS),
-                )
-            )
-            config = state_action_automation(
-                automation_id=automation_id,
-                alias=arguments["alias"],
-                trigger_entity_id=resolved[0]["entity_id"],
-                trigger_to=arguments["trigger_to"],
-                action_entity_id=resolved[1]["entity_id"],
-                action_service=arguments["action_service"],
-            )
-        elif call.name == _ADVANCED_ACTION:
-            arguments = _validated_advanced_arguments(call.arguments)
-            config = await self._advanced_config(automation_id, arguments)
-        else:
-            raise ConversationConflict(
-                f"unsupported automation provider action {call.name!r}"
-            )
+        if call.name not in self.action_names:
+            raise ConversationConflict(f"unsupported automation provider action {call.name!r}")
+        advanced = call.name == _ADVANCED_ACTION
+        native = engine()
+        arguments, queries = native.ha_automation_plan(call.arguments, advanced)
+        resolved = await self._resolver.resolve_entities(queries)
+        config = native.ha_automation_resolved(arguments, automation_id, resolved, advanced)
+        digest = canonical_sha256(config)
         return ConversationToolPreparation(
             tool_name="home_assistant.automation.create",
             arguments={"automation_id": automation_id, "config": config},
             expected_proof={
                 "automation_id": automation_id,
-                "config_sha256": canonical_sha256(config),
+                "config_sha256": digest,
             },
             receipt_output={
                 "alias": arguments["alias"],
                 "automation_id": automation_id,
-                "config_sha256": canonical_sha256(config),
+                "config_sha256": digest,
                 "verified_config": config,
             },
         )
-
-    async def _advanced_config(
-        self,
-        automation_id: str,
-        arguments: dict[str, JsonValue],
-    ) -> dict[str, JsonValue]:
-        queries: list[tuple[str, tuple[str, ...]]] = []
-        if arguments["trigger_entity_id"] is not None:
-            queries.append((str(arguments["trigger_entity_id"]), _TRIGGER_DOMAINS))
-        if arguments["condition_entity_id"] is not None:
-            queries.append((str(arguments["condition_entity_id"]), _TRIGGER_DOMAINS))
-        actions = list(arguments["actions"])
-        queries.extend(
-            (str(action["entity_id"]), _ACTION_DOMAINS)
-            for action in actions
-            if isinstance(action, dict)
-        )
-        resolved = await self._resolver.resolve_entities(tuple(queries))
-        index = 0
-        trigger_entity_id: str | None = None
-        if arguments["trigger_entity_id"] is not None:
-            trigger_entity_id = resolved[index]["entity_id"]
-            index += 1
-        condition_entity_id: str | None = None
-        if arguments["condition_entity_id"] is not None:
-            condition_entity_id = resolved[index]["entity_id"]
-            index += 1
-        resolved_actions: list[dict[str, JsonValue]] = []
-        for action, entity in zip(actions, resolved[index:], strict=True):
-            if not isinstance(action, dict):
-                raise ConversationConflict("automation provider action is malformed")
-            resolved_actions.append({**action, "entity_id": entity["entity_id"]})
-        config = advanced_automation(
-            automation_id=automation_id,
-            alias=str(arguments["alias"]),
-            trigger_kind=str(arguments["trigger_kind"]),
-            trigger_entity_id=trigger_entity_id,
-            trigger_from=_optional_string(arguments["trigger_from"]),
-            trigger_to=_optional_string(arguments["trigger_to"]),
-            trigger_at=_optional_string(arguments["trigger_at"]),
-            trigger_above=_optional_integer(arguments["trigger_above"]),
-            trigger_below=_optional_integer(arguments["trigger_below"]),
-            condition_entity_id=condition_entity_id,
-            condition_state=_optional_string(arguments["condition_state"]),
-            actions=resolved_actions,
-        )
-        return config
 
 
 def acceptance_automation(automation_id: str) -> dict[str, JsonValue]:
@@ -440,133 +334,11 @@ class HomeAssistantAutomationAdapter(_HomeAssistantJSON):
 
 
 def _command_fields(command: ToolRequest) -> tuple[str, dict[str, JsonValue]]:
-    if set(command.arguments) != {"automation_id", "config"}:
-        raise ValueError("Home Assistant automation command fields differ")
-    automation_id = command.arguments["automation_id"]
-    config = command.arguments["config"]
-    if (
-        not isinstance(automation_id, str)
-        or _AUTOMATION_ID.fullmatch(automation_id) is None
-    ):
-        raise ValueError("Home Assistant automation ID is invalid")
-    if not isinstance(config, dict):
-        raise ValueError("Home Assistant automation config is invalid")
-    validate_json_value(config)
-    return automation_id, config
+    return engine().ha_automation_command(command.arguments)
 
 
 def _selected_config(value: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    keys = {"actions", "alias", "conditions", "description", "mode", "triggers"}
-    if not keys <= set(value):
-        raise RuntimeError("Home Assistant automation readback is incomplete")
-    selected = {key: value[key] for key in sorted(keys)}
-    validate_json_value(selected)
-    return selected
-
-
-def _validated_state_arguments(raw: dict[str, JsonValue]) -> dict[str, str]:
-    if set(raw) != _STATE_ARGUMENT_KEYS:
-        raise ConversationConflict("automation provider action has wrong fields")
-    result: dict[str, str] = {}
-    for key in (
-        "action_entity_id",
-        "action_service",
-        "alias",
-        "trigger_entity_id",
-        "trigger_to",
-    ):
-        value = raw.get(key)
-        if not isinstance(value, str) or not value.strip() or len(value) > 160:
-            raise ConversationConflict(f"automation provider {key} is invalid")
-        result[key] = value.strip()
-    if result["action_service"] not in {"turn_on", "turn_off", "toggle"}:
-        raise ConversationConflict("automation provider service is invalid")
-    return result
-
-
-def _validated_advanced_arguments(
-    raw: dict[str, JsonValue],
-) -> dict[str, JsonValue]:
-    keys = set(raw)
-    if keys == _ADVANCED_LEGACY_ARGUMENT_KEYS:
-        raw = {
-            **raw,
-            "trigger_above": None,
-            "trigger_at": None,
-            "trigger_below": None,
-            "trigger_kind": "state",
-        }
-    elif keys != _ADVANCED_ARGUMENT_KEYS:
-        raise ConversationConflict("advanced automation provider has wrong fields")
-    result: dict[str, JsonValue] = {}
-    alias = raw.get("alias")
-    if not isinstance(alias, str) or not alias.strip() or len(alias) > 160:
-        raise ConversationConflict("advanced automation provider alias is invalid")
-    result["alias"] = alias.strip()
-    trigger_kind = raw.get("trigger_kind")
-    if trigger_kind not in {"state", "time", "numeric_state"}:
-        raise ConversationConflict("advanced automation trigger kind is invalid")
-    result["trigger_kind"] = str(trigger_kind)
-    for key in (
-        "trigger_entity_id",
-        "trigger_from",
-        "trigger_to",
-        "trigger_at",
-        "condition_entity_id",
-        "condition_state",
-    ):
-        value = raw.get(key)
-        if value is not None and (
-            not isinstance(value, str) or not value.strip() or len(value) > 160
-        ):
-            raise ConversationConflict(f"advanced automation {key} is invalid")
-        result[key] = None if value is None else value.strip()
-    for key in ("trigger_above", "trigger_below"):
-        value = raw.get(key)
-        if value is not None and (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or not -100_000 <= value <= 100_000
-        ):
-            raise ConversationConflict(f"advanced automation {key} is invalid")
-        result[key] = value
-    if (result["condition_entity_id"] is None) != (
-        result["condition_state"] is None
-    ):
-        raise ConversationConflict("advanced automation condition is incomplete")
-    actions = raw.get("actions")
-    if not isinstance(actions, list) or not 1 <= len(actions) <= 6:
-        raise ConversationConflict("advanced automation actions are invalid")
-    validated_actions: list[JsonValue] = []
-    for item in actions:
-        if not isinstance(item, dict) or set(item) != {
-            "delay_after_seconds",
-            "entity_id",
-            "service",
-        }:
-            raise ConversationConflict("advanced automation action is malformed")
-        entity_id = item.get("entity_id")
-        service = item.get("service")
-        delay = item.get("delay_after_seconds")
-        if (
-            not isinstance(entity_id, str)
-            or not entity_id.strip()
-            or len(entity_id) > 160
-            or service not in {"turn_on", "turn_off", "toggle"}
-            or isinstance(delay, bool)
-            or not isinstance(delay, int)
-            or not 0 <= delay <= 86400
-        ):
-            raise ConversationConflict("advanced automation action is invalid")
-        validated_actions.append(
-            {
-                "delay_after_seconds": delay,
-                "entity_id": entity_id.strip(),
-                "service": str(service),
-            }
-        )
-    result["actions"] = validated_actions
-    return result
+    return engine().ha_automation_selected(value)
 
 
 def _operation_id(turn: ConversationTurn) -> str:
@@ -583,14 +355,6 @@ def _operation_id(turn: ConversationTurn) -> str:
 
 def _automation_id(turn: ConversationTurn) -> str:
     return f"eva2_{hashlib.sha256(_operation_id(turn).encode()).hexdigest()[:32]}"
-
-
-def _optional_string(value: JsonValue) -> str | None:
-    return value if isinstance(value, str) else None
-
-
-def _optional_integer(value: JsonValue) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 __all__ = [

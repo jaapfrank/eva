@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 import asyncio
 from dataclasses import dataclass
 from email import policy
-from hashlib import sha256
-import json
+import json  # noqa: F401 - native envelope codec
 import re
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from eva.adapters.connectors.agentmail import AgentMailReadAdapter, valid_message_id
+from eva.adapters.connectors.agentmail import AgentMailReadAdapter
 from eva.adapters.connectors.agentmail_send import OutboundAttachment, OutboundEmail
 from eva.contracts.canonical_json import canonical_sha256
 
@@ -48,44 +49,12 @@ def _mailbox(value):
 
 
 def _reference(message, inbox):
-    if not isinstance(message, dict) or message.get("contract") != "EvaMailMessage/v1":
-        raise ValueError("Invalid source message")
-    summary = message.get("summary")
-    if not isinstance(summary, dict) or not valid_message_id(summary.get("message_id")):
-        raise ValueError("Invalid source message")
-    fields = {key: summary.get(key) for key in ("thread_id", "subject", "timestamp")}
-    if not all(isinstance(value, str) and len(value) <= 512 and value.isprintable()
-               for value in fields.values()) or not fields["thread_id"] or not fields["timestamp"]:
-        raise ValueError("Invalid source metadata")
-    sender = _mailbox(summary.get("sender"))
-    recipients = summary.get("recipients")
-    if (sender.casefold() == inbox.casefold() or not isinstance(recipients, list)
-            or not any(_mailbox(item).casefold() == inbox.casefold() for item in recipients)):
-        raise ValueError("Source was not sent to Eva")
-    return {**fields, "sender": sender, "message_id": summary["message_id"],
-            "sha256": canonical_sha256(message)}
+    return engine().draft_source(globals(), message, inbox, False)
 
 
 def verified_reply_source(receipt, inbox):
-    """Only the host's immediately preceding verified read can supply a reply target."""
-    if receipt is None or receipt.call.name != "read_email_message":
-        raise ValueError("Read the message before replying")
-    data = receipt.output
-    message = data.get("message")
-    reference = _reference(message, inbox)
-    identifier = reference["message_id"]
-    expected = {"operation": "get_message", "message_id": identifier,
-                "inbox_id_sha256": sha256(inbox.encode()).hexdigest()}
-    proof = data.get("proof")
-    if (receipt.call.arguments != {"message_id": identifier}
-            or data.get("durable") is not True or data.get("status") != "verified"
-            or data.get("message_id") != identifier or data.get("operation") != "get_message"
-            or not isinstance(proof, dict) or proof.get("expected") != expected
-            or proof.get("observed") != expected or proof.get("evidence") != {
-                "source": "external_email_read", "observation": message,
-                "observation_sha256": reference["sha256"]}):
-        raise ValueError("Source read is unverified")
-    return reference
+    """Only the immediately preceding verified read can supply a reply target."""
+    return engine().draft_source(globals(), receipt, inbox, True)
 
 
 def recheck_source(config, reference):
@@ -97,43 +66,17 @@ def recheck_source(config, reference):
         return False
 
 
-def _requests_file(text: str) -> bool:
-    for part in re.split(r"[.!?;,\n]|\b(?:en|and)\b", text, flags=re.I):
-        clause = part.strip()
-        if _DIRECT_FILE.match(clause):
-            return True
-        send = _SEND.match(clause)
-        if send:
-            file = _FILE.search(clause, send.end())
-            if file and not _SOURCE.search(clause, send.end()):
-                return True
-        elif _FILE_REQUEST.match(clause) and _FILE.search(clause) and not _SOURCE.search(clause):
-            return True
-    return False
+_CLAUSE = re.compile(r"[.!?;,\n]|\b(?:en|and)\b", re.I)
+_REQUEST = re.compile(r'\b(?:zeg|schrijf|meld|vertel)\s+(?:dat|het volgende)\b|[“"]', re.I)
+_LITERAL = re.compile(r"(?<!\w)['‘«]|:")
 
 
 def requested_options(quote, text, reply, files):
-    if not isinstance(reply, bool) or not isinstance(files, list) or len(files) > 5:
-        raise ValueError("Invalid draft options")
-    if reply or files:
-        request = re.split(r'\b(?:zeg|schrijf|meld|vertel)\s+(?:dat|het volgende)\b|[“"]', text,
-                           maxsplit=1, flags=re.I)[0]
-        if files:
-            request = re.split(r"(?<!\w)['‘«]|:", request, maxsplit=1)[0]
-        if (_NEGATIVE.search(request) or (reply and not (_REPLY.search(quote) and _REPLY.search(request)))
-                or (files and not (_requests_file(quote) and _requests_file(request)))):
-            raise ValueError("Explicit reply or attachment request required")
-    return tuple(_attachment(item) for item in files)
+    return engine().draft_options(globals(), quote, text, reply, files)
 
 
 def _attachment(item):
-    if (not isinstance(item, dict) or set(item) != {"filename", "text"}
-            or not isinstance(item["filename"], str) or not isinstance(item["text"], str)
-            or not item["text"].strip() or len(item["text"]) > 16_000):
-        raise ValueError("Invalid text attachment")
-    name = item["filename"]
-    mime = "text/markdown" if name.lower().endswith(".md") else "text/plain"
-    return OutboundAttachment(name, mime, item["text"].encode("utf-8"))
+    return engine().draft_attachment(item, OutboundAttachment)
 
 
 def _legacy_id(turn_hash):
@@ -161,33 +104,11 @@ class Draft:
                              self.reply["message_id"] if self.reply else None, self.attachments)
 
     def preview(self) -> dict:
-        return {"text": self.text, "subject": self.subject,
-                "reply": self.reply,
-                "attachments": [{"filename": f.filename, "content_type": f.content_type,
-                                 "size": len(f.content), "text": f.content.decode("utf-8")}
-                                for f in self.attachments]}
+        return engine().draft_preview(self)
 
     def encode(self, turn_hash, binding) -> tuple[UUID, str]:
-        self.outbound(self.reply["sender"] if self.reply else "placeholder@example.invalid")
-        if not self.reply and not self.attachments:
-            return _legacy_id(turn_hash), self.text
-        fields = {"text": self.text, "reply": self.reply,
-                  "files": [{"filename": f.filename, "text": f.content.decode("utf-8")}
-                            for f in self.attachments]}
-        body = _PREFIX + json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
-        return _content_id(turn_hash, binding, self.subject, body), body
+        return engine().draft_encode(globals(), self, turn_hash, binding)
 
     @classmethod
     def from_row(cls, row):
-        key, turn_hash = row["draft_id"], row["turn_sha256"]
-        subject, body = row["subject"], row["body_text"]
-        if key == _legacy_id(turn_hash):
-            return cls(subject, body)
-        if (not isinstance(body, str) or not body.startswith(_PREFIX)
-                or key != _content_id(turn_hash, row["binding_sha256"], subject, body)):
-            raise ValueError("Draft content binding differs")
-        value = json.loads(body[len(_PREFIX):])
-        draft = cls(subject, value["text"], tuple(_attachment(f) for f in value["files"]), value["reply"])
-        if draft.encode(turn_hash, row["binding_sha256"]) != (key, body):
-            raise ValueError("Invalid draft envelope")
-        return draft
+        return engine().draft_restore(globals(), cls, row)

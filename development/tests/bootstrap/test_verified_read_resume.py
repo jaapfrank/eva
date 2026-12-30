@@ -7,10 +7,13 @@ import pytest
 from eva.bootstrap import delegated_digital_runner as runner
 from eva.bootstrap import verified_read_resume as checks
 from eva.application.conversation import ConversationStopped
+from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
 from eva.adapters.postgres.operational_timeline import OperationalTimelineError
 
 READ = "discover_connector_tools"
 WRITE = "use_connector_tool"
+# The persisted protocol is the fixture's expectation, independent of the verifier.
+VERIFIED_CHAIN = ("TOOL_REQUEST_ADMITTED", "TOOL_PREPARED", "TOOL_EXECUTED", "STATE_VERIFIED")
 
 
 @pytest.fixture
@@ -38,13 +41,13 @@ def case(monkeypatch):
                          source_message_id="source", principal_id="owner", conversation_id="private",
                          step_index=step, execution_namespace=namespace, request_tool_name=READ,
                          request_arguments={}, request_expected_proof={"ok": True}, receipt_output={})
-        op = checks.PostgresExternalConversationTools._historical_operation_id(source, READ, admission, step)
+        op = PostgresExternalConversationTools._historical_operation_id(source, READ, admission, step)
         head = Obj(operation_id=op, phase="state_verified", status="completed")
         data = [admission, dict(tool_name=READ, arguments={}, expected_proof={"ok": True}),
                 dict(dispatch={"accepted": True}), dict(proof={"expected": {"ok": True},
                      "observed": {"ok": True}, "evidence": {}})]
         events = [Obj(operation_id=op, event_type=t, payload={"data": d}, payload_sha256="b" * 64)
-                  for t, d in zip(checks._CHAIN, data)]
+                  for t, d in zip(VERIFIED_CHAIN, data, strict=True)]
         item.chains["tool:" + op] = (head, events)
         return data, events
 

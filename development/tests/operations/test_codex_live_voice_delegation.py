@@ -753,3 +753,21 @@ def test_disconnection_during_speaker_lookup_blocks_submission(service):
     finally:
         DISCONNECTED.reset(token)
     service._try_core_conversation_turn.assert_not_called()
+
+
+def test_teardown_drops_cached_words_and_answers_even_without_another_turn(service):
+    speaker(service)
+    call = start(service)
+    assert delegate(service, call, "Hoe laat begint de afspraak?") == "Bevestigd."
+    assert service._voice_core_recent
+    assert "afspraak" not in repr(service._voice_core_recent)
+    routing.clear_live_speaker_match(service, session_id=call.session_id)
+    assert not service._voice_core_recent
+
+
+def test_unconfirmed_monitor_never_returns_a_stale_identity(service, capsys):
+    candidate = {"status": "unknown_voice", "reason": "untrusted diagnostic",
+                 "member_id": "owner-test", "display_name": "Test", "similarity_pct": 73}
+    assert routing.wall_monitor_result(service, candidate, True) == {"ok": True, "match": {"status": "unknown_voice"}}
+    line = capsys.readouterr().out
+    assert "reason=no_confident_match" in line and "untrusted diagnostic" not in line and "owner-test" not in line

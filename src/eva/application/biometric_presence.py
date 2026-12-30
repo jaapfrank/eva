@@ -14,22 +14,19 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-import hashlib
 from importlib import import_module
 import json
-import math
 import os
 from pathlib import Path
 import re
 import secrets
 import threading
-from typing import Any, Iterator, Literal
+from typing import Any, Iterator
 
 from eva.data_paths import runtime_data_dir
+from eva.adapters.local_tokenizer import native_text
 from eva.application.household_head_settings import (
     HouseholdHeadSettings, _household_lock, _iso, _parse_iso_offset as _parse_iso,
 )
@@ -38,13 +35,8 @@ from eva.contracts.holostage import BiometricFrameFaceInput, VisitorClassificati
 FACE_EVIDENCE_KIND = "face_tracklet_candidate_not_authentication"
 VOICE_EVIDENCE_KIND = "voice_similarity_candidate_not_authentication"
 
-MAX_ACTIVE_TRACKLETS = 16
-MAX_TRACKLET_GAP_SECONDS = 8.0
-MAX_TRACKLET_RETENTION_SECONDS = 30.0
 MAX_VISITOR_CARDS = 24
 VISITOR_COOLDOWN_SECONDS = 900.0
-MIN_VISITOR_SHARP_FRAMES = 3
-MIN_VISITOR_DWELL_SECONDS = 4.0
 SHIELD_HOLD_SECONDS = 25.0
 
 MAX_PCM_BYTES = 320_000  # 10 seconds at 16 kHz mono s16le
@@ -184,41 +176,6 @@ def extract_pcm16_voiceprint(pcm_bytes: bytes | bytearray) -> tuple[tuple[float,
         "voicing_ratio": round(values[67], 3),
         "rms_mean": round(values[68], 1),
     }
-
-
-@dataclass
-class _ActiveFaceTracklet:
-    tracklet_id: str
-    source_id: str
-    room_id: str
-    first_seen: datetime
-    last_seen: datetime
-    bbox: tuple[int, int, int, int]
-    total_frames: int = 0
-    sharp_frames: int = 0
-    best_quality: float = 0.0
-    gaze_streak: int = 0
-    candidate_weights: dict[str, float] = field(default_factory=dict)
-    candidate_weighted_sim: dict[str, float] = field(default_factory=dict)
-    candidate_weighted_margin: dict[str, float] = field(default_factory=dict)
-    unknown_sharp_weight: float = 0.0
-    visitor_logged: bool = False
-
-
-def _bbox_iou_and_shift(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> tuple[float, float]:
-    ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
-    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
-    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
-    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-    area_a = max(1, (ax2 - ax1) * (ay2 - ay1))
-    area_b = max(1, (bx2 - bx1) * (by2 - by1))
-    iou = inter / float(area_a + area_b - inter)
-    acx, acy = 0.5 * (ax1 + ax2), 0.5 * (ay1 + ay2)
-    bcx, bcy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
-    dist = math.hypot(acx - bcx, acy - bcy)
-    diag = max(1.0, math.hypot(0.5 * ((ax2 - ax1) + (bx2 - bx1)), 0.5 * ((ay2 - ay1) + (by2 - by1))))
-    return iou, dist / diag
 
 
 def _speaker_sample(pcm: bytes, directory: Path) -> tuple[bytes, float | None]:
@@ -593,51 +550,16 @@ class BiometricPresenceFusion:
         self.visitor_lock_file = self.directory / ".holostage-visitors.lock"
 
         self._mem_lock = threading.Lock()
-        self._tracklets: OrderedDict[str, _ActiveFaceTracklet] = OrderedDict()
+        self._tracklets = native_text().DisplayTracks()
         self._last_household_candidate: dict[str, Any] | None = None
         self._last_household_seen_at: datetime | None = None
         self._shield_until: datetime | None = None
         self._shield_reason: str = ""
         self._manual_shield_lock: bool = False
         self._gaze_engaged_until: datetime | None = None
-        self._last_visitor_by_source: dict[str, tuple[str, datetime]] = {}
 
     def _visitor_locked(self):
         return _household_lock(self.directory, self.visitor_lock_file)
-
-    def _resolve_person_label(
-        self, raw_label: str | None, *, now: datetime
-    ) -> tuple[Literal["household", "non_household_acquaintance", "unknown"], str | None, str | None]:
-        """Map an enrolled face label strictly against active household members in PersonDirectory."""
-        if not raw_label or not raw_label.strip():
-            return "unknown", None, None
-        cleaned = raw_label.strip()
-        norm = cleaned.casefold()
-        st = self.household_settings.status(now=now)
-        for m in st.get("members") or []:
-            if not isinstance(m, dict) or m.get("status") != "active":
-                continue
-            m_name = str(m.get("display_name") or "").strip()
-            m_id = str(m.get("member_id") or "").strip()
-            m_role = str(m.get("role") or "")
-            first_token = m_name.split()[0].casefold() if m_name else ""
-            if norm in {m_id.casefold(), m_name.casefold()} or (first_token and norm.split()[0] == first_token):
-                if m_role in ("gezinshoofd", "gezin"):
-                    return "household", m_id, m_name
-                return "non_household_acquaintance", None, m_name
-        # Non-resident acquaintances or remote family are never treated as household residents.
-        return "non_household_acquaintance", None, cleaned[:48]
-
-    def _evict_stale_tracklets_unlocked(self, now: datetime) -> None:
-        stale = [
-            tid
-            for tid, tr in self._tracklets.items()
-            if (now - tr.last_seen).total_seconds() > MAX_TRACKLET_RETENTION_SECONDS
-        ]
-        for tid in stale:
-            self._tracklets.pop(tid, None)
-        while len(self._tracklets) > MAX_ACTIVE_TRACKLETS:
-            self._tracklets.popitem(last=False)
 
     def observe_camera_frame(
         self,
@@ -656,158 +578,29 @@ class BiometricPresenceFusion:
             for f in faces[:8]
         ]
 
-        visitor_to_record: tuple[str, str, datetime, int, float, float] | None = None
-
+        # Read the active directory at most once per frame, outside the in-memory lock.
+        known = any(f.status == "known_candidate" and f.person_label for f in parsed_faces)
+        status = self.household_settings.status(now=ts) if known else {}
         with self._mem_lock:
-            self._evict_stale_tracklets_unlocked(ts)
-            matched_tids: set[str] = set()
-            bystander_detected = False
-            bystander_reason = ""
-            best_household_in_frame: dict[str, Any] | None = None
-
-            for face in parsed_faces:
-                x1, y1, x2, y2 = face.bbox
-                if x2 <= x1 or y2 <= y1 or x1 < 0 or y1 < 0 or x2 > 100_000 or y2 > 100_000:
-                    continue
-                area = (x2 - x1) * (y2 - y1)
-                area_score = min(1.0, area / 6400.0)
-                quality = round(0.35 * area_score + 0.25 * face.det_score + 0.20 * face.sharpness + 0.20 * face.frontal_pose, 4)
-                is_sharp_frontal = (
-                    area >= 1400
-                    and face.det_score >= 0.58
-                    and face.sharpness >= 0.42
-                    and face.frontal_pose >= 0.45
-                )
-
-                # Associate with existing tracklet on same source_id
-                best_tid: str | None = None
-                best_score = -1.0
-                for tid, tr in self._tracklets.items():
-                    if tid in matched_tids or tr.source_id != clean_source:
-                        continue
-                    if (ts - tr.last_seen).total_seconds() > MAX_TRACKLET_GAP_SECONDS:
-                        continue
-                    iou, rel_shift = _bbox_iou_and_shift(tr.bbox, face.bbox)
-                    if iou >= 0.20 or rel_shift <= 1.35:
-                        assoc_score = iou - 0.35 * rel_shift
-                        if assoc_score > best_score:
-                            best_score = assoc_score
-                            best_tid = tid
-
-                if best_tid is None:
-                    raw_seed = f"{clean_source}:{ts.timestamp():.3f}:{face.bbox}"
-                    best_tid = "trk_" + hashlib.sha256(raw_seed.encode("utf-8")).hexdigest()[:12]
-                    tr = _ActiveFaceTracklet(
-                        tracklet_id=best_tid,
-                        source_id=clean_source,
-                        room_id=clean_room,
-                        first_seen=ts,
-                        last_seen=ts,
-                        bbox=face.bbox,
-                    )
-                    self._tracklets[best_tid] = tr
-                else:
-                    tr = self._tracklets[best_tid]
-                    tr.last_seen = ts
-                    tr.bbox = face.bbox
-                    self._tracklets.move_to_end(best_tid)
-
-                matched_tids.add(best_tid)
-                tr.total_frames += 1
-                tr.best_quality = max(tr.best_quality, quality)
-
-                if face.gaze_engaged and face.frontal_pose >= 0.68 and area >= 1400:
-                    tr.gaze_streak += 1
-                else:
-                    tr.gaze_streak = max(0, tr.gaze_streak - 1)
-
-                kind, member_id, display_name = (
-                    self._resolve_person_label(face.person_label, now=ts)
-                    if face.status == "known_candidate"
-                    else ("unknown", None, None)
-                )
-
-                if kind == "non_household_acquaintance":
-                    bystander_detected = True
-                    bystander_reason = "non_household_acquaintance_present"
-                elif kind == "unknown":
-                    if area >= 900 and face.det_score >= 0.52:
-                        bystander_detected = True
-                        bystander_reason = bystander_reason or "unknown_face_present"
-                    if is_sharp_frontal:
-                        tr.sharp_frames += 1
-                        tr.unknown_sharp_weight += quality
-                        dwell = (tr.last_seen - tr.first_seen).total_seconds()
-                        if (
-                            tr.sharp_frames >= MIN_VISITOR_SHARP_FRAMES
-                            and dwell >= MIN_VISITOR_DWELL_SECONDS
-                            and not tr.candidate_weights
-                        ):
-                            visitor_to_record = (
-                                tr.source_id,
-                                tr.room_id,
-                                tr.first_seen,
-                                tr.sharp_frames,
-                                tr.best_quality,
-                                dwell,
-                            )
-                elif kind == "household" and member_id and display_name and is_sharp_frontal:
-                    tr.sharp_frames += 1
-                    w = max(0.2, quality)
-                    tr.candidate_weights[member_id] = tr.candidate_weights.get(member_id, 0.0) + w
-                    tr.candidate_weighted_sim[member_id] = (
-                        tr.candidate_weighted_sim.get(member_id, 0.0) + w * face.similarity_ppm
-                    )
-                    tr.candidate_weighted_margin[member_id] = (
-                        tr.candidate_weighted_margin.get(member_id, 0.0) + w * face.margin_ppm
-                    )
-
-                    tot_w = tr.candidate_weights[member_id]
-                    fused_sim = round(tr.candidate_weighted_sim[member_id] / tot_w)
-                    fused_margin = round(tr.candidate_weighted_margin[member_id] / tot_w)
-                    confirmed_tracklet = (
-                        (tr.sharp_frames >= 2 and fused_sim >= 340_000 and fused_margin >= 65_000)
-                        or (quality >= 0.80 and fused_sim >= 460_000 and fused_margin >= 90_000)
-                    )
-                    if confirmed_tracklet:
-                        cand = {
-                            "member_id": member_id,
-                            "display_name": display_name,
-                            "tracklet_id": tr.tracklet_id,
-                            "room_id": clean_room,
-                            "sharp_frames": tr.sharp_frames,
-                            "fused_similarity_ppm": fused_sim,
-                            "fused_margin_ppm": fused_margin,
-                            "gaze_to_talk_ready": tr.gaze_streak >= 2,
-                            "evidence_kind": FACE_EVIDENCE_KIND,
-                        }
-                        if (
-                            best_household_in_frame is None
-                            or cand["fused_similarity_ppm"] > best_household_in_frame["fused_similarity_ppm"]
-                        ):
-                            best_household_in_frame = cand
-                        if tr.gaze_streak >= 2:
-                            self._gaze_engaged_until = ts + timedelta(seconds=8)
-
-            if bystander_detected:
+            reason, candidate, gaze, visitor = self._tracklets.observe(
+                parsed_faces, clean_source, clean_room, ts.timestamp(), _iso(ts), status, FACE_EVIDENCE_KIND,
+            )
+            if gaze:
+                self._gaze_engaged_until = ts + timedelta(seconds=8)
+            if reason:
                 self._shield_until = ts + timedelta(seconds=SHIELD_HOLD_SECONDS)
-                self._shield_reason = bystander_reason
-            elif best_household_in_frame is not None:
-                self._last_household_candidate = best_household_in_frame
+                self._shield_reason = reason
+            elif candidate is not None:
+                self._last_household_candidate = candidate
                 self._last_household_seen_at = ts
 
-        if visitor_to_record is not None:
-            v_source, v_room, v_first, v_sharp, v_qual, dwell_s = visitor_to_record
-            self._record_lingering_visitor(
-                source_id=v_source,
-                room_id=v_room,
-                first_seen=v_first,
-                sharp_frames=v_sharp,
-                best_quality=v_qual,
-                dwell_seconds=dwell_s,
-                now=ts,
-            )
-
+        if visitor is not None:
+            with self._visitor_locked():
+                rows = self._read_visitors_unlocked()
+                native_text().display_visitor(
+                    rows, visitor, _iso(ts), ts.timestamp(), _parse_iso, VisitorReviewEntry, VISITOR_COOLDOWN_SECONDS,
+                )
+                self._write_visitors_unlocked(rows)
         return self.snapshot(now=ts)
 
     def observe_voice_pcm(self, pcm_bytes: bytes, *, now: datetime | None = None) -> dict[str, Any]:
@@ -865,73 +658,13 @@ class BiometricPresenceFusion:
         return []
 
     def _write_visitors_unlocked(self, rows: list[dict[str, Any]]) -> None:
-        bounded = list(rows)
-        while len(bounded) > MAX_VISITOR_CARDS:
-            # Preserve owner-classified neighbors/couriers; evict oldest unreviewed/ignored entries first
-            evict_idx = next(
-                (
-                    i
-                    for i in range(len(bounded) - 1, -1, -1)
-                    if bounded[i].get("classification") not in ("bekende_buur", "bezorger")
-                ),
-                len(bounded) - 1,
-            )
-            bounded.pop(evict_idx)
+        bounded = native_text().display_visitors(rows, MAX_VISITOR_CARDS)
         _atomic_write_json_0600(
             self.directory,
             ".holostage-visitors",
             self.visitor_file,
             {"contract": "EvaVisitorReviewLedger/v1", "visitors": bounded},
         )
-
-    def _record_lingering_visitor(
-        self,
-        *,
-        source_id: str,
-        room_id: str,
-        first_seen: datetime,
-        sharp_frames: int,
-        best_quality: float,
-        dwell_seconds: float,
-        now: datetime,
-    ) -> None:
-        with self._visitor_locked():
-            rows = self._read_visitors_unlocked()
-            # Coalesce repeated lingering frames on the same source within cooldown
-            existing_idx: int | None = None
-            for idx, row in enumerate(rows):
-                if row.get("source_id") == source_id:
-                    try:
-                        age = (now - _parse_iso(str(row["last_seen_at"]))).total_seconds()
-                        if 0.0 <= age <= VISITOR_COOLDOWN_SECONDS:
-                            existing_idx = idx
-                            break
-                    except Exception:
-                        continue
-            if existing_idx is not None:
-                cur = dict(rows[existing_idx])
-                cur["last_seen_at"] = _iso(now)
-                cur["dwell_seconds"] = round(max(float(cur.get("dwell_seconds", 0.0)), dwell_seconds), 1)
-                cur["sharp_frames"] = max(int(cur.get("sharp_frames", 1)), sharp_frames)
-                cur["frontal_quality"] = round(max(float(cur.get("frontal_quality", 0.0)), best_quality), 3)
-                rows[existing_idx] = VisitorReviewEntry.model_validate(cur).model_dump(mode="json")
-            else:
-                vid = "vis_" + hashlib.sha256(f"{source_id}:{_iso(first_seen)}".encode("utf-8")).hexdigest()[:12]
-                entry = VisitorReviewEntry(
-                    visitor_id=vid,
-                    source_id=source_id,
-                    room_id=room_id,
-                    first_seen_at=_iso(first_seen),
-                    last_seen_at=_iso(now),
-                    dwell_seconds=round(dwell_seconds, 1),
-                    sharp_frames=sharp_frames,
-                    frontal_quality=round(best_quality, 3),
-                    classification="unreviewed",
-                    note_nl="",
-                    chat_interrupt_sent=False,
-                )
-                rows.insert(0, entry.model_dump(mode="json"))
-            self._write_visitors_unlocked(rows)
 
     def classify_visitor(
         self,
@@ -978,7 +711,7 @@ class BiometricPresenceFusion:
         ts = _utc_now(now)
         shield_active, shield_reason = self.is_privacy_shield_active(now=ts)
         with self._mem_lock:
-            self._evict_stale_tracklets_unlocked(ts)
+            active_tracklets = self._tracklets.prune(ts.timestamp())
             gaze_active = bool(self._gaze_engaged_until is not None and ts < self._gaze_engaged_until)
             cand = None
             if (
@@ -988,7 +721,6 @@ class BiometricPresenceFusion:
                 and (ts - self._last_household_seen_at).total_seconds() <= 90.0
             ):
                 cand = dict(self._last_household_candidate)
-            active_tracklets = len(self._tracklets)
 
         visitors = [] if shield_active else self.list_visitors()
         return {

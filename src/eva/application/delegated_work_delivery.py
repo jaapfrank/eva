@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-import re
 from uuid import UUID
 from datetime import datetime
 
 from eva.application.conversation import ConversationTurn
 from eva.application.telegram_ingress import TelegramPrincipalBindings
-from eva.contracts.canonical_json import canonical_sha256
+from eva.application.task_runtime import engine
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,43 +24,16 @@ class PrivateWorkDestination:
     channel: str = "telegram_private"
 
     def __post_init__(self):
-        if (not isinstance(self.owner_principal_id, UUID)
-                or not isinstance(self.principal_binding_id, UUID)
-                or type(self.telegram_user_id) is not int or self.telegram_user_id < 1
-                or not isinstance(self.chat_id, str)
-                or not re.fullmatch(r"[1-9][0-9]{0,15}", self.chat_id)
-                or self.chat_id != str(self.telegram_user_id)
-                or self.channel != "telegram_private"):
-            raise ValueError("private work destination is invalid")
-        for value in (self.origin_tenant_id, self.origin_installation_id,
-                      self.origin_principal_id, self.origin_conversation_id, self.origin_message_id):
-            if not isinstance(value, str) or not value.strip() or len(value) > 512:
-                raise ValueError("private work origin is invalid")
-        if (self.origin_conversation_id != "telegram:" + self.chat_id
-                or self.origin_principal_id not in {
-                    str(self.owner_principal_id), "telegram:" + self.chat_id}):
-            raise ValueError("private work destination differs from its origin")
+        engine().delegation_destination(self)
 
     @property
     def telegram_message_id(self) -> int:
         """Resolve only the recorded message within its original private chat."""
-        prefix = self.origin_conversation_id + ":"
-        suffix = self.origin_message_id.removeprefix(prefix)
-        if (not self.origin_message_id.startswith(prefix)
-                or not re.fullmatch(r"[1-9][0-9]{0,15}", suffix)):
-            raise ValueError("private work origin has no Telegram message identity")
-        return int(suffix)
+        return engine().delegation_message(self)
 
     def validate_current(self, bindings: TelegramPrincipalBindings) -> None:
         """A recorded destination never substitutes for a current binding."""
-        if (bindings.resolve(self.telegram_user_id, self.chat_id) != str(self.owner_principal_id)
-                or bindings.resolve_binding_id(self.telegram_user_id, self.chat_id)
-                != self.principal_binding_id):
-            raise ValueError("private work destination binding is not current")
-        if self.origin_principal_id != str(self.owner_principal_id):
-            if bindings.private_bridge_principal(principal_id=str(self.owner_principal_id),
-                    principal_binding_id=self.principal_binding_id) != self.origin_principal_id:
-                raise ValueError("private work origin alias is not current")
+        engine().delegation_current(self, bindings)
 
     @classmethod
     def from_telegram_turn(cls, turn: ConversationTurn, *, owner_principal_id: UUID,
@@ -110,13 +82,7 @@ class AuthorizedWorkDelivery:
 
     @property
     def operation_id(self) -> str:
-        identity = {
-            "work_id": self.work_id, "spec_sha256": self.spec_sha256,
-            "result_sha256": self.result_sha256, "destination": self.destination.to_payload(),
-        }
-        if self.artifact_sha256 is not None:
-            identity["artifact_sha256"] = self.artifact_sha256
-        return "delegated-completion:" + canonical_sha256(identity)
+        return engine().delegation_operation(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,11 +97,4 @@ class PrivateWorkDeliveryClaim:
     artifact_sha256: str | None = None
 
     def to_payload(self) -> dict:
-        payload = {"work_id": self.work_id, "owner_principal_id": str(self.owner_principal_id),
-                "principal_binding_id": str(self.principal_binding_id), "claim_id": self.claim_id,
-                "operation_id": self.operation_id, "deadline": self.deadline.isoformat(),
-                "revision": self.revision}
-        if self.artifact_sha256 is not None:
-            payload["artifact_sha256"] = self.artifact_sha256
-            payload["representation"] = "utf8_document/v1"
-        return payload
+        return engine().delegation_claim(self)

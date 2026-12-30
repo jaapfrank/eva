@@ -24,6 +24,8 @@ from eva.contracts.canonical_json import canonical_json_bytes
 
 
 class PostgresFanoutDeliveryStore:
+    prepare_checks_receipt = True
+
     def __init__(
         self, engine: sa.Engine, *, tenant_id: str, installation_id: str
     ) -> None:

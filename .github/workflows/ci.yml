@@ -210,6 +210,11 @@ jobs:
           assert native.eva_wyoming_clear_v1 and native.eva_wyoming_close_v1
           PY
           "$PYO3_PYTHON" -m pytest -q development/tests/bootstrap/test_native_dialogue*.py \
+            development/tests/application/test_{display_rules,native_delegation,schedule_budget_rules,tool_discovery}.py \
+            development/tests/operations/test_{extension_boundaries,native_voice_runtime,setup_rules}.py \
+            development/tests/model/test_prompt_rules.py \
+            development/tests/postgres/test_journal_native.py \
+            development/tests/connectors/test_{agentmail,home_assistant_events}.py \
             development/tests/api/test_native_dashboard_rules.py \
             development/tests/application/test_{native_improvement,native_stage,observation_selection,private_day_context}.py \
             development/tests/bootstrap/test_initiative_rules.py \

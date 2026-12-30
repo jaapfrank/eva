@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -19,7 +20,6 @@ from sqlalchemy.engine import Engine
 from eva.adapters.postgres.memory_outbox import (
     PostgresMemoryOutbox, memory_event_parts, memory_retain_records,
     conversation_memory_document_from_outbox_data,
-    validate_historical_retain_prefix,
 )
 from eva.adapters.postgres.operational_timeline import (
     CheckpointState,
@@ -44,12 +44,8 @@ from eva.application.memory_source_lifecycle import (
 )
 from eva.application.memory_audience import MemoryAudience, memory_audience_from_wire
 from eva.application.human_understanding import (
-    MAX_LEARNING_RECORDS, human_understanding_document_id,
-    is_human_understanding_reference, parse_human_understanding_record,
+    MAX_LEARNING_RECORDS, is_human_understanding_reference,
 )
-from eva.application.memory_audience import TelegramGroupConsentReference
-from eva.application.telegram_group_consent import TelegramGroupConsent
-from eva.application.telegram_pairing import TelegramDynamicBinding
 from eva.application.telegram_ingress import TelegramPrincipalBindings
 from eva.application.people_memory_overview import (
     MemorySource, MemorySourcePage, memory_source_page_request,
@@ -234,30 +230,10 @@ class PostgresOwnerMemorySources:
         owner = str(self._owner)
         alias = None if self._bindings is None else self._bindings.private_bridge_principal(
             principal_id=owner, principal_binding_id=self._binding)
-        if (query.tenant_id != self._tenant or query.installation_id != self._installation
-                or query.audience.kind != "private_person"
-                or query.audience.principal_id != query.principal_id
-                or not (query.principal_id == owner or (alias is not None
-                    and query.principal_id == alias and query.conversation_id == alias))
-                or (isinstance(query.conversation_id, str)
-                    and query.conversation_id.startswith(("telegram:-", "household:")))):
+        refs = memory_engine().retention_references(self, query, selected_refs, owner, alias, False)
+        if refs is None:
             return ()
-        if (not isinstance(selected_refs, tuple) or len(selected_refs) > 32
-                or any(not isinstance(ref, tuple) or len(ref) != 3
-                       or any(not isinstance(value, str) or not value or len(value) > 1024
-                              for value in ref) for ref in selected_refs)):
-            raise ValueError("selected private memory source references are invalid")
         binding = query.scope.get("observation_binding_sha256")
-        if binding is not None and (not isinstance(binding, str)
-                                    or not re.fullmatch(r"[0-9a-f]{64}", binding)):
-            raise ValueError("selected private source observation binding is invalid")
-        if query.project_id is not None and (not isinstance(query.project_id, str)
-                                             or not query.project_id.strip()
-                                             or len(query.project_id) > 200):
-            raise ValueError("selected private source project is invalid")
-        refs = tuple(dict.fromkeys(ref for ref in selected_refs if ref[0] in {owner, alias}))
-        source_keys = tuple(dict.fromkeys((ref[0], ref[1]) for ref in refs))[:3]
-        refs = tuple(ref for ref in refs if (ref[0], ref[1]) in source_keys)
         selected = (() if not refs else self._read(now=now, limit=3, selected_refs=refs,
             selected_query=query, _follow_learning_revisions=follow_revisions))
         if not follow_revisions or binding is not None:
@@ -275,16 +251,7 @@ class PostgresOwnerMemorySources:
         owner = str(self._owner)
         alias = None if self._bindings is None else self._bindings.private_bridge_principal(
             principal_id=owner, principal_binding_id=self._binding)
-        if (query.tenant_id != self._tenant or query.installation_id != self._installation
-                or query.audience.kind != "private_person"
-                or query.audience.principal_id != query.principal_id
-                or not (query.principal_id == owner or (alias is not None
-                    and query.principal_id == alias and query.conversation_id == alias))
-                or not isinstance(query.conversation_id, str)
-                or query.conversation_id.startswith(("telegram:-", "household:", "initiative-task:"))
-                or query.scope != {"kind": "private"}
-                or (query.project_id is not None and (not isinstance(query.project_id, str)
-                    or not query.project_id.strip() or len(query.project_id) > 200))):
+        if memory_engine().retention_references(self, query, (), owner, alias, True) is None:
             raise PeopleMemoryOverviewError("learning private source scope differs")
         # An empty selection still performs the same current owner/bridge checks
         # in the read-only snapshot; it never adopts a nearby memory source.
@@ -310,88 +277,11 @@ class PostgresOwnerMemorySources:
                           _verified_auth=None, _learning_successor_map=None,
                           _initial_doc=None, _learning_doc_cache=None) -> dict[str, object] | None:
         """Validate the entire bounded chain in the same current authority snapshot."""
-        selected_reference = (principal_id, source_ref, evidence_ref)
-        records = []
-        seen = set()
-        child = None
-        first_step = True
-        while source_ref is not None:
-            reference = (principal_id, source_ref, evidence_ref)
-            if reference in seen or len(records) >= MAX_LEARNING_RECORDS:
-                return None
-            seen.add(reference)
-            if first_step and _initial_doc is not None:
-                found = _initial_doc
-                if _learning_doc_cache is not None:
-                    _learning_doc_cache[reference] = found
-            elif _learning_doc_cache is not None and reference in _learning_doc_cache:
-                found = _learning_doc_cache[reference]
-            else:
-                found = self._read(now=now, limit=1, selected_refs=(reference,),
-                                   selected_query=query, _connection=connection,
-                                   _learning_document=True, _verified_auth=_verified_auth)
-                if _learning_doc_cache is not None:
-                    _learning_doc_cache[reference] = found
-            first_step = False
-            if found is None:
-                return None
-            document, original_digest, original_time, source_text = found
-            try:
-                record = parse_human_understanding_record(
-                    document.content, evidence_ref=document.evidence_ref)
-                expected_id = human_understanding_document_id(
-                    tenant_id=document.tenant_id, installation_id=document.installation_id,
-                    principal_id=document.principal_id, conversation_id=document.conversation_id,
-                    source_ref=document.source_ref, evidence_ref=document.evidence_ref)
-            except ValueError:
-                return None
-            if (document.trust != "model_inference_unconfirmed"
-                    or document.document_id != expected_id
-                    or record["recorded_at"] != document.occurred_at
-                    or record["recorded_at"] != original_time
-                    or record["source_text_sha256"] != original_digest
-                    or (child is not None and (record["kind"] != child["kind"]
-                        or record["recorded_at"] >= child["recorded_at"]))):
-                return None
-            from eva.application.preference_feedback import unavailable_preference
-            if (child is None and query.query_purpose not in ("human_understanding", "owner_memory_view")
-                    and unavailable_preference(source_text, record)):
-                return None
-            records.append({"source_ref": source_ref, "evidence_ref": evidence_ref, "record": record})
-            child = record
-            source_ref = record["previous_source_ref"]
-            evidence_ref = record["previous_evidence_ref"]
-        context = {"contract": "EvaHumanUnderstandingContext/v1", "records": records}
-        if not follow_revisions:
-            return context
-        # Follow exact typed relations, including metadata that survives erasure.
-        # A pending/erased successor blocks the stale interpretation rather than
-        # silently falling back to an older provisional inference.
-        for _ in range(MAX_LEARNING_RECORDS):
-            head = context["records"][0]
-            references = self._learning_successors(connection, query,
-                principal_id=principal_id, source_ref=head["source_ref"],
-                evidence_ref=head["evidence_ref"], now=now,
-                _learning_successor_map=_learning_successor_map)
-            if references is None:
-                return None
-            if not references:
-                return context
-            successors = []
-            for reference in references:
-                revised = self._learning_context(connection, query,
-                    principal_id=principal_id, source_ref=reference[0], evidence_ref=reference[1],
-                    now=now, follow_revisions=False,
-                    _verified_auth=_verified_auth,
-                    _learning_successor_map=_learning_successor_map,
-                    _learning_doc_cache=_learning_doc_cache)
-                if (revised is None or not any((principal_id, item["source_ref"], item["evidence_ref"])
-                        == selected_reference for item in revised["records"])):
-                    return None
-                successors.append(revised)
-            context = max(successors, key=lambda item: (
-                item["records"][0]["record"]["recorded_at"], item["records"][0]["evidence_ref"]))
-        return None
+        return memory_engine().retention_learning(
+            self, connection, query, (principal_id, source_ref, evidence_ref), now,
+            follow_revisions, _verified_auth, _learning_successor_map, _initial_doc,
+            _learning_doc_cache,
+        )
 
     def _build_learning_successor_map(
         self, connection, query: RecallCurrentFacts, *, owners: list[str], now: datetime
@@ -416,46 +306,11 @@ class PostgresOwnerMemorySources:
                     data["content"].astext.startswith(CONTENT_PREFIX),
                 ),
             ),
-        )).all()
-        edges: dict[tuple[str, str, str], set[tuple[str, str]]] = {}
-        invalid_keys: set[tuple[str, str, str]] = set()
-        for row in rows:
-            if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
-                raise PeopleMemoryOverviewError("learning successor hash differs")
-            value = row.payload["data"]
-            pid = value.get("principal_id")
-            src_ref = value.get("source_ref")
-            ev_ref = value.get("evidence_ref")
-            prev_src = None
-            prev_ev = None
-            if row.event_type == "HUMAN_UNDERSTANDING_ADMITTED":
-                prev_src = value.get("previous_source_ref")
-                prev_ev = value.get("previous_evidence_ref")
-            else:
-                content = value.get("content")
-                if isinstance(content, str) and content.startswith(CONTENT_PREFIX):
-                    try:
-                        parsed = parse_human_understanding_record(content, evidence_ref=str(ev_ref or ""))
-                        prev_src = parsed.get("previous_source_ref")
-                        prev_ev = parsed.get("previous_evidence_ref")
-                    except ValueError:
-                        continue
-            if not isinstance(pid, str) or not isinstance(prev_src, str) or not isinstance(prev_ev, str):
-                continue
-            key = (pid, prev_src, prev_ev)
-            if not isinstance(src_ref, str) or not is_human_understanding_reference(ev_ref):
-                invalid_keys.add(key)
-                continue
-            edges.setdefault(key, set()).add((src_ref, ev_ref))
-        result: dict[tuple[str, str, str], tuple[tuple[str, str], ...] | None] = {}
-        for key, refs in edges.items():
-            if key in invalid_keys or len(refs) > MAX_LEARNING_RECORDS * 2:
-                result[key] = None
-            else:
-                result[key] = tuple(sorted(refs))
-        for key in invalid_keys:
-            result[key] = None
-        return result
+        ).execution_options(yield_per=32))
+        try:
+            return memory_engine().retention_successors(rows)
+        finally:
+            rows.close()
 
     def _learning_successors(self, connection, query, *, principal_id, source_ref,
                              evidence_ref, now, _learning_successor_map=None):
@@ -993,7 +848,6 @@ class PostgresOwnerMemorySources:
 
 _MAX_THREADS_PER_TRACK = 256
 _EXPIRY_WARNING = timedelta(hours=24)
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 
@@ -1085,43 +939,25 @@ class PostgresPeopleMemoryOverview:
 
     def _validated_threads(
         self, prefix: str
-    ) -> tuple[tuple[CheckpointState, tuple[TimelineEvent, ...]], ...]:
-        states = self._timeline.list_checkpoints(
-            thread_prefix=prefix,
-            limit=_MAX_THREADS_PER_TRACK,
-        )
-        if len(states) == _MAX_THREADS_PER_TRACK:
-            raise PeopleMemoryOverviewError(
-                "people and memory overview track exceeded its closed bound"
-            )
-        validated = []
-        for listed in states:
-            current = self._timeline.load(listed.thread_id)
-            if current != listed:
+    ) -> Iterator[tuple[CheckpointState, tuple[TimelineEvent, ...]]]:
+        # One consistent snapshot for the track instead of a load and events
+        # query for every account. iter_threads verifies the checkpoint chain.
+        for count, (state, events) in enumerate(
+            self._timeline.iter_threads(thread_prefix=prefix, page_size=32), 1
+        ):
+            if count >= _MAX_THREADS_PER_TRACK:
                 raise PeopleMemoryOverviewError(
-                    "people and memory checkpoint changed during projection"
+                    "people and memory overview track exceeded its closed bound"
                 )
-            events = self._timeline.events(listed.thread_id)
-            if (
-                not events
-                or tuple(event.sequence for event in events)
-                != tuple(range(1, len(events) + 1))
-                or len(events) != current.revision
-            ):
-                raise PeopleMemoryOverviewError(
-                    "people and memory timeline differs from its checkpoint"
-                )
-            if any(
-                later.occurred_at < earlier.occurred_at
-                for earlier, later in zip(events, events[1:], strict=False)
-            ):
-                raise PeopleMemoryOverviewError(
-                    "people and memory timeline time moved backwards"
-                )
-            for event in events:
+            if not events or len(events) != state.revision:
+                raise PeopleMemoryOverviewError("people and memory timeline differs from its checkpoint")
+            for index, event in enumerate(events):
+                if event.sequence != index + 1:
+                    raise PeopleMemoryOverviewError("people and memory timeline differs from its checkpoint")
+                if index and event.occurred_at < events[index - 1].occurred_at:
+                    raise PeopleMemoryOverviewError("people and memory timeline time moved backwards")
                 self._event_data(event)
-            validated.append((current, events))
-        return tuple(validated)
+            yield state, events
 
     @staticmethod
     def _event_data(event: TimelineEvent) -> dict[str, object]:
@@ -1150,148 +986,17 @@ class PostgresPeopleMemoryOverview:
 
     def _safe_dynamic_account(self) -> DynamicAccountState:
         try:
-            threads = self._validated_threads("telegram-dynamic-binding:")
-            for state, events in threads:
-                first = events[0]
-                data = self._event_data(first)
-                principal_id = data.get("principal_id")
-                telegram_user_id = data.get("telegram_user_id")
-                if not isinstance(principal_id, str) or not isinstance(
-                    telegram_user_id, int
-                ):
-                    raise PeopleMemoryOverviewError(
-                        "dynamic Telegram binding data is malformed"
-                    )
-                binding = TelegramDynamicBinding(telegram_user_id, principal_id)
-                operation_id = (
-                    f"telegram-dynamic-binding:{binding.telegram_user_id}"
-                )
-                if (
-                    state.phase != "bound"
-                    or state.status != "completed"
-                    or len(events) != 1
-                    or first.event_type != "TELEGRAM_DYNAMIC_BINDING_CREATED"
-                    or set(data) != {"principal_id", "telegram_user_id"}
-                    or state.thread_id
-                    != f"telegram-dynamic-binding:{binding.telegram_user_id}"
-                    or state.operation_id != operation_id
-                    or first.operation_id != operation_id
-                ):
-                    raise PeopleMemoryOverviewError(
-                        "dynamic Telegram binding status is malformed"
-                    )
-                self._require_event_state(
-                    first, phase="bound", status="completed", retry_count=0
-                )
-            return "extra_account_linked" if threads else "no_extra_account"
+            return memory_engine().retention_dynamic(
+                self._validated_threads("telegram-dynamic-binding:")
+            )
         except Exception:
             return "unavailable"
 
     def _safe_group_sharing(self, now: datetime) -> GroupSharingState:
         try:
-            threads = self._validated_threads("telegram-group-consent:")
-            active_expiries: list[datetime] = []
-            for state, events in threads:
-                if events[0].event_type != "TELEGRAM_GROUP_CONSENT_GRANTED":
-                    raise PeopleMemoryOverviewError(
-                        "Telegram group consent does not start with a grant"
-                    )
-                latest_consent: TelegramGroupConsent | None = None
-                principal_id: str | None = None
-                group_chat_id: str | None = None
-                last_was_grant = False
-                for index, event in enumerate(events):
-                    data = self._event_data(event)
-                    event_principal = data.get("principal_id")
-                    event_group = data.get("group_chat_id")
-                    if not isinstance(event_principal, str) or not isinstance(
-                        event_group, str
-                    ):
-                        raise PeopleMemoryOverviewError(
-                            "Telegram group consent binding is malformed"
-                        )
-                    if index == 0:
-                        principal_id = event_principal
-                        group_chat_id = event_group
-                    if (
-                        event_principal != principal_id
-                        or event_group != group_chat_id
-                        or state.thread_id
-                        != f"telegram-group-consent:{principal_id}:{group_chat_id}"
-                    ):
-                        raise PeopleMemoryOverviewError(
-                            "Telegram group consent binding is malformed"
-                        )
-                    operation_id = event.operation_id
-                    if not isinstance(operation_id, str):
-                        raise PeopleMemoryOverviewError(
-                            "Telegram group consent operation is malformed"
-                        )
-                    TelegramGroupConsentReference(
-                        principal_id=event_principal,
-                        group_chat_id=event_group,
-                        operation_id=operation_id,
-                    )
-                    if event.event_type in {
-                        "TELEGRAM_GROUP_CONSENT_GRANTED",
-                        "TELEGRAM_GROUP_CONSENT_RENEWED",
-                    }:
-                        if (
-                            index > 0
-                            and event.event_type == "TELEGRAM_GROUP_CONSENT_GRANTED"
-                        ) or set(data) != {
-                            "expires_at",
-                            "granted_at",
-                            "group_chat_id",
-                            "principal_id",
-                        }:
-                            raise PeopleMemoryOverviewError(
-                                "active Telegram group consent is malformed"
-                            )
-                        latest_consent = TelegramGroupConsent(
-                            event_group,
-                            event_principal,
-                            self._parse_timestamp(data.get("granted_at")),
-                            self._parse_timestamp(data.get("expires_at")),
-                        )
-                        self._require_event_state(
-                            event,
-                            phase="group_memory_shared",
-                            status="active",
-                            retry_count=0,
-                        )
-                        last_was_grant = True
-                    elif event.event_type == "TELEGRAM_GROUP_CONSENT_REVOKED":
-                        if set(data) != {"group_chat_id", "principal_id"}:
-                            raise PeopleMemoryOverviewError(
-                                "revoked Telegram group consent is malformed"
-                            )
-                        self._require_event_state(
-                            event,
-                            phase="group_memory_not_shared",
-                            status="completed",
-                            retry_count=0,
-                        )
-                        last_was_grant = False
-                    else:
-                        raise PeopleMemoryOverviewError(
-                            "Telegram group consent event is unknown"
-                        )
-                if (
-                    last_was_grant
-                    and latest_consent is not None
-                    and latest_consent.permits(
-                        principal_id=latest_consent.principal_id,
-                        group_chat_id=latest_consent.group_chat_id,
-                        now=now,
-                    )
-                ):
-                    active_expiries.append(latest_consent.expires_at)
-            if not active_expiries:
-                return "private_only"
-            if any(expiry - now <= _EXPIRY_WARNING for expiry in active_expiries):
-                return "expires_soon"
-            return "group_active"
+            return memory_engine().retention_sharing(
+                self, self._validated_threads("telegram-group-consent:"), now
+            )
         except Exception:
             return "unavailable"
 
@@ -1362,65 +1067,52 @@ class PostgresPeopleMemoryOverview:
                 return self.__dict__["_last_memory_flow_result"]
             threads = self._timeline.iter_threads(thread_prefix="memory-retain:")
             observed: set[MemoryFlowState] = set()
-            cache: dict[object, MemoryFlowState] = self.__dict__.setdefault(
+            # Retain only the newest proof for each thread. A large archive must
+            # never create an unbounded cache during the first overview scan.
+            cache: dict[str, tuple[object, MemoryFlowState]] = self.__dict__.setdefault(
                 "_validated_retain_cache", {}
             )
-            if len(cache) > 8192:
-                cache.clear()
             for state, events in threads:
-                cache_key = (
-                    state,
-                    tuple(
-                        (
-                            item.event_id,
-                            item.sequence,
-                            item.checkpoint_id,
-                            item.operation_id,
-                            item.event_type,
-                            item.payload_sha256,
-                            item.occurred_at,
-                        )
+                cached = cache.get(state.thread_id)
+                cache_key = None
+                if len(events) <= 32 and (cached is not None or len(cache) < 8192):
+                    cache_key = (state, tuple(
+                        (item.event_id, item.sequence, item.checkpoint_id, item.operation_id,
+                         item.event_type, item.payload_sha256, item.occurred_at)
                         for item in events
-                    ),
-                )
-                cached_flow = cache.get(cache_key)
-                if cached_flow is not None:
-                    observed.add(cached_flow)
-                    continue
+                    ))
+                    if cached is not None and cached[0] == cache_key:
+                        observed.add(cached[1])
+                        continue
                 try:
                     flow = self._validate_memory_timeline(state, events)
-                    cache[cache_key] = flow
-                    observed.add(flow)
                 except PeopleMemoryOverviewError as error:
                     isolated = self._isolated_historical_chronology(state, events)
-                    if isolated is not None:
-                        cache[cache_key] = isolated
-                        observed.add(isolated)
-                        continue
-                    if self._bound_reconciled_history(state, events):
-                        return "unavailable", "historical_reconciled_attention"
-                    if str(error) in {
-                        "memory retention attempt is out of order",
-                        "memory retention success is out of order",
-                        "memory retention terminal state is out of order",
-                        "erased memory source is not terminal",
-                    }:
-                        return "unavailable", "historical_protocol_attention"
-                    raise
+                    if isolated is None:
+                        if self._bound_reconciled_history(state, events):
+                            return "unavailable", "historical_reconciled_attention"
+                        if str(error) in {
+                            "memory retention attempt is out of order",
+                            "memory retention success is out of order",
+                            "memory retention terminal state is out of order",
+                            "erased memory source is not terminal",
+                        }:
+                            return "unavailable", "historical_protocol_attention"
+                        raise
+                    flow = isolated
+                if cache_key is not None:
+                    cache[state.thread_id] = (cache_key, flow)
+                observed.add(flow)
             priorities: tuple[MemoryFlowState, ...] = (
                 "needs_help",
                 "retrying",
                 "processing",
                 "up_to_date",
             )
-            for priority in priorities:
-                if priority in observed:
-                    result = (priority, None)
-                    if storage_digest is not None:
-                        self.__dict__["_last_memory_flow_digest"] = storage_digest
-                        self.__dict__["_last_memory_flow_result"] = result
-                    return result
-            result = ("no_signals", None)
+            primary: MemoryFlowState = next(
+                (priority for priority in priorities if priority in observed), "no_signals"
+            )
+            result = (primary, None)
             if storage_digest is not None:
                 self.__dict__["_last_memory_flow_digest"] = storage_digest
                 self.__dict__["_last_memory_flow_result"] = result
@@ -1433,301 +1125,14 @@ class PostgresPeopleMemoryOverview:
             return "unavailable", None
 
     def _validate_closed_reconciliation(self, document, source_hash, events) -> None:
-        event = events[-1]
-        data = self._event_data(event)
-        previous = events[-2]
-        history_records = [{
-            "event_id": str(item.event_id), "sequence": item.sequence,
-            "event_type": item.event_type,
-            "occurred_at": item.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "payload_sha256": item.payload_sha256,
-        } for item in events[:-1]]
-        if isinstance(document, CompactedPrivateMemorySource):
-            history_records[0]["payload_sha256"] = document.content_compaction.queued_payload_sha256
-        history_hash = canonical_sha256(history_records)
-        prior_isolated_needs_help = (
-            previous.event_type == "MEMORY_RETAIN_CHRONOLOGY_ISOLATED"
-            and isinstance(previous.payload.get("data"), dict)
-            and previous.payload["data"].get("contract") == "EvaHistoricalChronologyIsolation/v1"
-            and previous.payload["data"].get("terminal_disposition") == "needs_help"
-        )
-        if (event.event_type != "MEMORY_RETAIN_RESULT_RECONCILED"
-                or (previous.event_type not in {"MEMORY_RETAIN_NEEDS_HELP", "MEMORY_RETAIN_RETRY_SCHEDULED"}
-                    and not prior_isolated_needs_help)
-                or set(data) != {"document_id", "bank_id", "content_sha256", "operation_id",
-                    "selected_fact_count", "disposition", "proof_sha256", "source_history_sha256"}
-                or data["document_id"] != document.document_id
-                or not isinstance(data["content_sha256"], str) or not _SHA256.fullmatch(data["content_sha256"])
-                or (source_hash is not None and data["content_sha256"] != source_hash)
-                or not isinstance(data["source_history_sha256"], str)
-                or not _SHA256.fullmatch(data["source_history_sha256"])
-                # Authorized erasure rewrites the queued payload and deliberately
-                # removes its old content. That original hash is no longer derivable;
-                # the prior protocol/identity checks still apply, never invented text.
-                or (not isinstance(document, _ErasedMemoryStatusSource)
-                    and data["source_history_sha256"] != history_hash)
-                or type(data["selected_fact_count"]) is not int or data["selected_fact_count"] != 0
-                or data["disposition"] != "not_selected"
-                or not isinstance(data["proof_sha256"], str) or not _SHA256.fullmatch(data["proof_sha256"])
-                or any(not isinstance(data[key], str) or not data[key].strip()
-                       or len(data[key]) > 512 for key in ("bank_id", "operation_id"))):
-            raise PeopleMemoryOverviewError("memory closed-result reconciliation is malformed")
-        prior = previous.payload["checkpoint"]
-        if prior["status"] not in {"failed", "needs_help"}:
-            raise PeopleMemoryOverviewError("memory closed-result source is not failed")
-        self._require_event_state(event, phase="memory_not_selected", status="completed",
-            retry_count=prior["retry_count"], last_error_fingerprint=prior["last_error_fingerprint"])
+        memory_engine().retention_closed(self, document, source_hash, events)
 
     def _isolated_historical_chronology(
         self, state: CheckpointState, events: tuple[TimelineEvent, ...]
     ) -> MemoryFlowState | None:
-        """Accept an explicitly isolated historical chronology without declaring its prefix valid."""
-        if len(events) < 2:
-            return None
-        isolated_indices = [
-            index
-            for index, item in enumerate(events)
-            if item.event_type == "MEMORY_RETAIN_CHRONOLOGY_ISOLATED"
-        ]
-        if len(isolated_indices) != 1 or isolated_indices[0] < 1:
-            return None
-        iso_index = isolated_indices[0]
+        """Only an explicitly isolated and verified history can restore status."""
         try:
-            for event in events:
-                self._event_data(event)
-            if tuple(item.sequence for item in events) != tuple(range(1, len(events) + 1)):
-                return None
-            prefix = events[:iso_index]
-            isolated_event = events[iso_index]
-            post_events = events[iso_index + 1:]
-            validated = validate_historical_retain_prefix(
-                self._timeline,
-                tenant_id=self._tenant_id,
-                installation_id=self._installation_id,
-                thread_id=state.thread_id,
-                prefix=prefix,
-            )
-            if validated.defect_code is None:
-                return None
-            operation_id = str(uuid5(NAMESPACE_URL, validated.document_id))
-            if any(item.operation_id != operation_id for item in events):
-                return None
-            if isolated_event.occurred_at < max(item.occurred_at for item in prefix):
-                return None
-            if any(
-                later.occurred_at < earlier.occurred_at
-                for earlier, later in zip(events[iso_index:], events[iso_index + 1:])
-            ):
-                return None
-            queued_data = self._event_data(events[0])
-            erasure = queued_data.get("content_erasure")
-            document = (
-                _erased_memory_status_source(queued_data)
-                if erasure is not None
-                else conversation_memory_document_from_outbox_data(queued_data)
-            )
-            data = self._event_data(isolated_event)
-            expected_keys = {
-                "contract",
-                "document_id",
-                "content_sha256",
-                "terminal_disposition",
-                "source_history_sha256",
-                "tail_history_sha256",
-                "proof_sha256",
-            }
-            if (
-                set(data) != expected_keys
-                or data["contract"] != "EvaHistoricalChronologyIsolation/v1"
-                or data["document_id"] != validated.document_id
-                or not isinstance(data["proof_sha256"], str)
-                or not _SHA256.fullmatch(data["proof_sha256"])
-                or not isinstance(data["source_history_sha256"], str)
-                or not _SHA256.fullmatch(data["source_history_sha256"])
-                or not isinstance(data["tail_history_sha256"], str)
-                or not _SHA256.fullmatch(data["tail_history_sha256"])
-            ):
-                return None
-            tail_records = [
-                {
-                    "event_id": str(item.event_id),
-                    "sequence": item.sequence,
-                    "event_type": item.event_type,
-                    "occurred_at": item.occurred_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "payload_sha256": item.payload_sha256,
-                }
-                for item in prefix[1:]
-            ]
-            if data["tail_history_sha256"] != canonical_sha256(tail_records):
-                return None
-            if validated.erased_at is None and data["source_history_sha256"] != validated.source_history_sha256:
-                return None
-
-            disposition = data["terminal_disposition"]
-            iso_cp = isolated_event.payload["checkpoint"]
-            if disposition == "erased":
-                if (
-                    validated.erased_at is None
-                    or data["content_sha256"] != "erased"
-                    or post_events
-                    or iso_cp["phase"] not in {"memory_erased", "memory_not_selected", "memory_retained"}
-                    or state.phase != iso_cp["phase"]
-                    or state.status != "completed"
-                ):
-                    return None
-                self._require_event_state(
-                    isolated_event,
-                    phase=str(iso_cp["phase"]),
-                    status="completed",
-                    retry_count=validated.prefix_retry_count,
-                    last_error_fingerprint=validated.prefix_last_error_fingerprint,
-                )
-                return "no_signals"
-
-            if not isinstance(data["content_sha256"], str) or not _SHA256.fullmatch(data["content_sha256"]):
-                return None
-            if validated.observed_content_sha256 is not None and data["content_sha256"] != validated.observed_content_sha256:
-                return None
-            if validated.erased_at is None and data["content_sha256"] != validated.source_content_sha256:
-                return None
-
-            if disposition == "retained":
-                if (
-                    prefix[-1].event_type not in {"MEMORY_RETAIN_SUCCEEDED", "MEMORY_REFLECTION_CLAIMED"}
-                    or not any(
-                        item.event_type == "MEMORY_RETAIN_SUCCEEDED"
-                        and self._event_data(item).get("document_id") == validated.document_id
-                        and self._event_data(item).get("content_sha256") == data["content_sha256"]
-                        for item in prefix[1:]
-                    )
-                ):
-                    return None
-                self._require_event_state(
-                    isolated_event,
-                    phase="memory_retained",
-                    status="completed",
-                    retry_count=validated.prefix_retry_count,
-                    last_error_fingerprint=validated.prefix_last_error_fingerprint,
-                )
-                if len(post_events) > 1:
-                    return None
-                if len(post_events) == 1:
-                    claim_event = post_events[0]
-                    if (
-                        claim_event.event_type != "MEMORY_REFLECTION_CLAIMED"
-                        or validated.audience.kind != "private_person"
-                        or any(item.event_type == "MEMORY_REFLECTION_CLAIMED" for item in prefix[1:])
-                        or self._event_data(claim_event) != {
-                            "principal_sha256": hashlib.sha256(validated.principal_id.encode()).hexdigest(),
-                            "document_sha256": hashlib.sha256(validated.document_id.encode()).hexdigest(),
-                            "meaning": "dispatch claimed; completion and outcome recorded separately",
-                        }
-                    ):
-                        return None
-                    self._require_event_state(
-                        claim_event,
-                        phase="memory_retained",
-                        status="completed",
-                        retry_count=validated.prefix_retry_count,
-                        last_error_fingerprint=None,
-                    )
-                if state.phase != "memory_retained" or state.status != "completed":
-                    return None
-                if validated.erased_at is not None:
-                    if validated.erased_at < events[-1].occurred_at:
-                        return None
-                    return "no_signals"
-                return "up_to_date"
-
-            if disposition == "not_selected":
-                if (
-                    post_events
-                    or prefix[-1].event_type not in {"MEMORY_RETAIN_NOT_SELECTED", "MEMORY_RETAIN_RESULT_RECONCILED"}
-                    or not any(
-                        item.event_type in {"MEMORY_RETAIN_NOT_SELECTED", "MEMORY_RETAIN_RESULT_RECONCILED"}
-                        and self._event_data(item).get("document_id") == validated.document_id
-                        and self._event_data(item).get("content_sha256") == data["content_sha256"]
-                        and self._event_data(item).get("selected_fact_count") == 0
-                        for item in prefix[1:]
-                    )
-                ):
-                    return None
-                self._require_event_state(
-                    isolated_event,
-                    phase="memory_not_selected",
-                    status="completed",
-                    retry_count=validated.prefix_retry_count,
-                    last_error_fingerprint=validated.prefix_last_error_fingerprint,
-                )
-                if state.phase != "memory_not_selected" or state.status != "completed":
-                    return None
-                if validated.erased_at is not None:
-                    if validated.erased_at < events[-1].occurred_at:
-                        return None
-                    return "no_signals"
-                return "up_to_date"
-
-            if disposition == "needs_help":
-                if prefix[-1].event_type != "MEMORY_RETAIN_NEEDS_HELP":
-                    return None
-                self._require_event_state(
-                    isolated_event,
-                    phase="memory_needs_help",
-                    status="needs_help",
-                    retry_count=validated.prefix_retry_count,
-                    last_error_fingerprint=validated.prefix_last_error_fingerprint,
-                )
-                if not post_events:
-                    if (
-                        validated.erased_at is not None
-                        or state.phase != "memory_needs_help"
-                        or state.status != "needs_help"
-                    ):
-                        return None
-                    return "needs_help"
-                if len(post_events) != 1:
-                    return None
-                tail_event = post_events[0]
-                if tail_event.event_type == "MEMORY_RETAIN_ERASED":
-                    if (
-                        validated.erased_at is None
-                        or validated.erasure is None
-                        or self._event_data(tail_event) != {
-                            "contract": "EvaMemoryOutboxErasure/v1",
-                            "document_sha256": hashlib.sha256(validated.document_id.encode()).hexdigest(),
-                            "operation_sha256": validated.erasure["operation_sha256"],
-                            "principal_sha256": validated.erasure["principal_sha256"],
-                            "status": "erased",
-                        }
-                        or tail_event.occurred_at != validated.erased_at
-                        or state.phase != "memory_erased"
-                        or state.status != "completed"
-                    ):
-                        return None
-                    self._require_event_state(
-                        tail_event,
-                        phase="memory_erased",
-                        status="completed",
-                        retry_count=validated.prefix_retry_count,
-                        last_error_fingerprint=validated.prefix_last_error_fingerprint,
-                    )
-                    return "no_signals"
-                if tail_event.event_type == "MEMORY_RETAIN_RESULT_RECONCILED":
-                    self._validate_closed_reconciliation(
-                        document,
-                        None if validated.erased_at is not None else validated.source_content_sha256,
-                        events,
-                    )
-                    if state.phase != "memory_not_selected" or state.status != "completed":
-                        return None
-                    if validated.erased_at is not None:
-                        if validated.erased_at < tail_event.occurred_at:
-                            return None
-                        return "no_signals"
-                    return "up_to_date"
-                return None
-
-            return None
+            return memory_engine().retention_isolated(self, state, events)
         except Exception:
             return None
 

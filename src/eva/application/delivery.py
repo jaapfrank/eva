@@ -144,12 +144,9 @@ class FanoutDeliveryWorker:
     async def run(self, request: FanoutDeliveryRequest) -> FanoutDeliveryResult:
         self._store.admit(request)
         for recipient in request.recipients:
-            if self._store.result_for(request, recipient) is not None:
+            key = engine().fanout_reserve(self._store, request, recipient)
+            if key is None:
                 continue
-            # A second worker may have settled this recipient since result_for.
-            if self._store.prepare(request, recipient) == "already_recorded":
-                continue
-            key = request.idempotency_key(recipient)
             receipt = await self._sink.readback(
                 recipient=recipient, idempotency_key=key
             )

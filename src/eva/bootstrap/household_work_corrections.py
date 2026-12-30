@@ -1,6 +1,6 @@
 """Shared digital corrections on the existing durable scheduling lifecycle."""
 from dataclasses import asdict
-from uuid import uuid5
+from eva.application.task_runtime import engine as task_engine
 
 from eva.adapters.postgres.delegated_work import DelegatedWorkNotFound
 from eva.adapters.postgres.scheduled_work import ScheduledOwnerWork
@@ -22,36 +22,7 @@ def revise_digital_work(store, previous, *, instruction, request_key, clock,
 
 def _revise_digital_work(store, previous, *, instruction, request_key, clock,
                          load_work, stop_work, schedule_resume):
-    successor_id = "work:eva-resume:" + str(uuid5(store.scope.installation_id,
-        f"{previous.spec.work_id}:{previous.spec.generation + 1}"))
-    try:
-        successor = load_work(successor_id)
-    except DelegatedWorkNotFound:
-        pass
-    else:
-        return {"status": "newer_attempt_exists", "work_id": successor.spec.work_id,
-                "guidance": "Gebruik de nieuwere poging voor deze correctie; er is hier niets gewijzigd."}
-    previous = stop_work(previous.spec.work_id, clock())
-    if previous.state in {"succeeded", "verified"}:
-        return {"status": "already_finished", "work_id": previous.spec.work_id,
-                "guidance": "Deze opdracht is al afgerond. Bespreek het bewaarde resultaat en neem zo nodig een nieuwe vervolgopdracht aan."}
-    from eva.adapters.postgres.work_corrections import record_work_correction
-    try:
-        recorded = record_work_correction(store._engine, previous.spec,
-            instruction=instruction, request_key=request_key, now=clock())
-    except Exception:
-        return {"status": "stop_recorded_correction_unconfirmed", "work_id": previous.spec.work_id,
-                "in_flight_effects_may_complete": True,
-                "guidance": "De stop is vastgelegd. Het bewaren van je correctie is niet bevestigd. Controleer de taak en planning voordat je opnieuw probeert; ik herhaal dit verzoek niet automatisch."}
-    try:
-        queued = schedule_resume(previous, recorded)
-    except Exception:
-        return {"status": "correction_saved_resume_unconfirmed", "work_id": previous.spec.work_id,
-                "in_flight_effects_may_complete": True,
-                "guidance": "De stop en je correctie zijn vastgelegd. Het inplannen van de hervatting is niet bevestigd. Controleer de taak en planning voordat je opnieuw probeert; ik herhaal dit verzoek niet automatisch."}
-    return {"status": "correction_saved", "work_id": previous.spec.work_id,
-            "schedule": queued, "in_flight_effects_may_complete": True,
-            "guidance": "Correctie bewaard; de huidige poging stopt en één begrensde hervatting wacht daarop. Eerdere acties en resultaten blijven behouden."}
+    return task_engine().delegation_revise(store, previous, locals())
 
 
 class _HouseholdScheduleAudience:

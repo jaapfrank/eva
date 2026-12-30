@@ -1,14 +1,15 @@
 """Host-owned delivery mandate for a requested private task result."""
 
+from eva.application.task_runtime import engine
 from dataclasses import dataclass, field
 import os
 import re
-from uuid import UUID
+from uuid import UUID  # noqa: F401 - native mandate validation
 
 from eva.adapters.connectors.agentmail import AgentMailConfig
-from eva.adapters.connectors.agentmail_send import OutboundAttachment, OutboundEmail
+from eva.adapters.connectors.agentmail_send import OutboundAttachment, OutboundEmail  # noqa: F401 - native composition
 from eva.adapters.credentials.runtime_files import read_private_runtime_file_bytes
-from eva.application.direct_contact import current_utterance
+from eva.application.direct_contact import current_utterance  # noqa: F401 - native request validation
 from eva.contracts.canonical_json import canonical_sha256, decode_json_bytes
 from eva.providers.agentmail import AgentMailProviderFactory
 from eva.providers.agentmail_drafts import sender_binding
@@ -39,21 +40,7 @@ def configured_mail(service) -> OwnerMailbox | None:
             return None
         raw = read_private_runtime_file_bytes(path, setting_name=SETTING)
         data = decode_json_bytes(raw, maximum_bytes=4096)
-        if not isinstance(data, dict) or data.get("enabled") is not True:
-            return None
-        mandate = str(UUID(str(data.get("mandate_id"))))
-        recipient = data.get("recipient")
-        if not isinstance(recipient, str) or recipient.casefold() == settings.inbox_id.casefold():
-            return None
-        scope = service.store.scope
-        if (str(scope.tenant_id) != settings.tenant_id or str(scope.installation_id) != settings.installation_id
-                or data != {"contract": "OwnerResultMail/v1", "enabled": True, "mandate_id": mandate,
-                            "tenant_id": settings.tenant_id, "installation_id": settings.installation_id,
-                            "principal_id": settings.principal_id, "principal_binding_id": str(service.principal_binding_id),
-                            "sender": settings.inbox_id, "recipient": recipient}):
-            return None
-        OutboundEmail(recipient, "Eva", "Resultaat")
-        return OwnerMailbox(AgentMailConfig(settings.inbox_id, settings.credential), recipient, mandate)
+        return engine().owner_mail_config(globals(), service, settings, data)
     except (ValueError, TypeError, RuntimeError, OSError):
         return None
 
@@ -82,25 +69,14 @@ _UNSAFE = re.compile(
 )
 
 
+_TELEGRAM = re.compile(r"telegram:[1-9]\d*")
+_MAIL_TASK = re.compile(r"\b(?:e[ -]?)?mail\w*")
+_APOSTROPHE = re.compile(r"(?<=\w)['’](?=\w)")
+
+
 def requested(turn, task: str) -> bool:
-    if (turn.audience.kind != "private_person" or turn.audience.principal_id != turn.principal_id
-            or not (turn.conversation_id.startswith(("dashboard:", "voice:"))
-                    or re.fullmatch(r"telegram:[1-9]\d*", turn.conversation_id))):
-        return False
-    text = " ".join(current_utterance(turn.text).casefold().split())
-    # Dutch possessives, plurals and contractions can contain an apostrophe.
-    # Preserve opening and closing quotation marks around quoted requests.
-    text = re.sub(r"(?<=\w)['’](?=\w)", "", text)
-    return bool(re.search(r"\b(?:e[ -]?)?mail\w*", task.casefold()) and not _UNSAFE.search(text)
-                and _REQUEST.search(text))
+    return engine().owner_mail_requested(globals(), turn, task)
 
 
 def compose(mailbox: OwnerMailbox, output: str, *, attachment: bool = False) -> OutboundEmail:
-    content = output.encode("utf-8")
-    if not output.strip():
-        raise ValueError("Missing task result")
-    subject = "Eva – het resultaat van je opdracht"
-    if attachment or len(content) > 16_000:
-        return OutboundEmail(mailbox.recipient, subject, "Je volledige resultaat staat in de bijlage.",
-                             attachments=(OutboundAttachment("resultaat.txt", "text/plain", content),))
-    return OutboundEmail(mailbox.recipient, subject, output)
+    return engine().owner_mail_compose(globals(), mailbox, output, attachment)

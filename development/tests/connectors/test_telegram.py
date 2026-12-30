@@ -700,3 +700,93 @@ def test_callback_cannot_inherit_user_one_from_an_invalid_sender(sender):
     callback = {"id": "cb", "from": sender, "message": {"chat": {"id": 1}, "message_id": 7, "date": 12}}
     with pytest.raises(RuntimeError, match="callback_query sender"):
         TelegramBotApiAdapter._parse_updates([{"update_id": 1, "callback_query": callback}])
+
+@pytest.mark.parametrize("chunks", [
+    ["  ", "Goed", " ", "zo", "  "],
+    ["🧭" * 4095, "é"],
+    ["🌱" * 4095, " ", " " * 12000, "z"],
+    ["a" * 4096, "b" * 4000, "c"],
+])
+def test_local_and_http_streams_share_unicode_limit_and_tail(chunks):
+    from eva.application.task_runtime import engine
+
+    raw = "".join(chunks).strip()
+    expected = raw if len(raw) <= 4096 else raw[:4095] + "…"
+    local = engine().TelegramStream()
+    remote = engine().TelegramStream(strict=True)
+    visible = []
+    for chunk in chunks:
+        assert not remote.event({"contract": "EvaTextDelta/v1", "text": chunk}, False, visible.append)
+    assert "".join(local.push(chunk) for chunk in chunks) + local.finish(expected) == expected
+    assert "".join(visible) + remote.verify(raw, expected) == expected
+    with pytest.raises(RuntimeError, match="final differs"):
+        remote.verify(raw + "x", expected)
+
+
+def test_stream_enforces_full_reply_after_telegram_cutoff():
+    from eva.application.task_runtime import engine
+
+    remote = engine().TelegramStream(strict=True)
+    assert remote.push("x" * 4097) == "x" * 4095 + "…"
+    assert remote.push("This suffix is still part of the proof") == ""
+    with pytest.raises(RuntimeError, match="final differs"):
+        remote.verify("x" * 4097, "x" * 4095 + "…")
+
+def test_ephemeral_draft_freezes_after_unicode_cutoff() -> None:
+    from types import SimpleNamespace
+    from eva.application.task_runtime import engine
+
+    sent: list[str] = []
+    host = SimpleNamespace(_next_draft_at=0.0, _draft_clock=lambda: 2.0)
+    draft = engine().TelegramDraft(host, None, sent.append, TelegramProviderRateLimited)
+    assert draft.begin(0.0)
+    draft("🧭" * 4096)
+    draft("é")
+    host._draft_clock = lambda: 5.0
+    draft("x" * 100_000)
+    draft.finish()
+    assert sent == ["", "🧭" * 4096]
+
+
+def test_ephemeral_draft_reports_late_rate_limit_without_replaying() -> None:
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from eva.application.task_runtime import engine
+
+    future: Future[None] = Future()
+    lane = SimpleNamespace(submit=lambda fn, text: future)
+    host = SimpleNamespace(_next_draft_at=0.0, _draft_clock=lambda: 2.0)
+    draft = engine().TelegramDraft(host, lane, None, TelegramProviderRateLimited)
+    assert draft.begin(0.0)
+    draft("tekst")
+    future.set_exception(TelegramProviderRateLimited(8))
+    draft.finish()
+    assert host._next_draft_at == 10.0
+
+
+def test_stop_receipt_is_bound_to_sender_chat_and_request() -> None:
+    from eva.application.task_runtime import engine
+
+    proof = engine().telegram_stop_proof
+    receipt = {"contract": "EvaTurnStop/v1", "conversation_id": "telegram:42",
+               "message_id": "telegram:42:11", "stop_request_message_id": "telegram:42:12"}
+    proof(json.dumps(receipt).encode(), "telegram:42", "telegram:42:12")
+    for field in ("conversation_id", "stop_request_message_id", "message_id", "extra"):
+        with pytest.raises(ValueError, match="stop receipt differs"):
+            proof(json.dumps({**receipt, field: "telegram:43:11"}).encode(),
+                  "telegram:42", "telegram:42:12")
+
+
+@pytest.mark.parametrize("body", [
+    "een  twee\t drie\u001c vier", "🪴" * 1200, "🪴" * 1201, "woord " * 90,
+    "woord " * 91, "x" * 1199 + " y", "x" * 5000,
+])
+def test_completion_preview_retains_unicode_word_and_character_limits(body: str) -> None:
+    from eva.application.task_runtime import engine
+
+    words = body.split()
+    prefix = " ".join(words[:90])
+    notice = "Ik heb mijn initiatief ‘Proef’ afgerond:\n\n" + prefix[:1200]
+    if len(words) > 90 or len(prefix) > 1200:
+        notice += "\n\nDe volledige uitwerking is bewaard en beschikbaar op verzoek."
+    assert engine().initiative_preview("Proef", body) == notice

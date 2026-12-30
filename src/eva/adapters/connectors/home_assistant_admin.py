@@ -18,12 +18,12 @@ from urllib.error import URLError
 from websockets.sync.client import connect
 
 from eva.application.conversation import (
-    ConversationConflict, ConversationToolDescriptor, ConversationToolPreparation,
-    ConversationActionInputRejected,
+    ConversationConflict, ConversationToolDescriptor,
 )
-from eva.application.orchestration import ToolDispatchResult, ToolProofObservation
+from eva.application.orchestration import ToolDispatchResult
 from eva.contracts.canonical_json import canonical_sha256
 from eva.adapters.local_tokenizer import native_text
+from eva.application.task_runtime import engine
 from eva.adapters.connectors.home_assistant_automations import (
     HomeAssistantAutomationAdapter, HomeAssistantAutomationConfig,
 )
@@ -282,46 +282,12 @@ class HomeAssistantHouseholdTool:
             raise ConversationConflict(str(error)) from error
 
     async def prepare(self, turn, call):
-        if call.arguments.get("section") == "automation_configurations":
-            audience = getattr(turn, "audience", None)
-            if (getattr(audience, "kind", None) not in {"private_person", "household"}
-                    or getattr(audience, "principal_id", None) != getattr(turn, "principal_id", None)):
-                raise ConversationConflict("full automation configuration requires an authorized bound audience")
-        if call.name not in self.action_names:
-            raise ConversationConflict("household inventory tool is unavailable")
-        try:
-            self._validate(call.arguments)
-        except ConversationConflict as error:
-            # This is local model-input validation, before durable admission or
-            # any HA request. Let the existing conversation repair its input;
-            # execution/replay and audience errors remain hard conflicts.
-            raise ConversationActionInputRejected(
-                ("section", "domain", "query", "fields", "limit", "area_id",
-                 "offset", "snapshot_sha256", "automation_ids"),
-                prompt=("No Home Assistant request was sent. " + str(error)[:100]
-                        + ". Outside entities, leave domain/query empty. Follow the fields/limit schema."),
-            ) from error
-        return ConversationToolPreparation(
-            tool_name=self.action_names[0], arguments=call.arguments,
-            expected_proof=call.arguments, receipt_output={"provider": "home_assistant"},
-            observation_output_key="inventory", execution_timeout_seconds=45,
-        )
+        return engine().ha_inventory_admit(self, turn, call)
 
     async def execute(self, command):
-        if command.tool_name not in self.action_names or command.expected_proof != command.arguments:
-            raise ConversationConflict("household inventory command binding differs")
-        self._validate(command.arguments)
         args = command.arguments
         try:
-            if args["section"] in {"automation_details", "automation_configurations"}:
-                result = await self._reader.automation_details_many(args["automation_ids"], area_id=args["area_id"], snapshot_sha256=args["snapshot_sha256"],
-                    **({"full": True} if args["section"] == "automation_configurations" else {}))
-            else:
-                result = await self._reader.household_page(
-                    section=args["section"], area_id=args["area_id"], offset=args["offset"], snapshot_sha256=args["snapshot_sha256"],
-                    **({"domain": args["domain"]} if args.get("domain") else {}),
-                    **({key: args[key] for key in ("fields", "limit", "query") if key in args}),
-                )
+            result = await engine().ha_inventory_command(self, command, True)
         except HomeAssistantInventorySnapshotUnavailable:
             error = {"code": "snapshot_unavailable",
                      "message": "Restart this read with offset=0 and snapshot_sha256=''. Earlier pages are historical observations; do not combine them with a different snapshot.",
@@ -331,20 +297,8 @@ class HomeAssistantHouseholdTool:
         return ToolDispatchResult(True, canonical_sha256(result), {"observation": result, "selection": args})
 
     async def observe(self, command, dispatch):
-        if command.tool_name not in self.action_names or command.expected_proof != command.arguments:
-            raise ConversationConflict("household inventory command binding differs")
-        # Reads are safe to repeat if a process stopped before storing dispatch.
+        native = engine()
+        native.ha_inventory_command(self, command, False)
         if dispatch is None:
             dispatch = await self.execute(command)
-        if not dispatch.accepted or dispatch.details.get("selection") != command.expected_proof:
-            raise RuntimeError("Home Assistant inventory observation scope differs")
-        error = dispatch.details.get("read_error")
-        if (isinstance(error, dict) and error.get("code") == "snapshot_unavailable"
-                and canonical_sha256(error) == dispatch.provider_ref):
-            return ToolProofObservation("conflict", {}, {
-                "source": "home_assistant_inventory_read_error", "operation_kind": "read",
-                "error": error})
-        observation = dispatch.details.get("observation")
-        if not isinstance(observation, dict) or canonical_sha256(observation) != dispatch.provider_ref:
-            raise RuntimeError("Home Assistant inventory observation differs")
-        return ToolProofObservation("verified", command.expected_proof, {"observation": observation, "source": "home_assistant_inventory"})
+        return native.ha_inventory_proof(command, dispatch)

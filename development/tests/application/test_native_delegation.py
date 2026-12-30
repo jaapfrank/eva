@@ -1,0 +1,107 @@
+"""Native delegation boundaries use current grants, source and per-request budget."""
+from types import SimpleNamespace as NS
+
+import pytest
+
+from eva.application.background_execution import (
+    BackgroundExecutionScope, authorize_background_dispatch, background_execution,
+    background_execution_namespace, background_model_output_limit, background_model_time_limit,
+)
+from eva.application.conversation import ConversationConflict, ConversationModelUsage, ConversationTurn
+from eva.bootstrap.delegated_digital_runner import _DigitalBudgetExceeded, _TaskMemory, BackgroundConnectorActions
+from eva.application.task_runtime import engine
+
+
+def source():
+    return ConversationTurn.private("tenant", "installation", "owner", "chat", "msg",
+                                    "Original", "2026-10-12T10:00:00Z")
+
+
+def test_bound_memory_query_keeps_one_exact_task_and_rejects_another_subject():
+    turn = source()
+    task = "Compare the documents"
+    memory = _TaskMemory(None, turn, task, ({"instruction": "Limit to three findings."},))
+    query = NS(tenant_id=turn.tenant_id, installation_id=turn.installation_id,
+        principal_id=turn.principal_id, audience=turn.audience, conversation_id=turn.conversation_id,
+        project_id=turn.project_id, subject_ids=(turn.principal_id,), scope=memory._scope,
+        query_text=turn.text, query_purpose="conversation_reply")
+    with background_execution(BackgroundExecutionScope(turn, "work:1", independent_task=task)):
+        text = engine().delegation_query(memory, query)
+        assert text.count(task) == 1 and turn.text not in text
+        assert text.endswith("Limit to three findings.")
+        query.subject_ids = ("another",)
+        with pytest.raises(ConversationConflict, match="memory query"):
+            engine().delegation_query(memory, query)
+
+
+def test_scope_rechecks_dynamic_limits_and_authority_even_if_namespace_is_cached():
+    turn = source()
+    observations = []
+    output = iter((27, 8, False))
+    times = iter((9, 0.01, float("nan")))
+    scope = BackgroundExecutionScope(turn, "work:1", observations.append,
+        lambda _: next(output), lambda _: next(times))
+    with background_execution(scope):
+        assert background_execution_namespace(turn) == scope.namespace
+        for expected, wall in ((27, 9.0), (8, 0.01)):
+            authorize_background_dispatch(turn)
+            assert background_model_output_limit(turn) == expected
+            assert background_model_time_limit(turn) == wall
+        with pytest.raises(ConversationConflict, match="output"):
+            background_model_output_limit(turn)
+        with pytest.raises(ConversationConflict, match="time"):
+            background_model_time_limit(turn)
+    assert observations == [turn, turn]
+    assert background_execution_namespace(turn) is None
+
+
+def test_recovery_high_water_mark_is_exact_and_does_not_reload_prior_actions():
+    invocations = []
+
+    def slots():
+        invocations.append(1)
+        return ((15, "tool", "first"), (4, "tool", "second"), (15, "other", "third"))
+
+    actions = BackgroundConnectorActions((), (), lambda _: None, 10, recorded_action_slots=slots)
+    assert [actions._physical_step(i)[0] for i in range(6)] == [15, 4, 15, 16, 17, 18]
+    assert invocations == [1]
+    with pytest.raises(ConversationConflict, match="action index"):
+        actions._physical_step(True)
+
+
+def test_last_measured_response_may_finish_at_the_input_bound_without_renewal():
+    grant = NS(maximum_model_runs=2, maximum_input_tokens=20, maximum_output_tokens=10)
+    actual = ConversationModelUsage.measured(model_attempts=1, input_tokens=20, output_tokens=2, tool_calls=0)
+    assert engine().delegation_limits(grant, actual, False) is None
+    with pytest.raises(_DigitalBudgetExceeded, match="input budget"):
+        engine().delegation_limits(grant, actual, True)
+
+
+def test_recovery_and_delivery_cannot_borrow_each_others_authority():
+    from eva.adapters.postgres.delegated_work import DelegatedWorkConflict
+
+    # Reject ambiguous combinations even before reading a saved work item.
+    for execution, request, binding in (("x", object(), None), ("x", None, "d"),
+                                        (None, object(), "d"), ("x", object(), "d")):
+        with pytest.raises(DelegatedWorkConflict, match="cannot be combined"):
+            engine().delegation_access(None, None, None, None, execution, request, binding, False)
+
+
+def test_research_command_has_single_authority_check_and_a_utf8_byte_limit():
+    from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
+    from datetime import UTC, datetime
+
+    seen = []
+    calls = []
+    service = NS(principal_binding_id="binding", available_for=lambda turn: seen.append(turn) is None,
+                 command_key=lambda turn: turn.message_id, now=lambda: datetime(2026, 10, 12, tzinfo=UTC),
+                 execute=lambda *args, **kwargs: calls.append((args, kwargs)))
+    commands = DelegatedWorkConversationCommands(service=service)
+    for count in (4097, 4096):
+        turn = ConversationTurn.private("tenant", "installation", "owner", "chat", "msg",
+                                       "Vraag onderzoeker om " + "é" * count, "2026-10-12T10:00:00Z")
+        assert commands.handle(turn, principal_binding_id="other") is None
+        answer = commands.handle(turn, principal_binding_id="binding")
+        assert ("te lang" if count == 4097 else "ingepland") in answer.text
+    assert len(seen) == 2
+    assert calls == [(("start", turn), {"request_key": "msg", "task": "é" * 4096})]

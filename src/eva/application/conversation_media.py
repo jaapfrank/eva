@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 import hashlib
 import json
-import re
+
+from eva.application.task_runtime import engine as _native
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,17 +15,7 @@ class ConversationMediaContext:
     description: str
 
     def __post_init__(self) -> None:
-        if (not isinstance(self.source_ref, str) or not self.source_ref.strip()
-                or len(self.source_ref) > 500):
-            raise ValueError("media context source is invalid")
-        if (not isinstance(self.media_sha256, str)
-                or re.fullmatch(r"[0-9a-f]{64}", self.media_sha256) is None):
-            raise ValueError("media context hash is invalid")
-        if self.media_type not in {"image/jpeg", "image/png", "image/webp", "video/mp4"}:
-            raise ValueError("media context type is unsupported")
-        if (not isinstance(self.description, str) or not self.description.strip()
-                or len(self.description.encode("utf-8")) > 12_000):
-            raise ValueError("media context description is empty or too large")
+        _native().journal_validate(self, "ConversationMediaContext")
 
     def to_wire(self) -> dict[str, str]:
         return {"source_ref": self.source_ref, "media_sha256": self.media_sha256,

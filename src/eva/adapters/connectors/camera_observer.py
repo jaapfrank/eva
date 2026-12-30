@@ -6,7 +6,6 @@ No frame archive, permanent polling loop, enrollment or greeting policy lives he
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from collections import OrderedDict
 from datetime import UTC, datetime
 import logging
 import queue
@@ -15,6 +14,7 @@ import time
 
 from eva.adapters.connectors.home_assistant_admin import HomeAssistantAdminAdapter
 from eva.application.sensory import SensoryEvent
+from eva.adapters.local_tokenizer import native_text
 from eva.contracts.canonical_json import canonical_sha256
 
 _LOG = logging.getLogger(__name__)
@@ -46,50 +46,9 @@ def discover_cameras(registry: list[dict], states: list[dict]) -> CameraInventor
     image first. Alternate views and cameras without typed triggers stay explicit.
     A 'camera' exposing a map with no camera-device triggers is not monitored.
     """
-    live = {row['entity_id']: row for row in states if isinstance(row, dict)
-            and isinstance(row.get('entity_id'), str)}
-    by_device: dict[str, list[dict]] = {}
-    cameras = []
-    for row in registry:
-        entity = row.get('entity_id', '')
-        if row.get('disabled_by') is not None or entity not in live:
-            continue
-        if entity.startswith('camera.'):
-            cameras.append(row)
-        device = row.get('device_id')
-        if isinstance(device, str) and device:
-            by_device.setdefault(device, []).append(row)
-    devices = []
-    covered = 0
-    for device, rows in sorted(by_device.items()):
-        views = [row for row in rows if row['entity_id'].startswith('camera.')
-                 and live[row['entity_id']].get('state') not in {'unknown', 'unavailable'}]
-        triggers = []
-        for row in rows:
-            entity = row['entity_id']
-            attrs = live[entity].get('attributes') or {}
-            semantic = row.get('translation_key')
-            device_class = attrs.get('device_class') or row.get('device_class') or row.get('original_device_class')
-            if entity.startswith('binary_sensor.') and (device_class in {'motion', 'occupancy', 'presence'}
-                    or semantic in {'person_detected', 'motion', 'occupancy', 'doorbell'}):
-                triggers.append(entity)
-        if not views or not triggers:
-            continue
-        def resolution(row):
-            attrs = live[row['entity_id']].get('attributes') or {}
-            width, height = attrs.get('width'), attrs.get('height')
-            pixels = width * height if (type(width) is int and type(height) is int
-                                       and width > 0 and height > 0) else float('inf')
-            return pixels, row['entity_id']
-        views.sort(key=resolution)
-        covered += len(views)
-        devices.append(CameraDevice(device, views[0]['entity_id'], tuple(sorted(triggers)), len(views)-1,
-            views[0].get('platform') or '', views[0].get('area_id') or ''))
-    stable = [{'device': d.device_id, 'camera': d.camera_entity_id,
-               'triggers': list(d.trigger_entity_ids), 'alternates': d.alternate_camera_count,
-               'integration': d.integration, 'area_id': d.area_id} for d in devices]
-    return CameraInventory(tuple(devices), len(cameras), len(cameras)-covered,
-                           canonical_sha256(stable), datetime.now(UTC).isoformat())
+    return native_text().camera_inventory(
+        registry, states, CameraDevice, CameraInventory, canonical_sha256, datetime.now(UTC).isoformat(),
+    )
 
 
 class HomeAssistantCameraDiscovery:
@@ -125,8 +84,7 @@ class CameraObservationSource:
         self._refresh, self._interval, self._max_age = refresh_seconds, minimum_interval_seconds, max_event_age_seconds
         self._inventory = None
         self._next_refresh = 0.0
-        self._last: dict[str, float] = {}
-        self._seen: OrderedDict[str, None] = OrderedDict()
+        self._triggers = native_text().CameraTriggers()
 
     def revalidate(self, event: SensoryEvent, *, now: datetime) -> SensoryEvent:
         # A current binary state does not refresh a historical image or identity.
@@ -137,12 +95,12 @@ class CameraObservationSource:
             return
         self._next_refresh = time.monotonic() + self._refresh
         try:
-            self._inventory = self._discovery.discover()
+            current = self._discovery.discover()
+            self._triggers.refresh(current.devices)
+            self._inventory = current
             _LOG.info('camera_inventory cameras=%d devices=%d unsupported=%d revision=%s',
                       self._inventory.discovered_camera_count, len(self._inventory.devices),
                       self._inventory.unsupported_camera_count, self._inventory.revision)
-            devices = {d.device_id for d in self._inventory.devices}
-            self._last = {key: value for key, value in self._last.items() if key in devices}
         except Exception as error:
             # Do not continue observing removed/disabled cameras from a stale map.
             self._inventory = None
@@ -150,49 +108,14 @@ class CameraObservationSource:
 
     def enrich(self, event: SensoryEvent, device: CameraDevice, *, stop: threading.Event,
                discovery_revision: str | None = None) -> SensoryEvent:
-        metadata = {'contract': 'EvaCameraObservation/v1', 'status': 'unavailable',
-                    'camera_entity_id': device.camera_entity_id, 'device_id': device.device_id,
-                    'discovery_revision': discovery_revision or self._inventory.revision, 'alternate_camera_count': device.alternate_camera_count,
-                    'captured_at': None, 'interpretation_not_verified_fact': True,
-                    'identity_is_not_authentication': True}
-        if device.integration:
-            metadata['integration'] = device.integration
-        if device.area_id:
-            metadata['area_id'] = device.area_id
-        if stop.is_set():
-            return replace(event, payload={**event.payload, 'camera_observation': metadata})
-        age = (datetime.now(UTC)-event.occurred_at).total_seconds()
-        if age < -5 or age > self._max_age:
-            metadata['status'] = 'stale_trigger'
-        else:
-            try:
-                snapshot = self._snapshots.snapshot(device.camera_entity_id)
-                metadata.update(image_sha256=snapshot.sha256, retrieved_at=snapshot.retrieved_at.isoformat())
-                if self._faces is not None and not stop.is_set():
-                    try:
-                        metadata['recognition'] = self._faces.analyze(snapshot)
-                    except Exception as error:
-                        metadata['recognition_error'] = type(error).__name__
-                if self._vision is not None and not stop.is_set():
-                    try:
-                        result = self._vision.analyze(snapshot).payload
-                        metadata['scene'] = {key: result[key] for key in (
-                            'description', 'model', 'model_revision', 'analyzed_at')}
-                    except Exception as error:
-                        metadata['vision_error'] = type(error).__name__
-                if self._snapshot_buffer is not None and not stop.is_set():
-                    try:
-                        self._snapshot_buffer.record_snapshot(
-                            snapshot,
-                            area_id=device.area_id,
-                            event_occurred_at=event.occurred_at.isoformat(),
-                            scene_description=(metadata.get('scene') or {}).get('description'),
-                        )
-                    except Exception as error:
-                        _LOG.warning('camera_snapshot_buffer_failed error=%s', type(error).__name__)
-                metadata['status'] = 'observed' if ('recognition' in metadata or 'scene' in metadata) else 'analysis_unavailable'
-            except Exception as error:
-                metadata['snapshot_error'] = type(error).__name__
+        if not discovery_revision:
+            if self._inventory is None:
+                raise RuntimeError("camera inventory is unavailable")
+            discovery_revision = self._inventory.revision
+        metadata = native_text().camera_enrich(
+            self, device, event.occurred_at, (datetime.now(UTC) - event.occurred_at).total_seconds(),
+            stop, discovery_revision, _LOG,
+        )
         from eva.contracts.camera_observation import normalize_camera_observation
         metadata = normalize_camera_observation(metadata)
         return replace(event, payload={**event.payload, 'camera_observation': metadata})
@@ -203,26 +126,19 @@ class CameraObservationSource:
         def receive(event):
             if stop.is_set():
                 return
-            if event.source_event_id in self._seen:
+            if not self._triggers.first(event.source_event_id):
                 return
-            self._seen[event.source_event_id] = None
-            if len(self._seen) > 2048:
-                self._seen.popitem(last=False)
             self._refresh_inventory()
-            device = next((d for d in self._inventory.devices
-                           if event.payload.get('entity_id') in d.trigger_entity_ids), None) if self._inventory else None
-            if device is None or event.payload.get('new_state') != 'on':
-                handler(event)
-                return
             now = time.monotonic()
-            if now - self._last.get(device.device_id, -float('inf')) < self._interval:
-                # The existing stream still retains source telemetry without a
-                # second expensive image interpretation of the same burst.
+            device = self._triggers.candidate(
+                self._inventory.devices, event.payload, now, self._interval
+            ) if self._inventory else None
+            if device is None:
                 handler(event)
                 return
             try:
                 pending.put_nowait((event, device, self._inventory.revision))
-                self._last[device.device_id] = now
+                self._triggers.queued(device.device_id, now)
             except queue.Full:
                 handler(event)
         def analyze():

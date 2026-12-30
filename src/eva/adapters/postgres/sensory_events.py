@@ -185,38 +185,13 @@ class PostgresSensoryEventStore:
         return self._verified_contact(thread, principal, now)
 
     def _verified_contact(self, thread, principal, now):
-        events = self._timeline.events(thread)
-        receipt = events[-1]
-        data = receipt.payload["data"]
-        if not isinstance(data, dict):
-            return None
-        prepared = self._prepared_expression_data(events)
-        source = self._event_from_thread(thread)
-        _, digest = self._private_contact_authority()
-        if (receipt.event_type != "PROACTIVE_EXPRESSION_DELIVERED" or receipt.occurred_at > now
-                or data.get("channel") != "telegram" or not data.get("provider_message_id")
-                or data["source_event_id"] != prepared["source_event_id"]
-                or data["source_event_id"] != source.source_event_id
-                or prepared.get("private_contact") != {"owner_principal_id": principal,
-                    "mandate_sha256": digest, "source_sha256": self._private_expression_source_sha256(source)}
-                or (source.payload.get("review_cause") not in ("private_family_moment", "recent_private_exchange")
-                    and not isinstance(source.payload.get("native_completion_source"), dict))):
-            return None
-        if "native_completion_source" in source.payload:
-            import re
-            match = re.fullmatch(r"(telegram:[1-9][0-9]*):[1-9][0-9]*", str(data["provider_message_id"]))
-            if not match or not timedelta(0) <= now - receipt.occurred_at <= timedelta(hours=24):
-                return None
-            return receipt.occurred_at, prepared["expression"], {
-                **source.payload, "native_contact_destination": match[1]}
-        return receipt.occurred_at, prepared["expression"], source.payload
+        return task_runtime.engine().ha_verified_contact(self, self._timeline.events(thread), principal, now)
 
     def family_responses(self, principal, alias, topics, *, now):
         """Read only preferences tied to an acknowledged proposal under the current mandate."""
         if (principal != self._initiative_principal_id or not self.private_contact_allowed()
                 or not topics or not alias.startswith("telegram:") or not alias[9:].isdigit()):
             return {}
-        from eva.application.telegram_ingress import private_response_kind
         scope = self._timeline._scope_value
         reply, sent, event = (operational_events.alias(name).c for name in ("response", "sent", "origin"))
         data = reply.payload["data"]
@@ -241,29 +216,7 @@ class PostgresSensoryEventStore:
         with self._timeline._engine.connect() as conn:
             self._timeline._scope(conn)
             rows = conn.execute(sa.select(query).where(query.c.rank == 1)).all()
-        result: dict[str, tuple] = {}
-        for row in rows:
-            if canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
-                raise ValueError("private response hash differs")
-            feedback = row.payload["data"]
-            control = feedback["private_response"]
-            kind = control["kind"]
-            if (not control["source_ref"].startswith(alias + ":")
-                    or private_response_kind(feedback.get("text") or "") != kind):
-                continue
-            prior = self._verified_contact(row.thread_id, principal, now)
-            if not prior:
-                continue
-            binding = prior[2].get("private_family_source")
-            if not isinstance(binding, dict) or binding.get("topic_binding") not in topics:
-                continue
-            key = binding["topic_binding"]
-            if not isinstance(key, str):
-                continue
-            existing = result.get(key)
-            if not existing or (kind == "mute", row.occurred_at) > (existing[1] == "mute", existing[0]):
-                result[key] = (row.occurred_at, kind, binding, bytes(row.payload_sha256).hex())
-        return result
+        return task_runtime.engine().ha_family_responses(self, rows, principal, alias, topics, now)
 
     @staticmethod
     def _family_timing_key(source):
@@ -423,42 +376,18 @@ class PostgresSensoryEventStore:
             # timer, tool invocation, or retry of an uncertain decision.
             completion_source = None
             if self._household_binding is None:
-                import re
-                for outcome in source_outcomes:
-                    reported = outcome.get("reported_output")
-                    completed_result = (
-                        outcome.get("work_outcome", {}).get("state") in {"succeeded", "verified"}
-                        and isinstance(reported, dict)
-                        and isinstance(reported.get("text"), str) and bool(reported["text"].strip())
-                        and re.fullmatch(r"[0-9a-f]{64}", str(reported.get("output_sha256"))) is not None
-                        and re.fullmatch(r"[0-9a-f]{64}", str(outcome.get("result_sha256"))) is not None
-                    )
-                    if self.private_followups_only and not completed_result:
-                        continue  # No failed/ambiguous work, even with partial receipts.
-                    if not outcome.get("verified_reads") and not completed_result:
-                        continue  # An uncertain failure alone is not a new paid review.
-                    # A retained completed own result can be used as historical
-                    # progress even without an HA receipt. Its prose is not a
-                    # verified world fact; original semantic-verification flags stay.
-                    outcome_key = ("result_sha256" if outcome.get("result_sha256") is not None
-                                   else "outcome_sha256")
-                    binding = {k: outcome.get(k) for k in ("work_id", "spec_sha256", outcome_key)}
-                    research_evidence = outcome.get("research_evidence_sha256")
-                    if research_evidence is not None:
-                        if re.fullmatch(r"[0-9a-f]{64}", str(research_evidence)) is None:
-                            continue
-                        binding["research_evidence_sha256"] = research_evidence
-                    if (re.fullmatch(r"work:eva-(?:initiative:[0-9a-f]{64}|resume:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", str(binding["work_id"]))
-                            and all(re.fullmatch(r"[0-9a-f]{64}", str(binding[k]))
-                                    for k in ("spec_sha256", outcome_key))):
-                        completion_id = str(int(canonical_sha256(binding), 16))
-                        completed_review = connection.execute(sa.select(c.thread_id).where(
-                            c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
-                            c.thread_id == self._decision_prefix + completion_id)).first()
-                        if completed_review is not None:
-                            continue  # Already used; a different retained source may still be pending.
-                        completion_source = binding
-                        break  # Select one never-reviewed source, retaining newest-first order.
+                candidates = task_runtime.engine().ha_completion_candidates(
+                    source_outcomes, self.private_followups_only)
+                if candidates:
+                    # One indexed read for all candidates. Preserve provider order
+                    # and consume at most one new source per scheduled review.
+                    reviewed = set(connection.scalars(sa.select(c.thread_id).where(
+                        c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
+                        c.thread_id.in_([self._decision_prefix + key for key, _ in candidates]))))
+                    for completion_id, binding in candidates:
+                        if self._decision_prefix + completion_id not in reviewed:
+                            completion_source = binding
+                            break
             maintenance_observations = ()
             maintenance_source = None
             maintenance_id = None
@@ -1228,23 +1157,8 @@ class PostgresSensoryEventStore:
                 .order_by(c.updated_at.desc(), c.thread_id.desc())
                 .limit(1)
             ).first()
-        if row is None or canonical_sha256(row.payload) != bytes(row.payload_sha256).hex():
-            return None
-        raw_data = row.payload.get("data")
-        data = raw_data if isinstance(raw_data, dict) else {}
-        if data.get("disposition") != "silence" or data.get("provider") == "eva:proactive-cooldown":
-            return None
-        prior_digest = data.get("state_digest")
-        if not isinstance(prior_digest, str) or len(prior_digest) != 64:
-            try:
-                prior_key = passive_sensory_state_key(self._event_from_thread(row.thread_id, latest=True))
-                prior_digest = None if prior_key is None else prior_key[1]
-            except Exception:
-                prior_digest = None
-        if prior_digest != state_digest:
-            return None
-        self._remember_silence((entity_id, state_digest), row.updated_at)
-        return {"entity_id": entity_id, "state_digest": state_digest}
+        return task_runtime.engine().ha_previous_silence(self, row, key, passive_sensory_state_key)
+
 
     def _maintenance_review_source_current(self, connection, source, *, now):
         if self._household_binding is not None or self._private_maintenance_context_reader is None:
@@ -1405,34 +1319,7 @@ class PostgresSensoryEventStore:
             return ()  # Missing or revoked mandate is not execution authority.
 
     def retain(self, event: SensoryEvent) -> str:
-        thread_id = f"sensory:{event.source_event_id}"
-        data: dict[str, JsonValue] = {
-            "event_type": event.event_type,
-            "payload": event.payload,
-            "source": event.source,
-            "source_event_id": event.source_event_id,
-        }
-        if (self._buffer_home_assistant and event.source in ("home_assistant", "home-assistant")
-                and event.event_type == "state_changed"):
-            return sensor_inbox.stage(self._timeline, event, data)
-        try:
-            self._timeline.create_thread(
-                thread_id=thread_id,
-                checkpoint_id=f"checkpoint:{event.source_event_id}:observed",
-                occurred_at=event.occurred_at,
-                data=data,
-                event_type="SENSORY_EVENT_OBSERVED",
-                phase="sensory_observed",
-                status="completed",
-                operation_id=event.source_event_id,
-            )
-            return "retained"
-        except CheckpointConflict:
-            events = self._timeline.events(thread_id)
-            durable = events[0].payload.get("data") if events else None
-            if durable != data:
-                raise RuntimeError("sensory event identity collision") from None
-            return "already_retained"
+        return task_runtime.engine().ha_retain(self, event)
 
     def claim_next(
         self, *, now: datetime, include_waiting: bool = True
@@ -2044,65 +1931,32 @@ class PostgresSensoryEventStore:
                 e.payload["data"]["principal_id"].astext == self._initiative_principal_id,
                 e.payload["data"]["origin"].astext == "eva_initiative"
             ).order_by(c.updated_at.desc()).limit(16)).all()
-        if any(canonical_sha256(row.payload) != bytes(row.payload_sha256).hex() for row in rows):
-            raise RuntimeError("initiative history payload hash differs")
-        result = []
-        completed_seen = 0
-        failure_seen = False
-        for row in rows:
-            events = self._timeline.events(row.thread_id)
-            feedback_event = next((event
-                for event in reversed(events)
-                if event.event_type == "PERSONAL_INITIATIVE_FEEDBACK"), None)
-            feedback = None if feedback_event is None else feedback_event.payload["data"].get("feedback")
-            if feedback_event is not None and canonical_sha256(feedback_event.payload) != feedback_event.payload_sha256:
-                raise RuntimeError("initiative feedback hash differs")
-            item = {"intent_id": row.payload["data"]["intent_id"],
-                "title": row.payload["data"]["title"],
-                **({"followup_source": {k: row.payload["data"]["followup_source"][k]
-                    for k in ("intent_id", "content_sha256", "event_sha256")}}
-                   if "followup_source" in row.payload["data"] else {}),
-                "question": row.payload["data"]["next_exploration"], "phase": row.phase,
-                **({"owner_feedback": feedback, "owner_feedback_sha256": feedback_event.payload_sha256,
-                    "owner_feedback_at": feedback_event.occurred_at.isoformat()} if feedback else {})}
-            if any(event.event_type == "PERSONAL_INITIATIVE_FOLLOWUP_STOPPED" for event in events):
-                item["followup_stopped"] = True
-            failure_reader = getattr(self, "_initiative_failure_context_reader", None)
-            if row.phase == "initiative_blocked" and not failure_seen and failure_reader is not None:
+            if not rows:
+                return ()
+            # Stream one scoped read for up to sixteen threads. Preserve the full
+            # timeline integrity checks without retaining all payloads in memory.
+            native = task_runtime.engine()
+            query = sa.select(operational_events).where(
+                e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
+                e.thread_id.in_([row.thread_id for row in rows])
+            ).order_by(e.thread_id, e.sequence).execution_options(yield_per=32)
+            with connection.execute(query) as events:
+                result = native.ha_intent_history(rows, events.partitions(32), native)
+        # No open cursor or DB transaction while requesting failure context.
+        reader = getattr(self, "_initiative_failure_context_reader", None)
+        if reader is not None:
+            for item in result:
+                if item["phase"] != "initiative_blocked":
+                    continue
                 from eva.adapters.postgres.initiative_failure_context import unavailable_failure
-                failure_seen = True
                 try:
                     self._initiative_authorizer()
-                    item["recorded_failure"] = failure_reader(item["intent_id"],
-                        now=datetime.now(UTC).replace(microsecond=0))
+                    item["recorded_failure"] = reader(item["intent_id"], now=datetime.now(UTC).replace(microsecond=0))
                     self._initiative_authorizer()
                 except Exception:
                     item["recorded_failure"] = unavailable_failure()
-            if row.phase in {"completed", "release_ready", "initiative_completed"} and completed_seen < 3:
-                completed_seen += 1
-                artifact = next((event for event in reversed(events) if event.event_type in {
-                    "PERSONAL_INITIATIVE_COMPLETED", "PERSONAL_PROTOTYPE_COMPLETED"}), None)
-                if artifact is not None:
-                    data = artifact.payload.get("data", {})
-                    content = data.get("content")
-                    intent_id = row.payload["data"].get("intent_id")
-                    if (not isinstance(content, str) or not isinstance(intent_id, str)
-                            or row.thread_id != "intent:" + intent_id
-                            or data.get("intent_id") != intent_id
-                            or hashlib.sha256(content.encode("utf-8")).hexdigest() != data.get("content_sha256")):
-                        raise RuntimeError("initiative recorded result differs")
-                    raw = content.encode("utf-8")
-                    prefix = raw[:1200].decode("utf-8", errors="ignore")
-                    item["recorded_result"] = {
-                        "content": prefix, "content_sha256": data["content_sha256"],
-                        "event_sha256": artifact.payload_sha256,
-                        "occurred_at": artifact.occurred_at.isoformat(),
-                        "classification": "recorded_result_not_live_proof",
-                        "truncated": len(prefix.encode("utf-8")) < len(raw),
-                        "is_execution_permission": False,
-                    }
-            result.append(item)
-        return tuple(result)
+                break
+        return result
 
     def _adopt_initiative(self, connection, claim, decision, *, now):
         proposal = decision.initiative

@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace as replace
-from datetime import datetime
 import hashlib
 import json
 import logging
@@ -20,9 +19,8 @@ from eva.application.memory import PresenceMemory, RecallCurrentFacts
 from eva.application.memory_audience import MemoryAudience
 from eva.application.conversation_media import ConversationMediaContext
 from eva.application.conversation_reply import ConversationReplyContext
-from eva.contracts.tool_deadlines import maximum_tool_execution_seconds
-from eva.contracts.base import JsonValue, validate_json_value
-from eva.contracts.canonical_json import canonical_sha256
+from eva.application.task_runtime import engine as _native
+from eva.contracts.base import JsonValue
 from eva.contracts.identity import IdentityPack
 
 MEMORY_SEARCH_ACTION = "search_personal_memory"
@@ -74,25 +72,7 @@ def _bounded_reply_text(text: str, maximum_words: int) -> str:
     Never splice a word, link or fenced code block. Authoritative action reply
     guards still run afterwards and retain their verified result references.
     """
-    if len(text.split()) <= maximum_words:
-        return text
-    notice = "Dit antwoord is ingekort; de toelichting is onvolledig."
-    available = maximum_words - len(notice.split())
-    prefix = ""
-    # Prefer complete paragraphs, retaining their original formatting and links.
-    boundaries = [match.start() for match in re.finditer(r"\n\s*\n", text)]
-    if not boundaries:
-        boundaries = [match.start() for match in re.finditer(r"(?<=[.!?])\s+", text)]
-    for end in boundaries:
-        candidate = text[:end].rstrip()
-        if len(candidate.split()) > available:
-            break
-        if candidate.count("```") % 2 or candidate.count("~~~") % 2:
-            continue
-        if candidate.count("[") != candidate.count("]") or candidate.count("(") != candidate.count(")"):
-            continue
-        prefix = candidate
-    return notice if not prefix else notice + "\n\n" + prefix
+    return _native().journal_bound(text, maximum_words)
 
 
 class ConversationConflict(RuntimeError):
@@ -144,7 +124,6 @@ def _human_input_rejection_text(
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-_TOOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 _TEXT_DELTA_SINK: ContextVar[Callable[[str], None] | None] = ContextVar(
     "eva_conversation_text_delta_sink", default=None
 )
@@ -212,28 +191,7 @@ class ConversationModelUsage:
     output_tokens: int | None
 
     def __post_init__(self) -> None:
-        values = (
-            self.model_attempts,
-            self.tool_calls,
-            self.input_tokens,
-            self.output_tokens,
-        )
-        if self.measurement == "unmeasured":
-            if any(value is not None for value in values):
-                raise ValueError("unmeasured model usage cannot carry values")
-            return
-        if self.measurement not in {"measured", "partial"} or any(
-            value is None for value in values
-        ):
-            raise ValueError("measured model usage is incomplete")
-        if any(
-            not isinstance(value, int) or isinstance(value, bool) for value in values
-        ):
-            raise ValueError("measured model usage is invalid")
-        attempts, tools, inputs, outputs = (int(value) for value in values if value is not None)
-        if attempts < 0 or min(tools, inputs, outputs) < 0 or (
-                attempts == 0 and (self.measurement != "measured" or any((tools, inputs, outputs)))):
-            raise ValueError("measured model usage is invalid")
+        _native().journal_validate(self, "ConversationModelUsage")
 
     @classmethod
     def measured(
@@ -267,25 +225,7 @@ class ConversationModelUsage:
     def aggregate(
         cls, usages: tuple["ConversationModelUsage", ...]
     ) -> "ConversationModelUsage":
-        if not usages or any(usage.measurement == "unmeasured" for usage in usages):
-            return cls.unmeasured()
-        model_attempts = sum(usage.model_attempts or 0 for usage in usages)
-        tool_calls = sum(usage.tool_calls or 0 for usage in usages)
-        input_tokens = sum(usage.input_tokens or 0 for usage in usages)
-        output_tokens = sum(usage.output_tokens or 0 for usage in usages)
-        if any(usage.measurement == "partial" for usage in usages):
-            return cls.partial(
-                model_attempts=model_attempts,
-                tool_calls=tool_calls,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-            )
-        return cls.measured(
-            model_attempts=model_attempts,
-            tool_calls=tool_calls,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-        )
+        return _native().journal_totals(cls, usages, False)
 
     def to_wire(self) -> dict[str, str | int | None]:
         return {
@@ -298,28 +238,7 @@ class ConversationModelUsage:
 
     @classmethod
     def from_wire(cls, value: object) -> "ConversationModelUsage":
-        fields = {
-            "input_tokens",
-            "measurement",
-            "model_attempts",
-            "output_tokens",
-            "tool_calls",
-        }
-        if not isinstance(value, dict) or set(value) != fields:
-            raise ValueError("model usage payload is invalid")
-        measurement = value["measurement"]
-        numeric = (
-            value["model_attempts"],
-            value["tool_calls"],
-            value["input_tokens"],
-            value["output_tokens"],
-        )
-        if measurement not in {"measured", "partial", "unmeasured"} or any(
-            item is not None and (not isinstance(item, int) or isinstance(item, bool))
-            for item in numeric
-        ):
-            raise ValueError("model usage payload is invalid")
-        return cls(measurement, *numeric)  # type: ignore[arg-type]
+        return _native().journal_wire(cls, value, False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,16 +249,7 @@ class ConversationModelTiming:
     completed_ms: int | None
 
     def __post_init__(self) -> None:
-        values = (self.first_content_ms, self.completed_ms)
-        if any(
-            value is not None and (type(value) is not int or value < 0)
-            for value in values
-        ):
-            raise ValueError("model timing is invalid")
-        if self.first_content_ms is not None and (
-            self.completed_ms is None or self.first_content_ms > self.completed_ms
-        ):
-            raise ValueError("first content timing is invalid")
+        _native().journal_validate(self, "ConversationModelTiming")
 
     @classmethod
     def unmeasured(cls) -> "ConversationModelTiming":
@@ -349,16 +259,7 @@ class ConversationModelTiming:
     def aggregate(
         cls, timings: tuple["ConversationModelTiming", ...]
     ) -> "ConversationModelTiming":
-        if not timings or any(item.completed_ms is None for item in timings):
-            return cls.unmeasured()
-        completed = sum(item.completed_ms or 0 for item in timings)
-        final_first = timings[-1].first_content_ms
-        first = (
-            None
-            if final_first is None
-            else completed - (timings[-1].completed_ms or 0) + final_first
-        )
-        return cls(first, completed)
+        return _native().journal_totals(cls, timings, True)
 
     def to_wire(self) -> dict[str, int | None]:
         return {
@@ -368,12 +269,7 @@ class ConversationModelTiming:
 
     @classmethod
     def from_wire(cls, value: object) -> "ConversationModelTiming":
-        if not isinstance(value, dict) or set(value) != {
-            "completed_ms",
-            "first_content_ms",
-        }:
-            raise ValueError("model timing payload is invalid")
-        return cls(value["first_content_ms"], value["completed_ms"])  # type: ignore[arg-type]
+        return _native().journal_wire(cls, value, True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,29 +283,7 @@ class ConversationObservationBinding:
     source_ref: str
 
     def __post_init__(self) -> None:
-        if (
-            not self.observation_id.strip()
-            or len(self.observation_id) > 240
-            or any(ord(character) < 32 for character in self.observation_id)
-        ):
-            raise ValueError("observation binding ID is invalid")
-        if not _SHA256.fullmatch(self.media_sha256) or not _SHA256.fullmatch(
-            self.subject_region_sha256
-        ):
-            raise ValueError("observation binding hash is invalid")
-        if self.media_type not in {
-            "image/heic",
-            "image/jpeg",
-            "image/png",
-            "image/webp",
-        }:
-            raise ValueError("observation binding media type is invalid")
-        if (
-            not self.source_ref.strip()
-            or len(self.source_ref) > 500
-            or any(ord(character) < 32 for character in self.source_ref)
-        ):
-            raise ValueError("observation binding source is invalid")
+        _native().journal_validate(self, "ConversationObservationBinding")
 
     @property
     def binding_sha256(self) -> str:
@@ -446,17 +320,7 @@ class IdentityProfile:
     identity_pack: IdentityPack | None = None
 
     def __post_init__(self) -> None:
-        if not self.name.strip() or not self.description.strip():
-            raise ValueError("identity name and description are required")
-        if not self.principles or any(not item.strip() for item in self.principles):
-            raise ValueError("identity requires non-empty principles")
-        if not 20 <= self.maximum_reply_words <= 400:
-            raise ValueError("identity reply limit must be between 20 and 400 words")
-        if self.identity_pack is not None and (
-            self.identity_pack.state != "current"
-            or self.identity_pack.display_name != self.name
-        ):
-            raise ValueError("current IdentityPack does not match the active identity")
+        _native().journal_validate(self, "IdentityProfile")
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,74 +341,7 @@ class ConversationTurn:
     reply_context_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        if not all(
-            (
-                self.tenant_id,
-                self.installation_id,
-                self.principal_id,
-                self.conversation_id,
-                self.message_id,
-            )
-        ):
-            raise ValueError("conversation turn identifiers are required")
-        if not self.text.strip() or len(self.text.encode("utf-8")) > 65_536:
-            raise ValueError("conversation turn text is empty or too large")
-        if self.audience.principal_id != self.principal_id:
-            raise ValueError("conversation turn audience principal differs")
-        if self.media_context is not None and (
-            self.audience.kind != "private_person"
-            or self.media_context.source_ref != self.message_id
-        ):
-            raise ValueError("media context is not bound to this private turn")
-        if self.media_context_sha256 is not None and (
-            self.audience.kind != "private_person"
-            or not isinstance(self.media_context_sha256, str)
-            or _SHA256.fullmatch(self.media_context_sha256) is None
-            or (self.media_context is not None
-                and self.media_context.context_sha256 != self.media_context_sha256)
-        ):
-            raise ValueError("media context digest is invalid")
-        if self.reply_context is not None and (
-                not isinstance(self.reply_context, ConversationReplyContext)
-                or self.audience.kind != "private_person"
-                or not self.reply_context.source_ref.startswith(self.conversation_id + ":")
-                or self.reply_context.source_ref == self.message_id
-                or self.reply_context.occurred_at > self.occurred_at):
-            raise ValueError("reply context is not bound to this private conversation")
-        if self.reply_context_sha256 is not None and (
-                self.audience.kind != "private_person"
-                or not isinstance(self.reply_context_sha256, str)
-                or _SHA256.fullmatch(self.reply_context_sha256) is None
-                or (self.reply_context is not None
-                    and self.reply_context.context_sha256 != self.reply_context_sha256)):
-            raise ValueError("reply context digest is invalid")
-        if self.audience.kind == "household":
-            prefix = f"household:{self.audience.household_id}:conversation:"
-            if (not self.conversation_id.startswith(prefix)
-                    or not self.conversation_id.removeprefix(prefix)
-                    or not self.message_id.startswith(self.conversation_id + ":")
-                    or self.project_id is not None or self.observation_binding is not None):
-                raise ValueError("household turn is not bound to its audience")
-        if self.audience.kind == "telegram_group":
-            assert self.audience.group_chat_id is not None
-            prefix = f"telegram:{self.audience.group_chat_id}:"
-            if (
-                self.conversation_id != f"telegram:{self.audience.group_chat_id}"
-                or not self.message_id.startswith(prefix)
-                or self.project_id is not None
-                or self.observation_binding is not None
-            ):
-                raise ValueError("Telegram group turn is not bound to its audience")
-        if self.project_id is not None and (
-            not self.project_id.strip() or len(self.project_id) > 200
-        ):
-            raise ValueError("conversation turn project ID is invalid")
-        try:
-            datetime.strptime(self.occurred_at, "%Y-%m-%dT%H:%M:%SZ")
-        except ValueError as error:
-            raise ValueError(
-                "conversation turn timestamp must be canonical UTC"
-            ) from error
+        _native().journal_validate(self, "ConversationTurn")
 
     @classmethod
     def private(
@@ -618,12 +415,7 @@ class GroundedReply:
     response_mode: Literal["reply", "silent"] = "reply"
 
     def __post_init__(self) -> None:
-        if not isinstance(self.response_mode, str) or self.response_mode not in {"reply", "silent"}:
-            raise ValueError("grounded reply response mode is invalid")
-        if not isinstance(self.model_usage, ConversationModelUsage):
-            raise ValueError("grounded reply model usage is invalid")
-        if not isinstance(self.model_timing, ConversationModelTiming):
-            raise ValueError("grounded reply model timing is invalid")
+        _native().journal_validate(self, "GroundedReply")
 
     @property
     def text_sha256(self) -> str:
@@ -637,11 +429,7 @@ class ConversationActionCall:
     arguments: dict[str, JsonValue]
 
     def __post_init__(self) -> None:
-        if not self.call_id.strip() or len(self.call_id) > 240:
-            raise ValueError("conversation action call ID is invalid")
-        if not self.name.strip() or len(self.name) > 120:
-            raise ValueError("conversation action name is invalid")
-        validate_json_value(self.arguments)
+        _native().journal_validate(self, "ConversationActionCall")
 
 
 @dataclass(frozen=True, slots=True)
@@ -663,27 +451,7 @@ class ConversationToolDescriptor:
         }, completion_guidance)
 
     def __post_init__(self) -> None:
-        if _TOOL_NAME.fullmatch(self.name) is None:
-            raise ValueError("conversation tool name is invalid")
-        if (
-            not self.description.strip()
-            or len(self.description.encode("utf-8")) > 4_096
-        ):
-            raise ValueError("conversation tool description is invalid")
-        if len(self.completion_guidance.encode("utf-8")) > 4_096:
-            raise ValueError("conversation tool completion guidance is invalid")
-        validate_json_value(self.input_schema)
-        required = self.input_schema.get("required")
-        if (
-            self.input_schema.get("type") != "object"
-            or self.input_schema.get("additionalProperties") is not False
-            or not isinstance(self.input_schema.get("properties"), dict)
-            or not isinstance(required, list)
-            or any(not isinstance(value, str) for value in required)
-            or len(json.dumps(self.input_schema, ensure_ascii=False).encode("utf-8"))
-            > 16_384
-        ):
-            raise ValueError("conversation tool input schema is invalid")
+        _native().journal_validate(self, "ConversationToolDescriptor")
 
 
 @dataclass(frozen=True, slots=True)
@@ -702,42 +470,7 @@ class ConversationToolPreparation:
     tool_configuration_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.tool_name.strip() or len(self.tool_name) > 240:
-            raise ValueError("prepared conversation tool name is invalid")
-        validate_json_value(self.arguments)
-        validate_json_value(self.expected_proof)
-        validate_json_value(self.receipt_output)
-        if (self.observation_tool_name is None) != (self.observation_arguments is None):
-            raise ValueError("prepared conversation observation command is incomplete")
-        if self.observation_tool_name is not None and (
-            not self.observation_tool_name.strip()
-            or len(self.observation_tool_name) > 240
-        ):
-            raise ValueError("prepared conversation observation tool is invalid")
-        if self.observation_arguments is not None:
-            validate_json_value(self.observation_arguments)
-        if self.tool_configuration_sha256 is not None and (
-            len(self.tool_configuration_sha256) != 64
-            or any(
-                character not in "0123456789abcdef"
-                for character in self.tool_configuration_sha256
-            )
-        ):
-            raise ValueError("prepared conversation tool configuration is invalid")
-        if set(self.receipt_output) & {"contract", "durable", "proof", "status"}:
-            raise ValueError("prepared conversation receipt uses reserved fields")
-        maximum_execution_seconds = maximum_tool_execution_seconds(self.tool_name)
-        if not 1 <= self.execution_timeout_seconds <= maximum_execution_seconds:
-            raise ValueError("prepared conversation execution timeout is invalid")
-        if not 1 <= self.verification_timeout_seconds <= 60:
-            raise ValueError("prepared conversation verification timeout is invalid")
-        if self.observation_output_key is not None and (
-            not self.observation_output_key.isidentifier()
-            or len(self.observation_output_key) > 80
-            or self.observation_output_key in self.receipt_output
-            or self.observation_output_key in {"contract", "durable", "proof", "status"}
-        ):
-            raise ValueError("prepared conversation observation output is invalid")
+        _native().journal_validate(self, "ConversationToolPreparation")
 
 
 @dataclass(frozen=True, slots=True)
@@ -748,9 +481,7 @@ class ConversationActionReceipt:
     model_output: dict[str, JsonValue] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
-        validate_json_value(self.output)
-        if self.model_output is not None:
-            validate_json_value(self.model_output)
+        _native().journal_validate(self, "ConversationActionReceipt")
 
 
 def _first_action_receipt(call: ConversationActionCall, receipt: object) -> ConversationActionReceipt:
@@ -759,37 +490,7 @@ def _first_action_receipt(call: ConversationActionCall, receipt: object) -> Conv
     Adapters may canonicalize arguments. Only the durable, turn-scoped personal
     interest replay intentionally returns the original adoption's call ID.
     """
-    if isinstance(receipt, ConversationActionReceipt) and receipt.call.name == call.name:
-        if receipt.call.call_id == call.call_id:
-            if receipt.call is call:
-                return receipt
-            # The journal strips whitespace only from these specific fields.
-            # Preserve file contents, arbitrary tool arguments and JSON types.
-            expected = dict(call.arguments)
-            fields = {
-                "adopt_personal_interest": ("title", "motivation", "next_exploration"),
-                "record_observation_identity_correction": ("corrected_name",),
-                "research_current_options": ("question", "title", "options"),
-                "checkpoint_document_task": ("title",),
-            }
-            for key in fields.get(call.name, ()):
-                value = expected.get(key)
-                if isinstance(value, str):
-                    expected[key] = value.strip()
-                elif key == "options" and isinstance(value, list):
-                    expected[key] = [v.strip() if isinstance(v, str) else v for v in value]
-            if canonical_sha256(receipt.call.arguments) in (
-                canonical_sha256(call.arguments), canonical_sha256(expected)
-            ):
-                return receipt
-        out = receipt.output
-        if (call.name == "adopt_personal_interest"
-                and out.get("contract") == "EvaConversationActionReceipt/v1"
-                and out.get("durable") is True and out.get("disposition") == "already_adopted"
-                and out.get("state") == "active" and isinstance(out.get("intent_id"), str)
-                and out["intent_id"]):
-            return receipt
-    raise ConversationConflict("conversation action returned another call")
+    return _native().journal_first(call, receipt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -808,21 +509,7 @@ class ConversationModelResult:
     text_phase: Literal["commentary"] | None = None
 
     def __post_init__(self) -> None:
-        if self.text is not None and not self.text.strip():
-            raise ValueError("conversation model text cannot be blank")
-        if not self.provider.strip():
-            raise ValueError("conversation model provider is required")
-        if self.text is None and self.action_call is None:
-            raise ValueError("conversation model returned neither text nor action")
-        if not isinstance(self.usage, ConversationModelUsage):
-            raise ValueError("conversation model usage is invalid")
-        if not isinstance(self.timing, ConversationModelTiming):
-            raise ValueError("conversation model timing is invalid")
-        if self.text_phase not in (None, "commentary") or (
-            self.text_phase == "commentary"
-            and (self.text is None or self.action_call is None)
-        ):
-            raise ValueError("conversation model text phase is invalid")
+        _native().journal_validate(self, "ConversationModelResult")
 
 
 @dataclass(frozen=True, slots=True)
@@ -834,22 +521,7 @@ class RecentConversationMessage:
     source_turn_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        if self.source_turn_sha256 is not None and (
-                not isinstance(self.source_turn_sha256, str)
-                or re.fullmatch(r"[0-9a-f]{64}", self.source_turn_sha256) is None):
-            raise ValueError("recent conversation source turn is invalid")
-        if self.playback_status not in (None, "completed", "interrupted", "unconfirmed"):
-            raise ValueError("recent conversation playback status is invalid")
-        if not self.role.strip() or len(self.role) > 64:
-            raise ValueError("recent conversation role is invalid")
-        if not self.text.strip() or len(self.text.encode("utf-8")) > 65_536:
-            raise ValueError("recent conversation text is invalid")
-        try:
-            datetime.strptime(self.occurred_at, "%Y-%m-%dT%H:%M:%SZ")
-        except ValueError as error:
-            raise ValueError(
-                "recent conversation timestamp must be canonical UTC"
-            ) from error
+        _native().journal_validate(self, "RecentConversationMessage")
 
 
 def _text_items(value: object) -> tuple[str, ...]:
@@ -1020,39 +692,7 @@ class LivingConversation:
     def _bound_observation_memory(
         turn: ConversationTurn, memory: PresenceMemory
     ) -> PresenceMemory:
-        expected = (
-            None
-            if turn.observation_binding is None
-            else f"observation-binding:{turn.observation_binding.binding_sha256}"
-        )
-        kept_facts = tuple(
-            fact
-            for fact in memory.confirmed_facts
-            if not fact.evidence_ref.startswith("observation-binding:")
-            or fact.evidence_ref == expected
-        )
-        if kept_facts == memory.confirmed_facts:
-            return memory
-        kept_ids = {fact.fact_id for fact in kept_facts}
-        kept_selected = []
-        excluded = dict(memory.recall.excluded_reasons)
-        for item in memory.recall.selected:
-            if item.fact_id in kept_ids:
-                kept_selected.append(
-                    item.model_copy(update={"rank": len(kept_selected) + 1})
-                )
-            else:
-                excluded[item.fact_id] = "observation_binding_mismatch"
-        return PresenceMemory(
-            memory.recall.model_copy(
-                update={
-                    "excluded_reasons": excluded,
-                    "selected": kept_selected,
-                }
-            ),
-            kept_facts,
-            memory.style_mirror,
-        )
+        return _native().journal_memory(turn, memory)
 
 
 __all__ = [

@@ -18,6 +18,7 @@ from eva.application.action_chain_effect_advances import (
 from eva.application.effect_verification import EffectVerificationProjection
 from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
+from eva.application.task_runtime import engine as _native
 from eva.contracts.execution import EffectReadback, ReadObservation
 
 
@@ -100,21 +101,9 @@ def effect_completion_context(
 ) -> dict[str, JsonValue]:
     """Build the sole event context accepted for effect completion."""
 
-    return {
-        "contract": "ActionChainEffectAdvance/v1",
-        "effect_intent_id": readback.effect_intent_id,
-        "effect_outcome_ref": f"effect-readback:{readback.readback_id}",
-        "effect_readback_id": readback.readback_id,
-        "effect_step_id": str(effect_step_id),
-        "read_attempt_id": readback.read_attempt_id,
-        "read_observation_id": observation.observation_id,
-        "released_step_ids": [str(item) for item in released_step_ids],
-        "verification_expected_sha256": proof.expected_sha256,
-        "verification_observed_sha256": proof.observed_sha256,
-        "verification_projection_sha256": canonical_sha256(
-            projection.authority_payload()
-        ),
-    }
+    return _native().journal_effect_context(
+        effect_step_id, projection, proof, readback, observation, released_step_ids,
+    )
 
 
 __all__ = [

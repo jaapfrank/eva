@@ -6,7 +6,6 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-import hashlib
 import json
 from typing import TYPE_CHECKING, Any
 from urllib import error, parse, request as urllib_request
@@ -196,65 +195,11 @@ class HomeAssistantConversationEffectPlanner:
         return conversation_instructions(turn, available_names)
 
     def silent_completion_allowed(self, turn, receipt):
-        if (receipt.call.name not in self.action_names
-                or receipt.call.arguments.get("finish_without_reply") is not True
-                or receipt.output.get("status") != "verified"
-                or hashlib.sha256(turn.principal_id.encode()).hexdigest() not in self._principal_sha256_allowlist):
-            return False
-        state = receipt.call.arguments.get("state")
-        proof = receipt.output.get("proof")
-        if not isinstance(proof, dict) or state not in {"on", "off"}:
-            return False
-        expected, observed = proof.get("expected"), proof.get("observed")
-        if (not isinstance(expected, dict) or not isinstance(observed, dict)
-                or expected.get("state") != state or receipt.output.get("requested_state") != state
-                or not all(observed.get(key) == value for key, value in expected.items())):
-            return False
-        ids = receipt.output.get("entity_ids", [receipt.output.get("entity_id")])
-        if (expected.get("entity_ids") != ids if "entity_ids" in receipt.output
-                else expected.get("entity_id") != receipt.output.get("entity_id")):
-            return False
-        service = "turn_on" if state == "on" else "turn_off"
-        return (bool(ids) and all(isinstance(entity, str) and
-                (self._allowlist is None or (entity, service) in self._allowlist) for entity in ids))
+        return task_runtime.engine().ha_effect_reply(self, turn, receipt, True)
 
     def contact_reply_allowed(self, turn, receipt):
         """Keep a checked state or bounded member uncertainty in ordinary contact."""
-        if (receipt.call.name not in self.action_names
-                or hashlib.sha256(turn.principal_id.encode()).hexdigest()
-                    not in self._principal_sha256_allowlist):
-            return False
-        if receipt.output.get("status") == "verified":
-            return True
-        proof = receipt.output.get("proof")
-        if not isinstance(proof, dict):
-            return False
-        evidence, observed, expected = (proof.get(key) for key in ("evidence", "observed", "expected"))
-        if not isinstance(evidence, dict) or not isinstance(observed, dict) or not isinstance(expected, dict):
-            return False
-        states = evidence.get("member_states")
-        unverified = evidence.get("unverified_member_ids")
-        entity = receipt.output.get("entity_id")
-        requested = receipt.call.arguments.get("state")
-        return (receipt.call.name == "set_home_assistant_light"
-                and receipt.output.get("status") == "failed"
-                and receipt.output.get("requested_state") == requested
-                and requested in {"on", "off"}
-                and isinstance(entity, str) and entity.startswith("light.")
-                and expected == {"entity_id": entity, "state": requested}
-                and observed.get("entity_id") == entity and observed.get("state") == requested
-                and evidence.get("entity_id") == entity
-                and evidence.get("source") == "home_assistant"
-                and evidence.get("group_verification") == "partial"
-                and evidence.get("group_state_confirmed") is True
-                and isinstance(states, dict) and 1 <= len(states) <= 32
-                and observed.get("member_states") == states
-                and isinstance(unverified, list) and bool(unverified)
-                and all(isinstance(key, str) and key.startswith("light.")
-                        and isinstance(value, str) for key, value in states.items())
-                and all(isinstance(key, str) for key in unverified)
-                and len(unverified) == len(set(unverified))
-                and set(unverified) == {key for key, value in states.items() if value != requested})
+        return task_runtime.engine().ha_effect_reply(self, turn, receipt, False)
 
     def __init__(
         self,
@@ -309,31 +254,11 @@ class HomeAssistantConversationEffectPlanner:
     async def prepare(
         self, turn: ConversationTurn, call: ConversationActionCall
     ) -> ConversationToolPreparation:
-        if call.name not in self.action_names:
-            raise ConversationConflict(f"unsupported provider action {call.name!r}")
-        if hashlib.sha256(turn.principal_id.encode()).hexdigest() not in (
-            self._principal_sha256_allowlist
-        ):
-            raise ConversationClarificationRequired(
-                "Met dit profiel mag je deze externe tool nog niet bedienen."
-            )
-        if not {"state", "target"} <= set(call.arguments) <= {"state", "target", "finish_without_reply", "reusable_command"}:
-            raise ConversationConflict("provider effect action has wrong fields")
-        if "finish_without_reply" in call.arguments and type(call.arguments["finish_without_reply"]) is not bool:
-            raise ConversationConflict("provider effect completion choice is invalid")
-        if "reusable_command" in call.arguments and type(call.arguments["reusable_command"]) is not bool:
-            raise ConversationConflict("provider effect reuse choice is invalid")
-        state = call.arguments.get("state")
-        target = call.arguments.get("target")
-        if state not in {"on", "off"}:
-            raise ConversationConflict("provider effect state is invalid")
-        if not isinstance(target, str) or not target.strip() or len(target) > 160:
-            raise ConversationConflict("provider effect target is invalid")
-        domain = "switch" if call.name == "set_home_assistant_switch" else "light"
+        native = task_runtime.engine()
+        state, target, domain = native.ha_effect_args(self, turn, call)
         try:
             targets = ((await self._provider.resolve_switch(target.strip()),) if domain == "switch"
                        else await self._provider.resolve_light_targets(target.strip()))
-            resolved = targets[0]
         except _LightTargetError as error:
             raise ConversationClarificationRequired(error.clarification(target)) from error
         except ValueError as error:
@@ -341,54 +266,7 @@ class HomeAssistantConversationEffectPlanner:
             raise ConversationClarificationRequired(
                 f"Welke {subject} of ruimte bedoel je? Ik kan deze naam nog niet eenduidig aan je huis koppelen."
             ) from error
-        service = "turn_on" if state == "on" else "turn_off"
-        entity_id = resolved["entity_id"]
-        friendly_name = resolved["friendly_name"]
-        denied = next((item for item in targets if self._allowlist is not None
-                       and (item["entity_id"], service) not in self._allowlist), None)
-        if denied is not None and self._allowlist is not None:
-            entity_id, friendly_name = denied["entity_id"], denied["friendly_name"]
-            allowed_services = {
-                admitted_service
-                for admitted_entity, admitted_service in self._allowlist
-                if admitted_entity == entity_id
-            }
-            if allowed_services == {"turn_off"}:
-                message = f"Ik mag {friendly_name} nu alleen uitzetten, niet aanzetten."
-            elif allowed_services == {"turn_on"}:
-                message = f"Ik mag {friendly_name} nu alleen aanzetten, niet uitzetten."
-            else:
-                message = (
-                    f"{friendly_name} mag ik nog niet bedienen. Alleen vooraf veilig "
-                    "vrijgegeven toolacties zijn nu beschikbaar."
-                )
-            raise ConversationClarificationRequired(message)
-        expected_state = "on" if service == "turn_on" else "off"
-        if len(targets) > 1:
-            identifiers: list[JsonValue] = [item["entity_id"] for item in targets]
-            return ConversationToolPreparation(
-                tool_name=f"home_assistant.light_group.{service}",
-                arguments={"domain": "light", "entity_ids": identifiers, "service": service},
-                expected_proof={"entity_ids": identifiers, "state": expected_state},
-                receipt_output={"entity_ids": identifiers,
-                    "friendly_names": [item["friendly_name"] for item in targets], "requested_state": state},
-                execution_timeout_seconds=45,
-            )
-        return ConversationToolPreparation(
-            tool_name=f"home_assistant.{domain}.{service}",
-            arguments={
-                "domain": domain,
-                "entity_id": entity_id,
-                "service": service,
-                "service_data": {},
-            },
-            expected_proof={"entity_id": entity_id, "state": expected_state},
-            receipt_output={
-                "entity_id": entity_id,
-                "friendly_name": friendly_name,
-                "requested_state": state,
-            },
-        )
+        return native.ha_effect_plan(targets, state, domain, self._allowlist)
 
 
 class HomeAssistantConversationReadPlanner:
@@ -412,68 +290,27 @@ class HomeAssistantConversationReadPlanner:
     async def prepare(
         self, turn: ConversationTurn, call: ConversationActionCall
     ) -> ConversationToolPreparation:
-        if call.name == "read_home_assistant_history":
-            arguments = _read_args(call.arguments, history=True)
-            try:
-                native = self._native_target(turn, arguments)
-                resolved = ([native] if native is not None else
-                    await self._provider.resolve_history_targets(
-                        arguments["target"], arguments["entity_kind"]))
-            except ValueError as error:
-                subject = (
-                    "lamp" if arguments["entity_kind"] == "light" else "apparaat"
-                )
-                raise ConversationClarificationRequired(
-                    f"Welke {subject} bedoel je precies?"
-                ) from error
-            entity_ids = [item["entity_id"] for item in resolved]
-            friendly_names = [item["friendly_name"] for item in resolved]
-            return ConversationToolPreparation(
-                tool_name="home_assistant.read_history",
-                arguments={
-                    "entity_ids": entity_ids,
-                    "observed_at": turn.occurred_at,
-                    "period": arguments["period"],
-                    "transition_to": arguments["transition_to"],
-                },
-                expected_proof={"entity_ids": entity_ids},
-                receipt_output={
-                    "friendly_name": (
-                        friendly_names[0]
-                        if len(friendly_names) == 1
-                        else friendly_names
-                    )
-                },
-                observation_output_key="history",
-            )
-        if call.name == "read_home_assistant_state":
-            arguments = _read_args(call.arguments, history=False)
-            resolver = (
-                self._provider.resolve_light
-                if arguments["entity_kind"] == "light"
-                else self._provider.resolve_switch
-            )
-            try:
-                resolved = self._native_target(turn, arguments)
-                if resolved is None:
-                    resolved = await resolver(arguments["target"])
-                    if native_text().ha_entity(arguments["target"]) and resolved["entity_id"] != arguments["target"]:
-                        raise ValueError("the exact requested device is unavailable")
-            except ValueError as error:
-                subject = (
-                    "lamp" if arguments["entity_kind"] == "light" else "apparaat"
-                )
-                raise ConversationClarificationRequired(
-                    f"Welke {subject} bedoel je precies?"
-                ) from error
-            return ConversationToolPreparation(
-                tool_name="home_assistant.read_state",
-                arguments={"entity_id": resolved["entity_id"]},
-                expected_proof={"entity_id": resolved["entity_id"]},
-                receipt_output={"friendly_name": resolved["friendly_name"]},
-                observation_output_key="state",
-            )
-        raise ConversationConflict(f"unsupported provider action {call.name!r}")
+        if call.name not in self.action_names:
+            raise ConversationConflict(f"unsupported provider action {call.name!r}")
+        history = call.name == "read_home_assistant_history"
+        arguments = _read_args(call.arguments, history=history)
+        target, kind = arguments["target"], arguments["entity_kind"]
+        try:
+            admitted = self._native_target(turn, arguments)
+            if admitted is not None:
+                rows = [admitted]
+            elif history:
+                rows = list(await self._provider.resolve_history_targets(target, kind))
+            else:
+                resolve = self._provider.resolve_light if kind == "light" else self._provider.resolve_switch
+                resolved = await resolve(target)
+                if native_text().ha_entity(target) and resolved["entity_id"] != target:
+                    raise ValueError("the exact requested device is unavailable")
+                rows = [resolved]
+        except ValueError as exc:
+            subject = "lamp" if kind == "light" else "apparaat"
+            raise ConversationClarificationRequired(f"Welke {subject} bedoel je precies?") from exc
+        return task_runtime.engine().ha_read_plan(turn, arguments, rows, history)
 
     @staticmethod
     def _native_target(turn, arguments):
@@ -759,21 +596,7 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
         payload = await self._request_json(
             "GET", f"/api/states/{parse.quote(entity_id, safe='.')}"
         )
-        if not isinstance(payload, dict) or payload.get("entity_id") != entity_id:
-            raise RuntimeError("Home Assistant returned an invalid state object")
-        state = payload.get("state")
-        if not isinstance(state, str):
-            raise RuntimeError("Home Assistant state is invalid")
-        result: dict[str, JsonValue] = {
-            "contract": "EvaHomeAssistantCurrentState/v1",
-            "entity_id": entity_id,
-            "last_changed": _text_or_none(payload.get("last_changed")),
-            "last_updated": _text_or_none(payload.get("last_updated")),
-            "source": "home_assistant_state",
-            "state": state,
-        }
-        validate_json_value(result)
-        return result
+        return task_runtime.engine().ha_state_view(payload, entity_id)
 
     def read_entity_state(self, *, entity_id: str) -> dict[str, JsonValue]:
         """Read one entity; the caller owns which domains it admits."""
@@ -895,46 +718,11 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
             "home_assistant.read_history",
             "home_assistant.read_state",
         }:
-            observation = (
-                dispatch.details.get("observation")
-                if dispatch is not None and dispatch.accepted
-                else None
-            )
-            if not isinstance(observation, dict):
-                raise RuntimeError("Home Assistant read lacks an observation")
-            expected = command.expected_proof
-            if command.tool_name == "home_assistant.read_state":
-                if observation.get("entity_id") != expected.get("entity_id"):
-                    raise RuntimeError("Home Assistant state observation differs")
-            else:
-                expected_ids = expected.get("entity_ids")
-                observed_ids = observation.get("entity_ids")
-                if (
-                    not isinstance(expected_ids, list)
-                    or (
-                        len(expected_ids) == 1
-                        and observation.get("entity_id") != expected_ids[0]
-                    )
-                    or (len(expected_ids) > 1 and observed_ids != expected_ids)
-                ):
-                    raise RuntimeError("Home Assistant history observation differs")
-            return ToolProofObservation(
-                "verified",
-                expected,
-                {"observation": observation, "source": "home_assistant_read"},
-            )
+            return task_runtime.engine().ha_read_proof(command, dispatch)
         if command.tool_name.startswith("home_assistant.light_group."):
             _, identifiers = native_text().ha_light_group(command)
             states = await asyncio.gather(*(self.state(entity_id=identifier) for identifier in identifiers))
-            complete = (dispatch is not None and dispatch.accepted
-                and dispatch.details.get("dispatch_complete") is True
-                and dispatch.details.get("completed_entity_ids") == identifiers)
-            expected = command.expected_proof
-            matched = all(item["state"] == expected["state"] for item in states)
-            return ToolProofObservation("verified" if complete and matched else "conflict",
-                expected if complete and matched else {"entity_ids": identifiers,
-                    "states": {str(item["entity_id"]): item["state"] for item in states}},
-                {"source": "home_assistant", "dispatch_complete": complete, "states": [*states]})
+            return task_runtime.engine().ha_group_proof(command.expected_proof, dispatch, identifiers, states)
         _, _, entity_id, _ = native_text().ha_command_fields(command.arguments)
         expected = command.expected_proof
         if expected.get("entity_id") != entity_id:
@@ -951,62 +739,27 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
                     {"source": "home_assistant", "status": 404},
                 )
             raise
-        if not isinstance(state, dict) or state.get("entity_id") != entity_id:
-            raise RuntimeError("Home Assistant returned an invalid state object")
-        observed = native_text().ha_observed(expected, state)
-        validate_json_value(observed)
-        evidence: dict[str, JsonValue] = {
-            "entity_id": entity_id,
-            "last_changed": _text_or_none(state.get("last_changed")),
-            "last_updated": _text_or_none(state.get("last_updated")),
-            "source": "home_assistant",
-        }
-        attributes = state.get("attributes")
-        if (entity_id.startswith("light.") and isinstance(attributes, dict)
-                and "entity_id" in attributes):
-            members = attributes["entity_id"]
-            if original_members is not None and (not isinstance(members, list)
-                    or not all(isinstance(m, str) for m in members) or frozenset(members) != original_members):
-                return ToolProofObservation("conflict", observed, evidence)
-            return await self._observe_named_light_group(
-                entity_id, members, expected, observed, evidence)
-        return ToolProofObservation(
-            "verified" if observed == expected else "pending",
-            observed,
-            evidence,
-        )
+        result = task_runtime.engine().ha_state_proof(native_text(), state, entity_id, expected, original_members)
+        if isinstance(result, ToolProofObservation):
+            return result
+        members, observed, evidence = result
+        return await self._observe_named_light_group(members, expected, observed, evidence)
 
     async def recheck_conflict(
         self, command: ToolRequest, first: ToolProofObservation,
     ) -> ToolProofObservation | None:
         """One GET-only check of the same group under the original proof contract."""
-        evidence = first.evidence
-        states = evidence.get("member_states")
-        if (command.tool_name not in {"home_assistant.light.turn_on", "home_assistant.light.turn_off"}
-                or evidence.get("group_verification") != "partial" or not isinstance(states, dict)
-                or not any(v in ("unknown", "unavailable") for v in states.values())
-                or not all(v in ("on", "off", "unknown", "unavailable") for v in states.values())):
+        native = task_runtime.engine()
+        members = native.ha_recheck_members(command, first)
+        if members is None:
             return None
-        check = await self.observe(command, None, original_members=frozenset(states))
-        if (check.disposition != "verified" or check.observed != command.expected_proof
-                or check.evidence.get("group_verification") != "complete"
-                or check.evidence.get("unverified_member_ids") != []):
-            return first
-        return check
+        check = await self.observe(command, None, original_members=members)
+        return check if native.ha_rechecked(command, check) else first
 
     async def _observe_named_light_group(
-        self, entity_id, members, expected, observed, evidence,
+        self, members, expected, observed, evidence,
     ) -> ToolProofObservation:
-        # A group's aggregate state is not proof that unavailable members obeyed.
-        # Read only bounded light IDs supplied by HA, never expand the write.
-        valid = (isinstance(members, list) and 1 <= len(members) <= 32
-            and all(isinstance(member, str) and native_text().ha_entity(member)
-                    and member.startswith("light.") and member != entity_id for member in members)
-            and len(set(members)) == len(members))
-        if not valid:
-            return ToolProofObservation("conflict", observed, {**evidence,
-                "group_verification": "invalid_membership", "group_state_confirmed": observed == expected,
-                "guidance": "Group membership cannot be verified. Do not claim all members succeeded or repeat the write."})
+        # Membership was validated before I/O. Never expand the write.
         semaphore = asyncio.Semaphore(4)
         async def read_member(member):
             async with semaphore:
@@ -1016,37 +769,16 @@ class HomeAssistantToolAdapter(_HomeAssistantJSON):
                     if exc.code == 404:
                         return member, "missing"
                     raise
-                if not isinstance(raw, dict) or raw.get("entity_id") != member:
-                    raise RuntimeError("Home Assistant returned an invalid member state")
-                value = raw.get("state")
-                if not isinstance(value, str):
-                    raise RuntimeError("Home Assistant returned an invalid member state")
-                attrs = raw.get("attributes")
-                if isinstance(attrs, dict) and "entity_id" in attrs:
-                    return member, "nested_group_unverified"
-                return member, value
+                return member, task_runtime.engine().ha_member_state(raw, member)
         states: dict[str, JsonValue] = dict(await asyncio.gather(*(read_member(member) for member in members)))
-        unverified: list[JsonValue] = [member for member in members if states[member] != expected.get("state")]
-        complete = observed == expected and not unverified
-        settling = (not complete and observed.get("state") in {"on", "off"}
-            and all(value in {"on", "off"} for value in states.values()))
-        disposition = "verified" if complete else "pending" if settling else "conflict"
-        return ToolProofObservation(disposition,
-            observed if complete else {**observed, "member_states": states},
-            {**evidence, "group_verification": "complete" if complete else "pending" if settling else "partial",
-             "group_state_confirmed": observed == expected,
-             "member_states": states, "unverified_member_ids": unverified,
-             "guidance": "Report member uncertainty explicitly; do not repeat this group write automatically."})
+        return task_runtime.engine().ha_member_proof(members, states, expected, observed, evidence)
+
 
 def _read_args(raw: dict[str, JsonValue], *, history: bool) -> dict[str, str]:
     try:
         return native_text().ha_read_args(raw, history)
     except ValueError as exc:
         raise ConversationConflict(str(exc)) from exc
-
-
-def _text_or_none(value: Any) -> str | None:
-    return value if isinstance(value, str) else None
 
 
 def _safe_number(raw: str) -> int | str:
@@ -1085,25 +817,8 @@ def _select_group_history(
 def _history_observation(payloads, entity_ids, period, transition_to, start, end, time_zone, group):
     matches = task_runtime.engine().recorder_matches(
         payloads, entity_ids, transition_to, start, end, ZoneInfo(time_zone), group)
-    result: dict[str, JsonValue] = (
-        {"aggregation": "any_member_on_all_members_off", "contract": "EvaHomeAssistantGroupHistory/v1",
-         "entity_ids": list(entity_ids)}
-        if group else {"contract": "EvaHomeAssistantHistory/v1", "entity_id": entity_ids[0]}
-    )
-    # Recorder evidence is hashed in insertion order, including group-only fields.
-    result["matches"] = matches[-32:]
-    if group:
-        result["minimum_stable_seconds"] = 30
-    result.update({
-        "period": period,
-        "source": "home_assistant_recorder",
-        "time_zone": time_zone,
-        "transition_to": transition_to,
-        "window_end": end.isoformat(timespec="seconds"),
-        "window_start": start.isoformat(timespec="seconds"),
-    })
-    validate_json_value(result)
-    return result
+    return task_runtime.engine().ha_history_result(
+        entity_ids, period, transition_to, start, end, time_zone, group, matches)
 
 
 __all__ = [

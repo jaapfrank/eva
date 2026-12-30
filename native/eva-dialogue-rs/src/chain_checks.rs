@@ -12,7 +12,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(chain_effect_matches, m)?)
 }
 
-fn same(a: &Obj<'_>, b: &Obj<'_>, fields: &[&str]) -> PyResult<bool> {
+pub(crate) fn same(a: &Obj<'_>, b: &Obj<'_>, fields: &[&str]) -> PyResult<bool> {
     for &field in fields {
         if a.getattr(field)?.ne(b.getattr(field)?)? {
             return Ok(false);
@@ -21,7 +21,7 @@ fn same(a: &Obj<'_>, b: &Obj<'_>, fields: &[&str]) -> PyResult<bool> {
     Ok(true)
 }
 
-fn absent(obj: &Obj<'_>, fields: &[&str]) -> PyResult<bool> {
+pub(crate) fn absent(obj: &Obj<'_>, fields: &[&str]) -> PyResult<bool> {
     for &field in fields {
         if !obj.getattr(field)?.is_none() {
             return Ok(false);
@@ -30,7 +30,7 @@ fn absent(obj: &Obj<'_>, fields: &[&str]) -> PyResult<bool> {
     Ok(true)
 }
 
-fn hex<'p>(row: &Obj<'p>, field: &str) -> PyResult<Obj<'p>> {
+pub(crate) fn hex<'p>(row: &Obj<'p>, field: &str) -> PyResult<Obj<'p>> {
     let value = row.getattr(field)?;
     if value.is_instance_of::<PyBytes>() {
         return value.call_method0("hex");
@@ -41,20 +41,20 @@ fn hex<'p>(row: &Obj<'p>, field: &str) -> PyResult<Obj<'p>> {
         .call_method0("hex")
 }
 
-fn integer<'p>(row: &Obj<'p>, field: &str) -> PyResult<Obj<'p>> {
+pub(crate) fn integer<'p>(row: &Obj<'p>, field: &str) -> PyResult<Obj<'p>> {
     row.py()
         .import("builtins")?
         .call_method1("int", (row.getattr(field)?,))
 }
 
-fn digest<'p>(model: &Obj<'p>) -> PyResult<Obj<'p>> {
+pub(crate) fn digest<'p>(model: &Obj<'p>) -> PyResult<Obj<'p>> {
     model
         .py()
         .import("eva.contracts.canonical_json")?
         .call_method1("canonical_sha256", (model,))
 }
 
-fn json<'p>(model: &Obj<'p>) -> PyResult<Obj<'p>> {
+pub(crate) fn json<'p>(model: &Obj<'p>) -> PyResult<Obj<'p>> {
     let kw = PyDict::new(model.py());
     kw.set_item("mode", "json")?;
     model.call_method("model_dump", (), Some(&kw))

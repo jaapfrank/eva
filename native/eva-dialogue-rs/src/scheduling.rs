@@ -176,7 +176,7 @@ impl<'p> Daily<'p> {
 }
 
 #[pyfunction]
-fn schedule_normalize<'p>(request: &Dict<'p>) -> PyResult<Dict<'p>> {
+pub(super) fn schedule_normalize<'p>(request: &Dict<'p>) -> PyResult<Dict<'p>> {
     if request.contains("grace_minutes")? {
         return Err(invalid("use the interval object to set a grace period"));
     }
@@ -245,7 +245,7 @@ fn parse_stamp<'p>(stamp: &Obj<'p>) -> PyResult<Obj<'p>> {
 
 #[pyfunction]
 #[pyo3(signature = (due, rule, now, *, created_at=None))]
-fn schedule_next<'p>(
+pub(super) fn schedule_next<'p>(
     due: &Obj<'p>,
     rule: &Obj<'p>,
     now: &Obj<'p>,
@@ -333,7 +333,7 @@ fn schedule_window<'p>(due: &Obj<'p>, request: &Dict<'p>, now: &Obj<'p>) -> PyRe
 /// Only missed minutes produce a receipt. A normal polling delay must
 /// leave the original task and its replay payload unchanged.
 #[pyfunction]
-fn schedule_receipt<'p>(due: &Obj<'p>, request: &Dict<'p>, now: &Obj<'p>) -> PyResult<Dict<'p>> {
+pub(super) fn schedule_receipt<'p>(due: &Obj<'p>, request: &Dict<'p>, now: &Obj<'p>) -> PyResult<Dict<'p>> {
     let out = PyDict::new(due.py());
     if let Some(rule) = request.get_item("repeat_minutes")? {
         if rule.is_truthy()? && elapsed(now, due)? >= MINUTE {
@@ -346,7 +346,7 @@ fn schedule_receipt<'p>(due: &Obj<'p>, request: &Dict<'p>, now: &Obj<'p>) -> PyR
 /// Annotate only a frozen reservation. Website instructions must retain
 /// their terminal marker, and the task budget counts UTF-8 bytes.
 #[pyfunction]
-fn schedule_annotate<'p>(
+pub(super) fn schedule_annotate<'p>(
     task: &Bound<'p, PyString>,
     reserved: &Dict<'p>,
     marker: &str,
@@ -381,7 +381,7 @@ fn schedule_annotate<'p>(
 }
 
 #[pyfunction]
-fn schedule_expired<'p>(
+pub(super) fn schedule_expired<'p>(
     due: &Obj<'p>,
     request: &Dict<'p>,
     cursor: &Obj<'p>,

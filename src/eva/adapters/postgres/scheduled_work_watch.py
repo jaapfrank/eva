@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import re
 from copy import deepcopy
 
 import sqlalchemy as sa
 
+from eva.application.task_runtime import engine as task_engine
 from eva.adapters.postgres.operational_timeline import operational_events
-from eva.application.effect_verification import _pointer_tokens
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
 
 
@@ -17,33 +16,11 @@ class WatchSourceUnavailable(ValueError):
 
 
 def selector(value) -> dict:
-    if (
-        not isinstance(value, dict)
-        or set(value) != {"action_name", "pointer"}
-        or not isinstance(value["action_name"], str)
-        or not value["action_name"].strip()
-        or len(value["action_name"]) > 128
-        or not isinstance(value["pointer"], str)
-        or len(value["pointer"]) > 256
-    ):
-        raise ValueError("watch requires an action name and a pointer")
-    _pointer_tokens(value["pointer"])
-    return dict(value)
+    return task_engine().schedule_selector(value)
 
 
 def digest(value) -> str:
-    if not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None:
-        raise ValueError("invalid source fingerprint")
-    return value
-
-
-def _validate_pin(watch, pin):
-    if not isinstance(pin, dict) or any(pin.get(k) != v for k, v in watch.items()):
-        raise ValueError("watch source differs from the requested selector")
-    digest(pin.get("sha256"))
-    if "binding_sha256" in pin:
-        digest(pin["binding_sha256"])
-    canonical_json_bytes(pin)
+    return task_engine().schedule_digest(value)
 
 
 def pin_source(service, turn, watch) -> dict:
@@ -51,7 +28,7 @@ def pin_source(service, turn, watch) -> dict:
     try:
         source = service.watch_source
         pin = deepcopy(source.pin(turn, watch["action_name"], watch["pointer"]))
-        _validate_pin(watch, pin)
+        task_engine().schedule_pin(watch, pin)
     except Exception:  # noqa: BLE001 - isolate opaque connector failures from the conversation
         raise WatchSourceUnavailable("watch source could not be verified") from None
     return pin
@@ -87,7 +64,7 @@ CHECKPOINTS = ("SCHEDULED_WORK_WATCH_CHECKED", "SCHEDULED_WORK_LAUNCH_RESERVED",
 
 def progress(conn, scope, row, request) -> dict:
     """Validate the entire checkpoint once for both the watch and its catch-up window."""
-    _validate_pin(request["watch"], request["watch_pin"])
+    task_engine().schedule_pin(request["watch"], request["watch_pin"])
     if row.revision == 1:
         return {"watch_state": {"sha256": request["watch_pin"]["sha256"], "status": "armed", "checked_at": None}}
     data = current_event(conn, scope, row, *CHECKPOINTS)

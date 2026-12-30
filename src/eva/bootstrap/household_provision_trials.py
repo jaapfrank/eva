@@ -8,6 +8,7 @@ from datetime import datetime
 import re
 
 import sqlalchemy as sa
+from eva.application.task_runtime import engine as native_engine
 
 from eva.adapters.postgres.household_provisions import PostgresHouseholdProvisions, procedure_provision_id
 from eva.adapters.postgres.operational_timeline import operational_events
@@ -40,16 +41,8 @@ class HouseholdProvisionTrialEvidence:
                 authorize=cb.authorize, verify_current=cb.verify_current,
                 verify_realization=cb.verify_realization, effect_status=cb.effect_status)
             state, rows = store._load(connection, store._thread(pid))
-            if (state is None or state.get('pending_change') is not None or state['pending_effects']
-                    or state.get('current_version') != store._version_id(evidence)
-                    or state['evidence'] != evidence or state['status'] not in {'proposed', 'paused'}):
-                return None
-            changed = next((i for i in range(len(rows)-1, -1, -1)
-                if rows[i]['event_type'] == 'HOUSEHOLD_PROVISION_CHANGE_VERIFIED'
-                and rows[i]['payload']['data']['state']['current_version'] == state['current_version']
-                and rows[i]['payload']['data']['state']['evidence'] == evidence), None)
-            if changed is None or any(row['event_type'] == 'HOUSEHOLD_PROVISION_EFFECT_ADMITTED'
-                                      for row in rows[changed+1:]):
+            changed = native_engine().household_trial_empty(state, rows, evidence, store._version_id(evidence))
+            if changed is None:
                 return None
             # A source preparation can carry unknown external state from a prior
             # execution; absence of a read result must never turn it into clear.
@@ -138,12 +131,8 @@ class HouseholdProvisionTrialEvidence:
     def verify_trial_realization(self, connection, evidence, trial):
         cb = self.callbacks
         config, guard = cb._current(connection, evidence)
-        if (trial['owner_principal_id'] != str(cb.owner._owner)
-                or trial['binding_sha256'] != evidence['binding_sha256']
-                or trial['version_id'] != PostgresHouseholdProvisions._version_id(evidence)
-                or trial['household_binding_sha256'] != canonical_sha256(cb.binding)
-                or trial['execution_guard_sha256'] != guard
-                or len(trial['claims']) > 16):
+        native = native_engine()
+        if not native.household_trial_matches(cb, trial, evidence, PostgresHouseholdProvisions._version_id(evidence), guard):
             return None
         authorized = datetime.fromisoformat(trial['authorized_at'])
         for recorded in trial['claims'].values():
@@ -156,20 +145,12 @@ class HouseholdProvisionTrialEvidence:
             result = cb.read_chain(connection, cb.scope, claim['thread_id'])
             if result is None: continue
             _, rows = result
-            prepared = next((row for row in reversed(rows)
-                             if row['event_type'] == 'PROACTIVE_EXPRESSION_PREPARED'), None)
-            claimed = next((row for row in rows
-                if row['event_type'] == 'PROACTIVE_EXPRESSION_CLAIMED'
-                and row['sequence'] == claim['revision']
-                and row['operation_id'] == claim['operation_id']), None)
-            if (prepared is None or claimed is None or claimed['occurred_at'] < authorized
-                    or rows[-1]['occurred_at'].timestamp() >= trial['expires_at_epoch']
-                    or rows[-1]['payload']['data'].get('provider_message_id') != 'ha-offered:'+recorded['proof_sha256']):
+            reference = native.household_trial_proof(recorded, rows, authorized, trial['expires_at_epoch'])
+            if reference is None:
                 continue
             verifier = copy(cb)
             verifier.select_reference = None
-            verifier.proof_reference = {'thread_id': claim['thread_id'], 'source_event_id': claim['source_event_id'],
-                'source_context_sha256': prepared['payload']['data']['source_context_sha256']}
+            verifier.proof_reference = reference
             proof = verifier.verify_realization(connection, evidence)
             if proof is None: continue
             after, after_guard = cb._current(connection, evidence)

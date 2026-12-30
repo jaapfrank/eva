@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 import re
 from importlib import import_module
-from itertools import islice
+from eva.adapters.local_tokenizer import native_text
 import threading
 from typing import Any, Iterator
 
@@ -37,11 +37,6 @@ def _read_secret_file(path_value: str) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_EXT_BY_CONTENT_TYPE = {
-    "image/jpeg": "jpg",
-    "image/png": "png",
-    "image/webp": "webp",
-}
 
 
 class CameraSnapshotRingBuffer:
@@ -156,26 +151,11 @@ class CameraSnapshotRingBuffer:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         ts = now or datetime.now(UTC)
-        digest = snapshot.sha256
-        snap_id = f"snap_{digest[:24]}"
-        ext = _EXT_BY_CONTENT_TYPE.get(snapshot.content_type, "jpg")
-        filename = f"{snap_id}.{ext}"
-        entry = {
-            "snapshot_id": snap_id,
-            "image_sha256": digest,
-            "camera_entity_id": snapshot.entity_id,
-            "camera_label": str(camera_label or area_id or snapshot.entity_id).strip()[:100],
-            "area_id": str(area_id or "").strip()[:80],
-            "content_type": snapshot.content_type,
-            "filename": filename,
-            "byte_length": len(snapshot.data),
-            "captured_at": snapshot.retrieved_at.astimezone(UTC).isoformat().replace("+00:00", "Z"),
-            "event_occurred_at": (event_occurred_at or snapshot.retrieved_at.astimezone(UTC).isoformat()).replace(
-                "+00:00", "Z"
-            ),
-            "source_kind": source_kind,
-            "scene_description": (str(scene_description).strip()[:900] if scene_description else None),
-        }
+        stamp = snapshot.retrieved_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        entry = native_text().camera_record(
+            snapshot, area_id or "", camera_label or "", event_occurred_at or "", scene_description or "", source_kind, stamp,
+        )
+        filename, snap_id = entry["filename"], entry["snapshot_id"]
         with self._locked():
             existing = self._load_entries_unlocked(now=ts)
             self._write_private_bytes(self.directory / filename, snapshot.data)
@@ -184,18 +164,6 @@ class CameraSnapshotRingBuffer:
                 self._evict(updated.pop()["filename"])
             self._save_entries_unlocked(updated)
         return dict(entry)
-
-    @staticmethod
-    def _matching(items, identifier, camera, area):
-        cam, zone = (camera or "").strip().casefold(), (area or "").strip().casefold()
-        for row in items:
-            if identifier:
-                if identifier in (row["snapshot_id"], row.get("image_sha256")):
-                    yield row
-                continue
-            entity = str(row.get("camera_entity_id", "")).casefold()
-            if cam in entity and (zone in entity or zone in str(row.get("area_id", "")).casefold()):
-                yield row
 
     def list_recent(
         self,
@@ -208,9 +176,7 @@ class CameraSnapshotRingBuffer:
         ts = now or datetime.now(UTC)
         with self._locked():
             items = self._load_entries_unlocked(now=ts)
-        matches = self._matching(items, "", camera_entity_id, area_id)
-        return [{k: v for k, v in row.items() if k != "filename"}
-                for row in islice(matches, max(1, min(limit, 48)))]
+        return native_text().camera_select(items, "", camera_entity_id or "", area_id or "", limit, False)
 
     def get_snapshot(
         self,
@@ -224,9 +190,10 @@ class CameraSnapshotRingBuffer:
         ident = (identifier or "").strip().lower()
         with self._locked():
             items = self._load_entries_unlocked(now=ts)
-            selected = next(self._matching(items, ident, camera_entity_id, area_id), None)
-            if selected is None:
+            selected_rows = native_text().camera_select(items, ident, camera_entity_id or "", area_id or "", 1, True)
+            if not selected_rows:
                 return None
+            selected = selected_rows[0]
             file_path = self.directory / str(selected["filename"])
             try:
                 raw_bytes = file_path.read_bytes()
@@ -241,41 +208,16 @@ class CameraSnapshotRingBuffer:
         return meta, raw_bytes
 
 
-_CAM_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "voordeur": ("voordeur", "deurbel", "doorbell", "entree", "voor"),
-    "deurbel": ("voordeur", "deurbel", "doorbell", "entree"),
-    "tuin": ("tuin", "achtertuin", "garden", "achter", "overkapping", "terras"),
-    "achtertuin": ("tuin", "achtertuin", "garden", "achter", "overkapping"),
-    "oprit": ("oprit", "driveway", "garage", "voorzijde", "straat"),
-    "garage": ("garage", "oprit", "schuur", "berging"),
-    "schuur": ("schuur", "berging", "garage"),
-    "keuken": ("keuken", "kitchen", "eettafel"),
-    "woonkamer": ("woonkamer", "huiskamer", "living", "beneden"),
-}
-
-
 def _fetch_ha_state_cameras(base_url: str, token: str) -> dict[str, str]:
     from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 
     status, _, raw = ha_http_request(base_url, token, "GET", "/api/states", timeout=3.5, max_bytes=2 * 1024 * 1024)
-    labels: dict[str, str] = {}
     if status != 200 or not raw:
-        return labels
+        return {}
     try:
-        rows = json.loads(raw.decode("utf-8", errors="replace"))
+        return native_text().camera_labels(json.loads(raw.decode("utf-8", errors="replace")))
     except ValueError:
-        return labels
-    if isinstance(rows, list):
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            eid = str(row.get("entity_id") or "")
-            if not eid.startswith("camera.") or "valetudo" in eid or "low_resolution" in eid or str(row.get("state") or "") == "unavailable":
-                continue
-            raw_attrs = row.get("attributes")
-            attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
-            labels[eid] = str(attrs.get("friendly_name") or eid)
-    return labels
+        return {}
 
 
 def discover_configured_cameras() -> list[dict[str, Any]]:
@@ -288,67 +230,22 @@ def discover_configured_cameras() -> list[dict[str, Any]]:
         if not token:
             return []
         state_labels = _fetch_ha_state_cameras(base_url, token)
-        out: list[dict[str, Any]] = []
-        seen: set[str] = set()
         try:
-            inv = HomeAssistantCameraDiscovery(base_url=base_url, token=token).discover()
-            for d in inv.devices:
-                if "low_resolution" in d.camera_entity_id.lower() or "valetudo" in d.camera_entity_id.lower():
-                    continue
-                seen.add(d.camera_entity_id)
-                out.append(
-                    {
-                        "camera_entity_id": d.camera_entity_id,
-                        "label": state_labels.get(d.camera_entity_id, d.area_id or d.camera_entity_id),
-                        "area_id": d.area_id,
-                        "integration": d.integration,
-                    }
-                )
+            devices = HomeAssistantCameraDiscovery(base_url=base_url, token=token).discover().devices
         except Exception:
-            pass
-        for eid, fname in state_labels.items():
-            if eid not in seen:
-                out.append(
-                    {
-                        "camera_entity_id": eid,
-                        "label": fname,
-                        "area_id": fname,
-                        "integration": "home_assistant",
-                    }
-                )
-        return out
+            devices = ()
+        return native_text().camera_devices(devices, state_labels)
     except Exception:
         return []
 
 
 def _match_camera_entry(cams: list[dict[str, Any]], target_cam: str, target_area: str) -> dict[str, Any] | None:
-    if target_cam.startswith("camera."):
-        exact = next(
-            (c for c in cams if str(c.get("camera_entity_id", "")).casefold() == target_cam.casefold()),
-            None,
-        )
-        if exact is not None:
-            return exact
-    needle = (target_cam or target_area).strip().casefold()
-    if not needle:
-        return cams[0] if cams else None
-    terms: list[str] = [needle]
-    for key, syns in _CAM_SYNONYMS.items():
-        if key in needle:
-            terms.extend(syns)
-    words = [w for w in re.split(r"\W+", needle) if len(w) >= 3 and w not in {"camera", "cameras", "beeld", "kijk", "naar", "bij", "van"}]
-    terms.extend(words)
-    best: tuple[int, dict[str, Any]] | None = None
-    for c in cams:
-        hay = f"{c.get('camera_entity_id', '')} {c.get('label', '')} {c.get('area_id', '')}".casefold()
-        score = sum(20 if t == hay.strip() else (10 if t in hay else 0) for t in dict.fromkeys(terms))
-        if score > 0 and (best is None or score > best[0]):
-            best = (score, c)
-    return best[1] if best is not None else None
+    return native_text().camera_match(cams, target_cam, target_area)
 
 
 def capture_live_configured_camera(
-    *, camera_entity_id: str | None = None, area_or_hint: str | None = None
+    *, camera_entity_id: str | None = None, area_or_hint: str | None = None,
+    inventory: list[dict[str, Any]] | None = None,
 ) -> tuple[CameraSnapshot, str]:
     base_url = os.environ.get("EVA_HOME_ASSISTANT_URL", "").strip()
     token_file = os.environ.get("EVA_HOME_ASSISTANT_TOKEN_FILE", "").strip()
@@ -357,7 +254,7 @@ def capture_live_configured_camera(
     token = _read_secret_file(token_file)
     if not token:
         raise RuntimeError("camera credential is empty")
-    cams = discover_configured_cameras()
+    cams = discover_configured_cameras() if inventory is None else inventory
     if not cams:
         raise RuntimeError("no configured cameras discovered")
     target_cam = (camera_entity_id or "").strip()

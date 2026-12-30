@@ -9,6 +9,7 @@ import json
 import re
 
 import sqlalchemy as sa
+from eva.application.task_runtime import engine as task_engine
 
 from eva.adapters.postgres.connector_results import ConnectorResults
 from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
@@ -21,7 +22,6 @@ from eva.application.background_execution import BackgroundExecutionScope, backg
 from eva.application.conversation import ConversationConflict
 from eva.application.schema_validation import validate_schema_value
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
-from eva.contracts.delegated_digital_work import DelegatedInitiativeDigitalWorkSpec
 from eva.providers.receipt_policies import (retained_source_action_names, retained_source_observation,
     retained_source_attention_selectors)
 
@@ -41,26 +41,7 @@ def _current_work(authority, work_id, now):
             missing_message="retained native source work is absent")
         if work.state in {"succeeded", "verified"}:
             return authority._completed_work(connection, work_id, now=now)
-        if (type(work.spec) is not DelegatedInitiativeDigitalWorkSpec
-                or work.spec.owner_principal_id != str(owner._owner)
-                or work.spec.principal_binding_id != str(owner._binding)
-                or work.state not in {"failed", "ambiguous", "needs_help"}
-                or work.result is not None or work.stop_requested_at is not None
-                or work.lease_owner is not None or work.retention_until <= now):
-            raise InitiativeMandateDenied("retained native failure source is not current")
-        turn = authority._retained_work_source(work, now=now, _connection=connection)
-        parent = authority.timeline.load(work.spec.origin.thread_id)
-        events = authority.timeline.events(work.spec.origin.thread_id)
-        blocked = events[-1] if events else None
-        data = {} if blocked is None else blocked.payload.get("data", {})
-        if (parent.phase != "initiative_blocked" or parent.status != "needs_help"
-                or blocked is None or blocked.event_type != "PERSONAL_INITIATIVE_BLOCKED"
-                or canonical_sha256(blocked.payload) != blocked.payload_sha256
-                or data.get("work_id") != work.spec.work_id or data.get("spec_sha256") != work.spec.sha256
-                or data.get("work_state") != work.state
-                or data.get("delegated_usage") != (None if work.usage is None else work.usage.to_payload())):
-            raise InitiativeMandateDenied("retained native failure parent differs")
-        return work, turn
+        return work, task_engine().initiative_validate_outcome(authority, work, connection, now)
 
 
 def _component_reads(authority, work, turn, now):
@@ -300,8 +281,8 @@ def read_recent_source_outcomes(authority, *, now, work_id=None) -> tuple[dict, 
     if (not isinstance(now, datetime) or now.tzinfo is None
             or now.utcoffset() != timedelta(0) or now.microsecond):
         raise ValueError("source outcomes require a whole-second UTC clock")
-    if work_id is not None and (not isinstance(work_id, str)
-            or re.fullmatch(r"work:eva-(?:initiative:[0-9a-f]{64}|resume:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", work_id) is None):
+    native = task_engine()
+    if work_id is not None and not native.outcome_target(work_id):
         raise ValueError("source outcome target must be an exact native work ID")
     owner, c = authority.owner, operational_checkpoints.c
     completion = operational_events.alias("native_source_completion")
@@ -344,48 +325,11 @@ def read_recent_source_outcomes(authority, *, now, work_id=None) -> tuple[dict, 
             unavailable.extend(component_errors)
             more = more or more_component
             _current_work(authority, work_id, now)  # Stop/revoke of owner wins a concurrent read.
-            output = None if work.result is None else work.result.output
-            outcome = {"state": work.state, "completed_at": work.completed_at.isoformat(),
-                "error_code": work.error_code, "error_fingerprint": work.error_fingerprint,
-                "usage": None if work.usage is None else work.usage.to_payload(),
-                "result_sha256": None if work.result is None else canonical_sha256(work.result.to_payload())}
-            item = {"work_id": work_id, "spec_sha256": work.spec.sha256,
-                "result_sha256": outcome["result_sha256"], "outcome_sha256": canonical_sha256(outcome),
-                "work_outcome": outcome,
-                # Bind the information need to this exact verified spec. Recent
-                # initiative history is not an identity-bearing source join.
-                "source_question": {"text": work.spec.task[:1200],
-                    "sha256": hashlib.sha256(work.spec.task.encode()).hexdigest(),
-                    "truncated": len(work.spec.task) > 1200,
-                    "is_new_instruction": False},
-                "completed_at": work.completed_at.isoformat(),
-                "reported_output": None if output is None else {"text": output[:384],
-                    "output_sha256": work.result.output_sha256,
-                    "truncated": len(output) > 384, "semantic_verification": False},
-                "verified_reads": verified, "unavailable_reads": unavailable,
-                "coverage": {"more_reads_omitted": more, "more_outcomes_omitted": len(rows) > 3,
-                    "historical_not_current_state": True, "context_truncated": False,
-                    "read_status": ("verified_receipt_available" if verified else
-                        "unverified_or_failed" if unavailable else "no_retained_ha_reads")}}
+            item = native.outcome_result(work, work_id, verified, unavailable, more, len(rows) > 3)
         except (ConversationConflict, InitiativeMandateDenied, DelegatedWorkStoreError,
                 ValueError, KeyError, TypeError):
             item = {"work_id": work_id, "status": "unavailable",
                 "reason": "completed_native_owner_source_or_retention_invalid",
                 "verified_reads": [], "reported_output": None}
-        # A formerly omitted research receipt is new evidence for a completed
-        # decision, not a reason to rerun its work. Bind stable original receipts,
-        # never changing excerpt lengths, list ordering, ages or context limits.
-        research_receipts = sorted(v["source"]["receipt_sha256"] for v in item["verified_reads"]
-            if v.get("action") == "research_current_options")
-        if research_receipts:
-            item["research_evidence_sha256"] = canonical_sha256(research_receipts)
-        while len(canonical_json_bytes([*items, item])) > _MAX_BYTES and item["verified_reads"]:
-            item["verified_reads"].pop()
-            item["coverage"]["context_truncated"] = True
-            item["coverage"]["omitted_reason"] = "whole_context_byte_bound"
-        if len(canonical_json_bytes([*items, item])) > _MAX_BYTES:
-            item = {"work_id": work_id, "status": "omitted", "reason": "whole_context_byte_bound",
-                    "verified_reads": [], "reported_output": None}
-        if len(canonical_json_bytes([*items, item])) <= _MAX_BYTES:
-            items.append(item)
-    return tuple(items)
+        items.append(item)
+    return native.outcome_bundle(items, _MAX_BYTES)

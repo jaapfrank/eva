@@ -201,68 +201,12 @@ def _read_selected_observations(connection, store, context, source_outcomes, now
 
 def annotate_attention_sources(connection, store, context, *, source_outcomes=(), now=None):
     """Offer bounded provider-owned metadata, never a new tool/subscription grant."""
-    if source_outcomes:
-        preferred = _read_selected_observations(connection, store, context, source_outcomes, now)
-        identities = {v["source_event_id"] for v in preferred}
-        values = preferred + [v for v in context.get("observations", ()) if v["source_event_id"] not in identities]
-        context["observations"] = values[:8]
-        context.get("coverage", {})["verified_read_targets_offered"] = len(preferred)
-        if len(values) > 8:
-            context.get("coverage", {})["observations_truncated"] = True
-    for observation in context.get("observations", ()):
-        try:
-            row, event = _retained_source(connection, store, observation["source_event_id"], preview=True)
-            if bytes(row.payload_sha256).hex() != observation["source_sha256"]:
-                raise ValueError("offered observation hash differs")
-            source = _current_source(store, event)
-            observation["source_attention"] = {"available": True,
-                "configuration_sha256": source["configuration_sha256"], "coverage": source["coverage"],
-                "classification": "configured_coverage_not_live_access_or_action_permission"}
-        except Exception:
-            observation["source_attention"] = {"available": False,
-                "reason": "no_current_supported_event_coverage; use_existing_native_read_if_permitted"}
-    # Keep actionable coverage on the newest offered sources instead of silently
-    # removing every descriptor from an already full context. This only narrows a
-    # read projection; original observations and active commitments are unchanged.
-    from eva.contracts.canonical_json import canonical_json_bytes
-    omitted = 0
-    while len(canonical_json_bytes(context)) > 8192 and context.get("observations"):
-        context["observations"].pop()
-        omitted += 1
-    if omitted:
-        # Existing coverage flags preserve the original contract and byte bound.
-        coverage = context.get("coverage", {})
-        for key in ("observations_truncated", "byte_budget_truncated"):
-            if key in coverage:
-                coverage[key] = True
+    engine().review_annotate(connection, store, context, source_outcomes, now)
 
 
 def bind_attention_source(connection, store, choice, original, *, now):
     """Bind a model-chosen offered source to its exact revision and own reason."""
-    if choice.source_event_id is None:
-        return None
-    if store._household_binding is not None or store._attention_source_resolver is None:
-        raise ValueError("source attention requires its configured private source route")
-    store._initiative_authorizer()
-    payload = original.payload
-    options = list(payload.get("life_context", {}).get("observations", ()))
-    options += [payload[k] for k in ("attention_source", "attention_source_change")
-                if isinstance(payload.get(k), dict)]
-    selected = next((item for item in options if item.get("source_event_id") == choice.source_event_id), None)
-    if selected is None:
-        raise ValueError("attention source was not offered to this decision")
-    row, event = _retained_source(connection, store, choice.source_event_id)
-    if bytes(row.payload_sha256).hex() != selected.get("source_sha256") or event.occurred_at > original.occurred_at:
-        raise ValueError("attention source revision differs from its offered context")
-    current = _current_source(store, event)
-    offered = selected.get("source_attention", selected.get("binding"))
-    offered_keys = (("configuration_sha256", "coverage") if "source_attention" in selected else tuple(current))
-    if (selected.get("available", True) is not True or not isinstance(offered, dict)
-            or offered.get("available", True) is not True
-            or any(offered.get(k) != current[k] for k in offered_keys)):
-        raise ValueError("attention source coverage changed before commit")
-    return {"source_event_id": event.source_event_id, "source_sha256": bytes(row.payload_sha256).hex(),
-        "selected_at": format_required_utc_timestamp(now), "binding": current}
+    return engine().review_binding(connection, store, choice, original, now)
 
 
 SAME_SECOND_LIMIT = 16
@@ -324,16 +268,4 @@ def source_attention_trigger(connection, store, reference, *, now):
         e.occurred_at > selected_at, e.occurred_at <= now,
         e.occurred_at >= now - store._observation_freshness,
     ))
-    if changed is None:
-        return {"source": source, "change": None}
-    if canonical_sha256(changed.payload) != bytes(changed.payload_sha256).hex():
-        raise ValueError("changed source hash differs")
-    data = changed.payload["data"]
-    change = {"source_event_id": data["source_event_id"], "source_sha256": bytes(changed.payload_sha256).hex(),
-        "source": current["source"], "observed_at": format_required_utc_timestamp(changed.occurred_at),
-        "event_type": data["event_type"], "observation": data["payload"],
-        "binding": current, "is_current_proof": False, "replayed": False}
-    from eva.contracts.canonical_json import canonical_json_bytes
-    if len(canonical_json_bytes(change)) > 4096:
-        return {"source": source, "change": None}  # Scheduled exact-source read remains available.
-    return {"source": source, "change": change}
+    return engine().review_change(source, current, changed)

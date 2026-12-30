@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
+from typing import Any
 import re
 
 import sqlalchemy as sa
@@ -24,9 +25,10 @@ from eva.adapters.postgres.operational_timeline import (
     insert_initial_timeline_thread,
     operational_checkpoints,
     operational_events,
-    transition_timeline_thread,
+    transition_timeline_thread as transition_timeline_thread,
 )
 from eva.adapters.postgres.scope import PostgresScopedRole
+from eva.application.task_runtime import engine as task_engine
 from eva.application.memory import ConversationMemoryDocument, MemoryRetentionReceipt
 from eva.contracts.runtime_budget import RuntimeResourceBudget
 
@@ -59,18 +61,6 @@ class MemoryStorageAdmission:
     installation_bytes_used: int
     retention_until: str | None
     reason: str
-
-
-@dataclass(frozen=True, slots=True)
-class _MemoryStorageUsage:
-    person_records: int
-    person_bytes: int
-    group_records: int | None
-    group_bytes: int | None
-    project_records: int | None
-    project_bytes: int | None
-    installation_records: int
-    installation_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,99 +114,32 @@ class PostgresDailyReflectionBudget:
             raise ValueError("reflection budget principal is invalid")
         return hashlib.sha256(principal_id.encode("utf-8")).hexdigest()
 
-    @staticmethod
-    def _usage(
-        event_data: object,
-        *,
-        expected_day: str,
-        expected_person_limit: int,
-        expected_installation_limit: int,
-        expected_source_budget_sha256: str,
-    ) -> tuple[int, dict[str, int]]:
-        if not isinstance(event_data, dict):
-            raise OperationalTimelineError("reflection budget event is malformed")
-        if set(event_data) != {
-            "admitted",
-            "contract",
-            "day",
-            "installation_limit",
-            "installation_used",
-            "people",
-            "person_limit",
-            "principal_sha256",
-            "reason",
-            "source_budget_sha256",
-        }:
-            raise OperationalTimelineError("reflection budget event is malformed")
-        people = event_data.get("people")
-        if (
-            event_data.get("contract") != "EvaDailyReflectionBudget/v1"
-            or event_data.get("day") != expected_day
-            or event_data.get("person_limit") != expected_person_limit
-            or event_data.get("installation_limit") != expected_installation_limit
-            or event_data.get("source_budget_sha256") != expected_source_budget_sha256
-            or not isinstance(event_data.get("installation_used"), int)
-            or not isinstance(people, dict)
-            or any(
-                not isinstance(key, str)
-                or len(key) != 64
-                or not isinstance(value, int)
-                or isinstance(value, bool)
-                or value < 0
-                for key, value in people.items()
-            )
-        ):
-            raise OperationalTimelineError("reflection budget event is malformed")
-        installation_used = event_data["installation_used"]
-        if (
-            isinstance(installation_used, bool)
-            or installation_used < 0
-            or installation_used != sum(people.values())
-        ):
-            raise OperationalTimelineError("reflection budget totals differ")
-        return installation_used, dict(people)
+    def _counts(self, day, thread_id):
+        events = self._timeline.events(thread_id)
+        if not events:
+            raise OperationalTimelineError("reflection budget timeline is empty")
+        return task_engine().reflection_counts(self, events[-1].payload.get("data"), day)
+
+    def _current_counts(self, day):
+        thread_id = f"runtime-reflections:{day}"
+        try:
+            self._timeline.load(thread_id)
+        except OperationalTimelineError as error:
+            if str(error) == "thread does not exist":
+                return 0, {}
+            raise
+        return self._counts(day, thread_id)
 
     def read_usage_counts(self, *, principal_id: str, now: datetime) -> tuple[int, int]:
         """Read pinned legacy counters without reserving, resetting or changing policy."""
         day = self._day(now)
         principal = self._principal_sha256(principal_id)
-        thread_id = f"runtime-reflections:{day}"
-        try:
-            self._timeline.load(thread_id)
-        except OperationalTimelineError as error:
-            if str(error) == "thread does not exist":
-                return 0, 0
-            raise
-        events = self._timeline.events(thread_id)
-        if not events:
-            raise OperationalTimelineError("reflection budget timeline is empty")
-        installation_used, people = self._usage(
-            events[-1].payload.get("data"), expected_day=day,
-            expected_person_limit=self._person_limit,
-            expected_installation_limit=self._installation_limit,
-            expected_source_budget_sha256=self._source_budget_sha256,
-        )
-        return people.get(principal, 0), installation_used
+        used, people = self._current_counts(day)
+        return people.get(principal, 0), used
 
     def has_installation_capacity(self, *, now: datetime) -> bool:
         """Read the existing allowance; actual execution still reserves its slot."""
-        day = self._day(now)
-        thread_id = f"runtime-reflections:{day}"
-        try:
-            self._timeline.load(thread_id)
-        except OperationalTimelineError as error:
-            if str(error) == "thread does not exist":
-                return self._installation_limit > 0
-            raise
-        events = self._timeline.events(thread_id)
-        if not events:
-            raise OperationalTimelineError("reflection budget timeline is empty")
-        used, _people = self._usage(
-            events[-1].payload.get("data"), expected_day=day,
-            expected_person_limit=self._person_limit,
-            expected_installation_limit=self._installation_limit,
-            expected_source_budget_sha256=self._source_budget_sha256,
-        )
+        used, _people = self._current_counts(self._day(now))
         return used < self._installation_limit
 
     def admit_background_reflection(
@@ -237,10 +160,6 @@ class PostgresDailyReflectionBudget:
         if type(spread_over_day) is not bool:
             raise ValueError("reflection pacing must be boolean")
         utc_now = now.astimezone(UTC)
-        elapsed = utc_now.hour * 3600 + utc_now.minute * 60 + utc_now.second
-        # Release the existing daily allowance gradually for periodic work.
-        # Unused slots carry forward within the day; no budget is added or reset.
-        available = min(self._person_limit, 1 + elapsed * self._person_limit // 86400)
         principal_sha256 = self._principal_sha256(principal_id)
         thread_id = f"runtime-reflections:{day}"
         for _attempt in range(32):
@@ -257,89 +176,22 @@ class PostgresDailyReflectionBudget:
                 people: dict[str, int] = {}
                 state = None
             else:
-                events = self._timeline.events(thread_id)
-                if not events:
-                    raise OperationalTimelineError(
-                        "reflection budget timeline is empty"
-                    )
-                data = events[-1].payload.get("data")
-                installation_used, people = self._usage(
-                    data,
-                    expected_day=day,
-                    expected_person_limit=self._person_limit,
-                    expected_installation_limit=self._installation_limit,
-                    expected_source_budget_sha256=self._source_budget_sha256,
-                )
-
-            person_used = people.get(principal_sha256, 0)
-            if person_used >= self._person_limit:
-                admitted = False
-                reason = "person_daily_limit_reached"
-            elif installation_used >= self._installation_limit:
-                admitted = False
-                reason = "installation_daily_limit_reached"
-            elif spread_over_day and person_used >= available:
-                admitted = False
-                reason = "person_daily_window_not_ready"
-            else:
-                admitted = True
-                reason = "reserved"
-                person_used += 1
-                installation_used += 1
-                people[principal_sha256] = person_used
-
-            data = {
-                "admitted": admitted,
-                "contract": "EvaDailyReflectionBudget/v1",
-                "day": day,
-                "installation_limit": self._installation_limit,
-                "installation_used": installation_used,
-                "people": people,
-                "person_limit": self._person_limit,
-                "principal_sha256": principal_sha256,
-                "reason": reason,
-                "source_budget_sha256": self._source_budget_sha256,
-            }
+                installation_used, people = self._counts(day, thread_id)
+            data, decision = task_engine().reflection_decision(
+                self, day, utc_now, principal_sha256, people, installation_used, spread_over_day)
+            event = "RUNTIME_REFLECTION_RESERVED" if decision.admitted else "RUNTIME_REFLECTION_BLOCKED"
+            revision = 1 if state is None else state.revision + 1
+            fields: dict[str, Any] = dict(thread_id=thread_id, checkpoint_id=f"{thread_id}:{revision}",
+                          occurred_at=utc_now, operation_id=reservation_id, data=data,
+                          event_type=event, phase="reflection_budget_active")
             try:
                 if state is None:
-                    self._timeline.create_thread(
-                        thread_id=thread_id,
-                        checkpoint_id=f"{thread_id}:1",
-                        occurred_at=now.astimezone(UTC),
-                        operation_id=reservation_id,
-                        data=data,
-                        event_type=(
-                            "RUNTIME_REFLECTION_RESERVED"
-                            if admitted
-                            else "RUNTIME_REFLECTION_BLOCKED"
-                        ),
-                        phase="reflection_budget_active",
-                    )
+                    self._timeline.create_thread(**fields)
                 else:
-                    self._timeline.transition(
-                        thread_id=thread_id,
-                        expected_revision=state.revision,
-                        checkpoint_id=f"{thread_id}:{state.revision + 1}",
-                        phase="reflection_budget_active",
-                        status="active",
-                        event_type=(
-                            "RUNTIME_REFLECTION_RESERVED"
-                            if admitted
-                            else "RUNTIME_REFLECTION_BLOCKED"
-                        ),
-                        occurred_at=now.astimezone(UTC),
-                        operation_id=reservation_id,
-                        data=data,
-                    )
+                    self._timeline.transition(**fields, expected_revision=state.revision, status="active")
             except CheckpointConflict:
                 continue
-            return BackgroundReflectionAdmission(
-                admitted=admitted,
-                day=day,
-                person_used=person_used,
-                installation_used=installation_used,
-                reason=reason,
-            )
+            return decision
         raise OperationalTimelineError("reflection budget admission remained busy")
 
 
@@ -509,15 +361,6 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
             raise OperationalTimelineError("memory storage event is malformed")
         return data
 
-    def _admission_data(self, connection: sa.Connection, thread_id: str) -> dict[str, object]:
-        row = connection.execute(
-            sa.select(operational_events.c.payload).where(
-                thread_filter(operational_events, self._scope_value, thread_id),
-                operational_events.c.sequence == 1,
-            )
-        ).one_or_none()
-        return self._first_data(None if row is None else row.payload)
-
     def _active_reservations(self, *columns):
         return (
             sa.select(*columns)
@@ -531,98 +374,25 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
             )
         )
 
-    def _usage_pair(
-        self,
-        connection: sa.Connection,
-        *,
-        scope_field: str | None = None,
-        scope_sha256: str | None = None,
-    ) -> tuple[int, int]:
+    def _usage(self, connection, descriptor):
+        """One snapshot covers every applicable scope and any legacy reservations."""
         data = operational_events.c.payload["data"]
+        size = sa.cast(data["content_bytes"].astext, sa.BigInteger)
+        columns = []
+        for field in ("principal_sha256", "group_sha256", "project_sha256"):
+            value = descriptor[field]
+            if value is None:
+                columns.extend((sa.null(), sa.null()))
+                continue
+            match = data[field].astext == value
+            columns.extend((sa.func.count().filter(match),
+                            sa.func.coalesce(sa.func.sum(size).filter(match), 0)))
+        legacy = (sa.func.count().filter(data["contract"].astext == "EvaMemoryStorageAdmission/v1")
+                  if descriptor["group_sha256"] is not None or descriptor["project_sha256"] is not None
+                  else sa.literal(0))
         statement = self._active_reservations(
-            sa.func.count(),
-            sa.func.coalesce(sa.func.sum(sa.cast(data["content_bytes"].astext, sa.BigInteger)), 0),
-        )
-        if scope_field is not None:
-            if scope_sha256 is None:
-                raise ValueError("memory storage scope hash is missing")
-            statement = statement.where(data[scope_field].astext == scope_sha256)
-        row = connection.execute(statement).one()
-        return int(row[0]), int(row[1])
-
-    def _usage(
-        self,
-        connection: sa.Connection,
-        *,
-        principal_sha256: str,
-        group_sha256: str | None,
-        project_sha256: str | None,
-    ) -> _MemoryStorageUsage:
-        person_records, person_bytes = self._usage_pair(
-            connection,
-            scope_field="principal_sha256",
-            scope_sha256=principal_sha256,
-        )
-        if group_sha256 is None:
-            group_records = group_bytes = None
-        else:
-            group_records, group_bytes = self._usage_pair(
-                connection,
-                scope_field="group_sha256",
-                scope_sha256=group_sha256,
-            )
-        if project_sha256 is None:
-            project_records = project_bytes = None
-        else:
-            project_records, project_bytes = self._usage_pair(
-                connection,
-                scope_field="project_sha256",
-                scope_sha256=project_sha256,
-            )
-        installation_records, installation_bytes = self._usage_pair(connection)
-        return _MemoryStorageUsage(
-            person_records=person_records,
-            person_bytes=person_bytes,
-            group_records=group_records,
-            group_bytes=group_bytes,
-            project_records=project_records,
-            project_bytes=project_bytes,
-            installation_records=installation_records,
-            installation_bytes=installation_bytes,
-        )
-
-    def _active_legacy_reservations(self, connection: sa.Connection) -> int:
-        data = operational_events.c.payload["data"]
-        statement = self._active_reservations(sa.func.count()).where(
-            data["contract"].astext == "EvaMemoryStorageAdmission/v1"
-        )
-        return int(connection.scalar(statement) or 0)
-
-    def _admission(
-        self,
-        *,
-        admitted: bool,
-        replayed: bool,
-        content_bytes: int,
-        usage: _MemoryStorageUsage,
-        retention_until: str | None,
-        reason: str,
-    ) -> MemoryStorageAdmission:
-        return MemoryStorageAdmission(
-            admitted=admitted,
-            replayed=replayed,
-            content_bytes=content_bytes,
-            person_records_used=usage.person_records,
-            person_bytes_used=usage.person_bytes,
-            group_records_used=usage.group_records,
-            group_bytes_used=usage.group_bytes,
-            project_records_used=usage.project_records,
-            project_bytes_used=usage.project_bytes,
-            installation_records_used=usage.installation_records,
-            installation_bytes_used=usage.installation_bytes,
-            retention_until=retention_until,
-            reason=reason,
-        )
+            *columns, sa.func.count(), sa.func.coalesce(sa.func.sum(size), 0), legacy)
+        return tuple(None if n is None else int(n) for n in connection.execute(statement).one())
 
     def admit_memory(
         self, document: ConversationMemoryDocument, *, now: datetime
@@ -630,28 +400,10 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
         """Atomically reserve one record and its exact UTF-8 byte length."""
 
         now = self._require_now(now)
-        if (
-            document.tenant_id != self._tenant_id
-            or document.installation_id != self._installation_id
-        ):
-            raise ValueError("memory admission crossed its runtime scope")
-        principal_sha256 = self._principal_sha256(document.principal_id)
-        group_sha256 = (
-            None
-            if document.audience.kind != "telegram_group"
-            else self._scope_sha256(document.audience.audience_id, label="group")
-        )
-        project_sha256 = (
-            None
-            if document.project_id is None
-            else self._scope_sha256(document.project_id, label="project")
-        )
-        document_sha256 = self._document_sha256(document.document_id)
-        content_sha256 = hashlib.sha256(document.content.encode("utf-8")).hexdigest()
-        content_bytes = len(document.content.encode("utf-8"))
+        native = task_engine()
+        data = native.resource_descriptor(self, document)
         retention_until = now + timedelta(days=self._retention_days)
-        retention_text = self._timestamp(retention_until)
-        thread_id = f"memory-storage:{document_sha256}"
+        thread_id = f"memory-storage:{data['document_sha256']}"
 
         with self._engine.begin() as connection:
             self._scope(connection)
@@ -667,180 +419,11 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
                     operational_events.c.sequence == 1,
                 )
             ).one_or_none()
-            if existing is not None:
-                data = self._first_data(existing.payload)
-                if (
-                    data.get("contract") != "EvaMemoryStorageAdmission/v2"
-                    or data.get("audience_kind") != document.audience.kind
-                    or data.get("content_bytes") != content_bytes
-                    or data.get("content_sha256") != content_sha256
-                    or data.get("document_sha256") != document_sha256
-                    or data.get("group_sha256") != group_sha256
-                    or data.get("principal_sha256") != principal_sha256
-                    or data.get("project_sha256") != project_sha256
-                    or data.get("person_record_limit") != self._person_record_limit
-                    or data.get("person_byte_limit") != self._person_byte_limit
-                    or data.get("group_record_limit") != self._group_record_limit
-                    or data.get("group_byte_limit") != self._group_byte_limit
-                    or data.get("project_record_limit") != self._project_record_limit
-                    or data.get("project_byte_limit") != self._project_byte_limit
-                    or data.get("installation_record_limit")
-                    != self._installation_record_limit
-                    or data.get("installation_byte_limit")
-                    != self._installation_byte_limit
-                    or data.get("source_budget_sha256") != self._source_budget_sha256
-                ):
-                    raise OperationalTimelineError(
-                        "memory storage replay differs from its reservation"
-                    )
-                admitted = data.get("admitted") is True
-                if data.get("admitted") not in {True, False}:
-                    raise OperationalTimelineError(
-                        "memory storage replay decision is malformed"
-                    )
-                usage = self._usage(
-                    connection,
-                    principal_sha256=principal_sha256,
-                    group_sha256=group_sha256,
-                    project_sha256=project_sha256,
-                )
-                stored_retention = data.get("retention_until")
-                if admitted:
-                    self._parse_timestamp(stored_retention, label="retention deadline")
-                elif stored_retention is not None:
-                    raise OperationalTimelineError(
-                        "blocked memory storage replay has a retention deadline"
-                    )
-                reason = data.get("reason")
-                allowed_reasons = (
-                    {"reserved"}
-                    if admitted
-                    else {
-                        "person_record_limit_reached",
-                        "person_byte_limit_reached",
-                        "group_record_limit_reached",
-                        "group_byte_limit_reached",
-                        "project_record_limit_reached",
-                        "project_byte_limit_reached",
-                        "installation_record_limit_reached",
-                        "installation_byte_limit_reached",
-                        "legacy_scope_accounting_unavailable",
-                    }
-                )
-                if reason not in allowed_reasons:
-                    raise OperationalTimelineError(
-                        "memory storage replay reason is malformed"
-                    )
-                erasing = existing.phase in {
-                    "memory_storage_removing", "memory_storage_removed", "memory_storage_remove_needs_help",
-                }
-                return self._admission(
-                    admitted=admitted and not erasing,
-                    replayed=True,
-                    content_bytes=content_bytes,
-                    usage=usage,
-                    retention_until=(stored_retention if admitted and not erasing else None),  # type: ignore[arg-type]
-                    reason="source_removal_requested" if erasing else reason,  # type: ignore[arg-type]
-                )
-
-            usage = self._usage(
-                connection,
-                principal_sha256=principal_sha256,
-                group_sha256=group_sha256,
-                project_sha256=project_sha256,
-            )
-            if (
-                group_sha256 is not None or project_sha256 is not None
-            ) and self._active_legacy_reservations(connection):
-                admitted = False
-                reason = "legacy_scope_accounting_unavailable"
-            elif usage.person_records >= self._person_record_limit:
-                admitted = False
-                reason = "person_record_limit_reached"
-            elif usage.person_bytes + content_bytes > self._person_byte_limit:
-                admitted = False
-                reason = "person_byte_limit_reached"
-            elif (
-                usage.group_records is not None
-                and usage.group_records >= self._group_record_limit
-            ):
-                admitted = False
-                reason = "group_record_limit_reached"
-            elif (
-                usage.group_bytes is not None
-                and usage.group_bytes + content_bytes > self._group_byte_limit
-            ):
-                admitted = False
-                reason = "group_byte_limit_reached"
-            elif (
-                usage.project_records is not None
-                and usage.project_records >= self._project_record_limit
-            ):
-                admitted = False
-                reason = "project_record_limit_reached"
-            elif (
-                usage.project_bytes is not None
-                and usage.project_bytes + content_bytes > self._project_byte_limit
-            ):
-                admitted = False
-                reason = "project_byte_limit_reached"
-            elif usage.installation_records >= self._installation_record_limit:
-                admitted = False
-                reason = "installation_record_limit_reached"
-            elif (
-                usage.installation_bytes + content_bytes > self._installation_byte_limit
-            ):
-                admitted = False
-                reason = "installation_byte_limit_reached"
-            else:
-                admitted = True
-                reason = "reserved"
-                usage = _MemoryStorageUsage(
-                    person_records=usage.person_records + 1,
-                    person_bytes=usage.person_bytes + content_bytes,
-                    group_records=(
-                        None if usage.group_records is None else usage.group_records + 1
-                    ),
-                    group_bytes=(
-                        None
-                        if usage.group_bytes is None
-                        else usage.group_bytes + content_bytes
-                    ),
-                    project_records=(
-                        None
-                        if usage.project_records is None
-                        else usage.project_records + 1
-                    ),
-                    project_bytes=(
-                        None
-                        if usage.project_bytes is None
-                        else usage.project_bytes + content_bytes
-                    ),
-                    installation_records=usage.installation_records + 1,
-                    installation_bytes=usage.installation_bytes + content_bytes,
-                )
-            data = {
-                "admitted": admitted,
-                "audience_kind": document.audience.kind,
-                "content_bytes": content_bytes,
-                "content_sha256": content_sha256,
-                "contract": "EvaMemoryStorageAdmission/v2",
-                "document_sha256": document_sha256,
-                "group_byte_limit": self._group_byte_limit,
-                "group_record_limit": self._group_record_limit,
-                "group_sha256": group_sha256,
-                "installation_byte_limit": self._installation_byte_limit,
-                "installation_record_limit": self._installation_record_limit,
-                "person_byte_limit": self._person_byte_limit,
-                "person_record_limit": self._person_record_limit,
-                "principal_sha256": principal_sha256,
-                "project_byte_limit": self._project_byte_limit,
-                "project_record_limit": self._project_record_limit,
-                "project_sha256": project_sha256,
-                "reason": reason,
-                "retention_until": retention_text if admitted else None,
-                "source_budget_sha256": self._source_budget_sha256,
-            }
+            decision = native.resource_admission(
+                self, data, self._usage(connection, data), existing, self._timestamp(retention_until))
+            if decision.replayed:
+                return decision
+            admitted = decision.admitted
             insert_initial_timeline_thread(
                 connection,
                 self._scope_value,
@@ -857,14 +440,7 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
                 status="active" if admitted else "completed",
                 deadline=retention_until if admitted else None,
             )
-        return self._admission(
-            admitted=admitted,
-            replayed=False,
-            content_bytes=content_bytes,
-            usage=usage,
-            retention_until=retention_text if admitted else None,
-            reason=reason,
-        )
+        return decision
 
     def can_accept_late_receipt(self, document: ConversationMemoryDocument, *, now: datetime) -> bool:
         state = self._timeline.load("memory-storage:" + self._document_sha256(document.document_id))
@@ -880,102 +456,30 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
     ) -> CheckpointState:
         """Bind provider success before the durable outbox is completed."""
 
-        now = self._require_now(now)
-        document_sha256 = self._document_sha256(document.document_id)
+        return task_engine().memory_keep(self, document, receipt, self._require_now(now))
+
+    def _queued_source_matches(self, connection, document_sha256, document):
+        from eva.adapters.postgres.memory_outbox import conversation_memory_document_from_outbox_data
+        source = connection.execute(sa.select(operational_events.c.payload).where(
+            thread_filter(operational_events, self._scope_value, f"memory-retain:{document_sha256}"),
+            operational_events.c.sequence == 1,
+            operational_events.c.event_type == "MEMORY_RETAIN_QUEUED",
+        )).one_or_none()
+        return (source is not None
+                and conversation_memory_document_from_outbox_data(self._first_data(source.payload)) == document)
+
+    def _locked_erasure(self, connection, document_sha256, missing):
+        self._scope(connection)
+        lock_timeline_key(connection, self._scope_value, "memory-storage:installation")
         thread_id = f"memory-storage:{document_sha256}"
-        state = self._timeline.load(thread_id)
-        if state.phase in {"memory_storage_retained", "memory_storage_removing"}:
-            data = (self._validate_retention_data(
-                self._first_data(self._timeline.events(thread_id)[-1].payload)
-            ) if state.phase == "memory_storage_retained" else self._deletion_event_data(thread_id))
-            if (
-                data["document_id"] != document.document_id
-                or receipt.document_id != document.document_id
-                or receipt.content_sha256 != data["content_sha256"]
-                or data["content_sha256"]
-                != hashlib.sha256(document.content.encode("utf-8")).hexdigest()
-                or data["bank_id"] != receipt.bank_id
-            ):
-                raise OperationalTimelineError("memory retention replay differs")
-            return state
-        if state.phase == "memory_storage_removed":
-            raise OperationalTimelineError("removed memory cannot be retained again")
-        if state.phase != "memory_storage_reserved" or state.deadline is None:
-            raise OperationalTimelineError("memory was not admitted for retention")
-        content_sha256 = hashlib.sha256(document.content.encode("utf-8")).hexdigest()
-        if (
-            receipt.document_id != document.document_id
-            or receipt.content_sha256 != content_sha256
-        ):
-            raise OperationalTimelineError("memory retention receipt differs")
-        retention_text = self._timestamp(state.deadline)
-        return self._timeline.transition(
-            thread_id=thread_id,
-            expected_revision=state.revision,
-            checkpoint_id=f"{thread_id}:retained",
-            phase="memory_storage_retained",
-            status="active",
-            event_type="MEMORY_STORAGE_RETAINED",
-            occurred_at=max(state.updated_at, now),
-            deadline=state.deadline,
-            data={
-                "bank_id": receipt.bank_id,
-                "content_sha256": content_sha256,
-                "contract": "EvaMemoryStorageRetention/v1",
-                "document_id": document.document_id,
-                "document_sha256": document_sha256,
-                "retention_until": retention_text,
-            },
-        )
-
-    def _deletion_event_data(self, thread_id: str) -> dict[str, object]:
-        for event in reversed(self._timeline.events(thread_id)):
-            if event.event_type == "MEMORY_STORAGE_PENDING_ERASURE_CLAIMED":
-                return self._validate_pending_erasure_data(self._first_data(event.payload))
-            if event.event_type == "MEMORY_STORAGE_RETAINED":
-                return self._validate_retention_data(self._first_data(event.payload))
-        raise OperationalTimelineError("memory storage deletion address is missing")
-
-    @staticmethod
-    def _validate_retention_data(data: dict[str, object]) -> dict[str, object]:
-        if (
-            set(data)
-            != {
-                "bank_id",
-                "content_sha256",
-                "contract",
-                "document_id",
-                "document_sha256",
-                "retention_until",
-            }
-            or data.get("contract") != "EvaMemoryStorageRetention/v1"
-        ):
-            raise OperationalTimelineError(
-                "memory storage retention event is malformed"
-            )
-        return data
-
-    @classmethod
-    def _validate_pending_erasure_data(cls, data: dict[str, object]) -> dict[str, object]:
-        if (set(data) != {"bank_id", "content_sha256", "contract", "document_id",
-                          "document_sha256", "retention_until", "principal_sha256",
-                          "source_message_id", "reason", "requested_at"}
-                or data.get("contract") != "EvaMemoryStoragePendingErasure/v1"
-                or data.get("reason") != "explicit_request"
-                or not isinstance(data.get("bank_id"), str)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", data["bank_id"])
-                or any(not isinstance(data.get(key), str)
-                       or not re.fullmatch(r"[0-9a-f]{64}", data[key])
-                       for key in ("content_sha256", "document_sha256", "principal_sha256"))
-                or not isinstance(data.get("document_id"), str)
-                or not data["document_id"].strip() or len(data["document_id"]) > 1_024
-                or cls._document_sha256(data["document_id"]) != data["document_sha256"]
-                or not isinstance(data.get("source_message_id"), str)
-                or not data["source_message_id"].strip() or len(data["source_message_id"]) > 240):
-            raise OperationalTimelineError("memory pending erasure event is malformed")
-        cls._parse_timestamp(data["retention_until"], label="pending erasure retention")
-        cls._parse_timestamp(data["requested_at"], label="pending erasure request")
-        return data
+        row = locked_checkpoint(connection, self._scope_value, thread_id)
+        if row is None:
+            raise OperationalTimelineError(missing)
+        state = _state_from_row(row)
+        events = self._timeline._event_groups(connection, (state,))[thread_id]
+        if not events or events[0].sequence != 1:
+            raise OperationalTimelineError("memory storage event is malformed")
+        return state, events
 
     def request_pending_erasure(
         self, document: ConversationMemoryDocument, *, bank_id: str,
@@ -990,80 +494,17 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
                 or not isinstance(source_message_id, str) or not source_message_id.strip()
                 or len(source_message_id) > 240 or source_message_id != document.source_ref):
             raise ValueError("memory pending erasure source or bank is invalid")
-        principal_sha256 = self._principal_sha256(document.principal_id)
-        document_sha256 = self._document_sha256(document.document_id)
-        content_sha256 = hashlib.sha256(document.content.encode("utf-8")).hexdigest()
-        group_sha256 = (None if document.audience.kind != "telegram_group"
-                        else self._scope_sha256(document.audience.audience_id, label="group"))
-        project_sha256 = (None if document.project_id is None
-                          else self._scope_sha256(document.project_id, label="project"))
-        thread_id = f"memory-storage:{document_sha256}"
-        retained = False
+        native = task_engine()
+        expected = native.resource_descriptor(self, document)
         with self._engine.begin() as connection:
-            self._scope(connection)
-            lock_timeline_key(connection, self._scope_value, "memory-storage:installation")
-            row = locked_checkpoint(connection, self._scope_value, thread_id)
-            data = self._admission_data(connection, thread_id)
-            if (row is None or data.get("contract") != "EvaMemoryStorageAdmission/v2"
-                    or data.get("admitted") is not True
-                    or data.get("document_sha256") != document_sha256
-                    or data.get("principal_sha256") != principal_sha256
-                    or data.get("content_sha256") != content_sha256
-                    or type(data.get("content_bytes")) is not int
-                    or data.get("content_bytes") != len(document.content.encode("utf-8"))
-                    or data.get("audience_kind") != document.audience.kind
-                    or data.get("group_sha256") != group_sha256
-                    or data.get("project_sha256") != project_sha256
-                    or document.retention_until is None
-                    or data.get("retention_until") != document.retention_until):
-                raise OperationalTimelineError("memory pending erasure differs from its admission")
-            self._parse_timestamp(document.retention_until, label="pending erasure retention")
-            if row.phase in {"memory_storage_retained", "memory_storage_removing", "memory_storage_removed"}:
-                address = self._deletion_event_data(thread_id)
-                if any(address.get(k) != value for k, value in {
-                    "bank_id": bank_id, "document_id": document.document_id,
-                    "content_sha256": content_sha256, "retention_until": document.retention_until,
-                }.items()):
-                    raise OperationalTimelineError("memory pending erasure deletion address differs")
-                if row.phase != "memory_storage_retained":
-                    existing_principal, existing_source = self._explicit_erasure_bindings(thread_id)
-                    if existing_principal is not None and (existing_principal != principal_sha256
-                                                          or existing_source != source_message_id):
-                        raise OperationalTimelineError("memory pending erasure replay differs")
-                    return None
-                retained = True
-            elif row.phase != "memory_storage_reserved":
-                raise OperationalTimelineError("memory pending erasure is not admitted or removable")
-            else:
-                from eva.adapters.postgres.memory_outbox import conversation_memory_document_from_outbox_data
-                source = connection.execute(sa.select(operational_events.c.payload).where(
-                    thread_filter(operational_events, self._scope_value, f"memory-retain:{document_sha256}"),
-                    operational_events.c.sequence == 1,
-                    operational_events.c.event_type == "MEMORY_RETAIN_QUEUED",
-                )).one_or_none()
-                if source is None or conversation_memory_document_from_outbox_data(
-                    self._first_data(source.payload)
-                ) != document:
-                    raise OperationalTimelineError("memory pending erasure differs from its queued source")
-                erasure_data = self._validate_pending_erasure_data({
-                    "bank_id": bank_id, "document_id": document.document_id,
-                    "document_sha256": document_sha256, "content_sha256": content_sha256,
-                    "retention_until": document.retention_until, "principal_sha256": principal_sha256,
-                    "source_message_id": source_message_id, "reason": "explicit_request",
-                    "requested_at": self._timestamp(now), "contract": "EvaMemoryStoragePendingErasure/v1",
-                })
-                leased = transition_timeline_thread(
-                    connection, self._scope_value, thread_id=thread_id, expected_revision=int(row.revision),
-                    checkpoint_id=f"{thread_id}:erase:1", phase="memory_storage_removing",
-                    status="waiting_for_proof", event_type="MEMORY_STORAGE_PENDING_ERASURE_CLAIMED",
-                    occurred_at=now, deadline=now + timedelta(seconds=self._removal_lease_seconds),
-                    retry_count=1, data=erasure_data,
-                )
+            state, events = self._locked_erasure(connection, expected["document_sha256"],
+                                                "memory pending erasure differs from its admission")
+            retained, job = native.memory_pending(
+                self, connection, state, events, document, bank_id, source_message_id, now, expected)
         if retained:
             return self.request_erasure(principal_id=document.principal_id, document_id=document.document_id,
                                         now=now, source_message_id=source_message_id)
-        return MemoryExpiryJob(leased, bank_id, document.document_id, document_sha256, content_sha256,
-                               document.retention_until, principal_sha256, source_message_id)
+        return job
 
     def request_erasure(
         self,
@@ -1082,116 +523,10 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
         ):
             raise ValueError("memory erasure source message is invalid")
         document_sha256 = self._document_sha256(document_id)
-        thread_id = f"memory-storage:{document_sha256}"
         with self._engine.begin() as connection:
-            self._scope(connection)
-            lock_timeline_key(connection, self._scope_value, "memory-storage:installation")
-            row = locked_checkpoint(connection, self._scope_value, thread_id)
-            if row is None:
-                raise OperationalTimelineError("memory erasure target does not exist")
-            state = _state_from_row(row)
-            initial_data = self._admission_data(connection, thread_id)
-            if (
-                initial_data.get("contract") != "EvaMemoryStorageAdmission/v2"
-                or initial_data.get("document_sha256") != document_sha256
-                or initial_data.get("principal_sha256") != principal_sha256
-            ):
-                raise OperationalTimelineError("memory erasure scope differs")
-            if state.phase in {"memory_storage_removing", "memory_storage_removed"}:
-                return None
-            if state.phase != "memory_storage_retained":
-                raise OperationalTimelineError(
-                    "memory erasure target is not durably retained"
-                )
-            retained_data = self._validate_retention_data(
-                self._deletion_event_data(thread_id)
-            )
-            values = (
-                retained_data.get("bank_id"),
-                retained_data.get("document_id"),
-                retained_data.get("document_sha256"),
-                retained_data.get("content_sha256"),
-                retained_data.get("retention_until"),
-            )
-            if (
-                not all(isinstance(value, str) and value for value in values)
-                or values[1] != document_id
-                or values[2] != document_sha256
-            ):
-                raise OperationalTimelineError(
-                    "memory erasure deletion address is malformed"
-                )
-            erasure_data = {
-                "content_sha256": values[3],
-                "contract": "EvaMemoryStorageErasure/v1",
-                "document_sha256": document_sha256,
-                "principal_sha256": principal_sha256,
-                "reason": "explicit_request",
-                "requested_at": self._timestamp(now),
-            }
-            if source_message_id is not None:
-                erasure_data["source_message_id"] = source_message_id
-            leased = transition_timeline_thread(
-                connection,
-                self._scope_value,
-                thread_id=thread_id,
-                expected_revision=state.revision,
-                checkpoint_id=f"{thread_id}:erase:1",
-                phase="memory_storage_removing",
-                status="waiting_for_proof",
-                event_type="MEMORY_STORAGE_ERASURE_CLAIMED",
-                occurred_at=now,
-                deadline=now + timedelta(seconds=self._removal_lease_seconds),
-                retry_count=1,
-                data=erasure_data,
-            )
-        return MemoryExpiryJob(
-            state=leased,
-            bank_id=values[0],
-            document_id=values[1],
-            document_sha256=values[2],
-            content_sha256=values[3],
-            retention_until=values[4],
-            principal_sha256=principal_sha256,
-            source_message_id=source_message_id,
-        )
-
-    def _explicit_erasure_bindings(
-        self, thread_id: str
-    ) -> tuple[str | None, str | None]:
-        for event in reversed(self._timeline.events(thread_id)):
-            if event.event_type == "MEMORY_STORAGE_PENDING_ERASURE_CLAIMED":
-                data = self._validate_pending_erasure_data(self._first_data(event.payload))
-                return str(data["principal_sha256"]), str(data["source_message_id"])
-            if event.event_type != "MEMORY_STORAGE_ERASURE_CLAIMED":
-                continue
-            data = self._first_data(event.payload)
-            allowed = {
-                "content_sha256",
-                "contract",
-                "document_sha256",
-                "principal_sha256",
-                "reason",
-                "requested_at",
-            }
-            if frozenset(data) not in {
-                frozenset(allowed),
-                frozenset(allowed | {"source_message_id"}),
-            }:
-                raise OperationalTimelineError("memory erasure event is malformed")
-            if (
-                data.get("contract") != "EvaMemoryStorageErasure/v1"
-                or data.get("reason") != "explicit_request"
-                or not isinstance(data.get("principal_sha256"), str)
-            ):
-                raise OperationalTimelineError("memory erasure event is malformed")
-            source_message_id = data.get("source_message_id")
-            if source_message_id is not None and (
-                not isinstance(source_message_id, str) or not source_message_id
-            ):
-                raise OperationalTimelineError("memory erasure event is malformed")
-            return str(data["principal_sha256"]), source_message_id
-        return None, None
+            state, events = self._locked_erasure(connection, document_sha256, "memory erasure target does not exist")
+            return task_engine().memory_erase(
+                self, connection, state, events, principal_sha256, document_id, document_sha256, source_message_id, now)
 
     def claim_expired(
         self, *, now: datetime, limit: int = 64
@@ -1201,7 +536,6 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
         now = self._require_now(now)
         if not 1 <= limit <= 256:
             raise ValueError("memory expiry limit is outside 1..256")
-        claimed: list[MemoryExpiryJob] = []
         with self._engine.begin() as connection:
             self._scope(connection)
             rows = connection.execute(
@@ -1226,147 +560,16 @@ class PostgresMemoryStorageBudget(PostgresScopedRole):
                 .limit(limit)
                 .with_for_update(skip_locked=True)
             ).all()
-            for row in rows:
-                state = _state_from_row(row)
-                retained_row = connection.execute(
-                    sa.select(operational_events.c.payload)
-                    .where(
-                        thread_filter(operational_events, self._scope_value, state.thread_id),
-                        operational_events.c.event_type.in_(("MEMORY_STORAGE_RETAINED", "MEMORY_STORAGE_PENDING_ERASURE_CLAIMED")),
-                    )
-                    .order_by(operational_events.c.sequence.desc())
-                    .limit(1)
-                ).one_or_none()
-                data = self._first_data(
-                    None if retained_row is None else retained_row.payload
-                )
-                data = (self._validate_pending_erasure_data(data)
-                        if data.get("contract") == "EvaMemoryStoragePendingErasure/v1"
-                        else self._validate_retention_data(data))
-                explicit_principal_sha256, source_message_id = (
-                    self._explicit_erasure_bindings(state.thread_id)
-                )
-                admission_data = self._admission_data(connection, state.thread_id)
-                principal_sha256 = admission_data.get("principal_sha256")
-                if data.get("contract") == "EvaMemoryStoragePendingErasure/v1" and any(
-                    admission_data.get(key) != data.get(key)
-                    for key in ("document_sha256", "content_sha256", "retention_until", "principal_sha256")
-                ):
-                    raise OperationalTimelineError("memory pending erasure admission binding differs")
-                if (
-                    admission_data.get("contract") != "EvaMemoryStorageAdmission/v2"
-                    or not isinstance(principal_sha256, str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", principal_sha256)
-                    or (
-                        explicit_principal_sha256 is not None
-                        and explicit_principal_sha256 != principal_sha256
-                    )
-                ):
-                    raise OperationalTimelineError(
-                        "memory storage erasure principal binding is malformed"
-                    )
-                retention_until = data.get("retention_until")
-                self._parse_timestamp(retention_until, label="retention deadline")
-                retry_count = state.retry_count + 1
-                if retry_count > 3:
-                    transition_timeline_thread(
-                        connection,
-                        self._scope_value,
-                        thread_id=state.thread_id,
-                        expected_revision=state.revision,
-                        checkpoint_id=f"{state.thread_id}:remove-needs-help",
-                        phase="memory_storage_remove_needs_help",
-                        status="needs_help",
-                        event_type="MEMORY_STORAGE_REMOVAL_NEEDS_HELP",
-                        occurred_at=now,
-                        retry_count=3,
-                        data={
-                            "content_sha256": data.get("content_sha256"),
-                            "contract": "EvaMemoryStorageRemoval/v1",
-                            "document_sha256": data.get("document_sha256"),
-                            "reason": "retry_budget_exhausted",
-                        },
-                    )
-                    continue
-                leased = transition_timeline_thread(
-                    connection,
-                    self._scope_value,
-                    thread_id=state.thread_id,
-                    expected_revision=state.revision,
-                    checkpoint_id=f"{state.thread_id}:remove:{retry_count}",
-                    phase="memory_storage_removing",
-                    status="waiting_for_proof",
-                    event_type="MEMORY_STORAGE_REMOVAL_CLAIMED",
-                    occurred_at=now,
-                    deadline=now + timedelta(seconds=self._removal_lease_seconds),
-                    retry_count=retry_count,
-                    data={
-                        "content_sha256": data.get("content_sha256"),
-                        "contract": "EvaMemoryStorageRemoval/v1",
-                        "document_sha256": data.get("document_sha256"),
-                        "retention_until": retention_until,
-                    },
-                )
-                values = (
-                    data.get("bank_id"),
-                    data.get("document_id"),
-                    data.get("document_sha256"),
-                    data.get("content_sha256"),
-                    retention_until,
-                )
-                if not all(isinstance(value, str) and value for value in values):
-                    raise OperationalTimelineError(
-                        "memory storage retention deletion address is malformed"
-                    )
-                claimed.append(
-                    MemoryExpiryJob(
-                        state=leased,
-                        bank_id=values[0],
-                        document_id=values[1],
-                        document_sha256=values[2],
-                        content_sha256=values[3],
-                        retention_until=values[4],
-                        principal_sha256=principal_sha256,
-                        source_message_id=source_message_id,
-                    )
-                )
-        return tuple(claimed)
+            if not rows:
+                return ()
+            # Use one ordered, hash-checked history batch in the transaction
+            # that already owns the leases. Every timeline stays tenant-scoped.
+            states = tuple(_state_from_row(row) for row in rows)
+            histories = self._timeline._event_groups(connection, states)
+            return task_engine().memory_expire(self, connection, states, histories, now)
 
     def mark_removed(self, job: MemoryExpiryJob, *, now: datetime) -> CheckpointState:
-        now = self._require_now(now)
-        data = self._deletion_event_data(job.state.thread_id)
-        initial = self._first_data(self._timeline.events(job.state.thread_id)[0].payload)
-        explicit_principal, explicit_source = self._explicit_erasure_bindings(job.state.thread_id)
-        if (job.state.thread_id != f"memory-storage:{self._document_sha256(job.document_id)}"
-                or any(data.get(key) != value for key, value in {
-                    "bank_id": job.bank_id, "document_id": job.document_id,
-                    "document_sha256": job.document_sha256, "content_sha256": job.content_sha256,
-                    "retention_until": job.retention_until,
-                }.items()) or initial.get("principal_sha256") != job.principal_sha256
-                or (explicit_principal is not None and (
-                    explicit_principal != job.principal_sha256 or explicit_source != job.source_message_id))):
-            raise OperationalTimelineError("memory removal job differs from its deletion address")
-        try:
-            return self._timeline.transition(
-                thread_id=job.state.thread_id,
-                expected_revision=job.state.revision,
-                checkpoint_id=f"{job.state.thread_id}:removed",
-                phase="memory_storage_removed",
-                status="completed",
-                event_type="MEMORY_STORAGE_REMOVED",
-                occurred_at=now,
-                data={
-                    "content_sha256": job.content_sha256,
-                    "contract": "EvaMemoryStorageTombstone/v1",
-                    "document_sha256": job.document_sha256,
-                    "removed_at": self._timestamp(now),
-                },
-            )
-        except CheckpointConflict:
-            current = self._timeline.load(job.state.thread_id)
-            if current.phase == "memory_storage_removed":
-                return current
-            raise
+        return task_engine().memory_tombstone(self, job, self._require_now(now))
 
 
 __all__ = [

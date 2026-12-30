@@ -209,3 +209,58 @@ def test_blocked_pipe_releases_on_deadline():
     with pytest.raises(TimeoutError):
         net.send(worker, then + .15, {})
     assert closed.is_set() and time.monotonic() - then < 1
+
+
+def test_late_standby_worker_cannot_resurrect_closed_hub(tmp_path, monkeypatch):
+    hub = voice.RealtimeVoiceHub(runtime_root=tmp_path)
+    started, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def spawn(**_):
+        started.set()
+        release.wait(5)
+        return SimpleNamespace(close=closed.set)
+
+    monkeypatch.setattr(hub, "_read_codex_tokens", lambda *_: ("token", "account"))
+    monkeypatch.setattr(hub, "_ensure_reaper_unlocked", lambda: None)
+    monkeypatch.setattr(hub, "_spawn_warm_codex_worker", spawn)
+    try:
+        hub.warm_standby_async(tmp_path, target_count=1)
+        assert started.wait(3)
+        hub.close_all()
+        release.set()
+        assert closed.wait(3)
+        assert not hub._standby_pool and hub._warming_count == 0
+    finally:
+        release.set()
+        hub.close_all()
+
+
+def test_codex_dial_does_not_prepare_an_unused_transport(call, monkeypatch):
+    _, _, start = call
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *_, **kw: [True])
+    monkeypatch.setattr(voice, "build_realtime_eva_instructions", lambda *_: pytest.fail("unused full prompt"))
+    monkeypatch.setattr(voice, "build_openai_realtime_tools", lambda: pytest.fail("unused catalogue"))
+    assert start(False)["protocol"] == "codex_v3"
+
+
+def test_voice_cache_is_bounded_by_bytes_and_scoped_by_language(monkeypatch):
+    clips = voice._NEURAL_TTS_CACHE
+    clips.clear()
+    calls = []
+
+    def synth(chunks, primary, language):
+        calls.append(language.code)
+        return bytes(500_000), "audio/mpeg"
+
+    monkeypatch.setattr(voice, "_render_neural_dutch_audio", synth)
+    try:
+        for language in ("nl-NL", "nl-NL", "en-US"):
+            voice.synthesize_neural_dutch_mp3("Opname nul", voice="shared", language=language)
+        assert calls == ["nl-NL", "en-US"]
+        for n in range(20):
+            voice.synthesize_neural_dutch_mp3(f"Opname {n}", voice="shared")
+        assert 1 <= len(clips) <= 12
+        assert all(isinstance(key, bytes) and len(key) == 32 for key in clips)
+        assert sum(len(audio) for audio, _ in clips.values()) <= 6 * 1024 * 1024
+    finally:
+        clips.clear()

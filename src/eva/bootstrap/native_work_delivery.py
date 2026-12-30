@@ -6,10 +6,11 @@ A service acknowledgement means offered, never proof of audible completion.
 import logging
 import sqlalchemy as sa
 import httpx2 as httpx
+from eva.application.task_runtime import engine
 from eva.adapters.postgres.operational_timeline import operational_events
 from eva.bootstrap.household_work import pending_household_results
-from eva.application.work_result_presentation import readable_work_result
-from eva.application.work_failure_notice import FAILURE_STATES
+from eva.application.work_result_presentation import readable_work_result  # noqa: F401 - native presentation
+from eva.application.work_failure_notice import FAILURE_STATES  # noqa: F401 - native presentation
 
 _LOG = logging.getLogger(__name__)
 
@@ -93,162 +94,49 @@ class NativeWorkDelivery:
         idle_satellites[satellite] = not self._streaming_busy(satellite) and self._idle(client, satellite)
         return idle_satellites[satellite]
 
-    def _explicit_once(self, idle_satellites):
+    def _validated_satellite(self, service, work, work_id):
         from eva.adapters.postgres.household_work_destination import read_destination, validate_destination
-        for work_id in self._explicit_tasks():
-            claim = None
-            post_started = False
+        with service.store._engine.begin() as c:
+            service.store._scope(c)
+            return validate_destination(c, service.store.scope, self.server.authority, work.spec,
+                read_destination(c, service.store.scope, work_id))["satellite_id"]
+
+    def _attempt(self, target, idle, *, explicit):
+        state = None
+        post_started = False
+        try:
+            native = engine()
+            state = native.speaker_begin(self, target, explicit, idle)
+            if state is None:
+                return False
+            with httpx.Client(base_url=self.provider.endpoint_url.rstrip("/"),
+                    headers={"Authorization": "Bearer " + self.provider.credential},
+                    timeout=httpx.Timeout(30, connect=4), follow_redirects=False) as client:
+                request = native.speaker_prepare(globals(), self, state, idle, client)
+                if request is None:
+                    return False
+                path, body = request
+                post_started = True
+                client.post(path, json=body).raise_for_status()
+            return native.speaker_finish(state, idle, True, post_started)
+        except Exception:
+            # Provider errors can contain credentials and private content.
+            _LOG.warning("Explicit household result delivery unavailable" if explicit
+                         else "Native household result delivery unavailable")
+            if state is None or state.get("claim") is None:
+                return False
             try:
-                service = self.server.explicit_delivery_session(work_id)
-                turn = service.control_turn()
-                work = service._load(work_id, service.origin(turn))
-                with service.store._engine.begin() as c:
-                    service.store._scope(c)
-                    destination = validate_destination(c, service.store.scope,
-                        self.server.authority, work.spec,
-                        read_destination(c, service.store.scope, work_id))
-                satellite = destination["satellite_id"]
-                if idle_satellites.get(satellite) is False:
-                    continue
-                with httpx.Client(base_url=self.provider.endpoint_url.rstrip("/"),
-                        headers={"Authorization": "Bearer " + self.provider.credential},
-                        timeout=httpx.Timeout(30, connect=4), follow_redirects=False) as client:
-                    if not self._probe_speaker(client, satellite, idle_satellites):
-                        continue
-                    claim = service.result_delivery(turn, "claim", work_id=work_id)
-                    if claim is None:
-                        continue
-                    # Selection may have changed between the idle probe and
-                    # claim. Once claimed it is immutable; re-read that exact
-                    # authorized destination before any media request.
-                    with service.store._engine.begin() as c:
-                        service.store._scope(c)
-                        destination = validate_destination(c, service.store.scope,
-                            self.server.authority, work.spec,
-                            read_destination(c, service.store.scope, work_id))
-                    satellite = destination["satellite_id"]
-                    if (idle_satellites.get(satellite) is False
-                            or not self._probe_speaker(client, satellite, idle_satellites)):
-                        service.result_delivery(turn, "defer", work_id=work_id,
-                            result_sha256=claim["result_sha256"])
-                        continue
-                    if service.result_delivery(turn, "authorize", work_id=work_id,
-                            result_sha256=claim["result_sha256"]) is None:
-                        continue
-                    text = readable_work_result(claim["result"])
-                    if len(text) > 4000:
-                        text = text[:4000].rsplit(" ", 1)[0] + " Vraag me naar het volledige resultaat."
-                    message = text if work.state in FAILURE_STATES else "Over je opdracht " + work.title + ": " + text
-                    post_started = True
-                    response = client.post("/api/services/assist_satellite/announce", json={
-                        "entity_id": satellite, "message": message, "preannounce": False})
-                    response.raise_for_status()
-                service.result_delivery(turn, "ack", work_id=work_id,
-                    result_sha256=claim["result_sha256"], disposition="offered")
-                return True
+                return native.speaker_finish(state, idle, False, post_started)
             except Exception:
-                _LOG.warning("Explicit household result delivery unavailable")
-                if claim is not None:
-                    try:
-                        service.result_delivery(turn, "ack" if post_started else "defer", work_id=work_id,
-                            result_sha256=claim["result_sha256"],
-                            **({"disposition": "ambiguous"} if post_started else {}))
-                        if not post_started:
-                            idle_satellites[satellite] = False
-                            continue  # Other destinations still have a chance this tick.
-                    except Exception:
-                        pass
-                    return True
-        return False
+                return True  # Leave the claimed lease for recovery.
+
+    def _explicit_once(self, idle_satellites):
+        return any(self._attempt(task, idle_satellites, explicit=True) for task in self._explicit_tasks())
 
     def run_once(self):
         self.server.authority.validate_current()
-        idle_satellites = {}
-        if self._explicit_once(idle_satellites):
-            return
-        for binding in self._sessions():
-            claim = None
-            post_started = False
-            validating_destination = False
-            service = None
-            turn = None
-            try:
-                service = self.server.delivery_session(token=self.server.authority.voice.token,
-                    satellite_id=binding["satellite_id"], device_id=binding["device_id"],
-                    session_id=binding["session_id"])
-                turn = service.control_turn()
-                destination = self.server.sessions.native_delivery(binding)
-                speaker = destination["mode"] == "speaker"
-                # Only the configured HA endpoint and one exact admitted satellite.
-                with httpx.Client(base_url=self.provider.endpoint_url.rstrip("/"),
-                        headers={"Authorization": "Bearer " + self.provider.credential},
-                        timeout=httpx.Timeout(30, connect=4), follow_redirects=False) as client:
-                    satellite = binding["satellite_id"]
-                    if speaker:
-                        if satellite not in idle_satellites:
-                            self._probe_speaker(client, satellite, idle_satellites)
-                        elif self._streaming_busy(satellite):
-                            continue
-                        if not idle_satellites[satellite]:
-                            continue
-                    claim = service.poll(turn)
-                    if claim is None:
-                        continue
-                    work = service._load(claim["work_id"], service.origin(turn))
-                    text = readable_work_result(claim["result"])
-                    if speaker and len(text) > 4000:
-                        text = text[:4000].rsplit(" ", 1)[0] + (
-                            " Dit was het eerste deel. Vraag me naar het volledige resultaat.")
-                    message = text if work.state in FAILURE_STATES else "Over je opdracht " + work.title + ": " + text
-                    authorized = service.result_delivery(turn, "authorize", work_id=claim["work_id"],
-                        result_sha256=claim["result_sha256"])
-                    if authorized is None:
-                        continue
-                    busy = speaker and not self._probe_speaker(client, satellite, idle_satellites)
-                    # An invalid or changed destination cannot be retried against
-                    # a later route. Defer a busy speaker only after validation.
-                    validating_destination = True
-                    service.current()
-                    if self.server.sessions.native_delivery(binding) != destination:
-                        raise ValueError("native result destination changed")
-                    validating_destination = False
-                    if busy:
-                        service.result_delivery(turn, "defer", work_id=claim["work_id"],
-                            result_sha256=claim["result_sha256"])
-                        continue
-                    # The final idle probe can block. A stop or withdrawal in
-                    # that window must still take effect before announcing.
-                    if speaker and service.result_delivery(turn, "authorize", work_id=claim["work_id"],
-                            result_sha256=claim["result_sha256"]) is None:
-                        continue
-                    post_started = True
-                    if speaker:
-                        response = client.post("/api/services/assist_satellite/announce",
-                            json={"entity_id": binding["satellite_id"], "message": message,
-                                  "preannounce": False})
-                    else:
-                        response = client.post("/api/events/eva2_work_result", json={
-                            "conversation_id": destination["conversation_id"],
-                            "satellite_id": binding["satellite_id"],
-                            "work_id": claim["work_id"], "title": work.title,
-                            "state": work.state, "text": text,
-                            "result_sha256": claim["result_sha256"]})
-                    response.raise_for_status()
-                service.result_delivery(turn, "ack", work_id=claim["work_id"],
-                    result_sha256=claim["result_sha256"], disposition="offered")
-                return
-            except Exception:
-                # No exception text: transport errors may include credentials or content.
-                _LOG.warning("Native household result delivery unavailable")
-                if claim is not None and service is not None:
-                    try:
-                        terminal = post_started or validating_destination
-                        service.result_delivery(turn, "ack" if terminal else "defer", work_id=claim["work_id"],
-                            result_sha256=claim["result_sha256"],
-                            **({"disposition": "ambiguous"} if terminal else {}))
-                        if not terminal and speaker:
-                            idle_satellites[satellite] = False
-                            continue
-                    except Exception:
-                        pass
+        idle = {}
+        if not self._explicit_once(idle):
+            for binding in self._sessions():
+                if self._attempt(binding, idle, explicit=False):
                     return

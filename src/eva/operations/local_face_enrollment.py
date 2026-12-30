@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime
 import os
 from pathlib import Path
-import re
 import secrets
 import sqlite3
 import struct
@@ -17,6 +16,7 @@ from typing import Any
 
 from eva.adapters.connectors.local_face_identity import EnrolledFaceProfile
 from eva.operations.camera_identity import confirmed
+from eva.adapters.local_tokenizer import native_text
 from eva.operations.face_profile_binding import FaceDirectory, eligible, single_correction_face
 from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.data_paths import model_provider_dir
@@ -260,26 +260,14 @@ class LocalFaceEnrollmentStore:
         from eva.operations.protect_highres_capture import image_dimensions
 
         w, h = image_dimensions(image_bytes)
-        diag: dict[str, int] = {
-            "image_width_px": w,
-            "image_height_px": h,
-            "faces_detected": 0,
-            "largest_face_area_px": 0,
-            "largest_det_score_pct": 0,
-        }
+        faces = []
         try:
             engine = get_shared_arcface_engine(self.model_root)
-            if engine is None or not image_bytes:
-                return diag
-            faces = engine.extract_faces(image_bytes, det_thresh=0.35, max_faces=4)
-            diag["faces_detected"] = len(faces)
-            if faces:
-                largest = max(faces, key=lambda f: int(f.get("oppervlak") or 0))
-                diag["largest_face_area_px"] = max(0, int(largest.get("oppervlak") or 0))
-                diag["largest_det_score_pct"] = max(0, min(100, round(float(largest.get("det_score") or 0.0) * 100)))
+            if engine is not None and image_bytes:
+                faces = engine.extract_faces(image_bytes, det_thresh=0.35, max_faces=4)
         except Exception:
             pass
-        return diag
+        return {"image_width_px": w, "image_height_px": h, **native_text().face_diagnostics(faces)}
 
     def enroll_photo(
         self,
@@ -292,41 +280,14 @@ class LocalFaceEnrollmentStore:
         if engine is None:
             raise RuntimeError("Lokale gezichtsmodellen (buffalo_l ONNX) zijn nog niet beschikbaar op deze installatie")
         faces = engine.extract_faces(image_bytes, det_thresh=0.52, max_faces=4)
-        valid = [f for f in faces if int(f["oppervlak"]) >= 1100 and float(f["det_score"]) >= 0.55]
-        if not valid:
-            raise ValueError("Geen scherp gezicht herkend op deze foto — kijk recht in de camera met voldoende licht")
-        if len(valid) > 1:
-            # A resident standing next to a newcomer: enroll the person Eva does not know yet, but only when
-            # the given name is not already one of the recognised people in the photo (never re-label them).
-            matched = self.match_detections(valid)
-            named = {
-                str(m.get(key) or "").casefold()
-                for m in matched if m["status"] == "known_candidate" for key in ("person_label", "member_id")
-            } - {""}
-            wanted = re.sub(r"\s+", " ", (person_or_member_id or "").strip()).casefold()
-            biggest = max(int(f["oppervlak"]) for f in valid)
-            unnamed = [
-                f for f, m in zip(valid, matched)
-                if m["status"] != "known_candidate" and int(f["oppervlak"]) >= biggest * 0.35
-            ]
-            if wanted not in named and len(unnamed) == 1:
-                valid = unnamed
-        if len(valid) > 1 and int(valid[1]["oppervlak"]) > int(valid[0]["oppervlak"]) * 0.45:
-            raise ValueError("Meerdere gezichten zichtbaar op de foto — gebruik een foto met één persoon in beeld")
-        chosen = valid[0]
-        qual = round(
-            min(1.0, 0.45 * float(chosen["det_score"]) + 0.30 * float(chosen["sharpness"]) + 0.25 * float(chosen["frontal_pose"])),
-            4,
-        )
+        chosen, qual, metrics = native_text().face_enrollment_target(faces, person_or_member_id, self.match_detections)
         res = self.enroll_embedding(
             person_or_member_id=person_or_member_id,
             embedding=chosen["embedding"],
             quality=qual,
             default_role=default_role,
         )
-        res["faces_detected"] = len(faces)
-        res["largest_face_area_px"] = max(0, int(chosen.get("oppervlak") or 0))
-        res["largest_det_score_pct"] = max(0, min(100, round(float(chosen.get("det_score") or 0.0) * 100)))
+        res.update(metrics)
         return res
 
     def delete_person_faces(self, person_or_member_id: str) -> int:
@@ -353,18 +314,24 @@ class LocalFaceEnrollmentStore:
             return removed
 
     def _profiles(self, directory: FaceDirectory) -> tuple[EnrolledFaceProfile, ...]:
-        if not self.db_path.is_file() or self.db_path.is_symlink():
-            return ()
         try:
-            uri = self.db_path.resolve().as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
-                return directory.profiles(conn)
+            return tuple(self._iter_profiles(directory))
         except (sqlite3.Error, OSError, TypeError, ValueError):
             return ()
 
+    def _iter_profiles(self, directory: FaceDirectory) -> Iterator[EnrolledFaceProfile]:
+        if not self.db_path.is_file() or self.db_path.is_symlink():
+            return
+        uri = self.db_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
+            yield from directory.iter_profiles(conn)
+
     def status_summary(self) -> dict[str, Any]:
         st = self.household_settings.status()
-        counts = Counter(p.person_label for p in self._profiles(FaceDirectory(st)))
+        try:
+            counts = Counter(p.person_label for p in self._iter_profiles(FaceDirectory(st)))
+        except (sqlite3.Error, OSError, TypeError, ValueError):
+            counts = Counter()
         people_out = [
             {
                 "member_id": str(m.get("member_id") or ""),
@@ -376,18 +343,19 @@ class LocalFaceEnrollmentStore:
             for m in (st.get("members") or [])
             if isinstance(m, dict) and eligible(m)
         ]
-        deps_ok = True
-        try:
-            import numpy as _np_chk  # type: ignore[import-not-found]
-            import onnxruntime as _ort_chk  # type: ignore[import-not-found]
-            from PIL import Image as _pil_chk  # type: ignore[import-not-found]
+        ready = resolve_pinned_buffalo_models(self.model_root) is not None
+        if ready:
+            try:
+                import numpy as _np_chk  # type: ignore[import-not-found]
+                import onnxruntime as _ort_chk  # type: ignore[import-not-found]
+                from PIL import Image as _pil_chk  # type: ignore[import-not-found]
 
-            _ = (_np_chk, _ort_chk, _pil_chk)
-        except Exception:
-            deps_ok = False
+                _ = (_np_chk, _ort_chk, _pil_chk)
+            except Exception:
+                ready = False
         return {
             "contract": "EvaLocalFaceBiometricsSummary/v1",
-            "models_ready": deps_ok and (resolve_pinned_buffalo_models(self.model_root) is not None),
+            "models_ready": ready,
             "cloud_storage": False,
             "total_profiles": sum(counts.values()),
             "people": people_out,
@@ -407,21 +375,13 @@ class LocalFaceEnrollmentStore:
         return faces, bool(profiles)
 
     def analyze_image_bytes(self, image_bytes: bytes) -> dict[str, Any]:
-        engine = get_shared_arcface_engine(self.model_root)
-        if engine is None:
-            return {"models_ready": False, "faces": []}
-        try:
-            detections = engine.extract_faces(image_bytes)
-        except RecognitionUnavailable:
-            return {"models_ready": False, "faces": []}
-        faces, _ = self._match_frame(detections)
-        return {"models_ready": True, "faces": faces}
+        return self._analyze(image_bytes, private=False)
 
     def analyze_image_bytes_with_embeddings(self, image_bytes: bytes) -> dict[str, Any]:
-        """Like `analyze_image_bytes`, plus a private `_embedding` per face for the unknown-face ledger.
+        """Only for the private reflex. Callers must pop each embedding immediately."""
+        return self._analyze(image_bytes, private=True)
 
-        Callers must pop `_embedding` immediately; it never leaves the reflex process.
-        """
+    def _analyze(self, image_bytes: bytes, *, private: bool) -> dict[str, Any]:
         engine = get_shared_arcface_engine(self.model_root)
         if engine is None:
             return {"models_ready": False, "faces": []}
@@ -430,6 +390,8 @@ class LocalFaceEnrollmentStore:
         except RecognitionUnavailable:
             return {"models_ready": False, "faces": []}
         faces, profiles_ready = self._match_frame(detections)
+        if not private:
+            return {"models_ready": True, "faces": faces}
         for face, det in zip(faces, detections[:8]):
             face["_embedding"] = [float(v) for v in det["embedding"]]
         return {"models_ready": True, "profiles_ready": profiles_ready, "faces": faces}

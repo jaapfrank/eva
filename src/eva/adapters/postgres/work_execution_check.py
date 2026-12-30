@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from hashlib import sha256
-import re
+from eva.application.task_runtime import engine as task_engine
 
 import sqlalchemy as sa
 
@@ -35,28 +35,8 @@ def acknowledged_id(work, authorized, original):
     return replace(authorized, result_sha256=canonical_sha256(dict(previous.to_payload()))).operation_id == original
 
 
-def _digest(value):
-    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
-
-
 def _interrupted_before_dispatch(rows, identity):
-    # PROGRAM_SUBCALL_REQUESTED is committed before the connector may run.
-    # Require a full, unbroken host sequence, including the sandbox return.
-    if [r.event_type for r in rows] != [
-        "PROGRAM_STARTED", "PROGRAM_SANDBOX_STARTED", "PROGRAM_SANDBOX_RECORDED"
-    ]:
-        return False
-    if any(row.sequence != i or canonical_sha256(row.payload) != bytes(row.payload_sha256).hex()
-           for i, row in enumerate(rows, 1)):
-        return False
-    start, ran, returned = (r.payload.get("data") for r in rows)
-    return (all(isinstance(data, dict) for data in (start, ran, returned))
-            and all(start.get(k) == v for k, v in identity.items())
-            and start.get("name") == "run_tool_program"
-            and type(ran.get("round")) is type(returned.get("round")) is int
-            and ran["round"] == returned["round"] == 0
-            and _digest(ran.get("source_sha256")) and _digest(ran.get("input_sha256"))
-            and _digest(returned.get("report_sha256")))
+    return task_engine().delegation_interrupted(rows, identity)
 
 
 def execution_check(conn, work, queue_scope):
@@ -93,73 +73,21 @@ def execution_check(conn, work, queue_scope):
 
 def _step_limit(conn, work, scope, rows, thread: str, step: int) -> str | None:
     """Historical guard failures are evidence only for the exact refused dispatch."""
-    from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
-    from eva.adapters.postgres.tool_program_actions import ToolProgramActions
-
-    spec = work.spec
-    # A recorded return is not evidence that the effect succeeded.
-    if len(rows) < 5 or (len(rows) - 1) % 4:
+    bound = task_engine().delegation_subcall(work.spec, rows, thread, step)
+    if bound is None:
         return None
-    for i, row in enumerate(rows[3:], 3):
-        data = row.payload.get("data")
-        if (row.sequence != i + 1 or canonical_sha256(row.payload) != bytes(row.payload_sha256).hex()
-                or not isinstance(data, dict)):
-            return None
-    for i in range((len(rows) - 1) // 4):
-        group = rows[1 + i * 4:5 + i * 4]
-        if [r.event_type for r in group] != ["PROGRAM_SANDBOX_STARTED", "PROGRAM_SANDBOX_RECORDED",
-                                             "PROGRAM_SUBCALL_REQUESTED", "PROGRAM_SUBCALL_RECORDED"]:
-            return None
-        ran, returned, request, recorded = (r.payload["data"] for r in group)
-        call_id = "program:" + canonical_sha256({"thread": thread, "index": i})
-        if (any(type(n) is not int or n != i for n in
-                (ran.get("round"), returned.get("round"), request.get("index"), recorded.get("index")))
-                or request.get("call_id") != call_id or not _digest(recorded.get("receipt_sha256"))):
-            return None
-
-    last = rows[-2].payload["data"]
-    index = last["index"]
-    name = last.get("name")
-    if name not in spec.grant.capability_ids or not isinstance(last.get("arguments"), dict):
-        return None
-    slot = ToolProgramActions._substep(step, index)
-    source = spec.source
-    binding = {"execution_namespace": "background-work:" + sha256(spec.execution_id.encode()).hexdigest(),
-               "step_index": slot, "action_call_id": last["call_id"], "action_name": name,
-               "action_arguments": last["arguments"], "principal_id": source.principal_id,
-               "conversation_id": source.conversation_id, "source_message_id": source.message_id}
-    operation = PostgresExternalConversationTools._historical_operation_id(source, name, binding, slot)
+    operation, binding, index = bound
     e = operational_events.c
     events = conn.execute(sa.select(e.sequence, e.event_type, e.occurred_at, e.payload, e.payload_sha256).where(
         e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
         e.thread_id == "tool:" + operation).order_by(e.sequence).limit(4)).all()
-    # Admission is stamped with the original user message, not the worker's clock.
-    if ([r.event_type for r in events] != ["TOOL_REQUEST_ADMITTED", "TOOL_PREPARED", "RECOVERY_FAILED"]
-            or any(r.sequence != j or canonical_sha256(r.payload) != bytes(r.payload_sha256).hex()
-                   or not isinstance(r.payload.get("data"), dict) for j, r in enumerate(events, 1))
-            or not rows[-2].occurred_at <= events[1].occurred_at <= events[2].occurred_at <= rows[-1].occurred_at
-            or any(events[0].payload["data"].get(k) != v for k, v in binding.items())
-            or events[2].payload["data"].get("error_fingerprint") != sha256(
-                b"_DigitalBudgetExceeded: background dispatch budget exhausted").hexdigest()):
-        return None
-    from eva.application.work_failure_notice import step_limit_notice
-    return step_limit_notice(index)
+    return task_engine().delegation_refusal(rows, events, binding, index)
 
 
 def _service_summary(conn, work, scope) -> str | None:
     """Count only bound, retained observations, never treating a reply as task success."""
-    from eva.adapters.postgres.external_conversation_tools import PostgresExternalConversationTools
-    from eva.application.outcome_learning import service_case
-
-    spec, source = work.spec, work.spec.source
-    namespace = "background-work:" + sha256(spec.execution_id.encode()).hexdigest()
-    binding = {"execution_namespace": namespace, "source_message_id": source.message_id,
-               "principal_id": source.principal_id, "conversation_id": source.conversation_id}
-    # After slot zero all providers share the same operation ID per step.
-    identify = PostgresExternalConversationTools._historical_operation_id
-    ids = ["tool:" + identify(source, name, binding, 0) for name in spec.grant.capability_ids]
-    ids.extend("tool:" + identify(source, "use_connector_tool", binding, i)
-               for i in range(1, spec.grant.maximum_tool_calls))
+    spec = work.spec
+    namespace, binding, ids = task_engine().delegation_services(spec)
     a, b = operational_events.alias("admission"), operational_events.alias("check")
     rows = conn.execute(sa.select(a.c.thread_id, a.c.payload, a.c.payload_sha256, b.c.event_type,
         b.c.payload.label("reply"), b.c.payload_sha256.label("digest")).select_from(a.join(b, sa.and_(
@@ -171,50 +99,7 @@ def _service_summary(conn, work, scope) -> str | None:
         b.c.event_type.in_(("STATE_VERIFIED", "STATE_VERIFICATION_CONFLICT")),
         b.c.occurred_at.between(work.call_started_at, work.completed_at)
     ).limit(spec.grant.maximum_tool_calls + 1)).all()
-    if not rows or len(rows) > spec.grant.maximum_tool_calls:
-        return None
-    seen: set[int] = set()
-    positives = failures = conflicts = 0
-    for row in rows:
-        data = row.payload.get("data")
-        if (canonical_sha256(row.payload) != bytes(row.payload_sha256).hex()
-                or canonical_sha256(row.reply) != bytes(row.digest).hex()
-                or not isinstance(data, dict) or any(data.get(k) != v for k, v in binding.items())):
-            return None
-        name, slot = data.get("action_name"), data.get("step_index", 0)
-        if (name not in spec.grant.capability_ids or type(slot) is not int
-                or not 0 <= slot < spec.grant.maximum_tool_calls or slot in seen
-                or row.thread_id != "tool:" + PostgresExternalConversationTools._historical_operation_id(
-                    source, name, binding, slot)):
-            return None
-        seen.add(slot)
-        if row.event_type == "STATE_VERIFICATION_CONFLICT":
-            conflicts += 1
-            continue
-        result = row.reply.get("data")
-        proof = result.get("proof") if isinstance(result, dict) else None
-        evidence = proof.get("evidence") if isinstance(proof, dict) else None
-        if not isinstance(evidence, dict) or evidence.get("source") not in (
-                "home_assistant_api_response", "mcp_gateway_invocation_response", "mcp_gateway_read"):
-            continue
-        observed = evidence.get("observation")
-        if (evidence["source"] != "home_assistant_api_response"
-                and evidence.get("observation_sha256") != canonical_sha256(observed)):
-            return None
-        case = service_case(observed)
-        if case is not None:
-            if case.negative:
-                failures += 1
-            else:
-                positives += 1
-    if conflicts:
-        return "Bij het teruglezen kon ik de verwachte uitkomst niet bevestigen. De opdracht staat nog open."
-    if failures:
-        return "Ik heb de terugmeldingen nagekeken. Een dienst meldde een fout. De opdracht staat nog open."
-    if positives:
-        count = "één positieve terugmelding" if positives == 1 else f"{positives} positieve terugmeldingen"
-        return f"Ik heb {count} van de gebruikte diensten teruggelezen. Voor de opdracht als geheel ontbreekt nog de eindcontrole."
-    return None
+    return task_engine().delegation_observations(spec, rows, binding)
 
 
 def _read(conn, work, scope):

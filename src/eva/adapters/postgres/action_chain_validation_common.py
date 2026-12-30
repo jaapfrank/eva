@@ -39,7 +39,6 @@ from eva.contracts.execution import (
 )
 from eva.contracts.lifecycle import AttentionWake
 from eva.contracts.planning import ModelDecision, ProposedAction, ValidatedPlan
-from eva.contracts.timestamps import format_utc_timestamp as _format_timestamp
 
 
 def parse_provider_result(
@@ -155,41 +154,6 @@ def validate_prepared_claim(
         ),
         prepared.occurred_at,
     )
-
-
-def validated_released_step_ids(
-    *,
-    source_step_id: UUID,
-    by_id: dict[UUID, sa.Row],
-    context: dict[str, object],
-    event_time: datetime,
-    kind: Literal["read", "effect"],
-    corrupt: type[RuntimeError],
-) -> tuple[UUID, ...]:
-    raw = context.get("released_step_ids")
-    if not isinstance(raw, list):
-        raise corrupt(f"{kind} advance released-step set is invalid")
-    try:
-        released = tuple(UUID(str(item)) for item in raw)
-    except (TypeError, ValueError) as error:
-        raise corrupt(f"{kind} advance released-step identity is invalid") from error
-    if raw != [str(item) for item in sorted(released, key=str)] or len(
-        set(released)
-    ) != len(released):
-        raise corrupt(f"{kind} advance released-step order differs")
-    succeeded = {step_id for step_id, row in by_id.items() if row.state == "succeeded"}
-    if any(
-        step_id not in by_id
-        or source_step_id not in by_id[step_id].dependency_step_ids
-        or not set(by_id[step_id].dependency_step_ids).issubset(succeeded)
-        or any(
-            by_id[dependency].updated_at > event_time
-            for dependency in by_id[step_id].dependency_step_ids
-        )
-        for step_id in released
-    ):
-        raise corrupt(f"{kind} advance released an ineligible dependency")
-    return released
 
 
 def latest_prepared_child_data(
@@ -317,65 +281,6 @@ def release_events(connection: sa.Connection, scope: TimelineScope, root_thread_
         )
         .order_by(operational_events.c.sequence)
     ).all()
-
-
-def advance_context(
-    kind: Literal["read", "effect"],
-    event: sa.Row,
-    *,
-    plan_id: UUID,
-    plan: ValidatedPlan,
-    root_thread_id: str,
-    corrupt: type[RuntimeError],
-) -> dict[str, object]:
-    payload = event.payload
-    if (
-        event.operation_id != root_thread_id
-        or set(payload) != {"checkpoint", "data"}
-        or canonical_sha256(payload) != bytes(event.payload_sha256).hex()
-    ):
-        raise corrupt(f"{kind} advance event envelope differs")
-    checkpoint = payload.get("checkpoint")
-    data = payload.get("data")
-    if not isinstance(checkpoint, dict) or not isinstance(data, dict):
-        if kind == "effect":
-            raise corrupt("effect advance event envelope differs")
-        raise corrupt("read advance event payload is invalid")
-    expected_checkpoint = {
-        "checkpoint_id": str(event.checkpoint_id),
-        "deadline": plan.deadline,
-        "last_error_fingerprint": None,
-        "operation_id": root_thread_id,
-        "phase": "action_chain_continuation",
-        "retry_count": 0,
-        "revision": int(event.sequence),
-        "status": "active",
-        "updated_at": _format_timestamp(event.occurred_at),
-    }
-    attention_payload = data.get("attention")
-    context = data.get("transition_context")
-    try:
-        attention = AttentionWake.model_validate(attention_payload)
-    except ValueError as error:
-        raise corrupt(f"{kind} advance attention is invalid") from error
-    if (
-        checkpoint != expected_checkpoint
-        or not isinstance(context, dict)
-        or set(data)
-        != {
-            "attention",
-            "attention_payload_sha256",
-            "attention_revision",
-            "plan_id",
-            "transition_context",
-        }
-        or attention.state not in {"pending", "waiting"}
-        or data.get("attention_payload_sha256") != canonical_sha256(attention)
-        or data.get("attention_revision") != event.sequence
-        or data.get("plan_id") != str(plan_id)
-    ):
-        raise corrupt(f"{kind} advance attention binding differs")
-    return dict(context)
 
 
 def binding_differs(binding: ConnectorBinding, binding_row: sa.Row) -> bool:

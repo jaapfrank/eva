@@ -119,7 +119,7 @@ use pyo3::types::PyByteArray;
 type Bytes<'py> = Bound<'py, PyBytes>;
 
 #[pyfunction]
-fn pcm_peak(py: Python<'_>, raw: &[u8]) -> u16 {
+pub(super) fn pcm_peak(py: Python<'_>, raw: &[u8]) -> u16 {
     py.detach(|| speech_pcm::peak(raw))
 }
 

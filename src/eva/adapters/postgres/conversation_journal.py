@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 import hashlib
 import re
 from typing import Any, TypeGuard
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import sqlalchemy as sa
 
@@ -28,7 +28,7 @@ from eva.adapters.postgres.scope import PostgresScopedRole, try_execution_lock
 from eva.application import action_timing
 from eva.application.conversation import (
     ConversationConflict,
-    ConversationExecutionLimitReached,
+    ConversationExecutionLimitReached as ConversationExecutionLimitReached,
     ConversationStopped,
     ConversationModelUsage,
     ConversationTurn,
@@ -36,7 +36,7 @@ from eva.application.conversation import (
     RecentConversationMessage,
 )
 from eva.application.task_runtime import engine as _actions
-from eva.contracts.canonical_json import JsonValue, canonical_sha256
+from eva.contracts.canonical_json import canonical_sha256
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -109,70 +109,21 @@ class PostgresConversationJournal(PostgresScopedRole):
             )
         except CheckpointConflict:
             events = self._timeline.events(thread_id)
-            if not events or events[0].event_type != "INGRESS_COMMITTED":
-                raise ConversationConflict(
-                    "conversation replay has no durable ingress"
-                ) from None
-            payload = events[0].payload
-            durable = payload.get("data") if isinstance(payload, dict) else None
-            if isinstance(durable, dict) and "content_compaction" in durable:
-                proof = self._require_compacted_content(durable)
-                if "content_erasure" in durable:
-                    raise ConversationConflict("conversation ingress content was erased") from None
-                reconstructed = {**payload, "data": data}
-                if (canonical_sha256(reconstructed) != proof.ingress_payload_sha256
-                        or events[0].occurred_at != self._timestamp(turn.occurred_at)):
-                    raise ConversationConflict(
-                        "conversation message identity was reused with different ingress"
-                    ) from None
-                raise ConversationConflict("conversation ingress day text has expired; replay is unavailable") from None
-            if durable != data or events[0].occurred_at != self._timestamp(
-                turn.occurred_at
-            ):
-                raise ConversationConflict(
-                    "conversation message identity was reused with different ingress"
-                ) from None
+            _actions().journal_ingress(self, events, data, self._timestamp(turn.occurred_at))
             return self._timeline.load(thread_id)
 
     def admit_household_ingress(self, turn: ConversationTurn, *, validate_current) -> ConversationTurn:
         """Canonical first receipt only for an already server-bound household turn."""
         validate_current(turn)
-        if (turn.audience.kind != "household" or turn.project_id is not None
-                or turn.observation_binding is not None
-                or not turn.message_id.startswith(turn.conversation_id + ":request:")):
-            raise ConversationConflict("household work ingress is not server bound")
-        try:
-            self.admit(turn)
-            return turn
-        except ConversationConflict:
-            events = self._timeline.events(self._thread_id(turn))
-            if (not events or events[0].event_type != "INGRESS_COMMITTED"
-                    or events[0].payload.get("data") != self._ingress_data(turn)):
-                raise
-            admitted = replace(turn, occurred_at=events[0].occurred_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
-            validate_current(admitted)
-            self.admit(admitted)
-            return admitted
+        _actions().journal_server(turn, True)
+        return self._server_ingress(turn, validate_current)
 
     def admit_voice_ingress(self, turn: ConversationTurn) -> ConversationTurn:
-        """Bind server-generated receive time once, using the existing ingress.
+        """Owner voice requests use the first server timestamp, never a client timestamp."""
+        _actions().journal_server(turn, False)
+        return self._server_ingress(turn, None)
 
-        Only the owner voice adapter lacks a client event timestamp. Ordinary
-        admit remains strict; a changed actor, session or payload is not replay.
-        The insert performed by admit is the first-receipt linearization point.
-        """
-        parts = turn.message_id.split(":")
-        try:
-            valid = (len(parts) == 3 and parts[0] == "voice"
-                     and str(UUID(parts[1])) == parts[1]
-                     and str(UUID(parts[2])) == parts[2]
-                     and turn.conversation_id == f"voice:{parts[1]}"
-                     and turn.audience.kind == "private_person"
-                     and turn.project_id is None and turn.observation_binding is None)
-        except ValueError:
-            valid = False
-        if not valid:
-            raise ConversationConflict("voice ingress is not an owner session turn")
+    def _server_ingress(self, turn: ConversationTurn, validate_current) -> ConversationTurn:
         try:
             self.admit(turn)
             return turn
@@ -181,11 +132,12 @@ class PostgresConversationJournal(PostgresScopedRole):
             if not events or events[0].event_type != "INGRESS_COMMITTED":
                 raise
             payload = events[0].payload
-            durable = payload.get("data") if isinstance(payload, dict) else None
-            if durable != self._ingress_data(turn):
+            if not isinstance(payload, dict) or payload.get("data") != self._ingress_data(turn):
                 raise
-            admitted = replace(turn, occurred_at=events[0].occurred_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
-            # Revalidate through the unchanged ordinary contract, including time.
+            at = events[0].occurred_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            admitted = replace(turn, occurred_at=at)
+            if validate_current is not None:
+                validate_current(admitted)
             self.admit(admitted)
             return admitted
 
@@ -278,12 +230,7 @@ class PostgresConversationJournal(PostgresScopedRole):
                 operational_events.c.event_type == "CONVERSATION_MODEL_ADMITTED",
                 *(payload[key].astext == value for key, value in identity.items()),
             )).scalars().all()
-            limits = [item["maximum_requests"] for item in admitted if "maximum_requests" in item]
-            if any(type(value) is not int or value < 1 for value in limits):
-                raise ConversationConflict("durable model request limit is invalid")
-            maximum = min([self._maximum_model_requests, *limits])
-            if len(admitted) >= maximum:
-                raise ConversationExecutionLimitReached("conversation request limit reached")
+            maximum = _actions().journal_limit(admitted, self._maximum_model_requests)
             insert_initial_timeline_thread(
                 connection, self._scope_value, thread_id=thread_id,
                 checkpoint_id=f"{thread_id}:admitted",
@@ -306,23 +253,8 @@ class PostgresConversationJournal(PostgresScopedRole):
         identity = self._stop_identity(turn.principal_id, turn.conversation_id, turn.message_id)
         thread_id = f"conversation-model:{request_id}"
         events = self._timeline.events(thread_id)
-        admission = {**identity, "request_id": request_id}
-        stored_admission = {} if not events else events[0].payload.get("data", {})
-        admitted_identity = (None if not isinstance(stored_admission, dict) else
-                             {key: value for key, value in stored_admission.items() if key != "maximum_requests"})
-        if (not events or events[0].event_type != "CONVERSATION_MODEL_ADMITTED"
-                or admitted_identity != admission):
-            raise ConversationConflict("model request admission differs")
-        data = {**admission, "usage": usage.to_wire(), "outcome": outcome}
-        if local_stream_closed is True:
-            data["local_stream_closed"] = True
-        if len(events) > 1:
-            stored = events[1].payload.get("data", {})
-            # Prior successful records had no outcome field; preserve replay.
-            compatible = {"outcome": "succeeded", **stored} if isinstance(stored, dict) else None
-            if (len(events) != 2 or events[1].event_type != "CONVERSATION_MODEL_RECORDED"
-                    or compatible != data):
-                raise ConversationConflict("model request result differs")
+        data = _actions().journal_result(events, identity, request_id, usage, outcome, local_stream_closed)
+        if data is None:
             return
         state = self._timeline.load(thread_id)
         self._timeline.transition(
@@ -398,16 +330,8 @@ class PostgresConversationJournal(PostgresScopedRole):
         )
         snapshot = [] if snapshot_id is None else self._timeline.events(snapshot_id)
         if snapshot:
-            data = snapshot[0].payload.get("data")
-            targets = data.get("targets") if isinstance(data, dict) else None
-            if (len(snapshot) != 1 or snapshot[0].event_type != "CONVERSATION_STOP_TARGETS"
-                    or not isinstance(data, dict) or data.get("principal_id") != principal_id
-                    or data.get("conversation_id") != conversation_id
-                    or data.get("request_message_id") != request_message_id
-                    or not _string_list(targets, nonempty_items=True)):
-                raise ConversationConflict("conversation stop snapshot differs")
-            if target_message_id is not None and any(item != target_message_id for item in targets):
-                raise ConversationConflict("conversation stop target differs from the quoted message")
+            targets = _actions().journal_targets(snapshot, principal_id, conversation_id,
+                                                 request_message_id, target_message_id, False)
         else:
             with self._engine.begin() as connection:
                 self._scope(connection)
@@ -445,23 +369,9 @@ class PostgresConversationJournal(PostgresScopedRole):
                         event_type="CONVERSATION_STOP_TARGETS", phase="targets_snapshotted",
                         status="completed",
                     )
-        count = 0
         for message_id in targets:
-            identity = self._stop_identity(principal_id, conversation_id, message_id)
-            thread_id = self._stop_thread_id(identity)
-            with self._engine.begin() as connection:
-                self._scope(connection)
-                self._stop_fence(connection, identity)
-                if not self._marker_exists(connection, thread_id, "CONVERSATION_STOP_REQUESTED", identity):
-                    insert_initial_timeline_thread(
-                        connection, self._scope_value,
-                        thread_id=thread_id, checkpoint_id=f"{thread_id}:requested",
-                        occurred_at=datetime.now(tz=UTC).replace(microsecond=0), data={**identity},
-                        event_type="CONVERSATION_STOP_REQUESTED",
-                        phase="stop_requested", status="completed",
-                    )
-            count += 1
-        return count
+            self._record_stop(principal_id, conversation_id, message_id)
+        return len(targets)
 
     def request_turn_stop(self, turn: ConversationTurn, *, request_message_id: str | None = None) -> str:
         """Stop an exact trusted ingress even if model admission has not arrived."""
@@ -478,15 +388,9 @@ class PostgresConversationJournal(PostgresScopedRole):
                     operational_events.c.thread_id == snapshot_id,
                 )).all()
                 if rows:
-                    data = rows[0].payload.get("data")
-                    if (len(rows) != 1 or rows[0].event_type != "CONVERSATION_STOP_TARGETS"
-                            or not isinstance(data, dict) or data.get("principal_id") != turn.principal_id
-                            or data.get("conversation_id") != turn.conversation_id
-                            or data.get("request_message_id") != request_message_id
-                            or not isinstance(data.get("targets"), list) or len(data["targets"]) != 1
-                            or not isinstance(data["targets"][0], str) or not data["targets"][0]):
-                        raise ConversationConflict("exact stop target snapshot differs")
-                    target_message_id = data["targets"][0]
+                    target_message_id = _actions().journal_targets(
+                        rows, turn.principal_id, turn.conversation_id, request_message_id, None, True,
+                    )[0]
                 else:
                     insert_initial_timeline_thread(
                         connection, self._scope_value, thread_id=snapshot_id,
@@ -495,7 +399,11 @@ class PostgresConversationJournal(PostgresScopedRole):
                               "request_message_id": request_message_id, "targets": [target_message_id]},
                         event_type="CONVERSATION_STOP_TARGETS", phase="targets_snapshotted", status="completed",
                     )
-        identity = self._stop_identity(turn.principal_id, turn.conversation_id, target_message_id)
+        self._record_stop(turn.principal_id, turn.conversation_id, target_message_id)
+        return target_message_id
+
+    def _record_stop(self, principal_id: str, conversation_id: str, message_id: str) -> None:
+        identity = self._stop_identity(principal_id, conversation_id, message_id)
         thread_id = self._stop_thread_id(identity)
         with self._engine.begin() as connection:
             self._scope(connection)
@@ -507,7 +415,6 @@ class PostgresConversationJournal(PostgresScopedRole):
                     occurred_at=datetime.now(tz=UTC).replace(microsecond=0), data={**identity},
                     event_type="CONVERSATION_STOP_REQUESTED", phase="stop_requested", status="completed",
                 )
-        return target_message_id
 
     def ensure_running(self, turn: ConversationTurn) -> None:
         identity = self._stop_identity(turn.principal_id, turn.conversation_id, turn.message_id)
@@ -561,103 +468,49 @@ class PostgresConversationJournal(PostgresScopedRole):
         *,
         operation_document_id: str,
     ) -> CheckpointState:
-        data: dict[str, JsonValue] = {
-            "conversation_id": turn.conversation_id,
-            "document_id": operation_document_id,
-            "kind": "memory_retain_queued",
-            "message_id": turn.message_id,
-            "principal_id": turn.principal_id,
-        }
-        if turn.project_id is not None:
-            data["project_id"] = turn.project_id
-        for event in reversed(self._timeline.events(completed.thread_id)):
-            if event.event_type != "MEMORY_RETAIN_QUEUED":
-                continue
-            payload = event.payload
-            durable = payload.get("data") if isinstance(payload, dict) else None
-            if durable != data:
-                raise ConversationConflict("memory retention replay differs")
-            return self._timeline.load(completed.thread_id)
-        current = self._timeline.load(completed.thread_id)
-        try:
-            return self._timeline.transition(
-                thread_id=current.thread_id,
-                expected_revision=current.revision,
-                checkpoint_id=f"conversation:{turn.message_id}:memory-queued",
-                phase="memory_queued",
-                status="completed",
-                event_type="MEMORY_RETAIN_QUEUED",
-                occurred_at=self._timestamp(turn.occurred_at),
-                data=data,
-            )
-        except CheckpointConflict:
-            for event in reversed(self._timeline.events(completed.thread_id)):
-                if event.event_type != "MEMORY_RETAIN_QUEUED":
-                    continue
-                payload = event.payload
-                durable = payload.get("data") if isinstance(payload, dict) else None
-                if durable == data:
-                    return self._timeline.load(completed.thread_id)
-            raise ConversationConflict(
-                "memory retention commit raced without a matching event"
-            ) from None
+        return self._retain(turn, completed, operation_document_id, None)
 
     def memory_skipped(
-        self,
-        turn: ConversationTurn,
-        completed: CheckpointState,
-        *,
-        operation_document_id: str,
-        reason: str,
+        self, turn: ConversationTurn, completed: CheckpointState, *,
+        operation_document_id: str, reason: str,
     ) -> CheckpointState:
-        """Record a durable, content-free quota refusal for one completed turn."""
-
-        if reason not in {
-            "person_record_limit_reached",
-            "person_byte_limit_reached",
-        }:
+        if reason is None:
             raise ConversationConflict("memory retention refusal reason is invalid")
-        data: dict[str, JsonValue] = {
-            "conversation_id": turn.conversation_id,
-            "document_id": operation_document_id,
-            "kind": "memory_retain_skipped",
-            "message_id": turn.message_id,
-            "principal_id": turn.principal_id,
-            "reason": reason,
-        }
-        if turn.project_id is not None:
-            data["project_id"] = turn.project_id
-        for event in reversed(self._timeline.events(completed.thread_id)):
-            if event.event_type != "MEMORY_RETAIN_SKIPPED":
-                continue
-            payload = event.payload
-            durable = payload.get("data") if isinstance(payload, dict) else None
-            if durable != data:
-                raise ConversationConflict("memory retention refusal replay differs")
-            return self._timeline.load(completed.thread_id)
-        current = self._timeline.load(completed.thread_id)
+        return self._retain(turn, completed, operation_document_id, reason)
+
+    def _retain(self, turn: ConversationTurn, completed: CheckpointState, document_id: str,
+                reason: str | None) -> CheckpointState:
+        """One conditional transition for retention and content-free quota refusals."""
+        data = _actions().journal_retention(turn, document_id, reason)
+        suffix = "queued" if reason is None else "skipped"
+        event_type = data["kind"].upper()
+        thread_id = completed.thread_id
+
+        def recorded(*, raced: bool = False) -> bool:
+            for event in reversed(self._timeline.events(thread_id)):
+                if event.event_type == event_type:
+                    if isinstance(event.payload, dict) and event.payload.get("data") == data:
+                        return True
+                    if not raced:
+                        raise ConversationConflict("memory retention replay differs" if reason is None
+                                                   else "memory retention refusal replay differs")
+            return False
+
+        if recorded():
+            return self._timeline.load(thread_id)
+        current = self._timeline.load(thread_id)
         try:
             return self._timeline.transition(
-                thread_id=current.thread_id,
-                expected_revision=current.revision,
-                checkpoint_id=f"conversation:{turn.message_id}:memory-skipped",
-                phase="memory_skipped",
-                status="completed",
-                event_type="MEMORY_RETAIN_SKIPPED",
-                occurred_at=self._timestamp(turn.occurred_at),
-                data=data,
+                thread_id=current.thread_id, expected_revision=current.revision,
+                checkpoint_id=f"conversation:{turn.message_id}:memory-{suffix}",
+                phase=f"memory_{suffix}", status="completed", event_type=event_type,
+                occurred_at=self._timestamp(turn.occurred_at), data=data,
             )
         except CheckpointConflict:
-            for event in reversed(self._timeline.events(completed.thread_id)):
-                if event.event_type != "MEMORY_RETAIN_SKIPPED":
-                    continue
-                payload = event.payload
-                durable = payload.get("data") if isinstance(payload, dict) else None
-                if durable == data:
-                    return self._timeline.load(completed.thread_id)
-            raise ConversationConflict(
-                "memory retention refusal raced without a matching event"
-            ) from None
+            if recorded(raced=True):
+                return self._timeline.load(thread_id)
+            operation = "commit" if reason is None else "refusal"
+            raise ConversationConflict(f"memory retention {operation} raced without a matching event") from None
 
     @staticmethod
     def _thread_id(turn: ConversationTurn) -> str:
@@ -789,60 +642,12 @@ class PostgresConversationJournal(PostgresScopedRole):
                 )
                 .order_by(operational_events.c.sequence)
             ).all()
-            rows = []
-            for row in candidates:
-                value = row.payload.get("data") if isinstance(row.payload, dict) else None
-                durable_principal = (
-                    value.get("principal_id") if isinstance(value, dict) else None
-                )
-                if (
-                    isinstance(durable_principal, str)
-                    and hashlib.sha256(durable_principal.encode("utf-8")).hexdigest()
-                    == principal_sha256
-                ):
-                    rows.append(row)
-            if not rows:
-                raise ConversationConflict("conversation erasure target does not exist")
-
-            existing: dict[str, Any] | None = None
-            redacted = 0
-            for row in rows:
-                payload = dict(row.payload)
-                value = payload.get("data")
-                if not isinstance(value, dict):
-                    raise ConversationConflict("conversation erasure target is malformed")
-                old_erasure = value.get("content_erasure")
-                if "text" not in value:
-                    if isinstance(old_erasure, dict):
-                        if existing is None:
-                            existing = old_erasure
-                        elif existing != old_erasure:
-                            raise ConversationConflict(
-                                "conversation erasure proofs differ within one exchange"
-                            )
-                        continue
-                    if "content_compaction" not in value:
-                        raise ConversationConflict(
-                            "conversation content disappeared without an erasure proof"
-                        )
-                    self._require_compacted_content(value)
-                    if canonical_sha256(payload) != bytes(row.payload_sha256).hex():
-                        raise ConversationConflict("compacted conversation payload hash differs")
-                if old_erasure is not None:
-                    raise ConversationConflict(
-                        "conversation text and erasure proof coexist"
-                    )
-                redacted_data = dict(value)
-                redacted_data.pop("text", None)
-                redacted_data.pop("text_sha256", None)
-                redacted_data["content_erasure"] = erasure
+            changes, existing = _actions().journal_redact(self, candidates, erasure)
+            for row, payload, redacted_data in changes:
                 if not redact_event(connection, row, payload, redacted_data):
                     raise ConversationConflict("conversation erasure target vanished")
-                redacted += 1
-
+            redacted = len(changes)
             if redacted == 0:
-                if existing is None:
-                    raise ConversationConflict("conversation erasure proof is missing")
                 return ConversationContentErasureReceipt(
                     operation_sha256=str(existing["operation_sha256"]),
                     principal_sha256=str(existing["principal_sha256"]),

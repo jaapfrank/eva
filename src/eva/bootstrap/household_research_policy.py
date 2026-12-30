@@ -8,14 +8,15 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 from pydantic import Field, model_validator
-from eva.bootstrap.household_voice import HouseholdVoicePolicy
-from eva.bootstrap.delegated_work_provider import (
+from eva.bootstrap.household_voice import HouseholdVoicePolicy  # noqa: F401 - native policy types
+from eva.application.task_runtime import engine as native_engine
+from eva.bootstrap.delegated_work_provider import (  # noqa: F401 - native budget check
     INPUT_PRICE_USD_MICROS_PER_MILLION, OUTPUT_PRICE_USD_MICROS_PER_MILLION,
 )
 from eva.contracts.base import Version1Contract, Identifier, Sha256, Timestamp
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.delegated_work import DelegatedHouseholdResearchSpec
-from eva.contracts.runtime_budget import RuntimeResourceBudget
+from eva.contracts.runtime_budget import RuntimeResourceBudget  # noqa: F401 - native policy types
 
 
 class HouseholdResearchPolicy(Version1Contract):
@@ -83,59 +84,11 @@ class HouseholdResearchAuthority:
         current = self._policy_loader()
         budget = self._budget_loader()
         self._provider_validator()
-        voice, policy = self.voice.policy, self.policy
         clock = self.clock()
         if clock.tzinfo is None or clock.utcoffset() is None or clock.microsecond:
             raise ValueError("household research clock requires aware whole seconds")
         now = clock.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if (
-            not isinstance(voice, HouseholdVoicePolicy)
-            or not isinstance(budget, RuntimeResourceBudget)
-            or not isinstance(current, HouseholdResearchPolicy)
-            or canonical_sha256(current.model_dump(mode="json")) != self.sha256
-            or policy.household_policy_id != voice.policy_id
-            or policy.household_policy_sha256
-            != canonical_sha256(voice.model_dump(mode="json"))
-            or any(
-                getattr(policy, key) != getattr(voice, key)
-                for key in (
-                    "tenant_id",
-                    "installation_id",
-                    "household_id",
-                    "owner_principal_id",
-                    "principal_binding_id",
-                    "consent_operation_id",
-                )
-            )
-            or policy.effective_at < voice.effective_at
-            or policy.expires_at > voice.expires_at
-            or any(voice.devices.get(sat) != dev for sat, dev in policy.devices.items())
-            or (budget.tenant_id, budget.installation_id)
-            != (policy.tenant_id, policy.installation_id)
-            or policy.resource_budget_sha256 != canonical_sha256(budget.to_payload())
-            or policy.provider_configuration_sha256 != self.profile.configuration_sha256
-            or self.profile.maximum_input_tokens > budget.max_input_tokens
-            or self.profile.maximum_output_tokens > budget.max_output_tokens
-            or self.profile.maximum_tool_calls > 3
-            or self.profile.maximum_cost_usd_micros > (
-                (budget.max_input_tokens * INPUT_PRICE_USD_MICROS_PER_MILLION + 999_999) // 1_000_000
-                + (budget.max_output_tokens * OUTPUT_PRICE_USD_MICROS_PER_MILLION + 999_999) // 1_000_000
-            )
-            or self.profile.timeout_seconds != 60
-        ):
-            raise ValueError(
-                "household research authority changed or exceeds its parent"
-            )
-        active = (
-            bool(voice_active)
-            and policy.state == "enabled"
-            and policy.effective_at <= now < policy.expires_at
-        )
-        if not active and not allow_inactive:
-            raise ValueError(
-                "household research authority changed or exceeds its parent"
-            )
-        return active
+        return native_engine().household_policy_current(self, current, budget, voice_active, now, allow_inactive)
 
     def validate_device(self, satellite_id, device_id):
         self.validate_current()
@@ -159,9 +112,7 @@ class HouseholdResearchAuthority:
         self.validate_current()
         if not isinstance(spec, DelegatedHouseholdResearchSpec):
             raise ValueError("household work envelope required")
-        origin, policy = spec.origin, self.policy
         from eva.adapters.postgres.delegated_work import DelegatedWorkReleaseSelector
-        from eva.contracts.timestamps import parse_utc_timestamp
 
         retained_read = (
             not require_current_release
@@ -174,49 +125,7 @@ class HouseholdResearchAuthority:
             # Only executable source may differ; model, schema and grant pins
             # still match the current authority before any retained data leaves.
             release = replace(release, worker_program_sha256=self._release.worker_program_sha256)
-        if not retained_read and (
-            release != self._release
-            or spec.worker_profile_id != self.profile.profile_id
-            or spec.model_profile_id != self.profile.model_profile_id
-            or spec.grant.maximum_input_tokens != self.profile.maximum_input_tokens
-            or spec.grant.maximum_output_tokens != self.profile.maximum_output_tokens
-            or spec.grant.maximum_total_tokens
-            != self.profile.maximum_input_tokens + self.profile.maximum_output_tokens
-            or spec.grant.maximum_claims_before_call_start != 2
-            or spec.grant.maximum_tool_calls != self.profile.maximum_tool_calls
-            or spec.grant.maximum_cost_usd_micros
-            != self.profile.maximum_cost_usd_micros
-            or spec.grant.timeout_seconds != self.profile.timeout_seconds
-            or parse_utc_timestamp(spec.created_at) > self.clock()
-        ):
-            raise ValueError("household release or resource grant differs")
-        if parse_utc_timestamp(spec.created_at) > self.clock():
-            raise ValueError("household work creation time is in the future")
-        self.validate_device(origin.satellite_id, origin.device_id)
-        if (
-            spec.owner_principal_id != str(policy.owner_principal_id)
-            or spec.principal_binding_id != str(policy.principal_binding_id)
-            or origin.research_policy_id != policy.policy_id
-            or (not retained_read and origin.research_policy_sha256 != self.sha256)
-            or origin.household_policy_id != policy.household_policy_id
-            or origin.household_policy_sha256 != policy.household_policy_sha256
-            or (
-                origin.tenant_id,
-                origin.installation_id,
-                origin.household_id,
-                origin.consent_operation_id,
-            )
-            != (
-                policy.tenant_id,
-                policy.installation_id,
-                policy.household_id,
-                policy.consent_operation_id,
-            )
-            or spec.deadline > policy.expires_at
-            or spec.created_at < policy.effective_at
-            or (not retained_read and spec.model_profile_release_sha256 != self.profile.configuration_sha256)
-        ):
-            raise ValueError("household work differs from current authority")
+        native_engine().household_research_spec(self, spec, release, retained_read)
 
 
 def read_household_research_policy(path):

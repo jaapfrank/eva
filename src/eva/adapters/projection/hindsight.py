@@ -27,7 +27,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Protocol
@@ -47,11 +47,9 @@ from eva.application.memory_audience import (
     HouseholdConsentReference,
     TelegramGroupConsentReference,
 )
-from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
-from eva.contracts.memory import MemoryRecall, RecalledFact
-from eva.contracts.planning import ConfirmedFact
-from eva.application.preference_feedback import PrivateSources, preference_hint, without_local_adjustments
+from eva.contracts.memory import MemoryRecall
+from eva.application.preference_feedback import PrivateSources
 
 
 _RECALL_QUERY_TOKEN_LIMIT = 500
@@ -276,19 +274,6 @@ def is_verified_person_principal(principal_id: str) -> bool:
     if not normalized:
         return False
     return not normalized.startswith(_UNVERIFIED_PRINCIPAL_PREFIXES)
-
-
-def _bounded_memory_reference(reference: str) -> str:
-    """Project long stored references into Identifier without losing their source.
-
-    Audience/provenance checks must run on the original reference first. The
-    caller retains it alongside the fact; this never rewrites stored memory.
-    """
-    if len(reference) <= 192:
-        return reference
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._/@+\-=]*", reference):
-        raise HindsightProjectionProtocolError("Hindsight memory reference is invalid")
-    return "hindsight-ref:sha256:" + hashlib.sha256(reference.encode("utf-8")).hexdigest()
 
 
 class HindsightProjectionError(SemanticMemoryProviderError):
@@ -788,154 +773,11 @@ class HindsightMemoryEngine:
 
     def _with_private_sources(self, query: RecallCurrentFacts, memory: PresenceMemory) -> PresenceMemory:
         """Resolve selected sources and current typed learning on every cache hit."""
-        from eva.application.human_understanding import (
-            MAX_LEARNING_RECORDS, is_human_understanding_reference,
-            current_learning_chain,
-        )
         shield = self._private_shield if query.audience.kind == "private_person" else None
         if shield and shield():
             return self._empty_presence(query)
-        # Only a source previously resolved under current host authority is
-        # known here. A missing imported legacy reference is not deletion proof.
-        known_source_references = set()
-        for fact in memory.confirmed_facts:
-            source = (fact.value.get("original_source") or fact.value.get("source_provenance")) if isinstance(fact.value, dict) else None
-            if isinstance(source, dict) and all(isinstance(source.get(key), str)
-                    for key in ("principal_id", "source_ref", "evidence_ref")):
-                known_source_references.add((source["principal_id"], source["source_ref"], source["evidence_ref"]))
-        facts = tuple(fact.model_copy(update={"value": {
-            key: value for key, value in fact.value.items()
-            if key not in {"original_source", "source_provenance", "learning_context", "observation_sources"}
-        }}) if isinstance(fact.value, dict) else fact for fact in memory.confirmed_facts)
-        primary_references, references, observation_references = [], [], {}
-        for fact in facts:
-            provenance = fact.value.get("reference_provenance", {}) if isinstance(fact.value, dict) else {}
-            primary = (fact.subject, provenance.get("source_ref", fact.source_ref),
-                       provenance.get("evidence_ref", fact.evidence_ref))
-            primary_references.append(primary)
-            if (fact.predicate == "memory.observation"
-                    and not is_human_understanding_reference(primary[2])):
-                items = fact.value.get("observation_source_refs", []) if isinstance(fact.value, dict) else []
-                complete = tuple((item["principal_id"], item["source_ref"], item["evidence_ref"])
-                    for item in items if isinstance(item, dict) and all(
-                        isinstance(item.get(key), str) and 0 < len(item[key]) <= 1024
-                        for key in ("principal_id", "source_ref", "evidence_ref"))) if isinstance(items, list) else ()
-                if (not isinstance(items, list) or not 1 <= len(complete) <= 3
-                        or len(complete) != len(items) or len(set(complete)) != len(complete)
-                        or primary not in complete):
-                    complete = ()
-                observation_references[fact.fact_id] = complete
-                references.extend(complete)
-            else:
-                references.append(primary)
-        available, hint = {}, None
-        sources_resolved = False
-        if self._private_source_resolver is not None and query.audience.kind == "private_person":
-            try:
-                resolved = self._private_source_resolver(query, tuple(dict.fromkeys(references)))
-                sources = resolved.documents if isinstance(resolved, PrivateSources) else resolved
-                if len(sources) > 3 + MAX_LEARNING_RECORDS:
-                    raise HindsightProjectionProtocolError("original and learning source count differs")
-                principals = self._private_recall_principals(query)
-                ordinary_sources = 0
-                for item in without_local_adjustments(sources):
-                    reference = (item["principal_id"], item["source_ref"], item["evidence_ref"])
-                    learning = is_human_understanding_reference(reference[2])
-                    if not learning:
-                        ordinary_sources += 1
-                    compacted = item.get("raw_state") == "compacted"
-                    if compacted:
-                        if (item.get("text") is not None or item.get("truncated") is not False
-                                or not isinstance(item.get("content_sha256"), str)
-                                or not re.fullmatch(r"[0-9a-f]{64}", item["content_sha256"])):
-                            raise HindsightProjectionProtocolError("compacted source provenance differs")
-                        _canonical_timestamp(item.get("compacted_at"))
-                    if (ordinary_sources > 3 or (reference not in references and not learning)
-                            or reference[0] not in principals or item["project_id"] != query.project_id
-                            or (not compacted and (not isinstance(item["text"], str)
-                                or not item["text"] or len(item["text"]) > 4096))
-                            or type(item["truncated"]) is not bool
-                            or not isinstance(item["occurred_at"], str)):
-                        raise HindsightProjectionProtocolError("original source scope differs")
-                    _canonical_timestamp(item["occurred_at"])
-                    available[reference] = item
-                if isinstance(resolved, PrivateSources):
-                    hint = preference_hint(query, resolved.exchanges, principals)
-                sources_resolved = True
-            except Exception:
-                _LOGGER.debug("Original private memory sources unavailable")
-                available = {}
-        # A different selected fact may already have consumed its primary source.
-        # Derived observations still require every contribution, on every cache hit.
-        observation_available = dict(available)
-        enriched, excluded, used_learning, learning_records = [], dict(memory.recall.excluded_reasons), set(), set()
-
-        def learning_value(reference, source):
-            context = current_learning_chain(reference, source)
-            head = context["records"][0]
-            key = (reference[0], head["source_ref"], head["evidence_ref"])
-            records = {(reference[0], item["source_ref"], item["evidence_ref"]) for item in context["records"]}
-            if key in used_learning or len(learning_records | records) > MAX_LEARNING_RECORDS:
-                raise ValueError("learning context duplicate or limit")
-            used_learning.add(key)
-            learning_records.update(records)
-            return {"text":head["record"]["interpretation"], "semantic_trust":"model_inference_unconfirmed",
-                "learning_context":context, "source_observed_at":head["record"]["recorded_at"]}
-
-        for fact, reference in zip(facts, primary_references, strict=True):
-            learning = is_human_understanding_reference(reference[2])
-            if (query.audience.kind == "private_person" and sources_resolved
-                    and not learning and fact.fact_id not in observation_references
-                    and reference in known_source_references and reference not in observation_available):
-                excluded[fact.fact_id] = "known_source_unavailable"
-                continue
-            if fact.fact_id in observation_references and query.audience.kind == "private_person":
-                contributing = observation_references[fact.fact_id]
-                if not contributing or any(item not in observation_available for item in contributing):
-                    excluded[fact.fact_id] = "observation_source_unavailable"
-                    continue
-                # Shared observations use their existing audience/mandate checks;
-                # private observations additionally require current PG sources.
-                fact = fact.model_copy(update={"value": {**fact.value,
-                    "observation_sources": [observation_available[item] for item in contributing]}})
-                source = observation_available[reference]
-            else:
-                source = available.get(reference) if learning else available.pop(reference, None)
-            if learning:
-                try:
-                    value = learning_value(reference, source)
-                except (ValueError, TypeError, KeyError):
-                    excluded[fact.fact_id] = "learning_source_unavailable"
-                    continue
-                # Consolidation text never replaces the exact provisional record.
-                fact = fact.model_copy(update={"trust":"host_policy", "value":{**fact.value, **value}})
-            if source is not None and isinstance(fact.value, dict):
-                key = "source_provenance" if source.get("raw_state") == "compacted" else "original_source"
-                fact = fact.model_copy(update={"value":{**fact.value, key: source}})
-            enriched.append(fact)
-        # These are current host-validated outbox sources, not additional semantic
-        # facts or a second store. Exact typed references remain available even
-        # when Hindsight selected only ordinary conversation facts or nothing.
-        added = []
-        for reference, source in sorted(available.items(), key=lambda row: (row[1]["occurred_at"], row[0]), reverse=True):
-            if not is_human_understanding_reference(reference[2]) or len(enriched) >= query.maximum_facts:
-                continue
-            try:
-                value = learning_value(reference, source)
-            except (ValueError, TypeError, KeyError):
-                continue
-            fact_id = "learning-source:" + canonical_sha256(list(reference))
-            enriched.append(ConfirmedFact(fact_id=fact_id, subject=reference[0], predicate="memory.observation",
-                value={**value,"original_source":source}, source_ref=reference[1], evidence_ref=reference[2],
-                observed_at=value["source_observed_at"], trust="host_policy"))
-            added.append(RecalledFact(rank=1,fact_id=fact_id,source_event_ids=[reference[1]],
-                trust="model_inference_unconfirmed",ranking_reason="current_scoped_learning_source"))
-        ids = {fact.fact_id for fact in enriched}
-        selected = [item.model_copy(update={"rank":rank}) for rank,item in enumerate(
-            [item for item in memory.recall.selected if item.fact_id in ids] + added, start=1)]
-        recall = memory.recall.model_copy(update={"selected":selected,"excluded_reasons":excluded,
-            "admitted_fact_ids_sha256":canonical_sha256(sorted(ids))}) if added or len(enriched) != len(facts) else memory.recall
-        current = replace(memory, recall=recall, confirmed_facts=tuple(enriched), preference_hint=hint,
+        recall, facts, hint = engine().retention_private(self, query, memory)
+        current = replace(memory, recall=recall, confirmed_facts=facts, preference_hint=hint,
             style_mirror=(None if self._private_source_resolver is not None
                 and query.audience.kind == "private_person" else memory.style_mirror))
         if self._development_projection is not None:
@@ -973,65 +815,8 @@ class HindsightMemoryEngine:
     def _recall_query_variants(
         query_text: str, *, query_purpose: str | None = None
     ) -> tuple[str, ...]:
-        """Extract candidate topic anchors from the full query in parallel.
-
-        Each outgoing variant is bounded separately at the HTTP boundary.
-
-        Dense retrieval can bury a unique Dutch place, person, or device name under
-        the rest of a natural sentence. The longest remaining topic words are sent
-        as independent semantic queries and fused with the full-sentence result.
-        Grammatical and conversational verbs remain in the full query. Anchors never encode
-        a scenario or an answer and therefore remain connector- and persona-neutral.
-        """
-
-        if _BOUND_QUERY_MARKER in query_text:
-            bound = query_text.rsplit(_BOUND_QUERY_MARKER, 1)[1]
-            variants = [query_text]
-            seen = {query_text.casefold()}
-            for part in re.split(r"[,;\n]+", bound):
-                anchor = part.strip(" .:-")
-                key = anchor.casefold()
-                if not anchor or key in seen:
-                    continue
-                seen.add(key)
-                variants.append(anchor)
-                if len(variants) >= 5:
-                    break
-            return tuple(variants)
-
-        if _PLANNED_QUERY_MARKER in query_text:
-            planned = query_text.split(_PLANNED_QUERY_MARKER, 1)[1]
-            variants = [query_text]
-            seen = {query_text.casefold()}
-            for part in re.split(r"[,;\n]+", planned):
-                concept = part.strip(" .:-")
-                key = concept.casefold()
-                if not concept or key in seen:
-                    continue
-                seen.add(key)
-                variants.append(concept)
-                if len(variants) >= 7:
-                    break
-            return tuple(variants)
-
-        # Broad private orientation asks for a relationship between needs,
-        # interests and context, not each longest word independently. Reranker
-        # scores from unrelated queries are not calibrated against one another.
-        # Explicit host-bound/model-planned concepts above remain intentional.
-        if query_purpose == "private_opportunity_review":
-            return (query_text,)
-
-        unique: dict[str, str] = {}
-        for match in _ANCHOR_TOKEN.finditer(query_text):
-            token = match.group(0)
-            if token.casefold() in _IMPLICIT_ANCHOR_NON_TOPICS:
-                continue
-            unique.setdefault(token.casefold(), token)
-        anchors = sorted(unique.values(), key=lambda value: -len(value))[:3]
-        # A one-word query is already its own lexical anchor. Keep every
-        # distinct variant without repeating identical semantic retrieval.
-        return (query_text, *(anchor for anchor in anchors
-                              if anchor.casefold() != query_text.casefold()))
+        """Rank lexical anchors only when no explicit concepts were requested."""
+        return engine().retention_variants(query_text, query_purpose)
 
     def _recall_response(
         self,
@@ -1070,57 +855,9 @@ class HindsightMemoryEngine:
                 },
             },
         )
-        results = response.get("results")
-        if not isinstance(results, list):
-            raise HindsightProjectionProtocolError(
-                "Hindsight recall response has no result list"
-            )
-        if not all(isinstance(item, dict) for item in results):
-            raise HindsightProjectionProtocolError(
-                "Hindsight recall result is not an object"
-            )
-        source_facts = response.get("source_facts")
-        if source_facts is None:
-            source_facts = {}
-        if not isinstance(source_facts, dict):
-            raise HindsightProjectionProtocolError(
-                "Hindsight recall source facts are invalid"
-            )
-        enriched: list[dict[str, Any]] = []
-        for item in results:
-            copied = dict(item)
-            copied.pop("_eva_source_metadata", None)
-            copied.pop("_eva_observation_source_refs", None)
-            copied["_eva_memory_project_id"] = memory_project_id
-            copied["_eva_memory_observation_binding_sha256"] = (
-                memory_observation_binding_sha256
-            )
-            # The response-wide flag means some map entries were omitted, not
-            # that every observation is incomplete. Validate every referenced
-            # source below; complete observations retain their own authority.
-            if copied.get("type") == "observation":
-                from eva.application.human_understanding import is_human_understanding_reference
-                source_ids = copied.get("source_fact_ids", [])
-                if not isinstance(source_ids, list) or not all(isinstance(value, str) for value in source_ids):
-                    continue
-                origins = [source.get("metadata", {}) if isinstance(source, dict) else {}
-                           for source in (source_facts.get(source_id) for source_id in source_ids)] if isinstance(source_ids, list) else []
-                learning = [metadata for metadata in origins if isinstance(metadata, dict)
-                            and is_human_understanding_reference(metadata.get("evidence_ref"))]
-                if learning and (len(learning) != len(source_ids) or len({
-                        (metadata.get("source_ref"), metadata.get("evidence_ref"))
-                        for metadata in learning}) != 1):
-                    continue
-                candidates = self._observation_source_candidates(copied, source_facts)
-                if candidates is not None:
-                    copied["_eva_source_metadata"] = max(candidates, key=lambda row: row[0])[1]
-                    copied["_eva_observation_source_refs"] = [
-                        {key: metadata[key] for key in ("principal_id", "source_ref", "evidence_ref")}
-                        for _timestamp, metadata in candidates]
-                elif learning:
-                    continue
-            enriched.append(copied)
-        return enriched
+        return engine().retention_response(
+            self, response, memory_project_id, memory_observation_binding_sha256
+        )
 
     @staticmethod
     def _observation_source_metadata(
@@ -1144,8 +881,6 @@ class HindsightMemoryEngine:
         allowed_statuses: frozenset[int] = frozenset(),
     ) -> tuple[int, dict[str, Any]]:
         data = None
-        if method == "POST" and path.endswith("/memories/recall") and body is not None:
-            body = {**body, "query": _bounded_recall_query(body["query"])}
         if body is not None:
             data = json.dumps(
                 body,
@@ -1442,11 +1177,6 @@ class HindsightMemoryEngine:
             "die blijven in het gewone geheugen. Geen kopjes of lijst."
         )
 
-        def trigger_matches(value: object) -> bool:
-            return isinstance(value, dict) and all(
-                value.get(key) == expected for key, expected in trigger.items()
-            )
-
         status, existing = self._request(
             "GET",
             f"/v1/default/banks/{bank_id}/mental-models/{mental_model_id}"
@@ -1460,159 +1190,43 @@ class HindsightMemoryEngine:
             except HindsightProjectionProtocolError:
                 # An invalid old derivative may still be repaired by this reflection.
                 pass
-        if status == 404:
-            _, created = self._request(
-                "POST",
-                f"/v1/default/banks/{bank_id}/mental-models",
-                {
-                    "id": mental_model_id,
-                    "max_tokens": 320,
-                    "name": "Eva communication style mirror",
-                    "source_query": source_query,
-                    "tags": reflection_tags,
-                    "trigger": trigger,
-                },
-            )
-            operation_id = created.get("operation_id")
-            if not isinstance(operation_id, str) or not operation_id:
-                raise HindsightProjectionProtocolError(
-                    "Hindsight did not queue background reflection"
-                )
-            disposition: Literal["created", "refreshed"] = "created"
+        runtime = engine()
+        disposition, operation_id = runtime.retention_reflection(
+            self, bank_id, mental_model_id, status, existing, trigger,
+            source_query, reflection_tags, use_cross_channel_style_tags,
+        )
+        unchanged = operation_id is None
+        if unchanged:
+            operation_id = f"noop-unchanged:{uuid4()}"
         else:
-            if existing.get("id") != mental_model_id or not isinstance(
-                existing.get("trigger"), dict
-            ):
-                raise HindsightProjectionProtocolError(
-                    "Hindsight mental model metadata is invalid"
-                )
-            existing_tags_raw = existing.get("tags")
-            existing_tags = (
-                sorted(t for t in existing_tags_raw if isinstance(t, str))
-                if isinstance(existing_tags_raw, list)
-                else []
-            )
-            tags_differ = use_cross_channel_style_tags and existing_tags != reflection_tags
-            config_changed = (
-                not trigger_matches(existing["trigger"])
-                or existing.get("source_query") != source_query
-                or tags_differ
-            )
-            if config_changed:
-                patch_body: dict[str, Any] = {
-                    "trigger": trigger,
-                    "source_query": source_query,
-                }
-                if use_cross_channel_style_tags:
-                    patch_body["tags"] = reflection_tags
-                _, updated = self._request(
-                    "PATCH",
-                    f"/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
-                    patch_body,
-                )
-                updated_tags_raw = updated.get("tags")
-                updated_tags = (
-                    sorted(t for t in updated_tags_raw if isinstance(t, str))
-                    if isinstance(updated_tags_raw, list)
-                    else []
-                )
-                if (
-                    updated.get("id") != mental_model_id
-                    or not trigger_matches(updated.get("trigger"))
-                    or updated.get("source_query") != source_query
-                    or (use_cross_channel_style_tags and updated_tags != reflection_tags)
-                ):
-                    raise HindsightProjectionProtocolError(
-                        "Hindsight did not apply the admitted reflection configuration"
-                    )
-            if (
-                self._skip_unchanged_reflections
-                and not config_changed
-                and self._is_mental_model_up_to_date(existing, bank_id, mental_model_id)
-            ):
-                noop_source_digest = None
-                noop_after_digest = None
-                noop_source_count = 0
-                if before_content is not None:
-                    ref_resp = existing.get("reflect_response")
-                    based_on_map = ref_resp.get("based_on") if isinstance(ref_resp, dict) else None
-                    if isinstance(based_on_map, dict):
-                        noop_source_digest = hashlib.sha256(
-                            json.dumps(
-                                based_on_map,
-                                sort_keys=True,
-                                separators=(",", ":"),
-                                ensure_ascii=False,
-                                allow_nan=False,
-                            ).encode("utf-8")
-                        ).hexdigest()
-                        noop_source_count = sum(
-                            len(items) for items in based_on_map.values() if isinstance(items, list)
-                        )
-                        if noop_source_count > 0:
-                            noop_after_digest = hashlib.sha256(before_content.encode("utf-8")).hexdigest()
-                with self._cache_lock:
-                    self._settled_reflection_gen[(bank_id, mental_model_id)] = (
-                        self._retain_generation_by_bank.get(bank_id, 0)
-                    )
-                return BackgroundReflectionReceipt(
-                    bank_id,
-                    mental_model_id,
-                    "refreshed",
-                    f"noop-unchanged:{uuid4()}",
-                    before_content_sha256=(
-                        None
-                        if before_content is None
-                        else hashlib.sha256(before_content.encode("utf-8")).hexdigest()
-                    ),
-                    after_content_sha256=noop_after_digest,
-                    source_evidence_sha256=noop_source_digest,
-                    source_fact_count=noop_source_count,
-                    observation_error_type=None,
-                )
-            _, refreshed = self._request(
-                "POST",
-                f"/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/refresh",
-            )
-            operation_id = refreshed.get("operation_id")
-            if not isinstance(operation_id, str) or not operation_id:
-                raise HindsightProjectionProtocolError(
-                    "Hindsight did not queue the admitted background reflection"
-                )
-            disposition = "refreshed"
-        assert operation_id is not None
-        self._wait_for_operation(bank_id, operation_id)
+            self._wait_for_operation(bank_id, operation_id)
         with self._cache_lock:
             self._settled_reflection_gen[(bank_id, mental_model_id)] = (
                 self._retain_generation_by_bank.get(bank_id, 0)
             )
-        after_digest = source_digest = observation_error_type = None
-        source_fact_count = 0
-        try:
-            _, final = self._request(
-                "GET",
-                f"/v1/default/banks/{bank_id}/mental-models/{mental_model_id}?detail=full",
+        observation_error_type = None
+        if unchanged:
+            after_digest, source_digest, source_fact_count = runtime.retention_evidence(
+                existing, before_content
             )
-            after_content = self._style_mirror_content(final, mental_model_id)
-            if after_content is not None:
-                based_on = final["reflect_response"]["based_on"]
-                source_digest = hashlib.sha256(json.dumps(
-                    based_on, sort_keys=True, separators=(",", ":"),
-                    ensure_ascii=False, allow_nan=False,
-                ).encode("utf-8")).hexdigest()
-                source_fact_count = sum(
-                    len(items) for items in based_on.values() if isinstance(items, list)
+        else:
+            try:
+                _, final = self._request(
+                    "GET",
+                    f"/v1/default/banks/{bank_id}/mental-models/{mental_model_id}?detail=full",
                 )
-                after_digest = hashlib.sha256(after_content.encode("utf-8")).hexdigest()
-        except Exception as error:
-            # Reflection already settled: missing readback must not trigger another one.
-            after_digest = source_digest = None
-            source_fact_count = 0
-            error_type = type(error)
-            observation_error_type = hashlib.sha256(
-                f"{error_type.__module__}.{error_type.__qualname__}".encode("utf-8")
-            ).hexdigest()
-        self._maybe_schedule_person_card_refresh(tenant_id, installation_id, force=True)
+                after_digest, source_digest, source_fact_count = runtime.retention_evidence(
+                    final, self._style_mirror_content(final, mental_model_id)
+                )
+            except Exception as error:
+                # Readback may fail after settlement. Never replay a completed job.
+                after_digest = source_digest = None
+                source_fact_count = 0
+                kind = type(error)
+                observation_error_type = hashlib.sha256(
+                    f"{kind.__module__}.{kind.__qualname__}".encode("utf-8")
+                ).hexdigest()
+            self._maybe_schedule_person_card_refresh(tenant_id, installation_id, force=True)
         return BackgroundReflectionReceipt(
             bank_id, mental_model_id, disposition, operation_id,
             before_content_sha256=(None if before_content is None else
@@ -1640,29 +1254,7 @@ class HindsightMemoryEngine:
     @staticmethod
     def _style_mirror_content(response: dict[str, Any], mental_model_id: str) -> str | None:
         """Return precisely the grounded, stripped content admitted to Presence."""
-        if response.get("id") != mental_model_id:
-            raise HindsightProjectionProtocolError(
-                "Hindsight style mirror identity differs"
-            )
-        content = response.get("content")
-        reflected = response.get("reflect_response")
-        based_on = reflected.get("based_on") if isinstance(reflected, dict) else None
-        if not isinstance(based_on, dict) or not any(
-            isinstance(items, list) and items for items in based_on.values()
-        ):
-            return None
-        if (
-            not isinstance(content, str)
-            or not content.strip()
-            or len(content.encode("utf-8")) > 4_096
-        ):
-            raise HindsightProjectionProtocolError(
-                "Hindsight style mirror content is invalid"
-            )
-        stripped = content.strip()
-        if stripped.rstrip(".") == "Geen onderbouwde communicatievoorkeuren bekend":
-            return None
-        return stripped
+        return engine().retention_style(response, mental_model_id)
 
     def _conversation_item(
         self,
@@ -1671,69 +1263,9 @@ class HindsightMemoryEngine:
         _ensure_bank: bool = True,
         _enrich_context: bool = True,
     ) -> tuple[str, dict[str, Any]]:
-        extra_style_tags: list[str] = []
-        if document.audience.kind == "private_person":
-            audience_tag = self._person_tag(document.principal_id)
-            audience_metadata: dict[str, str] = {}
-        elif document.audience.kind == "household":
-            if not self._household_admitted(document.audience):
-                raise HindsightMemoryScopeError("household memory mandate is not active and exact")
-            assert document.audience.household_id is not None
-            assert document.audience.household_consent_ref is not None
-            audience_tag = self._household_tag(document.audience.household_id)
-            if is_verified_person_principal(document.principal_id):
-                extra_style_tags.append(self._style_scope_tag(document.principal_id))
-            audience_metadata = {
-                "audience_id": document.audience.audience_id,
-                "audience_kind": "household",
-                "household_id": document.audience.household_id,
-                "consent_operation_id": document.audience.household_consent_ref.operation_id,
-            }
-        else:
-            consent_ref = self._require_active_group_audience(document.audience)
-            assert document.audience.group_chat_id is not None
-            group_prefix = f"telegram:{document.audience.group_chat_id}:"
-            if (
-                document.conversation_id
-                != f"telegram:{document.audience.group_chat_id}"
-                or not document.document_id.startswith(group_prefix)
-                or not document.source_ref.startswith(group_prefix)
-                or not document.evidence_ref.startswith(group_prefix)
-            ):
-                raise HindsightMemoryScopeError(
-                    "Telegram group memory document is not bound to its group"
-                )
-            audience_tag = self._group_tag(document.audience.group_chat_id)
-            audience_metadata = {
-                "audience_id": document.audience.audience_id,
-                "audience_kind": document.audience.kind,
-                "consent_operation_id": consent_ref.operation_id,
-                "group_chat_id": document.audience.group_chat_id,
-            }
-        observation_binding_sha256: str | None = None
-        if document.evidence_ref.startswith(_OBSERVATION_EVIDENCE_PREFIX):
-            observation_binding_sha256 = document.evidence_ref.removeprefix(
-                _OBSERVATION_EVIDENCE_PREFIX
-            )
-            if not _SHA256.fullmatch(observation_binding_sha256):
-                raise HindsightMemoryScopeError(
-                    "observation memory evidence binding is invalid"
-                )
-        partition = (
-            self._observation_partition(
-                document.installation_id, observation_binding_sha256
-            )
-            if observation_binding_sha256 is not None
-            else (
-                document.installation_id
-                if document.project_id is None
-                else self._project_partition(
-                    document.installation_id, document.project_id
-                )
-            )
-        )
-        bank_id = (self.ensure_bank(document.tenant_id, partition) if _ensure_bank
-                   else self._bank_id(document.tenant_id, partition))
+        return engine().retention_item(self, document, _ensure_bank, _enrich_context)
+
+    def _exchange_context(self, document: ConversationMemoryDocument, _enrich_context: bool) -> str:
         context_text = "Eva conversation and experience memory"
         if (
             _enrich_context
@@ -1750,42 +1282,7 @@ class HindsightMemoryEngine:
                     )
             except Exception:
                 _LOGGER.debug("Exchange context enrichment skipped", exc_info=True)
-        item = {
-            "content": document.content,
-            "timestamp": document.occurred_at,
-            "context": context_text,
-            "document_id": document.document_id,
-            "update_mode": "replace",
-            "metadata": {
-                "conversation_id": document.conversation_id,
-                **audience_metadata,
-                "evidence_ref": document.evidence_ref,
-                "installation_id": document.installation_id,
-                "principal_id": document.principal_id,
-                **(
-                    {}
-                    if observation_binding_sha256 is None
-                    else {"observation_binding_sha256": observation_binding_sha256}
-                ),
-                **(
-                    {}
-                    if document.project_id is None
-                    else {"project_id": document.project_id}
-                ),
-                "privacy_class": document.privacy_class,
-                **(
-                    {}
-                    if document.retention_until is None
-                    else {"retention_until": document.retention_until}
-                ),
-                "source_ref": document.source_ref,
-                "trust": document.trust,
-                "selection_policy": "later-useful-knowledge-v2",
-            },
-            "tags": ["eva-memory", audience_tag, *extra_style_tags],
-            "observation_scopes": [[audience_tag]],
-        }
-        return bank_id, item
+        return context_text
 
     def retain_conversations(
         self, documents: tuple[ConversationMemoryDocument, ...]
@@ -1795,28 +1292,9 @@ class HindsightMemoryEngine:
         Every item keeps its own stable document, source, trust and person tags.
         No receipt is returned before the whole asynchronous batch completes.
         """
-        if not documents or len(documents) > 64:
-            raise HindsightMemoryScopeError("memory batch must contain 1..64 documents")
-        scopes = {(d.tenant_id, d.installation_id, d.principal_id) for d in documents}
-        if (len(scopes) != 1 or any(d.audience.kind != "private_person" for d in documents)
-                or len({d.document_id for d in documents}) != len(documents)
-                or sum(len(d.content.encode("utf-8")) for d in documents) > 1_048_576):
-            raise HindsightMemoryScopeError("memory batch differs in private scope or exceeds its budget")
-        prepared = tuple(self._conversation_item(document) for document in documents)
-        if len({bank for bank, _ in prepared}) != 1:
-            raise HindsightMemoryScopeError("memory batch spans different banks")
-        bank_id = prepared[0][0]
-        items = [item for _, item in prepared]
-        _, response = self._request("POST", f"/v1/default/banks/{bank_id}/memories", {
-            "items": items, "async": True,
-            "operation_id": str(uuid5(NAMESPACE_URL, "EvaMemoryBatchRetain/v1:" + canonical_sha256([bank_id, items]))),
-        })
-        operation_id = response.get("operation_id")
-        if (response.get("success") is not True or response.get("items_count") != len(documents)
-                or response.get("async") is not True or not isinstance(operation_id, str)
-                or not operation_id):
-            raise HindsightProjectionProtocolError("Hindsight did not acknowledge the exact memory batch")
-        self._wait_for_operation(bank_id, operation_id, retry_existing_failure=True)
+        runtime = engine()
+        bank_id, request = runtime.retention_prepare(self, documents, "import")
+        runtime.retention_send(self, bank_id, request, "import")
         with self._cache_lock:
             self._fast_presence_generation += 1
             self._fast_presence_cache.clear()
@@ -1838,47 +1316,8 @@ class HindsightMemoryEngine:
         existing native lifecycle. This never changes bank defaults or deletes
         source/derived memory. Eva's journal/outbox remains source authority.
         """
-        strategy = "eva-ordinary-dream-v1"
-        sorted_docs = engine().memory_dream_documents(documents)
-        base_prepared = tuple(
-            self._conversation_item(d, _ensure_bank=False, _enrich_context=False)
-            for d in sorted_docs
-        )
-        if len({bank for bank, _ in base_prepared}) != 1:
-            raise HindsightMemoryScopeError("dream batch spans different banks")
-        bank_id = base_prepared[0][0]
-        base_items: list[Any] = [
-            {**original, "strategy": strategy, "metadata": {**original["metadata"], "retention_mode": "dream"}}
-            for _, original in base_prepared
-        ]
-        items: list[Any]
-        if self._exchange_context_resolver is not None:
-            enriched_prepared = tuple(
-                self._conversation_item(d, _ensure_bank=False, _enrich_context=True)
-                for d in sorted_docs
-            )
-            items = [
-                {**original, "strategy": strategy, "metadata": {**original["metadata"], "retention_mode": "dream"}}
-                for _, original in enriched_prepared
-            ]
-            if len(canonical_json_bytes(items)) > 262_144:
-                items = base_items
-        else:
-            items = base_items
-        if len(canonical_json_bytes(items)) > 262_144:
-            raise HindsightMemoryScopeError("dream batch serialized items exceed 256 KiB")
-
-        hash_payload: list[Any] = [bank_id, base_items]
-        operation_id = str(uuid5(
-            NAMESPACE_URL, "EvaDreamMemoryBatchRetain/v1:" + canonical_sha256(hash_payload),
-        ))
-        request: dict[str, Any] = {"items": items, "async": True, "operation_id": operation_id}
-        if len(canonical_json_bytes(request)) > 262_144:
-            if items is not base_items:
-                request = {"items": base_items, "async": True, "operation_id": operation_id}
-            if len(canonical_json_bytes(request)) > 262_144:
-                raise HindsightMemoryScopeError("dream batch serialized request exceeds 256 KiB")
-        return bank_id, request
+        runtime = engine()
+        return runtime.retention_prepare(self, runtime.memory_dream_documents(documents), "dream")
 
     def document_retention_address(self, document: ConversationMemoryDocument) -> tuple[str, str]:
         """Validate a native deletion address without retaining or creating a bank."""
@@ -1938,23 +1377,8 @@ class HindsightMemoryEngine:
         with self._cache_lock:
             self._fast_presence_generation += 1
             self._fast_presence_cache.clear()
-        metadata = completed.get("result_metadata")
-        if (not isinstance(metadata, dict)
-                or type(metadata.get("unit_ids_count")) is not int
-                or metadata["unit_ids_count"] < 0
-                or type(metadata.get("extraction_errors_count")) is not int
-                or metadata["extraction_errors_count"] != 0):
-            raise HindsightProjectionProtocolError("Hindsight dream batch has no clean measured outcome")
-        counts_raw = {item["document_id"]: self._dream_document_count(bank_id, item, allow_absent=False)
-                      for item in request["items"]}
-        counts: dict[str, int] = {}
-        for doc_key, c_val in counts_raw.items():
-            if type(c_val) is not int:
-                raise HindsightProjectionProtocolError("Hindsight dream document count missing")
-            counts[doc_key] = c_val
-        if sum(counts.values()) != metadata["unit_ids_count"]:
-            raise HindsightProjectionProtocolError("Hindsight dream document counts differ from batch outcome")
-        if metadata["unit_ids_count"] > 0:
+        counts, selected = engine().retention_counts(self, bank_id, request, completed)
+        if selected:
             with self._cache_lock:
                 self._retain_generation_by_bank[bank_id] = self._retain_generation_by_bank.get(bank_id, 0) + 1
             self._maybe_schedule_person_card_refresh(
@@ -2030,64 +1454,17 @@ class HindsightMemoryEngine:
         for item in request["items"]:
             self._dream_document_count(bank_id, item, allow_absent=True)
         self._ensure_dream_strategy(bank_id)
-        _, response = self._request("POST", f"/v1/default/banks/{bank_id}/memories", request)
-        if (response.get("success") is not True or response.get("bank_id") != bank_id
-                or type(response.get("items_count")) is not int
-                or response["items_count"] != len(documents) or response.get("async") is not True
-                or response.get("operation_id") != request["operation_id"]):
-            raise HindsightProjectionProtocolError("Hindsight did not acknowledge the exact dream batch")
-        completed = self._wait_for_operation(bank_id, request["operation_id"], retry_existing_failure=True)
+        _, completed = engine().retention_send(self, bank_id, request, "dream")
         return self._dream_receipts(documents, bank_id, request, completed)
 
     def retain_conversation(
         self, document: ConversationMemoryDocument
     ) -> MemoryRetentionReceipt:
         """Upsert one source using Hindsight's native replace/idempotency model."""
-        bank_id, item = self._conversation_item(document)
-        expected_operation_id = str(uuid5(
-            NAMESPACE_URL, "EvaMemoryRetain/v2:" + canonical_sha256([bank_id, item]),
-        ))
-        _, response = self._request(
-            "POST",
-            f"/v1/default/banks/{bank_id}/memories",
-            {
-                "items": [item],
-                "async": True,
-                # Hindsight replays an existing operation before examining its
-                # content. Bind retries to the complete source revision, not
-                # just the document ID, or an edit silently retains old memory.
-                "operation_id": expected_operation_id,
-            },
-        )
-        operation_id = response.get("operation_id")
-        if (
-            response.get("success") is not True
-            or response.get("items_count") != 1
-            or response.get("async") is not True
-            or operation_id != expected_operation_id
-        ):
-            raise HindsightProjectionProtocolError(
-                "Hindsight did not acknowledge exactly one memory document"
-        )
-        completed = self._wait_for_operation(bank_id, operation_id, retry_existing_failure=True)
-        metadata = completed.get("result_metadata")
-        selected_count = None
-        extraction_errors = None
-        if isinstance(metadata, dict):
-            for key in ("unit_ids_count", "extraction_errors_count"):
-                value = metadata.get(key)
-                if value is not None and (type(value) is not int or value < 0):
-                    raise HindsightProjectionProtocolError("Hindsight selection counts are invalid")
-            selected_count = metadata.get("unit_ids_count")
-            extraction_errors = metadata.get("extraction_errors_count")
-        # Only ordinary immutable user exchanges may be classified as unselected.
-        # Typed learning/work records remain source evidence even with zero facts.
-        ordinary_exchange = (
-            document.audience.kind == "private_person"
-            and document.trust == "direct_user"
-            and document.document_id == f"{document.conversation_id}:exchange:{document.source_ref}"
-        )
-        not_selected = ordinary_exchange and selected_count == 0 and extraction_errors == 0
+        runtime = engine()
+        bank_id, request = runtime.retention_prepare(self, (document,), "single")
+        operation_id, completed = runtime.retention_send(self, bank_id, request, "single")
+        selected_count, not_selected = runtime.retention_selection(document, completed)
         with self._cache_lock:
             # A completed retain may correct a previously recalled preference.
             # Drop this audience's old snapshot and fence any earlier read still
@@ -2168,52 +1545,7 @@ class HindsightMemoryEngine:
     def _wait_for_operation(
         self, bank_id: str, operation_id: str, *, retry_existing_failure: bool = False
     ) -> dict[str, Any]:
-        deadline = time.monotonic() + self._config.timeout_seconds
-        first_poll = True
-        while True:
-            _, response = self._request(
-                "GET",
-                f"/v1/default/banks/{bank_id}/operations/{operation_id}",
-            )
-            if response.get("operation_id") != operation_id:
-                raise HindsightProjectionProtocolError(
-                    "Hindsight operation identity differs"
-                )
-            status = response.get("status")
-            if status == "completed":
-                return response
-            if status == "failed" and first_poll and retry_existing_failure:
-                # Reposting an idempotent retain only replays its failed operation.
-                # Resume that exact operation once; never revive cancellations or
-                # restart work already observed pending/processing in this attempt.
-                retry_status, retry = self._request(
-                    "POST",
-                    f"/v1/default/banks/{bank_id}/operations/{operation_id}/retry",
-                    allowed_statuses=frozenset({409}),
-                )
-                if retry_status != 409 and (
-                    retry.get("success") is not True
-                    or retry.get("operation_id") != operation_id
-                ):
-                    raise HindsightProjectionProtocolError(
-                        "Hindsight did not acknowledge the exact operation retry"
-                    )
-                first_poll = False
-                continue
-            first_poll = False
-            if status in {"cancelled", "failed"}:
-                raise HindsightProjectionError(
-                    f"Hindsight retain operation ended as {status}"
-                )
-            if status not in {"pending", "processing"}:
-                raise HindsightProjectionProtocolError(
-                    "Hindsight operation status is invalid"
-                )
-            if time.monotonic() >= deadline:
-                raise HindsightProjectionUnavailable(
-                    "Hindsight retain operation exceeded its deadline"
-                )
-            time.sleep(0.25)
+        return engine().retention_wait(self, bank_id, operation_id, retry_existing_failure)
 
     def _active_source_consent(
         self, audience: MemoryAudience, subject_id: str, operation_id: str,
@@ -2244,180 +1576,16 @@ class HindsightMemoryEngine:
             principal_id=retained.principal_id, household_id=retained.household_id,
         ) == retained
 
-    @staticmethod
-    def _append_recalled_fact(
-        query: RecallCurrentFacts, raw: dict[str, Any], metadata: dict[str, Any], fact_id: str,
-        subject_id: str, memory_type: str,
-        trust: Literal["direct_user", "verified_external", "host_policy",
-                       "model_inference_unconfirmed", "legacy_unverified"],
-        selected: list[RecalledFact], confirmed: list[ConfirmedFact],
-    ) -> None:
-        text = raw["text"]
-        observed_at_raw = (
-            raw.get("mentioned_at")
-            or raw.get("occurred_start")
-            or query.requested_valid_at
-        )
-        if not isinstance(observed_at_raw, str):
-            raise HindsightProjectionProtocolError(
-                "Hindsight memory timestamp is not text"
-            )
-        observed_at = _canonical_timestamp(observed_at_raw)
-        source_ref = metadata.get("source_ref") or raw.get("document_id")
-        evidence_ref = metadata.get("evidence_ref") or fact_id
-        if not isinstance(source_ref, str) or not source_ref:
-            source_ref = fact_id
-        if not isinstance(evidence_ref, str) or not evidence_ref:
-            evidence_ref = fact_id
-        original_references = {"source_ref": source_ref, "evidence_ref": evidence_ref}
-        source_ref = _bounded_memory_reference(source_ref)
-        evidence_ref = _bounded_memory_reference(evidence_ref)
-        reference_provenance: dict[str, JsonValue] = {
-            key: original for key, original in original_references.items()
-            if original != {"source_ref": source_ref, "evidence_ref": evidence_ref}[key]
-        }
-        observation_refs = raw.get("_eva_observation_source_refs", []) if memory_type == "observation" else []
-        rank = len(selected) + 1
-        selected.append(
-            RecalledFact(
-                rank=rank,
-                fact_id=fact_id,
-                source_event_ids=list(dict.fromkeys(_bounded_memory_reference(item["source_ref"])
-                    for item in observation_refs)) if observation_refs else [source_ref],
-                trust=(
-                    "confirmed_direct_user"
-                    if trust == "direct_user"
-                    else (
-                        "verified_external"
-                        if trust == "verified_external"
-                        else (
-                            "legacy_unverified"
-                            if trust == "legacy_unverified"
-                            else "model_inference_unconfirmed"
-                        )
-                    )
-                ),
-                ranking_reason="hindsight_temporal_semantic_match",
-            )
-        )
-        value: dict[str, JsonValue] = {
-            "context": raw.get("context"),
-            "memory_type": memory_type,
-            "semantic_trust": trust,
-            # Event time and recall time can differ from the original statement.
-            "source_observed_at": (
-                _canonical_timestamp(raw["mentioned_at"]) if raw.get("mentioned_at") else None
-            ),
-            "text": text,
-        }
-        if query.query_purpose == "owner_memory_view":
-            entities = raw.get("entities")
-            names: list[JsonValue] = [
-                name for name in (entities if isinstance(entities, list) else [])
-                if isinstance(name, str) and 0 < len(name) <= 120
-            ]
-            value["mentioned_names"] = names[:32]
-        if observation_refs:
-            value["observation_source_refs"] = observation_refs
-        if reference_provenance:
-            value["reference_provenance"] = reference_provenance
-        confirmed.append(
-            ConfirmedFact(
-                fact_id=fact_id,
-                subject=subject_id,
-                predicate=f"memory.{memory_type}",
-                value=value,
-                source_ref=source_ref,
-                evidence_ref=evidence_ref,
-                observed_at=observed_at,
-                trust=trust if trust == "direct_user" or trust == "verified_external" else "host_policy",
-            )
-        )
-
     def recall_for_presence(self, query: RecallCurrentFacts) -> PresenceMemory:
         """Recall semantic memories directly from Hindsight for model Presence."""
 
-        if not query.subject_ids or query.principal_id not in query.subject_ids:
-            raise HindsightMemoryScopeError(
-                "memory recall must include the admitted principal"
-            )
-        private_principals = self._private_recall_principals(query)
+        runtime = engine()
+        plan = runtime.retention_plan(self, query)
+        if plan is None:
+            return self._empty_presence(query)
+        private_principals, audience_tag, observation_binding_sha256, global_bank_id, requests = plan
         group_recall = query.audience.kind == "telegram_group"
         household_recall = query.audience.kind == "household"
-        if household_recall:
-            if not self._household_admitted(query.audience):
-                return self._empty_presence(query)
-            assert query.audience.household_id is not None
-            audience_tag = self._household_tag(query.audience.household_id)
-        elif group_recall:
-            assert query.audience.group_chat_id is not None
-            assert query.audience.consent_ref is not None
-            if (
-                query.conversation_id != f"telegram:{query.audience.group_chat_id}"
-                or query.project_id is not None
-                or "observation_binding_sha256" in query.scope
-            ):
-                raise HindsightMemoryScopeError(
-                    "Telegram group recall is not bound to its group"
-                )
-            active = self._resolve_active_group_reference(
-                principal_id=query.principal_id,
-                group_chat_id=query.audience.group_chat_id,
-            )
-            if active != query.audience.consent_ref:
-                return self._empty_presence(query)
-            audience_tag = self._group_tag(query.audience.group_chat_id)
-        else:
-            self._require_private_recall_audience(query)
-            if self._private_shield and self._private_shield():
-                return self._empty_presence(query)
-            audience_tag = (tuple(self._person_tag(p) for p in private_principals)
-                            if len(private_principals) > 1
-                            else self._person_tag(query.principal_id))
-        observation_binding_sha256 = query.scope.get("observation_binding_sha256")
-        if observation_binding_sha256 is not None and (
-            not isinstance(observation_binding_sha256, str)
-            or not _SHA256.fullmatch(observation_binding_sha256)
-        ):
-            raise HindsightMemoryScopeError("observation recall binding is invalid")
-        global_bank_id = self.ensure_bank(query.tenant_id, query.installation_id)
-        bank_ids: list[tuple[str, str | None, str | None]] = [
-            (global_bank_id, None, None)
-        ]
-        if query.project_id is not None:
-            bank_ids.append(
-                (
-                    self.ensure_bank(
-                        query.tenant_id,
-                        self._project_partition(
-                            query.installation_id, query.project_id
-                        ),
-                    ),
-                    query.project_id,
-                    None,
-                )
-            )
-        if isinstance(observation_binding_sha256, str):
-            bank_ids.append(
-                (
-                    self.ensure_bank(
-                        query.tenant_id,
-                        self._observation_partition(
-                            query.installation_id, observation_binding_sha256
-                        ),
-                    ),
-                    query.project_id,
-                    observation_binding_sha256,
-                )
-            )
-        variants = self._recall_query_variants(
-            query.query_text, query_purpose=query.query_purpose
-        )
-        requests = [
-            (text, bank_id, project_id, binding_sha256)
-            for text in variants
-            for bank_id, project_id, binding_sha256 in bank_ids
-        ]
         with ThreadPoolExecutor(max_workers=len(requests)) as executor:
             batches = tuple(
                 executor.map(
@@ -2433,7 +1601,7 @@ class HindsightMemoryEngine:
                 )
             )
 
-        results, selected, confirmed, excluded_reasons = engine().memory_recall_select(
+        results, selected, confirmed, excluded_reasons = runtime.memory_recall_select(
             self, query, batches, private_principals, observation_binding_sha256
         )
 
@@ -2595,7 +1763,7 @@ class HindsightMemoryEngine:
             "POST",
             f"/v1/default/banks/{bank_id}/memories/recall",
             {
-                "query": query.query_text,
+                "query": _bounded_recall_query(query.query_text),
                 "budget": "low",
                 "max_tokens": 1024,
                 "tags": ["eva-current"],
@@ -2603,36 +1771,10 @@ class HindsightMemoryEngine:
                 "include": {"entities": None, "chunks": None, "source_facts": None},
             },
         )
-        results = response.get("results")
-        if not isinstance(results, list):
-            raise HindsightProjectionProtocolError(
-                "Hindsight recall response has no result list"
-            )
-        fact_ids: list[str] = []
-        for result in results:
-            if not isinstance(result, dict):
-                raise HindsightProjectionProtocolError(
-                    "Hindsight recall result is not an object"
-                )
-            metadata = result.get("metadata") or {}
-            if not isinstance(metadata, dict):
-                raise HindsightProjectionProtocolError(
-                    "Hindsight recall metadata is not an object"
-                )
-            fact_id = metadata.get("fact_id") or result.get("document_id")
-            if fact_id is None:
-                continue
-            if not isinstance(fact_id, str) or not fact_id or len(fact_id) > 512:
-                raise HindsightProjectionProtocolError(
-                    "Hindsight returned an invalid fact ID"
-                )
-            if fact_id not in fact_ids:
-                fact_ids.append(fact_id)
-            if len(fact_ids) >= self._config.maximum_candidates:
-                break
+        fact_ids = engine().retention_candidates(response, self._config.maximum_candidates)
         ranked_query = replace(
             query,
-            candidate_fact_ids=tuple(fact_ids),
+            candidate_fact_ids=fact_ids,
             projection_version=_PROJECTION_VERSION,
         )
         return ProjectedRecall(ranked_query, backend=_PROJECTION_VERSION)

@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import threading
 import time
 
+from eva.adapters.local_tokenizer import native_text
+
 
 class Superseded(str):
     """Transport marker. Never a phrase to speak."""
@@ -29,15 +31,6 @@ class _Chain:
 _CHANGED = threading.Condition()
 _UNBOUND = object()
 DISCONNECTED = ContextVar[threading.Event | None]("spoken_request_closed", default=None)
-
-
-def _extends(short: str, long: str):
-    """Only split on a sentence boundary, never within a condition or negation."""
-    if not long.startswith(short) or len(long) <= len(short):
-        return False
-    extra = long[len(short):]
-    return (short[-1] in ".!?" and extra[0].isspace()
-            or len(extra) > 2 and extra[0] in ".!?" and extra[1].isspace())
 
 
 def note_guest_turn(call):
@@ -101,7 +94,7 @@ def deliver_once(service, call, prompt, audience, member, heard, deadline, verif
         return reply, error
 
     if (completed or audience not in {"owner", "household_member"} or (audience != "owner" and not member)
-            or not heard or not prompt.endswith(heard) or len(heard) < 48 or len(heard.split()) < 7):
+            or not heard or not native_text().speech_can_extend(heard, prompt)):
         return send(prompt)
 
     key = (audience, member)
@@ -111,15 +104,16 @@ def deliver_once(service, call, prompt, audience, member, heard, deadline, verif
         active = call.extensions.setdefault(key, [])
         now = time.monotonic()
         active[:] = [c for c in active if c.busy or c.latest != c.submitted or now - c.finished <= 6]
-        if any(c.submitted == heard or _extends(heard, c.submitted) for c in active):
+        index = native_text().speech_chain(heard, active)
+        if index == -2:
             return Superseded(), None
-        chain = next((c for c in active if _extends(c.submitted, heard)), None)
-        if chain is None:
+        if index == -1:
             if len(active) >= 32:
                 return None, "busy"
             chain = _Chain(heard, heard, boundary=boundary)
             active.append(chain)
         else:
+            chain = active[index]
             if chain.boundary is not boundary:
                 return None, "unconfirmed"
             if chain.latest != chain.submitted and chain.latest.startswith(heard):

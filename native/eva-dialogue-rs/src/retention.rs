@@ -149,3 +149,56 @@ pub(super) fn after_response(
     journal.call_method(event, (turn, state), Some(&info))?;
     Ok(())
 }
+
+mod status;
+mod private;
+mod learning;
+mod recall;
+pub(crate) use recall::append_recalled;
+mod audience;
+mod documents;
+mod audit;
+mod worker;
+mod projection;
+mod outbox;
+
+pub(super) fn register(m: &Bound<'_,PyModule>) -> PyResult<()> {
+    status::register(m)?;
+    private::register(m)?;
+    learning::register(m)?;
+    recall::register(m)?;
+    audience::register(m)?;
+    documents::register(m)?;
+    audit::register(m)?;
+    worker::register(m)?;
+    projection::register(m)?;
+    outbox::register(m)
+}
+
+fn valid(ok: bool, message: &'static str) -> PyResult<()> {
+    if ok {Ok(())} else { Err(pyo3::exceptions::PyValueError::new_err(message)) }
+}
+
+fn bounded(value:&Obj<'_>,limit:usize) -> bool {
+    value.extract::<&str>().is_ok_and(|s| !s.trim_matches(|c:char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)).is_empty() && s.chars().count()<=limit)
+}
+
+fn hash(value:&Obj<'_>) -> bool {
+    value.extract::<&str>().is_ok_and(|s| s.len()==64 && s.bytes().all(|c|matches!(c,b'0'..=b'9'|b'a'..=b'f')))
+}
+
+fn get<'p>(value:&Obj<'p>,key:&str)->PyResult<Obj<'p>> {
+    if let Ok(data)=value.cast::<PyDict>() {
+        return Ok(data.get_item(key)?.unwrap_or_else(||value.py().None().into_bound(value.py())));
+    }
+    value.call_method1("get",(key,))
+}
+fn canonical<'p>(value:&Obj<'p>)->PyResult<Obj<'p>>{
+    value.py().import("eva.contracts.canonical_json")?.call_method1("canonical_sha256",(value,))
+}
+fn sha<'p>(value:&Obj<'p>)->PyResult<Obj<'p>>{
+    value.py().import("hashlib")?.call_method1("sha256",(value.call_method0("encode")?,))?.call_method0("hexdigest")
+}
+fn require(ok:bool,message:&'static str)->PyResult<()> {
+    if ok {Ok(())} else { Err(pyo3::exceptions::PyRuntimeError::new_err(message)) }
+}

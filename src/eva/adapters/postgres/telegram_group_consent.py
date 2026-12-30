@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from eva.application.task_runtime import engine
+
+from datetime import UTC, datetime  # noqa: F401 - native consent timestamps
 
 from sqlalchemy.engine import Engine
 
@@ -34,12 +36,7 @@ class PostgresTelegramGroupConsentStore:
 
     @staticmethod
     def _data(consent: TelegramGroupConsent) -> dict[str, JsonValue]:
-        return {
-            "expires_at": consent.expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "granted_at": consent.granted_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "group_chat_id": consent.group_chat_id,
-            "principal_id": consent.principal_id,
-        }
+        return engine().telegram_consent_event(consent)
 
     def grant(
         self, consent: TelegramGroupConsent, *, operation_id: str
@@ -141,22 +138,7 @@ class PostgresTelegramGroupConsentStore:
         if state.status != "active":
             return None
         events = self._timeline.events(thread_id)
-        if not events:
-            raise RuntimeError("Telegram group consent timeline is empty")
-        event = events[-1]
-        data = event.payload.get("data")
-        if not isinstance(data, dict):
-            raise RuntimeError("Telegram group consent payload is invalid")
-        consent = self._consent_from_data(data)
-        if not consent.permits(
-            principal_id=principal_id, group_chat_id=group_chat_id, now=now
-        ):
-            return None
-        return TelegramGroupConsentReference(
-            principal_id=principal_id,
-            group_chat_id=group_chat_id,
-            operation_id=event.operation_id,
-        )
+        return engine().telegram_reference(globals(), events, principal_id, group_chat_id, now)
 
     def _operation_data(
         self, thread_id: str, *, operation_id: str
@@ -172,19 +154,7 @@ class PostgresTelegramGroupConsentStore:
 
     @staticmethod
     def _consent_from_data(data: dict[str, JsonValue]) -> TelegramGroupConsent:
-        try:
-            return TelegramGroupConsent(
-                group_chat_id=str(data["group_chat_id"]),
-                principal_id=str(data["principal_id"]),
-                granted_at=datetime.strptime(
-                    str(data["granted_at"]), "%Y-%m-%dT%H:%M:%SZ"
-                ).replace(tzinfo=UTC),
-                expires_at=datetime.strptime(
-                    str(data["expires_at"]), "%Y-%m-%dT%H:%M:%SZ"
-                ).replace(tzinfo=UTC),
-            )
-        except (KeyError, ValueError) as error:
-            raise RuntimeError("Telegram group consent payload is invalid") from error
+        return engine().telegram_read_consent(globals(), data)
 
 
 __all__ = ["PostgresTelegramGroupConsentStore"]

@@ -1,13 +1,12 @@
 """Atomic PostgreSQL admission and reload for bounded action chains."""
 
 from __future__ import annotations
-from eva.contracts.timestamps import format_required_utc_timestamp as _format_timestamp
 from eva.contracts.timestamps import parse_utc_timestamp as _parse_timestamp
 from eva.contracts.timestamps import require_utc_second as _require_utc_second
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID, uuid5
 
 import sqlalchemy as sa
@@ -16,9 +15,9 @@ from eva.adapters.postgres.action_chain_validation_common import latest_event, s
 from sqlalchemy.engine import Engine
 
 from eva.adapters.postgres.action_chain_effect_validation import (
-    is_cancelled_action_chain_effect,
-    is_completed_action_chain_effect,
-    is_prepared_action_chain_effect,
+    is_cancelled_action_chain_effect as is_cancelled_action_chain_effect,
+    is_completed_action_chain_effect as is_completed_action_chain_effect,
+    is_prepared_action_chain_effect as is_prepared_action_chain_effect,
     validate_action_chain_effect,
 )
 from eva.adapters.postgres.action_chain_read_validation import (
@@ -38,6 +37,7 @@ from eva.adapters.postgres.operational_timeline import (
     operational_events,
 )
 from eva.adapters.postgres.scope import PostgresScopedRole
+from eva.application.task_runtime import engine as _native
 from eva.application.action_chain import (
     ActionChainValidationError,
     ActionToolCatalog,
@@ -46,10 +46,10 @@ from eva.application.action_chain import (
     validate_admitted_action_chain,
     validate_action_chain_requests,
 )
-from eva.contracts.canonical_json import canonical_sha256, is_hex_sha256 as _is_sha256
-from eva.contracts.execution import EffectAttempt, EffectIntent
+from eva.contracts.canonical_json import canonical_sha256
+from eva.contracts.execution import EffectAttempt as EffectAttempt, EffectIntent as EffectIntent
 from eva.contracts.lifecycle import AttentionWake
-from eva.contracts.planning import ModelAttempt, ModelDecision, ValidatedPlan
+from eva.contracts.planning import ModelAttempt as ModelAttempt, ModelDecision, ValidatedPlan
 
 plans = metadata.tables["eva_core.plans"]
 plan_steps = metadata.tables["eva_core.plan_steps"]
@@ -161,9 +161,6 @@ class PostgresActionChainLedger(PostgresScopedRole):
             plan.generation,
             plan_sha256,
         )
-        step_ids = {
-            step.step_id: uuid5(plan_id, f"step:{step.step_id}") for step in plan.steps
-        }
 
         with self._engine.begin() as connection:
             self._scope(connection)
@@ -209,156 +206,17 @@ class PostgresActionChainLedger(PostgresScopedRole):
                 model_attempt_id=model_attempt_id,
                 decision=decision,
             )
-            connection.execute(
-                sa.insert(plans).values(
-                    tenant_id=self._scope_value.tenant_id,
-                    installation_id=self._scope_value.installation_id,
-                    plan_id=plan_id,
-                    episode_id=storage_episode_id,
-                    generation=plan.generation,
-                    model_attempt_id=model_attempt_id,
-                    state="current",
-                    model_decision_sha256=bytes.fromhex(plan.model_decision_sha256),
-                    policy_pack_sha256=bytes.fromhex(plan.policy_sha256),
-                    capability_set_sha256=bytes.fromhex(catalog_sha256),
-                    validated_plan_payload=plan.model_dump(mode="json"),
-                    validated_plan_sha256=bytes.fromhex(plan_sha256),
-                    revision=1,
-                    retention_policy_id=retention_policy_id,
-                    retention_until=retention_until,
-                    deadline=_parse_timestamp(plan.deadline),
-                    created_at=occurred_at,
-                    updated_at=occurred_at,
-                )
+            parent, steps, attention, events = _native().journal_insert(
+                self._scope_value, storage_episode_id, model_attempt_id, decision, plan,
+                authority_snapshot, catalog_sha256, plan_id, plan_sha256,
+                retention_policy_id, retention_until, occurred_at,
             )
-            for step in plan.steps:
-                step_payload = step.model_dump(mode="json")
-                connection.execute(
-                    sa.insert(plan_steps).values(
-                        tenant_id=self._scope_value.tenant_id,
-                        installation_id=self._scope_value.installation_id,
-                        plan_step_id=step_ids[step.step_id],
-                        plan_id=plan_id,
-                        episode_id=storage_episode_id,
-                        generation=plan.generation,
-                        logical_step_key=step.step_id,
-                        dependency_step_ids=[
-                            step_ids[item] for item in step.depends_on
-                        ],
-                        operation=step.operation,
-                        effect_class=step.kind,
-                        state="ready" if not step.depends_on else "pending",
-                        read_intent_id=None,
-                        effect_intent_id=None,
-                        outcome_ref=None,
-                        step_definition=step_payload,
-                        step_definition_sha256=bytes.fromhex(
-                            canonical_sha256(step_payload)
-                        ),
-                        revision=1,
-                        retention_policy_id=retention_policy_id,
-                        retention_until=retention_until,
-                        created_at=occurred_at,
-                        updated_at=occurred_at,
-                    )
-                )
-
-            root_thread_id = action_chain_thread_id(plan)
-            admission_data = {
-                "authority_snapshot": authority_snapshot,
-                "catalog_sha256": catalog_sha256,
-                "decision": decision.model_dump(mode="json"),
-                "decision_sha256": canonical_sha256(decision),
-                "model_attempt_id": str(model_attempt_id),
-                "plan": plan.model_dump(mode="json"),
-                "plan_id": str(plan_id),
-                "plan_sha256": plan_sha256,
-                "step_ids": [
-                    {
-                        "logical_step_key": step.step_id,
-                        "plan_step_id": str(step_ids[step.step_id]),
-                    }
-                    for step in plan.steps
-                ],
-                "storage_episode_id": str(storage_episode_id),
-            }
-            insert_initial_timeline_thread(
-                connection,
-                self._scope_value,
-                thread_id=root_thread_id,
-                checkpoint_id=f"checkpoint:{root_thread_id}:admitted",
-                occurred_at=occurred_at,
-                data=admission_data,
-                event_type="ACTION_CHAIN_ADMITTED",
-                phase="action_chain_admitted",
-                status="active",
-                operation_id=root_thread_id,
-                deadline=_parse_timestamp(plan.deadline),
-            )
-            for step in plan.steps:
-                operation_id = action_chain_step_operation_id(plan, step.step_id)
-                insert_initial_timeline_thread(
-                    connection,
-                    self._scope_value,
-                    thread_id=operation_id,
-                    checkpoint_id=f"checkpoint:{operation_id}:admitted",
-                    occurred_at=occurred_at,
-                    data={
-                        "logical_step_key": step.step_id,
-                        "plan_id": str(plan_id),
-                        "plan_sha256": plan_sha256,
-                        "plan_step_id": str(step_ids[step.step_id]),
-                        "step_definition_sha256": canonical_sha256(step),
-                    },
-                    event_type="ACTION_CHAIN_STEP_ADMITTED",
-                    phase="action_chain_step_admitted",
-                    status="active",
-                    operation_id=operation_id,
-                    deadline=_parse_timestamp(plan.deadline),
-                )
-
-            attention_id = uuid5(plan_id, "continuation:1")
-            attention = AttentionWake(
-                schema_version=1,
-                contract="AttentionWake/v1",
-                attention_id=str(attention_id),
-                episode_id=plan.episode_id,
-                generation=plan.generation,
-                kind="continuation",
-                state="pending",
-                reason="hervat het gevalideerde meerstapsplan",
-                not_before=_format_timestamp(occurred_at),
-                deadline=plan.deadline,
-                lease_owner=None,
-                lease_expires_at=None,
-                ordinal=1,
-            )
-            attention_payload = attention.model_dump(mode="json")
-            connection.execute(
-                sa.insert(attention_items).values(
-                    tenant_id=self._scope_value.tenant_id,
-                    installation_id=self._scope_value.installation_id,
-                    attention_id=attention_id,
-                    episode_id=storage_episode_id,
-                    generation=plan.generation,
-                    commitment_id=None,
-                    kind=attention.kind,
-                    state=attention.state,
-                    reason=attention.reason,
-                    not_before=occurred_at,
-                    deadline=_parse_timestamp(plan.deadline),
-                    lease_owner=None,
-                    lease_expires_at=None,
-                    ordinal=attention.ordinal,
-                    payload=attention_payload,
-                    payload_sha256=bytes.fromhex(canonical_sha256(attention)),
-                    revision=1,
-                    retention_policy_id=retention_policy_id,
-                    retention_until=retention_until,
-                    created_at=occurred_at,
-                    updated_at=occurred_at,
-                )
-            )
+            connection.execute(sa.insert(plans).values(**parent))
+            for step in steps:
+                connection.execute(sa.insert(plan_steps).values(**step))
+            for event in events:
+                insert_initial_timeline_thread(connection, cast(TimelineScope, self._scope_value), **event)
+            connection.execute(sa.insert(attention_items).values(**attention))
             chain = self._load(connection, plan_id)
         return ActionChainAdmission("inserted", chain)
 
@@ -394,31 +252,7 @@ class PostgresActionChainLedger(PostgresScopedRole):
                 model_attempts.c.attempt_id == model_attempt_id,
             )
         ).one_or_none()
-        if row is None:
-            raise ActionChainConflict("responded plan model attempt does not exist")
-        response_sha256 = canonical_sha256(decision)
-        if (
-            row.episode_id != storage_episode_id
-            or int(row.generation) != generation
-            or row.purpose != "plan"
-            or row.state != "responded"
-            or row.response_sha256 is None
-            or bytes(row.response_sha256).hex() != response_sha256
-            or canonical_sha256(row.payload) != bytes(row.payload_sha256).hex()
-        ):
-            raise ActionChainConflict("model attempt authority differs")
-        try:
-            attempt = ModelAttempt.model_validate(row.payload)
-        except ValueError as error:
-            raise ActionChainConflict("model attempt payload is invalid") from error
-        if (
-            attempt.episode_id != decision.episode_id
-            or attempt.generation != decision.generation
-            or attempt.purpose != "plan"
-            or attempt.state != "responded"
-            or attempt.response_sha256 != response_sha256
-        ):
-            raise ActionChainConflict("model attempt payload binding differs")
+        _native().journal_attempt(row, storage_episode_id, generation, decision)
 
     def _load(self, connection: sa.Connection, plan_id: UUID) -> StoredActionChain:
         row = connection.execute(
@@ -428,30 +262,8 @@ class PostgresActionChainLedger(PostgresScopedRole):
         ).one_or_none()
         if row is None:
             raise ActionChainNotFound("action chain does not exist")
-        try:
-            plan = ValidatedPlan.model_validate(row.validated_plan_payload)
-        except ValueError as error:
-            raise ActionChainCorrupt("stored validated plan is invalid") from error
-        plan_sha256 = canonical_sha256(plan)
-        if (
-            plan_id
-            != _plan_id(
-                self._scope_value.installation_id,
-                row.episode_id,
-                plan.generation,
-                plan_sha256,
-            )
-            or bytes(row.validated_plan_sha256).hex() != plan_sha256
-            or bytes(row.model_decision_sha256).hex() != plan.model_decision_sha256
-            or bytes(row.policy_pack_sha256).hex() != plan.policy_sha256
-            or row.generation != plan.generation
-            or row.deadline != _parse_timestamp(plan.deadline)
-            or row.state != "current"
-            or row.revision != 1
-            or row.updated_at != row.created_at
-        ):
-            raise ActionChainCorrupt("stored plan columns differ from its payload")
-
+        native = _native()
+        plan, plan_sha256 = native.journal_plan(row, plan_id, self._scope_value.installation_id)
         root_thread_id = action_chain_thread_id(plan)
         admission, root_current = _origin_data(
             connection,
@@ -463,56 +275,9 @@ class PostgresActionChainLedger(PostgresScopedRole):
             deadline=plan.deadline,
             occurred_at=row.created_at,
         )
-        if set(admission) != {
-            "authority_snapshot",
-            "catalog_sha256",
-            "decision",
-            "decision_sha256",
-            "model_attempt_id",
-            "plan",
-            "plan_id",
-            "plan_sha256",
-            "step_ids",
-            "storage_episode_id",
-        }:
-            raise ActionChainCorrupt("action-chain admission fields differ")
-        try:
-            decision = ModelDecision.model_validate(admission["decision"])
-        except (KeyError, TypeError, ValueError) as error:
-            raise ActionChainCorrupt(
-                "action-chain admission decision is invalid"
-            ) from error
-        authority_snapshot = admission.get("authority_snapshot")
-        if not isinstance(authority_snapshot, dict):
-            raise ActionChainCorrupt("action-chain authority snapshot is absent")
-        try:
-            self._validate_model_attempt(
-                connection,
-                storage_episode_id=row.episode_id,
-                generation=plan.generation,
-                model_attempt_id=row.model_attempt_id,
-                decision=decision,
-            )
-        except ActionChainConflict as error:
-            raise ActionChainCorrupt(str(error)) from error
-        try:
-            catalog_sha256 = validate_admitted_action_chain(
-                decision, plan, authority_snapshot
-            )
-        except ActionChainValidationError as error:
-            raise ActionChainCorrupt(str(error)) from error
-        if (
-            admission.get("catalog_sha256") != catalog_sha256
-            or admission.get("decision_sha256") != canonical_sha256(decision)
-            or admission.get("model_attempt_id") != str(row.model_attempt_id)
-            or admission.get("plan") != plan.model_dump(mode="json")
-            or admission.get("plan_id") != str(plan_id)
-            or admission.get("plan_sha256") != plan_sha256
-            or admission.get("storage_episode_id") != str(row.episode_id)
-            or bytes(row.capability_set_sha256).hex() != catalog_sha256
-        ):
-            raise ActionChainCorrupt("action-chain admission bindings differ")
-
+        decision, authority_snapshot = native.journal_chain_read(
+            self, connection, admission, row, plan, plan_id, plan_sha256,
+        )
         step_rows = connection.execute(
             select_scoped(plan_steps, self._scope_value).where(
                 plan_steps.c.plan_id == plan_id,
@@ -529,83 +294,9 @@ class PostgresActionChainLedger(PostgresScopedRole):
         resolved_ids = {key: by_key[key].plan_step_id for key in by_key}
         for step in plan.steps:
             stored = by_key[step.step_id]
-            step_payload = step.model_dump(mode="json")
-            expected_dependencies = tuple(
-                resolved_ids[item] for item in step.depends_on
+            mode, step_record, expected_step_admission = native.journal_step(
+                row, plan, plan_id, plan_sha256, step, stored, resolved_ids,
             )
-            initial_state = "ready" if not step.depends_on else "pending"
-            ready_revision = 1 if not expected_dependencies else 2
-            running_revision = ready_revision + 1
-            succeeded_revision = running_revision + 1
-            released_ready = (
-                bool(expected_dependencies)
-                and stored.state == "ready"
-                and stored.read_intent_id is None
-                and stored.effect_intent_id is None
-                and stored.outcome_ref is None
-                and stored.revision == ready_revision
-                and stored.updated_at >= stored.created_at
-            )
-            prepared_read = (
-                step.kind == "read"
-                and stored.state == "running"
-                and stored.read_intent_id is not None
-                and stored.effect_intent_id is None
-                and stored.outcome_ref is None
-                and stored.revision == running_revision
-                and stored.updated_at >= stored.created_at
-            )
-            prepared_effect = is_prepared_action_chain_effect(
-                step, stored, running_revision
-            )
-            completed_effect = is_completed_action_chain_effect(
-                step, stored, succeeded_revision
-            )
-            cancelled_effect = is_cancelled_action_chain_effect(
-                step, stored, succeeded_revision
-            )
-            completed_read = (
-                step.kind == "read"
-                and stored.state == "succeeded"
-                and stored.read_intent_id is not None
-                and stored.effect_intent_id is None
-                and isinstance(stored.outcome_ref, str)
-                and stored.outcome_ref.startswith("read-observation:")
-                and stored.revision == succeeded_revision
-                and stored.updated_at >= stored.created_at
-            )
-            initial_step = (
-                stored.state == initial_state
-                and stored.read_intent_id is None
-                and stored.effect_intent_id is None
-                and stored.outcome_ref is None
-                and stored.updated_at == stored.created_at
-                and stored.revision == 1
-            )
-            if (
-                stored.episode_id != row.episode_id
-                or stored.generation != plan.generation
-                or stored.operation != step.operation
-                or stored.effect_class != step.kind
-                or stored.plan_step_id != uuid5(plan_id, f"step:{step.step_id}")
-                or not (
-                    initial_step
-                    or released_ready
-                    or prepared_read
-                    or completed_read
-                    or prepared_effect
-                    or completed_effect
-                    or cancelled_effect
-                )
-                or stored.step_definition != step_payload
-                or bytes(stored.step_definition_sha256).hex()
-                != canonical_sha256(step_payload)
-                or tuple(stored.dependency_step_ids) != expected_dependencies
-                or stored.retention_policy_id != row.retention_policy_id
-                or stored.retention_until != row.retention_until
-                or stored.created_at != row.created_at
-            ):
-                raise ActionChainCorrupt("stored plan-step binding differs")
             operation_id = action_chain_step_operation_id(plan, step.step_id)
             step_admission, step_current = _origin_data(
                 connection,
@@ -617,16 +308,9 @@ class PostgresActionChainLedger(PostgresScopedRole):
                 deadline=plan.deadline,
                 occurred_at=row.created_at,
             )
-            expected_step_admission = {
-                "logical_step_key": step.step_id,
-                "plan_id": str(plan_id),
-                "plan_sha256": plan_sha256,
-                "plan_step_id": str(stored.plan_step_id),
-                "step_definition_sha256": canonical_sha256(step),
-            }
             if step_admission != expected_step_admission:
                 raise ActionChainCorrupt("step admission event differs")
-            if prepared_read or completed_read:
+            if mode == "read":
                 validate_action_chain_read(
                     connection,
                     self._scope_value,
@@ -640,7 +324,7 @@ class PostgresActionChainLedger(PostgresScopedRole):
                     current_event_data=step_current,
                     corrupt=ActionChainCorrupt,
                 )
-            elif prepared_effect or completed_effect or cancelled_effect:
+            elif mode == "effect":
                 validate_action_chain_effect(
                     connection,
                     self._scope_value,
@@ -660,15 +344,7 @@ class PostgresActionChainLedger(PostgresScopedRole):
                     "plan_step_id": str(stored.plan_step_id),
                 }
             )
-            stored_steps.append(
-                StoredActionChainStep(
-                    logical_step_key=step.step_id,
-                    plan_step_id=stored.plan_step_id,
-                    dependency_step_ids=expected_dependencies,
-                    state=str(stored.state),
-                    read_intent_id=stored.read_intent_id,
-                )
-            )
+            stored_steps.append(step_record)
         effect_transition_context, effect_released_step_ids = (
             validate_action_chain_effect_advances(
                 connection,
@@ -713,42 +389,7 @@ class PostgresActionChainLedger(PostgresScopedRole):
         ).one_or_none()
         if attention_row is None:
             raise ActionChainCorrupt("action-chain continuation attention is absent")
-        try:
-            attention = AttentionWake.model_validate(attention_row.payload)
-        except ValueError as error:
-            raise ActionChainCorrupt(
-                "continuation attention payload is invalid"
-            ) from error
-        if (
-            canonical_sha256(attention) != bytes(attention_row.payload_sha256).hex()
-            or attention.attention_id != str(attention_id)
-            or attention.episode_id != plan.episode_id
-            or attention.generation != plan.generation
-            or attention.kind != "continuation"
-            or attention.state not in {"pending", "claimed", "waiting", "completed"}
-            or attention_row.episode_id != row.episode_id
-            or attention_row.generation != plan.generation
-            or attention_row.kind != attention.kind
-            or attention_row.state != attention.state
-            or attention_row.reason != attention.reason
-            or attention_row.not_before != _parse_timestamp(attention.not_before)
-            or attention_row.deadline != _parse_timestamp(attention.deadline)
-            or attention_row.lease_owner != attention.lease_owner
-            or attention_row.lease_expires_at
-            != (
-                None
-                if attention.lease_expires_at is None
-                else _parse_timestamp(attention.lease_expires_at)
-            )
-            or attention_row.ordinal != attention.ordinal
-            or attention_row.commitment_id is not None
-            or attention_row.retention_policy_id != row.retention_policy_id
-            or attention_row.retention_until != row.retention_until
-            or attention_row.created_at != row.created_at
-            or attention_row.updated_at < attention_row.created_at
-            or attention_row.revision < 1
-        ):
-            raise ActionChainCorrupt("continuation attention binding differs")
+        attention = native.journal_attention(attention_row, attention_id, plan, row)
         cancellation_context = _validate_action_chain_effect_cancellation(
             connection,
             self._scope_value,
@@ -760,33 +401,9 @@ class PostgresActionChainLedger(PostgresScopedRole):
             root_current=root_current,
             corrupt=ActionChainCorrupt,
         )
-        if normal_transition_context is not None and cancellation_context is not None:
-            raise ActionChainCorrupt("cancellation overlaps a completion transition")
-        current_transition_context = normal_transition_context or cancellation_context
-        if attention_row.revision == 1:
-            if (
-                attention.state != "pending"
-                or attention.lease_owner is not None
-                or attention.lease_expires_at is not None
-                or attention_row.updated_at != attention_row.created_at
-            ):
-                raise ActionChainCorrupt("initial continuation attention differs")
-        else:
-            expected_attention_projection = {
-                "attention": attention.model_dump(mode="json"),
-                "attention_payload_sha256": canonical_sha256(attention),
-                "attention_revision": int(attention_row.revision),
-                "plan_id": str(plan_id),
-            }
-            if current_transition_context is not None:
-                expected_attention_projection["transition_context"] = (
-                    current_transition_context
-                )
-            if root_current != expected_attention_projection:
-                raise ActionChainCorrupt(
-                    "continuation attention differs from its timeline event"
-                )
-
+        native.journal_transition(
+            attention_row, attention, plan_id, root_current, normal_transition_context, cancellation_context,
+        )
         return StoredActionChain(
             plan_id=plan_id,
             storage_episode_id=row.episode_id,
@@ -843,34 +460,7 @@ def _origin_data(
             operational_events.c.sequence == 1,
         )
     ).one_or_none()
-    if (
-        event is None
-        or event.event_type != event_type
-        or event.operation_id != operation_id
-        or event.occurred_at != occurred_at
-        or canonical_sha256(event.payload) != bytes(event.payload_sha256).hex()
-    ):
-        raise ActionChainCorrupt("action-chain timeline origin differs")
-    expected_checkpoint = {
-        "checkpoint_id": f"checkpoint:{thread_id}:admitted",
-        "deadline": deadline,
-        "last_error_fingerprint": None,
-        "operation_id": operation_id,
-        "phase": phase,
-        "retry_count": 0,
-        "revision": 1,
-        "status": "active",
-        "updated_at": _format_timestamp(occurred_at),
-    }
-    if (
-        event.checkpoint_id != expected_checkpoint["checkpoint_id"]
-        or set(event.payload) != {"checkpoint", "data"}
-        or event.payload.get("checkpoint") != expected_checkpoint
-    ):
-        raise ActionChainCorrupt("action-chain timeline checkpoint differs")
-    data = event.payload.get("data")
-    if not isinstance(data, dict):
-        raise ActionChainCorrupt("action-chain timeline origin lacks data")
+    data = _native().journal_origin(event, event_type, thread_id, operation_id, phase, deadline, occurred_at)
     current = _current_timeline_data(
         connection,
         scope,
@@ -899,83 +489,7 @@ def _current_timeline_data(
     latest = connection.execute(
         latest_event(scope, thread_id)
     ).one_or_none()
-    if checkpoint is None or latest is None:
-        raise ActionChainCorrupt("action-chain current timeline is absent")
-    allowed_event_types = (
-        {
-            "ACTION_CHAIN_ADMITTED",
-            "ACTION_CHAIN_CONTINUATION_CLAIMED",
-            "ACTION_CHAIN_CONTINUATION_RELEASED",
-            "ACTION_CHAIN_CONTINUATION_NEEDS_HELP",
-            "ACTION_CHAIN_READ_INTENT_PREPARED",
-            "ACTION_CHAIN_READ_DEPENDENCIES_RELEASED",
-            "ACTION_CHAIN_EFFECT_INTENT_PREPARED",
-            "ACTION_CHAIN_EFFECT_DEPENDENCIES_RELEASED",
-            "ACTION_CHAIN_EFFECT_CANCELLED",
-        }
-        if root
-        else {
-            "ACTION_CHAIN_STEP_ADMITTED",
-            "ACTION_CHAIN_STEP_RETRY_FAILED",
-            "ACTION_CHAIN_STEP_NEEDS_HELP",
-            "ACTION_CHAIN_READ_INTENT_PREPARED",
-            "ACTION_CHAIN_READ_DISPATCH_AUTHORIZED",
-            "ACTION_CHAIN_READ_PROVIDER_CALL_STARTED",
-            "ACTION_CHAIN_READ_OBSERVED",
-            "ACTION_CHAIN_READ_AMBIGUOUS",
-            "ACTION_CHAIN_READ_REJECTED",
-            "ACTION_CHAIN_READ_RATE_LIMITED",
-            "ACTION_CHAIN_EFFECT_INTENT_PREPARED",
-            "ACTION_CHAIN_EFFECT_CANCELLED",
-            "ACTION_CHAIN_EFFECT_DISPATCH_AUTHORIZED",
-            "ACTION_CHAIN_EFFECT_PROVIDER_CALL_STARTED",
-            "ACTION_CHAIN_EFFECT_PROVIDER_ACCEPTED",
-            "ACTION_CHAIN_EFFECT_REJECTED",
-            "ACTION_CHAIN_EFFECT_AMBIGUOUS",
-            "ACTION_CHAIN_EFFECT_RATE_LIMITED",
-            "ACTION_CHAIN_EFFECT_BLOCKED",
-            "STATE_VERIFIED",
-        }
-    )
-    allowed_statuses = (
-        {"active", "completed", "needs_help"}
-        if root
-        else {"active", "completed", "failed", "needs_help", "waiting_for_proof"}
-    )
-    expected_checkpoint = {
-        "checkpoint_id": str(checkpoint.checkpoint_id),
-        "deadline": deadline,
-        "last_error_fingerprint": (
-            None
-            if checkpoint.last_error_fingerprint is None
-            else bytes(checkpoint.last_error_fingerprint).hex()
-        ),
-        "operation_id": operation_id,
-        "phase": str(checkpoint.phase),
-        "retry_count": int(checkpoint.retry_count),
-        "revision": int(checkpoint.revision),
-        "status": str(checkpoint.status),
-        "updated_at": _format_timestamp(checkpoint.updated_at),
-    }
-    if (
-        latest.event_type not in allowed_event_types
-        or latest.operation_id != operation_id
-        or latest.sequence != checkpoint.revision
-        or latest.checkpoint_id != checkpoint.checkpoint_id
-        or latest.occurred_at != checkpoint.updated_at
-        or checkpoint.operation_id != operation_id
-        or checkpoint.deadline != _parse_timestamp(deadline)
-        or checkpoint.status not in allowed_statuses
-        or (root and int(checkpoint.retry_count) != 0)
-        or canonical_sha256(latest.payload) != bytes(latest.payload_sha256).hex()
-        or set(latest.payload) != {"checkpoint", "data"}
-        or latest.payload.get("checkpoint") != expected_checkpoint
-    ):
-        raise ActionChainCorrupt("action-chain current timeline differs")
-    data = latest.payload.get("data")
-    if not isinstance(data, dict):
-        raise ActionChainCorrupt("action-chain current timeline lacks data")
-    return data
+    return _native().journal_current(checkpoint, latest, operation_id, deadline, root)
 
 
 def _validate_action_chain_effect_cancellation(
@@ -992,34 +506,11 @@ def _validate_action_chain_effect_cancellation(
 ) -> dict[str, Any] | None:
     """Accept exactly one owner-bound cancellation before provider I/O."""
 
-    cancelled_rows = [row for row in step_rows if row.state == "cancelled"]
-    if not cancelled_rows:
+    native = _native()
+    cancelled = native.journal_cancelled(step_rows, attention, plan, corrupt)
+    if cancelled is None:
         return None
-    if (
-        len(cancelled_rows) != 1
-        or any(
-            row.plan_step_id != cancelled_rows[0].plan_step_id
-            and row.state != "succeeded"
-            for row in step_rows
-        )
-        or attention.state != "completed"
-        or attention.lease_owner is not None
-        or attention.lease_expires_at is not None
-    ):
-        raise corrupt("cancelled action-chain projection differs")
-    step_row = cancelled_rows[0]
-    step = next(
-        (item for item in plan.steps if item.step_id == step_row.logical_step_key),
-        None,
-    )
-    if (
-        step is None
-        or step.kind != "effect"
-        or step_row.effect_intent_id is None
-        or step_row.read_intent_id is not None
-        or step_row.outcome_ref is not None
-    ):
-        raise corrupt("cancelled action-chain effect binding differs")
+    step_row, step = cancelled
     intent_row = connection.execute(
         select_scoped(effect_intents, scope).where(
             effect_intents.c.effect_intent_id == step_row.effect_intent_id,
@@ -1027,62 +518,12 @@ def _validate_action_chain_effect_cancellation(
     ).one_or_none()
     if intent_row is None:
         raise corrupt("cancelled action-chain effect intent is absent")
-    try:
-        intent = EffectIntent.model_validate(intent_row.payload)
-    except ValueError as error:
-        raise corrupt("cancelled action-chain effect payload is invalid") from error
     operation_id = action_chain_step_operation_id(plan, step.step_id)
     child = _latest_timeline_event(connection, scope, operation_id, corrupt)
     root_operation_id = action_chain_thread_id(plan)
     root = _latest_timeline_event(connection, scope, root_operation_id, corrupt)
-    child_context = child.payload.get("data")
-    if not isinstance(child_context, dict):
-        raise corrupt("cancelled action-chain effect lacks event data")
-    expected_keys = {
-        "binding_verification_evidence_id",
-        "binding_subject_sha256",
-        "binding_revision",
-        "binding_verified_at",
-        "cancellation_stage",
-        "contract",
-        "effect_attempt_id",
-        "effect_intent_id",
-        "effect_intent_payload_sha256",
-        "logical_step_key",
-        "owner_principal_id",
-        "plan_id",
-        "plan_step_id",
-        "principal_binding_id",
-    }
-    if (
-        set(child_context) != expected_keys
-        or child_context.get("contract") != "ActionChainEffectCancellation/v1"
-        or not _is_sha256(child_context.get("binding_subject_sha256"))
-        or not isinstance(child_context.get("binding_revision"), int)
-        or child_context["binding_revision"] < 1
-        or child_context.get("effect_intent_id") != str(step_row.effect_intent_id)
-        or child_context.get("effect_intent_payload_sha256") != canonical_sha256(intent)
-        or child_context.get("logical_step_key") != step.step_id
-        or child_context.get("plan_id") != str(plan_id)
-        or child_context.get("plan_step_id") != str(step_row.plan_step_id)
-        or child.event_type != "ACTION_CHAIN_EFFECT_CANCELLED"
-        or child.payload.get("checkpoint", {}).get("phase")
-        != "action_chain_effect_cancelled"
-        or child.payload.get("checkpoint", {}).get("status") != "completed"
-        or root.event_type != "ACTION_CHAIN_EFFECT_CANCELLED"
-        or root.payload.get("checkpoint", {}).get("phase")
-        != "action_chain_continuation"
-        or root.payload.get("checkpoint", {}).get("status") != "completed"
-    ):
-        raise corrupt("cancelled action-chain event context differs")
-    try:
-        UUID(str(child_context["owner_principal_id"]))
-        UUID(str(child_context["principal_binding_id"]))
-        UUID(str(child_context["binding_verification_evidence_id"]))
-        _parse_timestamp(str(child_context["binding_verified_at"]))
-    except (TypeError, ValueError) as error:
-        raise corrupt("cancelled action-chain owner context is invalid") from error
-    provider_call_count = connection.scalar(
+    child_context = native.journal_cancel_context(intent_row, step_row, plan_id, child, root, corrupt)
+    provider_call_count = connection.execute(
         sa.select(sa.func.count())
         .select_from(operational_events)
         .where(
@@ -1092,7 +533,7 @@ def _validate_action_chain_effect_cancellation(
             operational_events.c.event_type
             == "ACTION_CHAIN_EFFECT_PROVIDER_CALL_STARTED",
         )
-    )
+    ).scalar_one()
     attempts = connection.execute(
         select_scoped(effect_attempts, scope).where(
             effect_attempts.c.effect_intent_id == step_row.effect_intent_id,
@@ -1113,44 +554,10 @@ def _validate_action_chain_effect_cancellation(
         )
         for table in (effect_receipts, effect_readbacks)
     )
-    prepared_cancellation = (
-        child_context.get("cancellation_stage") == "prepared"
-        and child_context.get("effect_attempt_id") is None
-        and not attempts
-        and int(intent_row.revision) == 2
+    native.journal_cancel_history(
+        child_context, attempts, intent_row, int(provider_call_count), receipt_and_readback_count,
+        attention, attention_revision, plan_id, root_current, corrupt,
     )
-    authorized_cancellation = False
-    if (
-        child_context.get("cancellation_stage") == "dispatch_authorized"
-        and len(attempts) == 1
-        and child_context.get("effect_attempt_id") == str(attempts[0].effect_attempt_id)
-        and int(intent_row.revision) == 3
-    ):
-        try:
-            authorized_attempt = EffectAttempt.model_validate(attempts[0].payload)
-        except ValueError as error:
-            raise corrupt("cancelled action-chain attempt is invalid") from error
-        authorized_cancellation = (
-            authorized_attempt.state == "dispatch_authorized"
-            and attempts[0].state == "dispatch_authorized"
-            and int(attempts[0].revision) == 1
-            and attempts[0].response_sha256 is None
-            and attempts[0].transport_evidence_id is None
-        )
-    expected_root = {
-        "attention": attention.model_dump(mode="json"),
-        "attention_payload_sha256": canonical_sha256(attention),
-        "attention_revision": attention_revision,
-        "plan_id": str(plan_id),
-        "transition_context": child_context,
-    }
-    if (
-        int(provider_call_count)
-        or receipt_and_readback_count
-        or not (prepared_cancellation or authorized_cancellation)
-        or root_current != expected_root
-    ):
-        raise corrupt("cancelled action-chain authority or history differs")
     return child_context
 
 

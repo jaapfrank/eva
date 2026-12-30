@@ -6,13 +6,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 from uuid import uuid4
-import base64
-import ipaddress
-from urllib.parse import urlsplit
 
 import httpx2 as httpx
 
 from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
+from eva.adapters.local_tokenizer import native_text
 from eva.application.sensory import SensoryEvent
 
 
@@ -20,16 +18,7 @@ class LocalVisionHttpAnalyzer:
     """Explicitly configured local server; images never enter the chat model."""
 
     def __init__(self, *, endpoint: str, model: str, revision: str):
-        parsed = urlsplit(endpoint)
-        host = parsed.hostname or ""
-        try:
-            address = ipaddress.ip_address(host)
-            local = any(address in ipaddress.ip_network(network) for network in (
-                "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"))
-        except ValueError:
-            local = host == "localhost"
-        if (parsed.scheme != "http" or not local or parsed.username or parsed.password
-                or parsed.query or parsed.fragment):
+        if not native_text().vision_origin(endpoint, False, False):
             raise ValueError("vision endpoint must be an explicit local HTTP service")
         if any(not isinstance(value, str) or not value.strip() or len(value) > 200
                for value in (model, revision)):
@@ -39,11 +28,9 @@ class LocalVisionHttpAnalyzer:
         self.revision = revision
 
     def analyze(self, snapshot: CameraSnapshot) -> SensoryEvent:
-        encoded = base64.b64encode(snapshot.data).decode("ascii")
-        body = {"model": self.model, "messages": [{"role": "user", "content": [
-            {"type": "text", "text": "Describe the visible scene in at most 70 words. Name the main objects and their positions. For ambiguous objects say what they may be; do not guess exact types. Mention uncertainty. For monochrome or infrared images do not infer real colours. Do not infer identities, intentions, dates or unseen events."},
-            {"type": "image_url", "image_url": {"url": f"data:{snapshot.content_type};base64,{encoded}"}},
-        ]}], "max_tokens": 256, "temperature": 0}
+        native = native_text()
+        uri = native.vision_uri(snapshot.data, snapshot.content_type)
+        body = native.vision_body(uri, self.model, "Describe the visible scene in at most 70 words. Name the main objects and their positions. For ambiguous objects say what they may be; do not guess exact types. Mention uncertainty. For monochrome or infrared images do not infer real colours. Do not infer identities, intentions, dates or unseen events.", "", False)
         with httpx.Client(timeout=15, follow_redirects=False, trust_env=False) as client:
             with client.stream("POST", self.endpoint + "/v1/chat/completions", json=body) as response:
                 if response.status_code != 200:

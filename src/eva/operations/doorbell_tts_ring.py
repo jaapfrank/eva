@@ -7,12 +7,12 @@ from functools import partial
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import socket
 import time
 from typing import Any
 
+from eva.adapters.local_tokenizer import native_text
 from eva.adapters.connectors.telegram import TelegramBotApiAdapter
 from eva.data_paths import model_provider_dir
 from eva.operations.camera_photo_receipts import record_camera_photo, resident_id
@@ -29,7 +29,8 @@ def _atomic_write_json_0600(directory: Path, prefix: str, target: Path, payload:
     try:
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
-        os.write(fd, json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         os.fsync(fd)
     except Exception:
         os.close(fd)
@@ -66,17 +67,18 @@ def stage_doorbell_tts_clip(
     clip_dir = base / "doorbell-tts"
     clip_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     now = time.time()
-    existing = sorted(clip_dir.glob("*.json"), key=lambda p: p.stat().st_mtime if p.exists() else 0.0)
-    for p in existing:
+    native = native_text()
+    remaining = []
+    for path in clip_dir.glob("*.json"):
         try:
-            doc = json.loads(p.read_text(encoding="utf-8"))
-            if float(doc.get("expires_epoch") or 0.0) <= now:
-                p.unlink(missing_ok=True)
-        except Exception:
-            p.unlink(missing_ok=True)
-    remaining = sorted(clip_dir.glob("*.json"), key=lambda p: p.stat().st_mtime if p.exists() else 0.0)
-    while len(remaining) >= _MAX_TTS_CLIPS:
-        remaining.pop(0).unlink(missing_ok=True)
+            if path.is_symlink() or native.clip_expired(path.read_bytes(), now):
+                path.unlink(missing_ok=True)
+            else:
+                remaining.append((path.stat().st_mtime, path))
+        except FileNotFoundError:
+            continue
+    for _, path in sorted(remaining)[:max(0, len(remaining) + 1 - _MAX_TTS_CLIPS)]:
+        path.unlink(missing_ok=True)
 
     token = secrets.token_urlsafe(24)
     target = clip_dir / f"{token}.json"
@@ -91,21 +93,20 @@ def stage_doorbell_tts_clip(
 
 def read_doorbell_tts_clip(token: str, *, mp_dir: Path | None = None) -> tuple[bytes, str] | None:
     """Read a valid non-expired doorbell TTS clip by unguessable token."""
-    clean = (token or "").strip().removesuffix(".mp3").removesuffix(".wav")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{24,48}", clean):
+    native = native_text()
+    clean = native.voice_clip_token(token or "")
+    if not clean:
         return None
     base = Path(mp_dir) if mp_dir is not None else model_provider_dir()
     path = base / "doorbell-tts" / f"{clean}.json"
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         return None
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        if float(doc.get("expires_epoch") or 0.0) <= time.time():
+        wire, now = path.read_bytes(), time.time()
+        clip = native.read_voice_clip(wire, now)
+        if clip is None and native.clip_expired(wire, now):
             path.unlink(missing_ok=True)
-            return None
-        raw = base64.b64decode(str(doc.get("audio_b64") or ""))
-        mime = str(doc.get("mime_type") or "audio/mpeg")
-        return (raw, mime) if raw else None
+        return clip
     except Exception:
         return None
 
@@ -130,38 +131,13 @@ def append_wall_proactive_alert(
     now_ms = int(time.time() * 1000)
     items = read_wall_proactive_alerts(mp_dir, since_ms=now_ms - 1_800_000, include_internal=True)
     clean_nid = str(notification_id or "").strip() or f"db_{now_ms}_{secrets.token_hex(3)}"
-    entry: dict[str, Any] = {
-        "id": clean_nid,
-        "notification_id": clean_nid,
-        "created_ms": now_ms,
-        "kind": kind,
-        "title": title[:120],
-        "text": text[:600],
-        "outcome": "succeeded",
-    }
-    if principal_id:
-        entry["principal_id"] = str(principal_id).strip()[:64]
-    if topic_key:
-        entry["topic_key"] = str(topic_key).strip()[:120]
-    if tier is not None:
-        entry["tier"] = int(tier)
-    if wait_until_greeted:
-        entry["wait_until_greeted"] = True
-    if actions:
-        entry["actions"] = [
-            {"action": str(a.get("action") or ""), "label": str(a.get("label") or "")}
-            for a in actions
-            if isinstance(a, dict) and a.get("action") and a.get("label")
-        ][:4]
-    if chime:
-        entry["chime"] = True
-    if open_followup_mic:
-        entry["open_followup_mic"] = True
-    items = [
-        item for item in items
-        if str(item.get("notification_id") or item.get("id") or "") != clean_nid
-    ]
-    items = items[-23:] + [entry]
+    native = native_text()
+    entry = native.voice_alert(clean_nid, now_ms, {
+        "kind": kind, "title": title, "text": text, "principal_id": principal_id, "topic_key": topic_key,
+        "tier": tier, "wait_until_greeted": wait_until_greeted, "actions": actions,
+        "chime": chime, "open_followup_mic": open_followup_mic,
+    })
+    items = native.replace_alert(items, clean_nid, entry)
     _atomic_write_json_0600(mp_dir, ".proactive-inbox", inbox, items)
     return entry
 
@@ -175,10 +151,7 @@ def dismiss_wall_proactive_alert(mp_dir: Path, notification_id: str) -> bool:
     if not inbox.is_file() or inbox.is_symlink():
         return False
     items = read_wall_proactive_alerts(mp_dir, since_ms=0, include_internal=True)
-    kept = [
-        item for item in items
-        if str(item.get("notification_id") or item.get("id") or "") != clean_nid
-    ]
+    kept = native_text().replace_alert(items, clean_nid, None)
     if len(kept) == len(items):
         return False
     _atomic_write_json_0600(Path(mp_dir), ".proactive-inbox", inbox, kept)
@@ -205,29 +178,7 @@ def read_wall_proactive_alerts(
         return []
     try:
         parsed = json.loads(inbox.read_text(encoding="utf-8"))
-        raw_items: list[Any] = (
-            parsed
-            if isinstance(parsed, list)
-            else (list(parsed["items"]) if isinstance(parsed, dict) and isinstance(parsed.get("items"), list) else [])
-        )
-        now_ms = int(time.time() * 1000)
-        card_floor_ms = now_ms - 1_800_000
-        out: list[dict[str, Any]] = []
-        for x in raw_items:
-            if not isinstance(x, dict):
-                continue
-            is_safety = x.get("tier") == 4 or x.get("kind") == "safety_override"
-            if guest_mode and not is_safety:
-                continue
-            created = int(x.get("created_ms") or 0)
-            is_card = x.get("kind") in ("escalation_card", "safety_override")
-            min_ms = min(since_ms, card_floor_ms) if (is_card and since_ms > 0) else since_ms
-            if created >= min_ms:
-                item = dict(x)
-                if not include_internal:
-                    item.pop("principal_id", None)
-                out.append(item)
-        return out[-24:]
+        return native_text().voice_alerts(parsed, since_ms, int(time.time() * 1000), guest_mode, include_internal)
     except Exception:
         return []
 

@@ -25,7 +25,7 @@ from eva.adapters.postgres.operational_timeline import (
 from eva.adapters.postgres.scope import PostgresScopedRole
 from eva.contracts.canonical_json import canonical_sha256
 from eva.application.task_runtime import engine as _runtime
-from eva.application.work_failure_notice import PRE_CALL_DEADLINE, delivery_outcome
+from eva.application.work_failure_notice import PRE_CALL_DEADLINE
 from eva.contracts.delegated_work import (
     DelegatedWorkResult,
     DelegatedWorkSpec, DelegatedHouseholdResearchSpec,
@@ -61,6 +61,15 @@ class DelegatedWorkNotResumable(DelegatedWorkConflict):
 
 class DelegatedWorkNotFound(DelegatedWorkStoreError):
     """No work exists in the caller's fixed scope."""
+
+
+@contextmanager
+def _household_scope():
+    """Do not reveal an existing work item to an unverified device."""
+    try:
+        yield
+    except ValueError as exc:
+        raise DelegatedWorkNotFound("household work outside the admitted device scope") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,73 +340,17 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
 
     def _authorize_household_continuation(self, work, connection, *, origin, execution_id):
         """Validate a durable correction without extending its foreground session."""
-        if (not isinstance(work.spec, DelegatedHouseholdDigitalWorkSpec)
-                or origin is None or work.spec.origin != origin
-                or work.spec.execution_id != execution_id
-                or self._household_clock() >= work.retention_until):
-            raise DelegatedWorkConflict("household continuation differs from its admitted execution")
-        self._authorize_household(work.spec, connection, read_only=True)
+        _runtime().delegation_continuation(self, work, connection, origin, execution_id)
 
     def _authorize_household_request(self, work, connection, *, origin, request_origin, read_only=False):
-        """Bind retained household work to two admitted devices under the same household authority."""
-        from eva.adapters.postgres.household_work_sessions import verify_origin
-        if (not isinstance(work.spec, _HOUSEHOLD_WORK_TYPES) or origin is None
-                or work.spec.origin != origin or self._household_clock() >= work.retention_until):
-            raise DelegatedWorkNotFound("retained household work is absent")
-        self._authorize_household(work.spec, connection, read_only=True)
-        verify_origin(connection, self.scope, work.spec.origin,
-            require_open=False, now=self._household_clock())
-        verify_origin(connection, self.scope, request_origin,
-            require_open=True, now=self._household_clock())
-        authority = getattr(self._household_authorizer, "__self__", None)
-        retained_read = (
-            callable(getattr(authority, "permits_retained_read", None))
-            and authority.permits_retained_read(work.spec)
-            and request_origin.research_policy_sha256 == authority.sha256
-        )
-        if not callable(getattr(authority, "validate_device", None)):
-            raise DelegatedWorkNotFound("household device authority is unavailable")
-        for admitted in (work.spec.origin, request_origin):
-            authority.validate_device(admitted.satellite_id, admitted.device_id)
-            if admitted.actor_id != "household-device:" + admitted.device_id:
-                raise DelegatedWorkNotFound("household actor differs from its admitted device")
-        if (any(getattr(work.spec.origin, key) != getattr(request_origin, key) for key in (
-                    "tenant_id", "installation_id", "household_id", "consent_operation_id",
-                    "household_policy_sha256"))
-                or ((read_only or not retained_read) and work.spec.origin.research_policy_sha256
-                    != request_origin.research_policy_sha256)):
-            raise DelegatedWorkNotFound("retained household request differs from its device authority")
-
-    def _authorize_household_delivery(self, work, connection, *, origin, binding, explicit=False):
-        """Read only a retained outcome for its sealed original native destination."""
-        from eva.adapters.postgres.household_work_sessions import verify_origin
-        if (not isinstance(work.spec, _HOUSEHOLD_WORK_TYPES) or origin is None
-                or binding != work.spec.origin.destination() or origin.destination() != binding
-                or self._household_clock() >= work.retention_until
-                or delivery_outcome(work) is None):
-            raise DelegatedWorkNotFound("retained household outcome is absent")
-        self._authorize_household(work.spec, connection, read_only=True)
-        original = verify_origin(connection, self.scope, work.spec.origin,
-            require_open=False, now=self._household_clock())
-        if explicit:
-            from eva.adapters.postgres.household_work_destination import read_destination, validate_destination
-            validate_destination(connection, self.scope, self._household_authorizer.__self__, work.spec,
-                read_destination(connection, self.scope, work.spec.work_id))
-        elif original.get("native_conversation_key") is None:
-            raise DelegatedWorkNotFound("retained household outcome requires its native destination")
+        with _household_scope():
+            _runtime().delegation_request(self, work, connection, origin, request_origin, read_only)
 
     def _authorize_household_access(self, work, connection, *, origin,
                                     execution_id=None, request_origin=None, delivery_binding=None, explicit_delivery=False):
-        if sum(value is not None for value in (execution_id, request_origin, delivery_binding)) > 1:
-            raise DelegatedWorkConflict("household access paths cannot be combined")
-        if request_origin is not None:
-            self._authorize_household_request(work, connection, origin=origin, request_origin=request_origin)
-        elif delivery_binding is not None:
-            self._authorize_household_delivery(work, connection, origin=origin, binding=delivery_binding, explicit=explicit_delivery)
-        elif execution_id is not None:
-            self._authorize_household_continuation(work, connection, origin=origin, execution_id=execution_id)
-        else:
-            self._read_scope(work.spec, connection, origin)
+        with _household_scope():
+            _runtime().delegation_access(self, work, connection, origin, execution_id,
+                                         request_origin, delivery_binding, explicit_delivery)
 
     @property
     def scope(self) -> TimelineScope:
@@ -1909,21 +1862,7 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
             operational_events.c.installation_id == self.scope.installation_id,
             operational_events.c.thread_id == thread,
             operational_events.c.sequence == 1)).mappings().one_or_none()
-        if row is None:
-            return None
-        from eva.contracts.delegated_digital_work import DelegatedDigitalWorkSpec
-        data = row["payload"].get("data", {})
-        report = data.get("report")
-        if (not isinstance(work.spec, DelegatedDigitalWorkSpec)
-                or row["occurred_at"] != work.completed_at
-                or row["event_type"] != "WORK_FAILURE_REPORT_SAVED"
-                or bytes(row["payload_sha256"]).hex() != canonical_sha256(row["payload"])
-                or data.get("work_id") != work.spec.work_id or data.get("call_id") != work.call_id
-                or data.get("spec_sha256") != work.spec.sha256 or data.get("error_code") != work.error_code
-                or not isinstance(report, str) or not report.strip() or len(report.encode()) > 65_536
-                or data.get("report_sha256") != hashlib.sha256(report.encode()).hexdigest()):
-            raise DelegatedWorkStoreError("stored failure report binding differs")
-        return report
+        return _runtime().delegation_failure(work, row)
 
     def _validated(self, connection: sa.Connection, row: sa.RowMapping) -> StoredDelegatedWork:
         from dataclasses import replace

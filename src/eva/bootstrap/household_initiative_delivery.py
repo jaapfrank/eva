@@ -5,6 +5,8 @@ ambiguous failures prevent automatic replay after an uncertain announcement.
 """
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 from datetime import UTC, datetime, timedelta
 import logging
 from typing import Callable, Protocol
@@ -13,8 +15,7 @@ import httpx2 as httpx
 
 from eva.application.free_will import ProactiveExpressionClaim
 from eva.application.household_initiative import HouseholdInitiativeBinding
-from eva.bootstrap.native_work_delivery import NativeWorkDelivery
-from eva.contracts.canonical_json import canonical_sha256
+from eva.bootstrap.native_work_delivery import NativeWorkDelivery  # noqa: F401 - native idle probe
 
 _LOG = logging.getLogger(__name__)
 
@@ -72,10 +73,8 @@ class HouseholdInitiativeDelivery:
         return "interrupted"
 
     def run_once(self) -> str:
-        claim = None
-        admission = None
-        settled = False
         payload = self.binding.to_payload()
+        state: dict = {"payload": payload}
         try:
             self.authorize()
             if not self._window_open(self._now()):
@@ -83,90 +82,22 @@ class HouseholdInitiativeDelivery:
             with httpx.Client(base_url=self.provider.endpoint_url.rstrip("/"),
                     headers={"Authorization": "Bearer " + self.provider.credential},
                     timeout=4, follow_redirects=False, trust_env=False) as client:
-                if not NativeWorkDelivery._idle(client, self.binding.satellite_id):
-                    return "idle"
-                self.authorize()
-                if not self._window_open(self._now()):
-                    return "idle"
-                claim = self.store.claim_next_household_expression(binding=payload, now=self._now())
-                if claim is None:
-                    return "idle"
-                if (not isinstance(claim, ProactiveExpressionClaim)
-                        or not isinstance(claim.text, str) or not claim.text.strip()
-                        or len(claim.text) > 600 or type(claim.urgency) is not int
-                        or not 1 <= claim.urgency <= 3):
-                    raise ValueError("household initiative claim is invalid")
-                self.store.authorize_household_expression(claim, binding=payload, now=self._now())
-                if not NativeWorkDelivery._idle(client, self.binding.satellite_id):
-                    return self._interrupted(claim, payload)
-                self.authorize()
-                if not self._window_open(self._now()):
-                    return self._interrupted(claim, payload)
-                # Re-read durable provenance and lease immediately before the
-                # effect, after the potentially blocking satellite observation.
-                self.store.authorize_household_expression(claim, binding=payload, now=self._now())
-                # Durable provenance may block while a conversation starts or
-                # quiet hours begin. Recheck the current attention window after
-                # that read, immediately before offering an unsolicited message.
-                if not self._window_open(self._now()):
-                    return self._interrupted(claim, payload)
-                if self.validate_expression is not None:
-                    if self.validate_expression(claim) is False:
-                        return self._interrupted(claim, payload)
-                elif self.store.household_expression_requires_guard(claim):
-                    return self._interrupted(claim, payload)
-                self.authorize()
-                self.store.authorize_household_expression(claim, binding=payload, now=self._now())
-                if not self._window_open(self._now()):
-                    return self._interrupted(claim, payload)
-                # This is the final admission point, after potentially blocking
-                # provenance reads. Pause/STOP serialize with this admission;
-                # an already admitted effect may finish, and is never replayed.
-                if self.admit_expression is not None:
-                    admission = self.admit_expression(claim)
-                    if (not isinstance(admission, dict)
-                            or type(admission.get("admitted_now")) is not bool
-                            or "receipt" not in admission):
-                        raise ValueError("household effect admission is invalid")
-                    if not admission["admitted_now"]:
-                        return self._interrupted(claim, payload)
-                    # Admission can block while a conversation or quiet hours
-                    # begin. No HTTP effect has started when this gate closes.
-                    if not self._window_open(self._now()):
-                        self.settle_expression(admission, outcome="not_dispatched",
-                            proof_sha256=canonical_sha256({"operation_id": claim.operation_id,
-                                "source_event_id": claim.source_event_id,
-                                "outcome": "attention closed before household announcement"}))
-                        settled = True
-                        return self._interrupted(claim, payload)
-                response = client.post("/api/services/assist_satellite/announce",
-                    json={"entity_id": self.binding.satellite_id, "message": claim.text,
-                          "preannounce": False})
+                body = engine().household_offer(globals(), self, state, client)
+                claim = state.get("claim")
+                if body is None:
+                    return "idle" if claim is None else self._interrupted(claim, payload)
+                response = client.post("/api/services/assist_satellite/announce", json=body)
                 response.raise_for_status()
-                receipt = "ha-offered:" + canonical_sha256({
-                    "binding": payload, "operation_id": claim.operation_id,
-                    "thread_id": claim.thread_id, "revision": claim.revision,
-                    "source_event_id": claim.source_event_id,
-                    "text_sha256": canonical_sha256(claim.text),
-                    "http_status": response.status_code})
-                if admission is not None:
-                    # The existing receipt proves offered, never heard or adoption.
-                    self.settle_expression(admission, outcome="completed",
-                        proof_sha256=receipt.removeprefix("ha-offered:"))
-                    settled = True
-            self.store.acknowledge_household_expression(claim, binding=payload,
+                receipt = engine().household_offer_receipt(self, state, response.status_code)
+            self.store.acknowledge_household_expression(state["claim"], binding=payload,
                 disposition="offered", provider_message_id=receipt, now=self._now())
             return "offered"
         except Exception:
-            if isinstance(admission, dict) and admission.get("admitted_now") is True and not settled:
-                try:
-                    self.settle_expression(admission, outcome="unknown",
-                        proof_sha256=canonical_sha256({"operation_id": claim.operation_id,
-                            "source_event_id": claim.source_event_id,
-                            "outcome": "household announcement unconfirmed"}))
-                except Exception:
-                    # An unsettled admission remains non-replayable.
-                    pass
+            claim = state.get("claim")
+            try:
+                engine().household_offer_failed(self, state)
+            except Exception:
+                pass  # An unsettled admission remains non-replayable.
             # Exceptions can carry bearer credentials or spoken content. Persist
             # only a fixed fingerprint source; never replay an uncertain claim.
             _LOG.warning("Household initiative delivery unavailable")

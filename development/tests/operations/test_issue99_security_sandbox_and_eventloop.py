@@ -27,7 +27,7 @@ from eva.adapters.connectors.mcp_gateway import (
 )
 from eva.adapters.model.pydantic_conversation import (
     _live_eva_profile_instructions,
-    _live_hermes_working_memory_instructions,
+    _live_working_memory_instructions,
 )
 from eva.application.conversation import (
     ConversationModelTiming,
@@ -188,7 +188,7 @@ def test_ephemeral_guest_turn_has_zero_memory_recall_zero_tools_and_zero_retenti
         (),
         None,
     )
-    assert _live_hermes_working_memory_instructions(guest_mem) == ""
+    assert _live_working_memory_instructions(guest_mem) == ""
     prof_txt = _live_eva_profile_instructions(guest_mem)
     assert "Privécode voordeur" not in prof_txt
     assert "gast-/visitegrens" in prof_txt

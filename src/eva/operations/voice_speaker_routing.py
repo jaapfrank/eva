@@ -7,7 +7,6 @@ from datetime import datetime
 from http.client import HTTPException
 import math
 import os
-import re
 import threading
 import time
 from typing import Any
@@ -25,8 +24,6 @@ _SPEAKER_PROBE_SEM = threading.BoundedSemaphore(2)
 _MAX_CALL_BINDINGS = 64
 _DEFAULT_SHARED_VOICE_TTL_S = 35.0
 _VOICE_DEDUP_LOCK = threading.Lock()
-_VOICE_DEDUP_WINDOW_S = 6.0
-_VOICE_DEDUP_MAX_ENTRIES = 32
 
 
 class InconclusiveVoice(str):
@@ -88,19 +85,7 @@ def _clean_client_id(raw: Any) -> str:
 
 def _safe_similarity_pct(speaker_match: Mapping[str, Any]) -> int:
     """Extract a `[0, 100]` similarity percentage without treating `0` as falsy."""
-    raw_pct = speaker_match.get("similarity_pct")
-    if raw_pct is not None and not isinstance(raw_pct, bool):
-        try:
-            return max(0, min(100, int(raw_pct)))
-        except (TypeError, ValueError):
-            pass
-    raw_ppm = speaker_match.get("similarity_ppm")
-    if raw_ppm is not None and not isinstance(raw_ppm, bool):
-        try:
-            return max(0, min(100, round(int(raw_ppm) / 10_000)))
-        except (TypeError, ValueError):
-            pass
-    return 0
+    return native_text().voice_similarity(speaker_match if isinstance(speaker_match, dict) else dict(speaker_match))
 
 
 def begin_speaker_probe(service) -> tuple[threading.Event, float]:
@@ -203,20 +188,10 @@ def wall_monitor_result(service, match, bound):
     if match.get("status") == "household_voice_candidate" and service._stage_guest(
             {"channel": "Wandscherm", "speaker_match": match}):
         match = {"status": "unknown_voice", "reason": "guest_shield"}
+    status, projection = native_text().voice_monitor(dict(match))
     if bound:
-        status = match.get("status")
-        code = status if status in ("household_voice_candidate", "unknown_voice", "no_speech", "superseded") else "unavailable"
-        detail = ""
-        if code == "unknown_voice":
-            reason = match.get("reason")
-            detail = " reason=" + (reason if reason in ("guest_shield", "f0_pitch_mismatch") else "no_confident_match")
-        if code == "no_speech":
-            reason = match.get("reason")
-            if reason in ("silero_vad_no_speech", "non_speech_ambient_audio", "insufficient_voiced_audio"):
-                detail = f" reason={reason}"
-        print(f"Eva wall speaker check result={code}{detail}", flush=True)
-    keys = ("status", "member_id", "display_name", "similarity_pct")
-    return {"ok": True, "match": {k: match[k] for k in keys if k in match}}
+        print(f"Eva wall speaker check result={status}", flush=True)
+    return {"ok": True, "match": projection}
 
 
 def clear_live_speaker_match(service: Any, *, session_id: str | None = None) -> None:
@@ -244,6 +219,8 @@ def clear_live_speaker_match(service: Any, *, session_id: str | None = None) -> 
                 else:
                     entries.clear()
         _SPEAKER_CHANGED.notify_all()
+    with _VOICE_DEDUP_LOCK:
+        native_text().voice_forget(service, session_id or None)
 
 
 def live_microphone_offer(service: Any, payload: Mapping[str, Any]) -> bool:
@@ -480,20 +457,12 @@ def prepare_shared_voice_core_turn(
         )
     if changed or _unresolved_probe(service) or recorded is not getattr(service, "_latest_live_speaker_match", None):
         return guest("changed_during_lookup")
-    if (aud_mode not in {"owner", "household_member"} or not speaker_id
-            or (aud_mode == "owner" and speaker_id != "owner" and not speaker_id.startswith("owner-"))
-            or (aud_mode == "household_member" and not aud_member_id)):
+    prompt = native_text().voice_prompt(
+        fresh, speaker_id, aud_mode or "", bool(aud_member_id),
+        sanitize_speaker_display_name(speaker_match.get("display_name")), _safe_similarity_pct(speaker_match),
+    )
+    if prompt is None:
         return guest("unverified_audience")
-
-    display_name = sanitize_speaker_display_name(speaker_match.get("display_name"))
-    if display_name:
-        sim_pct = _safe_similarity_pct(speaker_match)
-        prompt = (
-            f"[Stemherkenning: geverifieerde spreker is {display_name} ({sim_pct}% stemmatch)] "
-            f"{fresh}"
-        )
-    else:
-        prompt = fresh
     return prompt, aud_mode, aud_member_id
 
 
@@ -517,84 +486,39 @@ def run_deduped_voice_core_turn(
             return None, "unconfirmed"
         return result
 
-    if not sid:
+    def send():
         return checked(
             service._try_core_conversation_turn(prompt, audience_mode=audience_mode, member_id=member_id)
             if member_id
             else service._try_core_conversation_turn(prompt, audience_mode=audience_mode)
         )
 
-    # The server's speaker confidence can fluctuate between parallel deliveries.
-    norm = re.sub(r"\s+", " ", (utterance or prompt or "").strip()).casefold()
-    # Never return a cached private answer after the same ID is rebound.
-    gate = getattr(service, "_voice_sample_gates", {}).get(sid)
-    key = (gate, sid, audience_mode, str(member_id or ""), norm)
-    now_m = time.monotonic()
+    if not sid:
+        return send()
 
+    native = native_text()
     with _VOICE_DEDUP_LOCK:
-        raw_inflight = getattr(service, "_voice_core_inflight", None)
-        if isinstance(raw_inflight, dict):
-            inflight: dict[tuple[Any, ...], tuple[threading.Event, list[tuple[str | None, Any]], object | None]] = raw_inflight
-        else:
-            inflight = {}
-            service._voice_core_inflight = inflight
-        raw_recent = getattr(service, "_voice_core_recent", None)
-        if isinstance(raw_recent, dict):
-            recent: dict[tuple[Any, ...], tuple[float, str | None, object | None]] = raw_recent
-        else:
-            recent = {}
-            service._voice_core_recent = recent
+        claim = native.voice_claim(service, sid, audience_mode, str(member_id or ""),
+                                   (utterance or prompt or "").casefold(), speaker_epoch,
+                                   time.monotonic(), threading.Event)
+    if not claim:
+        return None, "unconfirmed"
+    if "cached" in claim:
+        return checked((claim["cached"], None))
+    if "key" not in claim:
+        claim["event"].wait(timeout=wait_seconds)
+        return checked(claim["box"][0]) if claim["box"] else (None, "timeout")
 
-        # Prune expired cache entries
-        for rk in [k for k, (ts, _, _) in recent.items() if (now_m - ts) > _VOICE_DEDUP_WINDOW_S]:
-            recent.pop(rk, None)
-
-        hit = recent.get(key)
-        if hit is not None and (now_m - hit[0]) <= _VOICE_DEDUP_WINDOW_S:
-            if hit[2] is not speaker_epoch or hit[1] is None:
-                return None, "unconfirmed"
-            cached = hit[1]
-        else:
-            cached = None
-
-        if cached is None:
-            existing = inflight.get(key)
-            if existing is not None:
-                wait_ev, box, original_epoch = existing
-                if original_epoch is not speaker_epoch:
-                    return None, "unconfirmed"
-                is_leader = False
-            else:
-                wait_ev = threading.Event()
-                box = []
-                inflight[key] = (wait_ev, box, speaker_epoch)
-                is_leader = True
-
-    if cached is not None:
-        return checked((cached, None))
-    if not is_leader:
-        wait_ev.wait(timeout=wait_seconds)
-        return checked(box[0]) if box else (None, "timeout")
-
-    reply: str | None = None
-    error: Any = "error"
+    reply, error = None, "error"
     try:
-        raw_res = (
-            service._try_core_conversation_turn(prompt, audience_mode=audience_mode, member_id=member_id)
-            if member_id
-            else service._try_core_conversation_turn(prompt, audience_mode=audience_mode)
-        )
-        reply, error = checked(raw_res)
+        reply, error = send()
         return reply, error
     finally:
-        with _VOICE_DEDUP_LOCK:
-            box.append((reply, error))
-            inflight.pop(key, None)
-            if (not error and reply) or error == "unconfirmed":
-                if len(recent) >= _VOICE_DEDUP_MAX_ENTRIES:
-                    recent.pop(next(iter(recent)), None)
-                recent[key] = (time.monotonic(), None if error else reply, speaker_epoch)
-            wait_ev.set()
+        try:
+            with _VOICE_DEDUP_LOCK:
+                native.voice_complete(service, claim["key"], reply, error, time.monotonic())
+        finally:
+            claim["event"].set()
 
 
 def local_clock_reply(service: Any, text: str, *, instant: datetime | None = None) -> str | None:
@@ -606,14 +530,8 @@ def local_clock_reply(service: Any, text: str, *, instant: datetime | None = Non
 
 def _private_replay(service, sid, heard):
     """Suppress duplicate handoffs without replaying a previous speaker's private result."""
-    norm = re.sub(r"\s+", " ", heard.strip()).casefold()
     with _VOICE_DEDUP_LOCK:
-        for index in ("_voice_core_inflight", "_voice_core_recent"):
-            for key, entry in getattr(service, index, {}).items():
-                if key[1] == sid and key[2] != "guest" and key[4] == norm:
-                    if index == "_voice_core_inflight" or time.monotonic() - entry[0] <= _VOICE_DEDUP_WINDOW_S:
-                        return True
-    return False
+        return native_text().voice_private_replay(service, sid, heard.casefold(), time.monotonic())
 
 
 def live_codex_reply(service, call, clean, prepare, *, timeout):
@@ -705,11 +623,8 @@ def live_codex_reply(service, call, clean, prepare, *, timeout):
                           getattr(call.extensions.get("core_turns"), "server_audio", False) and
                           getattr(call, "show_on_wall", False))
             surface = getattr(call.extensions.get("core_turns"), "surface", "")
-            if isinstance(surface, str) and surface and (visual or re.search(
-                    r"(?i)\b(?:apparaat|scherm|wandscherm|ruimte|waar ben je|waar praat|waar spreek|waar sta je|wat kun je hier)\b", heard)):
-                placed = f"[Apparaat voor dit gesprek. {surface}] " + prompt
-                if len(placed.encode()) <= 4096:
-                    prompt = placed
+            if isinstance(surface, str) and surface:
+                prompt = native_text().voice_surface_prompt(prompt, heard, surface, visual)
             if visual:
                 from eva.operations.display_speech import screen_prompt, wall_reply
                 if audience == "guest":

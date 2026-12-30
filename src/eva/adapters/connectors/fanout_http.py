@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 import asyncio
 from datetime import UTC, datetime
 import json
@@ -23,23 +25,8 @@ class HttpFanoutDeliverySink:
         recipient_endpoints: dict[str, str],
         allow_insecure_http: bool = False,
     ) -> None:
-        if not 1 <= len(recipient_endpoints) <= 8:
-            raise ValueError("fan-out endpoint count is outside 1..8")
-        endpoints: dict[str, str] = {}
-        for recipient, raw_url in recipient_endpoints.items():
-            parsed = urlsplit(raw_url)
-            if (
-                not recipient.strip()
-                or len(recipient) > 160
-                or not parsed.netloc
-                or parsed.query
-                or parsed.fragment
-                or parsed.scheme not in {"http", "https"}
-                or (parsed.scheme == "http" and not allow_insecure_http)
-            ):
-                raise ValueError("fan-out endpoint configuration is invalid")
-            endpoints[recipient] = raw_url.rstrip("/")
-        self._endpoints = endpoints
+        self._endpoints: dict[str, str] = engine().fanout_endpoints(
+            recipient_endpoints, allow_insecure_http, urlsplit)
 
     async def readback(
         self, *, recipient: str, idempotency_key: str
@@ -88,10 +75,7 @@ class HttpFanoutDeliverySink:
             if error.code == 404:
                 return None
             raise
-        receipt = FanoutRecipientReceipt.from_payload(raw)
-        if receipt.recipient != recipient or receipt.idempotency_key != idempotency_key:
-            raise FanoutDeliveryError("fan-out sink readback scope differs")
-        return receipt
+        return engine().fanout_evidence(globals(), raw, recipient, idempotency_key, None)
 
     def _endpoint(self, recipient: str) -> str:
         try:
@@ -103,14 +87,7 @@ class HttpFanoutDeliverySink:
     def _receipt(
         raw: object, recipient: str, idempotency_key: str, message_sha256: str
     ) -> FanoutRecipientReceipt:
-        receipt = FanoutRecipientReceipt.from_payload(raw)
-        if (
-            receipt.recipient != recipient
-            or receipt.idempotency_key != idempotency_key
-            or receipt.message_sha256 != message_sha256
-        ):
-            raise FanoutDeliveryError("fan-out sink response differs")
-        return receipt
+        return engine().fanout_evidence(globals(), raw, recipient, idempotency_key, message_sha256)
 
     @staticmethod
     def _request_sync(

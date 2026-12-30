@@ -16,9 +16,8 @@ from eva.adapters.postgres.action_chain_validation_common import (
     latest_event,
     select_scoped,
     release_events,
-    advance_context,
-    validated_released_step_ids,
 )
+from eva.application.task_runtime import engine as _native
 from eva.application.action_chain import action_chain_thread_id
 from eva.contracts.execution import ReadAttempt, ReadObservation
 from eva.contracts.planning import ValidatedPlan
@@ -41,86 +40,19 @@ def validate_action_chain_read_advances(
 ) -> dict[str, object] | None:
     """Require each succeeded read and released dependency to have one event."""
 
-    by_id = {row.plan_step_id: row for row in step_rows}
-    completed_reads = {
-        row.plan_step_id: row
-        for row in step_rows
-        if row.effect_class == "read" and row.state == "succeeded"
-    }
-    root_thread_id = action_chain_thread_id(plan)
-    events = release_events(connection, scope, root_thread_id, "read")
-    if len(events) != len(completed_reads):
-        raise corrupt("succeeded read advance cardinality differs")
+    thread = action_chain_thread_id(plan)
 
-    seen: set[UUID] = set()
-    context_by_sequence: dict[int, dict[str, object]] = {}
-    for event in events:
-        context = advance_context(
-            "read", event,
-            plan_id=plan_id,
-            plan=plan,
-            root_thread_id=root_thread_id,
-            corrupt=corrupt,
-        )
-        try:
-            read_step_id = UUID(str(context["read_step_id"]))
-        except (KeyError, TypeError, ValueError) as error:
-            raise corrupt("read advance step identity is invalid") from error
-        read_row = completed_reads.get(read_step_id)
-        if read_row is None or read_step_id in seen:
-            raise corrupt("read advance refers to another or duplicate step")
-        seen.add(read_step_id)
+    def verify(row, context, at):
         _validate_read_proof(
-            connection,
-            scope,
-            read_row=read_row,
-            context=context,
-            event_time=event.occurred_at,
-            corrupt=corrupt,
+            connection, scope, read_row=row, context=context, event_time=at, corrupt=corrupt,
         )
-        released_ids = validated_released_step_ids(
-            source_step_id=read_row.plan_step_id,
-            by_id=by_id,
-            context=context,
-            event_time=event.occurred_at,
-            kind="read",
-            corrupt=corrupt,
-        )
-        for released_id in released_ids:
-            released = by_id[released_id]
-            if released.state == "pending" or int(released.revision) < 2:
-                raise corrupt("read advance dependency was not released")
-        context_by_sequence[int(event.sequence)] = context
 
-    progressed_dependencies = {
-        row.plan_step_id
-        for row in step_rows
-        if row.dependency_step_ids and int(row.revision) >= 2
-    }
-    released_union = {
-        UUID(item)
-        for context in context_by_sequence.values()
-        for item in context["released_step_ids"]
-    }
-    released_union.update(effect_released_step_ids or set())
-    if progressed_dependencies != released_union:
-        raise corrupt("dependent step progress lacks one read advance")
-
-    latest = connection.execute(
-        latest_event(scope, root_thread_id)
-    ).one()
-    current_context = root_current.get("transition_context")
-    if latest.event_type == "ACTION_CHAIN_READ_DEPENDENCIES_RELEASED":
-        expected = context_by_sequence.get(int(latest.sequence))
-        if not isinstance(current_context, dict) or current_context != expected:
-            raise corrupt("current read advance context differs")
-        return expected
-    if current_context is not None and latest.event_type not in {
-        "ACTION_CHAIN_EFFECT_DEPENDENCIES_RELEASED",
-        "ACTION_CHAIN_EFFECT_CANCELLED",
-    }:
-        raise corrupt("non-advance root event contains read advance context")
-    return None
+    current, _ = _native().journal_advances(
+        "read", plan_id, plan, thread, step_rows, release_events(connection, scope, thread, "read"),
+        verify, lambda: connection.execute(latest_event(scope, thread)).one(),
+        root_current, effect_released_step_ids, corrupt,
+    )
+    return current
 
 
 def _validate_read_proof(

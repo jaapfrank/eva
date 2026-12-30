@@ -11,13 +11,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import hashlib
 from importlib import import_module
-import ipaddress
 import json
-import math
 from pathlib import Path
-import re
 import struct
-from urllib.parse import urlsplit
 
 import httpx2 as httpx
 
@@ -31,25 +27,9 @@ MAX_RESPONSE_BYTES = 524_288
 
 
 def local_http_endpoint(endpoint: str, *, loopback: bool = False) -> str:
-    parsed = urlsplit(endpoint)
-    try:
-        address = ipaddress.ip_address(parsed.hostname or "")
-        local = address.is_loopback if loopback else (
-            address.is_loopback or any(address in ipaddress.ip_network(network)
-                for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
-    except ValueError:
-        local = parsed.hostname == "localhost"
-    if (parsed.scheme != "http" or not local or parsed.username or parsed.password
-            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+    if not import_module("eva_text_rs").vision_origin(endpoint, True, loopback):
         raise ValueError("face endpoint must be an explicit local HTTP origin")
     return endpoint.rstrip("/")
-
-
-def _label(value: object) -> str:
-    if (not isinstance(value, str) or not value.strip() or len(value) > 120
-            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
-        raise ValueError("invalid enrolled face label")
-    return value
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -59,10 +39,12 @@ class EnrolledFaceProfile:
     quality: float | None
 
     def __init__(self, person_label: str, vector: tuple[float, ...], quality: float | None) -> None:
-        object.__setattr__(self, "person_label", _label(person_label))
-        object.__setattr__(self, "_packed", import_module("eva_text_rs").face_packed(vector))
-        if quality is not None and (type(quality) not in (int, float) or not math.isfinite(quality)):
-            raise ValueError("invalid enrolled face quality")
+        native = import_module("eva_text_rs")
+        self._initialize(native.face_metadata(person_label, quality), native.face_packed(vector), quality)
+
+    def _initialize(self, label: str, packed: bytes, quality: float | None) -> None:
+        object.__setattr__(self, "person_label", label)
+        object.__setattr__(self, "_packed", packed)
         object.__setattr__(self, "quality", quality)
 
     @property
@@ -72,9 +54,11 @@ class EnrolledFaceProfile:
 
     @classmethod
     def from_blob(cls, label: str, blob: bytes, quality: float | None) -> EnrolledFaceProfile:
-        if not isinstance(blob, bytes) or len(blob) != 2048:
-            raise ValueError("enrolled profile encoding differs from ArcFace float32")
-        return cls(label, struct.unpack("<512f", blob), quality)
+        native = import_module("eva_text_rs")
+        profile = object.__new__(cls)
+        packed = native.face_blob(blob)
+        profile._initialize(native.face_metadata(label, quality), packed, quality)
+        return profile
 
 
 def read_enrolled_profiles(path: str | Path) -> tuple[tuple[EnrolledFaceProfile, ...], str]:
@@ -106,79 +90,19 @@ def read_enrolled_profiles(path: str | Path) -> tuple[tuple[EnrolledFaceProfile,
 
 def match_face(vector: object, profiles: tuple[EnrolledFaceProfile, ...], *, area: int,
                require_unique: bool = False) -> dict:
-    result = import_module("eva_text_rs").face_candidate(vector, profiles, area=area, require_unique=require_unique)
-    if result is None:
-        return {"status": "unknown"}
-    label, similarity, margin = result
-    return {"status": "known_candidate", "person_label": label,
-            "similarity_ppm": similarity, "margin_ppm": margin}
+    return import_module("eva_text_rs").face_match_row(vector, profiles, area, require_unique)
 
 
 def face_observation(snapshot: CameraSnapshot, result: dict,
                      profiles: tuple[EnrolledFaceProfile, ...], *,
                      profile_revision: str, backend_revision: str) -> dict:
-    detections = result.get("gezichten") if isinstance(result, dict) else None
-    if not isinstance(detections, list) or len(detections) > MAX_FACES:
-        raise ValueError("local face detections exceed the supported bound")
-    faces = []
-    for detection in detections:
-        if not isinstance(detection, dict):
-            raise ValueError("invalid local face detection")
-        bbox = detection.get("bbox")
-        if (not isinstance(bbox, list) or len(bbox) != 4
-                or any(type(value) is not int or not 0 <= value <= 100_000 for value in bbox)
-                or bbox[2] <= bbox[0] or bbox[3] <= bbox[1]):
-            raise ValueError("invalid detected face region")
-        face = match_face(detection.get("embedding"), profiles, area=detection.get("oppervlak"))
-        faces.append({"region": bbox, **face})
-    payload = {"contract": CONTRACT, "image_sha256": snapshot.sha256,
-               "analyzed_at": datetime.now(UTC).isoformat(), "backend": "arcface",
-               "backend_revision": backend_revision, "profile_revision": profile_revision,
-               "evidence_kind": EVIDENCE_KIND, "faces": faces}
-    return validate_face_observation(payload, snapshot.sha256, backend_revision)
+    return import_module("eva_text_rs").local_face_observe(
+        snapshot.sha256, result, profiles, profile_revision, backend_revision, datetime.now(UTC).isoformat(),
+    )
 
 
 def validate_face_observation(payload: object, image_sha256: str, revision: str) -> dict:
-    expected = {"contract", "image_sha256", "analyzed_at", "backend", "backend_revision",
-                "profile_revision", "evidence_kind", "faces"}
-    if (not isinstance(payload, dict) or set(payload) != expected
-            or payload.get("contract") != CONTRACT or payload.get("image_sha256") != image_sha256
-            or payload.get("backend") != "arcface" or payload.get("backend_revision") != revision
-            or payload.get("evidence_kind") != EVIDENCE_KIND
-            or not isinstance(payload.get("profile_revision"), str)
-            or re.fullmatch(r"[a-f0-9]{64}", payload["profile_revision"]) is None):
-        raise ValueError("face observation provenance differs from the configured source")
-    try:
-        timestamp = datetime.fromisoformat(payload["analyzed_at"])
-        if timestamp.tzinfo is None:
-            raise ValueError("missing timezone")
-    except (ValueError, TypeError):
-        raise ValueError("invalid face observation time") from None
-    faces = payload.get("faces")
-    if not isinstance(faces, list) or len(faces) > MAX_FACES:
-        raise ValueError("invalid face observation count")
-    for face in faces:
-        if not isinstance(face, dict):
-            raise ValueError("invalid face observation")
-        if face.get("status") == "unknown":
-            if set(face) != {"region", "status"}:
-                raise ValueError("unknown face must not disclose a rejected candidate")
-        elif face.get("status") == "known_candidate":
-            if set(face) != {"region", "status", "person_label", "similarity_ppm", "margin_ppm"}:
-                raise ValueError("invalid face candidate fields")
-            _label(face["person_label"])
-            for key, lower, upper in (("similarity_ppm", -1_000_000, 1_000_000),
-                                      ("margin_ppm", -2_000_000, 2_000_000)):
-                value = face[key]
-                if type(value) is not int or not lower <= value <= upper:
-                    raise ValueError("invalid face candidate similarity")
-        else:
-            raise ValueError("invalid face observation status")
-        region = face.get("region")
-        if (not isinstance(region, list) or len(region) != 4
-                or any(type(value) is not int or not 0 <= value <= 100_000 for value in region)
-                or region[2] <= region[0] or region[3] <= region[1]):
-            raise ValueError("invalid face observation region")
+    import_module("eva_text_rs").local_face_validate(payload, image_sha256, revision)
     return payload
 
 

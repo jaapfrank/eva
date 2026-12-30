@@ -13,12 +13,12 @@ mod files;
 mod grounding;
 use grounding::*;
 mod records;
-use files::*;
+pub(crate) use files::*;
 mod journal;
 mod receipts;
 use journal::*;
-use receipts::*;
-use records::conversation_record;
+pub(crate) use receipts::*;
+pub(crate) use records::conversation_record;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(conversation_source, m)?)?;
@@ -43,11 +43,11 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(conversation_journal_data, m)?)?;
     m.add_function(wrap_pyfunction!(conversation_compaction, m)?)
 }
-type Dict<'p> = Bound<'p, PyDict>;
-fn get<'p>(d: &Obj<'p>, k: &str) -> PyResult<Obj<'p>> {
+pub(crate) type Dict<'p> = Bound<'p, PyDict>;
+pub(crate) fn get<'p>(d: &Obj<'p>, k: &str) -> PyResult<Obj<'p>> {
     d.call_method1("get", (k,))
 }
-fn has(d: &Obj<'_>, keys: &[&str]) -> PyResult<bool> {
+pub(crate) fn has(d: &Obj<'_>, keys: &[&str]) -> PyResult<bool> {
     for k in keys {
         if !d.contains(*k)? {
             return Ok(false);
@@ -55,7 +55,7 @@ fn has(d: &Obj<'_>, keys: &[&str]) -> PyResult<bool> {
     }
     Ok(true)
 }
-fn require(ok: bool, py: Python<'_>, msg: &str) -> PyResult<()> {
+pub(crate) fn require(ok: bool, py: Python<'_>, msg: &str) -> PyResult<()> {
     if ok {
         Ok(())
     } else {
@@ -65,7 +65,7 @@ fn require(ok: bool, py: Python<'_>, msg: &str) -> PyResult<()> {
 fn exact(d: &Obj<'_>, keys: &[&str], msg: &str) -> PyResult<()> {
     require(d.len()? == keys.len() && has(d, keys)?, d.py(), msg)
 }
-fn string(v: &Obj<'_>) -> PyResult<bool> {
+pub(crate) fn string(v: &Obj<'_>) -> PyResult<bool> {
     Ok(v.is_instance_of::<PyString>() && v.is_truthy()?)
 }
 fn text<'p>(v: &Obj<'p>, limit: usize, msg: &str) -> PyResult<Obj<'p>> {
@@ -76,13 +76,13 @@ fn text<'p>(v: &Obj<'p>, limit: usize, msg: &str) -> PyResult<Obj<'p>> {
     require(s.is_truthy()?, v.py(), msg)?;
     Ok(s)
 }
-fn attrs<'p>(d: &Dict<'p>, v: &Obj<'p>, keys: &[&str]) -> PyResult<()> {
+pub(crate) fn attrs<'p>(d: &Dict<'p>, v: &Obj<'p>, keys: &[&str]) -> PyResult<()> {
     for k in keys {
         d.set_item(*k, v.getattr(*k)?)?;
     }
     Ok(())
 }
-fn copy<'p>(d: &Dict<'p>, v: &Obj<'p>, keys: &[&str]) -> PyResult<()> {
+pub(crate) fn copy<'p>(d: &Dict<'p>, v: &Obj<'p>, keys: &[&str]) -> PyResult<()> {
     for k in keys {
         d.set_item(*k, get(v, k)?)?;
     }

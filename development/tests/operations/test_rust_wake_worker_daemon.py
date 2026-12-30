@@ -10,6 +10,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from unittest import mock
 
+from eva.adapters.local_tokenizer import native_text
 from eva.operations.appliance_fastpath import LocalDutchWakeWordDaemon
 from tools import check_live_eva_reality
 
@@ -157,7 +158,7 @@ def test_native_miss_requires_independent_dutch_wake_at_start(tmp_path: Path) ->
 
 
 def test_dutch_opening_needs_corroboration_for_soundalikes() -> None:
-    from eva.operations.appliance_fastpath import _dutch_opening, _wake_prompt_echo
+    _dutch_opening, _wake_prompt_echo = native_text().dutch_opening, native_text().wake_prompt_echo
 
     assert _dutch_opening("Hey Ewa, hoe is het ermee?", False)[:2] == (True, "hoe is het ermee?")
     assert _dutch_opening("Hee Efer!", True)[:2] == (True, "")
@@ -288,7 +289,7 @@ def test_quiet_display_needs_an_independent_name_check(tmp_path, monkeypatch):
 
 
 def test_retry_checks_only_a_quiet_lead_and_never_uses_guessed_words(tmp_path, monkeypatch):
-    from eva.operations.appliance_fastpath import _wake_retry_audio, _dutch_opening
+    _dutch_opening, _wake_retry_audio = native_text().dutch_opening, native_text().wake_retry_audio
 
     daemon = LocalDutchWakeWordDaemon(tmp_path)
     pcm = bytes(12800) + struct.pack("<16000h", *([4600, -4600] * 8000))
@@ -320,7 +321,7 @@ def test_retry_checks_only_a_quiet_lead_and_never_uses_guessed_words(tmp_path, m
 
 
 def test_regional_greeting_and_clipped_start_still_require_independent_verification():
-    from eva.operations.appliance_fastpath import _dutch_opening, _wake_retry_audio
+    _dutch_opening, _wake_retry_audio = native_text().dutch_opening, native_text().wake_retry_audio
 
     pcm = bytes(12800) + struct.pack("<16000h", *([4600, -4600] * 8000))
     assert _dutch_opening("Hej Eva!", True)[0]

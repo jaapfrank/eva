@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 import http.client
 import ipaddress
 import json
-import re
 from urllib.parse import quote, urlsplit
 
 from eva.application.installer import (
@@ -14,7 +15,6 @@ from eva.application.installer import (
 )
 
 
-_INBOX_ID_RE = re.compile(r"[A-Za-z0-9@._:+-]{3,240}")
 _MAX_RESPONSE_BYTES = 16_384
 _MIN_KEY_BYTES = 16
 _MAX_KEY_BYTES = 8_192
@@ -30,34 +30,10 @@ class AgentMailInstallerReadOnlyProbe:
         api_base_url: str = "https://api.agentmail.to/v0",
         allow_insecure_loopback_test: bool = False,
     ) -> None:
-        if _INBOX_ID_RE.fullmatch(inbox_id) is None:
-            raise ValueError("AgentMail verification inbox ID is invalid")
         parsed = urlsplit(api_base_url)
-        if (
-            parsed.hostname is None
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-            or parsed.path not in {"/v0", "/v0/"}
-        ):
+        engine().agentmail_probe_origin(inbox_id, parsed, allow_insecure_loopback_test, ipaddress.ip_address)
+        if parsed.hostname is None:
             raise ValueError("AgentMail verification origin is invalid")
-        if parsed.scheme == "https":
-            if (
-                parsed.hostname.casefold() != "api.agentmail.to"
-                or parsed.port not in {None, 443}
-            ):
-                raise ValueError("AgentMail verification origin is not official")
-        elif parsed.scheme == "http" and allow_insecure_loopback_test:
-            try:
-                if not ipaddress.ip_address(parsed.hostname).is_loopback:
-                    raise ValueError
-            except ValueError as exc:
-                raise ValueError(
-                    "AgentMail test verification origin must be loopback"
-                ) from exc
-        else:
-            raise ValueError("AgentMail verification origin must use HTTPS")
         self._inbox_id = inbox_id
         self._scheme = parsed.scheme
         self._host = parsed.hostname
@@ -117,19 +93,7 @@ class AgentMailInstallerReadOnlyProbe:
             payload = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise InstallerProviderProbeError("invalid_response") from None
-        if not isinstance(payload, dict):
-            raise InstallerProviderProbeError("invalid_response")
-        returned_inbox = payload.get("inbox_id")
-        email = payload.get("email")
-        pod_id = payload.get("pod_id")
-        if (
-            returned_inbox != self._inbox_id
-            or not isinstance(email, str)
-            or not 3 <= len(email) <= 320
-            or "@" not in email
-            or not isinstance(pod_id, str)
-            or not 1 <= len(pod_id) <= 240
-        ):
+        if not engine().agentmail_probe_reply(payload, self._inbox_id):
             raise InstallerProviderProbeError("invalid_response")
         return InstallerProviderProbeObservation(
             check_id="email.identity.read",

@@ -6,6 +6,7 @@ import logging
 import os
 from zoneinfo import ZoneInfo
 
+from eva.application.task_runtime import engine
 from eva.bootstrap.personal_day import local_plans
 from eva.contracts.canonical_json import canonical_sha256
 
@@ -18,30 +19,7 @@ def local_time(now):
 
 def board_for(board, name):
     """Only explicit family entries or entries addressed to this verified member."""
-    if board.get("contract") != "EvaFamilyBoard/v1":
-        return {}
-    result = {}
-    # Groceries have separate provider authority. Never project a stale local copy.
-    for key in ("focus_items", "pinned_note"):
-        rows = [board.get(key)] if key == "pinned_note" else board.get(key, [])
-        items = []
-        for row in rows:
-            if not isinstance(row, dict) or row.get("done", False) is not False:
-                continue
-            who = str(row.get("for_whom") or "").strip().casefold()
-            if who not in {"gezin", name.casefold()}:
-                continue
-            label = str(row.get("text" if key == "pinned_note" else "label") or "").strip()
-            if label:
-                detail = str(row.get("detail") or "").strip() if key == "focus_items" else ""
-                items.append({"text": label[:200], "detail": detail[:140],
-                    "for": "family" if who == "gezin" else "self",
-                    "updated": str(row.get("updated_at", ""))[:25]})
-            if len(items) >= 5:
-                break
-        if items:
-            result[key] = items
-    return result
+    return engine().household_board_for(board, name)
 
 
 def board_facts(root, name, now):

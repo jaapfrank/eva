@@ -9,8 +9,19 @@ from tests.api.test_appliance_wizard import _service
 from tests.operations.test_voice_turn_delivery import WALL, run_js
 
 
+def _with_voice_members(tmp_path, monkeypatch, *members):
+    service = _service(tmp_path)
+    # Recognition is evidence, not enrollment. Keep the directory independent
+    # of the live observation so a changed or unknown speaker is still caught.
+    directory = [{"member_id": member_id, "display_name": name, "status": "active",
+                  "role": "gezinshoofd" if index == 0 else "gezin"}
+                 for index, (member_id, name) in enumerate(members)]
+    monkeypatch.setattr(service, "_read_household_view", lambda: {"members": directory})
+    return service
+
+
 def test_repetition_is_scoped_to_the_actual_speaker_device_and_exact_request(tmp_path, monkeypatch):
-    s = _service(tmp_path)
+    s = _with_voice_members(tmp_path, monkeypatch, ("alpha", "A"), ("beta", "B"))
     seen = []
     observed = {"member_id": "alpha", "display_name": "A", "client_id": "a",
                 "status": "household_voice_candidate", "matched": True}
@@ -39,7 +50,7 @@ def test_repetition_is_scoped_to_the_actual_speaker_device_and_exact_request(tmp
 
 
 def test_timeout_and_speaker_change_do_not_repeat_or_reveal_a_turn(tmp_path, monkeypatch):
-    s = _service(tmp_path)
+    s = _with_voice_members(tmp_path, monkeypatch, ("alpha", "A"), ("beta", "B"))
     entered, finish = Event(), Event()
     observed = {"member_id": "alpha", "client_id": "a", "status": "household_voice_candidate"}
     monkeypatch.setattr(s, "_recent_live_speaker_match", lambda **k: dict(observed))
@@ -138,7 +149,7 @@ def test_wall_busy_enter_retains_draft_and_only_a_terminal_answer_can_be_spoken(
 
 
 def test_real_stream_is_bound_to_speaker_and_rechecks_before_output(tmp_path, monkeypatch):
-    s = _service(tmp_path)
+    s = _with_voice_members(tmp_path, monkeypatch, ("alpha", "A"), ("beta", "B"))
     s.dry_run_apply = False
     observed = {"member_id": "alpha", "display_name": "A", "client_id": "a",
                 "status": "household_voice_candidate", "matched": True}
@@ -317,7 +328,7 @@ def test_paired_screen_cannot_assert_owner_identity_without_matching_observation
 
 
 def test_short_voice_action_uses_observed_name_and_preserves_receipt(tmp_path, monkeypatch):
-    s = _service(tmp_path)
+    s = _with_voice_members(tmp_path, monkeypatch, ("owner-test", "Alex"))
     current = {"client_id": "a", "status": "household_voice_candidate",
                "member_id": "owner-test", "display_name": "Alex"}
     monkeypatch.setattr(s, "_recent_live_speaker_match", lambda **kw: current)

@@ -11,12 +11,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-import re
 import secrets
 import threading
 from typing import Any
 
-from eva.operations.camera_identity import nearest_cluster, unit
+from eva.adapters.local_tokenizer import native_text
 from eva.operations.mcp_plugins.common import private_file_lock, read_private_json, write_private_json
 
 UNKNOWN_FACES_FILE = "unknown-faces.json"
@@ -32,46 +31,16 @@ MAX_ASKS_PER_DAY = 8
 REASK_AFTER_S = 86_400.0
 MAX_ASKS_PER_CLUSTER = 3
 
-_CAMERA_LABEL_SUFFIX_RE = re.compile(
-    r"\s+(?:high|medium|low)\s+resolution\s+channel(?:\s+\d+)?$", re.IGNORECASE
-)
 _LOCK = threading.Lock()
 
 
 def clean_camera_label(label: str) -> str:
     """`G5 tuin High resolution channel` -> `G5 tuin` for spoken and written messages."""
-    cleaned = _CAMERA_LABEL_SUFFIX_RE.sub("", (label or "").strip()).strip()
-    return cleaned or (label or "").strip() or "de camera"
-
-
-def _bbox_area(face: dict[str, Any]) -> int:
-    box = face.get("bbox")
-    if not isinstance(box, (list, tuple)) or len(box) != 4:
-        return 0
-    try:
-        return max(0, int(box[2]) - int(box[0])) * max(0, int(box[3]) - int(box[1]))
-    except (TypeError, ValueError):
-        return 0
+    return native_text().camera_clean_label(label or "")
 
 
 def split_unknown_embeddings(faces: list[dict[str, Any]]) -> list[tuple[tuple[float, ...], dict[str, Any]]]:
-    """Strip the private `_embedding` key from every face and return sharp, enrollable unknown faces."""
-    out: list[tuple[tuple[float, ...], dict[str, Any]]] = []
-    for face in faces:
-        raw = face.pop("_embedding", None)
-        if face.get("status") != "unknown" or raw is None:
-            continue
-        if (
-            _bbox_area(face) < MIN_FACE_AREA_PX
-            or float(face.get("det_score") or 0.0) < MIN_DET_SCORE
-            or float(face.get("sharpness") or 0.0) < MIN_SHARPNESS
-            or float(face.get("frontal_pose") or 0.0) < MIN_FRONTAL_POSE
-        ):
-            continue
-        vec = unit(raw)
-        if vec is not None:
-            out.append((vec, face))
-    return out
+    return native_text().display_unknown(faces, MIN_FACE_AREA_PX, MIN_DET_SCORE, MIN_SHARPNESS, MIN_FRONTAL_POSE)
 
 
 def unknown_scene_marker(camera_label: str) -> str:
@@ -82,33 +51,8 @@ def unknown_scene_marker(camera_label: str) -> str:
     )
 
 
-_PLACES = {
-    "tuin": "in de tuin", "achtertuin": "in de achtertuin", "voortuin": "in de voortuin",
-    "yard": "in de tuin", "garden": "in de tuin", "oprit": "op de oprit", "driveway": "op de oprit",
-    "schuur": "bij de schuur", "garage": "bij de garage", "terras": "op het terras",
-    "achterdeur": "bij de achterdeur", "voordeur": "bij de voordeur", "poort": "bij de poort",
-    "deurbel": "bij de deur", "doorbell": "bij de deur", "carport": "bij de carport",
-}
-
-
 def camera_place(label: str) -> str:
-    """A place in a sentence. Keep the original label and snapshot ID in local records only."""
-    label = (label or "").strip()
-    words = re.sub(r"^(?:binary_sensor|camera)\.", "", label, flags=re.I).replace("_", " ")
-    words = re.sub(r"\b(?:person detected|persoon gedetecteerd|person|persoon)(?: \d+)?$", "", words, flags=re.I)
-    words = re.sub(r"\s+(?:high|medium|low)(?: \d+)?$", "", clean_camera_label(words), flags=re.I)
-    words = re.sub(r"\b(?:unifi|protect|g\d+|pro|poe|bullet|turret|dome|flex|instant|ultra|camera|cam|ai)\b",
-                   "", words, flags=re.I)
-    place = " ".join(words.split()).strip(" -")
-    area = re.sub(r"^(?:de|het) ", "", place.casefold()).removesuffix("camera").strip()
-    if area in _PLACES:
-        return " " + _PLACES[area]
-    if (re.match(r"(?:binary_sensor|camera)\.", label, re.I) or not area or area in {"de", "unknown", "onbekend"}
-            or not re.fullmatch(r"[^\W\d_][\w ’'-]{1,39}", place)):
-        return ""
-    if re.match(r"(?:bij|in|op|aan|naast|onder) ", place, re.I):
-        return " " + place[0].lower() + place[1:]
-    return f" bij {place}"
+    return native_text().camera_place(label or "")
 
 
 def who_is_this_text(camera_label: str, snapshot_id: str) -> str:
@@ -122,22 +66,6 @@ class UnknownFaceLedger:
     def __init__(self, directory: Path | str) -> None:
         self.path = Path(directory) / UNKNOWN_FACES_FILE
 
-    def _load(self, now_s: float) -> dict[str, Any]:
-        doc = read_private_json(self.path, {"clusters": [], "ask_log": []})
-        clusters: list[dict[str, Any]] = []
-        for c in doc.get("clusters") or []:
-            try:
-                if isinstance(c, dict) and now_s - float(c.get("last_seen_s") or 0.0) <= CLUSTER_TTL_S:
-                    clusters.append(c)
-            except (TypeError, ValueError):
-                continue
-        asks = [float(t) for t in (doc.get("ask_log") or []) if isinstance(t, (int, float)) and now_s - float(t) <= 86_400]
-        return {"clusters": clusters, "ask_log": asks}
-
-    def _save(self, doc: dict[str, Any]) -> None:
-        doc["clusters"] = sorted(doc["clusters"], key=lambda c: float(c.get("last_seen_s") or 0.0))[-MAX_CLUSTERS:]
-        write_private_json(self.path, {"contract": "EvaUnknownFaces/v1", **doc})
-
     def observe(
         self,
         candidates: list[tuple[tuple[float, ...], dict[str, Any]]],
@@ -150,59 +78,12 @@ class UnknownFaceLedger:
         if not candidates:
             return []
         now_s = (now or datetime.now(UTC)).timestamp()
-        to_ask: list[dict[str, Any]] = []
+        limits = (MAX_CLUSTERS, CLUSTER_TTL_S, SAME_PERSON_COSINE, GLOBAL_ASK_COOLDOWN_S,
+                  MAX_ASKS_PER_DAY, REASK_AFTER_S, MAX_ASKS_PER_CLUSTER)
         with _LOCK, private_file_lock(self.path.with_name("unknown-faces.ledger")):
-            doc = self._load(now_s)
-            for vec, face in candidates:
-                quality = round(
-                    0.45 * float(face.get("det_score") or 0.0)
-                    + 0.30 * float(face.get("sharpness") or 0.0)
-                    + 0.25 * float(face.get("frontal_pose") or 0.0),
-                    3,
-                )
-                cluster = nearest_cluster(vec, doc["clusters"], SAME_PERSON_COSINE)
-                if cluster is not None:
-                    cluster["sightings"] = int(cluster.get("sightings") or 0) + 1
-                    cluster["last_seen_s"] = now_s
-                    if quality > float(cluster.get("quality") or 0.0):
-                        cluster.update(
-                            embedding=[round(v, 4) for v in vec],
-                            quality=quality,
-                            snapshot_id=snapshot_id,
-                            camera_label=camera_label,
-                        )
-                else:
-                    cluster = {
-                        "cluster_id": "unk_" + secrets.token_hex(5),
-                        "embedding": [round(v, 4) for v in vec],
-                        "quality": quality,
-                        "snapshot_id": snapshot_id,
-                        "camera_label": camera_label,
-                        "first_seen_s": now_s,
-                        "last_seen_s": now_s,
-                        "sightings": 1,
-                        "asked_at_s": [],
-                    }
-                    doc["clusters"].append(cluster)
-
-                asked = [float(t) for t in (cluster.get("asked_at_s") or [])]
-                due = (
-                    len(asked) < MAX_ASKS_PER_CLUSTER
-                    and (not asked or now_s - asked[-1] >= REASK_AFTER_S)
-                    and (not doc["ask_log"] or now_s - max(doc["ask_log"]) >= GLOBAL_ASK_COOLDOWN_S)
-                    and len(doc["ask_log"]) < MAX_ASKS_PER_DAY
-                )
-                if due:
-                    asked.append(now_s)
-                    cluster["asked_at_s"] = asked
-                    doc["ask_log"].append(now_s)
-                    to_ask.append(
-                        {
-                            "cluster_id": cluster["cluster_id"],
-                            "snapshot_id": snapshot_id,
-                            "camera_label": camera_label,
-                            "sightings": cluster["sightings"],
-                        }
-                    )
-            self._save(doc)
+            current = read_private_json(self.path, {"clusters": [], "ask_log": []})
+            doc, to_ask = native_text().display_clusters(
+                current, candidates, snapshot_id, camera_label, now_s, limits, secrets.token_hex,
+            )
+            write_private_json(self.path, doc)
         return to_ask

@@ -5,82 +5,30 @@ import json
 from pathlib import Path
 import tempfile
 
-from eva.contracts.canonical_json import canonical_json_bytes, canonical_sha256
+from eva.application.task_runtime import engine as native_engine
+from eva.contracts.canonical_json import canonical_sha256
 from eva.operations.reviewed_component_application import _artifact, _identifier, _path
 from eva.operations.image_update import image_update_services
 from eva.operations.runtime_repair_target import repair_services, verified_failure_binding
 from eva.operations.runtime_repair_evaluation import (
-    _RUNNER, _case_result, _matches, _repair_call, reproduces_original_failure,
+    _RUNNER, _sandbox_case,
     validate_repair_candidate, validate_repair_oracle,
 )
 
 
 def verify_runtime_repair_release(review_id,release):
-    fields={'kind','target','repair_candidate','comparison','review','review_work',
-        'build','installed','candidate','project','update_receipt','behavior_verifier'}
-    if not isinstance(release,dict) or set(release)!=fields or release['kind']!='runtime_repair':
-        raise ValueError('exact managed runtime repair release required')
-    data={key:_artifact(release[key])[1] for key in
-        ('target','repair_candidate','comparison','review','review_work','build','installed','candidate')}
-    target,candidate,comparison,review,work,build=(data[k] for k in
-        ('target','repair_candidate','comparison','review','review_work','build'))
+    native = native_engine()
+    data = native.release_artifacts(release, True, _artifact)
+    target, candidate, comparison, review = (data[k] for k in ("target", "repair_candidate", "comparison", "review"))
     verified_failure_binding(target['failure'])
     candidate=validate_repair_candidate(target,candidate)
     if review_id!=canonical_sha256(candidate):raise ValueError('repair release identity differs')
     from eva.operations.runtime_repair_development import validate_repair_review
     validate_repair_review(target,candidate,comparison,review)
-    if (review['decision']!='accept' or comparison['target_id']!=target['target_id']
-            or comparison['candidate_sha256']!=review_id
-            or comparison['criteria_sha256']!=target['criteria']['sha256']
-            or comparison['state']!='awaiting_independent_review'
-            or comparison['expected_outcomes_outside_candidate'] is not True
-            or release['behavior_verifier']!=target['criteria']):
-        raise ValueError('independent repair approval is not exact')
+    native.repair_accept(release, data, review_id)
     _,criteria=_artifact(target['criteria']);_,oracle=_artifact(criteria['oracle'])
     validate_repair_oracle(target,oracle)
-    meta=work.get('work',{})
-    if (work.get('contract')!='EvaIndependentRepairReviewWorkReceipt/v1'
-            or work.get('target_id')!=target['target_id'] or work.get('candidate_sha256')!=review_id
-            or work.get('comparison_sha256')!=canonical_sha256(comparison)
-            or work.get('review_sha256')!=release['review']['sha256']
-            or meta.get('role')!='independent_review' or meta.get('work_succeeded') is not True
-            or meta.get('usage_measured') is not True or meta.get('target_id')!=target['target_id']
-            or meta.get('candidate_sha256')!=review_id
-            or meta.get('comparison_sha256')!=canonical_sha256(comparison)):
-        raise ValueError('separate exact review work evidence required')
-    services = repair_services(target)
-    changed = image_update_services(data['installed'], data['candidate'])
-    all_services = target['installation']
-    if set(all_services) != {'core', 'delegated-work-worker'}:
-        raise ValueError('both repair runtime installation pins are required')
-    before = {service: data['installed']['services'][service]['image'] for service in all_services}
-    after = {service: data['candidate']['services'][service]['image'] for service in all_services}
-    expected_sources = {entry['path']: entry['candidate_sha256'] for entry in candidate['files']}
-    if (set(changed) != set(services)
-            or before != {service: value['image'] for service, value in all_services.items()}
-            or build.get('contract') != 'EvaRuntimeRepairBuild/v1'
-            or build.get('target_id') != target['target_id'] or build.get('candidate_sha256') != review_id
-            or build.get('before') != before or build.get('images') != after
-            or build.get('sourceHashes') != expected_sources or build.get('installed') is not False):
-        raise ValueError('repair build and retained configuration differ')
-    if len(services) == 1:
-        scope = {key: value for key, value in target.items()
-                 if key not in {'criteria', 'target_id', 'installed'}}
-        if (target['installed'] is not False or canonical_sha256(scope) != target['target_id']
-                or set(comparison.get('services', {})) != set(services)):
-            raise ValueError('single-role repair target and comparison differ')
-        installed = data['installed']
-        top = {key: value for key, value in installed.items() if key != 'services'}
-        for service, binding in all_services.items():
-            spec = {key: value for key, value in installed['services'][service].items() if key != 'image'}
-            if canonical_sha256({'top': top, 'service': spec}) != binding['configuration_sha256']:
-                raise ValueError('single-role repair configuration pin differs')
-    for image in (*before.values(),*after.values()):
-        if not isinstance(image,str) or not image.startswith('sha256:'):
-            raise ValueError('immutable repair image required')
-        _identifier(image[7:])
-    if not isinstance(release['project'],str) or not release['project']:
-        raise ValueError('existing application project required')
+    images, meta = native.repair_images(release, data, candidate, review_id, image_update_services, _identifier)
     receipt=_path(release['update_receipt'],exists=False)
     if receipt in {_path(v['path']) for v in release.values() if isinstance(v,dict)}:
         raise ValueError('repair update receipt collides with input')
@@ -91,7 +39,7 @@ def verify_runtime_repair_release(review_id,release):
         raise ValueError('private managed repair receipt directory required')
     return {'review_id':review_id,'kind':'runtime_repair','project':release['project'],
         'installed':_path(release['installed']['path']),'candidate':_path(release['candidate']['path']),
-        'receipt':receipt,'candidate_images':{service: after[service] for service in services},
+        'receipt':receipt,'candidate_images':images,
         'accepted_review_sha256':canonical_sha256(review),
         'source_path':'runtime_repair','behavior_verifier':release['behavior_verifier'],
         'repair_target':target,'repair_candidate':candidate,'repair_review_work':meta}
@@ -188,31 +136,11 @@ def repair_dispatch_source(release, run, *, initial, recovery_dispatch=False):
 
     role, = repair_services(release['repair_target'])
     receipt = load_object(_path(release['receipt']))
-    services = receipt.get('services', {})
-    baseline = release['repair_target']['installation'][role]['image']
-    candidate = release['candidate_images'][role]
-    if (receipt.get('contract') != 'EvaImageUpdate/v1' or receipt.get('project') != release['project']
-            or set(services) != {role} or services[role].get('previous_image') != baseline
-            or services[role].get('candidate_image') != candidate
-            or initial and receipt.get('status') != 'dispatched_result_unknown'
-            or not initial and receipt.get('dispatch_callback_returned') is not True
-            or recovery_dispatch and (
-                receipt.get('status') != 'recovery_result_unknown'
-                or receipt.get('recovery', {}).get('dispatch_attempted') is not True)):
-        raise ValueError('single-role dispatch receipt differs')
-    entry = services[role]
+    baseline, candidate, entry = native_engine().repair_dispatch(release, receipt, role, initial, recovery_dispatch)
     prefix = ['docker', 'compose', '--project-name', release['project']]
     identifier, current = _inspect_selected(prefix, release['installed'], role, run, include_stopped=True)
-    image = current['Image']
-    state = current['State']
-    # A refused callback can still have a recorded return in the existing SDK.
-    # Only an actually present candidate authorizes a compensating replacement.
-    if (not current['Id'].startswith(identifier) or image != (baseline if initial else candidate)
-            or initial and (not state['Running'] or state['Pid'] <= 0 or identifier != entry.get('previous_container'))
-            or not initial and entry.get('current_container', identifier) != identifier
-            or not same_mounts(current['Mounts'], entry['mounts'])):
-        raise ValueError('selected repair generation or storage differs')
-    snapshot = release['installed'] if image == baseline else release['candidate']
+    native_engine().repair_generation(current, identifier, baseline if initial else candidate, entry, initial, same_mounts)
+    snapshot = release['installed'] if current['Image'] == baseline else release['candidate']
     _require_compose_binding(prefix, snapshot, role, current, run)
     require_current_storage(json.loads(snapshot.read_bytes()), role, current)
     require_unshadowed_repair_source(current)
@@ -234,8 +162,7 @@ def verify_installed_repair(observation,*,release,config,run,executor=None):
     services = repair_services(target)
     peer = verify_repair_peer(release, run)
     candidate_leg=observation['target']=='candidate'
-    sources=dict(target['sources'])
-    if candidate_leg:sources.update({e['path']:e['candidate_sha256'] for e in candidate['files']})
+    sources = native_engine().repair_sources(target, candidate, candidate_leg)
     expected_images=(release['candidate_images'] if candidate_leg else
         {service: target['installation'][service]['image'] for service in services})
     if observation['images']!=expected_images or set(observation['containers'])!=set(expected_images):
@@ -262,34 +189,22 @@ def verify_installed_repair(observation,*,release,config,run,executor=None):
                 'print(json.dumps({p:hashlib.sha256((root/p).read_bytes()).hexdigest() for p in '+repr(sources)+'}))')
             actual=json.loads(run(['docker','exec',identifier,'python','-I','-c',read_script]))
             if actual!=sources:raise ValueError('live container source differs from accepted repair')
-            rows=[];executed=set()
-            for case in oracle['cases']:
-                key=(image,case['id'])
+            cases = []
+            for case in oracle["cases"]:
+                key = (image, case["id"])
                 if key not in cache:
-                    binding={'target_id':target['target_id'],'sources':sources,
-                        'call':_repair_call(case['driver_source'], sources),
-                        'criteria_sha256':target['criteria']['sha256'],'case_id':case['id']}
-                    file_id=hashlib.sha256((image+':'+case['id']).encode()).hexdigest()
-                    bindfile=directory/('binding-'+file_id+'.json');bindfile.write_bytes(canonical_json_bytes(binding));bindfile.chmod(0o444)
-                    output=executor(replace(config,image=image))._container(image,
-                        ('/usr/local/bin/python','/repair/runner.py'),extra_mounts=(
-                        (runner,'/repair/runner.py'),(bindfile,'/repair/binding.json')))
-                    cache[key]=_case_result(output,target=target,criteria_sha256=target['criteria']['sha256'],case_id=case['id'])
-                result=cache[key];outcome=result['outcome'];executed.update(result['executed_sources'])
-                if candidate_leg or case['id']!=oracle['original_case_id']:
-                    passed=_matches(outcome,case['expected'])
-                else:
-                    passed=reproduces_original_failure(target,outcome)
-                rows.append({'case_id':case['id'],'passed':passed,'outcome_sha256':canonical_sha256(outcome)})
-                verified=verified and passed
-            source_executed={e['path'] for e in candidate['files']}<=executed
-            verified=verified and source_executed
+                    file_id = hashlib.sha256((image + ":" + case["id"]).encode()).hexdigest()
+                    cache[key] = _sandbox_case(executor(replace(config, image=image)), image, target,
+                                               case, sources, runner, file_id)
+                cases.append(cache[key])
+            leg, passed = native_engine().repair_leg(target, candidate, oracle, cases, candidate_leg, True)
+            verified = verified and passed
             if peer is not None:
                 from eva.operations.runtime_image_update import _inspect_selected
                 _, fresh = _inspect_selected(prefix, snapshot, service, run)
                 if _runtime_generation(fresh) != generation:
                     raise ValueError('selected repair generation changed during behavior verification')
-            results[service]={'cases':rows,'source_hashes':actual,'changed_sources_executed':source_executed}
+            results[service] = {**leg, "source_hashes": actual}
     if peer is not None and verify_repair_peer(release, run) != peer:
         raise ValueError('single-role repair peer changed during behavior verification')
     proof = {'verified':verified,'verifier_sha256':release['behavior_verifier']['sha256'],
@@ -309,23 +224,10 @@ def completed_repair_proof(job,release):
     candidate=_artifact(release['candidate'])[1]
     from eva.operations.reviewed_component_application import _behavior_confirms
     images=checked['candidate_images']
-    services=receipt.get('services',{})
-    if (receipt.get('contract')!='EvaImageUpdate/v1' or receipt.get('project')!=release['project']
-            or receipt.get('status')!='behavior_verified_with_retained_mounts'
-            or set(services)!=set(images)
-            or any(services[s].get('candidate_image')!=image for s,image in images.items())
-            or not _behavior_confirms(receipt.get('behavior_verification'),release=release,
-                configuration=candidate,images=images,
-                containers={s:services[s].get('current_container') for s in images},target='candidate')):
-        raise ValueError('exact applied repair behavior has not been confirmed')
+    native_engine().repair_completed(release, receipt, candidate, images, _behavior_confirms)
     if len(repair_services(checked['repair_target'])) == 1:
         peer = load_object(_path(_repair_peer_path(checked)))
-        if (not isinstance(peer, dict) or peer.get('contract') != 'EvaRuntimeRepairPeerPreservation/v1'
-                or peer.get('target_id') != job['target_id']
-                or peer.get('candidate_sha256') != job['candidate_sha256']
-                or peer.get('service') not in set(checked['repair_target']['installation']) - set(images)
-                or receipt['behavior_verification']['evidence'].get('unchanged_peer') != peer):
-            raise ValueError('single-role repair peer preservation is unconfirmed')
+        native_engine().repair_peer(peer, receipt, checked["repair_target"], images, job)
     return {'target_id':job['target_id'],'candidate_sha256':job['candidate_sha256'],
         'comparison_sha256':job['comparison_sha256'],'independent_review_sha256':release['review']['sha256'],
         'application_receipt_sha256':hashlib.sha256(checked['receipt'].read_bytes()).hexdigest(),

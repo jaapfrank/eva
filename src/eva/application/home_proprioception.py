@@ -1828,120 +1828,21 @@ class HomeProprioceptionManager(_PrivateFileStore):
     # ------------------------------------------------------------------
     def status(self, *, now: datetime | None = None) -> dict[str, Any]:
         current = _utc_now(now)
-        if not self.state_file.exists():
-            vault_meta = self.vault.list_metadata()
-            return {
-                "contract": "EvaHomeProprioceptionStatus/v1",
-                "revision": 1,
-                "last_scan_at": None,
-                "scanned_subnets": detect_default_lan_subnets(),
-                "devices": [],
-                "rooms": [],
-                "organs": [],
-                "vault_entries_count": len(vault_meta),
-            }
+        from eva.application.task_runtime import engine
 
-        with self._locked():
-            state = self._read_unlocked(current)
-        vault_meta = self.vault.list_metadata()
-
-        devices_out: list[dict[str, Any]] = []
-        for dev_id, dev in sorted(state["devices"].items()):
-            if not isinstance(dev, dict):
-                continue
-            v_info = vault_meta.get(dev_id)
-            organ_info = state["organs"].get(dev_id)
-            devices_out.append(
-                {
-                    **dev,
-                    "has_credential": bool(v_info),
-                    "credential_kind": v_info["credential_kind"] if v_info else None,
-                    "organ_status": organ_info.get("status") if isinstance(organ_info, dict) else None,
-                    "organ_type": organ_info.get("organ_type") if isinstance(organ_info, dict) else None,
-                    "organ_summary": organ_info.get("last_result_summary") if isinstance(organ_info, dict) else None,
-                }
-            )
-
-        rooms_out: list[dict[str, Any]] = []
-        for room_id, raw_room in sorted(state["rooms"].items()):
-            if not isinstance(raw_room, dict):
-                continue
-            decayed = self._decay_room_unlocked(raw_room, current)
-            rooms_out.append(
-                {
-                    "room_id": room_id,
-                    "occupancy_probability": decayed["occupancy_probability"],
-                    "motion_energy": decayed["motion_energy"],
-                    "signal_variance": round(float(decayed.get("signal_variance", 0.0)), 4),
-                    "active_modalities": list(decayed.get("active_modalities") or []),
-                    "sensor_count": len(decayed.get("sources") or {}),
-                    "last_motion_at": decayed.get("last_motion_at"),
-                }
-            )
-
-        organs_out: list[dict[str, Any]] = []
-        for dev_id, org in sorted(state["organs"].items()):
-            if not isinstance(org, dict):
-                continue
-            organs_out.append(
-                {
-                    "organ_id": org.get("organ_id", f"organ_{dev_id}"),
-                    "device_id": dev_id,
-                    "organ_type": org.get("organ_type", "native_builtin"),
-                    "driver_kind": org.get("driver_kind", ""),
-                    "status": org.get("status", "ready"),
-                    "code_sha256": org.get("code_sha256", ""),
-                    "last_checked_at": org.get("last_checked_at"),
-                    "last_latency_ms": org.get("last_latency_ms"),
-                    "last_result_summary": org.get("last_result_summary", ""),
-                }
-            )
-
-        return {
-            "contract": "EvaHomeProprioceptionStatus/v1",
-            "revision": int(state.get("revision", 1)),
-            "last_scan_at": state.get("last_scan_at"),
-            "scanned_subnets": state.get("scanned_subnets") or detect_default_lan_subnets(),
-            "devices": devices_out,
-            "rooms": rooms_out,
-            "organs": organs_out,
-            "vault_entries_count": len(vault_meta),
-        }
+        if self.state_file.exists():
+            with self._locked():
+                state = self._read_unlocked(current)
+        else:
+            state = {"devices": {}, "rooms": {}, "organs": {}}
+        subnets = state.get("scanned_subnets") or detect_default_lan_subnets()
+        return engine().household_home_status(self, state, self.vault.list_metadata(), current, subnets)
 
     def build_household_awareness_note(self, *, now: datetime | None = None) -> str:
-        """Compact, zero-secret proprioception summary for household turns ONLY (never guests).
+        """Household-only summary. Never include a pending device's untrusted label."""
+        from eva.application.task_runtime import engine
 
-        Security (H-04): unapproved (`pending_consent`) LAN banners/names are NEVER interpolated
-        into `self_context`, eliminating unauthenticated LAN SSDP/HTTP prompt-injection vectors.
-        """
-        st = self.status(now=now)
-        devices = st["devices"]
-        approved = [
-            _sanitize_lan_label(str(d.get("display_name") or d.get("device_id") or ""), max_len=48)
-            for d in devices
-            if d.get("consent_status") == "approved"
-        ]
-        pending = [d for d in devices if d.get("consent_status") == "pending_consent"]
-        active_rooms = [
-            f"{r['room_id']} ({int(round(r['occupancy_probability'] * 100))}%)"
-            for r in st["rooms"]
-            if float(r.get("occupancy_probability", 0.0)) >= 0.15
-        ]
-        parts: list[str] = []
-        if approved:
-            parts.append(f"Gekoppelde huisapparaten ({len(approved)}): {', '.join(approved[:6])}.")
-        if pending:
-            pending_tokens = [
-                f"{_slugify(str(d.get('kind') or 'device'), max_len=24)}@{d.get('ip', '?')}"
-                for d in pending[:4]
-            ]
-            parts.append(
-                f"Nieuw op het thuisnetwerk ontdekt ({len(pending)}, wacht op toestemming van gezinshoofd via /koppel of dashboard): "
-                f"{', '.join(pending_tokens)}."
-            )
-        if active_rooms:
-            parts.append(f"Ruimtelijk aanwezigheidsveld: {', '.join(active_rooms[:5])}.")
-        return " ".join(parts)
+        return engine().household_awareness(self.status(now=now))
 
 
 __all__ = [

@@ -7,9 +7,9 @@ from dataclasses import dataclass, replace
 from time import monotonic
 from datetime import datetime, UTC, timedelta
 import logging
-import re
 from typing import Any
 
+from eva.application.task_runtime import engine as native_engine
 from eva.application.conversation import ConversationTurn
 from eva.application.orchestration import ToolProofObservation, ToolRequest
 from eva.application.practice_skill import ROUTES, comparison, package, rules
@@ -29,16 +29,6 @@ _HINT = {
 }
 
 
-def _id(row: Record) -> str:
-    if (set(row) != {"event_sha256", "scope_sha256", "signal", "outcome", "task_outcome", "steps", "elapsed_ms"}
-            or any(not re.fullmatch("[a-f0-9]{64}", row[k]) for k in ("scope_sha256", "event_sha256"))
-            or row["signal"] not in ROUTES or row["outcome"] not in {"step_failed", "step_verified", "corrected"}
-            or row["task_outcome"] not in {"reply_committed", "unknown"}
-            or any(type(row[k]) is not int or row[k] < 0 for k in ("steps", "elapsed_ms"))):
-        raise ValueError("invalid practice observation")
-    return "inc_" + canonical_sha256([row["scope_sha256"], row["event_sha256"], row["signal"]])[:32]
-
-
 def _tree(scope: str) -> str:
     return "practice_" + scope[:48]
 
@@ -55,61 +45,12 @@ def _selected(tree: Record) -> Record:
 
 def sync(engine: Engine, rows: list[Record], executor: Any) -> None:
     # Each input is a complete, bounded snapshot, including expiry and revocation.
-    confirmations: dict[tuple[str, str, str], str] = {}
-    recovered: set[tuple[str, str, str]] = set()
-    snapshot: dict[str, Record] = {}
-    for raw in rows:
-        row = dict(raw)
-        confirmation = row.pop("recheck", None)
-        snapshot[_id(row)] = row
-        if confirmation is not None:
-            digest, outcome = confirmation
-            if (not re.fullmatch("[a-f0-9]{64}", digest)
-                    or outcome not in ("failed", "verified", "unresolved")):
-                raise ValueError("invalid practice proof")
-            identity = (row["scope_sha256"], row["signal"], digest)
-            confirmations[identity] = outcome
-            if row["signal"] == "conflict" and row["outcome"] == "step_verified" and outcome == "verified":
-                recovered.add(identity)
-    if len(rows) > 64 or len(snapshot) != len(rows):
-        raise ValueError("unbounded or duplicate practice records")
-    groups: dict[str, set[str]] = {}
+    snapshot, confirmations, recovered = native_engine().practice_input(rows, ROUTES)
     stamp = datetime.now(UTC).isoformat()
     with engine.state_lock():
         doc = engine._load_state_unlocked()
-        old = {i["incident_id"]: i for i in doc["incidents"] if "practice" in i}
-        incidents = [i for i in doc["incidents"] if "practice" not in i]
-        for key, row in snapshot.items():
-            tid = _tree(row["scope_sha256"])
-            groups.setdefault(tid, set()).add(row["signal"])
-            item = old.get(key, dict(incident_id=key, source="outcome_replay", status="open",
-                                     first_seen_at=stamp, occurrences=1))
-            item.update(practice=row, last_seen_at=stamp)
-            if item.get("attempts"):
-                # Recompute from the retained pair. Losing either source revokes its result and draft.
-                scope, signal = row["scope_sha256"], row["signal"]
-                node = _selected(doc["trees"].get(tid, {}))
-                item["attempts"] = [use for use in item["attempts"] if (scope, signal, use["digest"]) in confirmations]
-                for use in item["attempts"]:
-                    result = confirmations[scope, signal, use["digest"]]
-                    # Non-correction checks must agree with the live resource and receipt checks.
-                    if (scope, signal, use["digest"]) in recovered:
-                        use["outcome"] = "verified"
-                    elif signal == "correction" or result != use["outcome"]:
-                        use["outcome"] = result if signal == "correction" else "unresolved"
-                last = next((use for use in reversed(item["attempts"])
-                             if use["outcome"] != "unresolved" and use["node"] == node.get("node_id")), None)
-                if last and last["outcome"] == "failed":
-                    item["failed_node"] = last["node"]
-                else:
-                    item.pop("failed_node", None)
-                    item.pop("draft", None)
-            incidents.append(item)
-        doc["incidents"] = incidents
-        for tid in list(doc["trees"]):
-            if tid.startswith("practice_") and tid not in groups:
-                del doc["trees"][tid]
-        if old or snapshot:
+        groups, changed = native_engine().practice_sync(doc, snapshot, confirmations, recovered, _selected, stamp)
+        if changed:
             engine._save_state_unlocked(doc)
     for tid, signals in groups.items():
         tree = doc["trees"].get(tid, {})
@@ -145,24 +86,9 @@ def sync(engine: Engine, rows: list[Record], executor: Any) -> None:
             engine.select_tested_skill(trial, package(proposed).sha256)
 
 
-def _match(doc: Record, scope: str, signal: str) -> tuple[Record, Record] | None:
-    node = _selected(doc["trees"].get(_tree(scope), {}))
-    if signal not in node.get("metrics", {}).get("signals", ()):
-        return None
-    latest = None
-    for incident in reversed(doc["incidents"]):
-        row = incident.get("practice")
-        if not row or row["scope_sha256"] != scope or row["signal"] != signal:
-            continue
-        age = datetime.now(UTC) - datetime.fromisoformat(incident["last_seen_at"])
-        if (not timedelta(0) <= age < timedelta(minutes=30) or incident["incident_id"] != _id(row)
-                or incident.get("status") != "open"):
-            continue
-        if incident.get("failed_node") == node["node_id"]:
-            return incident, node
-        if latest is None:
-            latest = incident
-    return (latest, node) if latest is not None else None
+def _match(doc: Record, scope: str, signal: str, selected: Record | None = None) -> tuple[Record, Record] | None:
+    node = selected if selected is not None else _selected(doc["trees"].get(_tree(scope), {}))
+    return native_engine().practice_match(doc, node, scope, signal, ROUTES, datetime.now(UTC), timedelta(minutes=30))
 
 
 def bind_proposal(turn: Any, args: Record) -> bool:
@@ -213,7 +139,7 @@ def hint(engine: Engine, scope: str, feature: str) -> tuple[str, str, str, str]:
         selected = _selected(doc["trees"].get(_tree(scope), {}))
         route = selected.get("metrics", {}).get("routes", {}).get(feature)
         signal = next((name for name, value in ROUTES.items() if value == route), "")
-        pair = _match(doc, scope, signal)
+        pair = _match(doc, scope, signal, selected)
         if not pair:
             return "", "", "", ""
         item, node = pair
@@ -223,40 +149,10 @@ def hint(engine: Engine, scope: str, feature: str) -> tuple[str, str, str, str]:
         return text, node["node_id"], signal, item["incident_id"]
 
 
-_COST = ("timed", "elapsed_ms", "measured", "input_tokens", "output_tokens", "tool_calls")
-
-
 def totals(engine: Engine, scopes: set[str]) -> dict[str, int]:
     """Only show counters for retained incidents inside the current private binding."""
-    result: dict[str, int] = dict.fromkeys(("incidents", "trials", "advised", "verified", "failed", "unresolved", *_COST), 0)
     with engine.state_lock():
-        doc = engine._load_state_unlocked()
-        for scope in scopes:
-            result["trials"] += len(doc["trees"].get(_tree(scope), {}).get("nodes", []))
-        for item in doc["incidents"]:
-            if item.get("practice", {}).get("scope_sha256") not in scopes:
-                continue
-            result["incidents"] += 1
-            for use in item.get("attempts", []):
-                result["advised"] += 1
-                result[use["outcome"]] += 1
-                for field in _COST:
-                    result[field] += use.get(field, 0)
-    return result
-
-
-def _finish(item: Record, node: Record, use: Record, outcome: str) -> None:
-    if (outcome not in {"verified", "failed"} or use["outcome"] != "unresolved"
-            or use["node"] != node.get("node_id")):
-        return
-    use["outcome"] = outcome
-    # Late proof must not override a more recent decision.
-    if use is next(a for a in reversed(item["attempts"]) if a["outcome"] != "unresolved"):
-        item.pop("draft", None)
-        if outcome == "failed":
-            item["failed_node"] = use["node"]
-        else:
-            item.pop("failed_node", None)
+        return native_engine().practice_totals(engine._load_state_unlocked(), scopes)
 
 
 @dataclass(frozen=True)
@@ -273,30 +169,8 @@ class PracticeUse:
         with self.engine.state_lock():
             doc = self.engine._load_state_unlocked()
             pair = _match(doc, self.scope, self.signal)
-            if not pair or pair[1]["node_id"] != self.node_id or pair[0]["incident_id"] != self.key:
-                return
-            item, node = pair
-            attempts = item.setdefault("attempts", [])
-            prior = next((a for a in attempts if a["digest"] == self.attempt), None)
-            if outcome:
-                if not prior or self.signal == "correction":
-                    return  # Only the retained PostgreSQL pair can confirm a correction.
-                _finish(item, node, prior, outcome)
-            elif not prior:
-                use: Record = dict(digest=self.attempt, node=self.node_id, outcome="unresolved")
-                if type(elapsed_ms) is int and elapsed_ms >= 0:
-                    use.update(timed=1, elapsed_ms=elapsed_ms)
-                if getattr(usage, "measurement", None) == "measured":
-                    use.update(measured=1, input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
-                               tool_calls=usage.tool_calls)
-                attempts.append(use)
-                del attempts[:-32]
-                if not any(a["outcome"] == "failed" for a in attempts):
-                    item.pop("draft", None)
-                    item.pop("failed_node", None)
-            else:
-                return
-            self.engine._save_state_unlocked(doc)
+            if pair and native_engine().practice_record(pair[0], pair[1], self, elapsed_ms, usage, outcome):
+                self.engine._save_state_unlocked(doc)
 
 
 Readback = Callable[[ToolRequest, ToolProofObservation], Awaitable[ToolProofObservation | None]]

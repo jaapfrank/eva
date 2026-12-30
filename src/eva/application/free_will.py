@@ -10,7 +10,6 @@ from typing import Any, Callable, Literal, Protocol
 from eva.application import task_runtime
 from eva.application.conversation import ConversationModelUsage, IdentityProfile
 from eva.application.memory import PresenceMemory, RecallCurrentFacts
-from eva.application.memory_audience import MemoryAudience
 from eva.application.sensory import (
     SensoryEvent,
     SensoryEventRevalidatorPort,
@@ -47,46 +46,11 @@ class PersonalInitiativeProposal:
     parent_result_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        import re
-        if ((self.parent_intent_id is None) != (self.parent_result_sha256 is None)
-                or (self.parent_intent_id is not None and (
-                    not isinstance(self.parent_intent_id, str)
-                    or re.fullmatch(r"personal-interest:[0-9a-f]{64}", self.parent_intent_id) is None
-                    or not isinstance(self.parent_result_sha256, str)
-                    or re.fullmatch(r"[0-9a-f]{64}", self.parent_result_sha256) is None))):
-            raise ValueError("personal follow-up needs its exact completed parent and result")
-        for name, limit in (("title", 160), ("motivation", 800), ("next_exploration", 800)):
-            value = getattr(self, name)
-            if not isinstance(value, str) or not value.strip() or len(value) > limit:
-                raise ValueError("personal initiative proposal is invalid")
+        task_runtime.engine().will_proposal(self)
 
     def adoption(self, claim: SensoryDecisionClaim, *, principal_id: str) -> dict[str, str]:
         """Use a separate source namespace, retaining durable event provenance."""
-        import hashlib
-        if not isinstance(principal_id, str) or not principal_id.strip():
-            raise ValueError("personal initiative needs the configured owner scope")
-        source_id = claim.event.source_event_id
-        digest = hashlib.sha256((principal_id + "\0" + source_id).encode()).hexdigest()
-        return {
-            "action_name": "adopt_personal_interest",
-            "action_call_id": "initiative:" + digest,
-            "intent_id": "personal-interest:" + digest,
-            "kind": "personal_interest",
-            "origin": "eva_initiative",
-            "principal_id": principal_id,
-            "conversation_id": "initiative:" + claim.event.source,
-            "source_message_id": "sensory:" + source_id,
-            "source_event_id": source_id,
-            "source_thread_id": claim.thread_id,
-            "source_operation_id": claim.operation_id,
-            "title": self.title.strip(),
-            "motivation": self.motivation.strip(),
-            "next_exploration": self.next_exploration.strip(),
-            "authority": "current_host_costless_mandate_required",
-            "execution_mode": "autonomous_task",
-            **({"followup_source": {"intent_id": self.parent_intent_id,
-                "content_sha256": self.parent_result_sha256}} if self.parent_intent_id is not None else {}),
-        }
+        return task_runtime.engine().will_adoption(self, claim, principal_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,24 +59,7 @@ class HouseholdProcedureLineage:
     encoded: bytes
 
     def __post_init__(self):
-        from eva.contracts.canonical_json import require_canonical_bytes, canonical_sha256
-        value = require_canonical_bytes(self.encoded, maximum_bytes=8192)
-        if (set(value) != {'contract', 'context', 'source_binding', 'configuration'}
-                or value['contract'] != 'EvaHouseholdProcedureLineage/v1'):
-            raise ValueError('household procedure lineage fields differ')
-        context, binding, configuration = (value[key] for key in
-                                          ('context', 'source_binding', 'configuration'))
-        if (not all(isinstance(item, dict) for item in (context, binding, configuration))
-                or context.get('is_execution_permission') is not False
-                or context.get('source_binding_sha256') != canonical_sha256(binding)
-                or context.get('source_sha256') != configuration.get('config', {}).get('source_sha256')):
-            raise ValueError('household procedure lineage source differs')
-        selection = {key: context[key] for key in
-            ('parent_observation_sha256', 'selected_observation_sha256') if key in context}
-        expected = canonical_sha256({'configuration': canonical_sha256(configuration),
-                                    'source': canonical_sha256(binding), **selection})
-        if context.get('binding_sha256') != expected:
-            raise ValueError('household procedure lineage guard differs')
+        task_runtime.engine().will_lineage(self.payload())
 
     def payload(self):
         from eva.contracts.canonical_json import require_canonical_bytes
@@ -137,51 +84,7 @@ class FreeWillDecision:
     household_procedure_lineage: HouseholdProcedureLineage | None = None
 
     def __post_init__(self) -> None:
-        if self.household_procedure_lineage is not None and not isinstance(
-                self.household_procedure_lineage, HouseholdProcedureLineage):
-            raise ValueError("household lineage must be opaque host evidence")
-        if self.expression_guard_sha256 is not None:
-            import re
-            if not isinstance(self.expression_guard_sha256, str) or re.fullmatch("[0-9a-f]{64}", self.expression_guard_sha256) is None:
-                raise ValueError("expression guard must be a source/configuration digest")
-        if self.expression_expires_at_epoch is not None and (
-                type(self.expression_expires_at_epoch) is not int or self.expression_expires_at_epoch < 0):
-            raise ValueError("expression expiry must be whole Unix seconds")
-        if self.feedback_application is not None:
-            from eva.application.human_understanding import validate_feedback_application
-            validate_feedback_application(self.feedback_application)
-        if self.memory_search_context is not None:
-            from eva.contracts.canonical_json import canonical_json_bytes
-            if (not isinstance(self.memory_search_context, dict)
-                    or len(canonical_json_bytes(self.memory_search_context)) > 8192):
-                raise ValueError("private memory search context is invalid")
-        if self.next_attention is not None and not isinstance(self.next_attention, NextAttention):
-            raise ValueError("next attention must be a validated choice")
-        if self.source_context_sha256 is not None:
-            import re
-            if re.fullmatch(r"[0-9a-f]{64}", self.source_context_sha256) is None:
-                raise ValueError("source outcome context hash is invalid")
-        if self.initiative is not None and not isinstance(self.initiative, PersonalInitiativeProposal):
-            raise ValueError("personal initiative must be a validated proposal")
-        if self.disposition not in {"silence", "respond"}:
-            raise ValueError("free-will disposition is invalid")
-        if not self.reason.strip() or len(self.reason) > 600:
-            raise ValueError("free-will reason is invalid")
-        if not 0 <= self.urgency <= 3:
-            raise ValueError("free-will urgency is outside 0..3")
-        if not self.provider.strip():
-            raise ValueError("free-will provider is required")
-        if self.disposition == "silence" and self.expression is not None:
-            raise ValueError("silent free-will decision cannot have an expression")
-        if self.disposition == "respond":
-            if self.urgency < 1:
-                raise ValueError("expressed free-will decision requires urgency")
-            if (
-                not isinstance(self.expression, str)
-                or not self.expression.strip()
-                or len(self.expression) > 600
-            ):
-                raise ValueError("free-will expression is invalid")
+        task_runtime.engine().will_decision(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,66 +300,12 @@ class SensoryDecisionWorker:
         model_returned = False
         model_call_error = None
         try:
-            if household_review != (self._household_context is not None):
-                raise RuntimeError("initiative context audience differs from configured worker")
-            if context_review:
-                if self._context_review_authorizer is None:
-                    raise RuntimeError("private review authority is unavailable")
-                self._context_review_authorizer()
+            native = task_runtime.engine()
+            status, attention, can_compare_context, previous_silence = native.review_prepare(
+                self, claim, now, blocker)
+            if status is not None:
+                return status
             cancel_attention = getattr(self._store, "cancel_superseded_attention", None)
-            if context_review and callable(cancel_attention) and cancel_attention(claim, now=now):
-                return "cancelled"
-            bounded_decision = _bounded_routine_decision(event)
-            if bounded_decision is not None:
-                self._store.complete(claim, bounded_decision, now=now)
-                return bounded_decision.disposition
-            if not context_review:
-                stale_check = getattr(self._store, "stale_historical_observation", None)
-                if callable(stale_check) and stale_check(claim, now=now):
-                    decision = FreeWillDecision(
-                        "silence",
-                        "Verouderde of herhaald teruggeplaatste sensorhistorie vraagt geen nieuwe modelbeoordeling.",
-                        0,
-                        "eva:stale-sensory-history",
-                    )
-                    self._store.complete(claim, decision, now=now)
-                    return "silence"
-                dedup_check = getattr(self._store, "previous_sensory_silence", None)
-                if callable(dedup_check) and dedup_check(claim, now=now) is not None:
-                    decision = FreeWillDecision(
-                        "silence",
-                        "Dezelfde recente sensortoestand is al beoordeeld en vraagt geen tweede modelaanroep.",
-                        0,
-                        "eva:sensory-state-deduplicated",
-                    )
-                    self._store.complete(claim, decision, now=now)
-                    return "silence"
-            attention = (
-                None
-                if self._resident_attention is None
-                else self._resident_attention.evaluate(event, now=now)
-            )
-            if attention is not None and attention.disposition == "silence":
-                decision = FreeWillDecision(
-                    "silence",
-                    attention.reason,
-                    0,
-                    f"eva:resident-attention:{attention.policy_rule}",
-                )
-                self._store.complete(claim, decision, now=now)
-                return "silence"
-            if blocker is not None:
-                self._store.wait_for_admission(claim, blocker, now=now)
-                return "waiting_for_admission"
-            previous_silence = None
-            can_compare_context = (
-                context_review and not household_review and attention is None
-                and self._private_day_context_reader is not None and _ordinary_private_review(event)
-            )
-            if can_compare_context:
-                read_silence = getattr(self._store, "previous_private_silence", None)
-                if callable(read_silence):
-                    previous_silence = read_silence(claim, now=now)
             if context_review:
                 # Preserve the existing admission claim before reserving budget.
                 # A crash after this marker stays ambiguous; a live preparation
@@ -467,123 +316,13 @@ class SensoryDecisionWorker:
                 claim = started
                 if previous_silence is None and not self._admit_context_review(claim, now=now):
                     return "waiting_for_budget"
-            current_state = event.payload.get("current_state")
-            state_description = (
-                f"actuele toestand: {current_state}"
-                if event.event_type == "observation_revalidated"
-                and isinstance(current_state, str) and current_state
-                else f"{event.payload.get('old_state', '')} naar "
-                f"{event.payload.get('new_state', '')}"
-            )
-            if household_review:
-                memory, binding = self._household_context(event, now, self._memory)
-                if binding != event.payload.get("household_binding"):
-                    raise RuntimeError("household initiative provenance changed")
-                # Capability names are host authority metadata, not owner memory.
-                # A household proposal still needs the existing owner grant before
-                # any native work executes; its result remains on the private route.
-                history = ()
-                capability_reader = getattr(self._store, "native_capabilities", None)
-                capabilities = () if not callable(capability_reader) else capability_reader()
-                if not memory.confirmed_facts and event.event_type not in {
-                        "household_observation_review", "household_attention_review"}:
-                    self._store.complete(claim, FreeWillDecision("silence",
-                        "Er is geen expliciet gedeelde context voor een nuttige huisbijdrage.",
-                        0, "eva:household-context-empty"), now=self._current_time(now))
-                    return "silence"
-            elif exchange_review:
-                # Only this source is in scope. No semantic lookup, initiative
-                # history, additional private context search or capabilities.
-                from eva.contracts.canonical_json import canonical_sha256
-                from eva.contracts.memory import MemoryRecall
-                stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-                memory = PresenceMemory(MemoryRecall(
-                    schema_version=1, contract="MemoryRecall/v1",
-                    recall_id=f"free-will:{event.source_event_id}", query_purpose="private_opportunity_review",
-                    tenant_id=self._tenant_id, principal_id=self._principal_id,
-                    conversation_id="sensory:initiative-review", project_id=None, requested_valid_at=stamp,
-                    admitted_fact_ids_sha256=canonical_sha256([]), selected=[], excluded_reasons={},
-                    projection_version="private-exchange-only-v1", created_at=stamp,
-                    scope_sha256=canonical_sha256(event.payload.get("private_family_source")
-                                                  or event.payload["private_exchange_source"])), ())
-                history, capability_reader, capabilities = (), None, ()
-            else:
-                # Resolve the trusted owner alias afresh so revocation takes effect
-                # without rewriting existing private memories or widening their audience.
-                memory_principal = (self._principal_id if self._memory_principal_resolver is None
-                                    else self._memory_principal_resolver())
-                private_query = RecallCurrentFacts(
-                    recall_id=f"free-will:{event.source_event_id}",
-                    installation_id=self._installation_id,
-                    tenant_id=self._tenant_id,
-                    principal_id=memory_principal,
-                    audience=MemoryAudience.private_person(
-                        principal_id=memory_principal
-                    ),
-                    conversation_id="sensory:" + event.source,
-                    project_id=None,
-                    query_purpose="private_opportunity_review" if event.source == "initiative-review" else "passive_event_decision",
-                    requested_valid_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    scope={
-                        "event_type": event.event_type,
-                        "kind": "private_opportunity" if event.source == "initiative-review" else "household_event",
-                        "source": event.source,
-                    },
-                    subject_ids=(memory_principal,),
-                    query_text=(
-                        ("Wie zijn de mensen in dit gezin, wat houdt hen bezig en welke persoonlijke "
-                         "interesses, gewoonten en langlopende doelen zijn bekend? "
-                         + _private_review_recall_context(event)) if event.source == "initiative-review" else
-                        ("Persoonlijke plannen, dagelijkse behoeften, interesses en voorkeuren "
-                         "voor een nuttige eigen bijdrage. Context bij deze waarneming: "
-                         f"{event.source} {event.event_type} "
-                         f"{event.payload.get('entity_id', '')} {state_description}")
-                    ),
-                    maximum_facts=8,
-                )
-                memory = self._memory.recall_for_presence(private_query)
-                history_reader = getattr(self._store, "recent_initiatives", None)
-                history = () if not callable(history_reader) else history_reader()
-                contact_history = getattr(self._store, "recent_private_contacts", None)
-                if context_review and callable(contact_history):
-                    history += contact_history(now=self._current_time(now))
-                capability_reader = getattr(self._store, "native_capabilities", None)
-                capabilities = () if not callable(capability_reader) else capability_reader()
-            # Native outcomes stay private, with original observation times and
-            # verified source receipts. This read never invokes an external tool.
-            source_outcomes = ()
-            if event.source == "initiative-review" and self._source_outcome_reader is not None:
-                trigger = event.payload.get("native_completion_source")
-                if isinstance(trigger, dict):
-                    source_outcomes = self._source_outcome_reader(
-                        now=self._current_time(now), work_id=trigger.get("work_id"))
-                    # A concurrent outcome must not replace the source that
-                    # caused this private review or displace its verified pages.
-                    source_outcomes = tuple(value for value in source_outcomes
-                        if all(value.get(key) == expected for key, expected in trigger.items()))
-                    if getattr(self._store, "private_followups_only", False) is True and not any(
-                            item.get("work_outcome", {}).get("state") in {"succeeded", "verified"}
-                            and item.get("result_sha256") for item in source_outcomes):
-                        self._store.complete(claim, FreeWillDecision(
-                            "silence", "De aanleiding voor deze terugkoppeling is niet meer beschikbaar.",
-                            0, "eva:private-result-unavailable"), now=self._current_time(now))
-                        return "silence"
-                    if not source_outcomes:
-                        source_outcomes = ({"work_id": trigger.get("work_id"), "status": "unavailable",
-                            "reason": "original_native_outcome_no_longer_available", "verified_reads": []},)
-                elif isinstance(event.payload.get("attention_origin"), dict):
-                    # A later attention may return to the same exact completed
-                    # source. Ordinary clock reviews must not re-litigate every
-                    # old failure instead of considering today's opportunity.
-                    source_reader = getattr(self._store, "attention_source_binding", None)
-                    binding = None if not callable(source_reader) else source_reader(claim)
-                    if binding is not None:
-                        source_outcomes = tuple(value for value in self._source_outcome_reader(
-                            now=self._current_time(now), work_id=binding["work_id"])
-                            if all(value.get(key) == expected for key, expected in binding.items()))
-                        if not source_outcomes:
-                            source_outcomes = ({"work_id": binding["work_id"], "status": "unavailable",
-                                "reason": "original_native_outcome_no_longer_available", "verified_reads": []},)
+            recalled = native.review_recall(self, claim, now, exchange_review)
+            if recalled is None:
+                return "silence"
+            memory, history, capabilities, has_capabilities, private_query = recalled
+            source_outcomes = native.review_outcomes(self, claim, now)
+            if source_outcomes is None:
+                return "silence"
             # Persist the ambiguity boundary before entering the model adapter.
             # A process can die without calling fail(), including after the
             # provider response but before complete() records the decision.
@@ -683,41 +422,10 @@ class SensoryDecisionWorker:
                     search_available=private_context_search is not None,
                 )
             if previous_silence is not None:
-                now = self._current_time(now)
-                if review_input == previous_silence["input_sha256"]:
-                    current_day = self._private_day_context_reader(now=now)
-                    _, mandate_sha = self._context_review_authorizer()
-                    now = self._current_time(now)
-                    if (self._dispatch_ready is not None and not self._dispatch_ready()):
-                        self._store.defer_before_dispatch(claim, reason="foreground_active", now=now)
-                        return "deferred"
-                    if (_private_day_sources(current_day) == _private_day_sources(day_context)
-                            and mandate_sha == event.payload["private_capability_context"]["source_mandate_sha256"]
-                            and self._store.context_review_claim_is_current(
-                                claim, now=now, check_carried_maintenance=True)):
-                        self._store.complete(claim, FreeWillDecision(
-                            "silence", "Dezelfde actuele bronnen vragen geen tweede beoordeling.",
-                            0, "eva:private-context-unchanged",
-                            usage=ConversationModelUsage.measured(
-                                model_attempts=0, tool_calls=0, input_tokens=0, output_tokens=0),
-                            memory_search_context={"is_execution_permission": False,
-                                "private_review_input_sha256": review_input,
-                                "reused_decision_sha256": previous_silence["decision_sha256"]},
-                        ), now=now)
-                        return "unchanged"
-                    # Continue with the freshly observed source if it changed
-                    # during the comparison. A doubtful comparison cannot seed reuse.
-                    day_context = current_day
-                    review_input = None
-                now = self._current_time(now)
-                if not self._store.context_review_claim_is_current(claim, now=now):
-                    raise RuntimeError("private review claim expired during source comparison")
-                if not self._admit_context_review(claim, now=now):
-                    return "waiting_for_budget"
-                if self._dispatch_ready is not None and not self._dispatch_ready():
-                    self._store.defer_before_dispatch(claim, reason="foreground_active",
-                        now=self._current_time(now))
-                    return "deferred"
+                status, now, day_context, review_input = native.review_reuse(
+                    self, claim, now, previous_silence, day_context, review_input)
+                if status is not None:
+                    return status
             # Recall may outlast the access lease. No model call has happened in
             # this attempt, so use the existing durable pre-dispatch deferral.
             if not self._model_access_ready():
@@ -733,7 +441,7 @@ class SensoryDecisionWorker:
                     attention,
                     **({"private_contact_allowed": True} if private_contact else {}),
                     **({"initiative_history": history} if history else {}),
-                    **({"initiative_capabilities": capabilities} if callable(capability_reader) else {}),
+                    **({"initiative_capabilities": capabilities} if has_capabilities else {}),
                     **({"initiative_source_outcomes": source_outcomes} if source_outcomes else {}),
                     **({"private_context_search": private_context_search} if private_context_search is not None else {}),
                     **({"private_day_context": deepcopy(day_context)} if day_context is not None else {}),
@@ -774,9 +482,7 @@ class SensoryDecisionWorker:
                         error.validation_failure_stage = "sensory_decision"
                         error.validation_failure_code = "private_context_changed_before_commit"
                     raise
-            recorded_context = deepcopy(search_context)
             if day_context is not None and day_context.get("available") is True:
-                from eva.contracts.canonical_json import canonical_sha256
                 try:
                     self._context_review_authorizer()
                     if ((not measured_source and callable(cancel_attention)
@@ -792,24 +498,8 @@ class SensoryDecisionWorker:
                         error.validation_failure_stage = "sensory_decision"
                         error.validation_failure_code = "private_day_context_changed_before_commit"
                     raise
-                recorded_context = recorded_context or {"is_execution_permission": False}
-                recorded_context["private_day_context"] = {
-                    "context_sha256": canonical_sha256(day_context),
-                    "as_of": day_context["as_of"], "source_count": len(day_context["sources"]),
-                    "sources_sha256": canonical_sha256([{key: item[key] for key in (
-                        "document_id", "principal_id", "source_ref", "evidence_ref", "occurred_at",
-                        "content_sha256") if key in item} for item in day_context["sources"]]),
-                    "is_execution_permission": False}
-            if (review_input is not None and search_context is None
-                    and decision.disposition == "silence" and decision.urgency == 0
-                    and decision.initiative is None and decision.next_attention is None
-                    and decision.feedback_application is None):
-                recorded_context = recorded_context or {"is_execution_permission": False}
-                recorded_context["private_review_input_sha256"] = review_input
-            decision = replace(decision, memory_search_context=recorded_context)
-            if source_outcomes:
-                from eva.contracts.canonical_json import canonical_sha256
-                decision = replace(decision, source_context_sha256=canonical_sha256(list(source_outcomes)))
+            decision = native.will_recorded_context(
+                decision, day_context, search_context, review_input, source_outcomes)
             if attention is not None and (
                 decision.disposition != "respond"
                 or decision.urgency < attention.urgency_floor
@@ -833,20 +523,7 @@ class SensoryDecisionWorker:
 
 
     def _admit_context_review(self, claim, *, now):
-        at = self._current_time(now)
-        if self._context_review_admission is not None:
-            admission = self._context_review_admission(claim, now=at)
-        else:
-            admission = None if self._context_review_budget is None else self._context_review_budget.admit_background_reflection(
-                tenant_id=self._tenant_id, installation_id=self._installation_id,
-                principal_id=self._principal_id, now=at,
-                reservation_id=claim.thread_id, spread_over_day=True)
-        if admission is not None and admission.admitted:
-            return True
-        self._store.complete(claim, FreeWillDecision("silence",
-            "Het bestaande achtergrondbudget laat nu geen nieuwe beoordeling toe.",
-            0, "eva:background-budget"), now=self._current_time(now))
-        return False
+        return task_runtime.engine().review_admit(self, claim, now)
 
     def _revalidate_once(self, *, now: datetime) -> str:
         return task_runtime.engine().revalidate_once(self, now)

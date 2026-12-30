@@ -9,7 +9,8 @@ import time
 from websockets.exceptions import WebSocketException
 
 from eva.adapters.connectors.home_assistant_admin import HomeAssistantAdminAdapter
-from eva.adapters.connectors.home_assistant_mcp import HomeAssistantAssistClient, HomeAssistantMcpError, _effect_schema_digest, _EFFECT_SCHEMA_SHA256, _locked, _remaining
+from eva.adapters.connectors.home_assistant_mcp import HomeAssistantAssistClient, HomeAssistantMcpError, _locked, _remaining
+from eva.application.task_runtime import engine
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 
 
@@ -44,6 +45,7 @@ class HomeAssistantCapabilityProfile:
     def invalidate(self):
         with self._lock:
             self._expires = 0.0
+            self._snapshot = None
             self._services = {}
             if self._client is not None:
                 self._client.invalidate()
@@ -83,7 +85,7 @@ class HomeAssistantCapabilityProfile:
         deadline = time.monotonic() + timeout
         with _locked(self._lock, deadline):
             if self._snapshot is not None and time.monotonic() < self._expires:
-                return json.loads(json.dumps(self._snapshot))
+                return json.loads(self._snapshot)
             # Discard old authority observations before any refresh can fail.
             self._snapshot = None
             self._services = {}
@@ -111,58 +113,22 @@ class HomeAssistantCapabilityProfile:
                     "account": ws.get("account_binding_sha256"),
                     "services_schema": ws.get("services_schema_sha256")}),
                 catalog_ttl_seconds=self._ttl)
-            mcp = {"available": False, "access": "configured Assist exposure; no API fallback"}
+            mcp = {"available": False, "access": "configured Assist exposure; no API fallback",
+                   "admitted_effect_tools": []}
             try:
                 catalog = client.catalog(timeout=max(.001, deadline-time.monotonic()))
-                if any(not isinstance(item, dict) or not isinstance(item.get("name"), str)
-                       or not isinstance(item.get("inputSchema"), dict) for item in catalog["tools"]):
-                    raise HomeAssistantMcpError("HA MCP tool metadata is malformed")
-                mcp.update(available=True, catalog_sha256=catalog["catalog_sha256"],
-                    tools=[{"name": item["name"], "schema_sha256": _digest(item.get("inputSchema"))}
-                           for item in catalog["tools"]], protocol_version=catalog["protocol_version"])
+                mcp.update(engine().ha_profile_catalog(catalog, _digest))
                 self._client = client
             except HomeAssistantMcpError as exc:
                 mcp["error_type"] = type(exc).__name__
             from eva.adapters.connectors.home_assistant_api import HomeAssistantApiTool
             envelope = _digest(HomeAssistantApiTool.conversation_tools()[0].input_schema)
-            admitted_effects = []
-            if self._client is not None:
-                for intent in ("HassTurnOn", "HassTurnOff"):
-                    matches = [item for item in catalog["tools"] if item["name"] in {intent, "intent__" + intent}]
-                    if len(matches) == 1 and _effect_schema_digest(matches[0]["inputSchema"]) == _EFFECT_SCHEMA_SHA256:
-                        admitted_effects.append(intent)
-            mcp["admitted_effect_tools"] = admitted_effects
-            routes = {
-                "on_off": {"transport": "mcp", "endpoint": "/api/mcp/assist", "available": len(admitted_effects) == 2,
-                    "access": "existing exact effect/principal allowlists AND HA Assist exposure",
-                    "schema": "pinned HassTurnOn/HassTurnOff", "verification": "exact MCP target plus existing independent state readback"},
-                "states": {"transport": "rest", "endpoint": "/api/states/<entity_id>", "available": True,
-                    "access": "existing bound read grant", "schema": "HA entity state; installed version bound",
-                    "verification": "fresh entity-bound observation; MCP context is not an exact state receipt"},
-                "changes": {"transport": "websocket", "endpoint": "/api/websocket", "available": ws["available"],
-                    "access": "existing admitted event domains", "schema": "state_changed subscription",
-                    "verification": "existing source revalidation"},
-                "history": {"transport": "rest", "endpoint": "/api/history/period", "available": "recorder" in config.get("components", []),
-                    "access": "existing bound read grant", "schema": "entity/time-filtered history",
-                    "verification": "historical observation never presented as current"},
-                "general_api": {"transport": "rest/websocket", "endpoint": "/api/", "available": self._settings.api_enabled,
-                    "access": "existing authorized audience and durable execution grant; not Assist scope",
-                    "schema": envelope, "verification": "persist response; independently read changes back"},
-                "automation_management": {"transport": "rest/websocket", "endpoint": "/api/config/automation/config/<id>",
-                    "available": self._settings.api_enabled and ws.get("access") == "admin" and "automation" in config.get("components", []),
-                    "access": "existing authorized management route, never inferred from MCP absence",
-                    "schema": "installed HA automation configuration plus live service schemas",
-                    "verification": "existing pre-read, preserve unrelated fields, readback; no write during discovery"}}
-            observed = {"version": version, "rest": {"available": True, "schema_sha256": envelope},
-                "websocket": ws, "mcp": mcp, "routes": routes, "scope_sha256": self._scope,
-                "exposure_sha256": _digest(exposure), "freshness_seconds": self._ttl,
-                "automatic_transport_fallback": False}
-            observed["observed_at"] = datetime.now(UTC).isoformat()
-            observed["profile_sha256"] = _digest(observed)
+            observed = engine().ha_profile(self, config, ws, mcp, exposure, envelope,
+                                           datetime.now(UTC).isoformat(), _digest)
             self._services = services if ws["available"] else {}
-            self._snapshot = observed
+            self._snapshot = json.dumps(observed, separators=(",", ":"))
             self._expires = time.monotonic() + self._ttl
-            return json.loads(json.dumps(observed))
+            return json.loads(self._snapshot)
 
     def service_definition(self, domain, service, *, timeout=5):
         """Reuse bounded service metadata, never cached entity state or effects."""

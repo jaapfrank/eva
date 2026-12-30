@@ -11,7 +11,9 @@ import pytest
 
 from eva.operations import appliance_realtime_voice as voice
 from eva.operations.voice_core_session import InactiveTurn, submit_voice_turn
-from tests.operations.test_voice_core_session import call as voice_call
+from tests.operations import test_voice_core_session
+
+voice_call = test_voice_core_session.call
 
 
 def _post(bridge, secret):
@@ -389,3 +391,14 @@ def test_wall_calendar_can_select_a_future_week_and_keeps_real_today(tmp_path):
         now_local=datetime(2026,1,1), calendar_from="2028-04-07", family_calendar_entity="calendar.shared")
     assert result["calendar_from"] == "2028-04-07" and result["today"] == "2026-01-01"
     assert result["events"][0]["end_exclusive"] == "2028-04-12"
+
+
+def test_silent_or_malformed_preview_cannot_warm_gpu(monkeypatch):
+    import base64
+
+    from eva.operations import local_voice_preview as local
+
+    monkeypatch.setattr(local, "_PROCESS", None)
+    monkeypatch.setattr(local, "warm", lambda: pytest.fail("invalid preview started GPU"))
+    for data in ("!" * 24000, base64.b64encode(bytes(16000)).decode()):
+        assert local.recognize(data) is None

@@ -106,7 +106,7 @@ fn schema(kind: &str) -> Option<Schema> {
 }
 
 #[pyfunction]
-pub(super) fn conversation_record<'p>(kind: &str, item: &Obj<'p>, decode: bool) -> PyResult<Obj<'p>> {
+pub(crate) fn conversation_record<'p>(kind: &str, item: &Obj<'p>, decode: bool) -> PyResult<Obj<'p>> {
     let py = item.py();
     let Some(spec) = schema(kind) else { return fail(py, "unknown conversation record") };
     let d = PyDict::new(py);

@@ -17,6 +17,7 @@ from eva.application.self_repair import (
     MAX_REPAIR_SOURCE_BYTES, MAX_REPAIR_TOTAL_SOURCE_BYTES,
     RepairObservation, repairable_source,
 )
+from eva.application.task_runtime import engine as native_engine
 from eva.contracts.canonical_json import canonical_sha256
 from eva.operations.reviewed_component_application import _save
 
@@ -29,55 +30,19 @@ def _sha(value):
 
 
 def verified_failure_binding(value):
-    fields = {'contract', 'incident_id', 'incident_event_sha256', 'scope_sha256',
-              'mandate_sha256', 'source_sha256', 'observation', 'intent_id'}
-    if (not isinstance(value, dict) or set(value) != fields
-            or value['contract'] != 'EvaCurrentRepairBinding/v1'
-            or not isinstance(value['incident_id'], str)
-            or re.fullmatch(r'self-repair:[0-9a-f]{64}', value['incident_id']) is None
-            or not isinstance(value['intent_id'], str)
-            or re.fullmatch(r'personal-interest:[0-9a-f]{64}', value['intent_id']) is None):
-        raise ValueError('current host repair binding differs')
-    for key in ('incident_event_sha256', 'scope_sha256', 'mandate_sha256', 'source_sha256'):
-        _sha(value[key])
-    raw = value['observation']
-    if (not isinstance(raw, dict) or set(raw) != {'error_type_sha256', 'frames'}
-            or not isinstance(raw['frames'], list)
-            or any(not isinstance(f, dict) or set(f) != {'path', 'function', 'source_sha256'}
-                   for f in raw['frames'])):
-        raise ValueError('current host repair observation differs')
-    observation = RepairObservation(raw['error_type_sha256'], tuple(
-        (f['path'], f['function'], f['source_sha256']) for f in raw['frames']))
-    if not observation.frames:
-        raise ValueError('repair requires an observed Eva source frame')
-    return deepcopy(value)
+    return native_engine().repair_binding(value, RepairObservation)
 
 
-_REPAIR_ROLES = ("core", "delegated-work-worker")
 _SCOPE_FIELDS = frozenset({"contract", "failure", "installation", "sources", "excluded_paths"})
 
 
 def repair_services(target):
     """Read the immutable role contract, retaining the exact legacy target shape."""
-    contract = target.get("contract")
-    if contract == "EvaRuntimeRepairTarget/v1" and "repair_services" not in target:
-        return _REPAIR_ROLES
-    services = target.get("repair_services")
-    if (contract == "EvaRuntimeRepairTarget/v2" and isinstance(services, list)
-            and len(services) == 1 and services[0] in _REPAIR_ROLES):
-        return tuple(services)
-    raise ValueError("runtime repair service scope differs")
+    return native_engine().repair_roles(target)
 
 
 def _verified_installation(installation):
-    if not isinstance(installation, dict) or set(installation) != set(_REPAIR_ROLES):
-        raise ValueError("both actual runtime services are required")
-    for value in installation.values():
-        if (not isinstance(value, dict) or set(value) != {"image", "configuration_sha256"}
-                or not isinstance(value["image"], str)
-                or re.fullmatch(r"sha256:[0-9a-f]{64}", value["image"]) is None):
-            raise ValueError("installed repair runtime binding differs")
-        _sha(value["configuration_sha256"])
+    native_engine().repair_installation(installation)
     return installation
 
 
@@ -112,76 +77,20 @@ class RuntimeRepairTargets:
         with self._lock:
             return self._prepare(incident_id)
 
-    def _resolve(self, incident_id):
-        # The request supplies only an incident ID, not forged failure metadata.
+    def _resolve(self, incident_id, *, superseded=False):
         current = verified_failure_binding(self.binding(incident_id))
-        if current['incident_id'] != incident_id:
-            raise ValueError('host resolved another repair incident')
+        if current["incident_id"] != incident_id:
+            raise ValueError("host resolved another repair incident")
         installation = self._installation()
-        observed, excluded = {}, []
-        singleton = set()
-        shared_count = 0
-        for frame in reversed(current['observation']['frames']):
-            path = frame['path']
-            if path in observed or path in excluded:
-                continue
-            # A full legacy scope never reads an excluded ninth source.
-            if not repairable_source(path) or (not singleton and shared_count >= 8):
-                excluded.append(path)
-                continue
-            versions = {}
-            for service, runtime in installation.items():
-                raw = self.source(runtime['image'], path)
-                if raw is None:
-                    # A trusted image reader can explicitly attest absence.
-                    # Read failures, invalid files and symlinks never mean absent.
-                    continue
-                if not isinstance(raw, bytes) or not 1 <= len(raw) <= MAX_REPAIR_SOURCE_BYTES:
-                    raise ValueError('bounded installed repair source required')
-                raw.decode('utf-8')
-                versions[service] = (hashlib.sha256(raw).hexdigest(), len(raw))
-            digests = {v[0] for v in versions.values()}
-            if len(digests) > 1:
-                excluded.append(path)
-                continue
-            if digests != {frame['source_sha256']}:
-                raise ValueError('failure has no currently repairable source')
-            services = tuple(role for role in _REPAIR_ROLES if role in versions)
-            observed[path] = (services, *next(iter(versions.values())))
-            if len(services) == 1:
-                singleton.add(services)
-            else:
-                shared_count += 1
-
-        # Shared callers and invariant guards can appear inside a role-specific
-        # failure. Keep them as evidence and only let the builder change paths
-        # proven exclusive to the same observed runtime. A mixed incident has
-        # no unambiguous singleton role.
-        if len(singleton) > 1:
-            raise ValueError('failure spans incompatible role-exclusive repair sources')
-        services = next(iter(singleton), _REPAIR_ROLES)
-        selected, total = {}, 0
-        for path, (roles, digest, size) in observed.items():
-            if roles != services or len(selected) >= 8:
-                excluded.append(path)
-                continue
-            total += size
-            if total > MAX_REPAIR_TOTAL_SOURCE_BYTES:
-                raise ValueError('repair source scope exceeds bound')
-            selected[path] = digest
-        if not selected:
-            raise ValueError('failure has no currently repairable source')
-        scope = {'contract': 'EvaRuntimeRepairTarget/v1', 'failure': current,
-                 'installation': installation, 'sources': dict(sorted(selected.items())),
-                 'excluded_paths': sorted(excluded)}
-        if len(services) == 1:
-            scope.update(contract='EvaRuntimeRepairTarget/v2', repair_services=list(services))
-        identity = canonical_sha256(scope)
-        # Recheck authority and all runtime pins after source acquisition.
-        if (verified_failure_binding(self.binding(incident_id)) != current
-                or self._installation() != installation):
-            raise ValueError('repair authority or installation changed during target resolution')
-        return {**scope, 'target_id':identity, 'installed':False}
+        scope = native_engine().repair_scope(
+            current, installation, self.source, repairable_source,
+            MAX_REPAIR_SOURCE_BYTES, MAX_REPAIR_TOTAL_SOURCE_BYTES, superseded,
+        )
+        # Source acquisition can race revocation or a runtime replacement.
+        if scope is not None and (verified_failure_binding(self.binding(incident_id)) != current
+                                  or self._installation() != installation):
+            raise ValueError("repair authority or installation changed during target resolution")
+        return scope
 
     def resolve(self, incident_id):
         """Describe actual failure/source scope before independent criteria exist."""
@@ -191,49 +100,7 @@ class RuntimeRepairTargets:
     def describe_superseded(self, incident_id):
         """Verify read-only that observed repairable frames were superseded."""
         with self._lock:
-            current = verified_failure_binding(self.binding(incident_id))
-            if current['incident_id'] != incident_id:
-                raise ValueError('host resolved another repair incident')
-            installation = self._installation()
-            superseded, excluded, seen = [], [], set()
-            singleton = set()
-            shared_count = 0
-            for frame in reversed(current['observation']['frames']):
-                path = frame['path']
-                if path in seen:
-                    continue
-                seen.add(path)
-                if not repairable_source(path) or (not singleton and shared_count >= 8):
-                    excluded.append(path)
-                    continue
-                versions = {}
-                for service, runtime in installation.items():
-                    raw = self.source(runtime['image'], path)
-                    if raw is None:
-                        continue
-                    if not isinstance(raw, bytes) or not 1 <= len(raw) <= MAX_REPAIR_SOURCE_BYTES:
-                        raise ValueError('bounded installed repair source required')
-                    raw.decode('utf-8')
-                    versions[service] = hashlib.sha256(raw).hexdigest()
-                digests = set(versions.values())
-                if len(digests) > 1:
-                    return None
-                if digests != {frame['source_sha256']}:
-                    superseded.append(path)
-                    continue
-                services = tuple(role for role in _REPAIR_ROLES if role in versions)
-                if len(services) == 1:
-                    singleton.add(services)
-                else:
-                    shared_count += 1
-            if not superseded:
-                return None
-            if (verified_failure_binding(self.binding(incident_id)) != current
-                    or self._installation() != installation):
-                raise ValueError('repair authority or installation changed during target resolution')
-            return {'incident_id': current['incident_id'],
-                    'superseded_paths': sorted(superseded),
-                    'excluded_paths': sorted(excluded)}
+            return self._resolve(incident_id, superseded=True)
 
     def _prepare(self, incident_id):
         resolved = self._resolve(incident_id)

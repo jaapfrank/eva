@@ -3,6 +3,7 @@
 Delivery is a host completion receipt, not an initiative model capability.
 Uncertain sends are never automatically retried.
 """
+from eva.application.task_runtime import engine
 from datetime import UTC, datetime
 import hashlib
 
@@ -115,13 +116,7 @@ class InitiativeCompletionDelivery:
             artifact = store._artifact(conn, row.thread_id)
             if artifact is None:
                 return "idle"
-            title = str(row.adoption["data"]["title"])[:250]
-            content = artifact["content"]
-            words = content.split()
-            preview = " ".join(words[:90])[:1200]
-            text = f"Ik heb mijn initiatief ‘{title}’ afgerond:\n\n{preview}"
-            if len(words) > 90 or len(" ".join(words[:90])) > 1200:
-                text += "\n\nDe volledige uitwerking is bewaard en beschikbaar op verzoek."
+            text = engine().initiative_preview(str(row.adoption["data"]["title"]), artifact["content"])
             thread_id = "initiative-notice:" + row.thread_id
             insert_initial_timeline_thread(conn, scope, thread_id=thread_id,
                 checkpoint_id=thread_id + ":attempt", occurred_at=now,

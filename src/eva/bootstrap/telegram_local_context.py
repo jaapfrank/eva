@@ -1,9 +1,10 @@
 """Short-lived handoff for private answers deliberately left out of chat history."""
 from __future__ import annotations
 
+from eva.application.task_runtime import engine
+
 from dataclasses import dataclass
 from datetime import UTC, datetime
-import re
 from threading import Lock
 from time import monotonic
 
@@ -36,10 +37,7 @@ class LocalTelegramContext:
 
     @staticmethod
     def _key(turn):
-        if (turn.audience.kind == "private_person" and turn.audience.principal_id == turn.principal_id
-                and turn.project_id is None and re.fullmatch(r"telegram:[1-9][0-9]*", turn.conversation_id)):
-            return (turn.tenant_id, turn.installation_id, turn.conversation_id, turn.principal_id)
-        return None
+        return engine().telegram_context_key(turn)
 
     def _prune(self, now):
         self._entries = {k: v for k, v in self._entries.items() if v.expires > now}
@@ -50,8 +48,7 @@ class LocalTelegramContext:
             return None
 
         def remember(receipt):
-            if (not re.fullmatch(re.escape(turn.conversation_id) + ":[1-9][0-9]*", receipt)
-                    or int(receipt.rpartition(":")[2]) <= int(turn.message_id.rpartition(":")[2])):
+            if not engine().telegram_context_receipt(turn, receipt):
                 return
             with self._lock:
                 now = monotonic()
@@ -70,17 +67,7 @@ class LocalTelegramContext:
         with self._lock:
             self._prune(monotonic())
             last = self._entries.pop(key, None)
-        if last is None:
-            return None
-        age = (datetime.fromisoformat(turn.occurred_at) - last.sent).total_seconds()
-        if not -2 <= age <= 300:
-            return None
-        if turn.reply_context is not None:
-            if turn.reply_context.source_ref != last.receipt or turn.reply_context.selection:
-                return None
-        elif int(turn.message_id.rpartition(":")[2]) != int(last.receipt.rpartition(":")[2]) + 1:
-            return None
-        return last
+        return last if engine().telegram_context_take(turn, last, datetime) else None
 
 
 def recent_local(last):

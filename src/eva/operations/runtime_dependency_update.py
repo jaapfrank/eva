@@ -18,6 +18,7 @@ import threading
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
+from eva.application.task_runtime import engine as native_engine
 from eva.contracts.canonical_json import canonical_sha256, canonical_json_bytes
 from eva.operations.reviewed_component_application import _artifact, _path, _identifier
 from eva.operations.runtime_repair_development import _put
@@ -27,41 +28,15 @@ VERSION = "3.3.6"
 ROLES = {"core", "delegated-work-worker"}
 
 
-def _release_version_tuple(version: str) -> tuple[int, ...] | None:
-    if not isinstance(version, str) or re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version) is None:
-        return None
-    parts = [int(part) for part in version.split(".")]
-    while len(parts) > 1 and parts[-1] == 0:
-        parts.pop()
-    return tuple(parts)
-
-
 def version_at_least(installed: str, target: str) -> bool:
-    parsed_installed = _release_version_tuple(installed)
-    parsed_target = _release_version_tuple(target)
-    return (
-        parsed_installed is not None
-        and parsed_target is not None
-        and parsed_installed >= parsed_target
-    )
+    return native_engine().dependency_versions(installed, target, None)
 
 
 def maintenance_versions_satisfied(
     versions: dict, target_version: str, *, packages: tuple[str, ...] = PAIR
 ) -> bool:
-    if (
-        not isinstance(versions, dict)
-        or set(versions) != ROLES
-        or not isinstance(target_version, str)
-    ):
-        return False
-    expected_packages = set(packages)
-    return all(
-        isinstance(role_packages, dict)
-        and set(role_packages) == expected_packages
-        and all(version_at_least(ver, target_version) for ver in role_packages.values())
-        for role_packages in versions.values()
-    )
+    return native_engine().dependency_versions(versions, target_version, packages)
+
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -301,22 +276,11 @@ def _fixture_mounts(criteria,socket):
     if protocol is None:
         # Pure implementation fixtures have no actual database/credentials.
         return ((Path(socket),'/maintenance/pg'),)
-    if (protocol.get('metadataPathInContainer')!='/run/eva-dependency-review/fixture.json'
-            or protocol.get('socketMountInContainer')!='/run/eva-dependency-pg' or protocol.get('network')!='none'
-            or protocol.get('testOnly') is not True or protocol.get('productionCredentialsOrData') is not False):
-        raise ValueError('independent isolated fixture protocol differs')
+    native_engine().dependency_fixture(protocol, True)
     metadata=Path(socket).parent/'fixture.json'
     from tools.runtime_dependency_overlay import regular
     value=json.loads(regular(metadata,maximum=65536))
-    version=value.get('serverVersionNum')
-    if isinstance(version,str) and re.fullmatch(r'[1-9][0-9]{5}',version):version=int(version)
-    if type(version) is not int or not 100000<=version<=999999:raise ValueError('invalid fixture server version')
-    if (value.get('contract')!='EvaIndependentPgFixture/v1' or value.get('testOnly') is not True
-            or value.get('socketDirectory')!='/run/eva-dependency-pg' or version//10000!=18
-            or not isinstance(value.get('database'),str) or not value['database'].startswith('eva2_4b_disposable_e419_')
-            or not isinstance(value.get('user'),str) or type(value.get('port')) is not int or not 1<=value['port']<=65535
-            or not isinstance(value.get('systemIdentifier'),str)):
-        raise ValueError('test-only actual PostgreSQL fixture metadata invalid')
+    native_engine().dependency_fixture(value, False)
     return ((metadata,'/run/eva-dependency-review/fixture.json'),(Path(socket),'/run/eva-dependency-pg'))
 
 
@@ -347,16 +311,12 @@ def compare_interface_images(target,build,settings,*,fixture_socket,candidate_on
     if candidate_only not in (None,'baseline','candidate'):
         raise ValueError('unknown dependency verification leg')
     _,interfaces=_artifact(target['interfaces']);_,criteria=_artifact(target['criteria'])
-    if (interfaces.get('contract')!='EvaIndependentDependencyInterfaces/v1'
-            or interfaces.get('criteria')!=target['criteria'] or interfaces.get('expectations_host_only') is not True
-            or interfaces.get('network')!='none' or {c['id'] for c in interfaces['cases']}!={'normal_used_path','restore'}):
-        raise ValueError('closed original normal/restore interface criteria required')
-    rows=[];passed=True
+    native = native_engine()
+    native.dependency_criteria(target, interfaces, True)
+    rows = []
     from eva.operations.component_evaluation import ComponentEvaluator
     for case in interfaces['cases']:
-        if (case['destination']!='/review/driver.py' or case['command']!=['/usr/local/bin/python','-I','/review/driver.py']
-                or case['deadline']!=60 or case['repeats']!=1 or case.get('same_expected_baseline_candidate') is not True):
-            raise ValueError('independent interface execution differs')
+        native.dependency_case(case, True, None)
         driver=_driver({'path':case['path'],'sha256':case['sha256']});bundle=_interface_inputs(case)
         mounts=((driver,'/review/driver.py'),(bundle,'/review/inputs'),*_fixture_mounts(criteria,fixture_socket))
         legs=('baseline','candidate') if candidate_only is None else (candidate_only,)
@@ -364,76 +324,40 @@ def compare_interface_images(target,build,settings,*,fixture_socket,candidate_on
             for leg in legs:
                 image=build['candidate' if leg=='candidate' else 'before']['services'][role]['image']
                 output=ComponentEvaluator(replace(settings,image=image,deadline_seconds=case['deadline']))._container(image,tuple(case['command']),extra_mounts=mounts)
-                complete=output['exit_code']==0 and not any(output.get(k) for k in ('timed_out','stdout_truncated','stderr_truncated'))
-                parsed=complete
-                try:actual=json.loads(output['stdout']) if complete else None
-                except (ValueError,TypeError):actual=None;parsed=False
-                # A live verdict may authorize compensation. Incomplete or
-                # malformed observations remain unknown, unlike valid mismatch.
-                if candidate_only is not None and not parsed:
-                    raise ValueError('installed dependency interface observation incomplete')
-                success=complete and parsed and actual==case['expected_JSON'];passed=passed and success
-                rows.append({'id':case['id'],'role':role,'leg':leg,'passed':success,'actual':actual,
-                    'driver_sha256':case['sha256'],'input_manifest_sha256':case['input_manifest']['sha256'],
-                    'elapsed_ms':output.get('elapsed_ms'),'elapsed_seconds_decimal':str(output['elapsed_ms']//1000)+'.'+str(output['elapsed_ms']%1000).zfill(3) if type(output.get('elapsed_ms')) is int and output['elapsed_ms']>=0 else None})
-    return {'contract':'EvaDependencyOriginalInterfaces/v1','target_id':target['target_id'],
-        'candidate_sha256':build['candidate_sha256'],'interfaces_sha256':target['interfaces']['sha256'],
-        'all_conditions_passed':passed,'cases':rows}
+                rows.append(native.dependency_result(case, output, role, leg, None, candidate_only is not None))
+    return native.dependency_report(target, build, rows, None, None)
 
 
 def compare_dependency_images(target,build,settings,*,fixture_socket):
     """Independent expected data stays on host; only driver enters sandbox."""
     from eva.operations.component_evaluation import ComponentEvaluator
     _,criteria=_artifact(target['criteria'])
-    if (criteria.get('contract')!='EvaIndependentDependencyCriteria/v1' or
-            not isinstance(criteria.get('cases'),list) or not 1<=len(criteria['cases'])<=16):
-        raise ValueError('closed independent original cases required')
+    native = native_engine()
+    native.dependency_criteria(target, criteria, False)
     socket=Path(fixture_socket)
     if not socket.is_absolute() or socket.is_symlink() or not socket.is_dir() or socket==Path('/'):
         raise ValueError('dedicated isolated database socket required')
-    rows=[];gains=[];all_passed=True
+    rows=[];gains=[]
     for case in criteria['cases']:
-        if not {'id','driver','expected_baseline','expected_candidate','repeats'}<=set(case) or set(case)-{'id','driver','expected_baseline','expected_candidate','repeats','reasonForRepeats','maxSecondsEach','protocolIdenticalBothRolesAndImages'} or not isinstance(case['id'],str) or type(case['repeats']) is not int or not 1<=case['repeats']<=5:
-            raise ValueError('invalid independent driver case')
+        deadline = native.dependency_case(case, False, settings.deadline_seconds)
         driver=_driver(case['driver'])
         driver_target='/review/'+driver.name if criteria.get('fixture') is not None else '/maintenance/driver.py'
         mounts=((driver,driver_target),*_fixture_mounts(criteria,socket))
-        deadline=case.get('maxSecondsEach',settings.deadline_seconds)
-        if type(deadline) is not int or not 1<=deadline<=120:raise ValueError('independent case deadline invalid')
         for role in sorted(ROLES):
             for leg in ('baseline','candidate'):
                 image=build['before' if leg=='baseline' else 'candidate']['services'][role]['image']
                 for attempt in range(case['repeats']):
                     output=ComponentEvaluator(replace(settings,image=image,deadline_seconds=max(settings.deadline_seconds,deadline)))._container(image,
                         ('/usr/local/bin/python',driver_target),extra_mounts=mounts)
-                    complete=not any(output.get(k) for k in ('timed_out','stdout_truncated','stderr_truncated')) and output['exit_code']==0
-                    try:actual=json.loads(output['stdout']) if complete else None
-                    except (ValueError,TypeError):actual=None
-                    passed=complete and actual==case['expected_'+leg]
-                    rows.append({'id':case['id'],'role':role,'leg':leg,'attempt':attempt,'passed':passed,
-                        'actual':actual,'elapsed_ms':output.get('elapsed_ms'),
-                        'elapsed_seconds_decimal':str(output['elapsed_ms']//1000)+'.'+str(output['elapsed_ms']%1000).zfill(3) if type(output.get('elapsed_ms')) is int and output['elapsed_ms']>=0 else None,'exit_code':output['exit_code']})
-                    all_passed=all_passed and passed
+                    rows.append(native.dependency_result(case, output, role, leg, attempt, False))
         if case['expected_baseline']!=case['expected_candidate']:gains.append(case['id'])
     interfaces=compare_interface_images(target,build,settings,fixture_socket=fixture_socket) if target.get('interfaces') else None
-    if interfaces is not None:all_passed=all_passed and interfaces['all_conditions_passed']
-    return {'contract':'EvaDependencyComparison/v1','interfaces':interfaces,'target_id':target['target_id'],
-        'candidate_sha256':build['candidate_sha256'],'criteria_sha256':target['criteria']['sha256'],
-        'before_images':{r:build['before']['services'][r]['image'] for r in ROLES},
-        'candidate_images':{r:build['candidate']['services'][r]['image'] for r in ROLES},
-        'state':'awaiting_independent_review' if all_passed and gains else 'baseline_retained',
-        'independent_expected_outside_candidate':True,'all_conditions_passed':all_passed,'applicable_gain_cases':gains,'cases':rows}
+    return native.dependency_report(target, build, rows, gains, interfaces)
+
 
 def _recovery_interface(reference):
     _, interface = _artifact(reference)
-    if (interface.get('contract') != 'EvaIndependentHeldImageRecoveryInterface/v1'
-            or interface.get('inputContract') != 'EvaIndependentImageRecoveryInput/v1'
-            or set(interface.get('requiredInputKeys', ())) !=
-                {'contract','target','build','comparison','review','images','helper_candidate'}
-            or interface.get('receiptContract') != 'EvaIndependentHeldImageRecoveryReceipt/v1'
-            or interface.get('sameClosedCriteria') is not True
-            or interface.get('changesToCriteria068d4f') is not False):
-        raise ValueError('fixed independent held-image recovery interface required')
+    native_engine().dependency_interface(interface)
     _driver(interface['harness'])
     return interface
 
@@ -441,76 +365,8 @@ def _recovery_interface(reference):
 def validate_dependency_image_recovery(inputs, interface_ref, receipt):
     """Require the original successful same-job output, not a prepared plan."""
     interface = _recovery_interface(interface_ref)
-    names = {'target','build','comparison','review','images','helper_candidate'}
-    if (set(inputs) != names | {'contract'}
-            or inputs['contract'] != interface['inputContract']
-            or any(set(inputs[k]) != {'path','sha256'} for k in names)):
-        raise ValueError('closed native recovery input references required')
-    data = {k:_artifact(inputs[k])[1] for k in names}
-    target,build,comparison,review,images = (data[k] for k in ('target','build','comparison','review','images'))
-    before = {r:build['before']['services'][r]['image'] for r in ROLES}
-    after = {r:build['candidate']['services'][r]['image'] for r in ROLES}
-    expected_images = set(before.values()) | set(after.values())
-    expected = {
-        'contract':interface['receiptContract'], 'status':'passed',
-        'harness_sha256':interface['harness']['sha256'],
-        'origin_sha256':canonical_sha256(target['origin']),
-        'target_id':target['target_id'], 'candidate_sha256':build['candidate_sha256'],
-        'criteria_sha256':target['criteria']['sha256'], 'interfaces_sha256':target['interfaces']['sha256'],
-        'comparison_sha256':canonical_sha256(comparison), 'review_sha256':inputs['review']['sha256'],
-        'archives_sha256':inputs['images']['sha256'],
-        'helper_candidate_sha256':inputs['helper_candidate']['sha256'],
-        'before_images':before, 'candidate_images':after,
-        'data_restore_proof_sha256':canonical_sha256(comparison['interfaces']),
-        'models':0, 'production_writes':0, 'own_compose_stopped':True, 'own_daemon_stopped':True,
-    }
-    if (len(expected_images) != 4 or images.get('before') != before or images.get('after') != after
-            or set(images.get('artifacts', {})) != expected_images
-            or target['target_id'] != canonical_sha256({k:v for k,v in target.items() if k!='target_id'})
-            or build['candidate_sha256'] != canonical_sha256({k:v for k,v in build.items() if k!='candidate_sha256'})
-            or build['target_id'] != target['target_id']
-            or review.get('target_id') != target['target_id']
-            or review.get('candidate_sha256') != build['candidate_sha256']
-            or comparison.get('target_id') != target['target_id']
-            or comparison.get('candidate_sha256') != build['candidate_sha256']
-            or comparison.get('all_conditions_passed') is not True or review.get('decision') != 'accept'
-            or review.get('comparison_sha256') != canonical_sha256(comparison)
-            or not isinstance(receipt,dict) or any(receipt.get(k) != v for k,v in expected.items())
-            or type(receipt.get('elapsed_ms')) is not int or receipt['elapsed_ms'] < 0
-            or any(type(receipt.get(k)) is not int for k in ('models','production_writes'))
-            or receipt.get('own_compose_stopped') is not True or receipt.get('own_daemon_stopped') is not True):
-        raise ValueError('successful exact same-job image recovery receipt required')
-    held = receipt.get('held_load', {})
-    store = receipt.get('isolated_store', {})
-    recovery = receipt.get('recovery', {})
-    phases = receipt.get('phases', ())
-    expected_phases = ['held_exact_image_import','single_isolated_update_controlled_failure',
-                       'single_isolated_baseline_recovery']
-    if (held.get('contract') != 'EvaHeldRuntimeImagesRestored/v1'
-            or len(held.get('images', ())) != 4 or set(held['images']) != expected_images
-            or held.get('activated') is not False or held.get('services_started') is not False
-            or store.get('initially_empty') is not True or store.get('tcp_listener') is not False
-            or store.get('network_configuration_changes') is not False
-            or not str(store.get('private_endpoint','')).startswith('unix:///')
-            or not Path(store.get('private_data_root','')).is_absolute()
-            or recovery.get('status') != 'baseline_recovered_with_retained_mounts'
-            or recovery.get('single_compensation') is not True or recovery.get('production_rollback') is not False
-            or recovery.get('candidate_failure_injected_only_in_fixture') is not True
-            or recovery.get('baseline_expected_version') != '3.3.4'
-            or recovery.get('baseline_outcome_does_not_require_candidate_fix') is not True
-            or [v.get('phase') for v in phases] != expected_phases
-            or any(v.get('status') != 'completed' for v in phases)):
-        raise ValueError('held import, single isolated recovery and cleanup must all complete')
-    checks = receipt.get('actual_import_checks', {})
-    if set(checks) != {leg+':'+role for leg in ('baseline','candidate') for role in ROLES}:
-        raise ValueError('both actual baseline and accepted role imports required')
-    for key,value in checks.items():
-        version = '3.3.6' if key.startswith('candidate:') else '3.3.4'
-        if (value.get('pure') != version or value.get('binary') != version
-                or value.get('implementation') != 'binary' or type(value.get('libpq')) is not int):
-            raise ValueError('actual held driver import differs')
-    # Recheck the exact reviewed host helper sources, not a mutable checkout.
-    helper = data['helper_candidate']['host']; root = Path(helper['pythonPath'])
+    helper = native_engine().dependency_recovery(inputs, interface, receipt, _artifact)
+    root = Path(helper["pythonPath"])
     if not root.is_absolute() or root.resolve() != root:
         raise ValueError('reviewed frozen helper source root required')
     for row in helper['sourceFiles']:
@@ -561,51 +417,12 @@ def run_dependency_image_recovery(inputs, interface_ref, directory, *, guard, ru
 
 
 def validate_dependency_release(review_id,release):
-    fields={'kind','target','build','comparison','review','oracle_work','review_work','images','installed','candidate','project','update_receipt','behavior_verifier','fixture_socket','image_recovery','image_recovery_interface','helper_candidate'}
-    if not isinstance(release,dict) or set(release)!=fields or release['kind']!='dependency_update':
-        raise ValueError('exact dependency update release required')
-    data={k:_artifact(release[k])[1] for k in ('target','build','comparison','review','oracle_work','review_work','images','installed','candidate','image_recovery')}
-    target,build,comparison,review=(data[k] for k in ('target','build','comparison','review'))
-    if review_id!=build.get('candidate_sha256') or canonical_sha256({k:v for k,v in build.items() if k!='candidate_sha256'})!=review_id:
-        raise ValueError('exact dependency build identity required')
-    expected_id=canonical_sha256({k:v for k,v in target.items() if k!='target_id'})
-    if target.get('contract')!='EvaInstalledWheelUpdateTarget/v1' or target['target_id']!=expected_id:
-        raise ValueError('maintenance target binding differs')
-    if (comparison.get('contract')!='EvaDependencyComparison/v1' or comparison.get('target_id')!=target['target_id']
-            or comparison.get('candidate_sha256')!=review_id or comparison.get('criteria_sha256')!=target['criteria']['sha256']
-            or comparison.get('state')!='awaiting_independent_review' or comparison.get('all_conditions_passed') is not True
-            or not comparison.get('applicable_gain_cases') or comparison.get('independent_expected_outside_candidate') is not True
-            or release['behavior_verifier']!=target['criteria']):
-        raise ValueError('independent applicable dependency gain not proven')
-    interfaces=comparison.get('interfaces')
-    if (not isinstance(interfaces,dict) or interfaces.get('all_conditions_passed') is not True
-            or interfaces.get('interfaces_sha256')!=target['interfaces']['sha256']
-            or interfaces.get('target_id')!=target['target_id'] or interfaces.get('candidate_sha256')!=review_id
-            or {(r['id'],r['role'],r['leg']) for r in interfaces['cases'] if r.get('passed') is True}!=
-                {(case,role,leg) for case in ('normal_used_path','restore') for role in ROLES for leg in ('baseline','candidate')}):
-        raise ValueError('same candidate normal/store/held restore checks not complete')
-    if (set(review)!={'target_id','candidate_sha256','comparison_sha256','decision','behavioral_reason'}
-            or review['target_id']!=target['target_id'] or review['candidate_sha256']!=review_id
-            or review['comparison_sha256']!=canonical_sha256(comparison) or review['decision']!='accept'
-            or not isinstance(review['behavioral_reason'],str) or not review['behavioral_reason'].strip()):
-        raise ValueError('independent dependency review differs')
-    for role,key in [('original_behavior_oracle','oracle_work'),('independent_review','review_work')]:
-        meta=data[key]
-        if (meta.get('role')!=role or meta.get('target_id')!=target['target_id'] or not meta.get('work_succeeded') or not meta.get('usage_measured')
-                or meta.get('maintenance_origin')!=target['origin']):
-            raise ValueError('separate measured maintenance work missing')
-        if role=='independent_review' and (meta.get('candidate_sha256')!=review_id or meta.get('comparison_sha256')!=canonical_sha256(comparison)):
-            raise ValueError('review task bound to different candidate')
-    if data['oracle_work']['task_id']==data['review_work']['task_id'] or target['origin']['original_work_id'] in {data['oracle_work']['task_id'],data['review_work']['task_id']}:
-        raise ValueError('maintenance assessments are not separate work')
     from eva.operations.image_update import image_update_services
-    if set(image_update_services(data['installed'],data['candidate']))!=ROLES or data['installed']!=build['before'] or data['candidate']!=build['candidate']:
-        raise ValueError('dependency update changes configuration or untested image')
-    before={r:data['installed']['services'][r]['image'] for r in ROLES};after={r:data['candidate']['services'][r]['image'] for r in ROLES}
-    if comparison['before_images']!=before or comparison['candidate_images']!=after or data['images'].get('before')!=before or data['images'].get('after')!=after:
-        raise ValueError('tested/retained image bindings differ')
     from tools.installation_runtime_image_restore import validate_runtime_image_archive
-    if set(data['images']['artifacts'])!=set(before.values())|set(after.values()):raise ValueError('last-good images not retained')
+    native = native_engine()
+    data = native.release_artifacts(release, False, _artifact)
+    after = native.dependency_release(data, release, review_id, image_update_services)
+    target, build, review = data["target"], data["build"], data["review"]
     for image,row in data['images']['artifacts'].items():
         validate_runtime_image_archive(row['path'],image,expected_sha256=row['sha256'])
     recovery_inputs = {'contract':'EvaIndependentImageRecoveryInput/v1',

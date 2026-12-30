@@ -1,6 +1,6 @@
 """Private multi-project continuity with deliberately identical branch names and history."""
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 import os
 import subprocess
@@ -422,14 +422,18 @@ def test_changed_private_alias_blocks_existing_project_drafts(portfolio):
 def test_guest_arriving_during_draft_selection_blocks_the_whole_result(portfolio, monkeypatch):
     reader = family.FamilyMoments("B", lambda: portfolio)
     reader.refresh(NOW)
-    digest = family.canonical_sha256
+    # The native selector resolves this function on its defining module.
+    from eva.contracts import canonical_json
+
+    digest = canonical_json.canonical_sha256
 
     def switch_after_first_item(value):
-        if isinstance(value, list) and len(value) == 2 and value[1].get("source") == "project":
+        if (isinstance(value, list) and len(value) == 2 and isinstance(value[1], dict)
+                and value[1].get("source") == "project"):
             portfolio.guest = True
         return digest(value)
 
-    monkeypatch.setattr(family, "canonical_sha256", switch_after_first_item)
+    monkeypatch.setattr(canonical_json, "canonical_sha256", switch_after_first_item)
     assert reader.draft_signal(NOW) is None
     assert portfolio.guest
 

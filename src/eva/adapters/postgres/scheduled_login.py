@@ -1,13 +1,11 @@
 """Resume private work only after a successful login for its own, still valid request."""
 from __future__ import annotations
 
-from eva.adapters.postgres.login_receipt import LoginReceipts
+from eva.application.task_runtime import engine as task_engine
+from eva.adapters.postgres.login_receipt import LoginReceipts as LoginReceipts
 from eva.adapters.postgres.scheduled_work_watch import WatchSourceUnavailable, digest
-from eva.application.background_execution import background_execution_namespace
-from eva.application.channel_routes import private_text
-from eva.contracts.canonical_json import canonical_sha256
 from eva.operations.mcp_plugins.login_proof import LoginProof
-from eva.operations.mcp_plugins.login_watch import LoginWatch, validate_selection
+from eva.operations.mcp_plugins.login_watch import LoginWatch, validate_selection as validate_selection
 
 # Missing is distinct from a real reading. The first verified value establishes
 # the baseline after login. An outage before that cannot synthesize a change.
@@ -20,12 +18,7 @@ class UnverifiedLogin(WatchSourceUnavailable):
 
 
 def key(turn, sid) -> str:
-    # Each login is one continuation, even on a second model call with a new call ID.
-    if (not private_text(turn) or background_execution_namespace(turn) is not None
-            or not isinstance(sid, str) or not sid.strip()):
-        raise UnverifiedLogin("A private owner text request is required")
-    return "login:" + canonical_sha256([turn.tenant_id, turn.installation_id, turn.principal_id,
-                                         turn.conversation_id, turn.message_id, sid])
+    return task_engine().scheduled_login_key(turn, sid)
 
 
 def _proof(service):
@@ -34,30 +27,13 @@ def _proof(service):
 
 def bind(service, turn, request):
     try:
-        action, args, result, identity = LoginReceipts(service.watch_source).find(turn)
-        pin = _proof(service).pending(args, result, turn.occurred_at)
-        if pin["service_id"] != request["after_login"]:
-            raise ValueError("Login target differs")
-        selection = request.get("watch")
-        if selection and selection["action_name"] != "use_vault_service":
-            raise ValueError("An authenticated watch needs its fixed service reader")
-        if selection:
-            validate_selection(args["service_kind"], args["auth_mode"], selection["pointer"])
-        return {"action": action, "identity": identity, "pin": pin, "kind": args["service_kind"]}
+        return task_engine().scheduled_login_bind(service, turn, request)
     except Exception:  # noqa: BLE001 - never include private URLs, connector errors or secrets
         raise UnverifiedLogin("No matching private login card") from None
 
 
 def current(service, turn, request):
-    login = request["login"]
-    binding = _proof(service).verified(login["pin"])
-    if binding is None:
-        return None
-    args, result, identity = LoginReceipts(service.watch_source).resolve(turn, login["action"])
-    if (identity != login["identity"] or args["service_id"] != request["after_login"]
-            or result["request"]["request_id"] != login["pin"]["request_id"]):
-        raise ValueError("Login does not belong to this turn")
-    return digest(binding)
+    return task_engine().scheduled_login_current(service, turn, request)
 
 
 def dependency(scheduler, request):

@@ -17,34 +17,23 @@ import httpx2 as httpx
 
 from eva.adapters.connectors.home_assistant_admin import HomeAssistantAdminAdapter
 from eva.application.conversation import (
-    ConversationConflict, ConversationToolDescriptor, ConversationToolPreparation, ConversationActionInputRejected,
+    ConversationConflict, ConversationToolDescriptor, ConversationActionInputRejected,
 )
-from eva.application.orchestration import ToolDispatchResult, ToolProofObservation
+from eva.application.orchestration import ToolDispatchResult
 from eva.contracts.canonical_json import canonical_sha256
+from eva.application.task_runtime import engine
 from eva.adapters.connectors.home_assistant_camera import CameraSnapshot
 
 _ACTION = "home_assistant_request"
 _MAX_BYTES = 2_097_152
 _THUMBNAIL = "home_assistant.api.protect_thumbnail"
-_PROTECT_PHOTO = re.compile(
-    r"/api/unifiprotect/thumbnail/[0-9a-f]{24}/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-)
 _BINARY_GUIDANCE = "Dit antwoord bevat binaire gegevens. Gebruik een toegestane bron met tekst of JSON."
 _PHOTO_GUIDANCE = ("Gebruik alleen de beschikbare thumbnail van dezelfde gebeurtenis of de "
                    "gebeurtenisgegevens. Een losse foto toont geen videofragment of volledige beweging.")
 
 
 def _thumbnail_request(args):
-    if (args.get("transport") != "rest" or args.get("method") != "GET" or args.get("body_json") != ""
-            or args.get("target_query", "") != "" or not isinstance(args.get("path"), str)):
-        return False
-    path, _, query = args["path"].partition("?")
-    if not _PROTECT_PHOTO.fullmatch(path):
-        return False
-    dimensions = query.split("&") if query else []
-    return (len(dimensions) <= 2 and len({d.partition("=")[0] for d in dimensions}) == len(dimensions)
-            and all(re.fullmatch(r"(width|height)=[1-9][0-9]{0,3}", d)
-                    and int(d.partition("=")[2]) <= 4096 for d in dimensions))
+    return engine().ha_thumbnail(args)
 
 
 def _protect_media(args):
@@ -57,14 +46,7 @@ def _protect_media(args):
 
 
 def _binary_response(media_type, raw):
-    if media_type.startswith(("video/", "audio/", "multipart/", "binary/")) or media_type in {
-            "application/octet-stream", "application/mp4", "application/ogg", "application/zip",
-            "application/pdf", "application/x-binary", "application/x-matroska"}:
-        return True
-    # Some proxies strip or mislabel the MIME header. Reject binary framing before
-    # decoding JSON/text, including MP4 fragments, WebM, RIFF and MPEG streams.
-    return (raw.startswith((b"\x1aE\xdf\xa3", b"RIFF", b"OggS", b"\xff\xd8\xff", b"\x89PNG"))
-            or re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", raw) is not None)
+    return engine().ha_binary_response(media_type, raw)
 
 
 def _media_failure(code, *, sent=True):
@@ -83,28 +65,14 @@ class _InvalidWebSocketCommand(ConversationConflict):
 
 def _static_action_entities(node):
     """Only explicit targets of service actions, never labels, triggers or templates."""
-    if isinstance(node, list):
-        for item in node:
-            yield from _static_action_entities(item)
-    elif isinstance(node, dict):
-        if isinstance(node.get("action", node.get("service")), str):
-            for source in (node, node.get("target"), node.get("data"), node.get("data_template")):
-                if isinstance(source, dict):
-                    values = source.get("entity_id")
-                    for value in (values if isinstance(values, list) else [values]):
-                        if isinstance(value, str) and "{" not in value:
-                            for part in value.split(","):
-                                if re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", part.strip()):
-                                    yield part.strip()
-        for key in ("sequence", "choose", "default", "then", "else", "repeat", "parallel"):
-            yield from _static_action_entities(node.get(key))
+    return engine().ha_action_entities(node)
 
 
 def _missing_target(client, base_url, token, body, deadline):
     from eva.adapters.postgres.connector_results import check_capture_authority
     from eva.adapters.connectors.home_assistant_service_query import check_deadline
 
-    entities = dict.fromkeys(_static_action_entities(body.get("actions", body.get("action"))))
+    entities = _static_action_entities(body.get("actions", body.get("action")))
     for entity in entities:
         check_capture_authority()
         check_deadline(deadline)
@@ -201,46 +169,7 @@ class HomeAssistantApiTool:
         ),)
 
     def _arguments(self, arguments):
-        a = dict(arguments)
-        required = {"transport", "method", "path", "body_json", "response_pointer", "offset", "limit"}
-        if not required <= set(a) <= required | {"target_query"}:
-            raise ConversationConflict("Home Assistant API arguments differ")
-        query = a.get("target_query", "")
-        if not isinstance(query, str) or len(query) > 200 or (query and not query.strip()):
-            raise ConversationConflict("Home Assistant target query is invalid")
-        if a["transport"] not in {"rest", "websocket"} or a["method"] not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
-            raise ConversationConflict("Home Assistant API transport is invalid")
-        if type(a["offset"]) is not int or a["offset"] < 0 or type(a["limit"]) is not int or not 1 <= a["limit"] <= 50:
-            raise ConversationConflict("Home Assistant response page is invalid")
-        for name in ("path", "body_json", "response_pointer"):
-            if not isinstance(a[name], str) or len(a[name]) > 100_000:
-                raise ConversationConflict("Home Assistant API text is invalid")
-        if a["response_pointer"] and not a["response_pointer"].startswith("/"):
-            raise ConversationConflict("Response pointer must be a JSON Pointer")
-        if a["transport"] == "rest":
-            path = a["path"]
-            parsed = urlsplit(path)
-            decoded = unquote(parsed.path)
-            if (not path.startswith("/api/") or parsed.scheme or parsed.netloc or parsed.fragment
-                or "\\" in decoded or any(part in {".", ".."} for part in decoded.split("/"))
-                or any(ord(char) < 32 for char in path) or "%" in decoded):
-                raise ConversationConflict("Home Assistant path must remain on the configured API")
-        elif a["path"]:
-            raise ConversationConflict("WebSocket request path must be empty")
-        try:
-            body = json.loads(a["body_json"]) if a["body_json"] else None
-        except ValueError as error:
-            raise _InvalidRequestBody("Home Assistant request body must be JSON") from error
-        if a["transport"] == "websocket":
-            if isinstance(body, dict) and ("access_token" in body or (
-                    isinstance(body.get("type"), str) and body["type"] in {"auth", "subscribe_events", "subscribe_trigger"})):
-                raise ConversationConflict("WebSocket authentication and subscriptions remain host-owned")
-            if not isinstance(body, dict) or not isinstance(body.get("type"), str) or not body["type"] or "id" in body:
-                raise _InvalidWebSocketCommand("Use a single WebSocket command without an id")
-        if query:
-            from eva.adapters.connectors.home_assistant_service_query import service_path
-            service_path(a, body)
-        return a, body
+        return engine().ha_api_arguments(arguments)
 
     async def prepare(self, turn, call):
         from eva.adapters.connectors.home_assistant_service_query import InvalidTargetQuery
@@ -257,25 +186,7 @@ class HomeAssistantApiTool:
             # A repeated invalid choice becomes an ordinary clarification.
             raise ConversationActionInputRejected(("target_query", "body_json"),
                 prompt="Wacht, dat ging even mis. Wil je het nog eens zeggen?") from error
-        camera_get = (args["transport"] == "rest" and args["method"] == "GET"
-                      and re.fullmatch(r"/api/camera_proxy/camera\.[a-z0-9_]+", urlsplit(args["path"]).path))
-        tool_name = "home_assistant.api.request"
-        if _protect_media(args) == "thumbnail":
-            from eva.application.initiative_execution import require_initiative_context
-            if (turn is None or turn.audience.kind != "private_person"
-                    or turn.audience.principal_id != turn.principal_id or require_initiative_context(turn) is not None):
-                raise ConversationConflict("Protect event photos require an authorized private user turn")
-            if not _thumbnail_request(args):
-                raise ConversationActionInputRejected(("path",), prompt=(
-                    "Gebruik het exacte gebeurtenisfotopad met alleen optionele width en height."))
-            # A retained generic request cannot acquire new analysis authority after an upgrade.
-            tool_name = _THUMBNAIL
-        return ConversationToolPreparation(
-            tool_name=tool_name, arguments=args, expected_proof={},
-            receipt_output={"operation_kind": "invoke", "external_state_verified": False},
-            observation_output_key="result", execution_timeout_seconds=45 if (self.vision or self.faces) and camera_get else 25,
-            verification_timeout_seconds=10,
-        )
+        return engine().ha_api_admit(self, turn, args)
 
     def _request(self, arguments, *, deadline=None, event_photo=False):
         try:
@@ -431,39 +342,7 @@ class HomeAssistantApiTool:
                     raise RuntimeError("Home Assistant WebSocket response does not match request")
                 status = {"success": frame.get("success") is True}
                 value = frame.get("result") if status["success"] else frame.get("error")
-        # Selection is presentation only; preserve HA numeric types in JSON text.
-        # Durable contract JSON deliberately excludes floating-point numbers.
-        result = {**status, "response_sha256": hashlib.sha256(json.dumps(value, ensure_ascii=False, allow_nan=False).encode()).hexdigest(), "external_state_verified": False}
-        try:
-            selected = value
-            for segment in a["response_pointer"].split("/")[1:]:
-                key = segment.replace("~1", "/").replace("~0", "~")
-                selected = selected[int(key)] if isinstance(selected, list) else selected[key]
-            if isinstance(selected, (list, dict)):
-                entries = list(selected.items()) if isinstance(selected, dict) else selected
-                page = entries[a["offset"]:a["offset"] + a["limit"]]
-                result.update(total=len(entries), next_offset=(a["offset"] + len(page) if a["offset"] + len(page) < len(entries) else None))
-                selected = dict(page) if isinstance(selected, dict) else page
-            encoded = json.dumps(selected, ensure_ascii=False)
-            if len(encoded) > 40_000:
-                result.update(response_preview=encoded[:40_000], truncated=True,
-                    guidance="Use a narrower response_pointer or smaller page; preview is incomplete.")
-            else:
-                result.update(response_json=encoded, truncated=False)
-        except (KeyError, IndexError, TypeError, ValueError):
-            result.update(selection_error="Response pointer does not exist; API call already completed. Do not repeat a write to change the selection.")
-        # The page is presentation, not the whole observation. Preserve a full
-        # response only when the selection omitted data or cut its text short.
-        source_json = json.dumps(value, ensure_ascii=False, sort_keys=True,
-                                 separators=(",", ":"), allow_nan=False)
-        if (result.get("truncated") is True or result.get("next_offset") is not None
-            or (result.get("total") is not None and a["offset"] > 0)
-            or ((a["response_pointer"] or result.get("selection_error"))
-                and len(source_json) > 40_000)):
-            result["source_response_json"] = source_json
-        if profile_receipt is not None:
-            result["capability_profile"] = profile_receipt
-        return result
+        return engine().ha_response_page(a, status, value, profile_receipt)
 
     @staticmethod
     def _retain_source_response(request, result):
@@ -522,28 +401,4 @@ class HomeAssistantApiTool:
         return captured_call(request, "resolved_service_response", invoke)
 
     async def observe(self, request, dispatch):
-        if dispatch is None:
-            return ToolProofObservation("pending", {}, {
-                "reason": "Missing durable response; automatic replay is unsafe.",
-                "external_state_verified": False})
-        result = dispatch.details.get("response")
-        if (not dispatch.accepted or not isinstance(result, dict)
-            or dispatch.details.get("request_sha256") != canonical_sha256(request.arguments)
-            or dispatch.provider_ref != canonical_sha256(result)):
-            raise RuntimeError("Home Assistant durable API response differs")
-        args = request.arguments
-        if result.get("success") is False and (
-                _protect_media(args) or result.get("error_code") == "unsupported_binary_response"):
-            if (args["transport"] != "rest" or args["method"] != "GET"
-                    or args["body_json"] or args.get("target_query")):
-                return ToolProofObservation("conflict", {}, {"source": "home_assistant_unsupported_media",
-                    "external_state_verified": False})
-            return ToolProofObservation("conflict", {}, {
-                "source": "home_assistant_api_read_error", "operation_kind": "read",
-                "error": {"code": result.get("error_code"), "messages": [
-                    _PHOTO_GUIDANCE if _protect_media(args) else _BINARY_GUIDANCE]},
-                "external_state_verified": False})
-        source = ("home_assistant_request_validation" if result.get("request_sent") is False
-                  else "home_assistant_api_response")
-        return ToolProofObservation("verified", {}, {"observation": result,
-            "source": source, "external_state_verified": False})
+        return engine().ha_api_proof(request, dispatch)
