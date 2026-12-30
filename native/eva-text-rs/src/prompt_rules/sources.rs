@@ -158,15 +158,23 @@ pub(super) fn prompt_line(message: &Obj<'_>, source_label: Option<usize>) -> PyR
     Ok(format!("{prefix}: {}", text(&content)?))
 }
 
-#[pyfunction]
-fn prompt_recent(recent: &Obj<'_>) -> PyResult<String> {
+pub(super) fn timeline<'p>(recent: &Obj<'p>) -> PyResult<Vec<(Obj<'p>, Option<usize>)>> {
     let mut labels = std::collections::HashMap::new();
-    let mut lines = Vec::new();
+    let mut rows = Vec::new();
     for index in recent.len()?.saturating_sub(12)..recent.len()? {
         let row = recent.get_item(index)?;
         let key = row.getattr("source_turn_sha256")?.extract::<Option<String>>()?;
         let next = labels.len() + 1;
         let label = key.map(|s| *labels.entry(s).or_insert(next));
+        rows.push((row, label));
+    }
+    Ok(rows)
+}
+
+#[pyfunction]
+fn prompt_recent(recent: &Obj<'_>) -> PyResult<String> {
+    let mut lines = Vec::new();
+    for (row, label) in timeline(recent)? {
         lines.push(prompt_line(&row, label)?);
     }
     Ok(if lines.is_empty() {

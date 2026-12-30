@@ -264,10 +264,13 @@ class PostgresSensoryEventStore:
         when = data.get("exchange_revisit_at")
         if not when or data.get("disposition") != "silence" or now < parse_utc_timestamp(when):
             return None, False
-        if family and (data.get("family_revisit_sha256") != self._family_timing_key(source)
-                       or now >= parse_utc_timestamp(source["until"])):
-            return None, False
-        reference = self._family_timing_key(source) if family and source.get("deferred") else source
+        reference = source
+        if family:
+            timing_key = self._family_timing_key(source)
+            if data.get("family_revisit_sha256") != timing_key or now >= parse_utc_timestamp(source["until"]):
+                return None, False
+            if source.get("deferred"):
+                reference = timing_key
         revisit_id = str(int(canonical_sha256({"private_revisit": reference}), 16))
         if connection.scalar(sa.select(c.phase).where(
                 c.tenant_id == scope.tenant_id, c.installation_id == scope.installation_id,
@@ -294,36 +297,17 @@ class PostgresSensoryEventStore:
         if not work.get("available"):
             self._draft_unavailable = True
             return None
-        latest = max((job for job in work["jobs"] if job.get("result_available") is True
-                      and job.get("stop_requested") is False and job.get("recent_outcome") is True
-                      and job.get("state") in ("succeeded", "verified")),
-                     key=lambda job: job.get("completed_at") or "", default=None)
-        source = {"mandate_sha256": digest,
-                  "completed_spec_sha256": latest["spec_sha256"] if latest else None,
-                  "completed_at": latest["completed_at"] if latest else None}
         signal = getattr(self._family_reader, "draft_signal", None)
         current = signal(now, live=live) if callable(signal) and self.private_contact_allowed() else None
-        if isinstance(current, tuple) and len(current) == 3 and (not source["completed_at"]
-                or datetime.fromisoformat(current[0]) > datetime.fromisoformat(source["completed_at"])):
-            return {"mandate_sha256": digest, "family_sha256": current[1], "changed_at": current[0]}
-        return source
+        return task_runtime.engine().sensor_draft_source(work["jobs"], digest, current)
 
     def draft_day_context(self, claim, context, *, now):
         """Only the fingerprint is journalled. Resolve the real item again before model access."""
-        from eva.contracts.canonical_json import canonical_json_bytes
         proof = claim.event.payload.get("private_draft_source", {}).get("family_sha256")
-        if not proof:
-            return context
-        if self._family_reader is None:
+        if not proof or self._family_reader is None:
             return context
         signal = self._family_reader.draft_signal(now, live=True)
-        if signal is None or signal[1] != proof or not context or not context.get("available"):
-            return context
-        view = {**context, "current_preparation": signal[2], "sources": list(context["sources"])}
-        while view["sources"] and len(canonical_json_bytes(view)) > 4096:
-            view["sources"].pop()
-            view["truncated"] = True
-        return view if len(canonical_json_bytes(view)) <= 4096 else context
+        return task_runtime.engine().sensor_draft_context(context, signal, proof)
 
     def _draft_current(self, claim, now):
         source = self._draft_source(now, live=True)
@@ -1873,14 +1857,7 @@ class PostgresSensoryEventStore:
                 adoption.c.payload["data"]["principal_id"].astext == self._initiative_principal_id,
                 adoption.c.payload["data"]["origin"].astext == "eva_initiative")
             .order_by(e.occurred_at.desc(), e.sequence.desc(), e.event_id.desc()).limit(1)).first()
-        if row is None:
-            return None
-        if (canonical_sha256(row.payload) != bytes(row.payload_sha256).hex()
-                or canonical_sha256(row.adoption) != bytes(row.adoption_sha).hex()
-                or row.payload["data"].get("intent_id") != row.adoption["data"].get("intent_id")):
-            raise ValueError("owner feedback trigger source differs")
-        return {"intent_id": row.payload["data"]["intent_id"],
-                "feedback_sha256": bytes(row.payload_sha256).hex()}
+        return task_runtime.engine().sensor_feedback(row, self._initiative_principal_id, None)
 
     def _bind_feedback_application(self, connection, application, *, source_only=False):
         """Serialize current feedback binding with the existing owner feedback writer."""
@@ -1903,17 +1880,9 @@ class PostgresSensoryEventStore:
             e.tenant_id == scope.tenant_id, e.installation_id == scope.installation_id,
             e.thread_id == thread, e.event_type == "PERSONAL_INITIATIVE_FEEDBACK")
             .order_by(e.sequence.desc()).limit(1)).one_or_none()
-        if (row is None or canonical_sha256(row.payload) != bytes(row.payload_sha256).hex()
-                or row.payload["data"].get("intent_id") != application["intent_id"]
-                or row.payload["data"].get("owner_principal_id") != self._initiative_principal_id):
-            raise ValueError("feedback source differs")
-        if application["feedback_sha256"] != bytes(row.payload_sha256).hex():
-            raise ValueError("feedback source differs")
-        if source_only:
-            return
-        validate_feedback_application(application, source={"intent_id": application["intent_id"],
-            "owner_feedback_sha256": bytes(row.payload_sha256).hex(),
-            "owner_feedback": row.payload["data"].get("feedback")})
+        source = task_runtime.engine().sensor_feedback(row, self._initiative_principal_id, application)
+        if not source_only:
+            validate_feedback_application(application, source=source)
 
     def recent_initiatives(self) -> tuple[dict[str, JsonValue], ...]:
         """Bounded owner history and recorded results, never new execution authority."""
@@ -2367,13 +2336,13 @@ class PostgresSensoryEventStore:
         This is not a recovery rule for old dispatch markers or lost processes.
         A changed revision/uncertain outcome cannot be reclassified as unspent.
         """
-        state = self._timeline.load(claim.thread_id)
+        state, events = self._timeline.load_with_events(claim.thread_id)
         if (isinstance(error, AutonomousUsageUncertain)
                 or not claim.thread_id.startswith(self._decision_prefix)
                 or state.phase not in {"will_claimed", "will_model_started"}
                 or state.status != "active" or state.revision != claim.revision
                 or state.operation_id != claim.operation_id
-                or self._event_from_thread(claim.thread_id, latest=True) != claim.event):
+                or self._observed_event(events, latest=True) != claim.event):
             raise CheckpointConflict("preparation failure claim is no longer current")
         retry_count = min(claim.retry_count + 1, 3)
         fingerprint = hashlib.sha256(f"{type(error).__name__}: {error}".encode()).hexdigest()
@@ -2399,82 +2368,47 @@ class PostgresSensoryEventStore:
         _local_model_returned: bool = False,
     ) -> None:
         state = self._timeline.load(claim.thread_id)
-        from eva.application.conversation import ConversationModelUsage
-        usage = getattr(error, "model_usage", None)
-        measured_invalid_decision = (
-            not isinstance(error, AutonomousUsageUncertain)
-            and getattr(error, "validation_failure_stage", None) == "sensory_decision"
-            and isinstance(usage, ConversationModelUsage)
-            and usage.measurement == "measured"
-            and all(type(value) is int and value >= 0 for value in (
-                usage.model_attempts, usage.tool_calls, usage.input_tokens, usage.output_tokens))
-            and usage.model_attempts >= 1)
-        if measured_invalid_decision:
-            # The host adapter received a measured terminal response but rejected
-            # its decision. It grants no expression, initiative, effect or replay.
+        error_text = f"{type(error).__name__}: {error}"
+        fingerprint = hashlib.sha256(error_text.encode()).hexdigest()
+        data = task_runtime.engine().sensor_failure(
+            claim, error, fingerprint, state.phase == "will_model_started",
+            isinstance(error, AutonomousUsageUncertain),
+        )
+        if data is not None and data["reason"] == "measured_sensory_response_rejected":
             if (state.phase != "will_model_started" or state.status != "active"
                     or state.revision != claim.revision or state.operation_id != claim.operation_id
                     or not claim.thread_id.startswith(self._decision_prefix)
                     or self._event_from_thread(claim.thread_id, latest=True) != claim.event):
                 raise CheckpointConflict("rejected sensory response claim is no longer current")
-            import re
-            code = getattr(error, "validation_failure_code", "invalid_decision")
-            if not isinstance(code, str) or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code) is None:
-                code = "invalid_decision"
-            fingerprint = hashlib.sha256(f"{type(error).__name__}: {error}".encode()).hexdigest()
             self._timeline.transition(
                 thread_id=claim.thread_id, expected_revision=claim.revision,
                 checkpoint_id=f"{claim.thread_id}:decision-rejected:{claim.revision + 1}",
                 operation_id=claim.operation_id, phase="will_decision_rejected", status="completed",
-                event_type="WILL_DECISION_REJECTED", occurred_at=now,
-                data={"reason": "measured_sensory_response_rejected",
-                    "source_event_id": claim.event.source_event_id, "usage": usage.to_wire(),
-                    "validation_failure_stage": "sensory_decision", "validation_failure_code": code,
-                    "failure_type": type(error).__name__, "failure_fingerprint": fingerprint,
-                    "decision_valid": False, "effects_applied": False, "automatic_retry": False},
+                event_type="WILL_DECISION_REJECTED", occurred_at=now, data=data,
                 retry_count=claim.retry_count, last_error_fingerprint=fingerprint)
             return
-        if isinstance(error, AutonomousUsageUncertain) or state.phase == "will_model_started":
-            local_proof = {}
+        if data is not None:
             if (_local_model_returned is True and self._household_binding is not None
                     and state.phase == "will_model_started" and state.status == "active"
                     and state.revision == claim.revision and state.operation_id == claim.operation_id
                     and self._matches_household_event(claim.event)
-                    and claim.event.event_type == "household_observation_review"
-                    and self._event_from_thread(claim.thread_id, latest=True) == claim.event):
-                started = self._timeline.events(claim.thread_id)[-1]
-                if (started.event_type == "WILL_MODEL_STARTED"
+                    and claim.event.event_type == "household_observation_review"):
+                # The returned model and the latest observation must share one history.
+                events = self._timeline.events(claim.thread_id)
+                started = events[-1]
+                if (self._observed_event(events, latest=True) == claim.event
+                        and started.event_type == "WILL_MODEL_STARTED"
                         and started.payload["data"].get("household_recovery_contract")
                             == "HouseholdProspectiveRecovery/v1"):
-                    local_proof = {"local_model_end": {"contract": "SensoryLocalModelReturn/v1",
+                    data["local_model_end"] = {"contract": "SensoryLocalModelReturn/v1",
                         "source_event_id": claim.event.source_event_id, "operation_id": claim.operation_id,
-                        "claim_revision": claim.revision, "error_fingerprint": hashlib.sha256(
-                            f"{type(error).__name__}: {error}".encode()).hexdigest()}}
-            failure_metadata = {}
-            http_status = getattr(error, "failure_http_status_code", None)
-            if type(http_status) is int and 100 <= http_status <= 599:
-                failure_metadata["failure_http_status_code"] = http_status
+                        "claim_revision": claim.revision, "error_fingerprint": fingerprint}
             # A new request cannot recover the missing measurement of this one.
-            # Keep the uncertainty durable instead of spending another attempt.
             self._timeline.transition(
-                thread_id=claim.thread_id,
-                expected_revision=claim.revision,
+                thread_id=claim.thread_id, expected_revision=claim.revision,
                 checkpoint_id=f"{claim.thread_id}:usage-uncertain:{claim.revision + 1}",
-                operation_id=claim.operation_id,
-                phase="will_usage_uncertain", status="needs_help",
-                event_type="WILL_USAGE_UNCERTAIN", occurred_at=now,
-                data={"reason": "autonomous_provider_usage_unverified", "usage": None,
-                      "source_event_id": claim.event.source_event_id,
-                      # A dispatch marker precedes context preparation. It does
-                      # not prove that the provider was called or that missing
-                      # usage caused the failure. Retain the actual exception
-                      # without persisting potentially private exception text.
-                      "failure_type": type(error).__name__,
-                      "failure_fingerprint": hashlib.sha256(
-                          f"{type(error).__name__}: {error}".encode()
-                      ).hexdigest(),
-                      "provider_usage_error": isinstance(error, AutonomousUsageUncertain),
-                      **local_proof, **failure_metadata},
+                operation_id=claim.operation_id, phase="will_usage_uncertain", status="needs_help",
+                event_type="WILL_USAGE_UNCERTAIN", occurred_at=now, data=data,
                 retry_count=claim.retry_count + 1,
                 last_error_fingerprint=hashlib.sha256(b"autonomous_provider_usage_unverified").hexdigest(),
             )
@@ -2484,7 +2418,7 @@ class PostgresSensoryEventStore:
             expected_revision=claim.revision,
             checkpoint_id=f"{claim.thread_id}:will-failed:{claim.retry_count + 1}",
             operation_id=claim.operation_id,
-            error_text=f"{type(error).__name__}: {error}",
+            error_text=error_text,
             occurred_at=now,
         )
 

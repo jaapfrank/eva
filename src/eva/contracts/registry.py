@@ -9,14 +9,7 @@ from .base import ContractModel
 from .canonical_json import contract_reader
 from .capability import McpReadOnlyToolImport
 from .connector import ConnectorEnvelope, ConnectorManifest, ConnectorResult
-from .connector_rpc import (
-    ConnectorErrorResponse,
-    ConnectorInitializeRequest,
-    ConnectorInitializeSuccess,
-    ConnectorInvokeRequest,
-    ConnectorInvokeSuccess,
-    ConnectorProtocolFailure,
-)
+from .connector_rpc import RPC_CONTRACT_TYPES, ConnectorProtocolFailure
 from .delegated_work import (
     DelegatedWorkGrant,
     DelegatedWorkResult,
@@ -101,11 +94,7 @@ _CONTRACT_TYPES: dict[str, type[ContractModel]] = {
     "ConnectorBinding/v1": ConnectorBinding,
     "ConnectorCandidate/v1": ConnectorCandidate,
     "ConnectorEnvelope/v1": ConnectorEnvelope,
-    "ConnectorErrorResponse/v1": ConnectorErrorResponse,
-    "ConnectorInitializeRequest/v1": ConnectorInitializeRequest,
-    "ConnectorInitializeSuccess/v1": ConnectorInitializeSuccess,
-    "ConnectorInvokeRequest/v1": ConnectorInvokeRequest,
-    "ConnectorInvokeSuccess/v1": ConnectorInvokeSuccess,
+    **RPC_CONTRACT_TYPES,
     "ConnectorManifest/v1": ConnectorManifest,
     "ConnectorProtocolFailure/v1": ConnectorProtocolFailure,
     "ConnectorResult/v1": ConnectorResult,

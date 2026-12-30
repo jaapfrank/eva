@@ -152,14 +152,57 @@ fn link_observation(context: &mut Value, rank: usize, id: &str, data: &str, sour
     }
 }
 
-#[pyfunction]
+// Only link a complete scoped source to the same visible journal turn.
+// The shared label generator runs again on each smaller budget window.
+// Keep every reference, timestamp, hash and trust claim where it was.
+fn displayed_turn(
+    row: &Value, memory: &Obj<'_>, recent: Option<&Obj<'_>>,
+) -> PyResult<Option<usize>> {
+    let (Some(recent), Some(body), Some(id), Some(stamp)) = (
+        recent, row["text"].as_str(), row["source_ref"].as_str(), row["occurred_at"].as_str(),
+    ) else { return Ok(None) };
+    if body.len() < 128 || body.contains("stemmatch)]") || id.is_empty()
+        || row["truncated"] != false || row.get("project_id") != Some(&Value::Null)
+        || row["raw_state"] == "compacted" || row.get("text_same_as_user_turn").is_some()
+    {
+        return Ok(None);
+    }
+    let recall = memory.getattr("recall")?;
+    let conv = field(&recall, "conversation_id")?;
+    if row["principal_id"] != field(&recall, "principal_id")?
+        || !recall.getattr("project_id")?.is_none()
+        || row.get("conversation_id").is_some_and(|v| v.as_str() != Some(conv.as_str()))
+    {
+        return Ok(None);
+    }
+    let source = json!({"conversation_id": conv, "message_id": id});
+    let digest = sha256_hex(source.to_string().as_bytes());
+    let mut matched = None;
+    for (item, label) in sources::timeline(recent)? {
+        if label.is_none() || !item.getattr("source_turn_sha256")?.eq(digest.as_str())?
+            || !matches!(field(&item, "role")?.as_str(), "Gebruiker" | "user")
+        {
+            continue;
+        }
+        if matched.is_some() || !item.getattr("playback_status")?.is_none()
+            || !item.getattr("occurred_at")?.eq(stamp)? || !item.getattr("text")?.eq(body)?
+        {
+            return Ok(None);
+        }
+        matched = label;
+    }
+    Ok(matched)
+}
+
+#[pyfunction(signature = (memory, projected, person, compact, recent=None))]
 pub(super) fn prompt_recall(
     memory: &Obj<'_>, projected: &Obj<'_>, person: &Obj<'_>, compact: bool,
+    recent: Option<&Obj<'_>>,
 ) -> PyResult<(Vec<String>, String)> {
     let full = encoded(person, false)?;
     if compact {
         if let Ok(mut context) = serde_json::from_str::<Value>(&full) {
-            let lines = render(memory, projected, true, Some(&mut context))?;
+            let lines = render(memory, projected, true, Some(&mut context), recent)?;
             if let Some(entries) = context.get_mut("entries") {
                 digest::table(entries);
             }
@@ -171,11 +214,12 @@ pub(super) fn prompt_recall(
 
 #[pyfunction(signature = (memory, projected, compact=false))]
 pub(super) fn prompt_memory(memory: &Obj<'_>, projected: &Obj<'_>, compact: bool) -> PyResult<Vec<String>> {
-    render(memory, projected, compact, None)
+    render(memory, projected, compact, None, None)
 }
 
 fn render(
     memory: &Obj<'_>, projected: &Obj<'_>, compact: bool, mut context: Option<&mut Value>,
+    recent: Option<&Obj<'_>>,
 ) -> PyResult<Vec<String>> {
     let py = memory.py();
     let mut out = Vec::new();
@@ -267,6 +311,11 @@ fn render(
                             let (r, s) = *observed.entry(key).or_insert(here);
                             if (r, s) != here {
                                 *row = json!({"same_as_memory_rank": r, "source_number": s});
+                            } else if let Some(label) = displayed_turn(row, memory, recent)? {
+                                if let Some(fields) = row.as_object_mut() {
+                                    fields.remove("text");
+                                    fields.insert("text_same_as_user_turn".into(), json!(label));
+                                }
                             }
                         }
                     }
@@ -296,10 +345,18 @@ fn render(
             // identical rendering within this request, including project and completeness.
             if compact && body.len() >= 96 {
                 let key = encoded(&original, true)?;
-                let rank = *originals.entry(key).or_insert(index + 1);
+                let rank = *originals.entry(key.clone()).or_insert(index + 1);
                 if rank != index + 1 {
                     out.push(format!("  Zelfde oorspronkelijke privébericht als bij rang {rank}.{fragment}"));
                     continue;
+                }
+                if recent.is_some() && body != data.trim() {
+                    if let Ok(row) = serde_json::from_str::<Value>(&key) {
+                        if let Some(label) = displayed_turn(&row, memory, recent)? {
+                            out.push(format!("  Oorspronkelijk bewaard privébericht op {stamp}, project {project}: tekst van gebruiker bij beurt {label}.{}", note(ORIGINAL)));
+                            continue;
+                        }
+                    }
                 }
             }
             let body = if compact && body.len() >= 96 && body == data.trim() {

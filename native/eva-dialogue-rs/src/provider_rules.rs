@@ -5,10 +5,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList};
 use std::collections::{HashSet, VecDeque};
 
+mod fallback;
 const SDK: &str = "eva.adapters.model.openai_codex_provider";
 const CONVERSATION: &str = "eva.adapters.model.pydantic_conversation";
 type Obj<'p> = Bound<'p, PyAny>;
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    fallback::register(m)?;
     m.add_class::<ProviderLedger>()?;
     m.add_class::<ProviderAttempt>()?;
     m.add_function(wrap_pyfunction!(provider_settings, m)?)?;

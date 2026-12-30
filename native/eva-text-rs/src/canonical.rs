@@ -139,6 +139,10 @@ pub fn encode_validated<'py>(
     limit: usize,
     depth: usize,
 ) -> Option<Bound<'py, PyBytes>> {
+    encoded_bytes(value, limit, depth).map(|data| PyBytes::new(py, &data))
+}
+
+pub(super) fn encoded_bytes(value: &Bound<'_, PyAny>, limit: usize, depth: usize) -> Option<Vec<u8>> {
     let mut output = Output {
         data: Some(Vec::new()),
         count: 0,
@@ -147,7 +151,7 @@ pub fn encode_validated<'py>(
         check_only: false,
     };
     output.value(value, 0)?;
-    Some(PyBytes::new(py, output.data.as_deref()?))
+    output.data
 }
 
 #[pyfunction]

@@ -14,6 +14,7 @@ from eva.contracts.module import (
     ModuleSpecification,
 )
 from eva.providers.contracts import ExternalProviderBundle, ProviderContribution
+from eva.providers.runtime import compose_provider_bundle
 
 
 class ProviderModuleAdapter:
@@ -222,46 +223,23 @@ class ModuleRegistry:
 
     def build_provider_bundle(self, *, allow_inactive: bool = False) -> ExternalProviderBundle | None:
         """Build an ExternalProviderBundle compatible with existing runtime composition."""
-        contributions: list[ProviderContribution] = []
-        for module in self._modules.values():
+        contributions = []
+        for module_id, module in self._modules.items():
             status = module.validate_policy(allow_inactive=allow_inactive)
             if not status.is_active:
                 continue
             if isinstance(module, ProviderModuleAdapter):
-                contrib = module.contribution()
-                if contrib is not None:
-                    contributions.append(contrib)
+                contribution = module.contribution()
+                if contribution is None:
+                    continue
             else:
                 tools = module.contribute_tools()
                 routes = module.contribute_routes()
-                if tools or routes:
-                    contributions.append(
-                        ProviderContribution(
-                            provider_id=module.specification.module_id,
-                            conversation_tools=tools,
-                            external_tools=routes,
-                        )
-                    )
-        if not contributions:
-            return None
-        conversation_tools: list[ConversationToolDescriptor] = []
-        external_tools: list[Any] = []
-        event_sources: list[Any] = []
-        digital_action_names: list[str] = []
-        for contribution in contributions:
-            conversation_tools.extend(contribution.conversation_tools)
-            external_tools.extend(contribution.external_tools)
-            digital_action_names.extend(contribution.digital_action_names)
-            if contribution.event_source is not None:
-                event_sources.append(contribution.event_source)
-        if len(event_sources) > 1:
-            raise RuntimeError("multiple external sensory providers require a sidecar fan-in")
-        return ExternalProviderBundle(
-            conversation_tools=tuple(conversation_tools),
-            external_tools=tuple(external_tools),
-            event_source=None if not event_sources else event_sources[0],
-            digital_action_names=tuple(digital_action_names),
-        )
+                if not tools and not routes:
+                    continue
+                contribution = ProviderContribution(module_id, tools, routes)
+            contributions.append((module_id, contribution))
+        return compose_provider_bundle(contributions) if contributions else None
 
 
 __all__ = [

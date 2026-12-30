@@ -134,11 +134,21 @@ pub fn decode_contract<'py>(
     collection: usize,
     max_int: i64,
 ) -> Option<Bound<'py, PyDict>> {
+    decode_slice(data.as_bytes(), normalize, depth, collection, max_int)
+}
+
+pub(super) fn decode_slice<'py>(
+    data: &[u8],
+    normalize: &Bound<'py, PyAny>,
+    depth: u32,
+    collection: usize,
+    max_int: i64,
+) -> Option<Bound<'py, PyDict>> {
     if max_int < 0 {
         return None;
     }
     let seed = Reader {
-        py: data.py(),
+        py: normalize.py(),
         normalize,
         keys: &RefCell::new(HashMap::new()),
         key: false,
@@ -146,7 +156,7 @@ pub fn decode_contract<'py>(
         collection,
         max_int,
     };
-    let mut deserializer = serde_json::Deserializer::from_slice(data.as_bytes());
+    let mut deserializer = serde_json::Deserializer::from_slice(data);
     let result = seed.deserialize(&mut deserializer).ok()?;
     deserializer.end().ok()?;
     result.cast_into_exact().ok()
