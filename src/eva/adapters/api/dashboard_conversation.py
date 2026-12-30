@@ -11,6 +11,7 @@ from queue import SimpleQueue
 from threading import Thread
 from typing import Any, Callable, Iterator
 
+from fastapi import BackgroundTasks
 from fastapi.responses import StreamingResponse
 from eva.application.conversation_receipt import RECEIVED_INPUT_TEXT
 from eva.adapters.model.contracts import ConversationModelRateLimited
@@ -201,22 +202,31 @@ def room_observer(turn: ConversationTurn, member: str | None, settings: Callable
     return resolve
 
 
-def observe_reply(runtime: Any, reply: GroundedReply, start: float,
-                  room: Callable[[], str | None] | None = None) -> None:
+def schedule_reply_observation(
+    tasks: BackgroundTasks, runtime: Any, reply: GroundedReply, start: float,
+    room: Callable[[], str | None] | None = None,
+) -> None:
+    """Measure at completion, then write daily totals after sending the reply."""
     ledger = getattr(runtime, "_household_observation", None)
-    if ledger is not None:
+    if ledger is None:
+        return
+    elapsed_ms = (time.perf_counter() - start) * 1000
+
+    def record() -> None:
         try:
-            elapsed_ms = (time.perf_counter() - start) * 1000
             principal = room() if room else "owner-jaap"
             ledger.record_turn(principal_id=principal, channel="room" if room else "cockpit",
                                model_usage=reply.model_usage, elapsed_ms=elapsed_ms)
         except Exception:
-            pass  # Telemetry cannot suppress the terminal reply.
+            pass  # Telemetry cannot suppress other post-response work.
+
+    tasks.add_task(record)
 
 
 def dashboard_stream_response(runtime: Any, text: str) -> StreamingResponse:
     """Stream the existing owner turn without a second call or client-owned scope."""
     queue: SimpleQueue[tuple[str, Any]] = SimpleQueue()
+    tasks = BackgroundTasks()
 
     def run() -> None:
         turn = None
@@ -254,18 +264,19 @@ def dashboard_stream_response(runtime: Any, text: str) -> StreamingResponse:
                        else {"contract": "EvaTextStreamError/v1", **({"code": value} if value else {})})
             line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
             if kind == "final":
-                observe_reply(runtime, value, start)
+                schedule_reply_observation(tasks, runtime, value, start)
             yield line
             if kind != "delta":
                 return
 
-    return StreamingResponse(events(), media_type="application/x-ndjson",
+    return StreamingResponse(events(), background=tasks, media_type="application/x-ndjson",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no", "X-Eva-Input-Receipt": RECEIVED_INPUT_TEXT})
 
 
 def conversation_stream_response(runtime: Any, turn: ConversationTurn,
                                  recent: tuple[RecentConversationMessage, ...], *, observe_room: Callable[[], str | None] | None = None) -> StreamingResponse:
     queue: SimpleQueue[tuple[str, Any]] = SimpleQueue()
+    tasks = BackgroundTasks()
 
     def run() -> None:
         stage = "respond"
@@ -300,12 +311,12 @@ def conversation_stream_response(runtime: Any, turn: ConversationTurn,
                        else {"contract": "EvaTextStreamError/v1", **({"code": value} if value else {})})
             line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
             if kind == "final" and observe_room:
-                observe_reply(runtime, value, start, room=observe_room)
+                schedule_reply_observation(tasks, runtime, value, start, room=observe_room)
             yield line
             if kind != "delta":
                 return
 
-    return StreamingResponse(events(), media_type="application/x-ndjson",
+    return StreamingResponse(events(), background=tasks, media_type="application/x-ndjson",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no",
                  "X-Eva-Input-Receipt": RECEIVED_INPUT_TEXT})
 

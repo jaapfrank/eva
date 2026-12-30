@@ -172,7 +172,7 @@ def test_action_tool_catalog_remains_canonically_byte_equal() -> None:
             "_FREE_WILL_TOOL",
         )
     } == {
-        "_MEMORY_SEARCH_TOOL": "fcf03c91f04c8d30ca819f33002704402af1a60c9fb4a1cb054e9c6cb9dcdefe",
+        "_MEMORY_SEARCH_TOOL": "546d8576bb0e4390c8f69340f02f0d2c750aa629a8449473e1fffdde9f7ecef5",
         "_REPOSITORY_PROPOSAL_TOOL": "d19c74dcf7f7a81747448558dbf1f573d28ff8044c6250bd62ccba6a9ab2a34c",
         "_FREE_WILL_TOOL": "69ee4fe9186aa410b02beffd2c987a7e5a61030c6546fa8209edd1fa25b90d78",
     }

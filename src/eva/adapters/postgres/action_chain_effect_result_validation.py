@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from types import SimpleNamespace
 from uuid import UUID, uuid5
 
@@ -14,7 +14,9 @@ from eva.adapters.postgres.action_chain_validation_common import (
     connector_envelope,
     chain_head,
     select_scoped,
-    parse_provider_result,
+    parse_effect_timestamp as _parse_timestamp,
+    provider_event,
+    provider_evidence_row,
 )
 from eva.adapters.postgres.action_chain_effect_readback_validation import (
     validate_action_chain_effect_readback_preparation,
@@ -53,7 +55,6 @@ from eva.application.action_chain_effect_results import (
 
 effect_receipts = metadata.tables["eva_effects.effect_receipts"]
 effect_readbacks = metadata.tables["eva_effects.effect_readbacks"]
-evidence_envelopes = metadata.tables["eva_evidence.evidence_envelopes"]
 
 _RESULT_KEYS = {
     "connector_manifest",
@@ -255,15 +256,7 @@ def validate_action_chain_effect_terminal(
             capability_grant=capability_grant,
             credential_grant=credential_grant,
         )
-        result = parse_provider_result(
-            current_event_data.get("provider_result"), kind="effect"
-        )
-        observed_at = _parse_timestamp(
-            current_event_data.get("provider_result_observed_at")
-        )
-        recorded_at = _parse_timestamp(
-            current_event_data.get("provider_result_recorded_at")
-        )
+        result, observed_at, recorded_at = provider_event(current_event_data, kind="effect")
         projected = project_action_chain_effect_result(
             tenant_id=scope.tenant_id,
             intent=authorized_intent,
@@ -310,12 +303,7 @@ def _validate_evidence_and_receipt(
     recorded_at: datetime,
     corrupt: type[RuntimeError],
 ) -> None:
-    evidence = projected.evidence
-    evidence_row = connection.execute(
-        select_scoped(evidence_envelopes, scope).where(
-            evidence_envelopes.c.evidence_id == UUID(evidence.evidence_id),
-        )
-    ).one_or_none()
+    evidence_row = provider_evidence_row(connection, scope, projected.evidence.evidence_id)
     receipt_rows = connection.execute(
         select_scoped(effect_receipts, scope).where(
             effect_receipts.c.effect_attempt_id
@@ -370,12 +358,6 @@ def _try_timestamp(value: object) -> datetime | None:
         return _parse_timestamp(value)
     except (TypeError, ValueError):
         return None
-
-
-def _parse_timestamp(value: object) -> datetime:
-    if not isinstance(value, str):
-        raise TypeError("timestamp is not text")
-    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
 __all__ = [

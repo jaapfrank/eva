@@ -132,13 +132,14 @@ fn fixed_guidance(
     Ok(Some(rule))
 }
 
-#[pyfunction]
+#[pyfunction(signature = (context, available, compact, metrics, original, stable=None))]
 fn prompt_context(
     context: &Obj<'_>,
     available: &Obj<'_>,
     compact: bool,
     metrics: bool,
     original: &Obj<'_>,
+    stable: Option<&Bound<'_, PyList>>,
 ) -> PyResult<(String, String, String)> {
     let py = context.py();
     let cues = py.import("eva.application.conversation_guidance")?;
@@ -194,7 +195,18 @@ fn prompt_context(
             v.as_str()
         } else if compact {
             match fixed_guidance(&line, &cues, &skills, available)? {
-                Some(rule) if emitted.insert(rule) => rule,
+                Some(rule) if emitted.insert(rule) => {
+                    // Only exact built-in rules can precede variable facts. Recompute
+                    // each turn, so a change of permissions immediately changes the prefix.
+                    if let Some(prefix) = stable {
+                        prefix.append(rule)?;
+                        if metrics {
+                            work.push(rule.to_owned());
+                        }
+                        continue;
+                    }
+                    rule
+                }
                 Some(_) => continue,
                 None => &s,
             }

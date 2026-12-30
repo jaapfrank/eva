@@ -40,7 +40,7 @@ def test_fresh_create_upgrade_and_pretraffic_downgrade_are_proven(
     assert len(current_metadata.tables) == 50
     assert len(living_metadata.tables) == 2
     assert tables == expected_core_tables
-    assert revision == "4e_0016_sensor_inbox"
+    assert revision == "4e_0017_model_lookup"
 
 
 def test_catalog_has_exactly_the_current_metadata_and_owners(

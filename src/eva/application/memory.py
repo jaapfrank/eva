@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from eva.contracts.base import JsonValue, validate_json_value
 from eva.contracts.canonical_json import canonical_sha256
@@ -21,6 +21,9 @@ from eva.contracts.memory import (
 from eva.contracts.planning import ConfirmedFact
 from eva.application.memory_audience import MemoryAudience
 from eva.application.task_runtime import engine
+
+
+_EMPTY_FACT_IDS_SHA256 = canonical_sha256([])
 
 
 class MemoryAuthorityError(RuntimeError):
@@ -97,6 +100,37 @@ class RecallCurrentFacts:
 
     def __post_init__(self) -> None:
         engine().retention_query(self)
+
+    def build_recall(
+        self,
+        *,
+        projection_version: str,
+        selected: list[Any] | None = None,
+        excluded_reasons: dict[str, str] | None = None,
+        created_at: str | None = None,
+    ) -> MemoryRecall:
+        """Validate ranked wire rows once, binding evidence to the exact query."""
+        rows = [] if selected is None else selected
+        return MemoryRecall(
+            schema_version=1,
+            contract="MemoryRecall/v1",
+            recall_id=self.recall_id,
+            query_purpose=self.query_purpose,
+            tenant_id=self.tenant_id,
+            principal_id=self.principal_id,
+            conversation_id=self.conversation_id,
+            project_id=self.project_id,
+            requested_valid_at=self.requested_valid_at,
+            admitted_fact_ids_sha256=(
+                canonical_sha256(sorted(row["fact_id"] for row in rows))
+                if rows else _EMPTY_FACT_IDS_SHA256
+            ),
+            selected=rows,
+            excluded_reasons={} if excluded_reasons is None else excluded_reasons,
+            projection_version=projection_version,
+            scope_sha256=canonical_sha256(self.scope),
+            created_at=self.requested_valid_at if created_at is None else created_at,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,26 +306,8 @@ class MemoryAuthority:
 
     def recall_for_presence(self, query: RecallCurrentFacts) -> PresenceMemory:
         validate_json_value(query.scope)
-        seen_fact_ids, selected, confirmed = engine().recollect_memory(self._repository, query)
-        admitted_fact_ids = sorted(seen_fact_ids)
-        scope_sha256 = canonical_sha256(query.scope)
-        recall = MemoryRecall(
-            schema_version=1,
-            contract="MemoryRecall/v1",
-            recall_id=query.recall_id,
-            query_purpose=query.query_purpose,
-            tenant_id=query.tenant_id,
-            principal_id=query.principal_id,
-            conversation_id=query.conversation_id,
-            project_id=query.project_id,
-            requested_valid_at=query.requested_valid_at,
-            admitted_fact_ids_sha256=canonical_sha256(admitted_fact_ids),
-            selected=selected,
-            excluded_reasons={},
-            projection_version=query.projection_version,
-            scope_sha256=scope_sha256,
-            created_at=query.requested_valid_at,
-        )
+        _, selected, confirmed = engine().recollect_memory(self._repository, query)
+        recall = query.build_recall(projection_version=query.projection_version, selected=selected)
         return PresenceMemory(recall=recall, confirmed_facts=confirmed)
 
 

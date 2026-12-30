@@ -22,8 +22,6 @@ from eva.application.conversation import (
     observe_model_requests,
     stream_conversation_text,
 )
-from eva.contracts.canonical_json import canonical_sha256
-from eva.contracts.memory import MemoryRecall
 
 
 def _load():
@@ -73,6 +71,7 @@ class TurnPorts:
         "context",
         "usages",
         "_phase_usage",
+        "_message_id_sha256",
         "timings",
         "hints",
     )
@@ -83,6 +82,7 @@ class TurnPorts:
         self.before_step, self.model_journal = before_step, model_journal
         self.usages: list[ConversationModelUsage] = []
         self._phase_usage = None
+        self._message_id_sha256 = hashlib.sha256(turn.message_id.encode()).hexdigest()
         self.timings: list[ConversationModelTiming] = []
         self.receipts: list[core.ConversationActionReceipt] = []
         self.actions: Any = None
@@ -120,22 +120,8 @@ class TurnPorts:
         if style_mirror is not None and not isinstance(style_mirror, str):
             raise ConversationConflict("invalid style context")
         return PresenceMemory(
-            MemoryRecall(
-                schema_version=1,
-                contract="MemoryRecall/v1",
-                recall_id=query.recall_id,
-                query_purpose=query.query_purpose,
-                tenant_id=query.tenant_id,
-                principal_id=query.principal_id,
-                conversation_id=query.conversation_id,
-                project_id=query.project_id,
-                requested_valid_at=query.requested_valid_at,
-                admitted_fact_ids_sha256=canonical_sha256([]),
-                selected=[],
-                excluded_reasons={},
-                projection_version=DEFERRED_MEMORY_PROJECTION,
-                scope_sha256=canonical_sha256(query.scope),
-                created_at=self.turn.occurred_at,
+            query.build_recall(
+                projection_version=DEFERRED_MEMORY_PROJECTION, created_at=self.turn.occurred_at
             ),
             (),
             style_mirror,
@@ -164,7 +150,7 @@ class TurnPorts:
             "conversation_preparation_timing %s",
             json.dumps(
                 {
-                    "message_id_sha256": hashlib.sha256(self.turn.message_id.encode()).hexdigest(),
+                    "message_id_sha256": self._message_id_sha256,
                     "elapsed_ms": round((core.monotonic() - start) * 1000),
                     "historical_recall_deferred": deferred,
                 },
@@ -183,9 +169,7 @@ class TurnPorts:
                 "conversation_initial_memory_timing %s",
                 json.dumps(
                     {
-                        "message_id_sha256": hashlib.sha256(
-                            self.turn.message_id.encode()
-                        ).hexdigest(),
+                        "message_id_sha256": self._message_id_sha256,
                         "elapsed_ms": max(0, round((core.monotonic() - memory_started_at) * 1000)),
                         "outcome": memory_outcome,
                     },
@@ -249,12 +233,12 @@ class TurnPorts:
         return generated, model_started_at
 
     def model_timing(self, generated, model_started_at):
-        turn, timings, receipts = self.turn, self.timings, self.receipts
+        timings, receipts = self.timings, self.receipts
         _INITIAL_MEMORY_TIMING_LOG.info(
             "conversation_model_phase_timing %s",
             json.dumps(
                 {
-                    "message_id_sha256": hashlib.sha256(turn.message_id.encode()).hexdigest(),
+                    "message_id_sha256": self._message_id_sha256,
                     "phase_index": len(timings),
                     "receipt_count": len(receipts),
                     "elapsed_ms": round((core.monotonic() - model_started_at) * 1000),

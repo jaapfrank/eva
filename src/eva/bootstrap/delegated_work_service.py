@@ -80,7 +80,7 @@ from eva.operations.delegated_work_worker import ChildRunner, DelegatedWorkWorke
 from eva.bootstrap.worker_liveness import MAX_WORKER_LANES
 
 # These revisions preserve existing delegated work contracts.
-_SCHEMA_HEAD = "4e_0016_sensor_inbox"
+_SCHEMA_HEAD = "4e_0017_model_lookup"
 _COMPATIBLE_SCHEMA_HEADS = frozenset({
     "4e_0010_memory_compaction",
     "4e_0011_timeline_type_time",
@@ -88,6 +88,7 @@ _COMPATIBLE_SCHEMA_HEADS = frozenset({
     "4e_0013_agentmail_drafts",
     "4e_0014_household_triggers",
     "4e_0015_proactive_feedback",
+    "4e_0016_sensor_inbox",
     _SCHEMA_HEAD,
 })
 

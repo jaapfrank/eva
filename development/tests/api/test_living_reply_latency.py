@@ -1,0 +1,100 @@
+"""Presentation and observation work must not hold up an ordinary reply."""
+
+import asyncio
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from eva.adapters.api.dashboard_conversation import conversation_stream_response, dashboard_stream_response
+from tests.api.test_appliance_wizard import _paired_client, _service
+from tests.api.test_dashboard_status import _ConversationRuntime
+from tests.operations.test_voice_turn_delivery import STAGE, WALL, run_js
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_deferred_reply_skips_only_the_full_stage(tmp_path, monkeypatch, fast):
+    service = _service(tmp_path)
+    client = _paired_client(service)
+    snapshots = []
+    original = service.living_stage_snapshot
+
+    def snapshot(**kwargs):
+        view = kwargs.get("_turn_context")
+        snapshots.append(view)
+        return original(**kwargs) if view else {"contract": "EvaLivingStage/v1"}
+
+    monkeypatch.setattr(service, "living_stage_snapshot", snapshot)
+    monkeypatch.setattr(service, "_runtime_health", lambda: {"core_ready": True})
+    monkeypatch.setattr(service, "_try_core_conversation_turn", lambda *a, **k: ("Prima.", None))
+    monkeypatch.setattr(service._fastpath, "try_fast_conversational_turn",
+                        lambda *a, **k: {"reply_text": "Prima."} if fast else None)
+    path = "/internal/v1/appliance/living/turn"
+    question = {"text": "Zeg alleen even hallo."}
+    response = client.post(path, json={**question, "defer_stage_snapshot": True})
+    assert response.status_code == 200
+    assert response.json()["reply_text"] == "Prima."
+    assert response.json()["stage"] is None and response.json()["stage_deferred"] is True
+    assert snapshots == ([] if fast else ["speaker", "reply"])
+    legacy = client.post(path, json=question).json()
+    assert legacy["reply_text"] == "Prima." and legacy["stage"]["contract"] == "EvaLivingStage/v1"
+    assert snapshots.count(None) == 1
+
+
+def test_change_keeps_its_snapshot_and_unknown_speaker_cannot_request_one(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    client = _paired_client(service)
+    snapshot = Mock(return_value={"updated": True})
+    monkeypatch.setattr(service, "living_stage_snapshot", snapshot)
+    monkeypatch.setattr(service._fastpath, "try_fast_conversational_turn", lambda *a, **k: {
+        "reply_text": "Aangepast.", "applied_changes": [{"kind": "test"}]})
+    path = "/internal/v1/appliance/living/turn"
+    question = {"text": "Werk het scherm bij", "defer_stage_snapshot": True}
+    changed = client.post(path, json=question).json()
+    assert changed["stage"] == {"updated": True} and not changed.get("stage_deferred")
+    guest = client.post(path, json={**question, "speaker_match": {"status": "unknown_voice"}}).json()
+    assert guest["stage"] is None and not guest.get("stage_deferred") and not guest["applied_changes"]
+    snapshot.assert_called_once()
+
+
+@pytest.mark.parametrize("room", [False, True])
+def test_observation_runs_after_terminal_bytes(room):
+    runtime = _ConversationRuntime()
+    ledger = runtime._household_observation = Mock()
+    turn, reply = runtime.dashboard_turn("Hallo")
+    runtime.respond = lambda *_: reply
+
+    async def read():
+        response = (conversation_stream_response(runtime, turn, (), observe_room=lambda: "household-shared")
+                    if room else dashboard_stream_response(runtime, "Hallo"))
+        data = b"".join([part async for part in response.body_iterator])
+        assert json.loads(data)["contract"] == "EvaInternalGroundedReply/v1"
+        ledger.record_turn.assert_not_called()
+        assert response.background is not None
+        await response.background()
+
+    asyncio.run(read())
+    ledger.record_turn.assert_called_once()
+    assert ledger.record_turn.call_args.kwargs["channel"] == ("room" if room else "cockpit")
+
+
+def test_screens_defer_the_stage_and_a_late_refresh_cannot_undo_a_newer_screen():
+    for html in (WALL, STAGE):
+        body = html.split("fetch('/internal/v1/appliance/living/turn',", 1)[1].split("});", 1)[0]
+        assert "defer_stage_snapshot: true" in body
+    start = STAGE.index("async function refreshStage()")
+    run_js("""
+    const assert = require('node:assert/strict');
+    let stage = null, stageRevision = 0, activeDrawer = null;
+    const pending = [], fetch = () => new Promise(resolve => pending.push(resolve));
+    const applyStageState = data => { stage = data; stageRevision++; };
+    """ + STAGE[start:STAGE.index("// Live server notifications", start)] + """
+    (async () => {
+      const first = refreshStage(), second = refreshStage();
+      pending[1]({ok:true, json:async () => ({guest:true})});
+      await second;
+      pending[0]({ok:true, json:async () => ({guest:false})});
+      await first;
+      assert.deepEqual(stage, {guest:true});
+    })().catch(error => { console.error(error); process.exitCode = 1; });
+    """)

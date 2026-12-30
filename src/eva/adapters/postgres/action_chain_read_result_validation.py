@@ -1,7 +1,6 @@
 """Reload validation for a terminal action-chain provider-read projection."""
 
 from __future__ import annotations
-from eva.contracts.timestamps import parse_utc_timestamp as _parse_timestamp
 
 from datetime import datetime
 from uuid import UUID
@@ -11,7 +10,8 @@ import sqlalchemy as sa
 from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.action_chain_validation_common import (
     select_scoped,
-    parse_provider_result,
+    provider_event,
+    provider_evidence_row,
 )
 from eva.adapters.postgres.operational_timeline import TimelineScope
 from eva.application.task_runtime import engine as _native
@@ -28,7 +28,6 @@ from eva.application.action_chain_read_results import (
 
 
 read_observations = metadata.tables["eva_effects.read_observations"]
-evidence_envelopes = metadata.tables["eva_evidence.evidence_envelopes"]
 
 
 def validate_action_chain_read_terminal(
@@ -53,20 +52,7 @@ def validate_action_chain_read_terminal(
         manifest = ConnectorManifest.model_validate(
             current_event_data.get("connector_manifest")
         )
-        result = parse_provider_result(
-            current_event_data.get("provider_result"), kind="read"
-        )
-        call_started_at = _parse_timestamp(
-            str(current_event_data.get("provider_call_started_at"))
-        )
-        observed_at = _parse_timestamp(
-            str(current_event_data.get("provider_result_observed_at"))
-        )
-        recorded_at = _parse_timestamp(
-            str(current_event_data.get("provider_result_recorded_at"))
-        )
-        if not call_started_at <= observed_at <= recorded_at:
-            raise ValueError("provider result times are outside the call window")
+        result, observed_at, recorded_at = provider_event(current_event_data, kind="read")
         projected = project_action_chain_read_result(
             tenant_id=scope.tenant_id,
             attempt=authorized_attempt,
@@ -105,11 +91,7 @@ def _validate_evidence(
     corrupt: type[RuntimeError],
 ) -> None:
     evidence = projected.evidence
-    row = connection.execute(
-        select_scoped(evidence_envelopes, scope).where(
-            evidence_envelopes.c.evidence_id == UUID(evidence.evidence_id),
-        )
-    ).one_or_none()
+    row = provider_evidence_row(connection, scope, evidence.evidence_id)
     native = _native()
     native.journal_read_evidence(row, evidence, retention_policy_id, retention_until, corrupt)
     rows = connection.execute(

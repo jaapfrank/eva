@@ -1798,7 +1798,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
       const res = await fetch('/internal/v1/appliance/living/turn-stream', {
         method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: clean, channel: '🖥️ Wandscherm', client_id: wallClientId })
+        body: JSON.stringify({ text: clean, channel: '🖥️ Wandscherm', client_id: wallClientId, defer_stage_snapshot: true })
       });
       if (!res.ok || !res.body) throw new Error('No response');
       const reader = res.body.getReader(), dec = new TextDecoder();
@@ -2344,7 +2344,7 @@ WALL_DASHBOARD_HTML = """<!doctype html>
             const r = await fetch('/internal/v1/appliance/living/turn', {
               method: 'POST', credentials: 'same-origin',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ text: verzoek, channel: '🖥️ Wandscherm', client_id: wallClientId })
+              body: JSON.stringify({ text: verzoek, channel: '🖥️ Wandscherm', client_id: wallClientId, defer_stage_snapshot: true })
             });
             const d = await r.json().catch(() => null);
             if (r.ok && d && d.navigate_url && String(d.navigate_url).startsWith('/') && !String(d.navigate_url).startsWith('//')) {

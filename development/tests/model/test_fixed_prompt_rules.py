@@ -49,3 +49,35 @@ def test_only_host_instructions_are_shortened_and_deduplicated():
     full = render(context, actions, False, True, actions)[0]
     assert full == "\n".join("- " + line for line in context)
     assert len(compact) < len(full)
+
+
+def test_cacheable_rules_exclude_live_facts_and_tool_hints():
+    static = []
+    private = "current private task"
+    render = native_text().prompt_context
+    variable, _, work = render((private, cues.CONTACT, skills.SkillSummary(cues.PUBLIC),
+                                cues.CONTACT, cues.PUBLIC), (), True, True, (), static)
+    assert len(static) == 2 and all(rule in work for rule in static)
+    assert private in variable and cues.PUBLIC in variable
+    assert private not in "".join(static) and all(rule not in variable for rule in static)
+    ordinary = []
+    assert cues.CONTACT in render((cues.CONTACT,), (), False, False, (), ordinary)[0]
+    assert not ordinary
+
+
+def test_only_identical_source_renderings_can_share_a_reference():
+    text = "Bron met voldoende context voor twee verschillende feiten. " * 3
+
+    def fact(index, project=None, truncated=False):
+        source = dict(occurred_at="2026-01-01", text=text, project_id=project, truncated=truncated)
+        return SimpleNamespace(fact_id=str(index), trust="direct_user", observed_at="2026-01-01",
+                               value={"text": f"Feit {index}", "original_source": source})
+
+    memory = SimpleNamespace(confirmed_facts=(fact(1), fact(2), fact(3, "project"), fact(4, truncated=True)),
+                             preference_hint=None)
+    render = native_text().prompt_memory
+    lines = "\n".join(render(memory, set(), True))
+    assert lines.count(text) == 3 and "als bij rang 1" in lines
+    assert "overige brontekst ontbreekt" in lines and "project project" in lines
+    assert all(f"Feit {i}" in lines for i in range(1, 5))
+    assert "\n".join(render(memory, set(), False)).count(text) == 4

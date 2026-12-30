@@ -19,21 +19,14 @@ from eva.bootstrap.background_research import verified_artifact_urls
 
 PUBLIC_LOOKUP = ConversationToolDescriptor(
     name="search_public_info",
-    description=("Immediate live web lookup for any factual or current open-world question "
-        "(such as current Formula 1 standings, Eredivisie standings, sports scores, news, "
-        "public schedules, weather, facts, releases, or general knowledge). Always prefer "
-        "search_public_info over start_background_research unless the user explicitly asks for "
-        "an extensive multi-source background report. Supply only a standalone third-person "
-        "public question (rewrite 'geef mij de stand van de F1 op dit moment' into 'Actuele stand "
-        "Formule 1 kampioenschap <maand> <jaar>'); resolve relative dates from the current "
-        "conversation date, write dates with the month name (e.g. '15 november 2026', never "
-        "YYYY-MM-DD), and express times of day in words (e.g. 'nieuwste stand', never HH:MM "
-        "clock times like 15:36 or first-person words like mijn/ons/onze). "
-        "For general news, use a short Dutch question and Dutch editorial coverage by default, "
-        "including international developments relevant to the Netherlands. Preserve explicit location or topic. "
-        "Set answer_directly=true when this lookup answers the entire request on its own; "
-        "set answer_directly=false when you also need a follow-up step in the same turn "
-        "(such as showing a holographic card or casting to Chromecast via manage_holostage)."),
+    description=("Live web lookup for facts and current questions including weather, news, schedules, "
+        "releases, sports scores and standings (Formula 1, Eredivisie). Prefer this over "
+        "start_background_research unless explicitly asked for an extensive multi-source report. "
+        "Use third person and resolve relative dates from the conversation date. Keep the requested "
+        "topic and location. For general news default to a short Dutch question and Dutch editorial "
+        "coverage including international developments relevant to the Netherlands. "
+        "Set answer_directly=false if this turn also needs a card, cast via manage_holostage or any "
+        "other step. Otherwise use true."),
     input_schema={"type": "object", "additionalProperties": False,
         "properties": {
             "answer_directly": {"type": "boolean", "description": "The complete request can be answered from this public lookup alone."},

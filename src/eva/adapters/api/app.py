@@ -24,7 +24,7 @@ _PRE_LLM_VAULT_CMD_RE = re.compile(r"^/(?:kluis|wachtwoord)(?:@\w+)?(?:\s+(.*))?
 from eva.adapters.api.cockpit import cockpit_progress
 from eva.adapters.api.dashboard_assets import DASHBOARD_ASSETS, DASHBOARD_ENTRY
 from eva.adapters.api.dashboard_conversation import (
-    observe_reply, room_observer,
+    schedule_reply_observation, room_observer,
     DASHBOARD_CONVERSATION_HTML,
     conversation_stream_response,
     dashboard_stream_response,
@@ -529,7 +529,7 @@ def create_app(
             raise HTTPException(
                 status_code=503, detail="owner conversation unavailable"
             ) from error
-        observe_reply(runtime, reply, t0_cockpit)
+        schedule_reply_observation(background_tasks, runtime, reply, t0_cockpit)
         background_tasks.add_task(runtime.after_response, turn, reply)
         return JSONResponse(
             grounded_reply_wire(reply, buffered_dashboard=True),
@@ -585,7 +585,7 @@ def create_app(
             raise HTTPException(status_code=422, detail="room conversation is invalid") from error
         except RuntimeError as error:
             raise HTTPException(status_code=503, detail="room conversation unavailable") from error
-        observe_reply(runtime, reply, t0_room, room=observer)
+        schedule_reply_observation(background_tasks, runtime, reply, t0_room, room=observer)
         background_tasks.add_task(runtime.after_response, turn, reply)
         return JSONResponse(
             grounded_reply_wire(reply, buffered_dashboard=True),

@@ -356,7 +356,7 @@
     "type": "function"
   },
   "_MEMORY_SEARCH_TOOL": {
-    "description": "Zoek extra persoonsgebonden herinneringen wanneer het betrouwbare antwoord afhangt van persoonlijke geschiedenis, voorkeuren, relaties, correcties of eerdere gebeurtenissen. Gebruik dit vóór een externe actie wanneer het doel daarvan afhangt. Zoek met een onderscheidend oorspronkelijk onderwerpwoord of de minimale oorspronkelijke naam; geen synoniemenlijst, speculatieve termen of volledige vraag. Verzin nooit het gezochte antwoord. Een vraag wat de gebruiker eerder zelf vond, wilde, koos of zei verplicht deze zoeking als dat feit ontbreekt. Gebruik dit ook om een eerder privégesprek of eerder antwoord van Eva terug te vinden. Kies daarvoor een kenmerkend onderwerpwoord; bewaarde uitwisselingen zijn begrensde bronfragmenten en eerdere modelantwoorden zijn geen bewezen feiten.",
+    "description": "If an answer or action depends on missing personal history, preferences, relationships, corrections or events, search private chats and memories first. Always retrieve missing details of what the user said, thought, wanted or chose. Use one distinctive original topic word or minimal original name. No guesses, synonym lists or full questions. Chats are excerpts. Eva's earlier replies are unverified. Never invent memories.",
     "name": "search_personal_memory",
     "parameters": {
       "additionalProperties": false,

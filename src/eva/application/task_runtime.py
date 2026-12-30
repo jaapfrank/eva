@@ -109,7 +109,7 @@ def engine():
             "learning_context", "learning_entry", "learning_feedback", "learning_record", "learning_reference",
             "learning_timestamp", "local_only", "local_preference", "memory_document_fields",
             "memory_dream_count", "memory_dream_documents", "memory_dream_members", "memory_dream_operation",
-            "memory_event_parts", "memory_observation_candidates", "memory_prefix", "memory_recall_select",
+            "memory_event_parts", "memory_observation_candidates", "memory_prefix", "memory_recall_rows",
             "memory_source_erasure", "memory_source_scope", "outcome_evolve", "outcome_predict",
             "outcome_valid", "outcome_validate", "possible_reuse", "preference_hint", "previous_exchange",
             "reuse_allowed", "sensor_capabilities", "sensor_claim_current", "sensor_contact_authority",

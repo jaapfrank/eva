@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import NamedTuple
 from uuid import UUID, uuid5
 
 from eva.contracts.canonical_json import canonical_sha256
-from eva.contracts.connector import ConnectorManifest, ConnectorOperation
+from eva.contracts.connector import ConnectorManifest, ConnectorOutcome
 from eva.contracts.connector_rpc import (
     ConnectorErrorResponse, ConnectorInitializeRequest, ConnectorInvokeRequest,
     ConnectorInvokeSuccess, ConnectorProtocolFailure,
@@ -23,13 +24,23 @@ def required_read_method(operation: str) -> str:
     return "effect.readback" if operation == "effect.readback" else "resource.read"
 
 
+class ValidatedExchange(NamedTuple):
+    """The bound provider outcome or supervisor failure, with one canonical digest."""
+
+    result_sha256: str
+    completed_at: datetime
+    kind: str
+    outcome: ConnectorOutcome | None
+    output_schema_sha256: str
+
+
 def validate_exchange(
     *, tenant_id: UUID, attempt: ReadAttempt | EffectAttempt,
     initialize: ConnectorInitializeRequest, invoke: ConnectorInvokeRequest,
     manifest: ConnectorManifest, result: ProviderResult,
     observed_at: datetime, recorded_at: datetime, retention_until: datetime,
     intent: EffectIntent | None = None,
-) -> ConnectorOperation:
+) -> ValidatedExchange:
     kind = "read" if intent is None else "effect"
     if isinstance(attempt, EffectAttempt) != (intent is not None):
         raise ValueError("provider exchange has an inconsistent intent")
@@ -95,18 +106,50 @@ def validate_exchange(
         raise ValueError("effect result requires a state-writing manifest operation")
     if isinstance(result, ConnectorInvokeSuccess):
         result.validate_against_request(invoke, manifest)
-    return operation
+    result_sha256 = canonical_sha256(result)
+    schema = operation.output_schema_sha256
+    if isinstance(result, ConnectorInvokeSuccess):
+        # The RPC contract already binds the ID, envelope hash, operation and manifest.
+        response = result.result
+        completed_at = _parse_timestamp(response.completed_at)
+        if intent is None and completed_at > _parse_timestamp(envelope.deadline):
+            raise ValueError("provider completion exceeds the read deadline")
+        if not observed_at <= completed_at <= recorded_at:
+            raise ValueError("provider completion is outside the host observation window")
+        if response.request_sha256 != attempt.request_sha256:
+            if intent is None:
+                raise ValueError("provider success binds another read request")
+            raise ValueError("provider result binds another effect request")
+        return ValidatedExchange(result_sha256, completed_at, response.outcome.kind, response.outcome, schema)
+
+    if isinstance(result, ConnectorErrorResponse):
+        request = initialize if result.request_contract.endswith("InitializeRequest/v1") else invoke
+        result.validate_against_request(
+            request, external_io_may_have_started=result.error.external_io_possible,
+        )
+        failure = result.error.failure_class
+    else:
+        request = initialize if result.phase == "initialize" else invoke
+        if (
+            result.request_id != request.id
+            or result.request_sha256 != canonical_sha256(request)
+            or _parse_timestamp(result.observed_at) != observed_at
+        ):
+            if intent is None:
+                raise ValueError("provider protocol failure binds another exchange")
+            raise ValueError("provider protocol failure binds another effect exchange")
+        failure = result.failure_class
+    return ValidatedExchange(result_sha256, observed_at, failure, None, schema)
 
 
 def provider_evidence(
     tenant_id: UUID, attempt: ReadAttempt | EffectAttempt, result: ProviderResult,
-    recorded_at: datetime, retention_until: datetime,
-) -> tuple[UUID, EvidenceEnvelopeV2, str]:
+    recorded_at: datetime, retention_until: datetime, *, result_sha256: str,
+) -> tuple[UUID, EvidenceEnvelopeV2]:
     if isinstance(attempt, EffectAttempt):
         kind, attempt_id = "effect", attempt.effect_attempt_id
     else:
         kind, attempt_id = "read", attempt.read_attempt_id
-    provider_result_sha256 = canonical_sha256(result)
     evidence_id = uuid5(UUID(attempt_id), "provider-evidence:v1")
     evidence = EvidenceEnvelopeV2.model_validate(
         {
@@ -121,7 +164,7 @@ def provider_evidence(
             "producer": f"eva.action_chain.{kind}.executor",
             "subject_contract": result.contract,
             "subject_id": result.request_id if isinstance(result, ConnectorProtocolFailure) else result.id,
-            "subject_payload_sha256": provider_result_sha256,
+            "subject_payload_sha256": result_sha256,
             "object_ref_id": None,
             "object_sha256": None,
             "predecessor_sha256": None,
@@ -131,4 +174,4 @@ def provider_evidence(
             "retention_until": _format_timestamp(retention_until),
         }
     )
-    return evidence_id, evidence, provider_result_sha256
+    return evidence_id, evidence

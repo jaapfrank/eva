@@ -62,8 +62,9 @@ _KNOWN_FORWARD_REVISIONS = {
     "4e_0014_household_triggers",
     "4e_0015_proactive_feedback",
     "4e_0016_sensor_inbox",
+    "4e_0017_model_lookup",
 }
-_HEAD_REVISION = "4e_0016_sensor_inbox"
+_HEAD_REVISION = "4e_0017_model_lookup"
 
 
 @dataclass(frozen=True, slots=True)
