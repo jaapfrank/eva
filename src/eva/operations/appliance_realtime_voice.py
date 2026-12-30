@@ -89,7 +89,7 @@ VALID_REALTIME_MODELS = {m["model_id"]: m for m in REALTIME_MODEL_CATALOG}
 
 _NEURAL_TTS_CACHE_LOCK = threading.Lock()
 _NEURAL_TTS_CACHE: OrderedDict[bytes, tuple[bytes, str]] = OrderedDict()
-_NEURAL_TTS_IN_FLIGHT: dict[bytes, Future[tuple[bytes, str] | None]] = {}
+_NEURAL_TTS_IN_FLIGHT: dict[bytes, list[Future[tuple[bytes, str] | None]]] = {}
 _NEURAL_TTS_JOIN_TIMEOUT_S = 1.0
 
 _read_voice_json_mtime_cached = profile_reader(24)
@@ -137,6 +137,10 @@ def split_spoken_dutch_chunks(text: str, *, max_chunk_chars: int = 440) -> list[
     return voice_codec.require_native().split_spoken_dutch_chunks(text or "", max_chunk_chars)
 
 
+class SpeechSynthesisBusy(TimeoutError):
+    """Both local attempts are pending. A timeout is not provider failure."""
+
+
 def synthesize_neural_dutch_mp3(
     text: str,
     *,
@@ -157,13 +161,14 @@ def synthesize_neural_dutch_mp3(
             if cached is not None:
                 _NEURAL_TTS_CACHE.move_to_end(cache_key)
                 return cached
-            flight = _NEURAL_TTS_IN_FLIGHT.get(cache_key)
-            if flight is None or flight is waited:
+            active = _NEURAL_TTS_IN_FLIGHT.setdefault(cache_key, [])
+            if not active or (len(active) == 1 and active[0] is waited):
                 # The first waiter may retry a failed or slow render. Other
                 # screens arriving at the same timeout share that new attempt.
                 flight = Future[tuple[bytes, str] | None]()
-                _NEURAL_TTS_IN_FLIGHT[cache_key] = flight
+                active.append(flight)
                 break
+            flight = active[-1] if active[-1] is not waited else active[0]
         try:
             shared = flight.result(timeout=_NEURAL_TTS_JOIN_TIMEOUT_S)
         except TimeoutError:
@@ -172,8 +177,11 @@ def synthesize_neural_dutch_mp3(
             return shared
         waited = flight
     else:
-        # Never chain waits indefinitely if both the primary and retry stall.
-        return _render_neural_dutch_audio(chunks_txt, primary_voice, lang_profile)
+        with _NEURAL_TTS_CACHE_LOCK:
+            cached = _NEURAL_TTS_CACHE.get(cache_key)
+            if cached is not None or cache_key not in _NEURAL_TTS_IN_FLIGHT:
+                return cached
+        raise SpeechSynthesisBusy
 
     result = None
     try:
@@ -182,7 +190,8 @@ def synthesize_neural_dutch_mp3(
     finally:
         with _NEURAL_TTS_CACHE_LOCK:
             # A late provider must never retire another render's waiters.
-            if _NEURAL_TTS_IN_FLIGHT.get(cache_key) is flight:
+            active.remove(flight)
+            if not active:
                 del _NEURAL_TTS_IN_FLIGHT[cache_key]
             flight.set_result(result)
             if result is not None and cache_key not in _NEURAL_TTS_CACHE:

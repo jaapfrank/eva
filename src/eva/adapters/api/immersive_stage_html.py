@@ -3116,6 +3116,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         try { audioEl.pause(); audioEl.srcObject = null; window.applyEvaSpeechVolume?.(audioEl, 'off'); } catch (_e) {}
       }
       if (sess) {
+        sess.cancelLocalSpeech?.();
         sess.onPcm16Chunk = null;
         if (sess.connectTimer) clearTimeout(sess.connectTimer);
         if (sess.bioTimer) clearInterval(sess.bioTimer);
@@ -3499,19 +3500,96 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
         let sttBusy = false;
         let preRollSamples = 0;
         let silenceSamples = 0;
-        sess.onPcm16Chunk = (int16, rms) => {
-          if (liveCallSession !== sess || !sess.voskFallbackActive) return;
-          if (ttsSpeaking || turnBusy) {
-            inSpeech = false;
-            speechChunks = [];
-            speechSamples = 0;
-            silenceSamples = 0;
+        let pending = null, overlong = false;
+        const controller = new AbortController();
+        const signal = controller.signal;
+        const active = () => liveCallSession === sess && sess.voskFallbackActive && !signal.aborted;
+        sess.cancelLocalSpeech = () => {
+          sess.voskFallbackActive = false;
+          controller.abort();
+          pending = null;
+          preRoll.length = speechChunks.length = 0;
+          sess.sttBusy = false;
+          sess.cancelLocalSpeech = null;
+        };
+        const retry = () => {
+          $('eva-subtitle').textContent = 'Zeg de vraag nog eens in een korte zin.';
+        };
+        const discardCapture = () => {
+          overlong = overlong || inSpeech;
+          preRoll.length = preRollSamples = 0;
+          inSpeech = false;
+          speechChunks = [];
+          speechSamples = silenceSamples = 0;
+        };
+        const submit = async (chunks, samples) => {
+          if (!active()) return;
+          if (sttBusy) {
+            // At most one extra complete utterance, only within this session.
+            if (!pending) pending = {chunks, samples};
+            else retry();
             return;
           }
-          if (!inSpeech) {
+          let allowNext = false;
+          sttBusy = sess.sttBusy = true;
+          touchConversationActivity();
+          $('eva-subtitle').textContent = '🧠 Even verstaan…';
+          try {
+            const audio_pcm_b64 = floatTo16BitPcmB64(chunks, samples);
+            chunks.length = 0;
+            const response = await fetch('/internal/v1/appliance/living/stt', {
+              method: 'POST', credentials: 'same-origin', signal,
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ audio_pcm_b64 })
+            });
+            if (response.ok === false) throw new Error('speech unavailable');
+            const d = await response.json();
+            if (!active()) return;
+            const tr = String(d?.transcript || d?.text || '').trim();
+            if (d?.ok !== true) throw new Error('speech unavailable');
+            if (tr) {
+              // Speech captured before Eva replies cannot confirm a proposal
+              // made by that reply. Also discard unfinished words until a pause.
+              const repeat = Boolean(pending || inSpeech);
+              pending = null;
+              discardCapture();
+              touchConversationActivity();
+              await dispatchUtterance(tr);
+              if (repeat && active()) {
+                $('eva-subtitle').textContent = 'Ik hoorde je al verder praten. Wil je dat nog eens zeggen?';
+              }
+            } else {
+              allowNext = true;
+              $('eva-subtitle').textContent = '🟢 Eva luistert (Lokale Spraak) — zeg gerust iets!';
+            }
+          } catch (_e) {
+            discardCapture();
+            if (active()) retry();
+          } finally {
+            sttBusy = sess.sttBusy = false;
+            const next = pending;
+            pending = null;
+            if (active()) {
+              touchConversationActivity();
+              if (allowNext && next) submit(next.chunks, next.samples);
+            }
+          }
+        };
+        sess.onPcm16Chunk = (int16, rms) => {
+          if (!active()) return;
+          if (ttsSpeaking || turnBusy) {
+            discardCapture();
+            return;
+          }
+          if (!inSpeech && !overlong) {
             noiseFloor = noiseFloor * 0.99 + Math.min(rms, 0.045) * 0.01;
           }
           const threshold = Math.max(0.014, noiseFloor * 2.5);
+          if (overlong) {
+            silenceSamples = rms > threshold ? 0 : silenceSamples + int16.length;
+            if (silenceSamples >= 8800) { overlong = false; silenceSamples = 0; }
+            return;
+          }
           if (rms > threshold) {
             touchConversationActivity();
             if (!inSpeech) {
@@ -3528,7 +3606,7 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             // cold start with recording. No audio or partial turn in this hint.
             if (!sttBusy && voicedSamples < 5600 && voicedSamples + int16.length >= 5600) {
               fetch('/internal/v1/appliance/living/stt', {
-                method: 'POST', credentials: 'same-origin',
+                method: 'POST', credentials: 'same-origin', signal,
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ prepare: true })
               }).catch(() => {});
@@ -3550,42 +3628,18 @@ IMMERSIVE_STAGE_HTML = """<!doctype html>
             }
           }
 
-          // Commit spoken Dutch phrase after ~0.55s silence (8800 samples @ 16kHz) or max 8s
-          if (inSpeech && (silenceSamples >= 8800 || speechSamples >= 128000)) {
+          // The local decoder admits 640000 bytes of mono PCM16. Never turn
+          // an isolated prefix or suffix of an oversized request into a command.
+          if (inSpeech && (silenceSamples >= 8800 || speechSamples > 320000)) {
             const captured = speechChunks;
             const totalSmp = speechSamples;
+            overlong = totalSmp > 320000 && silenceSamples < 8800;
             inSpeech = false;
             speechChunks = [];
             speechSamples = 0;
             silenceSamples = 0;
-            if (!sttBusy && totalSmp >= 5600) {
-              sttBusy = true;
-              sess.sttBusy = true;
-              touchConversationActivity();
-              $('eva-subtitle').textContent = '🧠 Even verstaan…';
-              const b64 = floatTo16BitPcmB64(captured, totalSmp);
-              fetch('/internal/v1/appliance/living/stt', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ audio_pcm_b64: b64 })
-              }).then(r => r.json()).then(async d => {
-                const tr = String(d?.transcript || d?.text || '').trim();
-                if (tr) {
-                  touchConversationActivity();
-                  await dispatchUtterance(tr);
-                } else if (liveCallSession === sess) {
-                  $('eva-subtitle').textContent = '🟢 Eva luistert (Lokale Spraak) — zeg gerust iets!';
-                }
-              }).catch(() => {
-                if (liveCallSession === sess) {
-                  $('eva-subtitle').textContent = '🟢 Eva luistert (Lokale Spraak) — probeer nog een keer.';
-                }
-              }).finally(() => {
-                sttBusy = false;
-                sess.sttBusy = false;
-                touchConversationActivity();
-              });
-            }
+            if (totalSmp > 320000) retry();
+            else if (totalSmp >= 5600) submit(captured, totalSmp);
           }
         };
       };

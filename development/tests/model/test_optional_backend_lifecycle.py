@@ -98,3 +98,57 @@ def test_control_exceptions_and_cyclic_transport_chains():
     assert _classify_upstream_provider_error(original).category == "deadline"
     assert _classify_upstream_provider_error(CodexProviderError("rate_limited")) is None
     assert _classify_upstream_provider_error(RuntimeError("provider usage is unconfirmed")) is None
+
+
+@pytest.mark.parametrize("kind", ["openai_compatible", "anthropic"])
+def test_rotated_key_blocks_already_constructed_client(tmp_path, monkeypatch, kind):
+    _, control, identifier = configured(tmp_path, kind, lambda _: pytest.fail("stale key dispatched"))
+    adapter = OptionalBackend(control.settings, identifier, transport=control.transport)
+    connection = control.settings.connection
+
+    def rotated(*args, **kwargs):
+        row, _ = connection(*args, **kwargs)
+        return row, "replacement-test-credential"
+
+    monkeypatch.setattr(control.settings, "connection", rotated)
+    with pytest.raises(RuntimeError, match="^model connection changed$"):
+        asyncio.run(adapter.request([], None, None))
+    assert adapter.client.is_closed()
+
+
+@pytest.mark.parametrize(("field", "replacement"), [
+    ("endpoint", "https://different.example.test/v1"), ("model", "another-model"),
+    ("kind", "anthropic"), ("workspace_id", "other-workspace"),
+])
+def test_followup_cannot_rebind_original_route(tmp_path, monkeypatch, field, replacement):
+    _, control, identifier = configured(tmp_path, "openai_compatible", lambda _: pytest.fail("unexpected dispatch"))
+    adapter = OptionalBackend(control.settings, identifier, transport=control.transport)
+    adapter._next_backend()
+    asyncio.run(adapter.client.close())
+    connection = control.settings.connection
+
+    def changed(*args, **kwargs):
+        row, key = connection(*args, **kwargs)
+        return {**row, field: replacement}, key
+
+    monkeypatch.setattr(control.settings, "connection", changed)
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: pytest.fail("created client for changed route"))
+    with pytest.raises(RuntimeError, match="^model connection changed$"):
+        adapter._next_backend()
+    assert adapter.row[field] != replacement
+
+
+def test_budget_is_checked_again_after_admission_callback(tmp_path):
+    _, control, identifier = configured(tmp_path, "openai_compatible", lambda _: pytest.fail("budget bypass"))
+    budget = {"blocked": False}
+    backend = OptionalBackend(control.settings, identifier, transport=control.transport,
+                              admission_check=lambda: budget.update(blocked=True),
+                              budget_blocked=lambda row: budget["blocked"])
+
+    async def stream():
+        async with backend.request_stream([], None, None):
+            pytest.fail("opened stream outside budget")
+
+    with pytest.raises(ConversationModelError, match="external model spend is disabled"):
+        asyncio.run(stream())
+    assert backend.client.is_closed()

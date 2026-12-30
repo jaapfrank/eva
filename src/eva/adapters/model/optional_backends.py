@@ -1,6 +1,8 @@
 """Upstream PydanticAI providers with explicit credentials and no SDK retries."""
 import asyncio
 from contextlib import asynccontextmanager
+from hmac import compare_digest
+from types import MappingProxyType
 from urllib.parse import urlsplit
 
 from pydantic_ai.models.wrapper import WrapperModel
@@ -35,13 +37,24 @@ class OptionalBackend(WrapperModel):
         self.transport = transport
         self.admission_check = admission_check
         self.used = False
+        self.row = None
         backend = self._make_backend()
         super().__init__(backend)
 
-    def _make_backend(self):
-        self.row, key = self.registry.connection(self.identifier, selected=self.selected)
-        if self.budget_blocked is not None and self.budget_blocked(self.row):
+    def _checked_key(self, client=None):
+        row, key = self.registry.connection(self.identifier, selected=self.selected)
+        if self.row is None:
+            self.row = MappingProxyType({k: row[k] for k in ("model", "endpoint", "kind", "workspace_id")})
+        elif any(row.get(k) != value for k, value in self.row.items()):
+            raise RuntimeError("model connection changed")
+        if self.budget_blocked is not None and self.budget_blocked(row):
             raise ConversationModelError("external model spend is disabled")
+        if client is not None and not compare_digest(client.api_key, key):
+            raise RuntimeError("model connection changed")
+        return key
+
+    def _make_backend(self):
+        key = self._checked_key()
         import httpx2
         # A local route must not inherit a system proxy for prompts or credentials.
         url = urlsplit(self.row["endpoint"])
@@ -71,14 +84,12 @@ class OptionalBackend(WrapperModel):
         self.used = True
         return backend
 
-    def _admit(self, model_settings):
+    def _admit(self, model_settings, client):
         # Configuration is immutable; disable/selection changes stop the next
         # admission. An already dispatched request may still finish.
         if self.admission_check is not None:
             self.admission_check()
-        row, _ = self.registry.connection(self.identifier, selected=self.selected)
-        if any(row.get(k) != self.row.get(k) for k in ("model", "endpoint", "kind", "workspace_id")):
-            raise RuntimeError('model connection changed')
+        self._checked_key(client)
         values = dict(model_settings or {})
         if not self._openai_settings:
             values = {key: value for key, value in values.items() if not key.startswith("openai_")}
@@ -91,8 +102,8 @@ class OptionalBackend(WrapperModel):
         try:
             # Both SDKs own their HTTP client and close it on context exit,
             # including admission failures and cancellation during streaming.
-            async with self.client:
-                yield backend, self._admit(model_settings)
+            async with self.client as client:
+                yield backend, self._admit(model_settings, client)
         except BaseException as error:
             mapped = _classify_upstream_provider_error(error)
             if mapped is not None:

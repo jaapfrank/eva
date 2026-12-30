@@ -174,3 +174,35 @@ def test_slow_provider_has_one_shared_retry_across_three_screens(monkeypatch):
             release.set()
         assert first.result(timeout=3) == voice.synthesize_neural_dutch_mp3(text)
     assert len(calls) == len(requests) == 2
+
+
+def test_stalled_local_attempts_do_not_spawn_per_screen_or_fall_back_to_cloud(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    service = _service(tmp_path)
+    cloud = Mock()
+    first, both, release = Event(), Event(), Event()
+    calls = []
+    def slow(*args):
+        calls.append(True)
+        (first if len(calls) == 1 else both).set()
+        assert release.wait(5)
+        return b"t" * 300, "audio/mpeg"
+
+    monkeypatch.setattr(service, "_find_realtime_api_key", cloud)
+    monkeypatch.setattr(voice, "_NEURAL_TTS_JOIN_TIMEOUT_S", .04)
+    monkeypatch.setattr(voice, "_render_neural_dutch_audio", slow)
+    text = "Beide lokale pogingen blijven even bezig."
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        try:
+            a = pool.submit(service.synthesize_living_speech, text)
+            assert first.wait(2)
+            b = pool.submit(service.synthesize_living_speech, text)
+            assert both.wait(2)
+            others = [pool.submit(service.synthesize_living_speech, text) for _ in range(6)]
+            assert all(f.result(timeout=2) is None for f in others)
+            cloud.assert_not_called()
+        finally:
+            release.set()
+        assert a.result(timeout=2) == b.result(timeout=2) == service.synthesize_living_speech(text)
+    assert len(calls) == 2

@@ -90,7 +90,7 @@ from eva.operations.appliance_realtime_voice import (
     RealtimeVoiceHub,
     VALID_REALTIME_MODELS,
     resolve_language_profile,
-    synthesize_neural_dutch_mp3,
+    SpeechSynthesisBusy, synthesize_neural_dutch_mp3,
 )
 from eva.operations.installer_identity_lifecycle import InstallerIdentityLifecycle
 from eva.operations.installer_identity_storage import (
@@ -5258,7 +5258,10 @@ class ApplianceSetupService:
         )
 
         # 1. Primary: Neural female voice matched to the configured household language (<1ms from LRU RAM cache!)
-        neural = synthesize_neural_dutch_mp3(clean_text, language=lang_profile.code)
+        try:
+            neural = synthesize_neural_dutch_mp3(clean_text, language=lang_profile.code)
+        except SpeechSynthesisBusy:
+            return None  # A pending local render must not start another cloud request.
         if neural is not None:
             return neural
 
