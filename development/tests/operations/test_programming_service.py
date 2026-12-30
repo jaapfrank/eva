@@ -389,3 +389,29 @@ def test_no_snapshot_mid_process_or_false_idle_after_restart(tmp_path):
         assert manager.processes_idle(next_attempt, workspace_key=workspace)["idle"]
     finally:
         manager.close_all()
+
+
+def test_pending_programming_replay_checks_authority_and_keeps_cleanup(monkeypatch):
+    from eva.application.conversation import ConversationConflict
+
+    old, turn, _ = fixture_actions(monkeypatch)
+    call = ConversationActionCall("saved", actions.LIST, {"tool_name": ""})
+    receipt = old.execute(turn, call, step_index=4)
+    current, _, client = fixture_actions(monkeypatch)
+    current.timeline = old.timeline
+
+    def denied(_):
+        raise ConversationConflict("revoked")
+
+    monkeypatch.setattr(current, "authorize", denied)
+    with pytest.raises(ConversationConflict, match="revoked"):
+        current.pending(turn, step_index=4)
+    assert not current.started
+    monkeypatch.setattr(current, "authorize", lambda _: None)
+    assert current.pending(turn, step_index=4) == receipt
+    assert current.started
+    changed = ConversationActionCall("other", actions.LIST, {"tool_name": ""})
+    with pytest.raises(ConversationConflict, match="programming replay differs"):
+        current.execute(turn, changed, step_index=4)
+    current.close()
+    assert client.calls == [("close", current.session_key)]

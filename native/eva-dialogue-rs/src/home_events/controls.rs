@@ -40,6 +40,51 @@ fn scaled<'p>(v: &Obj<'p>, factor: f64) -> PyResult<Option<Obj<'p>>> {
     }
     Ok(Some(v.py().import("builtins")?.call_method1("round", (v.extract::<f64>()? * 100.0 / factor,))?))
 }
+// The action contract uses Celsius. HA's wire unit belongs to the individual state.
+pub(super) fn fahrenheit(attrs: &Obj<'_>) -> PyResult<Option<bool>> {
+    if !attrs.is_instance_of::<PyDict>() {
+        return Ok(None);
+    }
+    let mut unit = None;
+    for label in ["temperature_unit", "unit_of_measurement"] {
+        if attrs.contains(label)? {
+            let declared = match val(attrs, label)?.as_str() {
+                "°C" => false,
+                "°F" => true,
+                _ => return Ok(None),
+            };
+            if unit.is_some_and(|u| u != declared) {
+                return Ok(None);
+            }
+            unit = Some(declared);
+        }
+    }
+    Ok(Some(unit.unwrap_or(false)))
+}
+#[pyfunction]
+fn ha_climate_target(attrs: &Obj<'_>, celsius: f64) -> PyResult<Option<f64>> {
+    Ok(fahrenheit(attrs)?.map(|f| if f { (celsius * 18.0 + 320.0) / 10.0 } else { celsius }))
+}
+
+fn climate_degrees<'p>(attrs: &Obj<'p>, key: &str) -> PyResult<Obj<'p>> {
+    let py = attrs.py();
+    let value = field(attrs, key)?;
+    if value.is_none() { return Ok(value); }
+    match fahrenheit(attrs)? {
+        None => return Ok(none(py)),
+        Some(false) => return scalar(value),
+        Some(true) => (),
+    }
+    if value.is_instance_of::<PyBool>() {
+        return Ok(none(py));
+    }
+    let Ok(fahrenheit) = value.extract::<f64>() else { return Ok(none(py)) };
+    if !fahrenheit.is_finite() {
+        return Ok(none(py));
+    }
+    scalar(((fahrenheit - 32.0) / 1.8).into_pyobject(py)?.into_any())
+}
+
 #[pyfunction]
 fn ha_summary<'p>(row: &Obj<'p>) -> PyResult<Map<'p>> {
     let py = row.py();
@@ -56,8 +101,8 @@ fn ha_summary<'p>(row: &Obj<'p>) -> PyResult<Map<'p>> {
     };
     match id.split('.').next().unwrap_or_default() {
         "climate" => {
-            add("current_temperature", "current_temperature_c")?;
-            add("temperature", "target_temperature_c")?;
+            out.set_item("current_temperature_c", climate_degrees(&attrs, "current_temperature")?)?;
+            out.set_item("target_temperature_c", climate_degrees(&attrs, "temperature")?)?;
             let act = field(&attrs, "hvac_action")?;
             if !act.is_none() {
                 out.set_item("hvac_action", act.str()?)?;
@@ -576,6 +621,10 @@ fn ha_single_plan<'p>(
                 ))?;
             }
             if let Some(t) = temp {
+                let Some(t) = ha_climate_target(&get(&row, "attributes")?, t)? else {
+                    return Ok(row!(py,"status"=>"unavailable","operation"=>op,
+                                   "action_admitted"=>false,"reason"=>"temperature_unit").into_any());
+                };
                 commands.append((
                     "/api/services/climate/set_temperature",
                     row!(py,"entity_id"=>&id,"temperature"=>t),
@@ -621,7 +670,7 @@ fn ha_single_plan<'p>(
     Ok((commands, kind, kwargs).into_pyobject(py)?.into_any())
 }
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    exports!(m, ha_route, ha_summary, ha_source_label, ha_presence, ha_admit_control)
+    exports!(m, ha_route, ha_climate_target, ha_summary, ha_source_label, ha_presence, ha_admit_control)
 }
 
 /// Bind exact entity reads to their original ID before ranking. Device lookup
@@ -646,6 +695,10 @@ fn ha_dispatch<'p>(
         !d.is_empty() && d.bytes().all(|c| c.is_ascii_lowercase() || c == b'_') && token(n)
     });
     let mut states = current.clone();
+    if states.is_none() && matches!(op, "read_climate" | "read_status") {
+        // Dispatch only admitted reads. Writes and their readback stay on REST.
+        states = provider.call_method1("_stream_states", (op, get(args, "domain")?, exact.then_some(needle.as_str())))?;
+    }
     if states.is_none()
         && exact
         && matches!(op, "read_status" | "read_climate")

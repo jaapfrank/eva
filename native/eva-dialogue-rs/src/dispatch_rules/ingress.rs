@@ -14,6 +14,7 @@ pub(super) fn register(m:&Bound<'_,PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dispatch_current,m)?)?;
     m.add_function(wrap_pyfunction!(dispatch_stop,m)?)?;
     m.add_function(wrap_pyfunction!(dispatch_claim,m)?)?;
+    m.add_function(wrap_pyfunction!(dispatch_check_rejection,m)?)?;
     m.add_function(wrap_pyfunction!(dispatch_rebound,m)?)
 }
 
@@ -201,6 +202,32 @@ fn dispatch_restore<'p>(events:&Obj<'p>,class:&Obj<'p>) -> PyResult<Option<Obj<'
         result=Some(class.call((conv,id,text,digest),Some(&kwargs))?);
     }
     Ok(result)
+}
+
+// A concurrent rejection is idempotent only for the exact same group update.
+#[pyfunction]
+fn dispatch_check_rejection<'p>(current:&Obj<'p>, events:&Obj<'p>, job:&Obj<'p>,
+    data:&Obj<'p>, reply_type:&Obj<'p>, raced:bool) -> PyResult<bool> {
+    let status=current.getattr("status")?;
+    if status.eq("completed")? && events.len()? > 0 {
+        let last=events.get_item(events.len()?-1)?;
+        if last.getattr("event_type")?.eq("TELEGRAM_INGRESS_REJECTED_AFTER_ADMISSION")?
+            && get(&last.getattr("payload")?,"data")?.eq(data)? {
+            return Ok(true);
+        }
+    }
+    if raced {return Err(fail("Telegram admitted rejection changed concurrently"));}
+    if status.eq("completed")? {return Err(fail("Telegram admitted update is already completed"));}
+    if status.eq("needs_help")? || current.getattr("revision")?.ne(job.getattr("revision")?)? {
+        return Err(fail("Telegram admitted rejection revision differs"));
+    }
+    let phase=current.getattr("phase")?;
+    if !job.getattr("message")?.getattr("chat_id")?.extract::<&str>()?.starts_with('-')
+        || phase.eq("delivery_claimed")?
+        || (!phase.eq("reply_prepared")? && dispatch_restore(events,reply_type)?.is_some()) {
+        return Err(fail("Telegram update cannot be rejected before delivery"));
+    }
+    Ok(false)
 }
 
 #[pyfunction]

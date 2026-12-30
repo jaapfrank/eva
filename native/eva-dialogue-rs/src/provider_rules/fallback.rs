@@ -1,13 +1,84 @@
 //! Request-independent cooldowns and ordering for already admitted routes.
 //! Python owns exception classes, cancellation, budget and subscription gates.
 use super::*;
+use pyo3::exceptions::{PyConnectionError, PyException, PyTimeoutError};
 use std::sync::Mutex;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ProviderCooldowns>()?;
+    m.add_function(wrap_pyfunction!(provider_optional_category, m)?)?;
     m.add_function(wrap_pyfunction!(provider_failure_policy, m)?)?;
     m.add_function(wrap_pyfunction!(provider_ready_order, m)?)?;
     Ok(())
+}
+
+// SDK wrappers may expose a response status on the exception or its cause.
+// Never inspect the message, request, credentials or body to choose a retry.
+#[pyfunction]
+fn provider_optional_category<'p>(
+    original: &Obj<'p>,
+    passthrough: &Obj<'p>,
+) -> PyResult<Option<&'static str>> {
+    let mut current = original.clone();
+    let mut seen = HashSet::new();
+    let (mut timeout, mut transport) = (false, false);
+    while !current.is_none() && seen.len() < 10 && seen.insert(current.as_ptr()) {
+        if current.is_instance(passthrough)? {
+            return Ok(None);
+        }
+        let mut status = optional(&current, "status_code")?;
+        if !status.is_exact_instance_of::<PyInt>() {
+            status = optional(&optional(&current, "response")?, "status_code")?;
+        }
+        if status.is_exact_instance_of::<PyInt>() {
+            match status.extract::<u16>().ok() {
+                Some(429) => return Ok(Some("rate_limited")),
+                Some(401..=403) => return Ok(Some("credentials_rejected")),
+                Some(413) => return Ok(Some("request_too_large")),
+                Some(408 | 500..=599) => return Ok(Some("unavailable")),
+                Some(400..=499) => return Ok(Some("configuration")),
+                _ => {}
+            }
+        }
+        let name = current.get_type().getattr("__name__")?;
+        let name = name.extract::<&str>().unwrap_or_default();
+        if current.is_instance_of::<PyTimeoutError>()
+            || matches!(
+                name,
+                "APITimeoutError"
+                    | "ConnectTimeout"
+                    | "PoolTimeout"
+                    | "ReadTimeout"
+                    | "TimeoutException"
+                    | "WriteTimeout"
+            )
+        {
+            timeout = true;
+        } else if current.is_instance_of::<PyConnectionError>()
+            || matches!(
+                name,
+                "APIConnectionError"
+                    | "ConnectError"
+                    | "NetworkError"
+                    | "ProtocolError"
+                    | "ProxyError"
+                    | "ReadError"
+                    | "RemoteProtocolError"
+                    | "TransportError"
+                    | "WriteError"
+            )
+        {
+            transport = true;
+        }
+        current = cause(&current)?;
+    }
+    Ok(if timeout {
+        Some("deadline")
+    } else if transport {
+        Some("unavailable")
+    } else {
+        original.is_instance_of::<PyException>().then_some("protocol")
+    })
 }
 
 #[pyfunction]

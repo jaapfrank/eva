@@ -27,7 +27,6 @@ from pydantic import (
 )
 
 
-
 def _native_json() -> ModuleType | None:
     try:
         native = import_module("eva_text_rs")
@@ -61,9 +60,11 @@ RELATIVE_ARTIFACT_PATH_PATTERN = (
 RELATIVE_ARTIFACT_PATH_LINE_TERMINATOR_PATTERN = r"[\n\r\u2028\u2029]"
 
 
+# The StringConstraints below already enforce the exact ASCII wire shape.
+# Only the calendar and clock values still need to be parsed.
 def _timestamp(value: str) -> str:
     try:
-        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        datetime.fromisoformat(value)
     except ValueError as exc:
         raise ValueError("must be canonical UTC YYYY-MM-DDTHH:MM:SSZ") from exc
     return value
@@ -71,12 +72,22 @@ def _timestamp(value: str) -> str:
 
 def _date(value: str) -> str:
     try:
-        datetime.strptime(value, "%Y-%m-%d")
+        datetime.fromisoformat(value)
     except ValueError as exc:
         raise ValueError("must be an ISO 8601 calendar date") from exc
     return value
 
 
+PositiveInt32 = Annotated[int, Field(ge=1, le=2_147_483_647)]
+EffectClass = Literal[
+    "read", "effect", "confirmation_delivery_effect", "outcome_delivery_effect",
+    "recovery_read", "verification_read", "breaker_probe_read",
+]
+UsageMeasurement = Literal["measured", "partial", "unmeasured"]
+UsageInputTokens = Annotated[int | None, Field(ge=0, le=3_200_000)]
+UsageOutputTokens = Annotated[int | None, Field(ge=0, le=1_000_000)]
+UsageTotalTokens = Annotated[int | None, Field(ge=0, le=3_300_000)]
+UsageCostMicros = Annotated[int | None, Field(ge=0, le=1_000_000_000)]
 Identifier: TypeAlias = Annotated[
     str,
     StringConstraints(
@@ -216,6 +227,37 @@ def validate_json_value(value: Any, *, depth: int = 0) -> None:
     )
 
 
+def validate_usage_counters(
+    scope: Literal["delegated work", "workboard"], measurement: UsageMeasurement,
+    input_tokens: int | None, output_tokens: int | None, total_tokens: int | None,
+    cost_usd_micros: int | None, *activity: int | None,
+) -> None:
+    """Known zeroes count. A partial measurement may omit the entire token group."""
+    values = (input_tokens, output_tokens, total_tokens, cost_usd_micros, *activity)
+    missing = values.count(None)
+    if measurement == "unmeasured" and missing != len(values):
+        raise ValueError(f"unmeasured {scope} usage cannot carry values")
+    if measurement == "measured" and missing:
+        raise ValueError(f"measured {scope} usage must carry every value")
+    if measurement == "partial" and missing == len(values):
+        raise ValueError(f"partial {scope} usage must carry a value")
+    if input_tokens is None and output_tokens is None and total_tokens is None:
+        return
+    if input_tokens is None or output_tokens is None or total_tokens is None:
+        if scope == "workboard":
+            raise ValueError("workboard token counters must stay together")
+        raise ValueError("delegated work token counters must be present together")
+    if total_tokens != input_tokens + output_tokens:
+        if scope == "workboard":
+            raise ValueError("workboard token counters differ")
+        raise ValueError("delegated work total tokens differ")
+
+
+def _sorted_json_bytes(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8")
+
+
 class ContractModel(BaseModel):
     """Base for every versioned durable or wire contract."""
 
@@ -243,14 +285,7 @@ class ContractModel(BaseModel):
             payload, MAX_CONTRACT_BYTES, MAX_NESTING_DEPTH
         ):
             return self
-        encoded = json.dumps(
-            payload,
-            ensure_ascii=False,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        if len(encoded) > MAX_CONTRACT_BYTES:
+        if len(_sorted_json_bytes(payload)) > MAX_CONTRACT_BYTES:
             raise ValueError(f"contract exceeds {MAX_CONTRACT_BYTES} UTF-8 bytes")
         return self
 

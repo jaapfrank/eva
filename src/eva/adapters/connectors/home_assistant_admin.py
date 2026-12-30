@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 import json
 import hashlib
 import time
+import zlib
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 from urllib.error import URLError
@@ -43,6 +44,8 @@ class HomeAssistantInventorySnapshotUnavailable(RuntimeError):
 
 
 class HomeAssistantAdminAdapter:
+    _open_snapshot: tuple[str, dict[str, Any]] | None = None
+
     def __init__(self, *, base_url: str, token: str, device_context=None) -> None:
         parsed = urlsplit(base_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -120,32 +123,54 @@ class HomeAssistantAdminAdapter:
         )
 
     async def _inventory_for_snapshot(self, digest: str) -> tuple[dict[str, Any], str]:
-        # Retained inventories are private and read-only; pages detach only their output.
-        # An empty cursor still obtains a fresh observation of the live house.
+        # Keep eight cursor histories, but materialize only one while paging.
+        # The private observation is detached from both the provider and page results.
         if digest:
             with self._household_snapshot_lock:
                 retained = self._household_snapshots.get(digest)
                 if retained is not None:
                     self._household_snapshots.move_to_end(digest)
-                    return retained, digest
+                    if self._open_snapshot is not None and self._open_snapshot[0] == digest:
+                        return self._open_snapshot[1], digest
+            if retained is not None:
+                packed, captured_at = retained
+                inventory = json.loads(zlib.decompress(packed))
+                inventory["captured_at"] = captured_at
+                with self._household_snapshot_lock:
+                    # An eviction or same-digest recapture may have overtaken decoding.
+                    if self._household_snapshots.get(digest) is retained:
+                        self._open_snapshot = (digest, inventory)
+                return inventory, digest
+
         inventory = await self.household_inventory()
-        actual = self._snapshot_digest(inventory)
+        encoded = self._snapshot_bytes(inventory)
+        actual = hashlib.sha256(encoded).hexdigest()
         if digest and digest != actual:
             raise HomeAssistantInventorySnapshotUnavailable(
                 "Home Assistant inventory snapshot is unavailable; restart pagination with offset=0 and snapshot_sha256=''")
+        captured_at = inventory["captured_at"]
+        packed = zlib.compress(encoded, level=1)
         with self._household_snapshot_lock:
-            self._household_snapshots[actual] = deepcopy(inventory)
+            # Compression may finish out of order. An earlier observation
+            # belongs to its caller, but must not replace a more recent cursor.
+            retained = self._household_snapshots.get(actual)
+            if retained is None or datetime.fromisoformat(captured_at) > datetime.fromisoformat(retained[1]):
+                self._open_snapshot = None
+                self._household_snapshots[actual] = (packed, captured_at)
             self._household_snapshots.move_to_end(actual)
-            # Bound host memory; a lost cursor is a recoverable read error.
             while len(self._household_snapshots) > 8:
                 self._household_snapshots.popitem(last=False)
         return inventory, actual
 
     @staticmethod
-    def _snapshot_digest(inventory: dict[str, Any]) -> str:
+    def _snapshot_bytes(inventory: dict[str, Any]) -> bytes:
         stable = {key: value for key, value in inventory.items() if key != "captured_at"}
-        return hashlib.sha256(json.dumps(stable, ensure_ascii=False, sort_keys=True,
-            separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        return json.dumps(stable, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), allow_nan=False).encode()
+
+    @staticmethod
+    def _snapshot_digest(inventory: dict[str, Any]) -> str:
+        return hashlib.sha256(HomeAssistantAdminAdapter._snapshot_bytes(inventory)).hexdigest()
 
     @staticmethod
     def _household_page(

@@ -356,6 +356,7 @@ class TelegramIngressWorker:
         self._active_lock = Lock()
         self._active_reply: tuple[TelegramInboundMessage, str, MemoryAudience] | None = None
         self._observed_stops: set[int] = set()
+        self._stop_offset: int | None = None
 
     @staticmethod
     def _now() -> datetime:
@@ -398,10 +399,18 @@ class TelegramIngressWorker:
     def _poll_pending_stop(self) -> None:
         with self._active_lock:
             active = self._active_reply
+            offset = self._stop_offset
         if active is None:
             return
         current, principal_id, audience = active
-        offset = self._store.next_offset()
+        if offset is None:
+            # The ordered worker cannot acknowledge this active message until
+            # the core returns. Keep the durable floor, including older gaps.
+            offset = self._store.next_offset()
+            with self._active_lock:
+                if self._active_reply is not active:
+                    return
+                self._stop_offset = offset
         provider = self._provider
         updates = (
             provider.poll_control(offset=offset)
@@ -415,7 +424,7 @@ class TelegramIngressWorker:
             # Prevent moving on to another ordinary message during this control
             # call. The current provider request itself may still finish.
             with self._active_lock:
-                if self._active_reply != active:
+                if self._active_reply is not active:
                     return
                 if message.update_id in self._observed_stops:
                     continue
@@ -474,12 +483,14 @@ class TelegramIngressWorker:
         self, message: TelegramInboundMessage, *, principal_id: str, audience: MemoryAudience,
     ) -> TelegramCoreReply:
         with self._active_lock:
+            self._stop_offset = None
             self._active_reply = (message, principal_id, audience)
         try:
             return self._respond_core(message, principal_id=principal_id, audience=audience)
         finally:
             with self._active_lock:
                 self._active_reply = None
+                self._stop_offset = None
 
     def _respond_core(
         self,

@@ -12,7 +12,7 @@ import hashlib
 
 from eva.contracts.canonical_json import canonical_sha256
 from eva.contracts.identity import IdentityPack, IdentityPackDraft
-from eva.application.identity_drafts import identity_presentation_diff
+from eva.application.identity_drafts import IdentityPresentationDifference, identity_presentation_diff
 
 
 MAX_SOUL_BYTES = 8 * 1024
@@ -138,6 +138,13 @@ def soul_markdown_to_draft(
 ) -> IdentityPackDraft:
     """Create a bound staged preview; this never writes or activates a pack."""
 
+    return soul_markdown_preview(markdown, draft_id=draft_id, base=base)[0]
+
+
+def soul_markdown_preview(
+    markdown: str, *, draft_id: str, base: IdentityPack,
+) -> tuple[IdentityPackDraft, tuple[IdentityPresentationDifference, ...]]:
+    """Return the exact differences used to admit this staged draft."""
     try:
         draft = IdentityPackDraft.model_validate(
             {
@@ -152,9 +159,10 @@ def soul_markdown_to_draft(
                 "presentation": _presentation(markdown, base=base),
             }
         )
-        if not identity_presentation_diff(draft, base):
+        differences = identity_presentation_diff(draft, base)
+        if not differences:
             raise SoulMarkdownError("SOUL.md verandert de huidige identiteit niet")
-        return draft
+        return draft, differences
     except (TypeError, ValueError) as error:
         if isinstance(error, SoulMarkdownError):
             raise
@@ -168,5 +176,6 @@ __all__ = [
     "SoulMarkdownError",
     "identity_to_soul_markdown",
     "soul_markdown_sha256",
+    "soul_markdown_preview",
     "soul_markdown_to_draft",
 ]

@@ -39,6 +39,7 @@ from eva.adapters.connectors.telegram import (
 )
 from eva.adapters.objects.identity_verifier import load_current_identity_pack
 from eva.application.task_runtime import engine as _appliance_engine
+from eva.operations.appliance_hardware import describe_host, host_capacity as _host_capacity
 from eva.application.appliance_setup import (
     CHARACTER_PRESETS,
     DASHBOARD_DOCUMENT_PATHS,
@@ -71,7 +72,7 @@ from eva.operations.character_examples import GROUNDING_RULE, build_example_resp
 from eva.operations.appliance_family_calendar_setup import home_assistant_connection_inputs, update_family_calendar_env
 from eva.operations.appliance_database_layout import database_layout
 from eva.operations.appliance_memory import hindsight_allocator_env, postgres_cache_mb
-from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon
+from eva.operations.appliance_fastpath import ApplianceFastPathEngine, LocalDutchWakeWordDaemon, SpeechClip
 from eva.operations.voice_speaker_routing import (
     begin_speaker_probe, bind_live_call_client, clear_live_speaker_match, finish_speaker_probe, prepare_shared_voice_core_turn,
     record_live_speaker_match, recent_live_speaker_match, live_codex_reply, start_async_speaker_probe,
@@ -90,7 +91,7 @@ from eva.operations.appliance_realtime_voice import (
     RealtimeVoiceHub,
     VALID_REALTIME_MODELS,
     resolve_language_profile,
-    synthesize_neural_dutch_mp3,
+    SpeechSynthesisBusy, synthesize_neural_dutch_mp3,
 )
 from eva.operations.installer_identity_lifecycle import InstallerIdentityLifecycle
 from eva.operations.installer_identity_storage import (
@@ -317,57 +318,15 @@ def _detect_lan_ipv4s() -> list[str]:
     return list(res_ips)
 
 
-def _host_capacity() -> tuple[int, float]:
-    cpu_count = os.cpu_count() or 2
-    ram_gib = 8.0
-    meminfo = Path("/proc/meminfo")
-    if meminfo.is_file():
-        try:
-            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("MemTotal:"):
-                    kb = int(line.split()[1])
-                    ram_gib = round(kb / (1024 * 1024), 1)
-                    break
-        except (OSError, ValueError, IndexError):
-            pass
-    return cpu_count, ram_gib
-
-
 def _detect_host_hardware() -> dict[str, Any]:
-    cpu_count, ram_gib = _host_capacity()
-    disk_free_gib = 50.0
-    try:
-        usage = shutil.disk_usage("/")
-        disk_free_gib = round(usage.free / (1024**3), 1)
-    except OSError:
-        pass
-    import platform
-
-    raw_machine = platform.machine().lower()
-    arch = "arm64" if raw_machine in {"aarch64", "arm64"} else "amd64"
-    recommended = recommend_hardware_tier(ram_gib, cpu_count)
-    return {
-        "architecture": arch,
-        "cpu_count": cpu_count,
-        "ram_gib": ram_gib,
-        "disk_free_gib": disk_free_gib,
-        "recommended_tier": recommended,
-        "hostname": socket.gethostname(),
-        "lan_ips": _detect_lan_ipv4s(),
-    }
+    return describe_host(_detect_lan_ipv4s)
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
     if not path.is_file():
-        return values
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        values[key.strip()] = value.strip()
-    return values
+        return {}
+    from eva.adapters.local_tokenizer import native_text
+    return native_text().runtime_settings(path.read_text(encoding="utf-8"), "installer")
 
 
 def _write_env_file(path: Path, values: Mapping[str, str]) -> None:
@@ -404,6 +363,16 @@ class _TelegramMagicLinkSession:
 _PAIRED_OWNER_FORMS = frozenset({"owner_pocket", "owner_browser"})
 _SESSION_FORMS = _PAIRED_OWNER_FORMS | {"main_display"}
 _PAIRED_SESSION_GRANT = re.compile(r"aps_[0-9a-f]{32}")
+
+
+@dataclass(frozen=True, slots=True)
+class _StageSources:
+    """One screen refresh only. Never reuse this metadata for a new request."""
+
+    primary_origin: str
+    lan_ips: list[str]
+    ha_health: str
+    services: list[dict[str, Any]] | None
 
 
 @dataclass(frozen=True)
@@ -558,30 +527,35 @@ class ApplianceSetupService:
                 pass
             # Boot may heal services already installed. Only an explicit updater
             # may admit or activate a different source version.
-            env_txt = (self.runtime_root / "runtime.env").read_text(encoding="utf-8", errors="ignore")
-            worker_enabled = "EVA_DELEGATED_WORK_ENABLED=true" in env_txt
-            if not contracts_repaired:
-                # Give an already-starting `eva2-local-core.service` time to finish importing before restarting
-                wait_until = time.monotonic() + 26.0
-                while time.monotonic() < wait_until:
-                    if self._runtime_health().get("core_ready"):
+            settings = _parse_env_file(self.runtime_root / "runtime.env")
+            core = "eva2-local-core.service"
+            worker = "eva2-local-worker.service"
+
+            def running(unit: str) -> bool:
+                return (self._run(["systemctl", "is-active", unit]).stdout or "").strip() in {"active", "activating"}
+
+            def restart(unit: str) -> None:
+                for command in ("reset-failed", "restart"):
+                    self._run(["sudo", "-n", "systemctl", command, unit])
+
+            # A cold boot under memory pressure can take over 30 s. Poll only
+            # Core. The dashboard, Telegram and Hindsight have separate health checks.
+            restart_core = contracts_repaired
+            if not restart_core:
+                deadline = time.monotonic() + 90
+                while True:
+                    status, body = self._http_get_json(f"{self.core_base_url}/readyz")
+                    if status == 200 and body and body.get("ready"):
                         break
-                    act = self._run(["systemctl", "is-active", "eva2-local-core.service"])
-                    if (act.stdout or "").strip() not in {"active", "activating"}:
+                    if time.monotonic() >= deadline or not running(core):
+                        restart_core = True
                         break
                     time.sleep(2.0)
-            health = self._runtime_health()
-            if contracts_repaired or not health.get("core_ready"):
-                self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-core.service"])
-                self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"])
-                self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-core.service"])
-                if worker_enabled:
-                    self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
-            elif worker_enabled:
-                w_act = self._run(["systemctl", "is-active", "eva2-local-worker.service"])
-                if (w_act.stdout or "").strip() not in {"active", "activating"}:
-                    self._run(["sudo", "-n", "systemctl", "reset-failed", "eva2-local-worker.service"])
-                    self._run(["sudo", "-n", "systemctl", "restart", "eva2-local-worker.service"])
+            if restart_core:
+                restart(core)
+            if settings.get("EVA_DELEGATED_WORK_ENABLED") == "true" and (restart_core or not running(worker)):
+                restart(worker)
+
         except Exception:
             pass
 
@@ -2166,9 +2140,11 @@ class ApplianceSetupService:
     # Contact Hub: Eva Pocket / HoloStage QR, Live Chat Test & Streaming Proxy
     # ------------------------------------------------------------------
 
-    def _preferred_lan_origin(self, base_origin: str | None) -> tuple[str, list[str]]:
-        lan_ips = _detect_lan_ipv4s()
-        hostname = socket.gethostname()
+    def _preferred_lan_origin(
+        self, base_origin: str | None, *, hardware: dict[str, Any] | None = None,
+    ) -> tuple[str, list[str]]:
+        lan_ips = hardware["lan_ips"] if hardware is not None else _detect_lan_ipv4s()
+        hostname = hardware["hostname"] if hardware is not None else socket.gethostname()
         port = 8765
         scheme = "http"
         req_host = ""
@@ -2431,8 +2407,12 @@ class ApplianceSetupService:
         if len(text.encode("utf-8")) > 4096:
             raise ApplianceSetupError("Dit bericht is te lang. Ik heb niets verstuurd.")
 
+        path, body = _appliance_engine().setup_turn(text, "owner", None, None, False)
+        return self._owner_contact(path, body)
+
+    def _owner_contact(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         t0 = time.monotonic()
-        status_code, _, stream_or_bytes = self._stream_core_reply('/internal/v1/dashboard/conversation/respond', {'text': text}, ascii_only=True)
+        status_code, _, stream_or_bytes = self._stream_core_reply(path, body, ascii_only=True)
         try:
             result = read_core_reply(status_code, stream_or_bytes, replace_invalid_utf8=False)
             if status_code != 200:
@@ -2449,7 +2429,7 @@ class ApplianceSetupService:
                     error_code=PROVIDER_RATE_LIMITED if code == PROVIDER_RATE_LIMITED else None,
                 )
             if result.text:
-                return {"ok": True, "prompt": text, "reply_text": result.text,
+                return {"ok": True, "prompt": body["text"], "reply_text": result.text,
                         "provider": result.provider, "latency_ms": max(1, round((time.monotonic() - t0) * 1000))}
         except (OSError, http.client.HTTPException):
             pass
@@ -3153,11 +3133,11 @@ class ApplianceSetupService:
             return {"household": household, "eva": {"display_name": character.get("display_name", "Eva")},
                     "ai_ready": ai_ready, "core_ready": bool(runtime_health.get("core_ready", False))}
 
-        primary_origin, all_origins = self._preferred_lan_origin(base_origin)
+        hw_info = _detect_host_hardware()
+        primary_origin, all_origins = self._preferred_lan_origin(base_origin, hardware=hw_info)
         welcomes_raw = _read_json_if_present(self._member_welcomes_path()) or {"records": []}
         welcome_summaries = native.stage_welcomes(welcomes_raw.get("records") or [], int(time.time()))
 
-        hw_info = _detect_host_hardware()
         tg_poll = self.poll_telegram_magic_link()
 
         from eva.operations.wall_dashboard_boards import get_stage_now_playing_cached
@@ -3168,12 +3148,16 @@ class ApplianceSetupService:
              "pinned_note": {"text": "", "for_whom": "Gezin", "updated_at": ""}}
             if is_guest_stage else self._integration_hub().get_family_board()
         )
+        sources = _StageSources(
+            primary_origin, hw_info["lan_ips"], self._probe_ha_health_cached(),
+            None if is_guest_stage else self._integration_hub().list_services(),
+        )
         return {
             **native.install_status(
                 state, runtime_health, ai_ready, tg_poll,
                 (self._secrets_dir() / "telegram-bot-token").is_file(),
                 (self._secrets_dir() / "home-assistant-token").is_file(),
-                self._probe_ha_health_cached(), self._probe_local_ha_reachable(),
+                sources.ha_health, self._probe_local_ha_reachable(),
             ),
             "primary_origin": primary_origin,
             "lan_origins": all_origins,
@@ -3185,15 +3169,15 @@ class ApplianceSetupService:
             "spatial_cards": [] if is_guest_stage else self._integration_hub().list_spatial_cards(),
             "family_board": board,
             "integrations": {
-                "services": [] if is_guest_stage else self._integration_hub().list_services(),
+                "services": sources.services if sources.services is not None else [],
                 "capabilities": [] if is_guest_stage else self._integration_hub().list_capabilities(),
                 "knowledge_bank": [] if is_guest_stage else self._integration_hub().list_knowledge_bank_items(),
                 "pending_request": None if is_guest_stage else self._integration_hub().get_pending_connection(),
                 "unifi_detected": {} if is_guest_stage else self._probe_local_unifi_cached(),
             },
             "realtime_voice": self._realtime_voice_status(state, codex_status),
-            "main_display": self._main_display_status(state, base_origin=base_origin),
-            "modules": self.build_modules_catalog_snapshot(state, base_origin=base_origin),
+            "main_display": self._main_display_status(state, sources=sources),
+            "modules": self.build_modules_catalog_snapshot(state, sources=sources),
             "eva": native.setup_eva(character, hh_view, CHARACTER_PRESETS, None),
             "household": household,
             "discovered_devices": devices[:24], "member_welcomes": welcome_summaries, "device_grants": self._device_grants_list(),
@@ -3229,24 +3213,22 @@ class ApplianceSetupService:
         *,
         audience_mode: str = "owner",
         member_id: str | None = None,
+        speaker_match: dict[str, Any] | None = None,
     ) -> tuple[str | None, str | None]:
         try:
             clean_txt = prompt_text.strip()
-            if len(clean_txt.encode("utf-8")) > 4096:
-                return "Dit bericht is te lang. Ik heb niets verstuurd.", "message_too_long"
             if not clean_txt:
                 return None, None
+            path, body = _appliance_engine().setup_turn(
+                clean_txt, audience_mode, member_id, speaker_match, False
+            )
+            # Count the complete prompt, including any verified speaker prefix.
+            if len(body["text"].encode("utf-8")) > 4096:
+                return "Dit bericht is te lang. Ik heb niets verstuurd.", "message_too_long"
             if audience_mode == "owner":
-                res = self.test_live_contact({"text": clean_txt})
-                reply = str(res.get("reply_text") or "").strip()
-                return (spoken_result(reply, res.get("provider")) if reply else None), None
-            req_body: dict[str, Any] = {
-                "text": clean_txt,
-                "audience_mode": audience_mode,
-            }
-            if member_id:
-                req_body["member_id"] = member_id
-            status_code, _, stream_or_bytes = self._stream_core_reply('/internal/v1/dashboard/conversation/room-respond', req_body, ascii_only=False)
+                res = self._owner_contact(path, body)
+                return spoken_result(res["reply_text"], res["provider"]), None
+            status_code, _, stream_or_bytes = self._stream_core_reply(path, body, ascii_only=False)
             # This room path historically accepts buffered Core responses as well.
             result = read_core_reply(status_code, stream_or_bytes, allow_buffered=True)
             if status_code != 200:
@@ -3262,6 +3244,13 @@ class ApplianceSetupService:
     def _observe_speaker_pcm_if_valid(self, audio_pcm_b64: str) -> dict[str, Any] | None:
         try:
             pcm = base64.b64decode((audio_pcm_b64 or "").strip(), validate=True)
+        except ValueError:
+            return None
+        return self._observe_verified_speaker_pcm(pcm)
+
+    def _observe_verified_speaker_pcm(self, pcm: bytes) -> dict[str, Any] | None:
+        """Both strict decoders share the sample, platform and enrollment checks."""
+        try:
             if not 6400 <= len(pcm) <= 320_000 or len(pcm) % 2:
                 return None
             if os.name == "nt":
@@ -3429,10 +3418,10 @@ class ApplianceSetupService:
         return self._secrets_dir() / "household-voice-token"
 
     def _best_eva_lan_url_for_ha(
-        self, ha_url: str = "", *, base_origin: str | None = None
+        self, ha_url: str = "", *, base_origin: str | None = None, sources: _StageSources | None = None,
     ) -> str:
         """Determine the exact root `http://<lan-ip>:8765` URL reachable from Home Assistant (`path == ''`)."""
-        primary_origin, _ = self._preferred_lan_origin(base_origin)
+        primary_origin = sources.primary_origin if sources else self._preferred_lan_origin(base_origin)[0]
         parsed_orig = urlsplit(primary_origin)
         port = parsed_orig.port or 8765
         if ha_url:
@@ -3451,7 +3440,7 @@ class ApplianceSetupService:
                             return f"http://{local_ip}:{port}"
             except OSError:
                 pass
-        lan_ips = _detect_lan_ipv4s()
+        lan_ips = sources.lan_ips if sources else _detect_lan_ipv4s()
         if lan_ips and parsed_orig.hostname in {"127.0.0.1", "localhost", None}:
             return f"http://{lan_ips[0]}:{port}"
         host = parsed_orig.hostname or "127.0.0.1"
@@ -3878,14 +3867,15 @@ class ApplianceSetupService:
         }
 
     def build_modules_catalog_snapshot(
-        self, state: Mapping[str, Any], *, base_origin: str | None = None
+        self, state: Mapping[str, Any], *, base_origin: str | None = None, sources: _StageSources | None = None,
     ) -> dict[str, Any]:
         """Build unified 6-module status + Home Assistant 'Hey Eva' status for Wizard, Stage & AI tools."""
         mods = state.get("modules") or {}
         secrets_dir = self._secrets_dir()
         ha_tok_ok = (secrets_dir / "home-assistant-token").is_file()
         ha_ready = bool(mods.get("smart_home", {}).get("enabled") and ha_tok_ok)
-        ha_health = self._probe_ha_health_cached() if ha_ready else "unconfigured"
+        ha_health = (sources.ha_health if sources else self._probe_ha_health_cached()) if ha_ready else "unconfigured"
+        services = sources.services if sources else None
         tg_ok = bool(mods.get("telegram", {}).get("enabled") and (secrets_dir / "telegram-bot-token").is_file())
         mail_ok = bool(
             mods.get("mail", {}).get("enabled")
@@ -3893,7 +3883,7 @@ class ApplianceSetupService:
                 (secrets_dir / "eva-agentmail-api-key").is_file()
                 or any(
                     s.get("service_kind") == "email" and s.get("has_credential")
-                    for s in self._integration_hub().list_services()
+                    for s in (services if services is not None else self._integration_hub().list_services())
                 )
             )
         )
@@ -3901,7 +3891,7 @@ class ApplianceSetupService:
         pol_doc = _read_json_if_present(pol_path) if pol_path.is_file() else None
         ha_url = str(mods.get("smart_home", {}).get("url") or "")
         url = str((mods.get("voice") or {}).get("eva_voice_url") or "") or self._best_eva_lan_url_for_ha(
-            ha_url, base_origin=base_origin
+            ha_url, base_origin=base_origin, sources=sources
         )
         port = int(getattr(self, "wyoming_stt_port", 0) or os.environ.get("EVA_WYOMING_STT_PORT", "10310"))
         return _appliance_engine().setup_catalog(mods, MODULE_CATALOG, "stage", {
@@ -5063,12 +5053,17 @@ class ApplianceSetupService:
         )
 
         fast_hit = open_spatial_tab = navigate_url = None
-        if raw_text and not pure_local_preference and conjure_panel is None and not unknown_voice:
+        # A miss may already have contacted a tool. Never replay it for the same
+        # input and speaker. Re-evaluate only after a changed context or settings.
+        member_id = str((speaker_match or {}).get("member_id") or "")
+        shield = bool(snap_now["household"].get("guest_mode_active", False))
+        tried = quick == (speaker_nm, member_id) and not shield and not applied_changes
+        if raw_text and not tried and not pure_local_preference and conjure_panel is None and not unknown_voice:
             prev_fp_req = (self._integration_hub().get_pending_connection() or {}).get("requested_at")
             fast_hit = self._fastpath.try_fast_conversational_turn(
                 raw_text, owner_name=speaker_nm,
-                speaker_member_id=str((speaker_match or {}).get("member_id") or ""),
-                guest_mode=bool(snap_now["household"].get("guest_mode_active", False)), allow_home_assistant=not model_selects_home_action,
+                speaker_member_id=member_id, guest_mode=shield,
+                allow_home_assistant=not model_selects_home_action,
             )
             if fast_hit is not None and fast_hit.get("reply_text"):
                 reply_text = str(fast_hit["reply_text"])
@@ -5078,29 +5073,19 @@ class ApplianceSetupService:
                 pend_fp_after = self._integration_hub().get_pending_connection()
                 if pend_fp_after and pend_fp_after.get("requested_at") != prev_fp_req:
                     conjure_panel, conjure_preset = "integrations", str(pend_fp_after.get("service_kind") or "auto")
-                if not bool(snap_now["household"].get("guest_mode_active", False)):
+                if not shield:
                     self.record_stage_activity()
 
         core_error_detail: str | None = None
         if not reply_text and raw_text and snap_now["core_ready"] and not pure_local_preference:
             pend_before = self._integration_hub().get_pending_connection()
             prev_req_at = (pend_before or {}).get("requested_at")
-            guest_shield_now = bool(snap_now["household"].get("guest_mode_active", False))
             aud_mode, aud_member_id = self._resolve_living_turn_audience(
-                speaker_match if isinstance(speaker_match, Mapping) else None,
-                guest_mode_active=guest_shield_now,
-                shared_wall=("wand" in turn_channel.lower()),
+                speaker_match, guest_mode_active=shield, shared_wall=shared_wall_turn,
             )
-            _, turn_body = native.setup_turn(raw_text, aud_mode, aud_member_id, speaker_match, False)
-            core_prompt = turn_body["text"]
-            if aud_mode == "owner":
-                reply_text, core_error_detail = self._try_core_conversation_turn(core_prompt)
-            else:
-                reply_text, core_error_detail = self._try_core_conversation_turn(
-                    core_prompt,
-                    audience_mode=aud_mode,
-                    member_id=aud_member_id,
-                )
+            reply_text, core_error_detail = self._try_core_conversation_turn(
+                raw_text, audience_mode=aud_mode, member_id=aud_member_id, speaker_match=speaker_match,
+            )
             # If Eva's model invoked `request_owner_connection` during this turn, auto-open the exact tab on the 3D stage!
             pend_after = self._integration_hub().get_pending_connection()
             if pend_after and pend_after.get("requested_at") != prev_req_at:
@@ -5252,7 +5237,10 @@ class ApplianceSetupService:
         )
 
         # 1. Primary: Neural female voice matched to the configured household language (<1ms from LRU RAM cache!)
-        neural = synthesize_neural_dutch_mp3(clean_text, language=lang_profile.code)
+        try:
+            neural = synthesize_neural_dutch_mp3(clean_text, language=lang_profile.code)
+        except SpeechSynthesisBusy:
+            return None  # A pending local render must not start another cloud request.
         if neural is not None:
             return neural
 
@@ -5535,24 +5523,20 @@ class ApplianceSetupService:
         lang_profile = resolve_language_profile(
             str(self._load_state().get("profile", {}).get("language") or "nl-NL")
         )
+        clip = SpeechClip(pcm_b64)
         res = self._wake_daemon.check_pcm16_b64(
-            pcm_b64,
+            clip,
             language=lang_profile.short_code,
             initial_prompt=lang_profile.wake_prompt,
             prefix=payload.get("prefix") is True,
         )
         client_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "", str(payload.get("client_id") or "anon"))[:32] or "anon"
         if not self.dry_run_apply:
-            try:
-                from eva.operations.native_rust_bridge import peak_s16le
-                peak_val = peak_s16le(base64.b64decode(pcm_b64, validate=False))
-            except Exception:
-                peak_val = 0
             sr_val = int(payload.get("src_sample_rate") or 0)
             eng = str(res.get("engine") or "local")
             print(
                 f"Eva wake-check engine={eng} client={client_tag} detected={bool(res.get('detected'))} "
-                f"peak={peak_val} sr={sr_val} latency_ms={res.get('latency_ms', 0)} b64_len={len(pcm_b64)}",
+                f"peak={clip.peak} sr={sr_val} latency_ms={res.get('latency_ms', 0)} b64_len={len(pcm_b64)}",
                 flush=True,
             )
         if res.get("detected"):
@@ -5569,19 +5553,21 @@ class ApplianceSetupService:
         return {"ok": True}
 
     def transcribe_speech_audio(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Transcribe a short Dutch speech utterance offline via local Vosk NL (`0` cloud tokens)."""
+        """Decode a local turn once for transcription, peak and speaker verification."""
+        if len(payload) == 1 and payload.get("prepare") is True:
+            if not self.dry_run_apply:
+                self._wake_daemon.prepare_transcription()
+            return {"ok": True}
         pcm_b64 = str(payload.get("audio_pcm_b64") or "")
-        res = self._wake_daemon.transcribe_pcm16_b64(pcm_b64)
+        clip = SpeechClip(pcm_b64)
+        res = self._wake_daemon.transcribe_clip(clip)
         if not self.dry_run_apply:
             if res.get("transcript"):
-                start_async_speaker_probe(self, pcm_b64, client_id=payload.get("client_id"))
-            try:
-                from eva.operations.native_rust_bridge import peak_s16le
-                peak_val = peak_s16le(base64.b64decode(pcm_b64, validate=False))
-            except Exception:
-                peak_val = 0
+                start_async_speaker_probe(self, clip.speaker_input(), client_id=payload.get("client_id"))
             print(
-                f"Eva stt peak={peak_val} empty={not bool(res.get('transcript'))} "
+                f"Eva stt engine={res.get('engine', 'local')} peak={clip.peak} "
+                f"queue_ms={res.get('queue_ms', 0)} ready_ms={res.get('ready_ms', 0)} "
+                f"decode_ms={res.get('decode_ms', 0)} empty={not bool(res.get('transcript'))} "
                 f"latency_ms={res.get('latency_ms', 0)} b64_len={len(pcm_b64)}",
                 flush=True,
             )
@@ -5774,7 +5760,9 @@ class ApplianceSetupService:
         ca_cert_path = self.workspace / "lan-ca-cert.pem"
         return ca_cert_path.read_text(encoding="utf-8")
 
-    def _discover_ha_cameras_and_displays(self) -> dict[str, Any]:
+    def _discover_ha_cameras_and_displays(
+        self, services: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         now_m = time.monotonic()
         if self._ha_cam_cache is not None and (now_m - self._ha_cam_cache[0]) < 60.0:
             return self._ha_cam_cache[1]
@@ -5799,7 +5787,7 @@ class ApplianceSetupService:
         if not self.dry_run_apply:
             try:
                 hub = self._integration_hub()
-                for svc in hub.list_services():
+                for svc in services if services is not None else hub.list_services():
                     if svc.get("service_kind") == "unifi_protect" and svc.get("has_credential"):
                         sid = str(svc["service_id"])
                         summary = hub.execute_service(sid, "summary", {})
@@ -5875,11 +5863,13 @@ class ApplianceSetupService:
                 return fetched, (ct.split(";", 1)[0].strip() or "image/jpeg")
         return None, "image/jpeg"
 
-    def _main_display_status(self, state: Mapping[str, Any], *, base_origin: str | None = None) -> dict[str, Any]:
+    def _main_display_status(
+        self, state: Mapping[str, Any], *, base_origin: str | None = None, sources: _StageSources | None = None,
+    ) -> dict[str, Any]:
         md = dict(state.get("main_display") or {})
-        disc = self._discover_ha_cameras_and_displays()
-        lan_ips = _detect_lan_ipv4s()
-        primary_http, _ = self._preferred_lan_origin(base_origin)
+        disc = self._discover_ha_cameras_and_displays(sources.services if sources else None)
+        lan_ips = sources.lan_ips if sources else _detect_lan_ipv4s()
+        primary_http = sources.primary_origin if sources else self._preferred_lan_origin(base_origin)[0]
         return _appliance_engine().setup_screen(md, disc, lan_ips[0] if lan_ips else "127.0.0.1", primary_http)
 
     def save_main_display_config(

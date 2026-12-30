@@ -83,3 +83,46 @@ def test_unchecked_legacy_preference_can_be_inspected_but_not_inferred_after_com
     for purpose in ("owner_memory_view", "human_understanding"):
         assert c.reader.learning_source(replace(query, query_purpose=purpose),
             legacy.source_ref, legacy.evidence_ref, now=NOW) == before
+
+
+def test_recent_learning_resolves_every_day_proof_together(selected_private_case):
+    from sqlalchemy import event
+
+    c = selected_private_case
+    conv = f"dashboard:{c.binding}"
+    docs = []
+    for i in range(3):
+        message = f"batch-day-source:{i}:{c.owner}"
+        doc = replace(_document(message), tenant_id=c.reader._tenant,
+            installation_id=c.reader._installation, principal_id=str(c.owner),
+            conversation_id=conv, source_ref=message,
+            evidence_ref="conversation-reply:" + message, document_id=f"{conv}:exchange:{message}",
+            content="Synthetic day source",
+            occurred_at=(NOW-timedelta(days=1, seconds=i+1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            audience=MemoryAudience.private_person(principal_id=str(c.owner)),
+            project_id=None, retention_mode="dream")
+        exchange = complete_dream_exchange(c.engine, doc, now=NOW)
+        learned = build_human_understanding_document(exchange.turn, _learning_arguments(
+            kind="person_hypothesis", interpretation=f"Provisional adjustment {i}", review_at=None))
+        _retain_learning(c, learned)
+        docs.append(doc)
+    assert len(c.outbox.compact_day_sources(now=NOW)) == len(docs)
+    query = replace(c.query, project_id=None)
+    reads = []
+
+    def statement(conn, cursor, sql, params, context, many):
+        if sql.startswith("SELECT DISTINCT ON") and "eva_core.operational_events" in sql:
+            reads.append(sql)
+
+    event.listen(c.engine, "before_cursor_execute", statement)
+    try:
+        sources = c.reader.selected_private_sources(query, (), now=NOW)
+    finally:
+        event.remove(c.engine, "before_cursor_execute", statement)
+    assert len(reads) == 1
+    assert [s["source_ref"] for s in sources] == [d.source_ref for d in docs]
+    assert all(s["raw_state"] == "compacted" and s["text"] is None for s in sources)
+    assert "synthetic direct source" not in str(sources)
+    c.outbox.erase_content(principal_sha256=hashlib.sha256(str(c.owner).encode()).hexdigest(),
+        document_id=docs[1].document_id, operation_sha256="b4"*32, erased_at=NOW)
+    assert c.reader.selected_private_sources(query, (), now=NOW) == (sources[0], sources[2])

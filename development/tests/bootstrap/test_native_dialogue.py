@@ -312,7 +312,15 @@ def test_local_dashboard_final_commit_cannot_be_retried_as_stop_or_limit(case, e
     case.journal.ensure_running.assert_called_once_with(turn)
     case.journal.commit_reply.assert_called_once()
     assert case.journal.commit_reply.call_args.args[1].provider == "core:public-computation"
-    case.journal.model_usage.assert_not_called()
+    case.journal.model_usage.assert_called_once_with(turn)
+
+
+@pytest.mark.parametrize("text", ["Hoeveel is 12 plus 5?", "Welke datum is het over twee weken?"])
+def test_local_route_does_not_replace_a_previous_attempt(case, text):
+    turn = replace(TURN, conversation_id="dashboard:fixture", text=text)
+    case.journal.model_usage.return_value = DURABLE
+    assert case.run(turn) == ANSWER
+    case.model.assert_called_once()
 
 
 @pytest.mark.parametrize("text,local", [
@@ -336,3 +344,52 @@ def test_admitted_household_device_can_only_compute_numbers(case, text, local):
         assert reply.text == "Dat is 30."
         case.journal.ensure_running.assert_called_once_with(turn)
     case.journal.commit_reply.assert_called_once_with(turn, reply)
+
+
+def test_mocked_postgres_journal_retains_separate_admission_and_replay(case):
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+
+    journal = Mock(spec=PostgresConversationJournal)
+    journal.execution.return_value = nullcontext()
+    journal.committed_reply.return_value = ANSWER
+    case.runtime._journal.return_value = journal
+    assert case.run() == ANSWER
+    journal.admit.assert_called_once_with(TURN)
+    journal.committed_reply.assert_called_once_with(TURN)
+    journal.admit_or_replay.assert_not_called()
+    case.model.assert_not_called()
+
+
+def test_postgres_replay_uses_one_checked_snapshot_and_rejects_changed_ingress(case, monkeypatch):
+    from uuid import uuid4
+    from eva.adapters.postgres.conversation_journal import PostgresConversationJournal
+    from eva.adapters.postgres.operational_timeline import CheckpointConflict, TimelineScope
+
+    engine = Mock()
+    engine.url.get_backend_name.return_value = "postgresql"
+    journal = PostgresConversationJournal(engine, TimelineScope(uuid4(), uuid4()))
+    monkeypatch.setattr(journal, "execution", lambda turn: nullcontext())
+    case.runtime._journal.return_value = journal
+    timeline = journal._timeline = Mock()
+    assert journal.admit_or_replay(TURN) is None
+    timeline.load_with_events.assert_not_called()
+
+    # Even a repeated stop command first resolves its original durable reply.
+    turn = replace(TURN, text="/stop")
+    ingress = SimpleNamespace(event_type="INGRESS_COMMITTED", occurred_at=journal._timestamp(turn.occurred_at),
+                              payload={"data": journal._ingress_data(turn)})
+    reply = SimpleNamespace(event_type="REPLY_COMMITTED", occurred_at=journal._timestamp(ANSWER.generated_at),
+                            payload={"data": journal._reply_data(turn, ANSWER)})
+    timeline.create_thread.side_effect = CheckpointConflict
+    timeline.load_with_events.return_value = (Mock(), (ingress, reply))
+    assert case.run(turn) == ANSWER
+    timeline.load_with_events.assert_called_once_with(journal._thread_id(turn))
+    with pytest.raises(ConversationConflict, match="different ingress"):
+        case.run(TURN)
+    assert journal.commit_reply(turn, ANSWER) == ANSWER
+    with pytest.raises(ConversationConflict, match="different reply"):
+        journal.commit_reply(turn, replace(ANSWER, text="Anders."))
+    timeline.events.assert_not_called()
+    timeline.load.assert_not_called()
+    timeline.transition.assert_not_called()
+    case.model.assert_not_called()

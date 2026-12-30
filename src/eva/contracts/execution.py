@@ -10,8 +10,10 @@ from pydantic import Field, field_validator, model_validator
 
 from .base import (
     ContractModel,
+    EffectClass,
     Identifier,
     JsonValue,
+    PositiveInt32,
     Sha256,
     ShortText,
     Timestamp,
@@ -43,7 +45,7 @@ class ConsentGrant(Version1Contract):
     resource_scope: ResourceScope
     scoped_payload_sha256: Sha256 | None
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     reuse_policy: Literal["single_use", "until_expiry"]
     state: Literal["active", "consumed", "expired", "revoked", "superseded"]
     granted_at: Timestamp
@@ -80,15 +82,7 @@ class CapabilityManifest(Version1Contract):
     operation: Operation
     input_schema_sha256: Sha256
     output_schema_sha256: Sha256
-    effect_class: Literal[
-        "read",
-        "effect",
-        "confirmation_delivery_effect",
-        "outcome_delivery_effect",
-        "recovery_read",
-        "verification_read",
-        "breaker_probe_read",
-    ]
+    effect_class: EffectClass
     required_provider_scopes: list[ShortText] = Field(max_length=64)
     proof_floor: ShortText
     maximum_freshness_ms: int | None = Field(ge=0, le=86_400_000)
@@ -101,7 +95,7 @@ class CapabilityGrant(Version1Contract):
     grant_id: Identifier
     tenant_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     capability_id: Identifier
     connector_binding_id: Identifier
     operation: Operation
@@ -149,7 +143,7 @@ class ReadIntent(Version1Contract):
     contract: Literal["ReadIntent/v1"]
     read_intent_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     purpose: Literal[
         "business_read", "effect_reconcile", "effect_verify", "breaker_probe"
     ]
@@ -233,7 +227,7 @@ class EffectIntent(Version1Contract):
     contract: Literal["EffectIntent/v1"]
     effect_intent_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     plan_step_id: Identifier
     connector_binding_id: Identifier
     capability_id: Identifier
@@ -372,7 +366,7 @@ class DeliveryIntent(Version1Contract):
     delivery_id: Identifier
     effect_intent_id: Identifier
     episode_id: Identifier
-    generation: int = Field(ge=1, le=2_147_483_647)
+    generation: PositiveInt32
     role: Literal["confirmation_delivery", "outcome_delivery"]
     state: Literal[
         "prepared",
@@ -429,6 +423,19 @@ DeliveryProof = Annotated[
 ]
 
 
+def _validate_receipt_binding(
+    receipt: DeliveryReceipt | DeliveryReceiptV2, offer: DeliveryOffer | DeliveryOfferV2,
+) -> None:
+    if receipt.delivery_offer_sha256 != canonical_sha256(offer):
+        raise ValueError("delivery receipt must bind the selected offer bytes")
+    if receipt.delivery_id != offer.delivery_id:
+        raise ValueError("delivery receipt and selected offer identify another delivery")
+    if receipt.content_sha256 != offer.content_sha256:
+        raise ValueError("delivery receipt content differs from the selected offer")
+    if receipt.wire_sha256 != offer.wire_sha256:
+        raise ValueError("delivery receipt wire bytes differ from the selected offer")
+
+
 class DeliveryReceipt(Version1Contract):
     contract: Literal["DeliveryReceipt/v1"]
     delivery_receipt_id: Identifier
@@ -457,18 +464,7 @@ class DeliveryReceipt(Version1Contract):
     def validate_against_offer(self, offer: DeliveryOffer) -> None:
         """Apply the cross-contract proof binding required by the delivery host."""
 
-        if self.delivery_offer_sha256 != canonical_sha256(offer):
-            raise ValueError("delivery receipt must bind the selected offer bytes")
-        if self.delivery_id != offer.delivery_id:
-            raise ValueError(
-                "delivery receipt and selected offer identify another delivery"
-            )
-        if self.content_sha256 != offer.content_sha256:
-            raise ValueError("delivery receipt content differs from the selected offer")
-        if self.wire_sha256 != offer.wire_sha256:
-            raise ValueError(
-                "delivery receipt wire bytes differ from the selected offer"
-            )
+        _validate_receipt_binding(self, offer)
         if self.proof.mode != offer.proof.mode:
             raise ValueError(
                 "delivery receipt proof mode differs from the selected offer"
@@ -586,18 +582,7 @@ class DeliveryReceiptV2(Version2Contract):
         if not isinstance(offer, DeliveryOfferV2):
             raise TypeError("DeliveryReceipt/v2 requires DeliveryOffer/v2")
         offer.validate_against_ingress(ingress)
-        if self.delivery_offer_sha256 != canonical_sha256(offer):
-            raise ValueError("delivery receipt must bind the selected offer bytes")
-        if self.delivery_id != offer.delivery_id:
-            raise ValueError(
-                "delivery receipt and selected offer identify another delivery"
-            )
-        if self.content_sha256 != offer.content_sha256:
-            raise ValueError("delivery receipt content differs from the selected offer")
-        if self.wire_sha256 != offer.wire_sha256:
-            raise ValueError(
-                "delivery receipt wire bytes differ from the selected offer"
-            )
+        _validate_receipt_binding(self, offer)
         if not offer.offered_at <= self.accepted_at <= offer.expires_at:
             raise ValueError("delivery receipt falls outside the selected offer window")
 

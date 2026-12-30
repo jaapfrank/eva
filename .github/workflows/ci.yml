@@ -244,6 +244,7 @@ jobs:
           # The channel fixture owns its migration cycle. The first pytest
           # process must finish its session downgrade before this one starts.
           .venv-ci/bin/python -m pytest -q development/tests/postgres/test_private_channel_continuity.py
+          .venv-ci/bin/python -m pytest -q development/tests/postgres/test_recent_private_exchanges.py
           .venv-ci/bin/python -m pytest -q development/tests/postgres/test_preference_sources.py
           .venv-ci/bin/python -m pytest -q development/tests/postgres/test_outcome_practice.py development/tests/postgres/test_revisit_sources.py
           # Each module uses its own disposable database for this migration cycle.
@@ -428,6 +429,16 @@ jobs:
             development/tests/operations/test_briefing_idle_source.py \
             development/tests/operations/test_vault_calendar_read.py \
             development/tests/operations/test_calendar_read_budget.py \
+            development/tests/api/test_api_rules.py \
+            development/tests/application/test_sensory_claim_rules.py \
+            development/tests/bootstrap/test_day_reference_batch.py \
+            development/tests/connectors/test_camera_snapshot_storage.py \
+            development/tests/connectors/test_home_assistant_{current_reads,retained_state}.py \
+            development/tests/contract/test_shared_rules.py \
+            development/tests/model/test_{cold_model_phase,optional_backend_lifecycle}.py \
+            development/tests/operations/test_{boot_recovery,calendar_facts,display_request_reuse,model_bytecode_install}.py \
+            development/tests/postgres/test_{action_chain_transitions,durable_goal_store}.py \
+            development/tests/projection/test_hindsight_transport.py \
             development/tests/connectors/test_home_assistant_page_cost.py \
             development/tests/application/test_holostage_vision_copilot.py \
             development/tests/domain \

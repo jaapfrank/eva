@@ -216,7 +216,8 @@ fn previous_question(item: &Obj<'_>, raw: &str) -> PyResult<bool> {
         && closed_request(question))
 }
 
-fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
+#[pyfunction(name = "prompt_needs_context")]
+pub(crate) fn needs_context(recent: &Obj<'_>) -> PyResult<bool> {
     let mut pending = false;
     for (index, item) in recent.try_iter()?.enumerate() {
         let item = item?;

@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterator
 from fastapi import BackgroundTasks
 from fastapi.responses import StreamingResponse
 from eva.application.conversation_receipt import RECEIVED_INPUT_TEXT
+from eva.adapters.local_tokenizer import native_text
 from eva.adapters.model.contracts import ConversationModelRateLimited
 
 from eva.adapters.api.dashboard_agentmail_client import AGENTMAIL_REVIEW_CLIENT
@@ -184,12 +185,7 @@ stop.addEventListener('click',async()=>{
 
 
 def grounded_reply_wire(reply: GroundedReply, *, buffered_dashboard: bool = False) -> dict[str, Any]:
-    contract = "EvaDashboardGroundedReply/v1" if buffered_dashboard else "EvaInternalGroundedReply/v1"
-    return {"contract": contract, "conversation_id": reply.conversation_id,
-            "evidence_memory_ids": list(reply.evidence_memory_ids), "generated_at": reply.generated_at,
-            "message_id": reply.message_id, "provider": reply.provider,
-            "text": reply.text, "text_sha256": reply.text_sha256,
-            **({"response_mode": "silent"} if not buffered_dashboard and reply.response_mode == "silent" else {})}
+    return native_text().api_reply(reply, buffered_dashboard)
 
 
 def room_observer(turn: ConversationTurn, member: str | None, settings: Callable[[], Any]) -> Callable[[], str | None]:
@@ -225,20 +221,39 @@ def schedule_reply_observation(
 
 def dashboard_stream_response(runtime: Any, text: str) -> StreamingResponse:
     """Stream the existing owner turn without a second call or client-owned scope."""
+    return _reply_stream(runtime, None, (), owner_text=text)
+
+
+def conversation_stream_response(
+    runtime: Any, turn: ConversationTurn, recent: tuple[RecentConversationMessage, ...], *,
+    observe_room: Callable[[], str | None] | None = None,
+) -> StreamingResponse:
+    return _reply_stream(runtime, turn, recent, observe_room=observe_room)
+
+
+def _reply_stream(
+    runtime: Any, turn: ConversationTurn | None, recent: tuple[RecentConversationMessage, ...], *,
+    owner_text: str | None = None, observe_room: Callable[[], str | None] | None = None,
+) -> StreamingResponse:
     queue: SimpleQueue[tuple[str, Any]] = SimpleQueue()
     tasks = BackgroundTasks()
+    owner = owner_text is not None
+    encode = native_text().api_stream_line
 
     def run() -> None:
-        turn = None
+        current = turn
         stage = "respond"
         try:
             with silent_completion_scope(), stream_conversation_text(lambda delta: queue.put(("delta", delta))):
-                turn, reply = runtime.dashboard_turn(text)
-            if not isinstance(turn, ConversationTurn) or not isinstance(reply, GroundedReply):
-                raise ValueError("owner conversation result is invalid")
+                if owner:
+                    current, reply = runtime.dashboard_turn(owner_text)
+                    if not isinstance(current, ConversationTurn) or not isinstance(reply, GroundedReply):
+                        raise ValueError("owner conversation result is invalid")
+                else:
+                    reply = runtime.respond(current, recent)
             queue.put(("final", reply))
             stage = "after_response"
-            runtime.after_response(turn, reply)
+            runtime.after_response(current, reply)
         except Exception as error:
             if stage == "respond":
                 queue.put(("error", "provider_rate_limited" if isinstance(error, ConversationModelRateLimited) else None))
@@ -249,76 +264,26 @@ def dashboard_stream_response(runtime: Any, text: str) -> StreamingResponse:
                     except Exception:
                         pass
             try:
-                # dashboard_turn can fail before returning its server-bound turn.
-                _record_stream_failure(error, turn if isinstance(turn, ConversationTurn) else None, stage)
+                # The owner call can fail before returning its server-bound turn.
+                _record_stream_failure(error, current if isinstance(current, ConversationTurn) else None, stage)
             except Exception:
-                pass  # The terminal stream record must survive a logging failure.
+                pass  # The terminal record must survive diagnostic failures.
 
     def events() -> Iterator[bytes]:
         start = time.perf_counter()
-        Thread(target=run, name="eva-owner-text-stream", daemon=True).start()
+        name = "eva-owner-text-stream" if owner else "eva-text-stream"
+        Thread(target=run, name=name, daemon=True).start()
         while True:
             kind, value = queue.get()
-            payload = ({"contract": "EvaTextDelta/v1", "text": value} if kind == "delta"
-                       else grounded_reply_wire(value) if kind == "final"
-                       else {"contract": "EvaTextStreamError/v1", **({"code": value} if value else {})})
-            line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
-            if kind == "final":
-                schedule_reply_observation(tasks, runtime, value, start)
-            yield line
-            if kind != "delta":
-                return
-
-    return StreamingResponse(events(), background=tasks, media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no", "X-Eva-Input-Receipt": RECEIVED_INPUT_TEXT})
-
-
-def conversation_stream_response(runtime: Any, turn: ConversationTurn,
-                                 recent: tuple[RecentConversationMessage, ...], *, observe_room: Callable[[], str | None] | None = None) -> StreamingResponse:
-    queue: SimpleQueue[tuple[str, Any]] = SimpleQueue()
-    tasks = BackgroundTasks()
-
-    def run() -> None:
-        stage = "respond"
-        try:
-            with silent_completion_scope(), stream_conversation_text(lambda delta: queue.put(("delta", delta))):
-                reply = runtime.respond(turn, recent)
-            queue.put(("final", reply))
-            stage = "after_response"
-            runtime.after_response(turn, reply)
-        except Exception as error:
-            # Preserve the terminal contract even if the diagnostic sink fails.
-            if stage == "respond":
-                queue.put(("error", "provider_rate_limited" if isinstance(error, ConversationModelRateLimited) else None))
-                obs_ledger = getattr(runtime, "_household_observation", None)
-                if obs_ledger is not None:
-                    try:
-                        obs_ledger.record_runtime_fault(critical=False)
-                    except Exception:
-                        pass
-            try:
-                _record_stream_failure(error, turn, stage)
-            except Exception:
-                pass
-
-    def events() -> Iterator[bytes]:
-        start = time.perf_counter()
-        Thread(target=run, name="eva-text-stream", daemon=True).start()
-        while True:
-            kind, value = queue.get()
-            payload = ({"contract": "EvaTextDelta/v1", "text": value} if kind == "delta"
-                       else grounded_reply_wire(value) if kind == "final"
-                       else {"contract": "EvaTextStreamError/v1", **({"code": value} if value else {})})
-            line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
-            if kind == "final" and observe_room:
+            line = encode(kind, value)
+            if kind == "final" and (owner or observe_room is not None):
                 schedule_reply_observation(tasks, runtime, value, start, room=observe_room)
             yield line
             if kind != "delta":
                 return
 
     return StreamingResponse(events(), background=tasks, media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no",
-                 "X-Eva-Input-Receipt": RECEIVED_INPUT_TEXT})
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no", "X-Eva-Input-Receipt": RECEIVED_INPUT_TEXT})
 
 
 __all__ = [

@@ -44,8 +44,9 @@ def parse_human_understanding_record(content: str, *, evidence_ref: str) -> dict
         payload = _record(json.loads(content[len(CONTENT_PREFIX):]))
     except (TypeError, json.JSONDecodeError):
         raise ValueError("learning source JSON differs") from None
-    if (content != CONTENT_PREFIX + canonical_json_bytes(payload).decode("utf-8")
-            or evidence_ref != EVIDENCE_PREFIX + canonical_sha256(payload)):
+    encoded = canonical_json_bytes(payload)
+    if (content != CONTENT_PREFIX + encoded.decode("utf-8")
+            or evidence_ref != EVIDENCE_PREFIX + hashlib.sha256(encoded).hexdigest()):
         raise ValueError("learning source bytes or evidence hash differ")
     return payload
 
@@ -75,7 +76,8 @@ def build_human_understanding_document(turn, arguments: dict[str, Any], *,
         **arguments, "version": version, "recorded_at": _timestamp(turn.occurred_at),
         "source_text_sha256": hashlib.sha256(turn.text.encode("utf-8")).hexdigest(),
     })
-    evidence_ref = EVIDENCE_PREFIX + canonical_sha256(payload)
+    encoded = canonical_json_bytes(payload)
+    evidence_ref = EVIDENCE_PREFIX + hashlib.sha256(encoded).hexdigest()
     return ConversationMemoryDocument(
         tenant_id=turn.tenant_id, installation_id=turn.installation_id,
         principal_id=turn.principal_id, conversation_id=turn.conversation_id,
@@ -83,7 +85,7 @@ def build_human_understanding_document(turn, arguments: dict[str, Any], *,
             tenant_id=turn.tenant_id, installation_id=turn.installation_id,
             principal_id=turn.principal_id, conversation_id=turn.conversation_id,
             source_ref=turn.message_id, evidence_ref=evidence_ref),
-        content=CONTENT_PREFIX + canonical_json_bytes(payload).decode("utf-8"),
+        content=CONTENT_PREFIX + encoded.decode("utf-8"),
         occurred_at=turn.occurred_at, source_ref=turn.message_id, evidence_ref=evidence_ref,
         privacy_class="confidential", trust="model_inference_unconfirmed",
         audience=turn.audience, project_id=turn.project_id, retention_until=retention_until,

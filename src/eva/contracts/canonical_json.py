@@ -17,14 +17,15 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 from .base import (
+    _CHECKED_JSON,
+    _NATIVE_JSON,
     JSON_SAFE_INTEGER_MAX,
     MAX_COLLECTION_ITEMS,
     MAX_CONTRACT_BYTES,
     MAX_NESTING_DEPTH,
-    _NATIVE_JSON,
-    _CHECKED_JSON,
     ContractModel,
     JsonValue,
+    _sorted_json_bytes,
     validate_json_value,
 )
 
@@ -119,8 +120,7 @@ def execution_json_bytes(value: object, *, context: str) -> bytes:
                          else "procedure input must contain JSON values only")
     validate(value)
     try:
-        return json.dumps(value, sort_keys=True, separators=(",", ":"),
-                          ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return _sorted_json_bytes(value)
     except (ValueError, UnicodeError, OverflowError) as error:
         if context == "program":
             raise
@@ -135,14 +135,12 @@ def canonical_json_bytes(value: BaseModel | JsonValue) -> bytes:
         )
         if native is not None:
             return native
+    return _reference_bytes(payload)
+
+
+def _reference_bytes(payload: JsonValue) -> bytes:
     validate_json_value(payload)
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    encoded = _sorted_json_bytes(payload)
     if len(encoded) > MAX_CONTRACT_BYTES:
         raise ValueError(f"canonical payload exceeds {MAX_CONTRACT_BYTES} bytes")
     return encoded
@@ -150,11 +148,13 @@ def canonical_json_bytes(value: BaseModel | JsonValue) -> bytes:
 
 def canonical_json_size(value: JsonValue) -> int:
     """Count wire bytes while retaining validation of every omitted field."""
+    if isinstance(value, BaseModel):
+        value = value.model_dump(mode="json")
     if _CHECKED_JSON is not None:
         size = _CHECKED_JSON.validated_size(value, MAX_CONTRACT_BYTES, MAX_NESTING_DEPTH)
         if size is not None:
             return size
-    return len(canonical_json_bytes(value))
+    return len(_reference_bytes(value))
 
 
 def canonical_sha256(value: BaseModel | JsonValue) -> str:

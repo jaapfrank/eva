@@ -39,7 +39,9 @@ class CameraInventory:
     discovered_at: str
 
 
-def discover_cameras(registry: list[dict], states: list[dict]) -> CameraInventory:
+def discover_cameras(
+    registry: list[dict], states: list[dict], *, labels: dict[str, str] | None = None,
+) -> CameraInventory:
     """Use exact device joins and source semantic types, never room/entity names.
 
     Multiple channels of a physical device are sampled once, smallest advertised
@@ -47,7 +49,7 @@ def discover_cameras(registry: list[dict], states: list[dict]) -> CameraInventor
     A 'camera' exposing a map with no camera-device triggers is not monitored.
     """
     return native_text().camera_inventory(
-        registry, states, CameraDevice, CameraInventory, canonical_sha256, datetime.now(UTC).isoformat(),
+        registry, states, CameraDevice, CameraInventory, canonical_sha256, datetime.now(UTC).isoformat(), labels,
     )
 
 
@@ -55,14 +57,14 @@ class HomeAssistantCameraDiscovery:
     def __init__(self, *, base_url: str, token: str):
         self._reader = HomeAssistantAdminAdapter(base_url=base_url, token=token)
 
-    def discover(self) -> CameraInventory:
+    def discover(self, *, labels: dict[str, str] | None = None) -> CameraInventory:
         # Reuse the authenticated registry transport, including its frame bounds.
         with self._reader._session() as socket:
             registry = self._reader._command(socket, 1, 'config/entity_registry/list')
             states = self._reader._command(socket, 2, 'get_states')
         if not isinstance(registry, list) or not isinstance(states, list):
             raise RuntimeError('camera discovery returned an invalid inventory')
-        return discover_cameras(registry, states)
+        return discover_cameras(registry, states, labels=labels)
 
 
 class CameraObservationSource:

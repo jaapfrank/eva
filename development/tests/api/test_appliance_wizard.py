@@ -3031,11 +3031,14 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
     # 3 & 4. Speaker match forwarded to Core (`[Stemherkenning deze spreekbeurt: ...]`)
     monkeypatch.setattr(svc, "_http_get_json", lambda _url: (200, {"ready": True}))
     captured_core_prompts: list[str] = []
-    monkeypatch.setattr(
-        svc,
-        "_try_core_conversation_turn",
-        lambda text: (captured_core_prompts.append(text) or ("Hoi Jaap, ik hoor dat jij het bent!", None)),
-    )
+
+    def owner_contact(path, body):
+        assert path == "/internal/v1/dashboard/conversation/respond"
+        assert set(body) == {"text"}
+        captured_core_prompts.append(body["text"])
+        return {"reply_text": "Hoi Jaap, ik hoor dat jij het bent!", "provider": "fixture"}
+
+    monkeypatch.setattr(svc, "_owner_contact", owner_contact)
     # A browser hint is not a voiceprint. Forward the current server observation
     # for the same device, even when the browser still has an older score.
     monkeypatch.setattr(svc, "_recent_live_speaker_match", lambda **kw: {
@@ -3059,7 +3062,7 @@ def test_geheugen_stem_en_runtime_20261201_end_to_end(tmp_path: Path, monkeypatc
         headers={"Origin": "http://127.0.0.1:8765"},
     )
     assert turn_resp.status_code == 200
-    assert captured_core_prompts
+    assert len(captured_core_prompts) == 1
     assert "SYNTHETIC_UNBOUND_CONTEXT" not in captured_core_prompts[-1]
     assert "Stemherkenning deze spreekbeurt: de huidige spreker is Jaap (99% stemmatch)" in captured_core_prompts[-1]
 
@@ -4234,7 +4237,9 @@ def test_stage_turn_reads_service_registry_only_for_connection_options(tmp_path,
             assert (hub.get_pending_connection() or {}).get("service_id") == "gezins_agenda"
             assert requests == [("/internal/v1/dashboard/conversation/respond", {"text": text})
                                 for text in (greeting, connect, connect_missing)]
-            assert (normal_reads, linked_reads, missing_reads) == (2, 2, 2)
+            # A normal refresh shares the integration listing with display discovery.
+            # Connection decisions still read before the turn and again after Core.
+            assert (normal_reads, linked_reads, missing_reads) == (1, 2, 2)
         finally:
             server.shutdown()
             worker.join(5)

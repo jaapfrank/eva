@@ -18,9 +18,14 @@ class CameraSnapshot:
     content_type: str
     data: bytes = field(repr=False)
     retrieved_at: datetime
+    _digest: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         data = self.data
+        # Freeze mutable provider buffers before validating and sharing a digest.
+        if type(data) is not bytes and len(data) <= 2_097_152:
+            data = bytes(data)
+            object.__setattr__(self, "data", data)
         valid = (
             (self.content_type == "image/jpeg" and data.startswith(b"\xff\xd8\xff"))
             or (self.content_type == "image/png" and data.startswith(b"\x89PNG\r\n\x1a\n"))
@@ -31,7 +36,9 @@ class CameraSnapshot:
 
     @property
     def sha256(self) -> str:
-        return hashlib.sha256(self.data).hexdigest()
+        if not self._digest:
+            object.__setattr__(self, "_digest", hashlib.sha256(self.data).hexdigest())
+        return self._digest
 
 
 class HomeAssistantCameraSource:

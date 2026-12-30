@@ -17,6 +17,29 @@ struct Input<'a> {
     check_pair: bool,
 }
 
+/// Decode canonical base64 into its final immutable Python allocation.
+/// A successful decode also certifies that the original string can go to the
+/// strict recognizer unchanged. Legacy MIME input is handled by the host.
+#[pyfunction]
+fn speech_pcm<'p>(py: Python<'p>, encoded: &str) -> PyResult<Bound<'p, PyBytes>> {
+    let invalid = || PyValueError::new_err("invalid speech audio");
+    if encoded.len() % 4 != 0 || encoded.len() > 853_336 {
+        return Err(invalid());
+    }
+    let padding = if encoded.ends_with("==") { 2 } else { usize::from(encoded.ends_with('=')) };
+    let size = encoded.len() / 4 * 3 - padding;
+    if size > 640_000 {
+        return Err(invalid());
+    }
+    PyBytes::new_with(py, size, |raw| {
+        let written = py.detach(|| STANDARD.decode_slice(encoded, raw)).map_err(|_| invalid())?;
+        if written != size {
+            return Err(invalid());
+        }
+        Ok(())
+    })
+}
+
 #[pyfunction]
 fn decoder_input<'p>(
     py: Python<'p>,
@@ -35,9 +58,9 @@ fn decoder_input<'p>(
     } else {
         req.initial_prompt.trim()
     };
-    let raw = STANDARD.decode(req.pcm_b64).map_err(|_| PyValueError::new_err("invalid speech audio"))?;
+    let raw = speech_pcm(py, req.pcm_b64)?;
     Ok((
-        PyBytes::new(py, &raw),
+        raw,
         full,
         req.check_pair,
         if lang.is_empty() { "nl".to_owned() } else { lang },
@@ -143,6 +166,7 @@ fn vosk_result(raw: &str, peak: u16) -> PyResult<(String, f64, bool)> {
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(speech_pcm, m)?)?;
     m.add_function(wrap_pyfunction!(decoder_input, m)?)?;
     m.add_function(wrap_pyfunction!(whisper_text, m)?)?;
     m.add_function(wrap_pyfunction!(preview_audio_valid, m)?)?;

@@ -110,7 +110,10 @@ class HousemateDevelopment:
             if current is None:
                 return None
             selection = current["selection"]
-            sources = self._sources(reader, private, now, selection["delta_refs"])
+            # A project-only selection cannot use a personal revision. Keep
+            # the authorization checks on both sides of the project read.
+            refs = selection["delta_refs"]
+            sources = self._sources(reader, private, now, refs) if refs else ()
             projects = self.selections.current_projects(selection["project_refs"], now=now)
             state = resolve_development(selection, owner_id=str(reader._owner), principals=principals,
                 sources=sources, projects=projects, now=now.strftime("%Y-%m-%dT%H:%M:%SZ"))

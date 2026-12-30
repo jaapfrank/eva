@@ -10,7 +10,7 @@ fn event_fields(d:&Obj<'_>)->PyResult<bool>{
     }
     Ok(true)
 }
-fn find_last<'p>(events:&Obj<'p>,kind:&str)->PyResult<Option<Obj<'p>>>{
+pub(super) fn find_last<'p>(events:&Obj<'p>,kind:&str)->PyResult<Option<Obj<'p>>>{
     for i in (0..events.len()?).rev(){
         let event=events.get_item(i)?;
         if event.getattr("event_type")?.eq(kind)?{return Ok(Some(event))}
@@ -43,13 +43,16 @@ fn sensor_household_event<'p>(row:&Obj<'p>,cls:&Obj<'p>)->PyResult<Obj<'p>>{
 fn sensor_prepared<'p>(events:&Obj<'p>,projection:bool)->PyResult<Obj<'p>>{
     let error=||PyRuntimeError::new_err("proactive expression preparation is missing");
     let row=find_last(events,"PROACTIVE_EXPRESSION_PREPARED")?.ok_or_else(error)?;
-    let data=get(&row.getattr("payload")?,"data")?;
+    checked_prepared(get(&row.getattr("payload")?,"data")?,projection)
+}
+pub(super) fn checked_prepared<'p>(data:Obj<'p>,projection:bool)->PyResult<Obj<'p>>{
+    let error=||PyRuntimeError::new_err("proactive expression preparation is missing");
     if !data.is_instance_of::<PyDict>() || !get(&data,"expression")?.extract::<&str>().is_ok_and(|s|!s.trim().is_empty())
         || !get(&data,"source_event_id")?.is_instance_of::<PyString>() || !get(&data,"urgency")?.is_exact_instance_of::<PyInt>(){
         return Err(error())
     }
     if !projection{return Ok(data)}
-    let result=PyDict::new(events.py());
+    let result=PyDict::new(data.py());
     for k in ["expression","source_event_id","urgency","expression_expires_at_epoch","expression_guard_sha256","private_contact"]{
         if data.contains(k)?{result.set_item(k,data.get_item(k)?)?;}
     }

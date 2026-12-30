@@ -232,28 +232,12 @@ def resolve_ha_connection(runtime_root: Path) -> tuple[str, str]:
     ha_url = os.environ.get("EVA_HOME_ASSISTANT_URL", "").strip()
     tok_file = os.environ.get("EVA_HOME_ASSISTANT_TOKEN_FILE", "").strip()
 
-    env_path = Path(runtime_root) / "runtime.env"
-    if (not ha_url or not tok_file) and env_path.is_file() and not env_path.is_symlink():
-        try:
-            for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                k = k.strip()
-                v = v.strip().strip('"').strip("'")
-                if k == "EVA_HOME_ASSISTANT_URL" and not ha_url:
-                    ha_url = v
-                elif k == "EVA_HOME_ASSISTANT_TOKEN_FILE" and not tok_file:
-                    tok_file = v
-        except OSError:
-            pass
-
-    if not tok_file:
-        default_tok = Path(runtime_root) / "secrets" / "home-assistant-token"
-        if default_tok.is_file():
-            tok_file = str(default_tok)
-
+    from eva.data_paths import ha_runtime_paths
+    try:
+        ha_url, tok_file = ha_runtime_paths(Path(runtime_root), ha_url, tok_file, camera=True)
+    except OSError:
+        if not tok_file:
+            tok_file = str(Path(runtime_root) / "secrets" / "home-assistant-token")
     if not ha_url or not tok_file:
         raise RuntimeError("Home Assistant is niet geconfigureerd voor live camerastreams.")
     parsed = urlsplit(ha_url)

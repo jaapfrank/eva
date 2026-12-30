@@ -271,3 +271,31 @@ def test_ambiguous_channel_switch_at_model_boundary(session, tmp_path, monkeypat
     after = prompt(target, continuity.with_private_continuity(runtime, target, both), excluded=titles[:1])
     assert titles[0] not in after and titles[1] in after
     assert "Vraag dan kort naar één onderscheidend kenmerk" in after
+
+
+def test_full_local_history_bounds_external_query_preserving_ties(session, monkeypatch):
+    case, runtime, turn, _ = session
+    seed(case, "older", seconds=18, conversation="voice:private")
+    seed(case, "tied", seconds=12, conversation="voice:private", content="Tie at oldest")
+    seed(case, "newer", seconds=11, conversation="voice:private", content="Still relevant")
+    local = tuple(RecentConversationMessage("user", f"local {i}", _time(12 - i)) for i in range(12))
+    read = case.reader.recent_channel_exchanges
+    calls = []
+
+    def observe(turn, **kwargs):
+        result = read(turn, **kwargs)
+        calls.append((kwargs.get("after"), len(result)))
+        return result
+
+    monkeypatch.setattr(case.reader, "recent_channel_exchanges", observe)
+    result = continuity.with_private_continuity(runtime, turn, local)
+    assert calls == [(NOW - timedelta(seconds=12), 1)]
+    assert "Still relevant" in result[0].text
+    assert result[1:] == local[1:]
+    # A shorter history still accepts older exchanges, including a tie.
+    result = continuity.with_private_continuity(runtime, turn, local[2:])
+    assert calls[-1] == (None, 2)
+    assert "Tie at oldest" in result[0].text and "Still relevant" in result[1].text
+    same = tuple(replace(item, occurred_at=turn.occurred_at) for item in local)
+    assert continuity.with_private_continuity(runtime, turn, same) == same
+    assert len(calls) == 2

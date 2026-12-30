@@ -16,9 +16,24 @@ fn allowed(value: &Obj<'_>, names: &[&str]) -> PyResult<bool> {
     }
     Ok(false)
 }
-fn deep<'p>(v: &Obj<'p>) -> PyResult<Obj<'p>> {
-    v.py().import("copy")?.call_method1("deepcopy", (v,))
+// A decoded state contains only JSON. Detach mutable containers, while
+// sharing immutable scalar objects and the fixed schema keys across reads.
+fn detached_attributes<'p>(attrs: &Obj<'p>) -> PyResult<Map<'p>> {
+    let source = attrs.cast::<PyDict>()?;
+    let out = source.copy()?;
+    for (key, value) in source.iter() {
+        if value.is_instance_of::<PyDict>() || value.is_instance_of::<PyList>() {
+            out.set_item(key, value.py().import("copy")?.call_method1("deepcopy", (value,))?)?;
+        }
+    }
+    Ok(out)
 }
+
+// Only these domains contribute names or membership to _metadata().
+fn affects_binding(id: &Obj<'_>) -> bool {
+    id.extract::<&str>().is_ok_and(|s| s.starts_with("light.") || s.starts_with("switch."))
+}
+
 #[pyfunction]
 fn ha_context_delta(ctx: &Obj<'_>, update: &Obj<'_>) -> PyResult<()> {
     let py = ctx.py();
@@ -45,23 +60,30 @@ fn ha_context_delta(ctx: &Obj<'_>, update: &Obj<'_>) -> PyResult<()> {
             let changed = timestamp(&compressed.get_item("lc")?)?;
             let lu = get(&compressed, "lu")?;
             let updated = if lu.is_truthy()? { timestamp(&lu)? } else { changed.clone() };
-            states.set_item(
-                &id,
-                row!(py,"entity_id"=>&id,"state"=>state,"attributes"=>deep(&attrs)?,
-                "last_changed"=>changed,"last_updated"=>updated),
-            )?;
-            ctx.setattr("_binding", py.None())?;
+            let row = PyDict::new(py);
+            row.set_item(pyo3::intern!(py, "entity_id"), &id)?;
+            row.set_item(pyo3::intern!(py, "state"), state)?;
+            row.set_item(pyo3::intern!(py, "attributes"), detached_attributes(&attrs)?)?;
+            row.set_item(pyo3::intern!(py, "last_changed"), changed)?;
+            row.set_item(pyo3::intern!(py, "last_updated"), updated)?;
+            states.set_item(&id, row)?;
+            if affects_binding(&id) {
+                ctx.setattr("_binding", py.None())?;
+            }
         }
     }
     if update.contains("r")? {
         for id in update.get_item("r")?.try_iter()? {
-            states.call_method1("pop", (id?, py.None()))?;
-            ctx.setattr("_binding", py.None())?;
+            let id = id?;
+            states.call_method1("pop", (&id, py.None()))?;
+            if affects_binding(&id) {
+                ctx.setattr("_binding", py.None())?;
+            }
         }
     }
     if update.contains("c")? {
         for (id, change) in update.get_item("c")?.cast::<PyDict>()?.iter() {
-            let row = states.call_method1("get", (id,))?;
+            let row = states.call_method1("get", (&id,))?;
             if row.is_none() || !allowed(&change, &["+", "-"])? {
                 return Err(err("HA delta references an unknown entity"));
             }
@@ -89,15 +111,17 @@ fn ha_context_delta(ctx: &Obj<'_>, update: &Obj<'_>) -> PyResult<()> {
             if !diff.is_instance_of::<PyDict>() || !removed.is_instance_of::<PyList>() {
                 return Err(err("HA attribute delta is invalid"));
             }
-            for k in ["friendly_name", "entity_id"] {
-                if diff.contains(k)? || removed.contains(k)? {
-                    ctx.setattr("_binding", py.None())?;
-                    break;
+            if affects_binding(&id) {
+                for k in ["friendly_name", "entity_id"] {
+                    if diff.contains(k)? || removed.contains(k)? {
+                        ctx.setattr("_binding", py.None())?;
+                        break;
+                    }
                 }
             }
             let attrs = row.get_item("attributes")?;
             if diff.is_truthy()? {
-                attrs.call_method1("update", (deep(&diff)?,))?;
+                attrs.call_method1("update", (detached_attributes(&diff)?,))?;
             }
             for k in removed.try_iter()? {
                 attrs.call_method1("pop", (k?, py.None()))?;
@@ -227,24 +251,26 @@ fn ha_catalog<'p>(states: &Map<'p>, domain: &Obj<'p>, labels: &Map<'p>) -> PyRes
     } else {
         HashSet::from([domain.extract()?])
     };
-    let selected = PyList::empty(py);
-    for (_, v) in states.iter() {
-        let id = v.get_item("entity_id")?;
-        if id.extract::<&str>()?.split_once('.').is_some_and(|(d, _)| domains.contains(d)) {
-            selected.append(v)?;
+    let translated = domain.eq("sensor")? && !labels.is_empty();
+    let rows = PyList::empty(py);
+    for (_, value) in states.iter() {
+        let id = value.get_item(pyo3::intern!(py, "entity_id"))?;
+        if !id.extract::<&str>()?.split_once('.').is_some_and(|(d, _)| domains.contains(d)) {
+            continue;
         }
-    }
-    let rows = deep(selected.as_any())?;
-    if domain.eq("sensor")? && !labels.is_empty() {
-        for row in rows.try_iter()? {
-            let row = row?;
-            let kind = text(&get(&row, "attributes")?, "device_class")?;
+        let row = copy(&value)?;
+        let key = pyo3::intern!(py, "attributes");
+        let attrs = detached_attributes(&value.get_item(key)?)?;
+        if translated {
+            let kind = text(attrs.as_any(), "device_class")?;
             if let Some(label) = labels.get_item(kind)? {
-                row.set_item("measurement_name", label)?;
+                row.set_item(pyo3::intern!(py, "measurement_name"), label)?;
             }
         }
+        row.set_item(key, attrs)?;
+        rows.append(row)?;
     }
-    Ok(rows)
+    Ok(rows.into_any())
 }
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     exports!(m, ha_context_delta, ha_context_consume, ha_satellite_room, ha_catalog)

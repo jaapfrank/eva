@@ -4,6 +4,8 @@ use pyo3::prelude::*;
 use regex::Regex;
 use std::sync::LazyLock;
 
+mod calendar;
+
 type Request = (String, Option<i32>, String);
 const DAYS: [&str; 7] = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"];
 
@@ -424,6 +426,7 @@ fn voice_fact_target(text: &str, target: &str, weekday: i32) -> Option<Request> 
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(calendar::voice_calendar, m)?)?;
     m.add_function(wrap_pyfunction!(voice_fact_target, m)?)?;
     m.add_function(wrap_pyfunction!(voice_fact_key, m)?)?;
     m.add_function(wrap_pyfunction!(voice_fact, m)?)?;

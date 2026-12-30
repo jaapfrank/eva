@@ -286,8 +286,15 @@ fn execute<'py>(
 ) -> PyResult<Obj<'py>> {
     let conversation = py.import(CONVERSATION)?;
     py.import(CANCEL)?.call_method0("check_cancellation")?;
-    journal.call_method1("admit", (turn,))?;
-    let replay = journal.call_method1("committed_reply", (turn,))?;
+    let postgres = py
+        .import("eva.adapters.postgres.conversation_journal")?
+        .getattr("PostgresConversationJournal")?;
+    let replay = if journal.get_type().is(&postgres) {
+        journal.call_method1("admit_or_replay", (turn,))?
+    } else {
+        journal.call_method1("admit", (turn,))?;
+        journal.call_method1("committed_reply", (turn,))?
+    };
     if !replay.is_none() {
         return Ok(replay);
     }
@@ -311,7 +318,7 @@ fn execute<'py>(
         "partial",
         (wrap_pyfunction!(checkpoint, py)?, runtime, journal, &latest),
     )?;
-    let candidate = match run_turn(runtime, turn, incoming, journal, &voice, &check, &initial) {
+    let candidate = match run_turn(runtime, turn, incoming, journal, &voice, &check) {
         Ok(reply) => reply,
         Err(err) => {
             let error = err.value(py);
@@ -358,45 +365,50 @@ fn run_turn<'py>(
     journal: &Obj<'py>,
     voice: &Obj<'py>,
     check: &Obj<'py>,
-    initial: &Obj<'py>,
 ) -> PyResult<Obj<'py>> {
     let py = turn.py();
+    let local_reply = |source: &str, answer: Obj<'py>| -> PyResult<Option<Obj<'py>>> {
+        // Recovery can revisit a turn after an upgrade or a change in context.
+        // Never replace an earlier model attempt with a zero-cost answer.
+        let prior = journal.call_method1("model_usage", (turn,))?;
+        if !prior.getattr("measurement")?.eq("unmeasured")? {
+            return Ok(None);
+        }
+        let conversation = py.import(CONVERSATION)?;
+        let usage = conversation.getattr("ConversationModelUsage")?.call1(("measured", 0, 0, 0, 0))?;
+        check.call1((turn, &usage))?;
+        conversation.getattr("GroundedReply")?.call1((
+            turn.getattr("conversation_id")?, turn.getattr("message_id")?, answer,
+            PyTuple::empty(py), turn.getattr("occurred_at")?, source, usage,
+        )).map(Some)
+    };
+    let public_reply = |answer| local_reply("core:public-computation", answer);
+    let mut room_question = None;
     if voice.is_none() && permits_computation(turn)? {
         let text = turn.getattr("text")?;
-        let answer = if turn.getattr("audience")?.getattr("kind")?.eq("household")? {
+        if turn.getattr("audience")?.getattr("kind")?.eq("household")? {
             // An admitted shared speaker can calculate, never read private room data here.
-            numbers::spoken_numbers(py, text.extract()?)?.into_pyobject(py)?.into_any()
+            if let Some(answer) = numbers::spoken_numbers(py, text.extract()?)? {
+                if let Some(reply) = public_reply(answer.into_pyobject(py)?.into_any())? { return Ok(reply); }
+            }
         } else {
-            let utterance = py
-                .import("eva.application.direct_contact")?
-                .call_method1("current_utterance", (text,))?;
-            py.import("eva.bootstrap.room_facts")?
-                .call_method1("room_answer", (runtime, turn, utterance))?
-        };
-        if answer.is_truthy()? {
-            check.call1((turn, initial))?;
-            let reply = py.import(CONVERSATION)?.getattr("GroundedReply")?.call1((
-                turn.getattr("conversation_id")?,
-                turn.getattr("message_id")?,
-                answer,
-                PyTuple::empty(py),
-                turn.getattr("occurred_at")?,
-                "core:public-computation",
-            ))?;
-            return Ok(reply);
+            let direct = py.import("eva.application.direct_contact")?;
+            let utterance = direct.call_method1("current_utterance", (&text,))?;
+            let answer = py.import("eva.operations.public_computation")?
+                .call_method1("compute_public", (&utterance,))?;
+            if answer.is_truthy()? {
+                if let Some(reply) = public_reply(answer)? { return Ok(reply); }
+            } else if utterance.len()? <= 240 {
+                let calendar = !text.contains(direct.getattr("UNBOUND_TURN")?)?
+                    && !authority::guest_turn(turn)?
+                    && turn.getattr("audience")?.getattr("principal_id")?.eq(turn.getattr("principal_id")?)?;
+                room_question = Some((utterance, calendar));
+            }
         }
     }
     if let Some((source, answer)) = household::resident_answer(runtime, turn, voice)? {
-        // Never overwrite usage from a previous attempt at this same turn.
-        let prior = journal.call_method1("model_usage", (turn,))?;
-        if prior.getattr("measurement")?.eq("unmeasured")? {
-            let conversation = py.import(CONVERSATION)?;
-            let usage = conversation.getattr("ConversationModelUsage")?.call1(("measured", 0, 0, 0, 0))?;
-            check.call1((turn, &usage))?;
-            return conversation.getattr("GroundedReply")?.call1((
-                turn.getattr("conversation_id")?, turn.getattr("message_id")?, answer,
-                PyTuple::empty(py), turn.getattr("occurred_at")?, source, usage,
-            ));
+        if let Some(reply) = local_reply(source, answer.into_pyobject(py)?.into_any())? {
+            return Ok(reply);
         }
     }
     let mut recent = if voice.is_none() {
@@ -420,6 +432,21 @@ fn run_turn<'py>(
             .call_method1(enrich, (runtime, turn, recent))?;
     }
 
+    // Reuse the already authorized timeline. A standing instruction or an
+    // open question still requires ordinary conversation, even for dates.
+    if let Some((question, calendar)) = room_question {
+        let answer = py.import("eva.bootstrap.room_facts")?
+            .call_method1("room_answer", (runtime, turn, &question, &recent))?;
+        let answer = if answer.is_none() && calendar {
+            py.import("eva.operations.public_computation")?
+                .call_method1("calendar_answer", (&question, &recent))?
+        } else {
+            answer
+        };
+        if !answer.is_none() {
+            if let Some(reply) = public_reply(answer)? { return Ok(reply); }
+        }
+    }
     let scope = py
         .import("eva.bootstrap.codex_work")?
         .call_method1("codex_scope", (turn,))?;

@@ -6,19 +6,11 @@ from contextlib import suppress
 import os
 from pathlib import Path
 from tempfile import mkstemp
-from typing import Literal
 
-
-def inherit_existing_owner(tmp_path: Path, target: Path, parent: Path) -> None:
-    """When running as root, give `tmp_path` the owner/group of the file it replaces (else of its directory)."""
-    geteuid = getattr(os, "geteuid", None)
-    if geteuid is None or geteuid() != 0:
-        return
-    try:
-        ref = (target if target.exists() else parent).stat()
-        os.chown(tmp_path, ref.st_uid, ref.st_gid)
-    except OSError:
-        pass
+from eva.private_files import (
+    inherit_existing_owner as inherit_existing_owner,
+    replace_private_bytes as replace_private_bytes,
+)
 
 
 def ensure_private_dir(path: Path) -> Path:
@@ -29,33 +21,6 @@ def ensure_private_dir(path: Path) -> Path:
     except OSError:
         pass
     return path
-
-
-def replace_private_bytes(
-    path: Path, raw: bytes, *,
-    sync: Literal["required", "best_effort"] | None = None,
-    inherit_owner: bool = False,
-) -> None:
-    """Replace runtime state in the same directory. Durable receipts use write_private_receipt."""
-    fd, temp = mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    tmp = Path(temp)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            with suppress(OSError):
-                os.chmod(tmp, 0o600)
-            if inherit_owner:
-                inherit_existing_owner(tmp, path, path.parent)
-            stream.write(raw)
-            stream.flush()
-            if sync == "required":
-                os.fsync(stream.fileno())
-            elif sync == "best_effort":
-                with suppress(OSError):
-                    os.fsync(stream.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
 
 
 def write_private_state(path: Path, data: bytes, *, inherit_owner: bool = False) -> None:

@@ -34,6 +34,9 @@ from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
 
 
+_AMBIGUOUS_EXPRESSION = "proactive expression acceptance is ambiguous"
+_AMBIGUOUS_FINGERPRINT = hashlib.sha256(_AMBIGUOUS_EXPRESSION.encode()).hexdigest()
+
 # Historical admission failures, not a general provider-error retry policy.
 _LEGACY_COST_BLOCK_FINGERPRINT = hashlib.sha256(
     b"ConversationModelError: autonomous model spend has no verified price"
@@ -1222,9 +1225,8 @@ class PostgresSensoryEventStore:
             "source_event_id": event.source_event_id, "event_type": event.event_type,
             "occurred_at": event.occurred_at.isoformat(), "payload": event.payload})
 
-    def _validate_private_expression(self, thread_id, prepared, *, now, live=False):
+    def _validate_private_expression(self, thread_id, prepared, events, *, now, live=False):
         _, digest = self._private_contact_authority()
-        events = self._timeline.events(thread_id)
         event = self._observed_event(events)
         self._check_contact_revision(events[0], digest)
         if (not thread_id.startswith(self._decision_prefix)
@@ -1240,6 +1242,7 @@ class PostgresSensoryEventStore:
                     "mandate_sha256": digest,
                     "source_sha256": self._private_expression_source_sha256(event)}):
             raise ValueError("private expression source or current authority differs")
+        return event
 
     def private_result_current(self, ref, now):
         if self._family_reader is None:
@@ -1251,11 +1254,12 @@ class PostgresSensoryEventStore:
 
     def authorize_private_expression(self, claim, *, now):
         """Recheck the immutable private claim and live owner policy before transport."""
-        prepared = self._prepared_expression(claim.thread_id)
+        native = task_runtime.engine()
+        events = self._timeline.events(claim.thread_id)
+        prepared = native.sensor_prepared(events, True)
         from time import monotonic
         started = monotonic()
-        self._validate_private_expression(claim.thread_id, prepared, now=now, live=True)
-        event = self._event_from_thread(claim.thread_id)
+        event = self._validate_private_expression(claim.thread_id, prepared, events, now=now, live=True)
         origin = self._attention_origin(event) if "attention_origin" in event.payload else event
         if origin.payload.get("review_cause") == "private_draft_opportunity":
             raise CheckpointConflict("a silent draft opportunity cannot authorize contact")
@@ -1264,32 +1268,26 @@ class PostgresSensoryEventStore:
             raise CheckpointConflict("private result or original plan is no longer current")
         if completion is not None or event.payload.get("review_cause") == "private_family_moment":
             now += timedelta(seconds=monotonic() - started)
-            self._validate_private_expression(claim.thread_id, prepared, now=now)
-        state = self._timeline.load(claim.thread_id)
-        if (state.phase != "expression_claimed" or state.status != "active"
-                or state.revision != claim.revision or state.retry_count != claim.retry_count
-                or state.operation_id != claim.operation_id or state.deadline is None
-                or state.deadline <= now
-                or prepared["source_event_id"] != claim.source_event_id
-                or prepared["expression"] != claim.text or prepared["urgency"] != claim.urgency):
+            self._validate_private_expression(claim.thread_id, prepared,
+                self._timeline.events(claim.thread_id), now=now)
+        # Re-read after the live checks. They may have overlapped an owner revision.
+        state, history = self._timeline.load_with_events(claim.thread_id)
+        if (not native.sensor_expression_matches(state, claim, prepared, "private", now)
+                or native.sensor_prepared(history, True) != prepared
+                or self._observed_event(history) != event):
             raise CheckpointConflict("private expression claim is stale or differs")
-        # Source validation above may itself have overlapped an owner revision.
-        observation = self._timeline.events(claim.thread_id)[0]
         _, digest = self._private_contact_authority()
-        self._check_contact_revision(observation, digest)
+        self._check_contact_revision(history[0], digest)
 
     def fail_before_expression_send(self, claim, error, *, now):
         """The live host guard failed before transport; retire, never replay this text."""
         if (not self._context_reviews_only or self._household_binding is not None
                 or not claim.thread_id.startswith(self._decision_prefix)):
             raise ValueError("private expression rejection source differs")
-        state = self._timeline.load(claim.thread_id)
-        prepared = self._prepared_expression(claim.thread_id)
-        if (state.phase != "expression_claimed" or state.status != "active"
-                or state.revision != claim.revision or state.retry_count != claim.retry_count
-                or state.operation_id != claim.operation_id
-                or prepared["source_event_id"] != claim.source_event_id
-                or prepared["expression"] != claim.text or prepared["urgency"] != claim.urgency):
+        state, history = self._timeline.load_with_events(claim.thread_id)
+        native = task_runtime.engine()
+        prepared = native.sensor_prepared(history, True)
+        if not native.sensor_expression_matches(state, claim, prepared, "reject", now):
             raise CheckpointConflict("private expression rejection claim differs")
         self._timeline.transition(thread_id=claim.thread_id,
             expected_revision=claim.revision, operation_id=claim.operation_id,
@@ -1332,23 +1330,15 @@ class PostgresSensoryEventStore:
             updated_before=now,
             limit=64,
         )
-        for state in reversed(states):
-            if state.phase in {"will_claimed", "will_model_started"} and state.status == "active":
-                if state.deadline is None or state.deadline > now:
-                    continue
+        native = task_runtime.engine()
+        for state, recover in native.sensor_claim_candidates(states, "decision", now):
+            if recover:
                 history = self._timeline.events(state.thread_id)
-                last_data = history[-1].payload.get("data", {}) if history else {}
-                if (state.phase == "will_model_started"
-                        or not isinstance(last_data, dict)
-                        or last_data.get("model_dispatch_started") is not False):
-                    # Old claims had no pre-model marker either. Absence of a
-                    # durable response is not evidence that no call occurred.
-                    event = self._event_from_thread(state.thread_id, latest=True)
+                if native.sensor_dispatch_uncertain(state, history):
+                    event = self._observed_event(history, latest=True)
                     try:
-                        self.fail(SensoryDecisionClaim(
-                            event, state.thread_id, state.operation_id or event.source_event_id,
-                            state.revision, state.retry_count,
-                        ), AutonomousUsageUncertain("model lease expired"), now=now)
+                        self.fail(self._decision_claim(state, event),
+                                  AutonomousUsageUncertain("model lease expired"), now=now)
                     except CheckpointConflict:
                         pass
                     continue
@@ -1360,58 +1350,56 @@ class PostgresSensoryEventStore:
                     error_text="sensory will evaluation lease expired",
                     occurred_at=now,
                 )
-                if state.status == "needs_help":
+                if state.status == "needs_help" or (state.status == "failed" and state.retry_count >= 3):
                     continue
-            if state.status == "failed" and state.retry_count >= 3:
-                continue
             event = self._event_from_thread(state.thread_id, latest=True)
+            claim = self._decision_claim(state, event)
             try:
-                if self.expire_stale_household_observation(SensoryDecisionClaim(
-                    event, state.thread_id, state.operation_id or event.source_event_id,
-                    state.revision, state.retry_count), now=now):
+                if self.expire_stale_household_observation(claim, now=now):
                     continue
             except CheckpointConflict:
                 continue
-            if (state.phase == "will_waiting_admission" and not self._context_reviews_only) or self._requires_revalidation(event, now=now):
-                # Permission to use the model says nothing about whether the
-                # observation is still relevant. Keep recovery separate from a
-                # fresh decision, including after a process restart.
-                try:
-                    self._require_revalidation(
-                        SensoryDecisionClaim(
-                            event, state.thread_id,
-                            state.operation_id or event.source_event_id,
-                            state.revision, state.retry_count,
-                        ),
-                        now=now,
-                    )
-                except CheckpointConflict:
-                    pass
-                continue
+            # Reopening model access does not make an observation current.
+            waiting = state.phase == "will_waiting_admission" and not self._context_reviews_only
+            revalidate = waiting or self._requires_revalidation(event, now=now)
             try:
+                if revalidate:
+                    self._require_revalidation(claim, now=now)
+                    continue
                 return self._claim_decision(state, event, now=now)
             except CheckpointConflict:
                 continue
         return None
 
+    @staticmethod
+    def _decision_claim(state, event, claimed=None):
+        current = state if claimed is None else claimed
+        return SensoryDecisionClaim(
+            event, state.thread_id, state.operation_id or event.source_event_id,
+            current.revision, current.retry_count,
+        )
+
+    def _acquire_lease(self, state, *, now, checkpoint, phase, event_type, data):
+        return self._timeline.transition(
+            thread_id=state.thread_id, expected_revision=state.revision,
+            checkpoint_id=f"{state.thread_id}:{checkpoint}:{state.revision + 1}",
+            operation_id=state.operation_id, phase=phase, status="active",
+            event_type=event_type, occurred_at=now, data=data,
+            deadline=now + timedelta(seconds=self._decision_lease_seconds),
+            retry_count=state.retry_count, last_error_fingerprint=state.last_error_fingerprint,
+        )
+
     def _claim_decision(
         self, state: CheckpointState, event: SensoryEvent, *, now: datetime,
     ) -> SensoryDecisionClaim:
-        claimed = self._timeline.transition(
-            thread_id=state.thread_id, expected_revision=state.revision,
-            checkpoint_id=f"{state.thread_id}:will-claimed:{state.revision + 1}",
-            operation_id=state.operation_id, phase="will_claimed", status="active",
+        claimed = self._acquire_lease(
+            state, now=now, checkpoint="will-claimed", phase="will_claimed",
             event_type=("WILL_EVALUATION_CLAIMED" if state.phase == "sensory_observed"
                         else "WILL_EVALUATION_RECLAIMED"),
-            occurred_at=now, deadline=now + timedelta(seconds=self._decision_lease_seconds),
             data={"source_event_id": event.source_event_id, "shadow_mode": True,
                   "model_dispatch_started": False},
-            retry_count=state.retry_count, last_error_fingerprint=state.last_error_fingerprint,
         )
-        return SensoryDecisionClaim(
-            event, state.thread_id, state.operation_id or event.source_event_id,
-            claimed.revision, claimed.retry_count,
-        )
+        return self._decision_claim(state, event, claimed)
 
     def mark_model_started(
         self, claim: SensoryDecisionClaim, *, now: datetime,
@@ -1480,11 +1468,11 @@ class PostgresSensoryEventStore:
     def claim_revalidated(
         self, claim: SensoryDecisionClaim, *, now: datetime,
     ) -> SensoryDecisionClaim | None:
-        state = self._timeline.load(claim.thread_id)
+        state, history = self._timeline.load_with_events(claim.thread_id)
         if (state.phase != "will_revalidated" or state.status != "completed"
                 or state.revision != claim.revision + 1):
             return None
-        event = self._event_from_thread(state.thread_id, latest=True)
+        event = self._observed_event(history, latest=True)
         if self._requires_revalidation(event, now=now):
             return None
         try:
@@ -1505,10 +1493,8 @@ class PostgresSensoryEventStore:
         )
         # New arrivals must not permanently hide older recovery work outside
         # the bounded page. Fresh observations keep their separate selection.
-        for state in states:
-            if state.status == "active":
-                if state.deadline is None or state.deadline > now:
-                    continue
+        for state, recover in task_runtime.engine().sensor_claim_candidates(states, "revalidation", now):
+            if recover:
                 try:
                     state = self._timeline.record_recovery_failure(
                         thread_id=state.thread_id, expected_revision=state.revision,
@@ -1522,21 +1508,14 @@ class PostgresSensoryEventStore:
                     continue
             original = self._event_from_thread(state.thread_id)
             try:
-                claimed = self._timeline.transition(
-                    thread_id=state.thread_id, expected_revision=state.revision,
-                    checkpoint_id=f"{state.thread_id}:revalidation-claimed:{state.revision + 1}",
-                    operation_id=state.operation_id, phase="will_revalidation_claimed",
-                    status="active", event_type="SENSORY_REVALIDATION_CLAIMED",
-                    occurred_at=now, deadline=now + timedelta(seconds=self._decision_lease_seconds),
+                claimed = self._acquire_lease(
+                    state, now=now, checkpoint="revalidation-claimed", phase="will_revalidation_claimed",
+                    event_type="SENSORY_REVALIDATION_CLAIMED",
                     data={"source_event_id": original.source_event_id},
-                    retry_count=state.retry_count, last_error_fingerprint=state.last_error_fingerprint,
                 )
             except CheckpointConflict:
                 continue
-            return SensoryDecisionClaim(
-                original, state.thread_id, state.operation_id or original.source_event_id,
-                claimed.revision, claimed.retry_count,
-            )
+            return self._decision_claim(state, original, claimed)
         return None
 
     def _group_waiting_history(self, *, now: datetime) -> str | None:
@@ -1647,17 +1626,12 @@ class PostgresSensoryEventStore:
             limit=64,
         )
         for candidate in states:
-            state = self._timeline.load(candidate.thread_id)
+            state, events = self._timeline.load_with_events(candidate.thread_id)
             if state != candidate:
                 continue
-            events = self._timeline.events(state.thread_id)
             if not task_runtime.engine().sensor_retryable(events, _LEGACY_COST_BLOCK_FINGERPRINT):
                 continue
-            original = self._event_from_thread(state.thread_id)
-            claim = SensoryDecisionClaim(
-                original, state.thread_id, state.operation_id or original.source_event_id,
-                state.revision, state.retry_count,
-            )
+            claim = self._decision_claim(state, self._observed_event(events))
             try:
                 if admission_open:
                     self._require_revalidation(claim, now=now)
@@ -2078,112 +2052,72 @@ class PostgresSensoryEventStore:
             updated_before=now,
             limit=64,
         )
-        for state in reversed(states):
-            if state.phase == "expression_claimed" and state.status == "active":
-                if state.deadline is None or state.deadline > now:
-                    continue
-                fingerprint = hashlib.sha256(
-                    b"proactive expression acceptance is ambiguous"
-                ).hexdigest()
+        for state, recover in task_runtime.engine().sensor_claim_candidates(states, "expression", now):
+            if recover:
+                # A missing receipt is not evidence that transport never accepted.
                 try:
-                    self._timeline.transition(
-                        thread_id=state.thread_id,
-                        expected_revision=state.revision,
-                        checkpoint_id=f"{state.thread_id}:expression-ambiguous",
-                        operation_id=state.operation_id,
-                        phase="expression_ambiguous",
-                        status="needs_help",
-                        event_type="PROACTIVE_EXPRESSION_AMBIGUOUS",
-                        occurred_at=now,
-                        data={
-                            "reason": (
-                                "transport acceptance cannot be proven after "
-                                "claim expiry"
-                            )
-                        },
-                        retry_count=3,
-                        last_error_fingerprint=fingerprint,
-                    )
+                    self._ambiguous_expression(state, now=now, data={
+                        "reason": "transport acceptance cannot be proven after claim expiry"})
                 except CheckpointConflict:
                     pass
                 continue
-            if state.status == "failed" and state.retry_count >= 3:
+            pending = self._pending_expression(state, now=now)
+            if pending is None:
                 continue
-            if self._context_reviews_only and self._household_binding is None:
-                try:
-                    self._validate_private_expression(state.thread_id,
-                        self._prepared_expression(state.thread_id), now=now)
-                except Exception:
-                    try:
-                        self._timeline.transition(thread_id=state.thread_id,
-                            expected_revision=state.revision,
-                            checkpoint_id=f"{state.thread_id}:expression-expired",
-                            operation_id=state.operation_id, phase="expression_expired",
-                            status="completed", event_type="PROACTIVE_EXPRESSION_EXPIRED",
-                            occurred_at=now, data={"reason": "private contact no longer available"})
-                    except CheckpointConflict:
-                        pass
-                    continue
-            if self._household_binding is not None:
-                self._validate_household_expression(state.thread_id, self._household_binding.to_payload())
-                event = self._event_from_thread(state.thread_id)
-                if (now - event.occurred_at > timedelta(minutes=15)
-                        or now.timestamp() >= self._prepared_expression(state.thread_id).get("expression_expires_at_epoch", float("inf"))):
-                    try:
-                        self._timeline.transition(thread_id=state.thread_id,
-                            expected_revision=state.revision,
-                            checkpoint_id=f"{state.thread_id}:expression-expired",
-                            operation_id=state.operation_id, phase="expression_expired",
-                            status="completed", event_type="PROACTIVE_EXPRESSION_EXPIRED",
-                            occurred_at=now, data={"reason": "household opportunity expired"})
-                    except CheckpointConflict:
-                        pass
-                    continue
-            prepared = self._prepared_expression(state.thread_id)
-            event = self._event_from_thread(state.thread_id, latest=True)
-            if self._requires_revalidation(event, now=now):
-                try:
-                    self._require_revalidation(
-                        SensoryDecisionClaim(
-                            event, state.thread_id, state.operation_id or event.source_event_id,
-                            state.revision, state.retry_count,
-                        ), now=now,
-                    )
-                except CheckpointConflict:
-                    pass
-                continue
+            prepared, event = pending
+            revalidate = self._requires_revalidation(event, now=now)
             try:
-                claimed = self._timeline.transition(
-                    thread_id=state.thread_id,
-                    expected_revision=state.revision,
-                    checkpoint_id=(
-                        f"{state.thread_id}:expression-claimed:{state.revision + 1}"
-                    ),
-                    operation_id=state.operation_id,
-                    phase="expression_claimed",
-                    status="active",
+                if revalidate:
+                    self._require_revalidation(self._decision_claim(state, event), now=now)
+                    continue
+                claimed = self._acquire_lease(
+                    state, now=now, checkpoint="expression-claimed", phase="expression_claimed",
                     event_type="PROACTIVE_EXPRESSION_CLAIMED",
-                    occurred_at=now,
-                    deadline=now + timedelta(seconds=self._decision_lease_seconds),
-                    data={
-                        "source_event_id": prepared["source_event_id"],
-                        "urgency": prepared["urgency"],
-                    },
-                    retry_count=state.retry_count,
-                    last_error_fingerprint=state.last_error_fingerprint,
+                    data={"source_event_id": prepared["source_event_id"], "urgency": prepared["urgency"]},
                 )
             except CheckpointConflict:
                 continue
-            return ProactiveExpressionClaim(
-                state.thread_id,
-                state.operation_id or str(prepared["source_event_id"]),
-                claimed.revision,
-                claimed.retry_count,
-                str(prepared["source_event_id"]),
-                str(prepared["expression"]),
-                int(prepared["urgency"]),
-            )
+            return self._expression_claim(state, prepared, claimed)
         return None
+
+    def _pending_expression(self, state, *, now):
+        """Read just this candidate's verified history. Never cache it across leases."""
+        thread = state.thread_id
+        if self._household_binding is not None:
+            _, history, prepared = self._validate_household_expression(
+                thread, self._household_binding.to_payload(), now=now, claiming=True)
+            if prepared is None:
+                self._expire_pending(state, "household opportunity expired", now=now)
+                return None
+        elif self._context_reviews_only:
+            try:
+                history = self._timeline.events(thread)
+                prepared = task_runtime.engine().sensor_prepared(history, True)
+                self._validate_private_expression(thread, prepared, history, now=now)
+            except Exception:
+                self._expire_pending(state, "private contact no longer available", now=now)
+                return None
+        else:
+            history = self._timeline.events(thread)
+            prepared = task_runtime.engine().sensor_prepared(history, True)
+        return prepared, self._observed_event(history, latest=True)
+
+    def _expire_pending(self, state, reason, *, now):
+        try:
+            self._timeline.transition(thread_id=state.thread_id, expected_revision=state.revision,
+                checkpoint_id=f"{state.thread_id}:expression-expired",
+                operation_id=state.operation_id, phase="expression_expired", status="completed",
+                event_type="PROACTIVE_EXPRESSION_EXPIRED", occurred_at=now, data={"reason": reason})
+        except CheckpointConflict:
+            pass
+
+    @staticmethod
+    def _expression_claim(state, prepared, claimed):
+        source = str(prepared["source_event_id"])
+        return ProactiveExpressionClaim(
+            state.thread_id, state.operation_id or source, claimed.revision, claimed.retry_count,
+            source, str(prepared["expression"]), int(prepared["urgency"]),
+        )
 
     def household_notifications_since(self, since: datetime) -> int:
         if self._household_binding is None:
@@ -2197,20 +2131,21 @@ class PostgresSensoryEventStore:
                 e.thread_id.startswith("sensory:household-initiative:"),
                 e.event_type == "PROACTIVE_EXPRESSION_OFFERED", e.occurred_at >= since))
 
-    def _validate_household_expression(self, thread_id, binding):
+    def _validate_household_expression(self, thread_id, binding, *, now, claiming=False):
         if (self._household_binding is None
                 or binding != self._household_binding.to_payload()
                 or not thread_id.startswith(self._decision_prefix)):
             raise ValueError("household expression storage audience differs")
         self._initiative_authorizer()
-        event = self._event_from_thread(thread_id)
+        if claiming:
+            state, history = None, self._timeline.events(thread_id)
+        else:
+            state, history = self._timeline.load_with_events(thread_id)
+        event = self._observed_event(history)
         if not self._matches_household_event(event):
             raise ValueError("household expression origin differs")
-        history = self._timeline.events(thread_id)
-        prepared = next((item.payload.get("data", {}) for item in reversed(history)
-                         if item.event_type == "PROACTIVE_EXPRESSION_PREPARED"), {})
-        if prepared.get("household_binding") != binding:
-            raise ValueError("household expression preparation audience differs")
+        prepared = task_runtime.engine().sensor_household_prepared(history, event, binding, now, claiming)
+        return state, history, prepared
 
     def claim_next_household_expression(self, *, binding, now):
         if self._household_binding is None or binding != self._household_binding.to_payload():
@@ -2222,39 +2157,17 @@ class PostgresSensoryEventStore:
         return self._prepared_expression(claim.thread_id).get("expression_guard_sha256") is not None
 
     def authorize_household_expression(self, claim, *, binding, now):
-        self._validate_household_expression(claim.thread_id, binding)
-        state = self._timeline.load(claim.thread_id)
-        prepared = self._prepared_expression(claim.thread_id)
-        event = self._event_from_thread(claim.thread_id)
-        if (state.phase != "expression_claimed" or state.status != "active"
-                or state.revision != claim.revision or state.deadline is None
-                or state.deadline <= now or now - event.occurred_at > timedelta(minutes=15)
-                or now.timestamp() >= prepared.get("expression_expires_at_epoch", float("inf"))
-                or prepared["source_event_id"] != claim.source_event_id
-                or prepared["expression"] != claim.text):
+        state, _, prepared = self._validate_household_expression(claim.thread_id, binding, now=now)
+        if prepared is None or not task_runtime.engine().sensor_expression_matches(
+                state, claim, prepared, "household", now):
             raise CheckpointConflict("household expression claim is stale or differs")
 
     def acknowledge_household_expression(self, claim, *, binding, disposition,
                                          provider_message_id, now):
-        if disposition not in {"offered", "interrupted"}:
-            raise ValueError("household expression receipt disposition is invalid")
-        # A receipt records the attempted delivery even when authority expired afterwards.
-        if self._household_binding is None or binding != self._household_binding.to_payload():
-            raise ValueError("household expression receipt binding differs")
-        if not claim.thread_id.startswith(self._decision_prefix):
-            raise ValueError("household expression receipt origin differs")
-        if disposition == "offered" and (not isinstance(provider_message_id, str)
-                or not provider_message_id.strip() or len(provider_message_id) > 240):
-            raise ValueError("household expression receipt is invalid")
-        self._timeline.transition(thread_id=claim.thread_id,
-            expected_revision=claim.revision,
-            checkpoint_id=f"{claim.thread_id}:expression-{disposition}",
-            operation_id=claim.operation_id, phase="expression_" + disposition,
-            status="completed", event_type="PROACTIVE_EXPRESSION_" + disposition.upper(),
-            occurred_at=now, data={"channel": "home_assistant", "disposition": disposition,
-                "household_binding": binding, "source_event_id": claim.source_event_id,
-                "provider_message_id": provider_message_id}, retry_count=0,
-            last_error_fingerprint=None)
+        # A receipt records the attempt even when authority expired afterwards.
+        data = task_runtime.engine().sensor_expression_receipt(
+            self, claim, "home_assistant", provider_message_id, (binding, disposition))
+        self._record_expression_receipt(claim, data, now=now)
 
     def acknowledge_expression(
         self,
@@ -2264,26 +2177,17 @@ class PostgresSensoryEventStore:
         provider_message_id: str,
         now: datetime,
     ) -> None:
-        if self._household_binding is not None or channel not in {"telegram", "test"}:
-            raise ValueError("proactive expression channel is invalid")
-        if not provider_message_id.strip() or len(provider_message_id) > 240:
-            raise ValueError("proactive expression receipt is invalid")
+        data = task_runtime.engine().sensor_expression_receipt(self, claim, channel, provider_message_id, None)
+        self._record_expression_receipt(claim, data, now=now)
+
+    def _record_expression_receipt(self, claim, data, *, now):
+        disposition = data.get("disposition", "delivered")
         self._timeline.transition(
-            thread_id=claim.thread_id,
-            expected_revision=claim.revision,
-            checkpoint_id=f"{claim.thread_id}:expression-delivered",
-            operation_id=claim.operation_id,
-            phase="expression_delivered",
-            status="completed",
-            event_type="PROACTIVE_EXPRESSION_DELIVERED",
-            occurred_at=now,
-            data={
-                "channel": channel,
-                "provider_message_id": provider_message_id,
-                "source_event_id": claim.source_event_id,
-            },
-            retry_count=0,
-            last_error_fingerprint=None,
+            thread_id=claim.thread_id, expected_revision=claim.revision,
+            checkpoint_id=f"{claim.thread_id}:expression-{disposition}",
+            operation_id=claim.operation_id, phase="expression_" + disposition,
+            status="completed", event_type="PROACTIVE_EXPRESSION_" + disposition.upper(),
+            occurred_at=now, data=data, retry_count=0, last_error_fingerprint=None,
         )
 
     def acknowledge_expression_receipt(
@@ -2295,23 +2199,11 @@ class PostgresSensoryEventStore:
         provider_message_id: str,
         now: datetime,
     ) -> None:
-        state = self._timeline.load(thread_id)
-        if (
-            state.phase != "expression_claimed"
-            or state.status != "active"
-            or state.revision != revision
-        ):
+        state, history = self._timeline.load_with_events(thread_id)
+        if state.phase != "expression_claimed" or state.status != "active" or state.revision != revision:
             raise CheckpointConflict("proactive expression claim is stale")
-        prepared = self._prepared_expression(thread_id)
-        claim = ProactiveExpressionClaim(
-            thread_id,
-            state.operation_id or str(prepared["source_event_id"]),
-            state.revision,
-            state.retry_count,
-            str(prepared["source_event_id"]),
-            str(prepared["expression"]),
-            int(prepared["urgency"]),
-        )
+        prepared = task_runtime.engine().sensor_prepared(history, True)
+        claim = self._expression_claim(state, prepared, state)
         self.acknowledge_expression(
             claim,
             channel=channel,
@@ -2323,19 +2215,17 @@ class PostgresSensoryEventStore:
         self, claim: ProactiveExpressionClaim, error: Exception, *, now: datetime
     ) -> None:
         # A transport exception may include the bot URL, recipient or message.
-        error_text = "proactive expression acceptance is ambiguous"
+        self._ambiguous_expression(claim, now=now, data={
+            "reason": _AMBIGUOUS_EXPRESSION, "source_event_id": claim.source_event_id})
+
+    def _ambiguous_expression(self, claim, *, now, data):
         self._timeline.transition(
-            thread_id=claim.thread_id,
-            expected_revision=claim.revision,
+            thread_id=claim.thread_id, expected_revision=claim.revision,
             checkpoint_id=f"{claim.thread_id}:expression-ambiguous",
-            operation_id=claim.operation_id,
-            phase="expression_ambiguous",
-            status="needs_help",
-            event_type="PROACTIVE_EXPRESSION_AMBIGUOUS",
-            occurred_at=now,
-            data={"reason": error_text, "source_event_id": claim.source_event_id},
-            retry_count=3,
-            last_error_fingerprint=hashlib.sha256(error_text.encode()).hexdigest(),
+            operation_id=claim.operation_id, phase="expression_ambiguous",
+            status="needs_help", event_type="PROACTIVE_EXPRESSION_AMBIGUOUS",
+            occurred_at=now, data=data, retry_count=3,
+            last_error_fingerprint=_AMBIGUOUS_FINGERPRINT,
         )
 
     def fail_before_dispatch(

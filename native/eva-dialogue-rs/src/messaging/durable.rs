@@ -81,7 +81,7 @@ fn telegram_rebound(
         }
         // Legacy v2 rows can still prove a grant from the saved private reply.
         if stored.is_none() {
-            let reply = store.call_method1("_prepared_reply", (first.getattr("thread_id")?,))?;
+            let reply = store.call_method1("_prepared_reply", (first.getattr("thread_id")?, events))?;
             if !reply.is_none() {
                 let id = reply.getattr("private_binding_id")?;
                 if !id.is_none() && grant.eq(format!("static:{id}"))? {

@@ -72,6 +72,7 @@ class TurnPorts:
         "usages",
         "_phase_usage",
         "_message_id_sha256",
+        "_context_timings",
         "timings",
         "hints",
     )
@@ -82,6 +83,7 @@ class TurnPorts:
         self.before_step, self.model_journal = before_step, model_journal
         self.usages: list[ConversationModelUsage] = []
         self._phase_usage = None
+        self._context_timings: dict[str, int] = {}
         self._message_id_sha256 = hashlib.sha256(turn.message_id.encode()).hexdigest()
         self.timings: list[ConversationModelTiming] = []
         self.receipts: list[core.ConversationActionReceipt] = []
@@ -127,8 +129,14 @@ class TurnPorts:
             style_mirror,
         )
 
+    def _time_context(self, field, read, arg):
+        started = core.monotonic()
+        result = read(arg)
+        self._context_timings[field] = max(0, round((core.monotonic() - started) * 1000))
+        return result
+
     def contact_memory(self, reader, query):
-        current = reader(query)
+        current = self._time_context("contact_memory_ms", reader, query)
         return replace(
             current,
             recall=current.recall.model_copy(
@@ -142,7 +150,8 @@ class TurnPorts:
         # The worker inherits cancellation and consent ContextVars. Always
         # join it, including when either of the two reads raises.
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="eva-context") as preparation:
-            future = preparation.submit(copy_context().run, self.actions.active_context, self.turn)
+            future = preparation.submit(copy_context().run, self._time_context,
+                "active_context_ms", self.actions.active_context, self.turn)
             return load(*args), future.result()
 
     def preparation_timing(self, start, deferred):
@@ -153,6 +162,7 @@ class TurnPorts:
                     "message_id_sha256": self._message_id_sha256,
                     "elapsed_ms": round((core.monotonic() - start) * 1000),
                     "historical_recall_deferred": deferred,
+                    **self._context_timings,
                 },
                 separators=(",", ":"),
             ),

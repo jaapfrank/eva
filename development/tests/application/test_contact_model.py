@@ -698,3 +698,25 @@ def test_guest_model_cannot_request_private_history_or_stop_existing_work():
         assert "Fictieve taak" not in repr(model.calls)
     history.assert_not_called()
     stop.assert_not_called()
+
+
+def test_parallel_preparation_reports_only_branch_durations(monkeypatch):
+    import json
+    from eva.application import conversation_preparation as preparation
+    from eva.adapters.projection.hindsight import HindsightMemoryEngine
+    from tests.projection.test_hindsight import _query
+
+    ports = preparation.TurnPorts(None, turn(), (), None, None)
+    ports.actions = Actions()
+    timings = []
+    monkeypatch.setattr(preparation._INITIAL_MEMORY_TIMING_LOG, "info",
+                        lambda fmt, raw: timings.append(json.loads(raw)))
+    started = preparation.core.monotonic()
+    ports.parallel_context(ports.contact_memory, HindsightMemoryEngine._empty_presence, _query())
+    ports.preparation_timing(started, True)
+    record, = timings
+    assert set(record) == {"message_id_sha256", "elapsed_ms", "historical_recall_deferred",
+                            "contact_memory_ms", "active_context_ms"}
+    assert record["historical_recall_deferred"]
+    for field in ("contact_memory_ms", "active_context_ms"):
+        assert 0 <= record[field] <= record["elapsed_ms"]

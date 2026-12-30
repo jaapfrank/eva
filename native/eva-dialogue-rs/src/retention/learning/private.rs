@@ -7,6 +7,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(retention_private_channels, m)?)?;
     m.add_function(wrap_pyfunction!(retention_reference_keys, m)?)?;
     m.add_function(wrap_pyfunction!(retention_source_row, m)?)?;
+    m.add_function(wrap_pyfunction!(retention_compacted_sources, m)?)?;
     m.add_function(wrap_pyfunction!(retention_source_excerpt, m)?)
 }
 
@@ -205,6 +206,36 @@ fn retention_source_row<'p>(
         return Ok((doc, state, Some(get(&ingress, "data")?)));
     }
     Ok((doc, state, None))
+}
+
+// A compacted learning ingress can only use its exact ordinary day proof.
+// Validate each selected row through the same gate as a single reference read.
+#[pyfunction]
+fn retention_compacted_sources<'p>(
+    owner: &Obj<'p>,
+    rows: &Obj<'p>,
+    owners: &Obj<'p>,
+    alias: &Obj<'p>,
+    stamp: &Obj<'p>,
+) -> PyResult<Bound<'p, PyDict>> {
+    let py = owner.py();
+    let result = PyDict::new(py);
+    let compact = py.import(PEOPLE)?.getattr("CompactedPrivateMemorySource")?;
+    let absent = py.None().into_bound(py);
+    for row in rows.try_iter()? {
+        let (doc, _, _) = retention_source_row(
+            owner, &row?, owners, alias, stamp, false, false, &absent, &absent, false,
+        )?;
+        if doc.is_instance(&compact)? {
+            let key = (
+                doc.getattr("principal_id")?,
+                doc.getattr("source_ref")?,
+                doc.getattr("evidence_ref")?,
+            );
+            result.set_item(key, doc)?;
+        }
+    }
+    Ok(result)
 }
 
 type Excerpt<'p> = (Option<Bound<'p, PyDict>>, Option<Bound<'p, PyTuple>>);

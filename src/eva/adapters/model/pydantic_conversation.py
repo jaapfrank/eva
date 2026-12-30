@@ -81,7 +81,7 @@ from eva.adapters.model.contracts import (
     ConversationModelUnavailable,
     ConversationModelInputBudgetExceeded,
 )
-from eva.application.request_measurement import RequestMeasurement, request_phase, request_series
+from eva.application.request_measurement import RequestMeasurement, first_sdk_admission, request_phase, request_series
 from eva.adapters.model.openai_codex_provider import (
     direct_attempt,
     CodexProviderError,
@@ -644,8 +644,11 @@ class PydanticConversationModel:
                             ),
                             credential_loader=self._load_auth,
                         )
+                        opening = monotonic()
                         async with provider as session:
+                            ready = monotonic()
                             request_id = begin_current_model_request()
+                            first_sdk_admission(phase_started_at, opening, ready)
                             dispatched_attempts += 1
                             phase = await run(
                                 session.model, stream, maximum_output_tokens,
@@ -1653,16 +1656,11 @@ class PydanticConversationModel:
 def _report_prompt_sizes(blocks: dict, envelope: dict) -> None:
     """Fixed labels and local counts only. Never log text or identifiers."""
     try:
-        tools = envelope["tools"]
-        blocks.update(
-            instructions=envelope["instructions"],
-            tool_descriptions=canonical_json_bytes([t.get("description", "") for t in tools]).decode(),
-            schemas=canonical_json_bytes([t.get("parameters", {}) for t in tools]).decode(),
-            input=canonical_json_bytes(envelope["input"]).decode(),
-            envelope=canonical_json_bytes(envelope).decode())
-        tokenizer = _input_tokenizer()
-        totals = {key: {"chars": len(value), "local_tokens": ordinary_length(tokenizer, value)}
-                  for key, value in blocks.items()}
+        counter = _PROMPT_COUNT.get() or native_text().PromptCount()
+        sizes = getattr(counter, "sizes", None)
+        if not callable(sizes):
+            return  # Optional metrics on older text runtimes.
+        totals = sizes(blocks, envelope, _input_tokenizer(), ordinary_length)
         logging.getLogger(__name__).info("conversation_prompt_sizes %s", json.dumps(totals, separators=(",", ":")))
     except (OSError, ValueError, TypeError, ConversationModelError):
         logging.getLogger(__name__).warning("conversation_prompt_sizes unavailable")

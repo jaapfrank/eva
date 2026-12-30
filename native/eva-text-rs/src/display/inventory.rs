@@ -21,6 +21,7 @@ fn pixels(attrs: &Map) -> PyResult<u128> {
 }
 
 #[pyfunction]
+#[pyo3(signature = (registry, states, device, inventory, digest, now, labels=None))]
 fn camera_inventory<'p>(
     registry: &Obj<'p>,
     states: &Obj<'p>,
@@ -28,14 +29,22 @@ fn camera_inventory<'p>(
     inventory: &Obj<'p>,
     digest: &Obj<'p>,
     now: &str,
+    labels: Option<&Map<'p>>,
 ) -> PyResult<Obj<'p>> {
     let py = registry.py();
     let mut live = HashMap::new();
     for row in states.try_iter()? {
         let Ok(d) = row?.cast_into::<PyDict>() else { continue };
-        if let Ok(id) = get(&d, "entity_id")?.extract::<String>() {
-            live.insert(id, d);
+        let entity = get(&d, "entity_id")?;
+        let Ok(id) = entity.extract::<&str>() else { continue };
+        if id.starts_with("camera.") {
+            if let Some(out) = labels {
+                add_label(out, &d, id)?;
+            }
+        } else if !id.starts_with("binary_sensor.") {
+            continue;
         }
+        live.insert(id.to_owned(), d);
     }
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut cameras = 0usize;
@@ -115,20 +124,31 @@ fn camera_inventory<'p>(
 fn allowed(eid: &str) -> bool {
     !any(eid, &["valetudo", "low_resolution"])
 }
+fn add_label(out: &Map, d: &Map, id: &str) -> PyResult<()> {
+    if !allowed(id) || get(d, "state")?.eq("unavailable")? {
+        return Ok(());
+    }
+    let value = get(d, "attributes")?;
+    if let Ok(a) = value.cast::<PyDict>() {
+        out.set_item(id, text(a, "friendly_name", id)?)?;
+    } else {
+        out.set_item(id, id)?;
+    }
+    Ok(())
+}
+
 #[pyfunction]
 fn camera_labels<'p>(states: &Obj<'p>) -> PyResult<Map<'p>> {
     let out = PyDict::new(states.py());
     let Ok(items) = states.cast::<PyList>() else { return Ok(out) };
     for item in items.iter() {
         let Ok(d) = item.cast::<PyDict>() else { continue };
-        let id = text(d, "entity_id", "")?;
-        if !id.starts_with("camera.") || !allowed(&id) || get(d, "state")?.eq("unavailable")? {
-            continue;
+        let entity = get(d, "entity_id")?;
+        if let Ok(id) = entity.extract::<&str>() {
+            if id.starts_with("camera.") {
+                add_label(&out, d, id)?;
+            }
         }
-        let value = get(d, "attributes")?;
-        let label =
-            if let Ok(a) = value.cast::<PyDict>() { text(a, "friendly_name", &id)? } else { id.clone() };
-        out.set_item(id, label)?;
     }
     Ok(out)
 }
@@ -240,6 +260,9 @@ fn camera_record<'p>(
     stamp: &str,
 ) -> PyResult<Map<'p>> {
     let digest = attr(snapshot, "sha256")?;
+    if !super::evidence::digest(&digest) {
+        return Err(val("invalid camera image digest"));
+    }
     let id = format!("snap_{}", clip(&digest, 24));
     let entity = attr(snapshot, "entity_id")?;
     let content = attr(snapshot, "content_type")?;

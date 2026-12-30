@@ -27,6 +27,7 @@ mod stage_rules;
 mod speech_turn;
 mod model_rules;
 mod display;
+mod api_rules;
 mod provider_checks;
 mod prompt_rules;
 mod voice_runtime;
@@ -340,6 +341,7 @@ fn eva_text_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     speech_turn::register(m)?;
     model_rules::register(m)?;
     display::register(m)?;
+    api_rules::register(m)?;
     provider_checks::register(m)?;
     prompt_rules::register(m)?;
     voice_runtime::register(m)?;

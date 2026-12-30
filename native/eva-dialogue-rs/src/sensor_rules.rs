@@ -188,7 +188,9 @@ mod evidence;
 mod recovery;
 mod decision;
 mod review;
+mod claims;
 pub(super) fn register(m:&Bound<'_,PyModule>)->PyResult<()>{
+    claims::register(m)?;
     add!(m,sensor_time,sensor_validate_source,sensor_latest,sensor_projection,sensor_selectors);
     evidence::register(m)?;
     recovery::register(m)?;

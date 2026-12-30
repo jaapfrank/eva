@@ -242,3 +242,43 @@ def test_private_sources_reach_model_and_stop_after_change(selected_private_case
     assert refreshed.preference_hint is None
     assert "te lang" not in renderer._instructions(identity, refreshed, (), private_dialogue=True)
     assert reuse == [True, True]
+
+
+def test_no_matching_feedback_reads_only_candidate_text(selected_private_case):
+    c = selected_private_case
+    _seed(c, "other", 60, "Oud verzoek", "Antwoord.")
+    statements = []
+
+    def statement(conn, cursor, sql, params, context, many):
+        if sql.startswith("SELECT ") and "eva_core.operational_events" in sql:
+            statements.append(sql)
+
+    event.listen(c.engine, "before_cursor_execute", statement)
+    try:
+        assert not preference_sources(c.reader, _turn(c), now=NOW, for_reuse=True)
+    finally:
+        event.remove(c.engine, "before_cursor_execute", statement)
+    assert len(statements) == 1
+    assert "payload_sha256" not in statements[0]
+
+
+def test_empty_learning_check_keeps_authority_without_reading_history(selected_private_case):
+    c = selected_private_case
+    statements = []
+
+    def statement(conn, cursor, sql, params, context, many):
+        if sql.startswith("SELECT ") and "eva_core." in sql:
+            statements.append(sql)
+
+    event.listen(c.engine, "before_cursor_execute", statement)
+    try:
+        c.reader.require_learning_query(c.query, now=NOW)
+    finally:
+        event.remove(c.engine, "before_cursor_execute", statement)
+    assert len(statements) == 1 and "principal_bindings" in statements[0]
+    bindings = metadata.tables["eva_core.principal_bindings"]
+    with c.engine.begin() as conn:
+        conn.execute(sa.update(bindings).where(bindings.c.tenant_id == c.authority.tenant_id,
+            bindings.c.principal_binding_id == c.binding).values(status="revoked"))
+    with pytest.raises(PeopleMemoryOverviewError, match="binding is not current"):
+        c.reader.require_learning_query(c.query, now=NOW)

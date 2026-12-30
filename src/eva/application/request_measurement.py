@@ -26,7 +26,9 @@ _current: ContextVar[_Series | None] = ContextVar("request_series", default=None
 @dataclass
 class _Phase:
     index: int
+    started: float
     requests: int = 0
+    startup: dict[str, int] | None = None
 
 
 _phase: ContextVar[_Phase | None] = ContextVar("request_phase", default=None)
@@ -56,11 +58,10 @@ def request_series(*, conversation: bool = False) -> Iterator[None]:
 @contextmanager
 def request_phase() -> Iterator[None]:
     series = _current.get() or _Series()
-    phase = _Phase(series.phase)
+    phase = _Phase(series.phase, monotonic())
     series.phase += 1
     token = _current.set(series)
     outer = _phase.set(phase)
-    started = monotonic()
     completed = 0
     try:
         yield
@@ -71,7 +72,21 @@ def request_phase() -> Iterator[None]:
         if phase.requests:
             series.completed += completed
             _emit("eva_model_phase", series, phase_index=phase.index, requests=phase.requests,
-                  completed=completed, duration_ms=round((monotonic() - started) * 1000))
+                  completed=completed, duration_ms=round((monotonic() - phase.started) * 1000),
+                  **(phase.startup or {}))
+
+
+def first_sdk_admission(checked: float, opening: float, ready: float) -> None:
+    """Keep only elapsed milliseconds to the first journal admission, also on retry."""
+    phase = _phase.get()
+    if phase is None or phase.startup is not None:
+        return
+    phase.startup = {
+        "phase_checks_ms": round((checked - phase.started) * 1000),
+        "attempt_setup_ms": round((opening - checked) * 1000),
+        "provider_open_ms": round((ready - opening) * 1000),
+        "journal_admission_ms": round((monotonic() - ready) * 1000),
+    }
 
 
 def _digest(value: object) -> bytes:

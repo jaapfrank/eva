@@ -406,10 +406,21 @@ fn telegram_process<'p>(
         provider: host.getattr("_provider")?,
         delays: HashMap::new(),
     };
+    // Only the ordered store can prove a whole batch. A duplicate update ID
+    // needs a fresh check after the first copy may have completed.
     let finished = optional(&batch.store, "update_finished")?;
+    let prior = if updates.len()? > 1 && batch.store.get_type().hasattr("finished_updates")? {
+        batch.store.call_method1("finished_updates", (updates,))?
+    } else {
+        updates.py().None().into_bound(updates.py())
+    };
     for raw in updates.try_iter()? {
         let msg = raw?;
-        if finished.is_callable() && yes(&finished.call1((&msg,))?)? {
+        if !prior.is_none() {
+            if prior.contains(msg.getattr("update_id")?)? {
+                continue;
+            }
+        } else if finished.is_callable() && yes(&finished.call1((&msg,))?)? {
             continue;
         }
         let callback = msg.getattr("callback_query_id")?;

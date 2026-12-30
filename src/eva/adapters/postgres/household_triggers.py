@@ -281,6 +281,46 @@ class PostgresHouseholdTriggerStore:
             rows = conn.execute(sa.select(_triggers).where(*clauses).order_by(_triggers.c.created_at.asc())).mappings().all()
             return [_row_to_trigger(r) for r in rows]
 
+    def personal_day_triggers(self, *, principal_id: str, before: datetime, now: datetime,
+                              through: datetime, since: datetime, feedback, chat_id: str) -> list[HouseholdTrigger]:
+        """Only upcoming reminders and potential proofs of a recent Telegram delivery."""
+        from eva.adapters.postgres.proactive_feedback import PostgresProactiveFeedbackStore
+
+        pid = _parse_uuid(principal_id)
+        if pid is None:
+            return []
+        t = _triggers.c
+        scope = (self._where, t.principal_id == pid, t.execution_mode == "deterministic", t.created_at <= before)
+        future = sa.select(t.trigger_id).where(
+            *scope, t.status == "active", t.trigger_kind.in_(("one_shot", "cron")),
+            t.fire_at > now, t.fire_at <= through,
+        ).order_by(t.fire_at, t.created_at, t.trigger_id).limit(4)
+        match = t.trigger_id.in_(future)
+        if feedback is not None:
+            # Delivery may lag the actual firing. Bound the delivery time only.
+            proof = sa.and_(t.trigger_kind.in_(("one_shot", "cron", "calendar")),
+                            t.status.in_(("active", "completed")), t.last_fired_at.is_not(None),
+                            t.match_config["_fires"][-1]["state"].astext == "delivered")
+            if (type(feedback) is PostgresProactiveFeedbackStore and feedback._engine is self.engine
+                    and feedback._tenant_uuid == self._tenant_uuid and feedback._install_uuid == self._install_uuid):
+                from eva.adapters.postgres.private_postponement import matches_delivery
+                n = feedback._table.c
+                # Preserve all ties at the most recent eight before filtering.
+                recent = sa.select(n.notification_id, n.created_at, n.channel, n.outcome).where(
+                    feedback._scope_where(), n.principal_id == pid, n.created_at >= since,
+                ).order_by(n.created_at.desc()).fetch(8, with_ties=True).subquery()
+                proof = sa.and_(proof, sa.select(1).where(
+                    recent.c.channel == "telegram", recent.c.created_at <= before,
+                    recent.c.outcome.in_(("pending", "executed", "expired_ignored")),
+                    matches_delivery(t, recent.c.notification_id, chat_id),
+                ).correlate(_triggers).exists())
+            match = sa.or_(match, proof)
+        with self.engine.begin() as conn:
+            self._apply(conn)
+            rows = conn.execute(sa.select(_triggers).where(*scope, match)
+                                .order_by(t.created_at, t.trigger_id)).mappings()
+            return [_row_to_trigger(row) for row in rows]
+
     def reschedule(self, expected: HouseholdTrigger, *, fire_at: datetime, cron_expr: str | None,
                    timezone_name: str, now: datetime) -> HouseholdTrigger | None:
         # Match the entire authorized snapshot under lock, even if a concurrent

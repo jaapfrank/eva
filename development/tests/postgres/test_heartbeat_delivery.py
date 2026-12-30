@@ -192,3 +192,59 @@ def test_timer_update_survives_restart_and_rejects_stale_snapshot(postgres_engin
     claims = second.claim_due_time_triggers(now + timedelta(hours=2), lambda *_: None)
     assert [c.trigger_id for c in claims] == [original.trigger_id]
     assert first.reschedule(changed, fire_at=now, cron_expr=None, timezone_name="UTC", now=now) is None
+
+
+def test_personal_day_bounds_future_and_allows_late_feedback(postgres_engine, monkeypatch):
+    from types import SimpleNamespace
+    from eva.adapters.postgres.proactive_feedback import FeedbackScope, PostgresProactiveFeedbackStore
+    from eva.bootstrap.personal_day import add_personal_day, delivery_key
+
+    now = datetime(2026, 8, 24, 11, 0, tzinfo=timezone.utc)
+    old = now - timedelta(hours=5)
+    pid = str(uuid4())
+    scope = TriggerScope(str(uuid4()), str(uuid4()))
+    store = PostgresHouseholdTriggerStore(postgres_engine, scope)
+    feedback = PostgresProactiveFeedbackStore(postgres_engine, scope=FeedbackScope(scope.tenant_id, scope.installation_id))
+    original = store.add_trigger(principal_id=pid, name="Old", trigger_kind="one_shot", fire_at=old, now=old,
+                                 action_payload={"message": "Onthoud dit."})
+    assert EvaHeartbeatEngine(store, deliver_fn=lambda *_: True).tick(old).fired[0].delivered
+    original_row = store.get_trigger(original.trigger_id)
+    assert original_row is not None
+    token = original_row.match_config["_fires"][-1]["token"]
+    unrelated = store.add_trigger(principal_id=pid, name="Other", trigger_kind="one_shot", fire_at=old, now=old,
+                                  action_payload={"message": "Ander bericht."})
+    assert EvaHeartbeatEngine(store, deliver_fn=lambda *_: True).tick(old).fired[0].delivered
+    unrelated_row = store.get_trigger(unrelated.trigger_id)
+    assert unrelated_row is not None
+    other_token = unrelated_row.match_config["_fires"][-1]["token"]
+    for i in range(7, 0, -1):
+        store.add_trigger(principal_id=pid, name=f"Future {i}", trigger_kind="one_shot", now=old,
+                          fire_at=now + timedelta(hours=i))
+    for other, mode, created in ((str(uuid4()), "deterministic", old), (pid, "agent", old),
+                                  (pid, "deterministic", now + timedelta(seconds=1))):
+        store.add_trigger(principal_id=other, name="Excluded", trigger_kind="one_shot", execution_mode=mode,
+                          now=created, fire_at=now + timedelta(minutes=5))
+
+    def candidates(chat_id="12345"):
+        return store.personal_day_triggers(principal_id=pid, now=now, before=now, through=now + timedelta(days=2),
+                                           since=now - timedelta(hours=4), feedback=feedback, chat_id=chat_id)
+
+    assert sorted(row.name for row in candidates()) == [f"Future {i}" for i in range(1, 5)]
+    feedback.record_delivery(principal_id=pid, notification_id=delivery_key(token, "12345"),
+                             topic_key="trigger:one_shot", channel="telegram", tier=2,
+                             title="Old", body="Onthoud dit.", now=now)
+    assert len(candidates()) == 5
+    assert len(candidates("77777")) == 4
+    feedback.record_delivery(principal_id=pid, notification_id=delivery_key(other_token, "77777", timer=True, requested=True),
+                             topic_key="trigger:one_shot", channel="telegram", tier=2,
+                             title="Other", body="Ander bericht.", now=now)
+    assert {r.name for r in candidates() if r.last_fired_at} == {"Old"}
+    assert {r.name for r in candidates("77777") if r.last_fired_at} == {"Other"}
+    monkeypatch.setattr(store, "list_triggers", lambda **kw: pytest.fail("unbounded read"))
+    runtime = SimpleNamespace(heartbeat=SimpleNamespace(store=store, private_feedback=feedback))
+    turn = SimpleNamespace(occurred_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    facts = {}
+    note, = add_personal_day(runtime, (None, pid, None, "telegram:12345"), turn, (), facts, now)
+    assert note.text == "Old\nOnthoud dit."
+    assert [row["text"] for row in facts["planned_reminders"]] == [f"Future {i}" for i in range(1, 5)]
+    assert not add_personal_day(runtime, (None, pid, None, "telegram:67890"), turn, (), {}, now)

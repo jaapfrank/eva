@@ -87,8 +87,9 @@ class PostgresActionChainLeases(PostgresActionChainStore):
 
         with self._engine.begin() as connection:
             self._scope(connection)
-            candidate = connection.execute(
-                sa.select(attention_items.c.attention_id, plans.c.plan_id)
+            # This row remains locked through the ledger checks and the CAS below.
+            attention_row = connection.execute(
+                sa.select(attention_items, plans.c.plan_id.label("current_plan_id"))
                 .join(
                     plans,
                     sa.and_(
@@ -120,21 +121,13 @@ class PostgresActionChainLeases(PostgresActionChainStore):
                 .with_for_update(of=attention_items, skip_locked=True)
                 .limit(1)
             ).one_or_none()
-            if candidate is None:
-                return None
-
-            chain = self._ledger.load_in_transaction(connection, candidate.plan_id)
-            step = _runnable_step(chain)
-            if step is None:
-                return None
-            attention_row = _locked_attention(
-                connection,
-                self._scope_value,
-                candidate.attention_id,
-            )
             if attention_row is None:
                 return None
 
+            chain = self._ledger.load_in_transaction(connection, attention_row.current_plan_id)
+            step = _runnable_step(chain)
+            if step is None:
+                return None
             if attention_row.state == "claimed":
                 needs_help = self._record_failure(
                     connection,
@@ -145,11 +138,7 @@ class PostgresActionChainLeases(PostgresActionChainStore):
                 )
                 if needs_help:
                     write_action_chain_attention(
-                        connection,
-                        self._scope_value,
-                        chain,
-                        attention_row,
-                        state="waiting",
+                        connection, self._scope_value, chain, attention_row, state="waiting",
                         now=now,
                         root_event_type="ACTION_CHAIN_CONTINUATION_NEEDS_HELP",
                         root_status="needs_help",
@@ -163,11 +152,7 @@ class PostgresActionChainLeases(PostgresActionChainStore):
             if lease_expires_at <= now:
                 return None
             revision = write_action_chain_attention(
-                connection,
-                self._scope_value,
-                chain,
-                attention_row,
-                state="claimed",
+                connection, self._scope_value, chain, attention_row, state="claimed",
                 worker_id=worker_id,
                 lease_expires_at=lease_expires_at,
                 not_before=attention_row.not_before,
@@ -176,8 +161,8 @@ class PostgresActionChainLeases(PostgresActionChainStore):
                 root_status="active",
             )
             return ActionChainClaim(
-                attention_id=candidate.attention_id,
-                plan_id=candidate.plan_id,
+                attention_id=attention_row.attention_id,
+                plan_id=attention_row.current_plan_id,
                 plan_step_id=step.plan_step_id,
                 logical_step_key=step.logical_step_key,
                 attention_revision=revision,
@@ -234,11 +219,7 @@ class PostgresActionChainLeases(PostgresActionChainStore):
                 )
             final_state = "waiting" if needs_help else disposition
             write_action_chain_attention(
-                connection,
-                self._scope_value,
-                chain,
-                attention_row,
-                state=final_state,
+                connection, self._scope_value, chain, attention_row, state=final_state,
                 not_before=not_before,
                 now=now,
                 reason=reason,
@@ -262,12 +243,8 @@ class PostgresActionChainLeases(PostgresActionChainStore):
         operation_id = action_chain_step_operation_id(chain.plan, logical_step_key)
         checkpoint = chain_checkpoint(connection, self._scope_value, operation_id, lock=True)
         fingerprint, retry_count, needs_help = engine().storage_lease_failure(checkpoint, error_text)
-        transition_timeline_thread(
-            connection,
-            self._scope_value,
-            thread_id=operation_id,
-            expected_revision=int(checkpoint.revision),
-            checkpoint_id=f"checkpoint:{operation_id}:retry:{retry_count}",
+        self._record_step(
+            connection, chain, checkpoint, f"retry:{retry_count}", now,
             phase="action_chain_step_admitted",
             status="needs_help" if needs_help else "failed",
             event_type=(
@@ -275,15 +252,12 @@ class PostgresActionChainLeases(PostgresActionChainStore):
                 if needs_help
                 else "ACTION_CHAIN_STEP_RETRY_FAILED"
             ),
-            occurred_at=now,
             data={
                 "error_fingerprint": fingerprint,
                 "logical_step_key": logical_step_key,
                 "plan_id": str(chain.plan_id),
                 "retry_count": retry_count,
             },
-            operation_id=operation_id,
-            deadline=_parse_timestamp(chain.plan.deadline),
             retry_count=retry_count,
             last_error_fingerprint=fingerprint,
         )
@@ -390,14 +364,12 @@ def write_action_chain_attention(
 
 
 def _locked_attention(
-    connection: sa.Connection, scope: TimelineScope, attention_id: UUID
+    connection: sa.Connection, scope: TimelineScope, attention_id: UUID, *, required: bool = False,
 ) -> sa.Row | None:
-    return connection.execute(
-        select_scoped(attention_items, scope).where(
-            attention_items.c.attention_id == attention_id,
-        )
-        .with_for_update()
-    ).one_or_none()
+    result = connection.execute(select_scoped(attention_items, scope).where(
+        attention_items.c.attention_id == attention_id,
+    ).with_for_update())
+    return result.one() if required else result.one_or_none()
 
 
 def _runnable_step(chain: StoredActionChain) -> StoredActionChainStep | None:

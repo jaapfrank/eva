@@ -125,14 +125,37 @@ class PostgresOwnerMemorySources:
             raise LookupError("owner memory source unavailable")
         return found
 
+    @staticmethod
+    def _check_reference(values):
+        if (not isinstance(values, tuple) or len(values) != 3
+                or any(not isinstance(v, str) or not v or len(v) > 1024 for v in values)):
+            raise ValueError("memory reference is invalid")
+
     def document_reference(self, principal_id, source_ref, evidence_ref, *, now,
                            recent_private_exchange: bool = False):
         """Resolve a semantic result to its exact current private source ID."""
         values = (principal_id, source_ref, evidence_ref)
-        if any(not isinstance(v, str) or not v or len(v) > 1024 for v in values):
-            raise ValueError("memory reference is invalid")
+        self._check_reference(values)
         return self._read(now=now, limit=1, _reference_lookup=values,
                           _recent_private_exchanges=recent_private_exchange)
+
+    def current_day_documents(self, references, *, now):
+        """Recheck up to three exact sources together, in the caller's order."""
+        if not isinstance(references, tuple) or not 1 <= len(references) <= 3:
+            raise ValueError("recent private exchange limit is invalid")
+        for ref in references:
+            self._check_reference(ref)
+        keys = tuple(dict.fromkeys(references))
+        rows = self._read(now=now, limit=len(keys), _day_references=keys, _recent_private_exchanges=True)
+        if not isinstance(rows, tuple):
+            raise PeopleMemoryOverviewError("private day source response is invalid")
+        matching = {}
+        for pair in rows:
+            if not isinstance(pair, tuple) or len(pair) != 2 or not isinstance(pair[0], ConversationMemoryDocument):
+                raise PeopleMemoryOverviewError("private day source document is invalid")
+            doc = pair[0]
+            matching[(doc.principal_id, doc.source_ref, doc.evidence_ref)] = doc
+        return tuple(matching.get(ref) for ref in references)
 
     def owner_identity(self, *, now):
         """Only the configured person; never enumerate another person's profile."""
@@ -163,14 +186,14 @@ class PostgresOwnerMemorySources:
         return self._read(now=now, limit=1, context_conversations=channels, after=after,
                           context_voice=True, exclude_conversation=turn.conversation_id)
 
-    def recent_channel_exchanges(self, turn, *, now):
+    def recent_channel_exchanges(self, turn, *, now, after=None):
         """Revalidate both ingresses and current retention in one bounded day snapshot."""
         channels = self._private_channels(turn)
         if not channels:
             return ()
         return self._read(now=now, limit=2, context_conversations=channels, context_voice=True,
                           exclude_conversation=turn.conversation_id, _recent_private_exchanges=True,
-                          _channel_through=turn.occurred_at)
+                          _channel_through=turn.occurred_at, after=after)
 
     def recent_private_exchanges(self, *, now: datetime, limit: int = 3, terms: tuple[str, ...] = (),
                                  through: datetime | None = None):
@@ -345,11 +368,17 @@ class PostgresOwnerMemorySources:
             references.add(reference)
         return tuple(sorted(references))
 
-    def _reference_ids(self, conn, owners, now, edges):
+    def _reference_ids(self, conn, owners, now, edges, ordinary=()):
         """Use a bounded tuple filter for revisions visible in this snapshot."""
         keys = memory_engine().retention_reference_keys(edges)
         if not keys:
             return None
+        # Include standalone day proofs in the existing scan. Otherwise a
+        # single unrelated compacted source would force a second full scan.
+        if ordinary:
+            keys = sorted(set(keys).union(ordinary))
+            if len(keys) > 256:
+                return None
         e = operational_events.c
         data = e.payload["data"]
         refs = {key: [] for key in keys}
@@ -371,13 +400,31 @@ class PostgresOwnerMemorySources:
             refs[(principal, source, evidence)].append(event_id)
         return refs
 
+    @staticmethod
+    def _latest_reference_rows(base, keys):
+        """Apply the single-reference newest-first order to each exact triple."""
+        e = operational_events.c
+        data = e.payload["data"]
+        columns = (data["principal_id"].astext, data["source_ref"].astext, data["evidence_ref"].astext)
+        return base.where(sa.tuple_(*columns).in_(keys)).ext(distinct_on(*columns)).order_by(
+            *columns, e.occurred_at.desc(), e.event_id.desc())
+
+    def _compacted_sources(self, conn, base, keys, owners, alias, stamp, reference_ids):
+        """Read the same latest per-reference proofs in one authorized snapshot."""
+        if reference_ids is not None and all(key in reference_ids for key in keys):
+            ids = [eid for key in keys for eid in reference_ids[key]]
+            base = base.where(operational_events.c.event_id.in_(ids))
+        query = self._latest_reference_rows(base, keys)
+        return memory_engine().retention_compacted_sources(
+            self, conn.execute(query).all(), owners, alias, stamp)
+
     def _read(self, *, now: datetime, limit: int, before: str | None = None,
               source_id: str | None = None, context_conversations=None, after=None,
               context_voice=False, exclude_conversation=None, history_query=None,
               selected_refs=None, selected_query: RecallCurrentFacts | None = None,
               _connection=None, _learning_document: bool = False,
               _follow_learning_revisions: bool = True, _recent_learning: bool = False,
-              _reference_lookup=None, _recent_private_exchanges: bool = False,
+              _reference_lookup=None, _day_references=None, _recent_private_exchanges: bool = False,
               _verified_auth=None, _channel_through: str | None = None, _day_terms=()):
         cursor = memory_source_page_request(limit, before)
         if now.tzinfo is None or now.utcoffset() != timedelta(0) or now.microsecond:
@@ -393,7 +440,7 @@ class PostgresOwnerMemorySources:
                 if _connection is None:
                     conn.exec_driver_sql("SET TRANSACTION READ ONLY")
                 if _connection is not None and _verified_auth is not None:
-                    authority, alias, owners, reference_ids = _verified_auth
+                    authority, alias, owners, reference_ids, compacted_sources = _verified_auth
                 else:
                     # Local dashboard authority and conversation storage have distinct
                     # namespaces on an existing installation. Never infer one from the other.
@@ -411,7 +458,12 @@ class PostgresOwnerMemorySources:
                         raise PeopleMemoryOverviewError("owner bridge provider is not verified")
                     owners = [str(self._owner)] + ([alias] if alias else [])
                     reference_ids = None
-                    _verified_auth = (authority, alias, owners, reference_ids)
+                    compacted_sources = {}
+                    _verified_auth = (authority, alias, owners, reference_ids, compacted_sources)
+                # A scope-only learning check has verified the current owner,
+                # channel and bridge. There is no source or ingress to fetch.
+                if selected_refs == () and selected_query is not None and not _recent_learning:
+                    return ()
                 private = sa.or_(
                     sa.and_(audience["kind"].astext == "private_person",
                             audience["principal_id"].astext == data["principal_id"].astext),
@@ -541,6 +593,7 @@ class PostgresOwnerMemorySources:
                     query = query.where(sa.or_(
                         sa.func.to_tsvector(dictionary, sa.func.coalesce(data["content"].astext, "")).op("@@")(terms),
                         reply_match))
+                ordinary_query = query
                 ingress = None
                 if selected_refs is not None:
                     assert selected_query is not None
@@ -598,12 +651,10 @@ class PostgresOwnerMemorySources:
                     else:
                         query = query.ext(distinct_on(ingress.c.event_id)).order_by(
                             ingress.c.event_id, e.occurred_at.desc(), e.event_id.desc())
-                if reference_ids is not None:
-                    if _reference_lookup in reference_ids:
-                        query = query.where(e.event_id.in_(reference_ids[_reference_lookup]))
-                    elif _learning_document and selected_refs is not None and all(ref in reference_ids for ref in selected_refs):
-                        query = query.where(e.event_id.in_(
-                            [eid for ref in selected_refs for eid in reference_ids[ref]]))
+                if (_learning_document and selected_refs is not None and reference_ids is not None
+                        and all(ref in reference_ids for ref in selected_refs)):
+                    query = query.where(e.event_id.in_(
+                        [eid for ref in selected_refs for eid in reference_ids[ref]]))
                 if _reference_lookup is not None:
                     query = query.where(data["principal_id"].astext == _reference_lookup[0],
                         data["source_ref"].astext == _reference_lookup[1],
@@ -648,7 +699,9 @@ class PostgresOwnerMemorySources:
                     if not cand_ids:
                         return ()
                     query = query.where(e.event_id.in_(cand_ids))
-                if selected_refs is None:
+                if _day_references is not None:
+                    query = self._latest_reference_rows(query, _day_references)
+                elif selected_refs is None:
                     query = query.order_by(e.occurred_at.desc(), e.event_id.desc())
                 # Only pagination and duplicate detection need a look-ahead row.
                 paged = (not _recent_private_exchanges and selected_refs is None and source_id is None
@@ -657,6 +710,19 @@ class PostgresOwnerMemorySources:
                 rows = conn.execute(query.limit(count)).all()
                 if _learning_document and len(rows) != 1:
                     return None
+                sources = []
+                native = memory_engine()
+                checked = [(row, *native.retention_source_row(
+                    self, row, owners, alias, stamp, _recent_private_exchanges, bool(_day_terms),
+                    selected_query, selected_refs, _recent_learning,
+                )) for row in rows[:limit]]
+                # Limit lookups to actual compacted ingresses. Both positive and
+                # negative results are valid only inside this REPEATABLE READ.
+                needed = {(doc.principal_id, doc.source_ref, "conversation-reply:" + doc.source_ref)
+                          for _, doc, _, original in checked
+                          if isinstance(original, dict) and "content_compaction" in original
+                          and is_human_understanding_reference(doc.evidence_ref)}
+                missing = needed.difference(compacted_sources)
                 learning_successor_map = None
                 learning_doc_cache = None
                 if _recent_learning and rows and selected_query is not None:
@@ -665,15 +731,13 @@ class PostgresOwnerMemorySources:
                     )
                     learning_doc_cache = {}
                     if len(rows) > 1 and learning_successor_map:
-                        refs = self._reference_ids(conn, owners, now, learning_successor_map)
-                        _verified_auth = (authority, alias, owners, refs)
-                sources = []
-                native = memory_engine()
-                for row in rows[:limit]:
-                    doc, state, original = native.retention_source_row(
-                        self, row, owners, alias, stamp, _recent_private_exchanges, bool(_day_terms),
-                        selected_query, selected_refs, _recent_learning,
-                    )
+                        reference_ids = self._reference_ids(conn, owners, now, learning_successor_map, missing)
+                        _verified_auth = (authority, alias, owners, reference_ids, compacted_sources)
+                if missing:
+                    compacted_sources.update(dict.fromkeys(missing))
+                    compacted_sources.update(self._compacted_sources(
+                        conn, ordinary_query, sorted(missing), owners, alias, stamp, reference_ids))
+                for row, doc, state, original in checked:
                     if _recent_private_exchanges:
                         if _reference_lookup is not None:
                             return str(row.event_id), doc, state
@@ -687,15 +751,12 @@ class PostgresOwnerMemorySources:
                             # The ordinary exchange and learning record share an ingress.
                             # Revalidate its still-authorized compacted source, not a
                             # model-supplied hash or a copy of expired day text.
-                            found = self._read(now=now, limit=1, _connection=conn,
-                                _reference_lookup=(doc.principal_id, doc.source_ref,
-                                    "conversation-reply:" + doc.source_ref),
-                                _verified_auth=_verified_auth)
-                            if found is None or not isinstance(found[1], CompactedPrivateMemorySource):
+                            ordinary = compacted_sources[(doc.principal_id, doc.source_ref,
+                                "conversation-reply:" + doc.source_ref)]
+                            if ordinary is None:
                                 if _learning_document:
                                     return None
                                 continue
-                            ordinary = found[1]
                         source, initial = native.retention_source_excerpt(
                             doc, original, ordinary, binding, row.ingress_occurred_at, now,
                             _learning_document, _recent_learning, typed,

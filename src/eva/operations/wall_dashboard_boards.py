@@ -28,14 +28,8 @@ def resolve_runtime_ha_credentials(runtime_root: Path) -> tuple[str, str]:
     url = os.environ.get("EVA_HOME_ASSISTANT_URL", "").strip().rstrip("/")
     tok = ""
     tok_file = os.environ.get("EVA_HOME_ASSISTANT_TOKEN_FILE", "").strip()
-    env_p = rt / "runtime.env"
-    if env_p.is_file():
-        for raw_ln in env_p.read_text(encoding="utf-8", errors="ignore").splitlines():
-            s = raw_ln.strip()
-            if s.startswith("EVA_HOME_ASSISTANT_URL=") and not url:
-                url = s.split("=", 1)[1].strip().strip('"').strip("'").rstrip("/")
-            elif s.startswith("EVA_HOME_ASSISTANT_TOKEN_FILE=") and not tok_file:
-                tok_file = s.split("=", 1)[1].strip().strip('"').strip("'")
+    from eva.data_paths import ha_runtime_paths
+    url, tok_file = ha_runtime_paths(rt, url, tok_file)
     if not url:
         from eva.data_paths import appliance_state_candidates
 

@@ -17,14 +17,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime
-import fcntl
 import json
 import os
 from pathlib import Path
 
 from eva.data_paths import configured_data_dir
+from eva.private_files import private_lock, replace_private_bytes
 import re
-import secrets
 import threading
 from typing import Any, Iterator, TYPE_CHECKING
 
@@ -105,35 +104,18 @@ class HouseholdObservationLedger:
         self, *, write: bool, now: datetime | None = None, opening: bool = False
     ) -> Iterator[dict[str, Any]]:
         current = _utc_now(now)
-        if self._state_file.parent.is_symlink():
-            raise OSError("HouseholdObservationLedger refuses symlinked state directory")
-        self._state_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            os.chmod(self._state_file.parent, 0o700)
-        except OSError:
-            pass
-        if self._state_file.is_symlink() or self._lock_file.is_symlink():
-            raise OSError("HouseholdObservationLedger refuses symlinked state or lock file")
-        with self._mem_lock:
-            lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(self._lock_file), lock_flags, 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-                fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-                state = self._read_or_default(current)
-                # Only startup may rotate the window. An old process can still be draining.
-                if opening and write:
-                    self._reconcile_release_in_place(state, current)
-                elif state.get("current_release_id") != self._release_id:
-                    raise RuntimeError("Household observation release changed")
-                yield state
-                if write:
-                    self._write_atomic(state)
-            finally:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
+        if self._state_file.is_symlink():
+            raise OSError("HouseholdObservationLedger refuses symlinked state file")
+        with self._mem_lock, private_lock(self._lock_file, shared=not write):
+            state = self._read_or_default(current)
+            # Only startup may rotate the window. An old process can still be draining.
+            if opening and write:
+                self._reconcile_release_in_place(state, current)
+            elif state.get("current_release_id") != self._release_id:
+                raise RuntimeError("Household observation release changed")
+            yield state
+            if write:
+                self._write_atomic(state)
 
     def _ensure_release_window(self, *, now: datetime | None = None) -> None:
         with self._locked_state(write=True, now=now, opening=True):
@@ -177,22 +159,8 @@ class HouseholdObservationLedger:
         if isinstance(buckets, dict) and len(buckets) > MAX_DAILY_BUCKETS:
             keep_keys = sorted(buckets.keys())[-MAX_DAILY_BUCKETS:]
             state["daily_buckets"] = {k: buckets[k] for k in keep_keys}
-        tmp_path = self._state_file.with_name(f"{self._state_file.name}.{secrets.token_hex(8)}.tmp")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(tmp_path), flags, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(state, handle, indent=2, sort_keys=True)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            if self._state_file.is_symlink():
-                raise OSError("HouseholdObservationLedger refuses symlinked state file")
-            os.replace(tmp_path, self._state_file)
-        finally:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
+        raw = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode()
+        replace_private_bytes(self._state_file, raw, sync="required", reject_symlink=True)
 
     def _record(self, now, kind, *args):
         current = _utc_now(now)

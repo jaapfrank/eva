@@ -14,9 +14,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
-from contextlib import contextmanager
 from datetime import datetime
-import fcntl
 import http.client
 import ipaddress
 import json
@@ -27,6 +25,7 @@ from eva.application import restricted_steps
 from eva.application.task_runtime import engine
 from eva.application.household_head_settings import _iso, _parse_iso as _parse_iso, _utc_now  # Rust rooms.rs calls _parse_iso by name.
 from eva.data_paths import core_model_provider_dir
+from eva.private_files import private_directory, private_lock, replace_private_bytes
 import re
 import secrets
 import select
@@ -37,7 +36,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Iterator, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -178,50 +177,20 @@ def detect_default_lan_subnets() -> list[str]:
     return subnets[:3]
 
 
-def _ensure_private_dir(directory: Path) -> None:
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        st = os.lstat(directory)
-        if not stat.S_ISLNK(st.st_mode) and (stat.S_IMODE(st.st_mode) & 0o077):
-            os.chmod(directory, 0o700)
-    except OSError:
-        pass
-
-
 def _atomic_write_private_json(path: Path, payload: dict[str, Any]) -> None:
-    _ensure_private_dir(path.parent)
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    private_directory(path.parent)
     encoded = (
         json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
     ).encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(tmp_path), flags, 0o600)
-    try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-        os.write(fd, encoded)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, path)
+    replace_private_bytes(path, encoded, sync="required", reject_symlink=True)
 
 
 class _PrivateFileStore:
     directory: Path
     lock_file: Path
 
-    @contextmanager
-    def _locked(self) -> Iterator[None]:
-        _ensure_private_dir(self.directory)
-        fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+    def _locked(self):
+        return private_lock(self.lock_file)
 
 
 class PreLlmCredentialVault(_PrivateFileStore):
@@ -235,7 +204,7 @@ class PreLlmCredentialVault(_PrivateFileStore):
         self.lock_file = base / ".credential-vault.lock"
 
     def _load_or_create_master_key(self) -> bytes:
-        _ensure_private_dir(self.directory)
+        private_directory(self.directory)
         if self.key_file.exists() or self.key_file.is_symlink():
             st = os.lstat(self.key_file)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):

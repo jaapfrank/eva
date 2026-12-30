@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import atexit
 import base64
+from concurrent.futures import Future
 from contextlib import suppress
 from hashlib import sha256
 import json
@@ -57,16 +58,24 @@ import json
 import os
 import sys
 
-from eva.operations.native_rust_bridge import native_whisper_input
-from eva_text_rs import pcm_wake, decoder_input, whisper_text, vosk_result
+from eva_text_rs import pcm_floats, pcm_wake, decoder_input, whisper_text, vosk_result
 
 
 vosk_model_path = sys.argv[1] if len(sys.argv) > 1 else ""
 whisper_dir = sys.argv[2] if len(sys.argv) > 2 else ""
+preparing = sys.argv[3:4] == ["prepare"]
 
 
 def _normalize_far_field_pcm16(raw_pcm: bytes) -> tuple[bytes, int]:
     return pcm_wake(raw_pcm)
+
+
+def _whisper_input(pcm):
+    # NumPy borrows Rust's writable float32 buffer for this decode.
+    size = len(pcm) & ~1
+    if 4 <= size <= 640_000:
+        return pcm_floats(pcm[:size], True, False, 0)
+    return None
 
 
 whisper_model = None
@@ -77,7 +86,6 @@ try:
     import numpy as _np
     from faster_whisper import WhisperModel
 
-    os.makedirs(whisper_dir or ".", exist_ok=True)
     threads = max(2, min(6, (os.cpu_count() or 4) // 2))
     # Optional local model. Probe a real decode: a visible CUDA device does
     # not guarantee that the matching cuBLAS libraries are available.
@@ -101,6 +109,10 @@ try:
         try:
             whisper_model = WhisperModel("base", local_files_only=True, **cpu)
         except (OSError, ValueError, RuntimeError):
+            if preparing:
+                # A hint must neither install assets nor select a different
+                # fallback model. The real request retains normal recovery.
+                sys.exit(0)
             whisper_model = WhisperModel("base", **cpu)
         engine_name = "faster-whisper-base"
     np_mod = _np
@@ -168,9 +180,10 @@ sys.stdout.flush()
 
 def process(line):
     pcm, full, check_pair, language, prompt = decoder_input(line)
-    direct = native_whisper_input(pcm) if whisper_model is not None and not check_pair else None
+    direct = _whisper_input(pcm) if whisper_model is not None and not check_pair else None
     if direct is not None:
         raw_peak = direct[1]
+        pcm = b""  # only the float buffer is needed below
     else:
         pcm, raw_peak = _normalize_far_field_pcm16(pcm)
     result = {"ok": True, "engine": engine_name, "full_text": ""}
@@ -228,6 +241,38 @@ def _fmt_nl_num(val: Any, decimals: int = 1) -> str:
     return formatted.replace(".", ",")
 
 
+class SpeechClip:
+    """One local request. Never pass permissively decoded PCM to speaker verification."""
+
+    __slots__ = ("encoded", "pcm", "canonical", "peak", "started")
+
+    def __init__(self, source: str) -> None:
+        self.started = time.monotonic()
+        self.encoded = (source or "").strip()
+        self.canonical = True
+        self.pcm: bytes | None
+        native = native_text()
+        try:
+            self.pcm = native.speech_pcm(self.encoded)
+        except ValueError:
+            # Wake and STT historically accept folded base64. Only the original
+            # text may reach the independent strict biometric decoder in this case.
+            self.canonical = False
+            try:
+                self.pcm = base64.b64decode(self.encoded, validate=False)
+            except ValueError:
+                self.pcm = None
+        self.peak: int = native.pcm_peak(self.pcm) if self.pcm else 0
+
+    def worker_frame(self) -> str:
+        if self.canonical:
+            return self.encoded
+        return base64.b64encode(self.pcm or b"").decode("ascii")
+
+    def speaker_input(self) -> bytes | str:
+        return self.pcm if self.canonical and self.pcm is not None else self.encoded
+
+
 class LocalDutchWakeWordDaemon:
     """Zero-cloud offline 16 kHz PCM wake-word detector ('Hé Eva'), preferring native Rust/ONNX (#77)."""
 
@@ -265,6 +310,7 @@ class LocalDutchWakeWordDaemon:
         self._keep_stt_ready = self._prewarm_stt and not 1 <= idle <= 86400
         self._reaper_running = False
         self._closed = False
+        self._preparing = False
         if auto_warm and os.name != "nt":
             threading.Thread(
                 target=self._warm_background,
@@ -292,6 +338,33 @@ class LocalDutchWakeWordDaemon:
                 self._ensure_worker_locked()
             if self._prewarm_stt:
                 self._ensure_stt_worker_locked()
+
+    def prepare_transcription(self) -> None:
+        """Overlap the normal cold start with speech already in progress.
+
+        Hints cannot queue behind a busy recognizer, pin a warm one or trigger
+        another launch when the real request gets there first.
+        """
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if self._closed or self._preparing or self._stt_proc is not None:
+                return
+            self._preparing = True
+            try:
+                threading.Thread(target=self._prepare_turn, daemon=True, name="eva-stt-start").start()
+            except RuntimeError:
+                self._preparing = False
+        finally:
+            self._lock.release()
+
+    def _prepare_turn(self) -> None:
+        with self._lock:
+            try:
+                if not self._closed and self._stt_proc is None:
+                    self._ensure_stt_worker_locked(prepare=True)
+            finally:
+                self._preparing = False
 
     def close(self) -> None:
         with self._lock:
@@ -335,6 +408,7 @@ class LocalDutchWakeWordDaemon:
                 now = time.monotonic()
                 delay = self.IDLE_REAP_SECONDS
                 stale = None
+                speech_idle = False
                 if self._proc is not None:
                     delay = self._last_used_mono + self.IDLE_REAP_SECONDS - now
                     if delay <= 0 or self._proc.poll() is not None:
@@ -344,11 +418,18 @@ class LocalDutchWakeWordDaemon:
                         delay = min(delay, self._stt_last_used_mono + self.STT_IDLE_REAP_SECONDS - now)
                     if delay <= 0 or self._stt_proc.poll() is not None:
                         stale, self._stt_proc = self._stt_proc, None
+                        speech_idle = True
                         self._wake_uses_stt = False
                 if stale is None:
                     self._lock.wait(timeout=delay)
                     continue
             self._terminate_proc(stale)
+            if speech_idle:
+                # Never load the optional speaker bridge merely to evict it.
+                bridge = sys.modules.get("eva.operations.sherpa_speaker_bridge")
+                release = getattr(bridge, "release_speech_models", None)
+                if release is not None:
+                    release()
 
     def _ensure_model_async_if_missing(self) -> bool:
         if (self.model_dir / "conf").is_dir():
@@ -374,19 +455,26 @@ class LocalDutchWakeWordDaemon:
         except Exception:
             self._download_started = False
 
-    def _spawn_python_worker_locked(self) -> tuple[subprocess.Popen[str] | None, str]:
+    def _spawn_python_worker_locked(self, *, prepare: bool = False) -> tuple[subprocess.Popen[str] | None, str]:
         import importlib.util
 
         has_whisper = importlib.util.find_spec("faster_whisper") is not None
-        if not has_whisper and not self._ensure_model_async_if_missing():
-            return None, ""
         whisper_dir = self.wake_dir / "whisper"
-        whisper_dir.mkdir(parents=True, exist_ok=True)
-        return self._start_worker(
-            [sys.executable, "-c", _VOSK_WORKER_SCRIPT, str(self.model_dir), str(whisper_dir)],
-            "vosk-nl-small",
-            env={**os.environ, "OPENBLAS_NUM_THREADS": "1"},
-        )
+        command = [sys.executable, "-c", _VOSK_WORKER_SCRIPT, str(self.model_dir), str(whisper_dir)]
+        env = {**os.environ, "OPENBLAS_NUM_THREADS": "1"}
+        if prepare:
+            if has_whisper:
+                if not whisper_dir.is_dir() and not os.environ.get("EVA_WALL_WHISPER_MODEL"):
+                    return None, ""
+            elif not (self.model_dir / "conf").is_dir():
+                return None, ""
+            command.append("prepare")
+            env.update(HF_HUB_OFFLINE="1", PYTHONDONTWRITEBYTECODE="1")
+        else:
+            if not has_whisper and not self._ensure_model_async_if_missing():
+                return None, ""
+            whisper_dir.mkdir(parents=True, exist_ok=True)
+        return self._start_worker(command, "vosk-nl-small", env=env)
 
     START_TIMEOUT_SECONDS = 120.0
     REPLY_TIMEOUT_SECONDS = 30.0
@@ -468,7 +556,7 @@ class LocalDutchWakeWordDaemon:
             self._engine_name = self._stt_engine
         return proc
 
-    def _ensure_stt_worker_locked(self) -> subprocess.Popen[str] | None:
+    def _ensure_stt_worker_locked(self, *, prepare: bool = False) -> subprocess.Popen[str] | None:
         if self._closed:
             return None
         self._stt_last_used_mono = time.monotonic()
@@ -478,7 +566,9 @@ class LocalDutchWakeWordDaemon:
             self._terminate_proc(self._stt_proc)
             self._stt_proc = None
             self._wake_uses_stt = False
-        proc, self._stt_engine = self._spawn_python_worker_locked()
+        proc, self._stt_engine = (
+            self._spawn_python_worker_locked(prepare=True) if prepare else self._spawn_python_worker_locked()
+        )
         self._stt_proc = proc
         if proc is not None:
             self._stt_last_used_mono = time.monotonic()
@@ -527,36 +617,30 @@ class LocalDutchWakeWordDaemon:
         }
 
     @staticmethod
-    def _silero_vad_trim_pcm16(raw_pcm: bytes) -> tuple[bool, bytes]:
+    def _silero_vad_trim_pcm16(raw_pcm: bytes, *, peak: int | None = None) -> tuple[bool, bytes]:
         """Reject quiet frames before invoking the isolated Silero wake worker."""
-        from eva.operations.native_rust_bridge import peak_s16le
-
         if len(raw_pcm) < 3200:
             return False, raw_pcm
-        if peak_s16le(raw_pcm) < 320:
+        if (native_text().pcm_peak(raw_pcm) if peak is None else peak) < 320:
             return False, b""
         return True, raw_pcm
 
     def check_pcm16_b64(
         self,
-        audio_pcm_b64: str,
+        audio_pcm_b64: str | SpeechClip,
         *,
         language: str = "nl",
         prefix: bool = False,
         initial_prompt: str = "Nederlands gesprek met Eva, niet even.",
     ) -> dict[str, Any]:
-        t0 = time.monotonic()
-        clean_b64 = (audio_pcm_b64 or "").strip()
-        if not clean_b64:
-            return {"ok": True, "detected": False, "latency_ms": 0}
-        try:
-            raw_pcm = base64.b64decode(clean_b64, validate=False)
-        except Exception:
+        clip = audio_pcm_b64 if isinstance(audio_pcm_b64, SpeechClip) else SpeechClip(audio_pcm_b64)
+        t0 = clip.started
+        raw_pcm = clip.pcm
+        if raw_pcm is None:
             return {"ok": False, "detected": False, "latency_ms": 0}
-        if len(raw_pcm) < 4000 or len(raw_pcm) > 240_000:
+        if not 4000 <= len(raw_pcm) <= 240_000:
             return {"ok": True, "detected": False, "latency_ms": 0}
-
-        has_speech, trimmed_pcm = self._silero_vad_trim_pcm16(raw_pcm)
+        has_speech, _ = self._silero_vad_trim_pcm16(raw_pcm, peak=clip.peak)
         if not has_speech:
             return {
                 "ok": True,
@@ -564,7 +648,6 @@ class LocalDutchWakeWordDaemon:
                 "engine": "silero-vad-gate",
                 "latency_ms": round((time.monotonic() - t0) * 1000),
             }
-        send_b64 = base64.b64encode(trimmed_pcm or raw_pcm).decode("ascii")
 
         with self._lock:
             proc = self._ensure_worker_locked()
@@ -576,7 +659,7 @@ class LocalDutchWakeWordDaemon:
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
             res = self._exchange_locked(proc, {
-                "pcm_b64": send_b64,
+                "pcm_b64": clip.worker_frame(),
                 "language": (language or "nl").split("-", 1)[0].strip().lower()[:4] or "nl",
                 "initial_prompt": (initial_prompt or "Nederlands gesprek met Eva, niet even.").strip(),
             })
@@ -586,7 +669,7 @@ class LocalDutchWakeWordDaemon:
         # Decode complete Dutch openings only when required. Never submit the
         # prefix or the words from a pronunciation retry as a command.
         result = native_text().wake_result(
-            res, raw_pcm, clean_b64, self.transcribe_pcm16_b64,
+            res, raw_pcm, clip.encoded, self.transcribe_pcm16_b64,
             (language or "nl").split("-", 1)[0].lower() == "nl",
             self._stt_engine == "faster-whisper-cuda", prefix,
             getattr(self, "_engine_name", "rust-sherpa-kws-3.3m" if "detected" in res else "local"),
@@ -595,20 +678,25 @@ class LocalDutchWakeWordDaemon:
         return result
 
     def transcribe_pcm16_b64(self, audio_pcm_b64: str, *, wake_context: bool = False, neutral: bool = False) -> dict[str, Any]:
-        """Transcribe a Dutch 16 kHz mono PCM16 utterance locally via offline Vosk NL (`<60ms`)."""
-        t0 = time.monotonic()
-        clean_b64 = (audio_pcm_b64 or "").strip()
-        if not clean_b64:
-            return {"ok": True, "transcript": "", "latency_ms": 0}
-        try:
-            raw_pcm = base64.b64decode(clean_b64, validate=False)
-        except Exception:
+        return self.transcribe_clip(SpeechClip(audio_pcm_b64), wake_context=wake_context, neutral=neutral)
+
+    def transcribe_clip(
+        self, clip: SpeechClip, *, wake_context: bool = False, neutral: bool = False,
+    ) -> dict[str, Any]:
+        """Run one bounded local request, preserving the original peak and speaker input."""
+        t0 = clip.started
+        raw = clip.pcm
+        if raw is None:
             return {"ok": False, "transcript": "", "latency_ms": 0}
-        if not 3200 <= len(raw_pcm) <= 640_000 or not raw_pcm.strip(b"\0"):
+        if not 3200 <= len(raw) <= 640_000 or not (clip.peak or (len(raw) % 2 and raw[-1])):
             return {"ok": True, "transcript": "", "latency_ms": 0}
 
+        waiting = time.monotonic()
         with self._lock:
+            acquired = time.monotonic()
             proc = self._ensure_stt_worker_locked()
+            ready = time.monotonic()
+            engine = self._stt_engine
             if proc is None or proc.stdin is None or proc.stdout is None:
                 return {
                     "ok": False,
@@ -616,7 +704,7 @@ class LocalDutchWakeWordDaemon:
                     "warming_up": not (self.model_dir / "conf").is_dir(),
                     "latency_ms": round((time.monotonic() - t0) * 1000),
                 }
-            request: dict[str, str | bool] = {"mode": "transcribe", "pcm_b64": base64.b64encode(raw_pcm).decode("ascii")}
+            request: dict[str, str | bool] = {"mode": "transcribe", "pcm_b64": clip.worker_frame()}
             if neutral:
                 request["initial_prompt"] = " "  # stripped inside the offline worker
                 request["check_pair"] = True
@@ -633,6 +721,10 @@ class LocalDutchWakeWordDaemon:
             **({"acoustic_pair": bool(res.get("acoustic_pair")),
                 "quiet_wake": res.get("quiet_wake") is True} if neutral else {}),
             "text": transcript,
+            "engine": engine,
+            "queue_ms": round((acquired - waiting) * 1000),
+            "ready_ms": round((ready - acquired) * 1000),
+            "decode_ms": round((time.monotonic() - ready) * 1000),
             "latency_ms": round((time.monotonic() - t0) * 1000),
         }
 
@@ -652,6 +744,7 @@ class ApplianceFastPathEngine:
         self._load_ha_cfg = ha_config_loader
         self._states_lock = threading.Lock()
         self._states_generation = 0
+        self._states_readers: dict[tuple[int, str, bytes], Future[list[dict[str, Any]]]] = {}
         self._states_cache: tuple[float, str, bytes, list[dict[str, Any]]] | None = None
         self._hub_instance: UniversalIntegrationHub | None = None
         self._hub_lock = threading.Lock()
@@ -715,14 +808,36 @@ class ApplianceFastPathEngine:
             cache = self._states_cache
             if not force_fresh and cache and now - cache[0] < 15.0 and cache[1:3] == (url, identity):
                 return cache[3]
-        status, data = self._ha_request(url, token, "GET", "/api/states")
-        if status != 200 or not isinstance(data, list):
-            return []
-        rows = [r for r in data if isinstance(r, dict) and isinstance(r.get("entity_id"), str)]
-        with self._states_lock:
-            if generation == self._states_generation and (not self._states_cache or self._states_cache[0] <= now):
-                self._states_cache = (now, url, identity, rows)
-        return rows
+            # Only ordinary simultaneous reads can share a request. Effects and
+            # their readbacks always issue a new GET, even during a pending read.
+            key = (generation, url, identity)
+            pending = None if force_fresh else self._states_readers.get(key)
+            leader = pending is None
+            if leader and not force_fresh:
+                pending = self._states_readers[key] = Future()
+        if not leader:
+            assert pending is not None
+            return pending.result()
+        try:
+            status, data = self._ha_request(url, token, "GET", "/api/states")
+            valid = status == 200 and isinstance(data, list)
+            rows = ([r for r in data if isinstance(r, dict) and isinstance(r.get("entity_id"), str)]
+                    if valid else [])
+            with self._states_lock:
+                cache = self._states_cache
+                if valid and generation == self._states_generation and (not cache or cache[0] <= now):
+                    self._states_cache = (now, url, identity, rows)
+            if pending is not None:
+                pending.set_result(rows)
+            return rows
+        except BaseException as error:
+            if pending is not None:
+                pending.set_exception(error)
+            raise
+        finally:
+            if pending is not None:
+                with self._states_lock:
+                    self._states_readers.pop(key, None)
 
     @staticmethod
     def _rank_entities(
@@ -817,17 +932,24 @@ class ApplianceFastPathEngine:
         if not climate:
             code = self._ha_post(url, token, "/api/services/scene/turn_on", {"entity_id": eid})
             return {"ok": 200 <= code < 300, "scene": name}
+        from eva.application.task_runtime import engine
+
+        native = engine()
+        source = matches[0].get("attributes", {})
+        wire = native.ha_climate_target(source, temp_c)
+        if wire is None:
+            return {"ok": False, "verified": False, "fout_nl": "De temperatuureenheid van de thermostaat is onduidelijk."}
         code = self._ha_post(
-            url, token, "/api/services/climate/set_temperature", {"entity_id": eid, "temperature": temp_c}
+            url, token, "/api/services/climate/set_temperature", {"entity_id": eid, "temperature": wire}
         )
         if not 200 <= code < 300:
             return {"ok": False, "fout_nl": f"Home Assistant weigerde thermostaatactie (HTTP {code})."}
         rb = self._readback_entity_states(url, token, [eid])
-        rb_temp = (rb[0].get("attributes") or {}).get("temperature") if rb else None
+        fresh = rb[0] if rb and rb[0].get("state") not in ("unknown", "unavailable") else {}
+        verified, readback_c = native.ha_climate_readback(source, fresh.get("attributes"), wire)
         return {
             "ok": True, "thermostaat": name, "ingesteld_op_c": temp_c,
-            "verified": isinstance(rb_temp, (int, float)) and not isinstance(rb_temp, bool) and abs(rb_temp - temp_c) <= 0.25,
-            "readback_target_c": rb_temp,
+            "verified": verified, "readback_target_c": readback_c,
         }
 
     def _exec_fast_skill_or_vault_tool(self, args: Mapping[str, Any]) -> dict[str, Any]:

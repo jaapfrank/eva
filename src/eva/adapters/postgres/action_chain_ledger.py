@@ -33,6 +33,7 @@ from eva.adapters.postgres.catalog import metadata
 from eva.adapters.postgres.operational_timeline import (
     TimelineScope,
     insert_initial_timeline_thread,
+    transition_timeline_thread,
     operational_checkpoints,
     operational_events,
 )
@@ -423,6 +424,7 @@ class PostgresActionChainStore(PostgresScopedRole):
     """Share PostgreSQL, scope, role, and ledger setup across chain stores."""
 
     _postgres_error: str
+    _scope_value: TimelineScope
 
     def __init__(
         self,
@@ -441,6 +443,25 @@ class PostgresActionChainStore(PostgresScopedRole):
         self._scope_value = scope
         self._role = role
         self._ledger = PostgresActionChainLedger(engine, scope, role=role)
+
+    def _step_update(self, step_id: UUID, state: str, revision: int, now: datetime) -> sa.Update:
+        """Scope and fence the step. The caller adds the operation-specific intent predicates."""
+        c = plan_steps.c
+        return sa.update(plan_steps).where(
+            c.tenant_id == self._scope_value.tenant_id,
+            c.installation_id == self._scope_value.installation_id,
+            c.plan_step_id == step_id, c.state == state, c.revision == revision,
+        ).values(revision=int(revision) + 1, updated_at=now)
+
+    def _record_step(self, connection: sa.Connection, chain: StoredActionChain, checkpoint: sa.Row,
+                     suffix: str, now: datetime, **change) -> None:
+        """Append to the locked step under its existing revision and plan deadline."""
+        operation_id = checkpoint.thread_id
+        transition_timeline_thread(
+            connection, self._scope_value, thread_id=operation_id, operation_id=operation_id,
+            expected_revision=int(checkpoint.revision), checkpoint_id=f"checkpoint:{operation_id}:{suffix}",
+            occurred_at=now, deadline=_parse_timestamp(chain.plan.deadline), **change,
+        )
 
 
 def _origin_data(

@@ -11,10 +11,27 @@ from eva.adapters.postgres.household_triggers import PostgresHouseholdTriggerSto
 from eva.adapters.postgres.proactive_feedback import FeedbackScope, PostgresProactiveFeedbackStore
 
 
+_DELIVERY = "pf_"
+_TIMER = "pft_"
+_REQUESTED = "pft_s_"
+
+
 def delivery_key(token, chat_id, *, timer=False, requested=False):
     """Opaque Telegram callback and receipt key for this exact fire and destination."""
-    prefix = ("pft_s_" if requested else "pft_") if timer else "pf_"
+    prefix = (_REQUESTED if requested else _TIMER) if timer else _DELIVERY
     return prefix + hashlib.sha256(f"{token}:{chat_id}".encode()).hexdigest()[:32]
+
+
+def matches_delivery(trigger, notification_id, chat_id):
+    """SQL prefilter for the same last-fire keys. The reader rechecks each receipt."""
+    token = trigger.match_config["_fires"][-1]["token"].astext
+    digest = sa.func.sha256(sa.func.convert_to(token + ":" + chat_id, "UTF8"))
+    suffix = sa.func.left(sa.func.encode(digest, "hex"), 32)
+    prefix = sa.func.left(notification_id, sa.func.length(notification_id) - 32)
+    return sa.and_(sa.func.right(notification_id, 32) == suffix, sa.or_(
+        prefix == _DELIVERY,
+        sa.and_(trigger.trigger_kind == "one_shot", prefix.in_((_TIMER, _REQUESTED))),
+    ))
 
 
 def postpone_timer(engine, scope: FeedbackScope, principal, chat_id, notification_id, *, now, due):

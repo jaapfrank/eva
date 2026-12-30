@@ -20,7 +20,7 @@ def test_final_computation_requires_real_core_admission_and_stop_check(stop):
     journal.commit_reply.side_effect = lambda t, reply: reply
     if stop:
         journal.ensure_running.side_effect = ConversationStopped("stopped")
-        journal.model_usage.return_value = ConversationModelUsage.unmeasured()
+    journal.model_usage.return_value = ConversationModelUsage.unmeasured()
     reply = PostgresHindsightMemoryRuntime._respond_admitted(runtime, turn)
     assert reply.provider == ("runtime:conversation-stop" if stop else "core:public-computation")
     assert (reply.text == "Dat is 17.") is not stop
