@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
+import hashlib
+import http.client
+import json
 import secrets
 import threading
 import time
@@ -49,6 +53,101 @@ def audio_key(service, kind: str) -> str | None:
             pass
     return None
 
+
+_PaidRender = Future[tuple[bytes, str] | None]
+
+
+class _SpeechGroup:
+    """One utterance in progress. Only overlapping callers can share a paid result."""
+
+    def __init__(self) -> None:
+        self.active: dict[bytes, _PaidRender] = {}
+        self.waiters: dict[object, dict[bytes, _PaidRender]] = {}
+
+
+class SpeechFallback:
+    """Share only a currently overlapping paid attempt on this appliance."""
+
+    def __init__(self) -> None:
+        self._speech_lock = threading.Lock()
+        self._speech_groups: dict[tuple[str, bytes], _SpeechGroup] = {}
+
+    def synthesize(self, clean_text: str, lang_profile, primary, credential) -> tuple[bytes, str] | None:
+        from eva.operations.appliance_realtime_voice import SpeechSynthesisBusy
+
+        # Join before the local retry. It may outlast another screen's entire
+        # paid request. Never retain a completed result for a later arrival.
+        scope = (lang_profile.code, hashlib.sha256(clean_text.encode()).digest())
+        ticket = object()
+        with self._speech_lock:
+            group = self._speech_groups.setdefault(scope, _SpeechGroup())
+            attempts = group.waiters[ticket] = group.active.copy()
+        try:
+            try:
+                neural = primary(clean_text, language=lang_profile.code)
+            except SpeechSynthesisBusy:
+                return None
+            if neural is not None:
+                return neural
+
+            return self._share_paid_speech(
+                group, attempts, clean_text, lang_profile.openai_tts_instruction, credential,
+            )
+        finally:
+            with self._speech_lock:
+                del group.waiters[ticket]
+                if not group.waiters:
+                    del self._speech_groups[scope]
+
+    def _share_paid_speech(
+        self, group: _SpeechGroup, attempts: dict[bytes, _PaidRender], text: str, instruction: str, credential,
+    ) -> tuple[bytes, str] | None:
+        try:
+            # Each screen must still have its own current opt-in and credential.
+            api_key = credential("openai")
+            if not api_key:
+                return None
+            body = json.dumps({
+                "model": "gpt-4o-mini-tts", "voice": "marin",
+                "instructions": instruction,
+                "input": text, "response_format": "mp3",
+            }).encode("utf-8")
+            key = hashlib.sha256(api_key.encode()).digest() + hashlib.sha256(body).digest()
+            with self._speech_lock:
+                pending = attempts.get(key)
+                if pending is None:
+                    pending = group.active[key] = _PaidRender()
+                    for waiter in group.waiters.values():
+                        waiter.setdefault(key, pending)
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                return pending.result(timeout=10.0)
+            result = None
+            try:
+                result = self._paid_speech(api_key, body)
+                return result
+            finally:
+                with self._speech_lock:
+                    del group.active[key]
+                    pending.set_result(result)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _paid_speech(api_key: str, body: bytes) -> tuple[bytes, str] | None:
+        conn = http.client.HTTPSConnection("api.openai.com", timeout=10.0)
+        try:
+            conn.request(
+                "POST", "/v1/audio/speech", body=body,
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            audio = resp.read(4_194_304)
+            return (audio, "audio/mpeg") if resp.status == 200 and len(audio) > 256 else None
+        finally:
+            conn.close()
 
 class InactiveTurn(RuntimeError):
     status_code = 409

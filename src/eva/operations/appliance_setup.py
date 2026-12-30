@@ -91,7 +91,7 @@ from eva.operations.appliance_realtime_voice import (
     RealtimeVoiceHub,
     VALID_REALTIME_MODELS,
     resolve_language_profile,
-    SpeechSynthesisBusy, synthesize_neural_dutch_mp3,
+    synthesize_neural_dutch_mp3,
 )
 from eva.operations.installer_identity_lifecycle import InstallerIdentityLifecycle
 from eva.operations.installer_identity_storage import (
@@ -433,6 +433,8 @@ class ApplianceSetupService:
         self._lock = threading.Lock()
         from eva.operations.stage_turns import StageTurns
         self._stage_turns = StageTurns()
+        from eva.operations.voice_core_session import SpeechFallback
+        self._speech_fallback = SpeechFallback()
         self._sessions: dict[str, float] = {}
         self._session_wall_expiries: dict[str, int] = {}
         self._paired_devices: dict[str, _ApplianceDevice] = {}
@@ -5236,48 +5238,9 @@ class ApplianceSetupService:
             str(self._load_state().get("profile", {}).get("language") or "nl-NL")
         )
 
-        # 1. Primary: Neural female voice matched to the configured household language (<1ms from LRU RAM cache!)
-        try:
-            neural = synthesize_neural_dutch_mp3(clean_text, language=lang_profile.code)
-        except SpeechSynthesisBusy:
-            return None  # A pending local render must not start another cloud request.
-        if neural is not None:
-            return neural
-
-        # 2. Fallback: Direct OpenAI `gpt-4o-mini-tts` (`marin`) if an active api.openai.com key is stored
-        try:
-            api_key = self._find_realtime_api_key("openai") or ""
-            if api_key:
-                conn = http.client.HTTPSConnection("api.openai.com", timeout=10.0)
-                try:
-                    tts_body = json.dumps(
-                        {
-                            "model": "gpt-4o-mini-tts",
-                            "voice": "marin",
-                            "instructions": lang_profile.openai_tts_instruction,
-                            "input": clean_text,
-                            "response_format": "mp3",
-                        }
-                    ).encode("utf-8")
-                    conn.request(
-                        "POST",
-                        "/v1/audio/speech",
-                        body=tts_body,
-                        headers={
-                            "Authorization": f"Bearer {api_key}",
-                            "Content-Type": "application/json",
-                        },
-                    )
-                    resp = conn.getresponse()
-                    audio_bytes = resp.read(4_194_304)
-                    if resp.status == 200 and len(audio_bytes) > 256:
-                        return audio_bytes, "audio/mpeg"
-                finally:
-                    conn.close()
-        except Exception:
-            pass
-
-        return None
+        return self._speech_fallback.synthesize(
+            clean_text, lang_profile, synthesize_neural_dutch_mp3, self._find_realtime_api_key,
+        )
 
     # ------------------------------------------------------------------
     # Full-Duplex Realtime Live Voice (`gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, `gemini-live-1`)
