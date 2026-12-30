@@ -139,7 +139,8 @@ def test_provider_entrypoint_accepts_only_file_and_release_authority() -> None:
 
 
 @pytest.mark.parametrize("revision,accepted", [
-    ("4e_0010_memory_compaction", True), ("4e_0011_timeline_type_time", True),
+    ("4e_0010_memory_compaction", False), ("4e_0011_timeline_type_time", False),
+    ("4e_0016_sensor_inbox", False), ("4e_0017_model_lookup", True),
     ("4e_0009_restore_hold", False), ("unknown-future-schema", False), (None, False),
 ])
 def test_health_check_validates_dependencies_lease_database_and_schema(
@@ -296,7 +297,7 @@ def test_in_process_health_probe_refreshes_atomically_and_fails_closed(
     lease_file.write_text('{"ok":true}', encoding="utf-8")
     dsn_file.write_text("postgresql://eva:secret@postgres/eva", encoding="utf-8")
 
-    state = {"revision": "4e_0012_conversation_source_lock", "lease_ok": True}
+    state = {"revision": "4e_0017_model_lookup", "lease_ok": True}
 
     class _Conn:
         def __enter__(self):  # type: ignore[no-untyped-def]
@@ -334,6 +335,11 @@ def test_in_process_health_probe_refreshes_atomically_and_fails_closed(
         lease_file=lease_file, dsn_file=dsn_file
     )
     assert cache_file.read_text(encoding="utf-8") == expected_key
+    with monkeypatch.context() as previous:
+        previous.setattr(service_module, "_SCHEMA_HEAD", "4e_0016_sensor_inbox")
+        assert expected_key != service_module._compute_health_cache_key(
+            lease_file=lease_file, dsn_file=dsn_file
+        )
 
     # Negative 1: Incompatible DB schema immediately unlinks cache (fail-closed)
     state["revision"] = "incompatible_head"
@@ -346,7 +352,7 @@ def test_in_process_health_probe_refreshes_atomically_and_fails_closed(
     assert not cache_file.exists()
 
     # Restore valid state, then test Negative 2: expired lease unlinks cache
-    state["revision"] = "4e_0012_conversation_source_lock"
+    state["revision"] = "4e_0017_model_lookup"
     assert service_module._probe_live_worker_health(
         engine=_Engine(),  # type: ignore[arg-type]
         lease_file=lease_file,

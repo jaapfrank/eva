@@ -79,18 +79,8 @@ from eva.adapters.credentials.runtime_files import read_runtime_secret_file
 from eva.operations.delegated_work_worker import ChildRunner, DelegatedWorkWorker
 from eva.bootstrap.worker_liveness import MAX_WORKER_LANES
 
-# These revisions preserve existing delegated work contracts.
+# Timeline reads select the generated lookup key as of this migration.
 _SCHEMA_HEAD = "4e_0017_model_lookup"
-_COMPATIBLE_SCHEMA_HEADS = frozenset({
-    "4e_0010_memory_compaction",
-    "4e_0011_timeline_type_time",
-    "4e_0012_conversation_source_lock",
-    "4e_0013_agentmail_drafts",
-    "4e_0014_household_triggers",
-    "4e_0015_proactive_feedback",
-    "4e_0016_sensor_inbox",
-    _SCHEMA_HEAD,
-})
 
 
 def _provider_release() -> DelegatedWorkReleaseSelector:
@@ -279,7 +269,7 @@ def _research_composition(settings: OpenAIDelegatedWorkSettings):
 def _compute_health_cache_key(*, lease_file: str | Path, dsn_file: str | Path) -> str:
     lease_bytes = Path(lease_file).read_bytes()
     dsn_bytes = Path(dsn_file).read_bytes()
-    return hashlib.sha256(lease_bytes + b"\0" + dsn_bytes).hexdigest()
+    return hashlib.sha256(_SCHEMA_HEAD.encode() + b"\0" + lease_bytes + b"\0" + dsn_bytes).hexdigest()
 
 
 def _write_health_cache_atomic(cache_file: Path, cache_key: str) -> None:
@@ -320,7 +310,7 @@ def _probe_live_worker_health(
             revision = connection.scalar(
                 sa.text("SELECT version_num FROM public.eva_alembic_version")
             )
-            if revision not in _COMPATIBLE_SCHEMA_HEADS:
+            if revision != _SCHEMA_HEAD:
                 raise RuntimeError("delegated worker schema head differs")
         key = _compute_health_cache_key(lease_file=lease_file, dsn_file=dsn_file)
         _write_health_cache_atomic(cache_file, key)
@@ -814,7 +804,7 @@ def check_openai_delegated_work(
             revision = connection.scalar(
                 sa.text("SELECT version_num FROM public.eva_alembic_version")
             )
-            if revision not in _COMPATIBLE_SCHEMA_HEADS:
+            if revision != _SCHEMA_HEAD:
                 raise RuntimeError("delegated worker schema head differs")
         if use_cache and cache_key:
             with suppress(OSError):
