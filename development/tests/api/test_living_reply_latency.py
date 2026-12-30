@@ -58,16 +58,20 @@ def test_change_keeps_its_snapshot_and_unknown_speaker_cannot_request_one(tmp_pa
 
 
 @pytest.mark.parametrize("room", [False, True])
-def test_observation_runs_after_terminal_bytes(room):
+def test_observation_runs_after_terminal_bytes(room, monkeypatch):
     runtime = _ConversationRuntime()
-    ledger = runtime._household_observation = Mock()
+    ledger = Mock()
+    monkeypatch.setattr(runtime, "_household_observation", ledger, raising=False)
     turn, reply = runtime.dashboard_turn("Hallo")
-    runtime.respond = lambda *_: reply
+    monkeypatch.setattr(runtime, "respond", lambda *_: reply, raising=False)
 
     async def read():
         response = (conversation_stream_response(runtime, turn, (), observe_room=lambda: "household-shared")
                     if room else dashboard_stream_response(runtime, "Hallo"))
-        data = b"".join([part async for part in response.body_iterator])
+        data = bytearray()
+        async for part in response.body_iterator:
+            assert isinstance(part, bytes)
+            data.extend(part)
         assert json.loads(data)["contract"] == "EvaInternalGroundedReply/v1"
         ledger.record_turn.assert_not_called()
         assert response.background is not None

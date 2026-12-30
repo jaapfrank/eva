@@ -44,8 +44,9 @@ def test_single_and_parallel_recall_preserve_ranked_evidence(monkeypatch):
     # Recreate the former intermediate models only in this equivalence test.
     rows = [
         RecalledFact(rank=rank, fact_id=f"hindsight:{key}", source_event_ids=[f"event:{key}"],
-                     trust=trust, ranking_reason="hindsight_temporal_semantic_match")
-        for rank, key, trust in [(1, "z", "confirmed_direct_user"), (2, "a", "verified_external")]
+                     trust="confirmed_direct_user" if key == "z" else "verified_external",
+                     ranking_reason="hindsight_temporal_semantic_match")
+        for rank, key in [(1, "z"), (2, "a")]
     ]
     baseline = {
         "schema_version": 1, "contract": "MemoryRecall/v1", "recall_id": query.recall_id,

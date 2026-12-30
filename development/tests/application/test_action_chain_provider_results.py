@@ -2,12 +2,13 @@
 
 import json
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import pytest
 
 from eva.application import action_chain_exchange as exchange
-from eva.application.action_chain_effect_results import project_action_chain_effect_result
+from eva.application.action_chain_effect_results import ProjectedActionChainEffectResult, project_action_chain_effect_result
 from eva.application.action_chain_read_results import project_action_chain_read_result
 from eva.contracts.canonical_json import canonical_sha256 as digest
 from eva.contracts.connector import ConnectorManifest
@@ -49,7 +50,7 @@ def test_project_bound_result(kind, case, monkeypatch):
                    connector_manifest_sha256=manifest_hash, capability_grant_id=envelope["capability_grant_id"],
                    credential_grant_id=envelope["credential_grant_id"], **{kind + "_attempt_id": str(UUID(int=2))})
     now = parse_utc_timestamp(attempt["created_at"])
-    kwargs = dict(tenant_id=tenant, initialize=ConnectorInitializeRequest.model_validate(init),
+    kwargs: dict[str, Any] = dict(tenant_id=tenant, initialize=ConnectorInitializeRequest.model_validate(init),
                   invoke=ConnectorInvokeRequest.model_validate(invoke), manifest=ConnectorManifest.model_validate(manifest),
                   observed_at=now, recorded_at=now, retention_until=now)
     if effect:
@@ -101,7 +102,8 @@ def test_project_bound_result(kind, case, monkeypatch):
     assert projected.provider_result is result
     assert projected.provider_result_sha256 == projected.evidence.subject_payload_sha256 == digest(result)
     assert projected.attempt.state == expected
-    record = projected.receipt if effect else projected.observation
+    assert isinstance(projected, ProjectedActionChainEffectResult) == effect
+    record = projected.receipt if isinstance(projected, ProjectedActionChainEffectResult) else projected.observation
     assert (record is not None) == (case == "success")
     has_response = case == "success" or (not effect and expected == "rejected")
     assert projected.attempt.response_sha256 == (digest(result) if has_response else None)

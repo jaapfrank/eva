@@ -1,7 +1,7 @@
 """Model accounting remains scoped with old rows and identical message prefixes."""
 from dataclasses import replace
 from contextlib import nullcontext
-from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -40,7 +40,9 @@ def test_forward_migration_and_long_common_prefix(database):  # noqa: F811
         assert not conn.scalar(sa.text(
             "SELECT has_table_privilege(current_user, 'public.eva_alembic_version', 'SELECT')"
         ))
-        require_timeline_schema(SimpleNamespace(connect=lambda: nullcontext(conn)), runtime=True)
+        restricted = Mock(spec=sa.Engine)
+        restricted.connect.return_value = nullcontext(conn)
+        require_timeline_schema(restricted, runtime=True)
         conn.execute(sa.text("SET LOCAL enable_seqscan = off"))
         rows = conn.execute(sa.text(
             "EXPLAIN SELECT event_id FROM eva_core.operational_events "
