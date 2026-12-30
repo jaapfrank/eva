@@ -7,6 +7,7 @@ import pytest
 
 from eva.adapters.postgres.operational_timeline import CheckpointConflict
 from eva.adapters.postgres.sensory_events import PostgresSensoryEventStore
+from eva.application.sensory import SensoryEvent
 from eva.application.task_runtime import engine
 
 NOW = datetime(2026, 12, 4, 12, tzinfo=UTC)
@@ -72,6 +73,7 @@ def household():
 def test_claim_reads_one_history_then_checks_live_authority_and_a_fresh_snapshot():
     store, binding, timeline, history = household()
     claim = store.claim_next_expression(now=NOW)
+    assert claim is not None
     assert claim.text == "Fixture" and claim.revision == 3
     assert timeline.events.call_args_list == [call(THREAD)]
     timeline.load_with_events.assert_not_called()
@@ -82,6 +84,7 @@ def test_claim_reads_one_history_then_checks_live_authority_and_a_fresh_snapshot
     assert transition["data"] == {"source_event_id": claim.source_event_id, "urgency": 1}
     store.authorize_household_expression(claim, binding=binding, now=NOW)
     timeline.load_with_events.assert_called_once_with(THREAD)
+    assert isinstance(store._initiative_authorizer, Mock)
     assert timeline.events.call_count == 1 and store._initiative_authorizer.call_count == 2
     with pytest.raises(CheckpointConflict):
         store.authorize_household_expression(claim, binding=binding, now=NOW + timedelta(seconds=30))
@@ -106,6 +109,8 @@ def test_expired_delivery_is_ambiguous_without_reopening_history():
 def test_receipts_do_not_require_renewed_contact_authority_or_mix_audiences():
     store, binding, timeline, _ = household()
     claim = store.claim_next_expression(now=NOW)
+    assert claim is not None
+    assert isinstance(store._initiative_authorizer, Mock)
     store._initiative_authorizer.side_effect = AssertionError("receipt tried to renew permission")
     timeline.transition.reset_mock()
     later = NOW + timedelta(hours=1)
@@ -138,12 +143,14 @@ def test_private_claim_rechecks_both_preparation_and_mandate_after_live_guard():
     history[0].payload["data"].update(source="initiative-review",
         event_type="private_opportunity_review", source_event_id="initiative-review:fixture",
         private_contact_revision=4)
+    source = SensoryEvent("initiative-review", "initiative-review:fixture", "private_opportunity_review", NOW, {})
     history[1].payload["data"] = {
         "source_event_id": "initiative-review:fixture", "expression": "Fixture", "urgency": 1,
         "private_contact": {"owner_principal_id": "owner", "mandate_sha256": "b" * 64,
-            "source_sha256": store._private_expression_source_sha256(store._observed_event(history))},
+            "source_sha256": store._private_expression_source_sha256(source)},
     }
     claim = store.claim_next_expression(now=NOW)
+    assert claim is not None
     timeline.events.assert_called_once_with(state.thread_id)
     assert claim.thread_id == state.thread_id
     store.authorize_private_expression(claim, now=NOW)
@@ -163,6 +170,7 @@ def test_private_claim_rechecks_both_preparation_and_mandate_after_live_guard():
 def test_ambiguous_result_records_same_fingerprint_without_transport_details():
     store, _, timeline, _ = household()
     claim = store.claim_next_expression(now=NOW)
+    assert claim is not None
     store.fail_expression(claim, TimeoutError("sensitive transport details"), now=NOW)
     failure = timeline.transition.call_args.kwargs
     assert failure["data"] == {"reason": "proactive expression acceptance is ambiguous",
@@ -172,3 +180,31 @@ def test_ambiguous_result_records_same_fingerprint_without_transport_details():
     expired = timeline.transition.call_args.kwargs
     assert expired["last_error_fingerprint"] == failure["last_error_fingerprint"]
     assert expired["data"] == {"reason": "transport acceptance cannot be proven after claim expiry"}
+
+
+def test_regular_claim_uses_latest_revalidated_event_and_reconstructs_receipt_once():
+    store, _, timeline, (observed, prepared) = household()
+    store._household_binding = None
+    store._context_reviews_only = False
+    store._recovery_started_at = None
+    store._observation_freshness = timedelta(seconds=30)
+    observed.occurred_at = NOW - timedelta(hours=1)
+    observed.payload["data"].update(source="home-assistant", event_type="state_changed")
+    fresh = Record(event_type="SENSORY_EVENT_REVALIDATED", occurred_at=NOW,
+                   payload={"data": {**observed.payload["data"], "event_type": "observation_revalidated"}})
+    history = (observed, fresh, prepared)
+    timeline.events.return_value = history
+    timeline.load_with_events.return_value = timeline.transition.return_value, history
+    claim = store.claim_next_expression(now=NOW)
+    assert claim is not None
+    timeline.events.assert_called_once_with(THREAD)
+    assert claim.text == "Fixture"
+    store.acknowledge_expression_receipt(thread_id=THREAD, revision=claim.revision,
+        channel="telegram", provider_message_id="fixture", now=NOW)
+    timeline.load_with_events.assert_called_once_with(THREAD)
+    timeline.load.assert_not_called()
+    assert timeline.events.call_count == 1
+    receipt = timeline.transition.call_args.kwargs
+    assert receipt["event_type"] == "PROACTIVE_EXPRESSION_DELIVERED"
+    assert receipt["data"] == {"source_event_id": claim.source_event_id,
+                               "provider_message_id": "fixture", "channel": "telegram"}

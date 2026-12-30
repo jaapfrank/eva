@@ -151,10 +151,13 @@ def _hindsight_exchange(
                 text = receive(status, lambda _: resp.iter_bytes(), max_bytes, allowed_statuses, method, path)
         else:
             parsed = urllib.parse.urlsplit(origin)
+            host = parsed.hostname
+            if not host:
+                raise HindsightProjectionProtocolError("Hindsight base URL is invalid")
             connection = (
-                http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout, context=ssl.create_default_context())
+                http.client.HTTPSConnection(host, parsed.port, timeout=timeout, context=ssl.create_default_context())
                 if parsed.scheme == "https"
-                else http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+                else http.client.HTTPConnection(host, parsed.port, timeout=timeout)
             )
             try:
                 connection.request(method.upper(), full_path, body=data, headers=headers)

@@ -482,7 +482,8 @@ def create_app(
             )
         if streaming:
             return dashboard_stream_response(runtime, text)
-        return buffered_response(lambda: respond_as_owner(text), background_tasks, t0_cockpit)
+        owner_turn = cast(Callable[[str], tuple[ConversationTurn, GroundedReply]], respond_as_owner)
+        return buffered_response(lambda: owner_turn(text), background_tasks, t0_cockpit)
 
     @app.post("/internal/v1/dashboard/conversation/room-respond")
     def dashboard_room_conversation_respond(

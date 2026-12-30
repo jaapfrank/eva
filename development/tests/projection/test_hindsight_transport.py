@@ -149,7 +149,8 @@ def test_invalidation_preserves_audience_key_and_fences_old_reads(linked):
     assert key.startswith(prefix)
     document = _conversation_document()
     assert host._audience_key(document) == prefix
-    host._fast_presence_cache.update({key: (0, None), "other": (0, None)})
+    entry = (0.0, host._empty_presence(query))
+    host._fast_presence_cache.update({key: entry, "other": entry})
     with host._cache_lock:
         host._invalidate_presence_locked(None, document)
         assert host._fast_presence_generation == 1
