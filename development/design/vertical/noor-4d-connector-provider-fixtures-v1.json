@@ -5,7 +5,7 @@
   "repositoryHead": "aacf7e8",
   "authorityBindings": {
     "sourceProfileAtBaseline": {
-      "path": "development/design/vertical/noor-4d-execution-profile-v1.json",
+      "path": "eva2/design/vertical/noor-4d-execution-profile-v1.json",
       "fileSha256": "561a1839735dd49ddd18b07a814e197f566be19eb4a49d54bc12da61b42692a2",
       "contract": "Eva2Noor4DExecutionProfile/v1",
       "repositoryCommit": "aacf7e8",
@@ -13,159 +13,159 @@
       "semanticCoreDerivation": "remove only top-level preRuntimeRequiredArtifacts, then serialize with EvaCanonicalJSON/v1"
     },
     "verticalContract": {
-      "path": "development/archive/history/root/design/evidence/eva2-first-vertical-contract-2c9ffb7a2ae6fd9b34cc4c29f73e6b3b2212f6a96232090ddbdbcfb02ad5b9a1.json",
+      "path": "design/evidence/eva2-first-vertical-contract-2c9ffb7a2ae6fd9b34cc4c29f73e6b3b2212f6a96232090ddbdbcfb02ad5b9a1.json",
       "fileSha256": "2c9ffb7a2ae6fd9b34cc4c29f73e6b3b2212f6a96232090ddbdbcfb02ad5b9a1",
       "contract": "Eva2FirstVerticalBuildContract/v1"
     },
     "canonicalJsonProfile": {
-      "path": "deploy/schemas/contracts/canonical-json-profile-v1.json",
+      "path": "eva2/schemas/contracts/canonical-json-profile-v1.json",
       "fileSha256": "d3cd8347c77de4a57c4ad7834b8ba170516b420c9abd5079dac1442d0a9d0ad9",
       "profile": "EvaCanonicalJSON/v1"
     },
     "connectorSourceBindings": [
       {
-        "path": "src/eva/contracts/connector.py",
+        "path": "eva2/src/eva/contracts/connector.py",
         "fileSha256": "85759b27725f34b7255e4bbabf67b7754253827a1f3bf1fe28ebad1133413c5b"
       },
       {
-        "path": "src/eva/contracts/connector_rpc.py",
+        "path": "eva2/src/eva/contracts/connector_rpc.py",
         "fileSha256": "1cc9548526e76858462f0cf6dca21d7c89cc5d3cd7841d83dee5d825cf39338f"
       }
     ],
     "contractSchemas": [
       {
         "contract": "ConnectorManifest/v1",
-        "path": "deploy/schemas/contracts/ConnectorManifest-v1.schema.json",
+        "path": "eva2/schemas/contracts/ConnectorManifest-v1.schema.json",
         "fileSha256": "351c9975aa94443cbc56770c12d273f5124c333be34c386e7b001da14c747a69"
       },
       {
         "contract": "ConnectorEnvelope/v1",
-        "path": "deploy/schemas/contracts/ConnectorEnvelope-v1.schema.json",
+        "path": "eva2/schemas/contracts/ConnectorEnvelope-v1.schema.json",
         "fileSha256": "85c1a1605dc0e389189316426490657cf951fef0037b48c6fa282531d731e5e1"
       },
       {
         "contract": "ConnectorResult/v1",
-        "path": "deploy/schemas/contracts/ConnectorResult-v1.schema.json",
+        "path": "eva2/schemas/contracts/ConnectorResult-v1.schema.json",
         "fileSha256": "c70be9f0b0eace86078f3e567987d7e9c725f76997f17becc973c5c87a728cf6"
       },
       {
         "contract": "ConnectorInitializeRequest/v1",
-        "path": "deploy/schemas/contracts/ConnectorInitializeRequest-v1.schema.json",
+        "path": "eva2/schemas/contracts/ConnectorInitializeRequest-v1.schema.json",
         "fileSha256": "3829ce8f057b9bd2126f250be98c370ed6f5d3ea59f27b3f34ddcc69fc1cddf8"
       },
       {
         "contract": "ConnectorInitializeSuccess/v1",
-        "path": "deploy/schemas/contracts/ConnectorInitializeSuccess-v1.schema.json",
+        "path": "eva2/schemas/contracts/ConnectorInitializeSuccess-v1.schema.json",
         "fileSha256": "9c407882c411dc9bbbc7a09beaa8e58e2032c3c95425d4e0852ea35248b5bd41"
       },
       {
         "contract": "ConnectorInvokeRequest/v1",
-        "path": "deploy/schemas/contracts/ConnectorInvokeRequest-v1.schema.json",
+        "path": "eva2/schemas/contracts/ConnectorInvokeRequest-v1.schema.json",
         "fileSha256": "a4c8dbbe301ea2a04952dfa2c3f14872454b045a5c0751f2911bb4375eff8c4c"
       },
       {
         "contract": "ConnectorInvokeSuccess/v1",
-        "path": "deploy/schemas/contracts/ConnectorInvokeSuccess-v1.schema.json",
+        "path": "eva2/schemas/contracts/ConnectorInvokeSuccess-v1.schema.json",
         "fileSha256": "4547a1a62af3ec74c9678b76df725a3256820f459d66712c8e485ecb1bb662f7"
       },
       {
         "contract": "ConnectorErrorResponse/v1",
-        "path": "deploy/schemas/contracts/ConnectorErrorResponse-v1.schema.json",
+        "path": "eva2/schemas/contracts/ConnectorErrorResponse-v1.schema.json",
         "fileSha256": "c92d3ae2f080051acd27d917c436aa3be988559e8c68b9f9da83c39cbcdcc32f"
       },
       {
         "contract": "ConnectorProtocolFailure/v1",
-        "path": "deploy/schemas/contracts/ConnectorProtocolFailure-v1.schema.json",
+        "path": "eva2/schemas/contracts/ConnectorProtocolFailure-v1.schema.json",
         "fileSha256": "e5d29f14af2f94defab97b9c00102b1636a73eaeacc0e60d74fc1fde7861b532"
       },
       {
         "contract": "ConnectorBinding/v1",
-        "path": "deploy/schemas/contracts/ConnectorBinding-v1.schema.json",
+        "path": "eva2/schemas/contracts/ConnectorBinding-v1.schema.json",
         "fileSha256": "2ccfa720e8b6d7001405616918111c3d8287ff099fa016fc849644100e3ab546"
       },
       {
         "contract": "CapabilityManifest/v1",
-        "path": "deploy/schemas/contracts/CapabilityManifest-v1.schema.json",
+        "path": "eva2/schemas/contracts/CapabilityManifest-v1.schema.json",
         "fileSha256": "03f3f3271a396d7177a35cb2372bc512f6fef8e96f5d6623bc5386e5a5aafd65"
       },
       {
         "contract": "CapabilityGrant/v1",
-        "path": "deploy/schemas/contracts/CapabilityGrant-v1.schema.json",
+        "path": "eva2/schemas/contracts/CapabilityGrant-v1.schema.json",
         "fileSha256": "095105cd438b334a00fa437a4d6bc6d29b4daef8c297bfa295e600888f5aff52"
       },
       {
         "contract": "CredentialGrant/v1",
-        "path": "deploy/schemas/contracts/CredentialGrant-v1.schema.json",
+        "path": "eva2/schemas/contracts/CredentialGrant-v1.schema.json",
         "fileSha256": "a213efc4d855927f376969cf310341001586d2f350df050c7caf9f435952a751"
       },
       {
         "contract": "TurnEnvelope/v1",
-        "path": "deploy/schemas/contracts/TurnEnvelope-v1.schema.json",
+        "path": "eva2/schemas/contracts/TurnEnvelope-v1.schema.json",
         "fileSha256": "7a2f24945463b0b24ce57a591b939fa441e60060d4bedbe55bff440b2e18e242"
       },
       {
         "contract": "IngressRequest/v1",
-        "path": "deploy/schemas/contracts/IngressRequest-v1.schema.json",
+        "path": "eva2/schemas/contracts/IngressRequest-v1.schema.json",
         "fileSha256": "b39f56e6884ab6a53f77271a9636e10af54a4af657f9f1bffe15fa7aa17bd603"
       },
       {
         "contract": "DeliveryOffer/v2",
-        "path": "deploy/schemas/contracts/DeliveryOffer-v2.schema.json",
+        "path": "eva2/schemas/contracts/DeliveryOffer-v2.schema.json",
         "fileSha256": "6a6a3f3e8fd8989a1d288f1dbcc56faf974e3facb3f8821f1d5d6b0479cf80de"
       },
       {
         "contract": "DeliveryReceipt/v2",
-        "path": "deploy/schemas/contracts/DeliveryReceipt-v2.schema.json",
+        "path": "eva2/schemas/contracts/DeliveryReceipt-v2.schema.json",
         "fileSha256": "ec66a9e190645e576e18601ecf2a3e8b4a9f46e464010aa3a3ff1c0b52a5a983"
       },
       {
         "contract": "ExperienceSourceEvent/v1",
-        "path": "deploy/schemas/contracts/ExperienceSourceEvent-v1.schema.json",
+        "path": "eva2/schemas/contracts/ExperienceSourceEvent-v1.schema.json",
         "fileSha256": "0fd68c48cacd174b5ad01c3d066547e0c0ea17748007316d8ea731a54b456d46"
       },
       {
         "contract": "PresenceContext/v1",
-        "path": "deploy/schemas/contracts/PresenceContext-v1.schema.json",
+        "path": "eva2/schemas/contracts/PresenceContext-v1.schema.json",
         "fileSha256": "b9cc131a9f40ea51f30ed6b08d8c725ea71dc9a82ca21a377b6844c5428d2188"
       },
       {
         "contract": "EffectReceipt/v1",
-        "path": "deploy/schemas/contracts/EffectReceipt-v1.schema.json",
+        "path": "eva2/schemas/contracts/EffectReceipt-v1.schema.json",
         "fileSha256": "586420704c94099e173f9b26f37b26ad8db5d05b8ff30078838e5a82edbfbe43"
       },
       {
         "contract": "ReadIntent/v1",
-        "path": "deploy/schemas/contracts/ReadIntent-v1.schema.json",
+        "path": "eva2/schemas/contracts/ReadIntent-v1.schema.json",
         "fileSha256": "12a366b1851ec5c5ab91ad3701c16a0805ae8b3e8860107476b63385ea51ffba"
       },
       {
         "contract": "ReadAttempt/v1",
-        "path": "deploy/schemas/contracts/ReadAttempt-v1.schema.json",
+        "path": "eva2/schemas/contracts/ReadAttempt-v1.schema.json",
         "fileSha256": "48def3deebc0fcb5aea0073940075104af09917de7bf9cede38cfd1c071c4a68"
       },
       {
         "contract": "ReadObservation/v1",
-        "path": "deploy/schemas/contracts/ReadObservation-v1.schema.json",
+        "path": "eva2/schemas/contracts/ReadObservation-v1.schema.json",
         "fileSha256": "ea8930c94171baabda39f904c27d0ab3800e008a3c71afd81b9d30785c9e8805"
       },
       {
         "contract": "EffectReadback/v1",
-        "path": "deploy/schemas/contracts/EffectReadback-v1.schema.json",
+        "path": "eva2/schemas/contracts/EffectReadback-v1.schema.json",
         "fileSha256": "4a3482084db7a03a593337a3f46cabf564356c6d7a3e37125087263cf3c03b5e"
       },
       {
         "contract": "EffectIntent/v1",
-        "path": "deploy/schemas/contracts/EffectIntent-v1.schema.json",
+        "path": "eva2/schemas/contracts/EffectIntent-v1.schema.json",
         "fileSha256": "ccc8abcd0f6d9b4c9fab9aa0dcbdfc7096c45478361253c593a6170eaae512ff"
       },
       {
         "contract": "EffectAttempt/v1",
-        "path": "deploy/schemas/contracts/EffectAttempt-v1.schema.json",
+        "path": "eva2/schemas/contracts/EffectAttempt-v1.schema.json",
         "fileSha256": "a5568a92d3325533d9e2b1f47683eb4732d69a38bb67ddbcd30e1811655e6906"
       },
       {
         "contract": "DeliveryIntent/v1",
-        "path": "deploy/schemas/contracts/DeliveryIntent-v1.schema.json",
+        "path": "eva2/schemas/contracts/DeliveryIntent-v1.schema.json",
         "fileSha256": "80a711781f59606b2bcf1d41929630cb0f7f1cdd3445cfe40d039c66af2769a5"
       }
     ],
@@ -22736,7 +22736,7 @@
     },
     "ingressTurnEnvelopes": {
       "schemaContract": "TurnEnvelope/v1",
-      "schemaPath": "deploy/schemas/contracts/TurnEnvelope-v1.schema.json",
+      "schemaPath": "eva2/schemas/contracts/TurnEnvelope-v1.schema.json",
       "schemaSha256": "7a2f24945463b0b24ce57a591b939fa441e60060d4bedbe55bff440b2e18e242",
       "canonicalByteProfile": "EvaCanonicalJSON/v1",
       "authenticationEvidenceBytes": {

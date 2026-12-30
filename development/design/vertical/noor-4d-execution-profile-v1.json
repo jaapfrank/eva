@@ -4,30 +4,30 @@
   "decisionDate": "2026-08-21",
   "authorityBindings": {
     "verticalContract": {
-      "path": "development/archive/history/root/design/evidence/eva2-first-vertical-contract-2c9ffb7a2ae6fd9b34cc4c29f73e6b3b2212f6a96232090ddbdbcfb02ad5b9a1.json",
+      "path": "design/evidence/eva2-first-vertical-contract-2c9ffb7a2ae6fd9b34cc4c29f73e6b3b2212f6a96232090ddbdbcfb02ad5b9a1.json",
       "sha256": "2c9ffb7a2ae6fd9b34cc4c29f73e6b3b2212f6a96232090ddbdbcfb02ad5b9a1",
       "contract": "Eva2FirstVerticalBuildContract/v1",
       "status": "sealed_not_implemented"
     },
     "step3Freeze": {
-      "path": "development/archive/history/root/design/evidence/eva2-step3-design-freeze-cac255b606224a65c9c14906dca4f2b1257a688edbc45c631688529bf9adcb33.json",
+      "path": "design/evidence/eva2-step3-design-freeze-cac255b606224a65c9c14906dca4f2b1257a688edbc45c631688529bf9adcb33.json",
       "sha256": "cac255b606224a65c9c14906dca4f2b1257a688edbc45c631688529bf9adcb33"
     },
     "architectureDecision": {
-      "path": "development/archive/history/root/docs/adr-0001-eva2-living-core.md",
+      "path": "docs/adr-0001-eva2-living-core.md",
       "sha256": "73b53e392b8e3b65d1241bff46bb92144960a2620dbd45f3c9d3526d9f07910d"
     },
     "buildMaps": [
       {
-        "path": "development/archive/history/root/docs/eva2-build-map-core-contracts.md",
+        "path": "docs/eva2-build-map-core-contracts.md",
         "sha256": "877a0d25b637ef0f3bbfe3286ab40b5c40d7a0e50dbc3bf4af14504426bf0d63"
       },
       {
-        "path": "development/archive/history/root/docs/eva2-build-map-platform.md",
+        "path": "docs/eva2-build-map-platform.md",
         "sha256": "244b2f2e397d4ce11e245d573b266dee443f77b85d0bd456d7e4b9cd66fa98f1"
       },
       {
-        "path": "development/archive/history/root/docs/eva2-build-map-presence-evidence.md",
+        "path": "docs/eva2-build-map-presence-evidence.md",
         "sha256": "69d391ba4e3b3363c4d1d3cb6471c1510b68e974f5d8e61088356b6020328ed8"
       }
     ],
@@ -77,7 +77,7 @@
     "artifacts": [
       {
         "artifactId": "schema_export_mapping",
-        "path": "development/design/vertical/noor-4d-schema-export-freeze-v1.json",
+        "path": "eva2/design/vertical/noor-4d-schema-export-freeze-v1.json",
         "contract": "Eva24DSchemaExportFreeze/v1",
         "expectedSha256": "f70eb25013ff84e464e4ef2a448b2e63fe23a8c11d91d4d57a54d3e431dc9d38",
         "status": "sealed_verified",
@@ -85,7 +85,7 @@
       },
       {
         "artifactId": "connector_provider_fixtures",
-        "path": "development/design/vertical/noor-4d-connector-provider-fixtures-v1.json",
+        "path": "eva2/design/vertical/noor-4d-connector-provider-fixtures-v1.json",
         "contract": "Eva24DConnectorProviderFixtures/v1",
         "expectedSha256": "7655b181889d95f1140aea114be4934724931814898b4cee134151f57c2009c6",
         "status": "sealed_verified",
@@ -93,7 +93,7 @@
       },
       {
         "artifactId": "deterministic_model_vectors",
-        "path": "development/design/vertical/noor-4d-model-vectors-v1.json",
+        "path": "eva2/design/vertical/noor-4d-model-vectors-v1.json",
         "contract": "Eva24DModelVectors/v1",
         "expectedSha256": "e0a9fca6aed7f5146dd0255ba9ae4cdee4fa15dc274398e535cab68c8e28f593",
         "status": "sealed_verified",
@@ -101,7 +101,7 @@
       },
       {
         "artifactId": "concurrency_crash_schedules",
-        "path": "development/design/vertical/noor-4d-concurrency-crash-schedules-v1.json",
+        "path": "eva2/design/vertical/noor-4d-concurrency-crash-schedules-v1.json",
         "contract": "Eva24DConcurrencyCrashSchedules/v1",
         "expectedSha256": "f492d746779ec5276478893ff22720c84926912371d19175dd7508a18734b91d",
         "status": "sealed_verified",
@@ -113,7 +113,7 @@
       "status": "sealed_profile_authority",
       "authorityPrecedence": "This current-profile adoption authority is the sole isolated-4D exception to encryptedObjectFormat.encryptionProcedure and nonceRule; the schedule artifact cannot grant, override or widen this exception.",
       "scheduleBinding": {
-        "path": "development/design/vertical/noor-4d-concurrency-crash-schedules-v1.json",
+        "path": "eva2/design/vertical/noor-4d-concurrency-crash-schedules-v1.json",
         "wholeFileSha256": "f492d746779ec5276478893ff22720c84926912371d19175dd7508a18734b91d",
         "authoritySelector": "harnessEntropyInjectionAuthority",
         "authoritySha256": "38c4bb987abe5652cc223e4dacb4fe0b440495127bec62174cca7978d844f310",
@@ -285,7 +285,7 @@
     "signatureFormat": "P1363",
     "publicKeyFixture": {
       "fixtureId": "fixture:key:noor-client-ack:001",
-      "path": "development/archive/history/root/design/fixtures/noor-client-ack-key-v1.json",
+      "path": "design/fixtures/noor-client-ack-key-v1.json",
       "fileSha256": "330476faf5f2317d0edfaa991cc7dd344711353188d6c504f9629a780d5f4e93",
       "canonicalPublicJwkSha256": "5bb0d99f6da06462346c922d989d913f3308d616dfbf52f70fdd4544c0065b83",
       "classification": "public_test_fixture_not_a_secret",
