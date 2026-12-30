@@ -204,10 +204,13 @@ def test_project_only_selection_needs_no_learning_projection_but_still_checks_au
     dev, data, store = projection()
     data["sources"] = []
     assert completed(dev)
-    assert store.current["selection"]["delta_refs"] == []
+    assert store.current is not None
+    selection = store.current["selection"]
+    assert isinstance(selection, dict) and selection.get("delta_refs") == []
     monkeypatch.setattr(dev, "_sources", lambda *args: pytest.fail("unselected learning read"))
     state = dev.read_current(query())
     assert state is not None
-    assert state["inner_state"]["current_curiosity"] == data["projects"][0]["question"]
+    projects = data["projects"]
+    assert isinstance(projects, list) and state["inner_state"]["current_curiosity"] == projects[0]["question"]
     data["authorized"] = False
     assert dev.read_current(query()) is None

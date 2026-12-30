@@ -35,7 +35,8 @@ def test_diagnostics_reuse_only_identical_admitted_envelope_and_cannot_seed_admi
     assert totals["schemas"]["chars"] == len('[{},{"type":"object"}]')
     assert measured.count(raw.decode()) == 1
 
-    changed = dict(body, instructions="ander")
+    changed = body.copy()
+    changed["instructions"] = "ander"
     updated = canonical_json_bytes(changed)
     assert counter.sizes({}, changed, object(), count)["envelope"]["local_tokens"] == len(updated)
     assert counter.tokens(raw, object, count) == len(raw)

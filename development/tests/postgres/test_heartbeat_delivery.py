@@ -208,11 +208,15 @@ def test_personal_day_bounds_future_and_allows_late_feedback(postgres_engine, mo
     original = store.add_trigger(principal_id=pid, name="Old", trigger_kind="one_shot", fire_at=old, now=old,
                                  action_payload={"message": "Onthoud dit."})
     assert EvaHeartbeatEngine(store, deliver_fn=lambda *_: True).tick(old).fired[0].delivered
-    token = store.get_trigger(original.trigger_id).match_config["_fires"][-1]["token"]
+    original_row = store.get_trigger(original.trigger_id)
+    assert original_row is not None
+    token = original_row.match_config["_fires"][-1]["token"]
     unrelated = store.add_trigger(principal_id=pid, name="Other", trigger_kind="one_shot", fire_at=old, now=old,
                                   action_payload={"message": "Ander bericht."})
     assert EvaHeartbeatEngine(store, deliver_fn=lambda *_: True).tick(old).fired[0].delivered
-    other_token = store.get_trigger(unrelated.trigger_id).match_config["_fires"][-1]["token"]
+    unrelated_row = store.get_trigger(unrelated.trigger_id)
+    assert unrelated_row is not None
+    other_token = unrelated_row.match_config["_fires"][-1]["token"]
     for i in range(7, 0, -1):
         store.add_trigger(principal_id=pid, name=f"Future {i}", trigger_kind="one_shot", now=old,
                           fire_at=now + timedelta(hours=i))
