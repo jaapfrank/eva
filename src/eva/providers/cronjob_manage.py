@@ -33,6 +33,7 @@ from eva.application.conversation import (
     ConversationTurn,
 )
 from eva.application.cron_schedule import (
+    configured_timezone,
     next_cron_fire_utc,
     parse_cron_expression,
     resolve_timezone,
@@ -393,7 +394,7 @@ class CronjobManageConversation:
             name = str(args.get("name") or args.get("message") or "").strip()[:160]
             if not name:
                 raise ConversationConflict("Naam of bericht is verplicht voor een nieuwe trigger")
-            tz_name = str(args.get("timezone_name") or "Europe/Amsterdam").strip()
+            tz_name = str(args.get("timezone_name") or "").strip() or configured_timezone().key
             try:
                 resolve_timezone(tz_name)
             except ValueError as exc:

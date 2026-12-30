@@ -10,6 +10,7 @@ mod archive;
 mod digest;
 mod framing;
 mod guidance;
+mod knowledge;
 mod memory;
 mod policy;
 mod projection;
@@ -50,8 +51,10 @@ fn error(py: Python<'_>, message: &str) -> PyResult<PyErr> {
 }
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(prompt_window, m)?)?;
+    m.add_function(wrap_pyfunction!(knowledge::prompt_knowledge, m)?)?;
     m.add_function(wrap_pyfunction!(prompt_context, m)?)?;
     m.add_function(wrap_pyfunction!(memory::prompt_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::prompt_recall, m)?)?;
     m.add_function(wrap_pyfunction!(memory::prompt_identity, m)?)?;
     m.add_function(wrap_pyfunction!(memory::prompt_profile, m)?)?;
     m.add_function(wrap_pyfunction!(guidance::prompt_action, m)?)?;

@@ -16,13 +16,13 @@ from eva.adapters.connectors.home_assistant_family_calendar import (
 )
 from eva.adapters.connectors.home_assistant_rooms import ha_http_request
 from eva.adapters.connectors.telegram import TelegramBotApiAdapter
+from eva.application.cron_schedule import configured_timezone
 from eva.application.household_head_settings import HouseholdHeadSettings
 from eva.application.task_runtime import engine
 from eva.operations.appliance_fastpath import ha_list_all_states
 from eva.operations.doorbell_tts_ring import append_wall_proactive_alert
 from eva.operations.home_zone import zone_town
 from eva.operations.personal_calendar_routes import (
-    DEFAULT_TZ_NAME,
     TravelRouteProvider,
     _atomic_write_json_0600,
     _is_guest_mode,
@@ -34,6 +34,44 @@ from eva.operations.personal_calendar_routes import (
 from eva.operations.wall_dashboard_boards import resolve_runtime_ha_credentials
 
 _ALLOWED_BRIEFING_ROLES = frozenset({"gezinshoofd", "gezin", "familie_extern"})
+
+
+def _unique_display(member, members) -> bool:
+    name = str(member.get("display_name") or "").strip().casefold()
+    return bool(name) and sum(
+        str(row.get("display_name") or "").strip().casefold() == name for row in members
+    ) == 1
+
+
+def _local_events(events, zone):
+    """Project dated times before the native merger selects each calendar day."""
+    for event in events or ():
+        if not isinstance(event, Mapping):
+            continue
+        start = event.get("start_iso") or event.get("start")
+        if not isinstance(start, str):
+            continue
+        if event.get("all_day") or len(start) == 10:
+            yield event
+            continue
+        try:
+            local = datetime.fromisoformat(start)
+            if local.tzinfo is None:
+                local = local.replace(tzinfo=zone)
+                if local.utcoffset() != local.replace(fold=1).utcoffset():
+                    continue  # An ambiguous or missing hour requires a provider offset.
+            local = local.astimezone(zone)
+            utc_minute = local.astimezone(UTC).isoformat()[:16]
+        except (ValueError, OverflowError):
+            continue
+        row = {**event, "start_iso": local.isoformat(), "date": local.date().isoformat(),
+               "start_time": local.strftime("%H:%M"), "_utc_minute": utc_minute,
+               "_source_minute": start[:16]}
+        if event.get("end_iso"):
+            end = _parse_iso_in_zone(event["end_iso"], zone)
+            if end is not None:
+                row.update(end_iso=end.isoformat(), end_time=end.strftime("%H:%M"))
+        yield row
 
 
 def _read_telegram_token(runtime_root: Path) -> str:
@@ -74,7 +112,7 @@ def deliver_scheduled_automation_outcome(
     now_local: datetime | None = None,
 ) -> dict[str, bool]:
     """Deliver scheduled automation output respecting quiet hours (`22:00-08:00`) and suppressing interval spam."""
-    loc_dt = _to_zone(now_local or datetime.now(UTC), _safe_zone(DEFAULT_TZ_NAME))
+    loc_dt = _to_zone(now_local or datetime.now(UTC), configured_timezone())
     in_quiet_hours = loc_dt.hour >= 22 or loc_dt.hour < 8
     if in_quiet_hours and not explicit_daily:
         return {"telegram_sent": False, "wall_sent": False}
@@ -251,18 +289,19 @@ class PersonalBriefingService:
             if ha_req is not None:
                 entities = engine().household_brief_entities(
                     wall_cfg, configured_family_calendar_entity(), ha_states, disp,
-                    role == "gezinshoofd" and not personal_only)
+                    role == "gezinshoofd" and not personal_only, str(member.get("member_id") or ""))
                 for entity_id in entities:
                     result = read_calendar_events_with_location(
                         ha_req, entity_id=entity_id, now=now_local, days=min(31, days), limit=30)
                     sources.append((f"ha:{entity_id}", result.get("events")))
-        return engine().household_brief_events(sources)
+        return engine().household_brief_events(
+            (source, _local_events(events, now_local.tzinfo)) for source, events in sources)
 
-    def build_and_deliver_briefing(self, *, kind: str = "dagoverzicht", target_person: str = "", caller_member_id: str = "", caller_role: str = "gezinshoofd", deliver_telegram: bool = True, tz_name: str = DEFAULT_TZ_NAME, now: datetime | None = None) -> dict[str, Any]:
+    def build_and_deliver_briefing(self, *, kind: str = "dagoverzicht", target_person: str = "", caller_member_id: str = "", caller_role: str = "gezinshoofd", deliver_telegram: bool = True, tz_name: str | None = None, now: datetime | None = None) -> dict[str, Any]:
         """Build `weer`, `eerste_afspraak_route`, `dagoverzicht`, or `weekoverzicht` with strict person isolation."""
         if caller_role not in _ALLOWED_BRIEFING_ROLES:
             raise PermissionError("Persoonlijke briefings zijn alleen beschikbaar voor gekoppelde gezins- en familieleden.")
-        zone = _safe_zone(tz_name)
+        zone = _safe_zone(tz_name) if tz_name else configured_timezone()
         now_local = _to_zone(now or datetime.now(UTC), zone)
         members = [m for m in HouseholdHeadSettings(self.mp_dir).status(now=now_local.astimezone(UTC)).get("members", []) if isinstance(m, dict) and m.get("status") == "active"]
         matched = engine().household_brief_member(
@@ -287,7 +326,8 @@ class PersonalBriefingService:
         weather = self.routes.fetch_weather_for_location(home_loc, ha_weather=ha_weather, prefer_ha=prefer_ha)
 
         events = [] if norm_kind == "weer" else self.collect_member_events(
-            matched, now_local=now_local, days=7 if norm_kind == "weekoverzicht" else 2, ha_states=ha_states)
+            matched, now_local=now_local, days=7 if norm_kind == "weekoverzicht" else 2, ha_states=ha_states,
+            unique_display=_unique_display(matched, members))
         today_iso = now_local.strftime("%Y-%m-%d")
         first_timed_loc = engine().household_brief_first(
             events, norm_kind, today_iso, (now_local + timedelta(days=1)).strftime("%Y-%m-%d"))
@@ -304,9 +344,9 @@ class PersonalBriefingService:
         tg_sent = send_telegram_to_chat(self.runtime_root, tg_id, text_nl, sender_override=self._telegram_sender) if (deliver_telegram and type(tg_id) is int and tg_id > 0) else False
         return {"ok": True, "member_id": mid, "display_name": name, "kind": norm_kind, "text_nl": text_nl, "summary_nl": text_nl[:220], "telegram_delivered": tg_sent, "weather": weather, "route": route_info, "events_count": len(events)}
 
-    def run_due_checks(self, *, tz_name: str = DEFAULT_TZ_NAME, now: datetime | None = None) -> list[dict[str, Any]]:
+    def run_due_checks(self, *, tz_name: str | None = None, now: datetime | None = None) -> list[dict[str, Any]]:
         """Run every 60s (0 LLM tokens): fire pre-departure route alerts (even before 07:30!) & configured briefings."""
-        zone = _safe_zone(tz_name)
+        zone = _safe_zone(tz_name) if tz_name else configured_timezone()
         now_local = _to_zone(now or datetime.now(UTC), zone)
         members = [m for m in HouseholdHeadSettings(self.mp_dir).status(now=now_local.astimezone(UTC)).get("members", []) if isinstance(m, dict) and m.get("status") == "active" and m.get("role") in _ALLOWED_BRIEFING_ROLES]
         if not members:
@@ -328,7 +368,9 @@ class PersonalBriefingService:
 
                 if home_loc and departure_context is not None:
                     ha_states, ha_weather, _ = departure_context
-                    for ev in self.collect_member_events(m, now_local=now_local, days=1, ha_states=ha_states, include_shared_unassigned=(role == "gezinshoofd")):
+                    for ev in self.collect_member_events(
+                            m, now_local=now_local, days=1, ha_states=ha_states,
+                            include_shared_unassigned=(role == "gezinshoofd"), unique_display=_unique_display(m, members)):
                         if ev["all_day"] or not ev.get("location") or "T" not in ev["start_iso"]:
                             continue
                         ev_dt = _parse_iso_in_zone(ev["start_iso"], zone)
@@ -337,7 +379,8 @@ class PersonalBriefingService:
                         mins_to_start = (ev_dt - now_local).total_seconds() / 60.0
                         if not (2.0 <= mins_to_start <= 240.0) or ev_dt.hour < 5:
                             continue
-                        dedupe_key = f"{mid}:{ev['uid']}:{ev['start_iso'][:16]}"
+                        minute = ev.get("_source_minute") or ev["start_iso"][:16]
+                        dedupe_key = f"{mid}:{ev['uid']}:{minute}"
                         with self._LOCK:
                             if dedupe_key in self._load_state_unlocked()["sent_departures"]:
                                 continue

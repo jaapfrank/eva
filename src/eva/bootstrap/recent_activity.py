@@ -1,10 +1,9 @@
 """On-demand public activity from existing authorized conversation/tool journals."""
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
-import os
 import re
 import json
-from zoneinfo import ZoneInfo
+from eva.application.cron_schedule import configured_timezone
 
 import sqlalchemy as sa
 
@@ -33,7 +32,7 @@ RECENT_ACTIVITY = ConversationToolDescriptor(
         "For a period, read each requested calendar day. This includes "
         "foreground tool calls that are absent from the delegated task list. Use for my own "
         "day/activity recap. For today, yesterday or a named day, pass its local_date YYYY-MM-DD "
-        "in the conversation timezone (EVA_CONVERSATION_TIMEZONE, default UTC). Pass null for local_date "
+        "in the conversation timezone (configured local zone, default UTC). Pass null for local_date "
         "(or omit it) only for a rolling last-24-hours window. At most 31 calendar days back; this never "
         "extends retention or access. Records include original UTC times and source hashes. "
         "Includes the existing authorized background "
@@ -73,7 +72,7 @@ RECENT_ACTIVITY = ConversationToolDescriptor(
 
 def activity_window(now, local_date=None):
     """Bound search scope, without extending retained-source authority."""
-    zone = ZoneInfo(os.environ.get("EVA_CONVERSATION_TIMEZONE", "UTC"))
+    zone = configured_timezone(fallback="UTC")
     if local_date is None:
         return now - timedelta(hours=24), now, None, zone.key
     try:

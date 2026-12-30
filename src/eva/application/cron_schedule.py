@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 
 from eva.application import task_runtime
 from datetime import datetime, timezone as timezone
@@ -35,6 +36,18 @@ def resolve_timezone(tz_name: str | None) -> ZoneInfo:
         raise ValueError(f"Unknown timezone: {name}") from exc
 
 
+def configured_timezone(*, fallback: str | None = None) -> ZoneInfo:
+    """Use the installed conversation zone, then older household settings."""
+    for setting in ("EVA_CONVERSATION_TIMEZONE", "EVA_TIMEZONE", "TZ"):
+        name = os.environ.get(setting, "").strip()
+        if name:
+            try:
+                return resolve_timezone(name)
+            except ValueError:
+                continue
+    return resolve_timezone(fallback)
+
+
 def next_cron_fire_utc(expr: str, tz_name: str, after_utc: datetime) -> datetime:
     """Compute the next DST-safe UTC fire timestamp strictly after `after_utc`.
 
@@ -46,6 +59,7 @@ def next_cron_fire_utc(expr: str, tz_name: str, after_utc: datetime) -> datetime
 
 __all__ = [
     "CronSpec",
+    "configured_timezone",
     "DEFAULT_TIMEZONE",
     "next_cron_fire_utc",
     "parse_cron_expression",

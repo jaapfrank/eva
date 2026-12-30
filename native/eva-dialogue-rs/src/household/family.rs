@@ -59,39 +59,40 @@ fn household_board_for<'p>(board: &Obj<'p>, name: &str) -> PyResult<Obj<'p>> {
 }
 
 #[pyfunction]
+#[pyo3(signature = (raw, name, days, local, upcoming, member_id = ""))]
 fn household_local_plans<'p>(
     raw: &Obj<'p>,
     name: &str,
     days: Vec<String>,
     local: &Obj<'p>,
     upcoming: bool,
+    member_id: &str,
 ) -> PyResult<Vec<Obj<'p>>> {
     let py = raw.py();
     let person = fold(py, name)?;
-    let mut ids = Vec::new();
-    let mut matched = Vec::new();
+    let member_id = fold(py, member_id.trim())?;
+    let mut by_name = Vec::new();
+    let mut by_id = Vec::new();
+    let mut counts = BTreeMap::new();
     for m in rows(raw, "members")? {
         let id = get(&m, "id")?;
         if !id.is_truthy()? {
             continue;
         }
-        if fold(py, text(&m, "name")?.trim())? == person {
-            matched.push(id.clone());
-        }
-        ids.push(id);
-    }
-    let mut target = None;
-    if let [v] = matched.as_slice() {
-        let mut n = 0;
-        for id in ids {
-            if id.eq(v)? {
-                n += 1;
-            }
-        }
-        if n == 1 {
-            target = Some(v);
+        let key = fold(py, text(&m, "id")?.trim())?;
+        *counts.entry(key.clone()).or_insert(0) += 1;
+        if !member_id.is_empty() && key == member_id {
+            by_id.push((key, id));
+        } else if !person.is_empty() && fold(py, text(&m, "name")?.trim())? == person {
+            by_name.push((key, id));
         }
     }
+    // A linked ID takes precedence over a stale name, even if the ID itself is ambiguous.
+    let candidates = if by_id.is_empty() { by_name } else { by_id };
+    let target = match candidates.as_slice() {
+        [(key, id)] if !key.is_empty() && counts.get(key) == Some(&1) => Some(id),
+        _ => None,
+    };
     let when = if upcoming {
         let api = py.import("eva.bootstrap.personal_day")?;
         Some((

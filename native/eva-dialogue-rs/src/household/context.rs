@@ -31,8 +31,34 @@ fn identify<'p>(
         return Ok(None);
     }
     let pid = principal.trim();
-    let slug = pid.strip_prefix("household-member:").unwrap_or_default().trim().to_lowercase();
+    let slug = pid
+        .strip_prefix("household-member:")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
     let dashboard = conversation.starts_with("dashboard:");
+    if dashboard {
+        // Once the dashboard has a binding, a display name, Telegram alias
+        // or the first head record cannot stand in for the current operator.
+        let mut bound = false;
+        let mut exact = None;
+        for m in members {
+            let binding = text(m, "principal_binding_id")?;
+            if !binding.is_empty() {
+                bound = true;
+                if !pid.is_empty()
+                    && get(m, "principal_id")?.eq(pid)?
+                    && conversation.strip_prefix("dashboard:") == Some(binding.as_str())
+                    && exact.replace(m.clone()).is_some()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        if bound {
+            return Ok(exact);
+        }
+    }
     let mut matched = None;
     let mut head = None;
     for m in members {
@@ -47,7 +73,8 @@ fn identify<'p>(
             && (get(m, "principal_id")?.eq(pid)?
                 || get(m, "member_id")?.eq(pid)?
                 || (!slug.is_empty()
-                    && (lower(m, "member_id")? == slug || lower(m, "display_name")?.trim() == slug)))
+                    && (lower(m, "member_id")? == slug
+                        || lower(m, "display_name")?.trim() == slug)))
         {
             matched = Some(m.clone());
         }
@@ -61,15 +88,26 @@ fn identify<'p>(
     Ok(matched)
 }
 
-fn family_note(s: &Obj<'_>, members: &[Obj<'_>], role: &str, name: &str, location: &str) -> PyResult<String> {
+fn family_note(
+    s: &Obj<'_>,
+    members: &[Obj<'_>],
+    role: &str,
+    name: &str,
+    location: &str,
+) -> PyResult<String> {
     let p = s.get_item(PROFILE)?;
     let display = required(&p, "display_name")?;
     let summary = required(&p, "persona_summary")?;
     let tone = required(&p, "tone_guidelines")?;
     let mut out=format!("Actief Gezinshoofd-profiel voor {display} (v{}): {summary} Spreekstijl: {tone} Huidige gesprekspartner: {name}",revision(s)?);
-    let loc = if location.is_empty() { String::new() } else { format!(" Woonplaats: {location}.") };
+    let loc = if location.is_empty() {
+        String::new()
+    } else {
+        format!(" Woonplaats: {location}.")
+    };
     if role == HEAD {
-        out += &format!(" (gezinshoofd & eigenaar).{loc} Volledige regie over Eva en het huishouden.");
+        out +=
+            &format!(" (gezinshoofd & eigenaar).{loc} Volledige regie over Eva en het huishouden.");
     } else {
         out+=&format!(" (gezinslid binnen het kerngezin).{loc} Stem warm en persoonlijk af op eigen voorkeuren en context.");
     }
@@ -83,7 +121,11 @@ fn family_note(s: &Obj<'_>, members: &[Obj<'_>], role: &str, name: &str, locatio
             kind @ (HEAD | "gezin") => residents.push(format!("{person} ({kind})")),
             "familie_extern" => {
                 let place = text(m, "home_location")?;
-                remote.push(if place.is_empty() { person } else { format!("{person} ({place})") });
+                remote.push(if place.is_empty() {
+                    person
+                } else {
+                    format!("{person} ({place})")
+                });
             }
             "gast" | "bekende" => guests.push(person),
             _ => {}
@@ -96,7 +138,10 @@ fn family_note(s: &Obj<'_>, members: &[Obj<'_>], role: &str, name: &str, locatio
     if !guests.is_empty() {
         out += &format!(" Gekoppelde bekenden/gasten: {}.", guests.join(", "));
     }
-    let rules = get(&p, "household_rules")?.extract::<Option<Vec<String>>>()?.unwrap_or_default().join("; ");
+    let rules = get(&p, "household_rules")?
+        .extract::<Option<Vec<String>>>()?
+        .unwrap_or_default()
+        .join("; ");
     if !rules.is_empty() {
         out += &format!(" Vaste huisregels van het gezinshoofd: {rules}");
     }
@@ -131,10 +176,14 @@ fn household_context<'p>(
         let guest = conversation.starts_with("whatsapp:")
             || conversation.starts_with("household:guest:")
             || principal.trim() == "guest-room-visitor"
-            || (provisioned && !conversation.is_empty() && !conversation.starts_with("dashboard:"));
+            || (provisioned && !conversation.is_empty());
         (
             allowed,
-            String::from(if allowed { "Gesprekspartner" } else { "Onbekend" }),
+            String::from(if allowed {
+                "Gesprekspartner"
+            } else {
+                "Onbekend"
+            }),
             String::from(if guest || !allowed { "gast" } else { "gezin" }),
             String::new(),
             String::new(),
@@ -166,6 +215,8 @@ fn household_context<'p>(
             format!("{intro} ({label}). Wees vriendelijk en behulpzaam, maar deel NOOIT privéherinneringen, agenda's, geldzaken, interne huisregels, andere gastnamen of privégesprekken van het gezin, en bedien geen huisapparaten.")
         }
     };
-    Ok(map!(s.py(),"allowed"=>allowed,"speaker_name"=>name,"speaker_role"=>role,"home_location"=>location,
-        "member_id"=>mid,"person_principal_id"=>pid,"eva_display_name"=>display,"eva_persona_summary"=>summary,"self_context_note"=>note))
+    Ok(
+        map!(s.py(),"allowed"=>allowed,"speaker_name"=>name,"speaker_role"=>role,"home_location"=>location,
+        "member_id"=>mid,"person_principal_id"=>pid,"eva_display_name"=>display,"eva_persona_summary"=>summary,"self_context_note"=>note),
+    )
 }

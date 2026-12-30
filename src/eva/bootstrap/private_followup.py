@@ -2,9 +2,9 @@
 
 from datetime import UTC, datetime, timedelta
 import os
-from zoneinfo import ZoneInfo
 
 from eva.application import task_runtime
+from eva.application.cron_schedule import configured_timezone
 from eva.adapters.postgres.initiative_execution import InitiativeMandateDenied as InitiativeMandateDenied
 from eva.application.calm_escalation import default_attention_policy
 from eva.application.free_will import SensoryDecisionWorker
@@ -25,10 +25,6 @@ def _clock():
     return datetime.now(UTC).replace(microsecond=0)
 
 
-def _timezone():
-    return os.environ.get("EVA_TIMEZONE") or os.environ.get("TZ") or "Europe/Amsterdam"
-
-
 class PrivateExchangeSource:
     """Bind one newly completed owner exchange without persisting its text."""
 
@@ -41,7 +37,7 @@ class PrivateExchangeSource:
         try:
             after = parse_utc_timestamp(os.environ.get("EVA_PRIVATE_FOLLOWUP_AFTER_UTC", ""))
             if now - after > timedelta(minutes=20):
-                return now.astimezone(ZoneInfo(_timezone())).date().isoformat()
+                return now.astimezone(configured_timezone()).date().isoformat()
         except (ValueError, KeyError):
             pass
         return None
@@ -63,7 +59,7 @@ class PrivateExchangeSource:
             stamp = parse_utc_timestamp(item["occurred_at"])
             after = parse_utc_timestamp(os.environ.get("EVA_PRIVATE_FOLLOWUP_AFTER_UTC", ""))
             if (stamp <= after or not timedelta(minutes=20) <= now - stamp <= timedelta(hours=6)
-                    or stamp.astimezone(ZoneInfo(_timezone())).date().isoformat() != today
+                    or stamp.astimezone(configured_timezone()).date().isoformat() != today
                     or not item["text"].strip()):
                 return None
         except (TypeError, ValueError, KeyError):
@@ -78,10 +74,10 @@ def guest_present():
 
 def private_window_open(now: datetime) -> bool:
     """Check at first startup, before dispatch, and again before delivery."""
-    timezone = _timezone()
     try:
-        policy = default_attention_policy(timezone)
-        local = now.astimezone(ZoneInfo(timezone)).time()
+        zone = configured_timezone()
+        policy = default_attention_policy(zone.key)
+        local = now.astimezone(zone).time()
         if _inside_quiet_hours(local, policy.quiet_start, policy.quiet_end):
             return False
         return not guest_present()

@@ -4,7 +4,6 @@ use super::*;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::types::{PySlice, PyTuple};
 const API: &str = "eva.adapters.postgres.initiative_context";
-const ZONE: &str = "Europe/Amsterdam";
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     expose!(m, review_history, review_observations, review_context)
 }
@@ -321,9 +320,9 @@ fn review_context<'p>(
         "own_work_source"=>"same-scope exact-owner admitted durable commitments only",
         "commitment_selection"=>"unresolved first by deadline, then recent closed within 24h; older closed history retained",
         "missing"=>&missing,"byte_budget_truncated"=>false);
-    let zone = py.import("zoneinfo")?.call_method1("ZoneInfo", (ZONE,))?;
+    let zone = py.import("eva.application.cron_schedule")?.call_method0("configured_timezone")?;
     let result = fields!(py,"own_orientation_history"=>&orientation,"observed_at_utc"=>now.call_method0("isoformat")?,
-        "local_time"=>now.call_method1("astimezone",(zone,))?.call_method0("isoformat")?,"timezone"=>ZONE,
+        "local_time"=>now.call_method1("astimezone",(&zone,))?.call_method0("isoformat")?,"timezone"=>zone.getattr("key")?,
         "observations"=>observations,"own_work"=>&work,"coverage"=>&coverage);
     let mut snapshot = None;
     if !ordinary.is_none() {

@@ -179,7 +179,7 @@ fn household_brief_sources(
     personal: bool,
     unique: bool,
 ) -> PyResult<(String, Vec<String>)> {
-    let display = if personal && !unique { String::new() } else { key(member, "display_name")? };
+    let display = if !unique { String::new() } else { key(member, "display_name")? };
     let mid = key(member, "member_id")?;
     let pid = key(member, "principal_id")?;
     let shared = !personal && get(member, "role")?.eq(HEAD)?;
@@ -191,20 +191,54 @@ fn household_brief_sources(
             if !mapping(&cfg)? || !get(&cfg, "service_kind")?.eq("calendar")? {
                 continue;
             }
-            let mut who = String::new();
-            for k in ["member_id", "principal_id", "for_person"] {
-                let v = text(&cfg, k)?;
-                if !v.is_empty() {
-                    who = fold(cfg.py(), v.trim())?;
-                    break;
-                }
-            }
-            if if who.is_empty() { shared } else { who == mid || who == pid || who == display } {
+            // A typed identifier cannot be satisfied by another member's display name.
+            let member = key(&cfg, "member_id")?;
+            let principal = key(&cfg, "principal_id")?;
+            let allowed = if !member.is_empty() || !principal.is_empty() {
+                (member.is_empty() || member == mid) && (principal.is_empty() || principal == pid)
+            } else {
+                let who = key(&cfg, "for_person")?;
+                if who.is_empty() { shared } else { who == mid || who == pid || who == display }
+            };
+            if allowed {
                 ids.push(pair.get_item(0)?.str()?.to_string());
             }
         }
     }
     Ok((display, ids))
+}
+
+struct WallCalendars {
+    rows: Vec<(String, String, String)>,
+    ids: BTreeMap<String, usize>,
+    names: BTreeMap<String, usize>,
+}
+
+impl WallCalendars {
+    fn read(wall: &Obj<'_>) -> PyResult<Self> {
+        let mut result = Self { rows: Vec::new(), ids: BTreeMap::new(), names: BTreeMap::new() };
+        for m in rows(wall, "members")? {
+            if mapping(&m)? {
+                let id = key(&m, "id")?;
+                let name = key(&m, "name")?;
+                *result.ids.entry(id.clone()).or_default() += 1;
+                *result.names.entry(name.clone()).or_default() += 1;
+                result.rows.push((id, name, key(&m, "calendar_entity")?));
+            }
+        }
+        Ok(result)
+    }
+
+    fn fallback_name<'a>(&self, id: &str, display: &'a str) -> &'a str {
+        // Even a duplicated ID rules out a name-based reassignment.
+        if (!id.is_empty() && self.ids.contains_key(id))
+            || self.names.get(display).copied().unwrap_or_default() > 1
+        {
+            ""
+        } else {
+            display
+        }
+    }
 }
 
 #[pyfunction]
@@ -218,29 +252,18 @@ fn household_brief_wall<'p>(
     end: &str,
 ) -> PyResult<(String, Vec<Obj<'p>>)> {
     let mid = key(member, "member_id")?;
-    let mut names = BTreeMap::<String, usize>::new();
-    let mut ids = BTreeMap::<String, usize>::new();
-    let mut pairs = Vec::new();
-    for m in rows(wall, "members")? {
-        if !mapping(&m)? {
-            continue;
-        }
-        let name = key(&m, "name")?;
-        let id = fold(m.py(), &text(&m, "id")?)?;
-        *names.entry(name.clone()).or_default() += 1;
-        *ids.entry(id.clone()).or_default() += 1;
-        pairs.push((name, id));
-    }
-    let display = if personal && names.get(display).copied().unwrap_or_default() > 1 { "" } else { display };
+    let wall_members = WallCalendars::read(wall)?;
+    let display = wall_members.fallback_name(&mid, display);
+    let ids = &wall_members.ids;
     let mut allowed = BTreeSet::new();
-    if !mid.is_empty() {
+    if !mid.is_empty() && ids.get(&mid).copied().unwrap_or_default() <= 1 {
         allowed.insert(mid);
     }
     if !display.is_empty() {
-        if !personal {
+        if !personal && !ids.contains_key(display) {
             allowed.insert(display.to_owned());
         }
-        for (name, id) in pairs {
+        for (id, name, _) in wall_members.rows {
             if name == display && !id.is_empty() && ids.get(&id) == Some(&1) {
                 allowed.insert(id);
             }
@@ -265,27 +288,28 @@ fn household_brief_wall<'p>(
 }
 
 #[pyfunction]
+#[pyo3(signature = (wall, family, states, display, owner_view, member_id = ""))]
 fn household_brief_entities(
     wall: &Obj<'_>,
     family: Option<&str>,
     states: &Obj<'_>,
     display: &str,
     owner_view: bool,
+    member_id: &str,
 ) -> PyResult<Vec<String>> {
+    let member_id = fold(wall.py(), member_id.trim())?;
+    let wall_members = WallCalendars::read(wall)?;
+    let display = wall_members.fallback_name(&member_id, display);
+    let ids = &wall_members.ids;
     let mut out = Vec::new();
     if let Some(s) = family.filter(|s| !s.is_empty()) {
         out.push(s.to_owned());
     }
-    for m in rows(wall, "members")? {
-        if !mapping(&m)? {
-            continue;
-        }
-        let name = key(&m, "name")?;
-        let ce = lower(&m, "calendar_entity")?.trim().to_owned();
+    for (id, name, ce) in wall_members.rows {
+        let own = !member_id.is_empty() && member_id == id && ids.get(&id) == Some(&1);
         if !ce.is_empty()
-            && (owner_view
-                || matches!(name.as_str(), "gezin" | "familie")
-                || (!display.is_empty() && name == display))
+            && (owner_view || own || matches!(name.as_str(), "gezin" | "familie")
+                || (!display.is_empty() && name == display && (id.is_empty() || ids.get(&id) == Some(&1))))
             && !out.contains(&ce)
         {
             out.push(ce);
@@ -305,7 +329,8 @@ fn household_brief_entities(
                 continue;
             }
             let s = fold(row.py(), &id)?;
-            if [display, "gezin", "family"].iter().any(|k| !k.is_empty() && s.contains(*k)) {
+            let slug = &s["calendar.".len()..];
+            if !slug.is_empty() && (slug == display || matches!(slug, "gezin" | "family")) && !out.contains(&id) {
                 out.push(id);
                 if out.len() == 4 {
                     break;
@@ -330,7 +355,10 @@ fn event<'p>(
         return Ok(None);
     }
     let title = value(ev, "summary", &value(ev, "title", "(Afspraak)")?)?.trim().to_owned();
-    let dedupe = format!("{}|{}", fold(py, &title)?, clip(&start, 16));
+    // Distinct UTC minutes can share the same local clock time during a DST fold.
+    let instant = value(ev, "_utc_minute", clip(&start, 16))?;
+    let folded = fold(py, &title)?;
+    let dedupe = format!("{folded}|{instant}");
     if seen.contains(&dedupe) {
         return Ok(None);
     }
@@ -340,11 +368,14 @@ fn event<'p>(
     if time.is_empty() && timed && start.chars().nth(15).is_some() {
         time = start.chars().skip(11).take(5).collect();
     }
+    // Retain the pre-conversion minute for existing departure receipts and synthetic UIDs.
+    let original = value(ev, "_source_minute", clip(&start, 16))?;
     let mut uid = value(ev, "uid", &text(ev, "id")?)?;
     if uid.is_empty() {
+        let legacy = format!("{folded}|{original}");
         let digest = py
             .import("hashlib")?
-            .call_method1("sha256", (pyo3::types::PyBytes::new(py, dedupe.as_bytes()),))?
+            .call_method1("sha256", (pyo3::types::PyBytes::new(py, legacy.as_bytes()),))?
             .call_method0("hexdigest")?
             .extract::<String>()?;
         uid = clip(&digest, 12).to_owned();
@@ -352,8 +383,11 @@ fn event<'p>(
     let item = map!(py,"uid"=>uid,"summary"=>title,"location"=>clip(value(ev,"location",&text(ev,"note")?)?.trim(),160),
         "start_iso"=>&start,"end_iso"=>value(ev,"end_iso",&start)?,"date"=>&date,"start_time"=>&time,"end_time"=>text(ev,"end_time")?,
         "all_day"=>ev.call_method1("get",("all_day",!timed))?.is_truthy()?,"source"=>source);
+    if original != clip(&start, 16) {
+        item.set_item("_source_minute", original)?;
+    }
     seen.insert(dedupe);
-    Ok(Some((date, if time.is_empty() { "00:00".to_owned() } else { time }, item)))
+    Ok(Some((date, if time.is_empty() { String::new() } else { instant }, item)))
 }
 #[pyfunction]
 fn household_brief_events<'p>(sources: &Obj<'p>) -> PyResult<Vec<Obj<'p>>> {

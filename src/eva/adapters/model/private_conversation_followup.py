@@ -2,11 +2,10 @@
 
 from datetime import timedelta
 import json
-import os
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from eva.adapters.local_tokenizer import native_text
 from eva.application.calm_escalation import default_attention_policy
+from eva.application.cron_schedule import configured_timezone
 from eva.contracts.timestamps import parse_utc_timestamp
 from typing import Any
 
@@ -35,10 +34,7 @@ def followup_instructions(name: str, character: str, contact_allowed: bool, *, r
 
 
 def _clock_context(context):
-    try:
-        zone = ZoneInfo(os.environ.get("EVA_TIMEZONE") or os.environ.get("TZ") or "Europe/Amsterdam")
-    except ZoneInfoNotFoundError:
-        zone = ZoneInfo("UTC")
+    zone = configured_timezone()
     now = parse_utc_timestamp(context["as_of"])
     local = now.astimezone(zone)
     quiet = default_attention_policy(zone.key).quiet_start
@@ -99,8 +95,7 @@ def prepare_family_contact(body, name, character, context, *, revisit=False):
             or context.get("is_execution_permission") is not False
             or not isinstance(context.get("family_moment"), dict)):
         raise ValueError("A family review requires fresh, private context")
-    local = parse_utc_timestamp(context["as_of"]).astimezone(
-        ZoneInfo(os.environ.get("EVA_TIMEZONE") or "Europe/Amsterdam"))
+    local = parse_utc_timestamp(context["as_of"]).astimezone(configured_timezone())
     moment = dict(context["family_moment"])
     if not revisit and "review_until" in moment:
         local, until = _clock_context(context)

@@ -382,6 +382,19 @@ fn run_turn<'py>(
             return Ok(reply);
         }
     }
+    if let Some((source, answer)) = household::resident_answer(runtime, turn, voice)? {
+        // Never overwrite usage from a previous attempt at this same turn.
+        let prior = journal.call_method1("model_usage", (turn,))?;
+        if prior.getattr("measurement")?.eq("unmeasured")? {
+            let conversation = py.import(CONVERSATION)?;
+            let usage = conversation.getattr("ConversationModelUsage")?.call1(("measured", 0, 0, 0, 0))?;
+            check.call1((turn, &usage))?;
+            return conversation.getattr("GroundedReply")?.call1((
+                turn.getattr("conversation_id")?, turn.getattr("message_id")?, answer,
+                PyTuple::empty(py), turn.getattr("occurred_at")?, source, usage,
+            ));
+        }
+    }
     let mut recent = if voice.is_none() {
         merge_history(turn, incoming, journal)?
     } else {
