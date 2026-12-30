@@ -5,7 +5,7 @@ import pytest
 
 from eva.adapters.postgres.initiative_execution import PostgresInitiativeAuthority
 from eva.application.task_runtime import engine
-from eva.contracts.canonical_json import canonical_sha256
+from eva.contracts.canonical_json import JsonValue, canonical_sha256
 
 
 def chain():
@@ -65,7 +65,7 @@ def test_unstarted_recovery_requires_exact_host_metadata_and_payload_hash():
 
 def test_execution_binding_and_outcomes_keep_legacy_identifiers_and_canonical_payloads():
     spec, _, _ = chain()
-    fields = {"principal_id": "owner", "conversation_id": "initiative-task:test",
+    fields: dict[str, JsonValue] = {"principal_id": "owner", "conversation_id": "initiative-task:test",
               "message_id": "initiative-execute:test", "text": "Résumé", "occurred_at": "2026-09-10T12:00:00Z"}
     thread, data = engine().mandate_execution_binding(spec.origin, Record(**fields), spec.origin.mandate_sha256)
     assert thread == "initiative-execution:test"

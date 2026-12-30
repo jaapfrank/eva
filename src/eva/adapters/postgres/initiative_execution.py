@@ -419,6 +419,9 @@ class PostgresInitiativeAuthority:
                 or datetime.fromisoformat(target["retention_until"].replace("Z", "+00:00")) <= now
                 or "apply_reviewed_component_improvement" not in work.spec.grant.capability_ids):
             raise InitiativeMandateDenied("reviewed native publication binding differs")
+        from eva.contracts.delegated_digital_work import DelegatedInitiativeDigitalWorkSpec
+        if not isinstance(work.spec, DelegatedInitiativeDigitalWorkSpec):
+            raise InitiativeMandateDenied("publication requires initiative work")
         events = self.timeline.events(work.spec.origin.thread_id)
         claim = PostgresPersonalInterestStore._claim_from_events(self.owner._tenant_id,
             self.owner._installation_id, events, work.spec.origin.claim_revision)

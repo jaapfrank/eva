@@ -743,6 +743,8 @@ class PostgresDelegatedWorkStore(PostgresScopedRole):
                     or owner._authority != self.scope):
                 raise DelegatedWorkConflict("native refresh owner authority differs")
             owner._authorize(conn, now)
+            if not isinstance(work.spec, DelegatedInitiativeDigitalWorkSpec):
+                raise DelegatedWorkConflict("native refresh requires initiative work")
             parent_query = owner._query(thread_id=work.spec.origin.thread_id)
             # Queue-to-parent lock order also exists in claim_next. Never wait on
             # a resume that already holds the parent and is waiting for this row.

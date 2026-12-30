@@ -108,7 +108,7 @@ def _issue_match(title: str, titles: list[str], threshold: float) -> int | None:
     query = title.lower()
     candidates = [s.lower() for s in titles]
     match = getattr(eva_text_rs, "github_issue_match", None)
-    if match is not None and eva_text_rs.INTERFACE_VERSION == 1:
+    if match is not None and getattr(eva_text_rs, 'INTERFACE_VERSION', None) == 1:
         return match(query, candidates, threshold, _STOPWORDS)
     tokens = _terms(query)
     best = None

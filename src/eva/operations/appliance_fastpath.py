@@ -826,7 +826,7 @@ class ApplianceFastPathEngine:
         rb_temp = (rb[0].get("attributes") or {}).get("temperature") if rb else None
         return {
             "ok": True, "thermostaat": name, "ingesteld_op_c": temp_c,
-            "verified": type(rb_temp) in (int, float) and abs(float(rb_temp) - temp_c) <= 0.25,
+            "verified": isinstance(rb_temp, (int, float)) and not isinstance(rb_temp, bool) and abs(rb_temp - temp_c) <= 0.25,
             "readback_target_c": rb_temp,
         }
 

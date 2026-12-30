@@ -120,7 +120,7 @@ def test_recheck_registered_definition_and_never_share_brief_state():
 
 def test_mixed_person_records_are_lossless_in_original_order():
     memory, _ = observations(0)
-    entries = [{"kind": "anchor", "text": "first"}]
+    entries: list[dict[str, object]] = [{"kind": "anchor", "text": "first"}]
     entries.extend({"kind": "hypothesis", "fact_id": str(i), "is_execution_permission": False,
                     "epistemic_status": "model_inference_unconfirmed", "review_due": True,
                     "outcome": None, "source_refs": [{"source_ref": str(i)}]} for i in range(5))
