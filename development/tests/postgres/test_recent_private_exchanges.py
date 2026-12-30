@@ -240,6 +240,8 @@ def test_delivery_cutoff_precedes_limit_but_keeps_current_erasure_and_expiry(sel
 def test_day_revalidation_uses_one_exact_snapshot_and_rejects_erasure(selected_private_case):
     from types import SimpleNamespace
 
+    from sqlalchemy import event
+
     from eva.bootstrap.private_continuity import private_initiative_day_context, private_initiative_day_context_current
 
     case = selected_private_case
@@ -257,11 +259,11 @@ def test_day_revalidation_uses_one_exact_snapshot_and_rejects_erasure(selected_p
         if "recent_private_ingress" in statement:
             statements.append(statement)
 
-    sa.event.listen(case.engine, "before_cursor_execute", collect)
+    event.listen(case.engine, "before_cursor_execute", collect)
     try:
         assert private_initiative_day_context_current(runtime, view, now=NOW)
     finally:
-        sa.event.remove(case.engine, "before_cursor_execute", collect)
+        event.remove(case.engine, "before_cursor_execute", collect)
     assert len(statements) == 1 and "DISTINCT ON" in statements[0]
     case.outbox.erase_content(principal_sha256=hashlib.sha256(str(case.owner).encode()).hexdigest(),
         document_id=voice.document_id, operation_sha256="ab"*32, erased_at=NOW)

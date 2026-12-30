@@ -183,7 +183,9 @@ def _current_day_batch(reader, items, now):
     read = getattr(reader, "current_day_documents", None)
     if len(items) < 2 or not callable(read):
         return None
-    documents = tuple(read(tuple(map(_day_reference, items)), now=now))
+    documents = read(tuple(map(_day_reference, items)), now=now)
+    if not isinstance(documents, tuple):
+        raise ValueError("private day source response is invalid")
     matches = engine().continuity_matches
     if not all(doc is not None and matches(doc, item) for doc, item in zip(documents, items, strict=True)):
         raise ValueError("private day source changed")

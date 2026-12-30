@@ -147,6 +147,8 @@ class PostgresOwnerMemorySources:
             self._check_reference(ref)
         keys = tuple(dict.fromkeys(references))
         rows = self._read(now=now, limit=len(keys), _day_references=keys, _recent_private_exchanges=True)
+        if not isinstance(rows, tuple):
+            raise PeopleMemoryOverviewError("private day source response is invalid")
         matching = {(doc.principal_id, doc.source_ref, doc.evidence_ref): doc for doc, _ in rows}
         return tuple(matching.get(ref) for ref in references)
 
