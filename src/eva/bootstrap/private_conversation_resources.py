@@ -59,7 +59,7 @@ def _prepare_owner_card(path: Path, *, paired: bool = True):
 
 
 def build_private_conversation_resources(settings, engine, *, group_consent,
-                                         household_voice, identity_pack):
+                                         household_voice, identity_pack, refresh_on_start: bool = True):
     """Preserve the runtime's memory aliases, consent resolvers and personality."""
     private_memory_aliases = None
     if (settings.background_principal_id is not None
@@ -269,7 +269,9 @@ def build_private_conversation_resources(settings, engine, *, group_consent,
         person_card_installation_id=getattr(settings, "background_installation_id", None),
         skip_unchanged_reflections=True,
     )
-    if paired and person_card_path is not None:
+    # Only the long-lived core starts a refresh. A worker can exit immediately
+    # after printing its plan, while a daemon is still inside a database call.
+    if refresh_on_start and paired and person_card_path is not None:
         memory._maybe_schedule_person_card_refresh(
             getattr(settings, "background_tenant_id", None),
             getattr(settings, "background_installation_id", None),
