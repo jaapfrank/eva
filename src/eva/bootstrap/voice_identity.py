@@ -125,7 +125,7 @@ class VoiceIdentity:
                 thread, current, self.now(), turn.message_id, accepted, conflict)
 
         message, transition = decide(state)
-        if transition:
+        if transition and thread is not None:
             try:
                 self.timeline.transition(**transition)
             except CheckpointConflict:

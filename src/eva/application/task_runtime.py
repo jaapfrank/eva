@@ -179,6 +179,7 @@ def engine():
             "mcp_catalog_page", "mcp_catalog_row", "mcp_config", "mcp_configuration", "mcp_dispatch",
             "mcp_endpoint", "mcp_filesystem", "mcp_invocation", "mcp_observation", "mcp_plan",
             "mcp_registration", "mcp_registration_request", "mcp_registration_rows", "mcp_request",
+            "mcp_request_hash",
             "mcp_result", "mcp_rpc_id", "mcp_spec", "mcp_verify_catalog", "memory_erase", "memory_expire",
             "memory_keep", "memory_pending", "memory_tombstone", "outcome_bundle", "outcome_failure",
             "outcome_failure_source", "outcome_result", "outcome_target", "owner_mail_claim",

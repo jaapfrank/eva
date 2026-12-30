@@ -17,7 +17,7 @@ from eva.application.memory_background import HindsightColdPathWorker
 from eva.application.telegram_ingress import TelegramPrincipalBinding, TelegramPrincipalBindings
 from eva.bootstrap.runtime import PostgresHindsightMemoryRuntime
 from eva.operations.portable_restore_authority import PrivateRestoreAuthorityStore
-from tests.postgres.test_people_memory_overview import people_memory_engine
+from tests.postgres.test_people_memory_overview import people_memory_engine as people_memory_engine
 from tests.postgres.test_delegated_work_store import _seed_authority, _id
 from tests.postgres.test_runtime_resource_usage import _limited_storage_budget
 
@@ -28,6 +28,7 @@ def test_owner_http_correct_and_forget_real_sources(people_memory_engine, privat
         @classmethod
         def now(cls, tz=None): return datetime(2026, 8, 29, 12, 0, tzinfo=UTC)
     monkeypatch.setattr(module, "datetime", Clock)
+    monkeypatch.setattr(HindsightColdPathWorker, "_now", staticmethod(lambda: Clock.now(UTC)))
     label = "memory-controls-http"
     tenant, install = f"tenant:{label}", f"installation:{label}"
     scope, _, binding = _seed_authority(people_memory_engine, label)
@@ -43,13 +44,25 @@ def test_owner_http_correct_and_forget_real_sources(people_memory_engine, privat
             documents[doc.document_id] = doc
             return MemoryRetentionReceipt("eva2-" + "a"*32, doc.document_id,
                 hashlib.sha256(doc.content.encode()).hexdigest())
+        def dream_operation_identity(self, documents):
+            return "eva2-" + "a"*32, "owner-memory-operation"
+        def retain_dream_conversations(self, documents):
+            return tuple(replace(self.retain_conversation(doc), selected_fact_count=1,
+                                 operation_id="owner-memory-operation") for doc in documents)
+        def document_retention_address(self, document):
+            return "eva2-" + "a"*32, document.document_id
+        def settle_dream_operation(self, *, bank_id, operation_id):
+            assert (bank_id, operation_id) == self.dream_operation_identity(())
+            return "completed"
+        def maintain_person_scope(self, *scope):
+            pass
         def remove_conversation_document(self, *, bank_id, document_id, principal_sha256):
             documents.pop(document_id, None)
     private_tmp_path.chmod(0o700)
     authority = PrivateRestoreAuthorityStore(private_tmp_path / "restore-authority.json",
         source_installation_id="22222222-2222-4222-8222-222222222222")
     worker = HindsightColdPathWorker(Memory(), outbox=outbox, storage_budget=storage,
-        conversation_erasure=journal, restore_authority_erasure=authority, idle_seconds=3600)
+        conversation_erasure=journal, restore_authority_erasure=authority, idle_seconds=0.02)
     obj = object.__new__(PostgresHindsightMemoryRuntime)
     obj._engine = people_memory_engine; obj._runtime_tenant_id = tenant; obj._runtime_installation_id = install
     obj._dashboard_owner_principal_id = owner; obj._dashboard_principal_binding_id = binding
@@ -75,7 +88,7 @@ def test_owner_http_correct_and_forget_real_sources(people_memory_engine, privat
                 rows = response.json()["sources"]
                 if len(rows) == count and all(x["retention_state"] == "retained" for x in rows): return rows
                 time.sleep(.05)
-            raise AssertionError("retention did not finish")
+            raise AssertionError(f"retention did not finish: {worker.last_error}")
         original = sources(1)[0]
         selected = base + "/" + original["source_id"]
         assert "blauw" in client.get(selected, headers=headers).json()["content"]

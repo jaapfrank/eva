@@ -18,6 +18,7 @@ from eva.adapters.postgres.operational_timeline import TimelineEvent
 from eva.application.memory import ConversationMemoryDocument
 from eva.application.task_runtime import engine
 from eva.application.memory_audience import MemoryAudience
+from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
 
 
@@ -223,11 +224,11 @@ def test_recall_plan_bounds_once_per_variant_and_shares_between_banks(monkeypatc
 def test_learning_edges_deduplicate_and_fail_closed_on_damaged_link():
     from types import SimpleNamespace
 
-    def edge(evidence):
-        value = {"principal_id": "owner", "source_ref": "current",
+    def edge(evidence: str | None):
+        value: dict[str, JsonValue] = {"principal_id": "owner", "source_ref": "current",
                  "evidence_ref": evidence, "previous_source_ref": "old",
                  "previous_evidence_ref": "before"}
-        payload = {"data": value}
+        payload: dict[str, JsonValue] = {"data": value}
         return SimpleNamespace(event_type="HUMAN_UNDERSTANDING_ADMITTED",
                                payload=payload, payload_sha256=bytes.fromhex(canonical_sha256(payload)))
 
@@ -238,7 +239,8 @@ def test_learning_edges_deduplicate_and_fail_closed_on_damaged_link():
     }
     assert engine().retention_successors(iter([edge(evidence), edge(None)])) == {key: None}
 
-def test_overview_cache_bounds_first_scan_and_replaces_changed_proofs():
+
+def test_overview_cache_bounds_first_scan_and_replaces_changed_proofs(monkeypatch: pytest.MonkeyPatch):
     from types import SimpleNamespace
     from eva.adapters.postgres.people_memory_overview import PostgresPeopleMemoryOverview
 
@@ -248,9 +250,10 @@ def test_overview_cache_bounds_first_scan_and_replaces_changed_proofs():
         iter_threads=lambda **kwargs: iter(rows),
     )
     overview = object.__new__(PostgresPeopleMemoryOverview)
-    overview._timeline = timeline
-    overview._validate_memory_timeline = (
-        lambda state, events: "needs_help" if state.revision == 2 else "up_to_date"
+    monkeypatch.setattr(overview, "_timeline", timeline, raising=False)
+    monkeypatch.setattr(
+        overview, "_validate_memory_timeline",
+        lambda state, events: "needs_help" if state.revision == 2 else "up_to_date",
     )
     assert overview._memory_flow_status() == ("up_to_date", None)
     cache = vars(overview)["_validated_retain_cache"]

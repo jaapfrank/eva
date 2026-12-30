@@ -1109,9 +1109,11 @@ class PostgresPeopleMemoryOverview:
                 "processing",
                 "up_to_date",
             )
-            primary: MemoryFlowState = next(
-                (priority for priority in priorities if priority in observed), "no_signals"
-            )
+            primary: MemoryFlowState = "no_signals"
+            for priority in priorities:
+                if priority in observed:
+                    primary = priority
+                    break
             result = (primary, None)
             if storage_digest is not None:
                 self.__dict__["_last_memory_flow_digest"] = storage_digest

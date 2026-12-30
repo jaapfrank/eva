@@ -248,15 +248,15 @@ def test_draft_personality_overrides_keep_intent_and_unicode_boundaries():
 
 def test_late_telegram_update_cannot_link_replaced_session(tmp_path, monkeypatch):
     from threading import Lock
-    from types import SimpleNamespace
+
     service = object.__new__(setup.ApplianceSetupService)
     service.runtime_root = tmp_path
     service.dry_run_apply = True
     service._lock = Lock()
     service._clock = lambda: 100.0
-    session = SimpleNamespace(
+    session = setup._TelegramMagicLinkSession(
         token="old", bot_username="fixture_bot", person_name="A", role="owner",
-        expires_at=101.0, status="waiting", stop_flag=False,
+        deep_link="https://t.me/fixture_bot?start=old", qr_svg="", expires_at=101.0,
     )
     service._telegram_magic = session
 

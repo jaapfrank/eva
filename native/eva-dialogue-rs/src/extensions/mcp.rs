@@ -404,6 +404,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         mcp_verify_catalog,
         mcp_plan,
         mcp_request,
+        mcp_request_hash,
         mcp_rpc_id,
         mcp_dispatch,
         mcp_invocation,

@@ -87,21 +87,38 @@ def test_recovery_and_delivery_cannot_borrow_each_others_authority():
             engine().delegation_access(None, None, None, None, execution, request, binding, False)
 
 
-def test_research_command_has_single_authority_check_and_a_utf8_byte_limit():
-    from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
+def test_research_command_has_single_authority_check_and_a_utf8_byte_limit(monkeypatch):
     from datetime import UTC, datetime
+    from unittest.mock import Mock, create_autospec
+    from uuid import UUID
 
-    seen = []
-    calls = []
-    service = NS(principal_binding_id="binding", available_for=lambda turn: seen.append(turn) is None,
-                 command_key=lambda turn: turn.message_id, now=lambda: datetime(2026, 10, 12, tzinfo=UTC),
-                 execute=lambda *args, **kwargs: calls.append((args, kwargs)))
+    from eva.adapters.postgres.delegated_work import PostgresDelegatedWorkStore
+    from eva.bootstrap.delegated_work_commands import DelegatedWorkConversationCommands
+    from eva.bootstrap.delegated_work_owner_service import DelegatedWorkOwnerService
+
+    binding = UUID(int=1)
+    service = DelegatedWorkOwnerService(
+        create_autospec(PostgresDelegatedWorkStore, instance=True),
+        owner_principal_id=UUID(int=2), principal_binding_id=binding,
+        clock=lambda: datetime(2026, 10, 12, tzinfo=UTC),
+    )
+    available = Mock(return_value=True)
+    execute = Mock(return_value={})
+    monkeypatch.setattr(service, "available_for", available)
+    monkeypatch.setattr(service, "command_key", lambda turn: turn.message_id)
+    monkeypatch.setattr(service, "execute", execute)
     commands = DelegatedWorkConversationCommands(service=service)
     for count in (4097, 4096):
         turn = ConversationTurn.private("tenant", "installation", "owner", "chat", "msg",
                                        "Vraag onderzoeker om " + "é" * count, "2026-10-12T10:00:00Z")
-        assert commands.handle(turn, principal_binding_id="other") is None
-        answer = commands.handle(turn, principal_binding_id="binding")
+        available.reset_mock()
+        assert commands.handle(turn, principal_binding_id=UUID(int=3)) is None
+        available.assert_not_called()
+        answer = commands.handle(turn, principal_binding_id=binding)
+        available.assert_called_once_with(turn)
+        assert answer is not None
         assert ("te lang" if count == 4097 else "ingepland") in answer.text
-    assert len(seen) == 2
-    assert calls == [(("start", turn), {"request_key": "msg", "task": "é" * 4096})]
+        if count == 4097:
+            execute.assert_not_called()
+        else:
+            execute.assert_called_once_with("start", turn, request_key="msg", task="é" * 4096)

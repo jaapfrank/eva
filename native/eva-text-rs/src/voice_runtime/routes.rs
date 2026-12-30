@@ -238,7 +238,10 @@ fn voice_monitor<'p>(data: &Dict<'p>) -> PyResult<(String, Dict<'p>)> {
     if let Some(status) = data.get_item("status")? {
         result.set_item("status", status)?;
     }
-    if code == "household_voice_candidate" {
+    if code == "no_speech" {
+        // Silence carries a fixed zero, even when a stale candidate supplied a score.
+        result.set_item("similarity_pct", 0)?;
+    } else if code == "household_voice_candidate" {
         for key in ["member_id", "display_name", "similarity_pct"] {
             if let Some(value) = data.get_item(key)? {
                 result.set_item(key, value)?;

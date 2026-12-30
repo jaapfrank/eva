@@ -416,7 +416,10 @@ def classify_memory_remnants(
             timeline_categories[f"{category}:{flow}"] += 1
             if category == "isolated_historical":
                 isolated = next(ev for ev in events if ev.event_type == "MEMORY_RETAIN_CHRONOLOGY_ISOLATED")
-                isolated_by_disposition[str(isolated.payload["data"]["terminal_disposition"])] += 1
+                isolation = isolated.payload["data"]
+                if not isinstance(isolation, dict):
+                    raise ValueError("isolated chronology receipt is malformed")
+                isolated_by_disposition[str(isolation["terminal_disposition"])] += 1
 
     ready_exchanges = _conversation_exchange_ready_set(engine, scope, audit.exchanges())
     raw_categories, raw_bytes = audit.finish(ready_exchanges)

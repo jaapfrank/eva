@@ -8,6 +8,7 @@ import pytest
 from eva.adapters.connectors.home_assistant_events import HomeAssistantEventStream
 from eva.adapters.connectors.home_assistant_voice import VoiceMediaError
 from eva.application.task_runtime import engine
+from eva.contracts.base import JsonValue
 from eva.contracts.canonical_json import canonical_sha256
 
 
@@ -38,8 +39,8 @@ def test_speech_requires_exact_subscription_id(bad_id):
 
 
 def test_inbox_promotion_binds_thread_and_both_hashes():
-    data = {"source_event_id": "a", "event_type": "state_changed", "source": "home_assistant"}
-    payload = {"data": data}
+    data: dict[str, JsonValue] = {"source_event_id": "a", "event_type": "state_changed", "source": "home_assistant"}
+    payload: dict[str, JsonValue] = {"data": data}
     digest = canonical_sha256(payload)
     row = SimpleNamespace(payload=payload, payload_sha256=bytes.fromhex(digest))
     native = engine()
@@ -56,7 +57,7 @@ def test_inbox_promotion_binds_thread_and_both_hashes():
 
 
 def test_same_result_is_one_review_even_with_different_unverified_text():
-    identity = {"work_id": "work:eva-initiative:" + "a" * 64, "spec_sha256": "b" * 64,
+    identity: dict[str, JsonValue] = {"work_id": "work:eva-initiative:" + "a" * 64, "spec_sha256": "b" * 64,
                 "result_sha256": "c" * 64}
     done = {**identity, "work_outcome": {"state": "verified"},
             "reported_output": {"text": "first", "output_sha256": "d" * 64}}
